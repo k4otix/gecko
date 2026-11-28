@@ -156,14 +156,20 @@ proven through the real sandbox against live TypeDB.
 
 GECKO reads OKF by the v0.3 consumer rules
 (<https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md>),
-whatever `okf_version` a bundle declares. Design:
-`docs/superpowers/specs/2026-11-28-okf-v03-reads-design.md`.
+whatever `okf_version` a bundle declares. Designs:
+`docs/superpowers/specs/2026-11-28-okf-v03-reads-design.md` and
+`docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md`.
 
 - **A malformed value is warned about, not refused.** `title`, `description`, `resource`,
   `generated`, `timestamp`, `verified`, `status`, `stale_after` and `tags` follow OKF §11.2: a value the parser can't
   read (`stale_after: next tuesday`, `verified: 5`) gets no typed attribute, stays in
   `metadata-json` as written, and `gecko sync` prints a `warning:` line naming the file, key
   and value. `engine`, `timeout-ms` and `scopes` still fail the sync.
+- **`scopes` is strict.** It grants S3 capabilities, so it is absent, `[]`, or a YAML list of
+  non-blank strings without leading or trailing whitespace. Anything else fails the parse with
+  `InvalidScopes`, naming the file and the value as written: a scalar
+  (`scopes: mem:recall, mem:derive`), a mapping, a bare `scopes:` (null), or a list holding a
+  non-string, a blank or a padded item.
 - **An unreadable `stale_after` is stored as stale.** Its `stale-after` is the sentinel
   `1970-01-01T00:00:00Z`, so a `stale-after <= now` reader never takes it as fresh (§5.5); the
   raw value stays in `metadata-json`. A bundle that writes that very instant reads the same.
@@ -175,7 +181,7 @@ whatever `okf_version` a bundle declares. Design:
 - **The first sync after a reader change rewrites every Markdown concept once.** The
   change-detection hash is salted with `OKF_READ_VERSION`, so that sync reports each concept
   as updated, at the cost of one full sync per bundle. Cyber's STIX and sensor imports hash
-  their own way and are not rewritten. A bundle's `okf-version` is rewritten on every sync.
+  their own way and are not rewritten. The reader version is `2`.
 - **Which `.md` files are concepts.** A file needs frontmatter with a non-empty `type` (§3.2).
   - One without frontmatter (a `README.md`) is skipped quietly.
   - One that is not valid UTF-8, has no `type`, or has an unclosed `---`, is skipped with a
@@ -196,7 +202,7 @@ whatever `okf_version` a bundle declares. Design:
 - **Empty is absent.** A null, `""` or `[]` value of an OKF key is the same as no key (§11.2):
   not typed, not kept, not warned about. A whitespace-only string is still malformed.
 - **A scalar `tags` is one tag,** never split at commas. An empty tag is dropped and a blank
-  one is warned about. `scopes` is GECKO's key and keeps its own reading.
+  one is warned about.
 - **`status` is trimmed.** `status: " draft "` is stored as `draft`; otherwise it is stored as
   written.
 - **Quote `okf_version`.** YAML reads an unquoted `okf_version: 0.10` as the number `0.1`,
@@ -205,8 +211,23 @@ whatever `okf_version` a bundle declares. Design:
   (unverified), and one with no `status` has no `okf-status` (stable; any value other than
   draft, stable or deprecated is not stable, §5.4). Staleness is `stale-after <= now`,
   computed by the reader; nothing acts on it, nor on `status`.
-- **Not read yet:** `superseded_by` (§5.4) and the root `index.md`'s `title`, `description`
-  and `license` (§8.1) land in `metadata-json` or are ignored until ledger item O7b.
+- **`superseded_by` is an edge only when it can be one** (§5.4, §6.4). A deprecated concept
+  (`status` exactly `deprecated`) whose value resolves to another concept of the bundle gets a
+  `concept-supersession` to it, and the key leaves `metadata-json`.
+  - Otherwise the value stays in `metadata-json` as written, with a warning: on a concept that
+    is not deprecated, a value naming the concept itself, or one naming no concept of the
+    bundle (no such file, not a concept, above the root, or not a `.md` path).
+  - An external URL on a deprecated concept stays there quietly.
+  - The path resolves from the bundle root with a leading `/`, else from the file's directory.
+    There is no v0.2 root fallback (§6.2) and no percent-decoding (§6), as for links.
+  - The concept's change hash covers the outcome, so when another file changes it (the
+    replacement appears, leaves, or loses its `type`), the next sync rewrites the concept.
+    Nothing acts on the edge yet.
+- **Bundle metadata follows its sources on every sync.** `title`, `description` and `license`
+  (stored as `okf-license`, as written) come from the root `index.md` (§8.1), and
+  `description` falls back to `bundle.json`'s. Each is replaced on every sync, so a bundle
+  that drops one loses it. A list or mapping value is warned about and not recorded, and a
+  blank one is absent. `bundle.json` still names the bundle, and the name keys it.
 
 ## Semantic index files
 
