@@ -178,6 +178,16 @@ pub struct OkfLink {
     pub link_text: String,
 }
 
+/// A deprecated concept's OKF `superseded_by` (§5.4), resolved to the concept of the
+/// same bundle that replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OkfSupersession {
+    /// The deprecated concept.
+    pub source_id: String,
+    /// The concept that replaces it.
+    pub target_id: String,
+}
+
 /// An external citation link (e.g. a URL) found in a concept's body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OkfCitation {
@@ -213,12 +223,14 @@ pub struct OkfBundle {
     pub links: Vec<OkfLink>,
     pub citations: Vec<OkfCitation>,
     pub hierarchy: Vec<HierarchyEdge>,
+    /// Each deprecated concept's resolved `superseded_by`, in concept order.
+    pub supersessions: Vec<OkfSupersession>,
     /// The `okf_version` the bundle-root `index.md` declares, as written.
     pub okf_version: Option<String>,
     /// Warnings about what the parser skipped or could not read: the root index's
     /// `okf_version`, then each skipped symlink in walk order, then each Markdown file
-    /// that is not a concept and each unreadable concept value, in file order. A
-    /// concept's value stays in its `metadata-json` as written; an unreadable
-    /// `okf_version` is not recorded.
+    /// that is not a concept and each unreadable concept value, in file order, then each
+    /// `superseded_by` that gives no edge, in concept order. A concept's value stays in
+    /// its `metadata-json` as written; an unreadable `okf_version` is not recorded.
     pub warnings: Vec<String>,
 }

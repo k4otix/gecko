@@ -9,9 +9,11 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::linker::{extract_links, extract_program};
+use super::linker::{extract_links, extract_program, resolve_relative_path};
 use super::provenance::{is_empty_value, take_provenance};
-use super::types::{HierarchyEdge, OkfBundle, OkfConcept, SCRIPT_ENGINE_LANGS, ScriptEngine};
+use super::types::{
+    HierarchyEdge, OkfBundle, OkfConcept, OkfSupersession, SCRIPT_ENGINE_LANGS, ScriptEngine,
+};
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 #[derive(Debug, Error)]
@@ -104,7 +106,7 @@ pub fn is_reserved_file(file_path: &Path) -> bool {
 /// The version of how this parser reads an OKF file, salted into every concept's
 /// `file-hash`. Bump it whenever a parser change alters what an unchanged file stores:
 /// every stored hash then differs once, so the next sync re-reads each file.
-pub const OKF_READ_VERSION: &str = "1";
+pub const OKF_READ_VERSION: &str = "2";
 
 /// A concept's change-detection hash: SHA-256 over [`OKF_READ_VERSION`], a NUL
 /// separator, then the file's raw bytes, as lowercase hex.
@@ -132,6 +134,7 @@ const OKF_KEYS: &[&str] = &[
     "verified",
     "status",
     "stale_after",
+    "superseded_by",
 ];
 
 /// What a Markdown file's leading frontmatter block is, if any.
@@ -154,7 +157,9 @@ enum Frontmatter<'a> {
 /// one.
 #[derive(Debug)]
 pub enum ParsedFile {
-    Concept(Box<OkfConcept>, Vec<String>),
+    /// A concept, its warnings, and its string `superseded_by`, which only the whole
+    /// bundle can resolve.
+    Concept(Box<OkfConcept>, Vec<String>, Option<String>),
     NotAConcept(Option<String>),
 }
 
@@ -268,6 +273,7 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
         &file_path.display().to_string(),
         &mut warnings,
     );
+    let superseded_by = take_superseded_by(&mut metadata, &path_str, &mut warnings);
     let timestamp = provenance.timestamp;
     let provenance = provenance.provenance;
 
@@ -343,6 +349,7 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
             provenance,
         }),
         warnings,
+        superseded_by,
     ))
 }
 
@@ -363,6 +370,7 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     let mut links = Vec::new();
     let mut citations = Vec::new();
     let mut hierarchy = Vec::new();
+    let mut superseded = Vec::new();
     let mut warnings = Vec::new();
     let okf_version = read_okf_version(&bundle_root, &mut warnings);
 
@@ -375,13 +383,14 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
             continue;
         }
 
-        let (concept, concept_warnings) = match parse_concept(file_path, &bundle_root)? {
-            ParsedFile::Concept(concept, w) => (*concept, w),
-            ParsedFile::NotAConcept(w) => {
-                warnings.extend(w);
-                continue;
-            }
-        };
+        let (concept, concept_warnings, superseded_by) =
+            match parse_concept(file_path, &bundle_root)? {
+                ParsedFile::Concept(concept, w, s) => (*concept, w, s),
+                ParsedFile::NotAConcept(w) => {
+                    warnings.extend(w);
+                    continue;
+                }
+            };
         warnings.extend(concept_warnings);
 
         // Extract links and citations
@@ -429,7 +438,10 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
         }
 
         concepts.push(concept);
+        superseded.push(superseded_by);
     }
+    let supersessions =
+        resolve_supersessions(&bundle_root, &mut concepts, superseded, &mut warnings);
 
     // Deduplicate hierarchy edges
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -443,6 +455,7 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
         links,
         citations,
         hierarchy,
+        supersessions,
         okf_version,
         warnings,
     })
@@ -717,6 +730,113 @@ fn invalid_value(path: &str, key: &str, v: &serde_yaml::Value) -> String {
     )
 }
 
+/// Takes `superseded_by` out of `map` when it is a string. Any other value is warned
+/// about and stays in `map`, so it lands in `metadata-json`.
+fn take_superseded_by(
+    map: &mut HashMap<String, serde_yaml::Value>,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    match map.remove("superseded_by")? {
+        serde_yaml::Value::String(s) => Some(s),
+        other => {
+            warnings.push(invalid_value(path, "superseded_by", &other));
+            map.insert("superseded_by".to_string(), other);
+            None
+        }
+    }
+}
+
+/// Resolves each concept's `superseded_by` (OKF §5.4, §6) against the bundle's concepts.
+/// It gives an edge only for a concept whose `status` is `deprecated` and a value that
+/// resolves to another concept of the bundle. Otherwise the value goes back into the
+/// concept's `extra_metadata` as written, with a warning unless it is an external URL
+/// on a deprecated concept. Each concept with a value has its `file_hash` salted with
+/// the outcome, so a change in another file that changes it rewrites the concept.
+fn resolve_supersessions(
+    bundle_root: &Path,
+    concepts: &mut [OkfConcept],
+    superseded: Vec<Option<String>>,
+    warnings: &mut Vec<String>,
+) -> Vec<OkfSupersession> {
+    let ids: HashSet<String> = concepts.iter().map(|c| c.concept_id.clone()).collect();
+    let mut edges = Vec::new();
+    for (concept, value) in concepts.iter_mut().zip(superseded) {
+        let Some(value) = value else { continue };
+        let path = bundle_root.join(&concept.source_path);
+        let path = path.display();
+        let problem = if concept.provenance.status.as_deref() != Some("deprecated") {
+            Some("has meaning only with status 'deprecated'")
+        } else if has_uri_scheme(&value) {
+            None
+        } else {
+            match concept_target(&value, &concept.concept_id, &ids) {
+                Some(target) if target == concept.concept_id => Some("names the concept itself"),
+                Some(target) => {
+                    concept.file_hash = salt_with_outcome(&concept.file_hash, Some(&target));
+                    edges.push(OkfSupersession {
+                        source_id: concept.concept_id.clone(),
+                        target_id: target,
+                    });
+                    continue;
+                }
+                None => Some("names no concept of this bundle"),
+            }
+        };
+        if let Some(problem) = problem {
+            warnings.push(format!(
+                "Concept file '{path}' has a 'superseded_by' ({value}) that {problem}; it is \
+                 kept in metadata-json"
+            ));
+        }
+        concept.file_hash = salt_with_outcome(&concept.file_hash, None);
+        concept
+            .extra_metadata
+            .insert("superseded_by".to_string(), value);
+    }
+    edges
+}
+
+/// Whether a path field value is an absolute URL (OKF §6, rule 1).
+fn has_uri_scheme(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// The concept of `ids` that an in-bundle path `value` in `source_id`'s file names, if
+/// any. The path must name a `.md` file; a `#fragment` or `?query` is ignored.
+fn concept_target(value: &str, source_id: &str, ids: &HashSet<String>) -> Option<String> {
+    let path = value.split(['#', '?']).next().unwrap_or(value);
+    if !path.ends_with(".md") {
+        return None;
+    }
+    resolve_relative_path(path, source_id).filter(|id| ids.contains(id))
+}
+
+/// `file_hash` salted with a `superseded_by` outcome: SHA-256 over the hash, a NUL, and
+/// `edge\0<target>` for an edge or `kept` for a value kept in `metadata-json`.
+fn salt_with_outcome(file_hash: &str, target: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(file_hash.as_bytes());
+    hasher.update([0]);
+    match target {
+        Some(target) => {
+            hasher.update(b"edge\0");
+            hasher.update(target.as_bytes());
+        }
+        None => hasher.update(b"kept"),
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Takes a scalar string field (`title`, `description`, `resource`) out of `map`, as
 /// written. A list or mapping is warned about and stays in `map`, so it lands in
 /// `metadata-json`.
@@ -827,7 +947,7 @@ mod tests {
         bundle_root: &Path,
     ) -> Result<(OkfConcept, Vec<String>), ParseError> {
         match super::parse_concept(file_path, bundle_root)? {
-            ParsedFile::Concept(c, w) => Ok((*c, w)),
+            ParsedFile::Concept(c, w, _) => Ok((*c, w)),
             ParsedFile::NotAConcept(w) => panic!("not a concept: {w:?}"),
         }
     }
@@ -851,7 +971,7 @@ mod tests {
     /// The concept `content` parses to; panics when it is not one.
     fn concept_of(content: &str) -> OkfConcept {
         match parse_file(content) {
-            ParsedFile::Concept(c, _) => *c,
+            ParsedFile::Concept(c, _, _) => *c,
             other => panic!("{content:?}: expected a concept, got {other:?}"),
         }
     }
@@ -2431,5 +2551,188 @@ Playbook body.
         let bundle = parse_bundle(&link).unwrap();
         assert_eq!(ids(&bundle), ["page"]);
         assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
+    }
+}
+
+#[cfg(test)]
+mod supersession_tests {
+    use super::*;
+    use crate::okf::types::OkfSupersession;
+    use std::fs;
+
+    /// Parses a bundle of `(path, frontmatter)` concepts; a `None` frontmatter writes a
+    /// file without any.
+    fn bundle_of(files: &[(&str, Option<&str>)]) -> OkfBundle {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, frontmatter) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = match frontmatter {
+                Some(f) => format!("---\ntype: guide\n{f}\n---\n\nBody.\n"),
+                None => "No frontmatter.\n".to_string(),
+            };
+            fs::write(path, content).unwrap();
+        }
+        parse_bundle(dir.path()).unwrap()
+    }
+
+    fn concept<'a>(b: &'a OkfBundle, id: &str) -> &'a OkfConcept {
+        b.concepts.iter().find(|c| c.concept_id == id).unwrap()
+    }
+
+    fn edge(source: &str, target: &str) -> OkfSupersession {
+        OkfSupersession {
+            source_id: source.into(),
+            target_id: target.into(),
+        }
+    }
+
+    /// Asserts `old` made no edge, kept `superseded_by` as written, and drew one
+    /// warning naming its file, the key and the value.
+    fn assert_kept_with_warning(b: &OkfBundle, shown: &str) {
+        assert!(b.supersessions.is_empty(), "{:?}", b.supersessions);
+        assert!(
+            concept(b, "old")
+                .extra_metadata
+                .contains_key("superseded_by"),
+            "{:?}",
+            concept(b, "old").extra_metadata
+        );
+        assert_eq!(b.warnings.len(), 1, "{:?}", b.warnings);
+        let w = &b.warnings[0];
+        assert!(
+            w.contains("old.md") && w.contains("'superseded_by'") && w.contains(shown),
+            "{w}"
+        );
+    }
+
+    #[test]
+    fn a_deprecated_concept_is_superseded_by_its_replacement() {
+        let b = bundle_of(&[
+            ("old.md", Some("status: deprecated\nsuperseded_by: /new.md")),
+            ("new.md", Some("")),
+        ]);
+        assert_eq!(b.supersessions, [edge("old", "new")]);
+        assert!(
+            !concept(&b, "old")
+                .extra_metadata
+                .contains_key("superseded_by")
+        );
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+
+        let b = bundle_of(&[
+            (
+                "dir/old.md",
+                Some("status: deprecated\nsuperseded_by: new.md#top"),
+            ),
+            ("dir/new.md", Some("")),
+        ]);
+        assert_eq!(b.supersessions, [edge("dir/old", "dir/new")]);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn superseded_by_without_deprecated_warns() {
+        for status in ["status: stable\n", "", "status: Deprecated\n"] {
+            let b = bundle_of(&[
+                ("old.md", Some(&format!("{status}superseded_by: /new.md"))),
+                ("new.md", Some("")),
+            ]);
+            assert_kept_with_warning(&b, "/new.md");
+        }
+    }
+
+    #[test]
+    fn a_non_deprecated_concept_with_an_external_replacement_warns() {
+        let b = bundle_of(&[("old.md", Some("superseded_by: https://example.com/x"))]);
+        assert_kept_with_warning(&b, "https://example.com/x");
+    }
+
+    #[test]
+    fn an_external_replacement_is_kept_quietly() {
+        let b = bundle_of(&[(
+            "old.md",
+            Some("status: deprecated\nsuperseded_by: https://example.com/x"),
+        )]);
+        assert!(b.supersessions.is_empty());
+        assert!(
+            concept(&b, "old")
+                .extra_metadata
+                .contains_key("superseded_by")
+        );
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+    }
+
+    #[test]
+    fn superseded_by_that_names_no_concept_warns() {
+        for target in ["/missing.md", "../../out.md", "/new", "/notes.md"] {
+            let b = bundle_of(&[
+                (
+                    "old.md",
+                    Some(&format!("status: deprecated\nsuperseded_by: {target}")),
+                ),
+                ("new.md", Some("")),
+                ("notes.md", None),
+            ]);
+            assert_kept_with_warning(&b, target);
+        }
+    }
+
+    #[test]
+    fn a_concept_superseded_by_itself_warns() {
+        let b = bundle_of(&[("old.md", Some("status: deprecated\nsuperseded_by: /old.md"))]);
+        assert_kept_with_warning(&b, "/old.md");
+    }
+
+    #[test]
+    fn an_empty_superseded_by_is_absent() {
+        for v in ["null", "\"\"", "[]"] {
+            let b = bundle_of(&[(
+                "old.md",
+                Some(&format!("status: deprecated\nsuperseded_by: {v}")),
+            )]);
+            assert!(b.supersessions.is_empty(), "{v}");
+            assert!(
+                !concept(&b, "old")
+                    .extra_metadata
+                    .contains_key("superseded_by"),
+                "{v}"
+            );
+            assert!(b.warnings.is_empty(), "{v}: {:?}", b.warnings);
+        }
+    }
+
+    #[test]
+    fn a_non_string_superseded_by_warns() {
+        for (v, shown) in [("[new.md]", "- new.md"), ("{ a: b }", "a: b")] {
+            let b = bundle_of(&[
+                (
+                    "old.md",
+                    Some(&format!("status: deprecated\nsuperseded_by: {v}")),
+                ),
+                ("new.md", Some("")),
+            ]);
+            assert_kept_with_warning(&b, shown);
+        }
+    }
+
+    #[test]
+    fn the_resolution_outcome_salts_the_hash() {
+        let old = "status: deprecated\nsuperseded_by: /new.md";
+        let with = bundle_of(&[("old.md", Some(old)), ("new.md", Some(""))]);
+        let without = bundle_of(&[("old.md", Some(old))]);
+        let untyped = bundle_of(&[("old.md", Some(old)), ("new.md", None)]);
+        let hash = |b: &OkfBundle| concept(b, "old").file_hash.clone();
+        assert_ne!(hash(&with), hash(&without), "an edge and a kept value");
+        assert_ne!(hash(&with), hash(&untyped), "an edge and a kept value");
+        assert_eq!(hash(&without), hash(&untyped), "both keep the value");
+        let unsalted = bundle_of(&[("old.md", Some("status: deprecated"))]);
+        assert_ne!(hash(&without), hash(&unsalted));
+
+        let raw = "---\ntype: guide\n\n---\n\nBody.\n";
+        assert_eq!(
+            concept(&with, "new").file_hash,
+            concept_file_hash(raw.as_bytes())
+        );
     }
 }

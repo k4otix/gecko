@@ -322,6 +322,7 @@ pub fn to_okf(file: &SensorFile, bundle_name: &str) -> OkfBundle {
         links: Vec::new(),
         citations: Vec::new(),
         hierarchy: Vec::new(),
+        supersessions: Vec::new(),
         okf_version: None,
         warnings: Vec::new(),
     }

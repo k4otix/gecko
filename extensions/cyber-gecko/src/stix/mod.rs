@@ -603,6 +603,7 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
             links,
             citations: Vec::new(),
             hierarchy: Vec::new(),
+            supersessions: Vec::new(),
             okf_version: None,
             warnings: Vec::new(),
         },
