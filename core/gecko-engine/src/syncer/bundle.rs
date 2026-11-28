@@ -431,6 +431,7 @@ pub async fn sync_bundle(
         retired = result.concepts_retired,
         links_attempted = result.links_attempted,
         citations_attempted = result.citations_attempted,
+        supersessions_attempted = result.supersessions_attempted,
         "Bundle sync complete"
     );
     Ok(result)

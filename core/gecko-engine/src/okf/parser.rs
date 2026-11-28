@@ -2770,6 +2770,30 @@ mod supersession_tests {
         }
     }
 
+    /// Regression: pins the workaround KNOWN-LIMITATIONS gives for a path whose first
+    /// segment holds a colon.
+    #[test]
+    fn a_colon_in_the_first_segment_is_a_uri_unless_dot_slashed() {
+        let b = bundle_of(&[
+            (
+                "old.md",
+                Some("status: deprecated\nsuperseded_by: v2:new.md"),
+            ),
+            ("v2:new.md", Some("")),
+        ]);
+        assert!(b.supersessions.is_empty(), "a URI scheme");
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+
+        let b = bundle_of(&[
+            (
+                "old.md",
+                Some("status: deprecated\nsuperseded_by: ./v2:new.md"),
+            ),
+            ("v2:new.md", Some("")),
+        ]);
+        assert_eq!(b.supersessions, [edge("old", "v2:new")]);
+    }
+
     #[test]
     fn a_concept_superseded_by_itself_warns() {
         let b = bundle_of(&[("old.md", Some("status: deprecated\nsuperseded_by: /old.md"))]);

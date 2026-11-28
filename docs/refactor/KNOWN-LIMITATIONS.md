@@ -220,13 +220,20 @@ whatever `okf_version` a bundle declares. Designs:
   - An external URL on a deprecated concept stays there quietly.
   - The path resolves from the bundle root with a leading `/`, else from the file's directory.
     There is no v0.2 root fallback (§6.2) and no percent-decoding (§6), as for links.
+  - A value whose first segment holds a colon (`v2:new.md`) has a URI scheme (§6, rule 1;
+    RFC 3986), so on a deprecated concept it is kept quietly as an external replacement.
+    Write such a path as `./v2:new.md`.
   - The concept's change hash covers the outcome, so when another file changes it (the
     replacement appears, leaves, or loses its `type`), the next sync rewrites the concept.
     Nothing acts on the edge yet.
-- **Bundle metadata follows its sources on every sync.** `title`, `description` and `license`
-  (stored as `okf-license`, as written) come from the root `index.md` (§8.1), and
-  `description` falls back to `bundle.json`'s. Each is replaced on every sync, so a bundle
-  that drops one loses it. A list or mapping value is warned about and not recorded, and a
+  - A concept contained by two bundles of one database resolves against whichever bundle
+    syncs. If its replacement is in only one of them, each bundle's sync rewrites the concept,
+    adding or removing the edge.
+- **Bundle metadata follows its sources on every sync.** `okf_version`, `title`,
+  `description` and `license` (stored as `okf-version` and `okf-license`, as written) come
+  from the root `index.md` (§8.1), and `description` falls back to `bundle.json`'s. All four
+  are replaced on every sync, so a bundle that drops one loses it, and bundles sharing a
+  database each keep their own. A list or mapping value is warned about and not recorded, and a
   blank one is absent. `bundle.json` still names the bundle, and the name keys it.
 
 ## Semantic index files

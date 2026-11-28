@@ -856,3 +856,49 @@ async fn garbage_collecting_a_cross_bundle_link_target_commits() {
     assert_eq!(hierarchy(&db).await, pair_set([("tables", "tables/x")]));
     assert!(concept_ids(&db).await.contains("notes/b1"));
 }
+
+/// Regression: bundles sharing a database each keep their own metadata. A sync
+/// replaces only the syncing bundle's `title` and `description`.
+#[tokio::test]
+async fn bundles_sharing_a_database_keep_their_own_metadata() {
+    let db = TestDb::new("multi_bundle_metadata");
+    apply_schemas(&db).await;
+    let tmp = TempDir::new().unwrap();
+    let (alpha, beta) = (tmp.path().join("alpha"), tmp.path().join("beta"));
+    write_bundle(&alpha, "alpha", ALPHA);
+    write_bundle(&beta, "beta", BETA);
+    let index = |dir: &Path, title: &str| {
+        fs::write(
+            dir.join("index.md"),
+            format!("---\ntitle: {title}\ndescription: About {title}.\n---\n"),
+        )
+        .unwrap();
+    };
+    let has = |bundle: &str, title: &str| {
+        format!(
+            r#"match $b isa bundle, has bundle-name "{bundle}", has title "{title}",
+                     has description "About {title}.";"#
+        )
+    };
+
+    index(&alpha, "Alpha");
+    index(&beta, "Beta");
+    sync_dir(&db, &alpha).await.expect("sync alpha");
+    sync_dir(&db, &beta).await.expect("sync beta");
+    assert_eq!(count(&db, &has("alpha", "Alpha")).await, 1);
+    assert_eq!(count(&db, &has("beta", "Beta")).await, 1);
+
+    index(&alpha, "Alpha two");
+    sync_dir(&db, &alpha).await.expect("re-sync alpha");
+    assert_eq!(count(&db, &has("alpha", "Alpha two")).await, 1);
+    assert_eq!(
+        count(&db, &has("beta", "Beta")).await,
+        1,
+        "beta is untouched"
+    );
+    assert_eq!(
+        count(&db, "match $b isa bundle, has title $t;").await,
+        2,
+        "one title per bundle"
+    );
+}
