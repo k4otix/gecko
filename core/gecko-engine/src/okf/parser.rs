@@ -35,6 +35,11 @@ pub enum ParseError {
     InvalidEngine { path: String, value: String },
 
     #[error(
+        "Concept file '{path}' has an invalid 'scopes' ({value}); it must be a list of non-blank strings without leading or trailing whitespace"
+    )]
+    InvalidScopes { path: String, value: String },
+
+    #[error(
         "Concept file '{path}' declares engine '{engine}' but has no code in a {} fence",
         or_list(&SCRIPT_ENGINE_LANGS)
     )]
@@ -282,7 +287,7 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
             }
         },
     };
-    let scopes = extract_string_list(&mut metadata, "scopes");
+    let scopes = take_scopes(&mut metadata, file_path)?;
     let timeout_ms = match metadata.remove("timeout-ms") {
         None => None,
         Some(v) => match v.as_u64() {
@@ -786,20 +791,30 @@ fn take_tags(
     tags
 }
 
-fn extract_string_list(map: &mut HashMap<String, serde_yaml::Value>, key: &str) -> Vec<String> {
-    map.remove(key)
-        .and_then(|v| match v {
-            serde_yaml::Value::Sequence(seq) => Some(
-                seq.into_iter()
-                    .filter_map(|item| match item {
-                        serde_yaml::Value::String(s) => Some(s),
-                        other => Some(other.as_str()?.to_string()),
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .unwrap_or_default()
+/// Takes `scopes` out of `map`. It grants S3 capabilities, so only an absent key or a
+/// YAML list of non-blank strings without surrounding whitespace is accepted; any
+/// other value, `null` included, is refused with the value as written.
+fn take_scopes(
+    map: &mut HashMap<String, serde_yaml::Value>,
+    path: &Path,
+) -> Result<Vec<String>, ParseError> {
+    let Some(v) = map.remove("scopes") else {
+        return Ok(Vec::new());
+    };
+    let valid = |item: &serde_yaml::Value| {
+        item.as_str()
+            .is_some_and(|s| !s.is_empty() && s.trim() == s)
+    };
+    match &v {
+        serde_yaml::Value::Sequence(seq) if seq.iter().all(valid) => Ok(seq
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()),
+        _ => Err(ParseError::InvalidScopes {
+            path: path.display().to_string(),
+            value: yaml_as_written(&v),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1851,12 +1866,34 @@ Playbook body.
         );
     }
 
-    /// Regression: the one-item rule is OKF's, for `tags`; GECKO's `scopes` keeps its
-    /// reading.
     #[test]
-    fn a_scalar_scopes_is_unchanged() {
-        let c = parse_with("engine: js\nscopes: mem:recall", JS_FENCE).unwrap();
-        assert!(c.scopes.is_empty(), "{:?}", c.scopes);
+    fn a_non_list_scopes_is_refused_as_written() {
+        for (v, shown) in [
+            ("mem:recall", "mem:recall"),
+            ("mem:recall, mem:derive", "mem:recall, mem:derive"),
+            ("{ a: b }", "a: b"),
+            ("", "null"),
+            ("[mem:recall, 5]", "- mem:recall - 5"),
+            ("[mem:recall, \"  \"]", "- mem:recall - '  '"),
+            ("[\" mem:recall\"]", "- ' mem:recall'"),
+        ] {
+            let err = parse_with(&format!("engine: js\nscopes: {v}"), JS_FENCE).unwrap_err();
+            let ParseError::InvalidScopes { path, value } = &err else {
+                panic!("{v}: {err}")
+            };
+            assert!(path.ends_with("playbook.md"), "{v}: {path}");
+            assert_eq!(value, shown, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_scopes_is_kept_in_order() {
+        let c = parse_with("engine: js\nscopes: [mem:recall, mem:derive]", JS_FENCE).unwrap();
+        assert_eq!(c.scopes, ["mem:recall", "mem:derive"]);
+        let c = parse_with("engine: js\nscopes: []", JS_FENCE).unwrap();
+        assert!(c.scopes.is_empty());
+        let c = parse_with("engine: js", JS_FENCE).unwrap();
+        assert!(c.scopes.is_empty());
     }
 
     #[test]
