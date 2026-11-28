@@ -1706,3 +1706,147 @@ async fn a_concept_synced_by_the_previous_reader_is_rewritten() {
     );
     assert!(retired_at(&mut db, &referenced).await.is_empty());
 }
+
+// -- superseded_by (OKF §5.4) --
+
+/// The number of `concept-supersession` edges from `old` to `new`.
+async fn supersessions(db: &mut TypeDbRouter, old: &str, new: &str) -> usize {
+    count(
+        db,
+        &format!(
+            r#"match $o isa concept, has concept-id "{old}";
+                     $n isa concept, has concept-id "{new}";
+                     $s isa concept-supersession,
+                        links (superseded-concept: $o, replacing-concept: $n);"#
+        ),
+    )
+    .await
+}
+
+/// The number of `concept-supersession` edges in the database.
+async fn all_supersessions(db: &mut TypeDbRouter) -> usize {
+    count(db, "match $s isa concept-supersession;").await
+}
+
+/// Whether the concept `id`'s stored `metadata-json` holds a `superseded_by` key.
+async fn keeps_superseded_by(db: &mut TypeDbRouter, id: &str) -> bool {
+    count(
+        db,
+        &format!(
+            r#"match $c isa concept, has concept-id "{id}", has metadata-json $m;
+                     $m contains "superseded_by";"#
+        ),
+    )
+    .await
+        == 1
+}
+
+const DEPRECATED_OLD: &str = "status: deprecated\nsuperseded_by: /new.md";
+
+#[tokio::test]
+async fn a_supersession_round_trips() {
+    let test_db = TestDb::new("gecko_test_sync_supersession");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+
+    let bundle = parse_bundle(dir.path()).expect("parse");
+    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("sync");
+    assert_eq!(r.supersessions_attempted, 1, "{r:?}");
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await);
+
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 1, "a re-sync adds none");
+}
+
+#[tokio::test]
+async fn metadata_json_follows_the_replacement() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_follows");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await);
+
+    fs::remove_file(dir.path().join("new.md")).unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
+
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await, "no duplicate");
+
+    fs::write(dir.path().join("new.md"), "No frontmatter.\n").unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_concept_that_is_no_longer_deprecated_loses_its_edge() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_undeprecated");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+
+    write_concept_with(dir.path(), "old.md", "status: stable");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+}
+
+/// Regression: GC and retirement remove every relation a concept plays through
+/// generic paths, so a replacement that leaves the bundle takes its edge.
+#[tokio::test]
+async fn a_replacement_that_leaves_the_bundle_takes_its_edge() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_replacement_leaves");
+    let mut db = test_db.router();
+    let temp_dir = TempDir::new().unwrap();
+    let (_full, referenced, _dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
+    let dir = temp_dir.path();
+
+    // GC: the replacement's file is deleted.
+    write_concept_with(dir, "old.md", DEPRECATED_OLD);
+    write_concept_with(dir, "new.md", "title: New");
+    sync_dir(&mut db, dir).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    fs::remove_file(dir.join("new.md")).unwrap();
+    sync_dir(&mut db, dir).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+
+    // Retirement: the replacement a belief references loses its type.
+    write_concept_with(
+        dir,
+        "old.md",
+        &format!("status: deprecated\nsuperseded_by: /{referenced}.md"),
+    );
+    sync_dir(&mut db, dir).await;
+    assert_eq!(supersessions(&mut db, "old", &referenced).await, 1);
+    fs::write(
+        dir.join(format!("{referenced}.md")),
+        "---\ntitle: Test Concept\n---\n\nNo type any more.\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir).await;
+    assert_eq!(retired_at(&mut db, &referenced).await.len(), 1);
+    assert_eq!(all_supersessions(&mut db).await, 0);
+}

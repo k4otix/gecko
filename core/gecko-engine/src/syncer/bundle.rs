@@ -46,7 +46,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use gecko_extension_api::GraphWrite;
 
 use crate::db::graph_store::run_graph_writes;
-use crate::db::required::{defines_attribute, required_attributes};
+use crate::db::required::{defines_attribute, defines_relation, required_attributes};
 use crate::db::router::{DbError, TypeDbRouter};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
@@ -69,6 +69,7 @@ pub struct SyncResult {
     pub concepts_retired: usize,
     pub links_attempted: usize,
     pub citations_attempted: usize,
+    pub supersessions_attempted: usize,
 }
 
 /// A concept already in the graph: its stored content hash, the names of every
@@ -233,6 +234,7 @@ pub async fn sync_bundle(
     let schema = db.database_schema().await?;
     let has_verification = defines_attribute(&schema, "verified-by");
     let has_okf_version = defines_attribute(&schema, "okf-version");
+    let has_supersession = defines_relation(&schema, "concept-supersession");
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
@@ -372,7 +374,7 @@ pub async fn sync_bundle(
         .iter()
         .map(|&i| manifest.concepts[i].concept_id.as_str())
         .collect();
-    clear_concept_content(&tx, &update_ids, has_verification).await?;
+    clear_concept_content(&tx, &update_ids, has_verification, has_supersession).await?;
 
     insert_concept_entities(&tx, &new_concepts).await?;
     attach_concept_content(&tx, &write_concepts).await?;
@@ -389,6 +391,7 @@ pub async fn sync_bundle(
     create_hierarchy(&tx, manifest).await?;
     let links_attempted = create_links(&tx, manifest).await?;
     let citations_attempted = create_citations(&tx, manifest).await?;
+    let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
     // 9. Extension writes share the transaction, so they commit or roll back with it.
     run_graph_writes(&tx, extension_writes)
@@ -416,6 +419,7 @@ pub async fn sync_bundle(
         concepts_retired: retire_ids.len(),
         links_attempted,
         citations_attempted,
+        supersessions_attempted,
     };
     info!(
         inserted = result.concepts_inserted,
@@ -916,6 +920,7 @@ async fn clear_concept_content(
     tx: &Transaction,
     ids: &[&str],
     has_verification: bool,
+    has_supersession: bool,
 ) -> Result<(), DbError> {
     if ids.is_empty() {
         return Ok(());
@@ -956,6 +961,21 @@ async fn clear_concept_content(
         rows(),
     )
     .await?;
+
+    // Remove outgoing supersessions (re-derived from the new frontmatter). Incoming
+    // ones are left intact.
+    if has_supersession {
+        run_rows(
+            tx,
+            "given $id: string; \
+             match $c isa concept, has concept-id $cid; $cid == $id; \
+                   $s isa concept-supersession, links (superseded-concept: $c); \
+             delete $s;",
+            &["id"],
+            rows(),
+        )
+        .await?;
+    }
 
     // Remove the verification events (re-derived from the new frontmatter).
     if has_verification {
@@ -1362,6 +1382,36 @@ async fn create_links(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, D
                not { $l isa concept-link, links (source: $s, target: $t); }; \
          insert $nl isa concept-link, links (source: $s, target: $t), has link-text == $txt;",
         &["src", "tgt", "txt"],
+        rows,
+    )
+    .await?;
+    Ok(attempted)
+}
+
+/// Creates each deprecated concept's `concept-supersession` to its replacement.
+/// Returns the number of supersessions attempted.
+async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, DbError> {
+    let ids = bundle_ids(manifest);
+    // One write must not carry two rows for one pair: the `not` guard cannot see
+    // relations inserted by the same query.
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let rows: Vec<Vec<GivenRowEntry>> = manifest
+        .supersessions
+        .iter()
+        .filter(|s| ids.contains(s.source_id.as_str()) && ids.contains(s.target_id.as_str()))
+        .filter(|s| seen.insert((s.source_id.as_str(), s.target_id.as_str())))
+        .map(|s| vec![str_entry(&s.source_id), str_entry(&s.target_id)])
+        .collect();
+    let attempted = rows.len();
+    run_rows(
+        tx,
+        "given $old: string, $new: string; \
+         match $o isa concept, has concept-id $oid; $oid == $old; \
+               $n isa concept, has concept-id $nid; $nid == $new; \
+               not { $s isa concept-supersession, \
+                     links (superseded-concept: $o, replacing-concept: $n); }; \
+         insert concept-supersession (superseded-concept: $o, replacing-concept: $n);",
+        &["old", "new"],
         rows,
     )
     .await?;

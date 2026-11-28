@@ -49,12 +49,18 @@ pub fn required_attributes(schema: &str) -> Result<HashMap<String, BTreeSet<Stri
 
 /// Whether `schema` defines an attribute type labelled `label`.
 pub fn defines_attribute(schema: &str, label: &str) -> bool {
+    defines_kind(schema, "attribute", label)
+}
+
+/// Whether `schema` has a statement declaring a `kind` (`attribute`, `relation`)
+/// labelled `label`.
+fn defines_kind(schema: &str, kind: &str, label: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = statement.trim();
         let statement = statement
             .strip_prefix("define")
             .map_or(statement, str::trim);
-        let Some(body) = statement.strip_prefix("attribute") else {
+        let Some(body) = statement.strip_prefix(kind) else {
             return false;
         };
         body.starts_with(char::is_whitespace)
@@ -63,6 +69,11 @@ pub fn defines_attribute(schema: &str, label: &str) -> bool {
                 .and_then(|head| split_words(head).into_iter().next())
                 .is_some_and(|l| l == label)
     })
+}
+
+/// Whether `schema` defines a relation type labelled `label`.
+pub fn defines_relation(schema: &str, label: &str) -> bool {
+    defines_kind(schema, "relation", label)
 }
 
 fn resolve(
@@ -235,6 +246,24 @@ entity p,
         assert!(defines_attribute(SCHEMA, "a2"));
         assert!(!defines_attribute(SCHEMA, "a"));
         assert!(!defines_attribute(SCHEMA, "c"));
+    }
+
+    #[test]
+    fn defines_relation_matches_whole_labels_only() {
+        let schema = r#"define
+attribute concept-link-text, value string;
+relation link @abstract @doc("x; y"),
+  relates source;
+relation concept-link sub link @doc("a, b"),
+  relates from as source;
+entity concept,
+  plays concept-link:from;
+"#;
+        assert!(defines_relation(schema, "concept-link"));
+        assert!(defines_relation(schema, "link"));
+        assert!(!defines_relation(schema, "concept"));
+        assert!(!defines_relation(schema, "concept-link-text"));
+        assert!(!defines_relation(schema, "concept-l"));
     }
 
     fn set(items: &[&str]) -> BTreeSet<String> {

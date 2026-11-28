@@ -47,6 +47,10 @@ define
     relates cited-resource as target @card(1) @doc("The external resource being cited."),
     owns link-text @card(0..1);
 
+  relation concept-supersession sub okf-link @doc("A deprecated concept's OKF superseded_by: the concept that replaces it."),
+    relates superseded-concept as source @card(1) @doc("The deprecated concept."),
+    relates replacing-concept as target @card(1) @doc("The concept that replaces it.");
+
   # ── Concrete operational types ──────────────────────────────
   # Several bundles may share a database; each is keyed on its declared name
   # (from bundle.json). bundle-path is machine-local provenance, not identity.
@@ -101,6 +105,8 @@ define
     plays hierarchy:child,
     plays okf-link:source,
     plays okf-link:target,
+    plays concept-supersession:superseded-concept,
+    plays concept-supersession:replacing-concept,
     plays citation:citing-concept;
 
   entity external-resource @doc("An external citation target addressed by absolute URL; the cited endpoint of a citation."),

@@ -824,6 +824,10 @@ fn print_sync_result(result: &SyncResult) {
     println!("  Concepts retired:  {}", result.concepts_retired);
     println!("  Links attempted:    {}", result.links_attempted);
     println!("  Citations attempted: {}", result.citations_attempted);
+    println!(
+        "  Supersessions attempted: {}",
+        result.supersessions_attempted
+    );
 }
 
 async fn cmd_sync(
