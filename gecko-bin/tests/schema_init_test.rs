@@ -1674,3 +1674,39 @@ async fn a_supersession_against_an_older_schema_fails_the_sync() {
         .expect_err("a supersession the schema can't hold fails the sync");
     assert!(err.to_string().contains("concept-supersession"), "{err}");
 }
+
+/// The shipped core schema without the `okf-license` attribute.
+const LICENSE_SCHEMA: [&str; 2] = [
+    "  attribute okf-license @doc(\"The license of a bundle's content as its root index declares it (OKF §8.1): an SPDX expression or a path, as written.\"), value string;\n",
+    "    owns okf-license @card(0..1),\n",
+];
+
+#[tokio::test]
+async fn a_license_against_an_older_schema_fails_the_sync() {
+    use gecko_engine::db::CORE_SCHEMA;
+
+    let test_db = TestDb::new("gecko_test_license_older_schema");
+    let mut db = test_db.router();
+    db.apply_schema(&without(CORE_SCHEMA, &LICENSE_SCHEMA))
+        .await
+        .expect("the older core schema");
+    db.apply_schema(MemGecko::new().schema())
+        .await
+        .expect("mem schema");
+
+    let okf = tempfile::TempDir::new().expect("temp dir");
+    write_okf(okf.path(), "a.md", "title: A");
+    std::fs::write(okf.path().join("index.md"), "---\ntitle: T\n---\n").expect("index");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("a bundle without a license syncs");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("and re-syncs: the license delete is guarded");
+
+    std::fs::write(okf.path().join("index.md"), "---\nlicense: MIT\n---\n").expect("index");
+    let err = sync_okf(&mut db, okf.path())
+        .await
+        .expect_err("a license the schema can't hold fails the sync");
+    assert!(err.to_string().contains("okf-license"), "{err}");
+}

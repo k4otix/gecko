@@ -61,6 +61,7 @@ define
     owns description @card(0..1),
     owns synced-at @card(0..1),
     owns okf-version @card(0..1),
+    owns okf-license @card(0..1),
     plays containment:container;
 
   attribute engine value string;           # execution engine for code-blocks
@@ -73,6 +74,7 @@ define
   attribute verified-by @doc("The actor that confirmed a concept in one verification event."), value string;
   attribute verified-at @doc("When one verification event confirmed a concept."), value datetime;
   attribute okf-version @doc("The OKF version a bundle's root index declares, as written."), value string;
+  attribute okf-license @doc("The license of a bundle's content as its root index declares it (OKF §8.1): an SPDX expression or a path, as written."), value string;
 
   relation verification @doc("One OKF verified event: an actor confirming a concept at an instant."),
     relates verified-concept @card(1) @doc("The concept the event confirms."),

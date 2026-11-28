@@ -1850,3 +1850,92 @@ async fn a_replacement_that_leaves_the_bundle_takes_its_edge() {
     assert_eq!(retired_at(&mut db, &referenced).await.len(), 1);
     assert_eq!(all_supersessions(&mut db).await, 0);
 }
+
+// -- Bundle metadata (OKF §8.1) --
+
+/// The bundle's values of `attr`, sorted.
+async fn bundle_values(db: &mut TypeDbRouter, attr: &str) -> Vec<String> {
+    let tx = db.begin_read().await.expect("Failed to begin read");
+    let rows: Vec<_> = tx
+        .query(format!("match $b isa bundle, has {attr} $v; select $v;"))
+        .await
+        .expect("bundle attribute query failed")
+        .into_rows()
+        .collect::<Vec<_>>()
+        .await;
+    let mut values: Vec<String> = rows
+        .into_iter()
+        .map(|r| {
+            r.expect("row")
+                .get("v")
+                .expect("v")
+                .expect("bound")
+                .try_get_string()
+                .expect("a string")
+                .to_string()
+        })
+        .collect();
+    values.sort();
+    values
+}
+
+#[tokio::test]
+async fn bundle_metadata_follows_the_root_index() {
+    let test_db = TestDb::new("gecko_test_sync_bundle_metadata");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "page.md", "title: Page");
+
+    fs::write(
+        dir.path().join("index.md"),
+        "---\ntitle: A\ndescription: D1.\nlicense: MIT\n---\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "title").await, ["A"]);
+    assert_eq!(bundle_values(&mut db, "description").await, ["D1."]);
+    assert_eq!(bundle_values(&mut db, "okf-license").await, ["MIT"]);
+
+    fs::write(
+        dir.path().join("index.md"),
+        "---\ntitle: B\ndescription: D2.\nlicense: Apache-2.0\n---\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "title").await, ["B"]);
+    assert_eq!(bundle_values(&mut db, "description").await, ["D2."]);
+    assert_eq!(bundle_values(&mut db, "okf-license").await, ["Apache-2.0"]);
+
+    fs::write(dir.path().join("index.md"), "# Files\n").unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert!(bundle_values(&mut db, "title").await.is_empty());
+    assert!(bundle_values(&mut db, "description").await.is_empty());
+    assert!(bundle_values(&mut db, "okf-license").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_edited_bundle_json_description_reaches_the_database() {
+    let test_db = TestDb::new("gecko_test_sync_bundle_json_description");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "page.md", "title: Page");
+    let manifest = |description: Option<&str>| {
+        let mut json = serde_json::json!({ "name": "manifest-bundle" });
+        if let Some(d) = description {
+            json["description"] = d.into();
+        }
+        fs::write(dir.path().join("bundle.json"), json.to_string()).unwrap();
+    };
+
+    manifest(Some("One."));
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "description").await, ["One."]);
+    manifest(Some("Two."));
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "description").await, ["Two."]);
+    manifest(None);
+    sync_dir(&mut db, dir.path()).await;
+    assert!(bundle_values(&mut db, "description").await.is_empty());
+}

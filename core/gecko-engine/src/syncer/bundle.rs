@@ -235,6 +235,7 @@ pub async fn sync_bundle(
     let has_verification = defines_attribute(&schema, "verified-by");
     let has_okf_version = defines_attribute(&schema, "okf-version");
     let has_supersession = defines_relation(&schema, "concept-supersession");
+    let has_okf_license = defines_attribute(&schema, "okf-license");
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
@@ -336,7 +337,7 @@ pub async fn sync_bundle(
     }
 
     // 4. Ensure the bundle entity and its metadata.
-    upsert_bundle(&tx, manifest, has_okf_version).await?;
+    upsert_bundle(&tx, manifest, has_okf_version, has_okf_license).await?;
 
     // 5. Garbage-collect orphans: retire those this bundle owns alone that a
     //    belief edge references (unless already retired), delete the rest it owns
@@ -473,13 +474,16 @@ async fn run_rows(
 }
 
 /// Ensures this sync's bundle entity exists (keyed on bundle-name), sets its
-/// provenance metadata once (path/description), and replaces its `okf-version` with
-/// the one the bundle declares. `has_okf_version` says whether the schema defines
-/// `okf-version`; without it the clear is skipped.
+/// `bundle-path` once (machine-local provenance), and replaces its `title`,
+/// `description`, `okf-version` and `okf-license` with the values the bundle declares
+/// now. `has_okf_version` and `has_okf_license` say whether the schema defines those
+/// attributes; without one, its delete is skipped, and a bundle that declares the
+/// value fails the sync on the insert.
 async fn upsert_bundle(
     tx: &Transaction,
     manifest: &OkfBundle,
     has_okf_version: bool,
+    has_okf_license: bool,
 ) -> Result<(), DbError> {
     run_rows(
         tx,
@@ -504,43 +508,54 @@ async fn upsert_bundle(
     )
     .await?;
 
-    if let Some(desc) = &manifest.bundle_description {
-        run_rows(
-            tx,
-            "given $name: string, $desc: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                   not { $b has description $existing; }; \
-             insert $b has description == $desc;",
-            &["name", "desc"],
-            vec![vec![str_entry(&manifest.bundle_name), str_entry(desc)]],
-        )
-        .await?;
+    for (attr, value, defined) in [
+        ("title", &manifest.bundle_title, true),
+        ("description", &manifest.bundle_description, true),
+        ("okf-version", &manifest.okf_version, has_okf_version),
+        ("okf-license", &manifest.bundle_license, has_okf_license),
+    ] {
+        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref(), defined).await?;
     }
+    Ok(())
+}
 
-    if has_okf_version {
+/// Replaces the bundle `name`'s `attr` with `value`: deletes the stored value when the
+/// schema defines `attr` (`defined`), then inserts `value` when there is one. `attr`
+/// is one of [`upsert_bundle`]'s fixed labels, never input.
+async fn replace_bundle_attr(
+    tx: &Transaction,
+    name: &str,
+    attr: &str,
+    value: Option<&str>,
+    defined: bool,
+) -> Result<(), DbError> {
+    if defined {
         run_rows(
             tx,
-            "given $name: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                   $b has okf-version $v; \
-             delete has $v of $b;",
+            &format!(
+                "given $name: string; \
+                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                       $b has {attr} $v; \
+                 delete has $v of $b;"
+            ),
             &["name"],
-            vec![vec![str_entry(&manifest.bundle_name)]],
+            vec![vec![str_entry(name)]],
         )
         .await?;
     }
-    if let Some(version) = &manifest.okf_version {
+    if let Some(value) = value {
         run_rows(
             tx,
-            "given $name: string, $v: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-             insert $b has okf-version == $v;",
+            &format!(
+                "given $name: string, $v: string; \
+                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                 insert $b has {attr} == $v;"
+            ),
             &["name", "v"],
-            vec![vec![str_entry(&manifest.bundle_name), str_entry(version)]],
+            vec![vec![str_entry(name), str_entry(value)]],
         )
         .await?;
     }
-
     Ok(())
 }
 
