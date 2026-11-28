@@ -318,6 +318,8 @@ pub fn to_okf(file: &SensorFile, bundle_name: &str) -> OkfBundle {
         bundle_path: bundle_name.to_string(),
         bundle_name: bundle_name.to_string(),
         bundle_description: None,
+        bundle_title: None,
+        bundle_license: None,
         concepts,
         links: Vec::new(),
         citations: Vec::new(),

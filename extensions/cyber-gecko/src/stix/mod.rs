@@ -599,6 +599,8 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
             bundle_path: "stix-sync".to_string(),
             bundle_name: "stix-sync".to_string(),
             bundle_description: None,
+            bundle_title: None,
+            bundle_license: None,
             concepts,
             links,
             citations: Vec::new(),

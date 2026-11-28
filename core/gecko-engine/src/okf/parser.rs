@@ -364,7 +364,7 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     // falling back to the directory name. This is metadata only — concept IDs are
     // NOT namespaced by it (IDs are plain bundle-relative paths and must not collide
     // across the bundles of one database).
-    let (bundle_name, bundle_description) = read_bundle_manifest(&bundle_root);
+    let (bundle_name, manifest_description) = read_bundle_manifest(&bundle_root);
 
     let mut concepts = Vec::new();
     let mut links = Vec::new();
@@ -372,7 +372,7 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     let mut hierarchy = Vec::new();
     let mut superseded = Vec::new();
     let mut warnings = Vec::new();
-    let okf_version = read_okf_version(&bundle_root, &mut warnings);
+    let root_index = read_root_index(&bundle_root, &mut warnings);
 
     // Collect and sort .md files for deterministic output
     let mut md_files: Vec<_> = walk_md_files(&bundle_root, &bundle_root, &mut warnings)?;
@@ -450,13 +450,15 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     Ok(OkfBundle {
         bundle_path: bundle_root.to_string_lossy().to_string(),
         bundle_name,
-        bundle_description,
+        bundle_description: root_index.description.or(manifest_description),
+        bundle_title: root_index.title,
+        bundle_license: root_index.license,
         concepts,
         links,
         citations,
         hierarchy,
         supersessions,
-        okf_version,
+        okf_version: root_index.okf_version,
         warnings,
     })
 }
@@ -506,90 +508,102 @@ fn read_bundle_manifest(bundle_root: &Path) -> (String, Option<String>) {
     }
 }
 
-/// Reads the `okf_version` the bundle-root `index.md` declares (OKF §8, §12), the
-/// only frontmatter key an index file may carry. The file is matched by name as
-/// [`is_reserved_file`] matches it, and a symlinked one is not read (OKF §3.2), with a
-/// warning. A missing file, frontmatter or key, or an empty or null value, gives `None`;
-/// a file that cannot be read, frontmatter that is not a YAML mapping, or a value that
-/// is neither a non-blank string nor a finite number gives `None` and a warning, never
-/// a failed parse.
-fn read_okf_version(bundle_root: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    let files = std::fs::read_dir(bundle_root)
-        .ok()?
+/// The bundle metadata the bundle-root `index.md`'s frontmatter declares (OKF §8.1).
+#[derive(Debug, Default, PartialEq)]
+struct RootIndex {
+    okf_version: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    license: Option<String>,
+}
+
+/// Reads the bundle metadata the bundle-root `index.md` declares (OKF §8.1, §12). The
+/// file is matched by name as [`is_reserved_file`] matches it, and a symlinked one is
+/// not read (OKF §3.2), with a warning. A missing file, frontmatter or key, or an empty
+/// or null value, is absent; a file that cannot be read or frontmatter that is not a
+/// YAML mapping records nothing, with a warning, never a failed parse. `okf_version`
+/// must be a non-blank string or a finite number; `title`, `description` and `license`
+/// must be scalars, and a blank one is absent. A value of the wrong shape is warned
+/// about and not recorded.
+fn read_root_index(bundle_root: &Path, warnings: &mut Vec<String>) -> RootIndex {
+    let Ok(entries) = std::fs::read_dir(bundle_root) else {
+        return RootIndex::default();
+    };
+    let files = entries
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()))
         .map(|e| e.path())
         .collect();
-    let index = pick_root_index(files)?;
+    let Some(index) = pick_root_index(files) else {
+        return RootIndex::default();
+    };
     let path = index.display();
+    let mut skip = |why: String| {
+        warnings.push(format!(
+            "Bundle index '{path}' {why}; its bundle metadata is not recorded"
+        ));
+        RootIndex::default()
+    };
     if index
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
     {
-        warnings.push(format!(
-            "Bundle index '{path}' is a symlink; its okf_version is not recorded"
-        ));
-        return None;
+        return skip("is a symlink".to_string());
     }
     let content = match std::fs::read_to_string(&index) {
         Ok(content) => content,
-        Err(e) => {
-            warnings.push(format!(
-                "Bundle index '{path}' could not be read ({e}); its okf_version is not recorded"
-            ));
-            return None;
-        }
+        Err(e) => return skip(format!("could not be read ({e})")),
     };
     let yaml = match split_frontmatter(&content) {
         Frontmatter::Block { yaml, .. } => yaml,
         Frontmatter::Unclosed => {
-            warnings.push(format!(
-                "Bundle index '{path}' opens frontmatter with '---' but never closes it; its \
-                 okf_version is not recorded"
-            ));
-            return None;
+            return skip("opens frontmatter with '---' but never closes it".to_string());
         }
         Frontmatter::NearMiss => {
-            warnings.push(format!(
-                "Bundle index '{path}' looks like it opens frontmatter, but frontmatter must \
-                 open with a first line that is exactly '---'; its okf_version is not recorded"
-            ));
-            return None;
+            return skip(
+                "looks like it opens frontmatter, but frontmatter must open with a first line \
+                 that is exactly '---'"
+                    .to_string(),
+            );
         }
-        Frontmatter::None => return None,
+        Frontmatter::None => return RootIndex::default(),
     };
-    let value = match serde_yaml::from_str::<serde_yaml::Value>(yaml) {
-        Ok(serde_yaml::Value::Mapping(mut m)) => {
-            m.remove("okf_version").filter(|v| !is_empty_value(v))?
-        }
-        Ok(serde_yaml::Value::Null) => return None,
-        Ok(_) => {
-            warnings.push(format!(
-                "Bundle index '{path}' has frontmatter that is not a mapping; its \
-                 okf_version is not recorded"
-            ));
-            return None;
-        }
-        Err(_) => {
-            warnings.push(format!(
-                "Bundle index '{path}' has frontmatter that is not valid YAML; its \
-                 okf_version is not recorded"
-            ));
-            return None;
-        }
+    let mut map = match serde_yaml::from_str::<serde_yaml::Value>(yaml) {
+        Ok(serde_yaml::Value::Mapping(m)) => m,
+        Ok(serde_yaml::Value::Null) => return RootIndex::default(),
+        Ok(_) => return skip("has frontmatter that is not a mapping".to_string()),
+        Err(_) => return skip("has frontmatter that is not valid YAML".to_string()),
     };
-    match &value {
-        serde_yaml::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        serde_yaml::Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => {
-            Some(yaml_as_written(&value))
-        }
-        _ => {
+    let mut take = |key: &str, valid: fn(&serde_yaml::Value) -> Option<String>| {
+        let value = map.remove(key).filter(|v| !is_empty_value(v))?;
+        let read = valid(&value);
+        if read.is_none() {
             warnings.push(format!(
-                "Bundle index '{path}' has an invalid 'okf_version' ({}); it is not recorded",
+                "Bundle index '{path}' has an invalid '{key}' ({}); it is not recorded",
                 yaml_as_written(&value)
             ));
-            None
         }
+        read
+    };
+    let okf_version = take("okf_version", |v| match v {
+        serde_yaml::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        serde_yaml::Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => {
+            Some(yaml_as_written(v))
+        }
+        _ => None,
+    });
+    let text = |v: &serde_yaml::Value| match v {
+        serde_yaml::Value::Sequence(_)
+        | serde_yaml::Value::Mapping(_)
+        | serde_yaml::Value::Tagged(_) => None,
+        other => Some(scalar_string(other.clone()).unwrap_or_default()),
+    };
+    let blank_is_absent = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    RootIndex {
+        okf_version,
+        title: blank_is_absent(take("title", text)),
+        description: blank_is_absent(take("description", text)),
+        license: blank_is_absent(take("license", text)),
     }
 }
 
@@ -640,7 +654,7 @@ fn has_non_finite(v: &serde_yaml::Value) -> bool {
 /// target is either outside the bundle root, which a consumer must not read, or inside
 /// it, where the walk reaches it at its own path if it is part of the bundle. A skipped
 /// `.md` or directory symlink gets a warning naming why; a link to an asset, and a
-/// root-level reserved name ([`read_okf_version`] reports that one), are skipped quietly.
+/// root-level reserved name ([`read_root_index`] reports that one), are skipped quietly.
 fn walk_md_files(
     dir: &Path,
     bundle_root: &Path,
@@ -2305,6 +2319,76 @@ Playbook body.
         parse_bundle(dir.path()).unwrap()
     }
 
+    /// Parses a one-concept bundle with an optional root `index.md` and `bundle.json`.
+    fn bundle_with(index: Option<&str>, manifest: Option<&str>) -> OkfBundle {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("page.md"), "---\ntype: guide\n---\n").unwrap();
+        if let Some(index) = index {
+            fs::write(dir.path().join("index.md"), index).unwrap();
+        }
+        if let Some(manifest) = manifest {
+            fs::write(dir.path().join("bundle.json"), manifest).unwrap();
+        }
+        parse_bundle(dir.path()).unwrap()
+    }
+
+    const MANIFEST: &str = r#"{ "name": "acme", "description": "From bundle.json." }"#;
+
+    #[test]
+    fn bundle_metadata_is_read_from_the_root_index() {
+        let b = bundle_with(
+            Some("---\ntitle: Acme\ndescription: Sales.\nlicense: CC-BY-4.0\n---\n"),
+            None,
+        );
+        assert_eq!(b.bundle_title.as_deref(), Some("Acme"));
+        assert_eq!(b.bundle_description.as_deref(), Some("Sales."));
+        assert_eq!(b.bundle_license.as_deref(), Some("CC-BY-4.0"));
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+
+        let b = bundle_with(Some("---\nlicense: /LICENSE.md\n---\n"), None);
+        assert_eq!(b.bundle_license.as_deref(), Some("/LICENSE.md"));
+    }
+
+    #[test]
+    fn the_index_description_wins_over_bundle_json() {
+        let b = bundle_with(
+            Some("---\ndescription: From the index.\n---\n"),
+            Some(MANIFEST),
+        );
+        assert_eq!(b.bundle_description.as_deref(), Some("From the index."));
+        assert_eq!(b.bundle_name, "acme");
+    }
+
+    #[test]
+    fn bundle_json_gives_the_fallback_description() {
+        for (index, warned) in [
+            (None, false),
+            (Some("---\ntitle: Acme\n---\n"), false),
+            (Some("---\ndescription: \"  \"\n---\n"), false),
+            (Some("---\ndescription: [a]\n---\n"), true),
+        ] {
+            let b = bundle_with(index, Some(MANIFEST));
+            assert_eq!(
+                b.bundle_description.as_deref(),
+                Some("From bundle.json."),
+                "{index:?}"
+            );
+            assert_eq!(b.warnings.len(), usize::from(warned), "{:?}", b.warnings);
+        }
+    }
+
+    #[test]
+    fn a_list_title_warns_and_is_not_recorded() {
+        let b = bundle_with(Some("---\ntitle: [a]\n---\n"), None);
+        assert_eq!(b.bundle_title, None);
+        assert_eq!(b.warnings.len(), 1, "{:?}", b.warnings);
+        assert!(
+            b.warnings[0].contains("index.md") && b.warnings[0].contains("'title'"),
+            "{:?}",
+            b.warnings
+        );
+    }
+
     #[test]
     fn okf_version_is_read_from_the_root_index() {
         for (line, version) in [
@@ -2523,13 +2607,21 @@ Playbook body.
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("meta.txt"),
-            "---\nokf_version: \"0.3\"\n---\n",
+            "---\nokf_version: \"0.3\"\ntitle: T\nlicense: MIT\n---\n",
         )
         .unwrap();
         std::os::unix::fs::symlink(dir.path().join("meta.txt"), dir.path().join("index.md"))
             .unwrap();
+        fs::write(
+            dir.path().join("bundle.json"),
+            r#"{ "description": "Manifest." }"#,
+        )
+        .unwrap();
         let bundle = parse_bundle(dir.path()).unwrap();
         assert_eq!(bundle.okf_version, None);
+        assert_eq!(bundle.bundle_title, None);
+        assert_eq!(bundle.bundle_license, None);
+        assert_eq!(bundle.bundle_description.as_deref(), Some("Manifest."));
         assert_eq!(bundle.warnings.len(), 1, "{:?}", bundle.warnings);
         assert!(
             bundle.warnings[0].contains("index.md"),
