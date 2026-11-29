@@ -15,13 +15,13 @@ path = "src/main.rs"
 # optional domain extension a packager can slim out at build time
 # (`--no-default-features`), independent of the runtime `gecko.toml` selection.
 default = ["cyber", "real-embedder"]
-cyber = ["dep:cyber-gecko"]
+cyber = ["gecko-runtime/cyber", "dep:cyber-gecko"]
 # Forwards to gecko-semantic-index's `real-embedder`: compiles the candle-backed
 # CandleEmbedder into the binary. DEFAULT-ON (P4) so `cargo build`/`cargo run`/
 # release ship a working embedder. `--no-default-features` drops BOTH `cyber` and
 # `real-embedder` → the candle-free, stub-only fast build. The `gecko model fetch`
 # subcommand is compiled REGARDLESS of this feature.
-real-embedder = ["gecko-semantic-index/real-embedder"]
+real-embedder = ["gecko-runtime/real-embedder", "gecko-semantic-index/real-embedder"]
 # Forwards to gecko-semantic-index's `integration-model` (implies `real-embedder`).
 # NON-default; the ONLY flag that compiles the Tier-3 real-model tests. Defined here
 # too so `cargo test --features integration-model` resolves at the workspace root
@@ -29,6 +29,7 @@ real-embedder = ["gecko-semantic-index/real-embedder"]
 integration-model = ["gecko-semantic-index/integration-model", "real-embedder"]
 
 [dependencies]
+gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate"] }
 gecko-engine = { path = "../core/gecko-engine" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
 mem-gecko = { path = "../core/mem-gecko" }               # substrate — not optional

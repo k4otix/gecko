@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   # Plan P5's one accepted tradeoff, enforced: a change to the pinned embedding
-  # model (model_id in gecko-bin/src/config.rs, or MODEL_REVISION in
+  # model (model_id in gecko-runtime/src/config.rs, or MODEL_REVISION in
   # model-integration.yml) is NOT validated by this per-push job (it never runs
   # the real model). It requires a manual Tier-3 run
   # (workflow_dispatch on model-integration.yml) BEFORE merge — this job fails
@@ -47,7 +47,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          CONFIG_DIFF="$(git diff -U10 "$BASE_SHA" "$HEAD_SHA" -- gecko-bin/src/config.rs || true)"
+          CONFIG_DIFF="$(git diff -U10 "$BASE_SHA" "$HEAD_SHA" -- gecko-runtime/src/config.rs || true)"
           WORKFLOW_DIFF="$(git diff "$BASE_SHA" "$HEAD_SHA" -- .github/workflows/model-integration.yml || true)"
 
           # Token-adjacency hits: direct references to model_id / default_model_id.

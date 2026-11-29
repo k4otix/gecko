@@ -6,7 +6,6 @@
 //! (cyber-gecko, mem-gecko), and dispatches to the appropriate handler.
 //! This is the only crate that depends on both gecko-engine AND extensions (design §2).
 
-mod config;
 mod doctor;
 mod orchestrator;
 
@@ -38,7 +37,11 @@ use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use crate::config::{GeckoConfig, TypedbMode, build_extensions, check_extension_schemas};
+use gecko_runtime::RuntimeError;
+use gecko_runtime::config::{
+    self, GeckoConfig, TypedbMode, build_extensions, check_extension_schemas,
+};
+use gecko_runtime::ops::apply_all_schemas;
 
 #[derive(Parser)]
 #[command(
@@ -247,10 +250,24 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.downcast_ref::<PlaybookFailed>().is_some() => ExitCode::FAILURE,
         Err(e) => {
-            error!("{:#}", e);
+            error!("{}", render_error(&e));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Renders an error chain as `outer: inner: ...`, the text `{:#}` prints, except
+/// that the chain stops at a [`RuntimeError`]: its `Display` is already the full
+/// message, so descending into its `source` would print the cause twice.
+fn render_error(err: &anyhow::Error) -> String {
+    let mut parts = Vec::new();
+    for link in err.chain() {
+        parts.push(link.to_string());
+        if link.is::<RuntimeError>() {
+            break;
+        }
+    }
+    parts.join(": ")
 }
 
 /// Resolves the target database: an explicit `--database` wins; otherwise the
@@ -727,52 +744,6 @@ async fn cmd_databases(config: DbConfig) -> Result<()> {
     Ok(())
 }
 
-/// Applies the core schema (embedded or a custom file) plus every extension
-/// schema, and runs each extension's init hook. Safe to re-run on every sync:
-/// unchanged types re-`define` idempotently, functions the database already holds
-/// are `redefine`d, and each extension's pending schema migrations bring changed
-/// type annotations forward first.
-async fn apply_all_schemas(
-    db: &mut TypeDbRouter,
-    extensions: &[Box<dyn GeckoExtension>],
-    custom_schema: Option<PathBuf>,
-) -> Result<()> {
-    // A custom core schema may still carry text a migration replaces, which the
-    // migration would then make `define` refuse, so only the embedded one migrates.
-    let (core_schema, core_migrations) = if let Some(path) = custom_schema {
-        let text = tokio::fs::read_to_string(&path)
-            .await
-            .with_context(|| format!("Failed to read schema file: {}", path.display()))?;
-        (text, &[][..])
-    } else {
-        (
-            gecko_engine::db::CORE_SCHEMA.to_string(),
-            gecko_engine::db::CORE_MIGRATIONS,
-        )
-    };
-
-    check_extension_schemas(&core_schema, extensions)?;
-
-    db.apply_schema_with_migrations(&core_schema, core_migrations)
-        .await
-        .context("Failed to apply core schema")?;
-    info!("Core schema applied");
-
-    for ext in extensions {
-        let schema = ext.schema();
-        if !schema.trim().is_empty() {
-            db.apply_schema_with_migrations(schema, ext.schema_migrations())
-                .await
-                .with_context(|| format!("Failed to apply {} schema", ext.name()))?;
-            info!(extension = ext.name(), "Extension schema applied");
-        }
-
-        ext.on_init()
-            .map_err(|e| anyhow::anyhow!("Extension {} init failed: {}", ext.name(), e))?;
-    }
-    Ok(())
-}
-
 /// Initialize TypeDB with core schema + extension schemas.
 async fn cmd_schema_init(
     config: DbConfig,
@@ -781,7 +752,7 @@ async fn cmd_schema_init(
 ) -> Result<()> {
     let database = config.database.clone();
     let mut db = TypeDbRouter::new(config);
-    apply_all_schemas(&mut db, extensions, custom_schema).await?;
+    apply_all_schemas(&mut db, extensions, custom_schema.as_deref()).await?;
     println!(
         "✓ Schema initialized in '{}' (core + {} extensions)",
         database,
@@ -1465,10 +1436,26 @@ async fn cmd_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BadExt;
-
     use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
     use serde_json::json;
+
+    #[test]
+    fn render_error_prints_a_runtime_error_cause_once() {
+        use gecko_engine::db::router::DbError;
+        let runtime = RuntimeError::schema(
+            "Failed to apply core schema",
+            DbError::Schema("bad define".into()),
+        );
+        let err = anyhow::Error::new(runtime).context("Failed to ensure database schema");
+        assert_eq!(
+            render_error(&err),
+            "Failed to ensure database schema: Failed to apply core schema: \
+             TypeDB schema error: bad define"
+        );
+        // Anything else renders exactly as `{:#}` does.
+        let plain = anyhow::Error::new(DbError::Query("boom".into())).context("Failed to sync");
+        assert_eq!(render_error(&plain), format!("{plain:#}"));
+    }
 
     #[test]
     fn stored_timeout_reads_none_or_one_value_in_range() {
@@ -1541,24 +1528,6 @@ mod tests {
         );
         let err = parse_run_args(&raw).unwrap_err().to_string();
         assert!(err.contains("1048576"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn apply_all_schemas_refuses_before_touching_the_database() {
-        // Port 1 is unreachable: any database contact would surface a connection error.
-        let mut db = TypeDbRouter::new(DbConfig {
-            address: "127.0.0.1:1".to_string(),
-            ..DbConfig::default()
-        });
-        let exts: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension(), Box::new(BadExt)];
-        let err = apply_all_schemas(&mut db, &exts, None).await.unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<mem_gecko::RegistryError>(),
-                Some(mem_gecko::RegistryError::ModifiesBase { .. })
-            ),
-            "expected a registry refusal, got {err:#}"
-        );
     }
 
     #[cfg(feature = "cyber")]

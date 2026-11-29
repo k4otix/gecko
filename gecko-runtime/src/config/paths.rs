@@ -1,4 +1,4 @@
-//! Runtime-asset path resolution — extracted from `config.rs`.
+//! Runtime-asset path resolution for the `config` module.
 //!
 //! GECKO ships three artifacts with three lifecycles: the `gecko` binary (build
 //! tree), the TypeDB server (its own process), and the ~1.3GB embedding model (a
@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use crate::error::RuntimeError;
 
 use super::{GeckoConfig, SemanticIndexConfig};
 
@@ -35,7 +35,7 @@ fn resolve_cache_dir(
     cfg_cache: Option<&str>,
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<PathBuf, RuntimeError> {
     if let Some(v) = non_empty(env_override) {
         return Ok(PathBuf::from(v));
     }
@@ -48,10 +48,11 @@ fn resolve_cache_dir(
     if let Some(v) = non_empty(home) {
         return Ok(PathBuf::from(v).join(".cache").join("gecko"));
     }
-    anyhow::bail!(
+    Err(RuntimeError::config_message(
+        Some("cache_dir"),
         "cannot resolve GECKO cache dir: set GECKO_CACHE_DIR, or `cache_dir` in \
-         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set"
-    )
+         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set",
+    ))
 }
 
 /// Resolves the GECKO cache root and ensures it exists and is writable.
@@ -59,15 +60,15 @@ fn resolve_cache_dir(
 /// Precedence: `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` >
 /// `XDG_CACHE_HOME/gecko` > `~/.cache/gecko`. All runtime assets (models, index,
 /// and a downloaded TypeDB) live under the returned directory.
-pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf> {
+pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let dir = cache_root(cfg)?;
     std::fs::create_dir_all(&dir)
-        .with_context(|| format!("cache dir not creatable: {}", dir.display()))?;
+        .map_err(|e| RuntimeError::io(&format!("cache dir not creatable: {}", dir.display()), e))?;
     Ok(dir)
 }
 
 /// Resolves the cache root by the [`cache_dir`] precedence without creating it.
-fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf> {
+fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let env_override = std::env::var("GECKO_CACHE_DIR").ok();
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -82,7 +83,6 @@ fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf> {
 /// Derives the model directory under a resolved cache root, honoring an explicit
 /// `model_path` override. Pure (no I/O); [`model_path`] wraps it with cache-root
 /// resolution.
-#[cfg_attr(not(test), allow(dead_code))] // consumed by model fetch/load + doctor
 fn derive_model_path(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
     if let Some(explicit) = non_empty(sic.model_path.as_deref()) {
         return PathBuf::from(explicit);
@@ -94,8 +94,7 @@ fn derive_model_path(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
 /// `cache_dir/models/<model_id>/` unless `[semantic_index] model_path` is set,
 /// which overrides (air-gapped / pre-provisioned dirs). Load-bearing rule #1:
 /// this path is always OUTSIDE the build tree.
-#[cfg_attr(not(test), allow(dead_code))] // consumed by model fetch/load + doctor
-pub fn model_path(cfg: &GeckoConfig) -> Result<PathBuf> {
+pub fn model_path(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     // The explicit override needs no cache root.
     if let Some(explicit) = non_empty(cfg.semantic_index.model_path.as_deref()) {
         return Ok(PathBuf::from(explicit));
@@ -115,31 +114,35 @@ fn derive_index_dir(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
 /// Resolves the directory that holds one index file per database, creating
 /// nothing. Refuses a config that still sets `[semantic_index] path`, and a `dir`
 /// that exists but is not a directory.
-pub fn index_dir(cfg: &GeckoConfig) -> Result<PathBuf> {
+pub fn index_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let sic = &cfg.semantic_index;
     if sic.path.is_some() {
-        anyhow::bail!(
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.path"),
             "`[semantic_index] path` is no longer read: the index is one file per database. \
              Set `[semantic_index] dir` to a directory instead, or remove `path` to use the \
-             cache directory."
-        );
+             cache directory.",
+        ));
     }
     let dir = match non_empty(sic.dir.as_deref()) {
         Some(explicit) => PathBuf::from(explicit),
         None => derive_index_dir(&cache_root(cfg)?, sic),
     };
     if dir.exists() && !dir.is_dir() {
-        anyhow::bail!(
-            "`[semantic_index] dir` is {}, which is not a directory; point `dir` at a directory",
-            dir.display()
-        );
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.dir"),
+            format!(
+                "`[semantic_index] dir` is {}, which is not a directory; point `dir` at a directory",
+                dir.display()
+            ),
+        ));
     }
     Ok(dir)
 }
 
 /// Resolves `database`'s index file, `<index dir>/<encoded name>.hnsw`, creating
 /// nothing.
-pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf> {
+pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeError> {
     Ok(index_dir(cfg)?.join(format!("{}.hnsw", encode_database_name(database)?)))
 }
 
@@ -152,9 +155,12 @@ const MAX_INDEX_STEM: usize = 200;
 /// escapes the index directory. A stem over [`MAX_INDEX_STEM`] bytes keeps its first
 /// part and ends in `~` plus a SHA-256 prefix of the full name (`~` never appears in
 /// an uncut stem). An empty name is refused.
-fn encode_database_name(name: &str) -> Result<String> {
+fn encode_database_name(name: &str) -> Result<String, RuntimeError> {
     if name.is_empty() {
-        anyhow::bail!("cannot name an index file for an empty database name");
+        return Err(RuntimeError::InvalidInput {
+            field: "database".to_string(),
+            message: "cannot name an index file for an empty database name".to_string(),
+        });
     }
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {

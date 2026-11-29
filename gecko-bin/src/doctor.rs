@@ -27,8 +27,8 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_semantic_index::fetch;
 
 use crate::Cli;
-use crate::config::{self, GeckoConfig, TypedbMode};
 use crate::orchestrator::PINNED_TYPEDB;
+use gecko_runtime::config::{self, GeckoConfig, TypedbMode};
 
 /// The precondition checks `gecko doctor` can run — also the accepted
 /// `--check <name>` values. clap renders each variant kebab-cased for the CLI
@@ -506,7 +506,7 @@ fn render(checks: &[CheckResult], json: bool, quiet: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SemanticIndexConfig;
+    use gecko_runtime::config::SemanticIndexConfig;
 
     #[test]
     fn version_status_equal_is_ok() {

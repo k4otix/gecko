@@ -1688,6 +1688,7 @@ dependencies = [
  "futures-util",
  "gecko-engine",
  "gecko-extension-api",
+ "gecko-runtime",
  "gecko-semantic-index",
  "libc",
  "mem-gecko",
@@ -1745,6 +1746,30 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "ulid",
+]
+
+[[package]]
+name = "gecko-runtime"
+version = "0.1.0"
+dependencies = [
+ "cyber-gecko",
+ "flate2",
+ "gecko-engine",
+ "gecko-extension-api",
+ "gecko-semantic-index",
+ "libc",
+ "mem-gecko",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "ureq",
+ "zip",
 ]
 
 [[package]]
