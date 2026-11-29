@@ -1,39 +1,55 @@
 //! Sandbox execution pool.
 //!
-//! Holds the single WebAssembly executor (QuickJS guest), lazily initialized on
-//! first use to avoid paying the WASM compilation cost until a program actually
-//! runs. Execution is WASM-only, so there is no cross-engine dispatch — MCP/API/
+//! Holds the single WebAssembly executor (QuickJS guest), initialized on first use
+//! to avoid paying the WASM compilation cost until a program actually runs.
+//! Execution is WASM-only, so there is no cross-engine dispatch — MCP/API/
 //! DB/TypeQL are scope-gated host capabilities, not separate engines.
 
-use std::sync::OnceLock;
-
+use tokio::sync::OnceCell;
 use tracing::info;
 use uuid::Uuid;
 
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use super::wasm_executor::{SandboxRun, WasmExecutor};
 
-/// Pool wrapping the lazily-initialized [`WasmExecutor`].
+/// Builds the executor; blocking work (an engine build and a module compile).
+type ExecutorInit = fn() -> Result<WasmExecutor, String>;
+
+/// Pool wrapping the [`WasmExecutor`], built on the first run. Concurrent first
+/// runs wait on one build, which runs on the blocking pool; a failed build is not
+/// kept, so the next run tries again.
 pub struct SandboxPool {
-    wasm: OnceLock<Result<WasmExecutor, String>>,
+    wasm: OnceCell<WasmExecutor>,
+    init: ExecutorInit,
 }
 
 impl SandboxPool {
     pub fn new() -> Self {
+        Self::with_init(|| WasmExecutor::new().map_err(|e| e.to_string()))
+    }
+
+    /// A pool whose executor `init` builds.
+    fn with_init(init: ExecutorInit) -> Self {
         Self {
-            wasm: OnceLock::new(),
+            wasm: OnceCell::new(),
+            init,
         }
     }
 
-    /// Returns the WasmExecutor, initializing (and compiling the module) on first call.
-    fn wasm_executor(&self) -> Result<&WasmExecutor, String> {
+    /// Returns the WasmExecutor, building it (and compiling the module) off the
+    /// async thread on the first successful call.
+    async fn wasm_executor(&self) -> Result<&WasmExecutor, String> {
+        let init = self.init;
         self.wasm
-            .get_or_init(|| {
+            .get_or_try_init(|| async move {
                 info!("Initializing WebAssembly sandbox engine");
-                WasmExecutor::new().map_err(|e| format!("Failed to initialize Wasm engine: {e}"))
+                match tokio::task::spawn_blocking(init).await {
+                    Ok(built) => built,
+                    Err(e) => Err(e.to_string()),
+                }
             })
-            .as_ref()
-            .map_err(std::clone::Clone::clone)
+            .await
+            .map_err(|e| format!("Failed to initialize Wasm engine: {e}"))
     }
 
     /// Execute a program in the WASM sandbox. The run's scopes are enforced by the
@@ -45,7 +61,7 @@ impl SandboxPool {
         host_imports: &HostImports,
         extension_callback: Option<ExtensionCallback>,
     ) -> ExecutionResult {
-        match self.wasm_executor() {
+        match self.wasm_executor().await {
             Ok(wasm) => {
                 wasm.evaluate(run, handle_id, host_imports, extension_callback)
                     .await
@@ -58,5 +74,84 @@ impl SandboxPool {
 impl Default for SandboxPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn run(code: &str) -> SandboxRun<'_> {
+        SandboxRun {
+            code,
+            scopes: &[],
+            timeout_ms: None,
+            args: None,
+        }
+    }
+
+    static FLAKY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Fails its first build, then builds the real executor.
+    fn flaky_init() -> Result<WasmExecutor, String> {
+        if FLAKY_CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("transient".to_string())
+        } else {
+            WasmExecutor::new().map_err(|e| e.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_a_setup_failure_and_is_retried() {
+        let pool = SandboxPool::with_init(flaky_init);
+        let first = pool
+            .execute(
+                run("({ result: 1 })"),
+                Uuid::new_v4(),
+                &HostImports::default(),
+                None,
+            )
+            .await;
+        assert!(!first.success());
+        assert_eq!(first.failure_kind(), Some(FailureKind::Setup));
+        assert_eq!(
+            first.error(),
+            Some("Failed to initialize Wasm engine: transient")
+        );
+
+        let second = pool
+            .execute(
+                run("({ result: 1 })"),
+                Uuid::new_v4(),
+                &HostImports::default(),
+                None,
+            )
+            .await;
+        assert!(second.success(), "{:?}", second.error());
+        assert_eq!(FLAKY_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    static COUNTED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted_init() -> Result<WasmExecutor, String> {
+        COUNTED_CALLS.fetch_add(1, Ordering::SeqCst);
+        WasmExecutor::new().map_err(|e| e.to_string())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_runs_build_the_executor_once() {
+        let pool = std::sync::Arc::new(SandboxPool::with_init(counted_init));
+        let runs: Vec<_> = (0..8)
+            .map(|_| {
+                let pool = std::sync::Arc::clone(&pool);
+                tokio::spawn(async move { pool.wasm_executor().await.map(|_| ()) })
+            })
+            .collect();
+        for r in runs {
+            r.await.unwrap().unwrap();
+        }
+        assert_eq!(COUNTED_CALLS.load(Ordering::SeqCst), 1);
     }
 }
