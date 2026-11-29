@@ -19,10 +19,40 @@ use crate::ops::{blocking, storage_error};
 /// The embedder and the name of its kind (`"stub"` or `"candle"`).
 pub(crate) type BuiltEmbedder = (Arc<dyn Embedder>, &'static str);
 
-/// A database's open index and the file it persists to.
+/// A database's open index, the file it persists to, and whether a run has
+/// reconciled it with the graph.
 pub(crate) struct OpenIndex {
     pub(crate) path: PathBuf,
     pub(crate) index: Arc<HnswIndex>,
+    reconciled: OnceCell<()>,
+}
+
+impl OpenIndex {
+    fn new(path: PathBuf, index: HnswIndex) -> Self {
+        OpenIndex {
+            path,
+            index: Arc::new(index),
+            reconciled: OnceCell::new(),
+        }
+    }
+
+    /// Runs `reconcile` unless a run already reconciled this handle. Concurrent
+    /// first runs wait on one reconciliation, so none embeds an item twice; a failed
+    /// one is not kept, so the next run tries again.
+    ///
+    /// Once is enough within this runtime: every belief a run writes reaches the
+    /// handle through the writer's post-commit index hooks. What one handle does not
+    /// see (a write from another process, a best-effort index update that failed)
+    /// is reconciled when the handle is next opened: after an eviction
+    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)) or in a new
+    /// runtime.
+    pub(crate) async fn reconcile_once<F, Fut>(&self, reconcile: F) -> Result<(), RuntimeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), RuntimeError>>,
+    {
+        self.reconciled.get_or_try_init(reconcile).await.map(|_| ())
+    }
 }
 
 /// One database's place in the index cache: empty until its first open
@@ -35,7 +65,8 @@ type IndexSlot = Arc<OnceCell<Arc<OpenIndex>>>;
 /// One handle per database serves every concurrent run on it: the index guards
 /// its state and its snapshot writes with one lock, so sharing a handle keeps
 /// every write in the one snapshot it persists. The index stays a rebuildable
-/// accelerator (invariant 8): each run still reconciles it with the graph.
+/// accelerator (invariant 8): each opened handle is reconciled with the graph
+/// before it serves a recall.
 #[derive(Default)]
 pub(crate) struct RunResources {
     /// The sandbox, whose executor compiles the guest once on the first run.
@@ -93,10 +124,7 @@ impl RunResources {
         let open = blocking("index-open", move || {
             let path = config::index_file(&cfg, &name)?;
             let index = HnswIndex::open(&path, &model_id, dim).map_err(storage_error)?;
-            Ok::<_, RuntimeError>(OpenIndex {
-                path,
-                index: Arc::new(index),
-            })
+            Ok::<_, RuntimeError>(OpenIndex::new(path, index))
         })
         .await??;
         #[cfg(test)]
@@ -396,10 +424,10 @@ mod tests {
         let slot = res.slot("d");
         assert!(!res.evict_index("d"), "nothing had opened yet");
         let path = dir.path().join("d.hnsw");
-        let stale = Arc::new(OpenIndex {
-            path: path.clone(),
-            index: Arc::new(HnswIndex::open(&path, embedder.model_id(), 4).unwrap()),
-        });
+        let stale = Arc::new(OpenIndex::new(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
         slot.set(Arc::clone(&stale))
             .ok()
             .expect("the open completes");

@@ -53,6 +53,11 @@ pub(crate) struct RuntimeInner {
     /// Assembled on first use, so a command that needs no extension never fails on
     /// the `[extensions]` selection.
     pub(crate) extensions: OnceLock<Extensions>,
+    /// The belief-edge registry the extensions' schemas declare, validated on the
+    /// first run.
+    belief_edges: OnceLock<mem_gecko::BeliefEdgeRegistry>,
+    #[cfg(test)]
+    pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
     /// What playbook runs share, each part built on first use.
     pub(crate) resources: ops::resources::RunResources,
 }
@@ -65,6 +70,21 @@ impl RuntimeInner {
         }
         let built: Extensions = config::build_extensions(&self.cfg)?.into();
         Ok(Arc::clone(self.extensions.get_or_init(|| built)))
+    }
+
+    /// The belief-edge registry of the activated extensions, validated against the
+    /// core schema on the first call; both are fixed for the runtime's life. A
+    /// refused declaration is not kept, so every run reports it.
+    pub(crate) fn belief_edges(&self) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {
+        if let Some(edges) = self.belief_edges.get() {
+            return Ok(edges.clone());
+        }
+        #[cfg(test)]
+        self.edge_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let edges =
+            config::check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &self.extensions()?)?;
+        Ok(self.belief_edges.get_or_init(|| edges).clone())
     }
 
     /// A router onto `database` over this runtime's shared connection, which
@@ -118,6 +138,9 @@ impl GeckoRuntime {
                 address,
                 connection,
                 extensions: OnceLock::new(),
+                belief_edges: OnceLock::new(),
+                #[cfg(test)]
+                edge_checks: Default::default(),
                 resources: ops::resources::RunResources::default(),
             }),
             observer: Arc::new(NoopObserver),

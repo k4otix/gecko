@@ -1748,6 +1748,7 @@ dependencies = [
 name = "gecko-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "cyber-gecko",
  "flate2",

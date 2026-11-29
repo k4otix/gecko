@@ -143,9 +143,11 @@ pub(crate) async fn apply_all_schemas(
 /// - **Disabled** ⇒ `MemWriter::without_index` (recall falls back to the non-vector
 ///   path; no drag).
 /// - **Enabled** ⇒ `database`'s own `HnswIndex` and the configured `Embedder`, both
-///   shared by every run on `inner`, reconciled with the graph before serving
-///   recalls, recording retrieval provenance per config. The `SemanticIndex` trait
-///   is the swap seam: a future `typedb-native` backend drops in here.
+///   shared by every run on `inner`, recording retrieval provenance per config. The
+///   index is reconciled with the graph before it serves a recall, once per opened
+///   handle (see [`OpenIndex::reconcile_once`](resources::OpenIndex::reconcile_once)).
+///   The `SemanticIndex` trait is the swap seam: a future `typedb-native` backend
+///   drops in here.
 pub(crate) async fn build_epistemic_writer(
     store: Arc<dyn GraphStore>,
     inner: &RuntimeInner,
@@ -182,16 +184,20 @@ pub(crate) async fn build_epistemic_writer(
     // Bring the accelerator in step with the graph (the source of truth) before
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
-    let reconciled = writer.reconcile_index().await.map_err(storage_error)?;
-    info!(
-        path = %index_path.display(),
-        embedder = embedder_kind,
-        dim,
-        record_provenance = sic.record_provenance(),
-        added = reconciled.added,
-        removed = reconciled.removed,
-        "Semantic index enabled (hnsw); reconciled with the graph"
-    );
+    open.reconcile_once(|| async {
+        let reconciled = writer.reconcile_index().await.map_err(storage_error)?;
+        info!(
+            path = %index_path.display(),
+            embedder = embedder_kind,
+            dim,
+            record_provenance = sic.record_provenance(),
+            added = reconciled.added,
+            removed = reconciled.removed,
+            "Semantic index enabled (hnsw); reconciled with the graph"
+        );
+        Ok(())
+    })
+    .await?;
     Ok(Arc::new(writer))
 }
 
@@ -217,7 +223,7 @@ pub(crate) async fn build_host_bridge(
     extensions: Arc<[Box<dyn GeckoExtension>]>,
 ) -> Result<ExtensionCallback, RuntimeError> {
     // A bad extension declaration fails the run before anything executes.
-    let edges = check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &extensions)?;
+    let edges = inner.belief_edges()?;
     let mem_writer = build_epistemic_writer(store.clone(), inner, edges, database).await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
@@ -368,6 +374,137 @@ mod tests {
                 .starts_with("Failed to apply core schema: TypeDB connection error"),
             "{err}"
         );
+    }
+
+    /// A graph holding one asserted belief, counting its reads; each read waits a
+    /// moment so concurrent runs overlap, and `fail` makes every read fail.
+    #[derive(Default)]
+    struct OneBeliefGraph {
+        reads: std::sync::atomic::AtomicUsize,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl gecko_extension_api::GraphReader for OneBeliefGraph {
+        async fn read(
+            &self,
+            query: &str,
+            _vars: &[String],
+            _row: &[gecko_extension_api::GraphValue],
+        ) -> Result<Vec<serde_json::Value>, gecko_extension_api::EpistemicError> {
+            use std::sync::atomic::Ordering;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(gecko_extension_api::EpistemicError::Storage(
+                    "graph down".into(),
+                ));
+            }
+            Ok(if query.contains("isa belief") {
+                vec![serde_json::json!({
+                    "id": "mem/bel/1", "text": "a claim", "owner": "u", "vis": "private",
+                })]
+            } else {
+                Vec::new()
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GraphStore for OneBeliefGraph {
+        async fn write(
+            &self,
+            _ops: &[GraphWrite],
+        ) -> Result<(), gecko_extension_api::EpistemicError> {
+            Ok(())
+        }
+    }
+
+    /// A runtime with the semantic index on, its files under `dir`.
+    fn indexed_runtime(dir: &Path) -> crate::GeckoRuntime {
+        let mut cfg = crate::GeckoConfig::default();
+        cfg.semantic_index.enabled = true;
+        cfg.semantic_index.dir = Some(dir.display().to_string());
+        crate::tests::runtime_at("127.0.0.1:1", cfg)
+    }
+
+    /// The index is reconciled with the graph once per opened handle: concurrent
+    /// first runs share one reconciliation, later runs on the warm handle read no
+    /// graph, a failed reconciliation is retried by the next run, and a reopened
+    /// handle reconciles again.
+    #[tokio::test]
+    async fn the_index_is_reconciled_once_per_opened_handle() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let inner = &rt.inner;
+        let graph = Arc::new(OneBeliefGraph::default());
+        let writer = || {
+            build_epistemic_writer(
+                graph.clone(),
+                inner,
+                mem_gecko::BeliefEdgeRegistry::default(),
+                "d",
+            )
+        };
+
+        // Two reads per reconciliation: beliefs, then episodes.
+        graph.fail.store(true, Ordering::SeqCst);
+        assert!(writer().await.is_err(), "the graph read fails");
+        let failed_reads = graph.reads.load(Ordering::SeqCst);
+        assert!(failed_reads >= 1);
+        graph.fail.store(false, Ordering::SeqCst);
+
+        let (a, b) = tokio::join!(writer(), writer());
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst) - failed_reads,
+            2,
+            "the retried reconciliation ran once for both runs"
+        );
+        let open = inner.resources.cached_index("d").expect("cached");
+        assert_eq!(
+            open.index.ids().map(|ids| ids.len()),
+            Some(1),
+            "embedded once"
+        );
+
+        writer().await.unwrap();
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst) - failed_reads,
+            2,
+            "a warm run reads no graph"
+        );
+
+        assert!(rt.evict_index("d"));
+        writer().await.unwrap();
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst) - failed_reads,
+            4,
+            "a reopened handle reconciles again"
+        );
+    }
+
+    /// The belief-edge registry is validated once per runtime; a refused one is
+    /// not kept, so each run reports it.
+    #[test]
+    fn the_belief_edge_registry_is_validated_once_per_runtime() {
+        use std::sync::atomic::Ordering;
+        let rt = crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default());
+        rt.inner.belief_edges().unwrap();
+        rt.inner.belief_edges().unwrap();
+        assert_eq!(rt.inner.edge_checks.load(Ordering::SeqCst), 1);
+
+        let bad = crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default());
+        let exts: crate::Extensions =
+            vec![mem_gecko::extension(), Box::new(BadExt) as Box<_>].into();
+        assert!(bad.inner.extensions.set(exts).is_ok());
+        for _ in 0..2 {
+            let err = bad.inner.belief_edges().unwrap_err();
+            assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
+        }
+        assert_eq!(bad.inner.edge_checks.load(Ordering::SeqCst), 2);
     }
 
     /// Regression test: the detect bridge needs cyber-gecko's declared belief edges.

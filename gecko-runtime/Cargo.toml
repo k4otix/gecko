@@ -46,4 +46,5 @@ zip = { version = "9", default-features = false, features = ["deflate"], optiona
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 tempfile = "3.27.0"
