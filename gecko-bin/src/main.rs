@@ -20,7 +20,9 @@ use gecko_engine::db::router::TlsMode;
 
 use gecko_runtime::config::GeckoConfig;
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
-use gecko_runtime::{ConnectionOpts, GeckoRuntime, RuntimeError};
+use gecko_runtime::{
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RuntimeError,
+};
 
 use render::CliObserver;
 
@@ -62,6 +64,11 @@ struct Cli {
     /// Path to the runtime extension-selection config
     #[arg(long, default_value = "gecko.toml", global = true)]
     config: PathBuf,
+
+    /// Print the result as one JSON document on stdout instead of text. A failure
+    /// prints `{"error": {...}}` on stdout and exits 1.
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -133,6 +140,11 @@ enum Commands {
     Query {
         /// The TypeQL query string
         query_str: String,
+
+        /// The most rows or documents to return. Without it the text output prints
+        /// every item and `--json` returns at most 1,000.
+        #[arg(long)]
+        limit: Option<usize>,
     },
 
     /// Show synced bundles and concept counts
@@ -167,10 +179,6 @@ enum Commands {
     /// precondition (a `✗`) fails — warnings do not fail it. Runs even with a
     /// broken/absent gecko.toml (that is reported as the `config` failure).
     Doctor {
-        /// Emit the results as JSON (for machine consumption).
-        #[arg(long)]
-        json: bool,
-
         /// Suppress all output; only the exit code is meaningful (used by setup.sh).
         #[arg(long)]
         quiet: bool,
@@ -236,6 +244,7 @@ async fn main() -> ExitCode {
     // chatter back.
     let default_filter = match &cli.command {
         Commands::Doctor { quiet: true, .. } => "error",
+        _ if cli.json => "warn",
         _ => "info",
     };
     tracing_subscriber::fmt()
@@ -248,7 +257,7 @@ async fn main() -> ExitCode {
     // `gecko doctor` owns its own exit code (FAILURE iff a hard precondition fails)
     // and must run even with a broken/absent gecko.toml — so it short-circuits
     // BEFORE run()'s strict config load + extension assembly.
-    if let Commands::Doctor { json, quiet, check } = &cli.command {
+    if let Commands::Doctor { quiet, check } = &cli.command {
         let report = doctor::run(&DoctorOpts {
             config_path: cli.config.clone(),
             address_override: cli.address.clone(),
@@ -258,7 +267,7 @@ async fn main() -> ExitCode {
             only: check.map(DoctorCheck::from),
         })
         .await;
-        render_doctor(&report, *json, *quiet);
+        render_doctor(&report, cli.json, *quiet);
         return if report.ok {
             ExitCode::SUCCESS
         } else {
@@ -266,10 +275,15 @@ async fn main() -> ExitCode {
         };
     }
 
+    let json = cli.json;
     match run(cli).await {
         Ok(code) => code,
         Err(err) => {
-            error!("{err}");
+            if json {
+                render::json_error(&err);
+            } else {
+                error!("{err}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -283,10 +297,7 @@ fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) {
         return;
     }
     if json {
-        match serde_json::to_string_pretty(report) {
-            Ok(s) => println!("{s}"),
-            Err(e) => eprintln!("failed to serialize doctor results: {e}"),
-        }
+        render::json(report);
         return;
     }
     let width = report
@@ -350,7 +361,11 @@ async fn run(cli: Cli) -> Result<ExitCode, RuntimeError> {
     // loaded (no warning about the file it is about to write) and touches no server.
     if let Commands::Init = &cli.command {
         let outcome = gecko_runtime::init_config(&cli.config).await?;
-        render::init(&outcome);
+        if cli.json {
+            render::json(&outcome);
+        } else {
+            render::init(&outcome);
+        }
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -362,25 +377,54 @@ async fn run(cli: Cli) -> Result<ExitCode, RuntimeError> {
     runtime_command(&cli, cfg).await
 }
 
-/// Runs a command through the runtime, which reports progress to a [`CliObserver`]
-/// as it happens; the final summary is rendered here.
+/// Runs a command through the runtime. Text mode reports progress to a
+/// [`CliObserver`] as it happens and renders the final summary here; `--json` runs
+/// silently and prints the outcome as one JSON document.
 async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, RuntimeError> {
-    let rt = GeckoRuntime::new(cfg, connection_opts(cli)).with_observer(Arc::new(CliObserver));
+    let observer: Arc<dyn Observer> = if cli.json {
+        Arc::new(NoopObserver)
+    } else {
+        Arc::new(CliObserver)
+    };
+    let rt = GeckoRuntime::new(cfg, connection_opts(cli)).with_observer(observer);
+    let json = cli.json;
     match &cli.command {
-        Commands::Up => render::up(&rt.up().await?),
-        Commands::Down => render::down(&rt.down().await?),
+        Commands::Up => {
+            let report = rt.up().await?;
+            if json {
+                render::json(&report);
+            } else {
+                render::up(&report);
+            }
+        }
+        Commands::Down => {
+            let report = rt.down().await?;
+            if json {
+                render::json(&report);
+            } else {
+                render::down(&report);
+            }
+        }
         Commands::SchemaInit { bundle, schema } => {
             let derived = match bundle {
                 Some(path) => Some(gecko_runtime::bundle_name(path).await?),
                 None => None,
             };
             let db = rt.database(resolve_db(&cli.database, derived.as_deref()));
-            render::schema_init(&db.schema_init(schema.as_deref()).await?);
+            let outcome = db.schema_init(schema.as_deref()).await?;
+            if json {
+                render::json(&outcome);
+            } else {
+                render::schema_init(&outcome);
+            }
         }
         Commands::Sync { bundle_path } => {
             let prepared = rt.prepare_okf_sync(bundle_path).await?;
             let database = resolve_db(&cli.database, Some(prepared.bundle_name()));
-            rt.database(database).sync_prepared(prepared).await?;
+            let outcome = rt.database(database).sync_prepared(prepared).await?;
+            if json {
+                render::json(&outcome);
+            }
         }
         #[cfg(feature = "cyber")]
         Commands::SyncStix {
@@ -390,9 +434,13 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
             let derived = bundle_name
                 .as_deref()
                 .unwrap_or(gecko_runtime::STIX_DEFAULT_BUNDLE_NAME);
-            rt.database(resolve_db(&cli.database, Some(derived)))
+            let outcome = rt
+                .database(resolve_db(&cli.database, Some(derived)))
                 .sync_stix(bundle_path, bundle_name.as_deref())
                 .await?;
+            if json {
+                render::json(&outcome);
+            }
         }
         #[cfg(feature = "cyber")]
         Commands::SyncSensors { file, bundle_name } => {
@@ -405,23 +453,45 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                               bundle"
                         .to_string(),
                 })?;
-            rt.database(database)
+            let outcome = rt
+                .database(database)
                 .sync_sensors(file, bundle_name.as_deref())
                 .await?;
+            if json {
+                render::json(&outcome);
+            }
         }
-        Commands::Query { query_str } => {
-            rt.database(resolve_db(&cli.database, None))
-                .query_stream(query_str, None, |item| {
-                    render::query_item(&item);
-                    Ok(())
-                })
-                .await?;
+        Commands::Query { query_str, limit } => {
+            let db = rt.database(resolve_db(&cli.database, None));
+            if json {
+                let opts = QueryOpts { limit: *limit };
+                render::json(&db.query(query_str, opts).await?);
+            } else {
+                let summary = db
+                    .query_stream(query_str, *limit, |item| {
+                        render::query_item(&item);
+                        Ok(())
+                    })
+                    .await?;
+                if summary.truncated {
+                    eprintln!(
+                        "warning: the query has more results; printed the first {}",
+                        summary.count
+                    );
+                }
+            }
         }
-        Commands::Status => render::status(
-            &rt.database(resolve_db(&cli.database, None))
+        Commands::Status => {
+            let outcome = rt
+                .database(resolve_db(&cli.database, None))
                 .status()
-                .await?,
-        ),
+                .await?;
+            if json {
+                render::json(&outcome);
+            } else {
+                render::status(&outcome);
+            }
+        }
         Commands::Run { concept_id, args } => {
             let args = args
                 .as_deref()
@@ -431,18 +501,39 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 .database(resolve_db(&cli.database, None))
                 .run_playbook(concept_id, args.as_ref())
                 .await?;
-            render::run(&outcome);
+            if json {
+                render::json(&outcome);
+            } else {
+                render::run(&outcome);
+            }
             if !outcome.execution.success {
                 return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Drop { database } => {
-            rt.drop_database(database).await?;
+            let outcome = rt.drop_database(database).await?;
+            if json {
+                render::json(&outcome);
+            }
         }
-        Commands::Databases => render::databases(&rt.databases().await?),
+        Commands::Databases => {
+            let outcome = rt.databases().await?;
+            if json {
+                render::json(&outcome);
+            } else {
+                render::databases(&outcome);
+            }
+        }
         Commands::Model {
             command: ModelCommands::Fetch { model, path },
-        } => render::model_fetch(&rt.model_fetch(model.as_deref(), path.as_deref()).await?),
+        } => {
+            let outcome = rt.model_fetch(model.as_deref(), path.as_deref()).await?;
+            if json {
+                render::json(&outcome);
+            } else {
+                render::model_fetch(&outcome);
+            }
+        }
         Commands::Init | Commands::Doctor { .. } => {
             unreachable!("dispatched before the runtime commands")
         }

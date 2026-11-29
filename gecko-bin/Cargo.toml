@@ -31,8 +31,6 @@ integration-model = ["gecko-semantic-index/integration-model", "real-embedder"]
 [dependencies]
 gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate"] }
 gecko-engine = { path = "../core/gecko-engine" }
-gecko-extension-api = { path = "../core/gecko-extension-api" }
-mem-gecko = { path = "../core/mem-gecko" }               # substrate — not optional
 gecko-semantic-index = { path = "../core/gecko-semantic-index" }  # A5 accelerator (rip-out surface)
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
@@ -42,16 +40,16 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+gecko-extension-api = { path = "../core/gecko-extension-api" }
+mem-gecko = { path = "../core/mem-gecko" }
+serde_yaml.workspace = true
+tempfile = "3.27.0"
+uuid = { workspace = true, features = ["v4"] }
+proptest.workspace = true
 toml = { workspace = true }
 sha2 = { workspace = true }
 chrono = { workspace = true }
 futures-util = "0.3.32"
 typedb-driver.workspace = true
-uuid = { workspace = true, features = ["v4"] }
-proptest.workspace = true
-
-[dev-dependencies]
-serde_yaml.workspace = true
-tempfile = "3.27.0"
-uuid = { workspace = true, features = ["v4"] }
-proptest.workspace = true

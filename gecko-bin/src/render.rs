@@ -3,8 +3,8 @@
 use gecko_engine::syncer::bundle::SyncResult;
 use gecko_runtime::{
     BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
-    ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeEvent, SchemaInitOutcome,
-    StatusOutcome, UpReport, UpStatus,
+    ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeError, RuntimeEvent,
+    SchemaInitOutcome, StatusOutcome, UpReport, UpStatus,
 };
 use serde_json::Value as Json;
 
@@ -115,6 +115,19 @@ fn print_sync_result(result: &SyncResult) {
         "  Supersessions attempted: {}",
         result.supersessions_attempted
     );
+}
+
+/// Prints `value` as the one JSON document `--json` promises on stdout.
+pub fn json<T: serde::Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(e) => eprintln!("failed to serialize the result as JSON: {e}"),
+    }
+}
+
+/// Prints a failure as `{ "error": <envelope> }` on stdout.
+pub fn json_error(err: &RuntimeError) {
+    json(&serde_json::json!({ "error": err.to_envelope() }));
 }
 
 pub fn init(outcome: &InitOutcome) {
