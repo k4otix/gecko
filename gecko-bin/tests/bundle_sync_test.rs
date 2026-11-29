@@ -1809,9 +1809,17 @@ async fn a_concept_that_is_no_longer_deprecated_loses_its_edge() {
     sync_dir(&mut db, dir.path()).await;
     assert_eq!(supersessions(&mut db, "old", "new").await, 1);
 
-    write_concept_with(dir.path(), "old.md", "status: stable");
+    write_concept_with(
+        dir.path(),
+        "old.md",
+        "status: stable\nsuperseded_by: /new.md",
+    );
     sync_dir(&mut db, dir.path()).await;
     assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
 }
 
 /// Regression: GC and retirement remove every relation a concept plays through

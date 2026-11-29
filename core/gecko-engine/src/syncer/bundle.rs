@@ -229,8 +229,9 @@ pub async fn sync_bundle(
         return Err(DbError::InvalidTimeout { concept_id, value });
     }
     // One schema read serves the retirement step and the OKF guards: a library
-    // caller may sync against a schema that predates `verification` and `okf-version`,
-    // and a delete naming an undefined type fails to parse.
+    // caller may sync against a schema that predates `verification`, `okf-version`,
+    // `concept-supersession` or `okf-license`, and a delete naming an undefined type
+    // fails to parse.
     let schema = db.database_schema().await?;
     let has_verification = defines_attribute(&schema, "verified-by");
     let has_okf_version = defines_attribute(&schema, "okf-version");

@@ -236,6 +236,7 @@ pub struct OkfBundle {
     /// metadata, then each skipped symlink in walk order, then each Markdown file
     /// that is not a concept and each unreadable concept value, in file order, then each
     /// `superseded_by` that gives no edge, in concept order. A concept's value stays in
-    /// its `metadata-json` as written; an unreadable `okf_version` is not recorded.
+    /// its `metadata-json` as written; an unreadable root-index value (`okf_version`,
+    /// `title`, `description` or `license`) is not recorded.
     pub warnings: Vec<String>,
 }
