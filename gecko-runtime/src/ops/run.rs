@@ -34,8 +34,8 @@ pub struct ExecutionFailure {
 /// It serializes as `success`, `output`, `duration_ms` and, for a failure,
 /// `failure`; deserializing refuses a value whose `success` disagrees with its
 /// `failure`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(into = "ExecutionOutcomeRecord", try_from = "ExecutionOutcomeRecord")]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "ExecutionOutcomeRecord")]
 pub struct ExecutionOutcome {
     pub output: Json,
     pub duration_ms: u64,
@@ -72,24 +72,35 @@ impl ExecutionOutcome {
     }
 }
 
-/// The serialized form of an [`ExecutionOutcome`].
-#[derive(Serialize, Deserialize)]
+/// The deserialized form of an [`ExecutionOutcome`].
+#[derive(Deserialize)]
 struct ExecutionOutcomeRecord {
     success: bool,
     output: Json,
     duration_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     failure: Option<ExecutionFailure>,
 }
 
-impl From<ExecutionOutcome> for ExecutionOutcomeRecord {
-    fn from(outcome: ExecutionOutcome) -> Self {
-        ExecutionOutcomeRecord {
-            success: outcome.success(),
-            output: outcome.output,
-            duration_ms: outcome.duration_ms,
-            failure: outcome.failure,
+/// The serialized form of an [`ExecutionOutcome`], borrowing its fields.
+#[derive(Serialize)]
+struct ExecutionOutcomeView<'a> {
+    success: bool,
+    output: &'a Json,
+    duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'a ExecutionFailure>,
+}
+
+impl Serialize for ExecutionOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ExecutionOutcomeView {
+            success: self.success(),
+            output: &self.output,
+            duration_ms: self.duration_ms,
+            failure: self.failure.as_ref(),
         }
+        .serialize(serializer)
     }
 }
 
@@ -148,21 +159,51 @@ pub fn parse_run_args(raw: &str) -> Result<Map<String, Json>, RuntimeError> {
             r#"--args must be a JSON object, such as '{"logic_id": "detections/x"}'"#.to_string(),
         ));
     };
-    let serialized = serialized_args_len(&map)?;
-    if serialized > MAX_RUN_ARGS_LEN {
-        return Err(too_long(serialized));
+    if args_over_limit(&map)? {
+        return Err(invalid(format!(
+            "--args serializes to more than {MAX_RUN_ARGS_LEN} bytes; the limit is {MAX_RUN_ARGS_LEN}"
+        )));
     }
     Ok(map)
 }
 
-/// The length of `args` serialized for the guest.
-fn serialized_args_len(args: &Map<String, Json>) -> Result<usize, RuntimeError> {
-    serde_json::to_string(args)
-        .map(|s| s.len())
-        .map_err(|e| RuntimeError::Internal {
+/// A writer that counts the bytes written and refuses the write that takes the
+/// count past `limit`.
+struct LimitedCounter {
+    limit: usize,
+    len: usize,
+}
+
+impl std::io::Write for LimitedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len += buf.len();
+        if self.len > self.limit {
+            return Err(std::io::Error::other("over the limit"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether `args` serialize for the guest to more than [`MAX_RUN_ARGS_LEN`] bytes,
+/// found without building the serialization and stopping at the first byte past
+/// the limit.
+fn args_over_limit(args: &Map<String, Json>) -> Result<bool, RuntimeError> {
+    let mut counter = LimitedCounter {
+        limit: MAX_RUN_ARGS_LEN,
+        len: 0,
+    };
+    match serde_json::to_writer(&mut counter, args) {
+        Ok(()) => Ok(false),
+        Err(e) if e.is_io() && counter.len > counter.limit => Ok(true),
+        Err(e) => Err(RuntimeError::Internal {
             message: e.to_string(),
             source: Some(Box::new(e)),
-        })
+        }),
+    }
 }
 
 /// Turns the sandbox's result into an [`ExecutionOutcome`].
@@ -382,6 +423,11 @@ impl Database {
     /// that serialize to more than [`MAX_RUN_ARGS_LEN`] bytes are refused as
     /// [`RuntimeError::InvalidInput`] before anything runs.
     ///
+    /// The host bridge drives graph work from the sandbox's blocking call with
+    /// `block_in_place`, so the call must run on a multi-thread Tokio runtime
+    /// (`#[tokio::main]`, or `#[tokio::test(flavor = "multi_thread")]`); any other
+    /// flavour is refused as [`RuntimeError::Internal`] before anything runs.
+    ///
     /// One connection serves the whole run: the playbook fetch, the pipeline, and
     /// (through a graph handle onto the same driver) the host bridge.
     pub async fn run_playbook(
@@ -389,16 +435,26 @@ impl Database {
         concept_id: &str,
         args: Option<&Map<String, Json>>,
     ) -> Result<RunOutcome, RuntimeError> {
-        if let Some(args) = args {
-            let len = serialized_args_len(args)?;
-            if len > MAX_RUN_ARGS_LEN {
-                return Err(RuntimeError::InvalidInput {
-                    field: "args".to_string(),
-                    message: format!(
-                        "args serialize to {len} bytes; the limit is {MAX_RUN_ARGS_LEN}"
-                    ),
-                });
-            }
+        if let Some(args) = args
+            && args_over_limit(args)?
+        {
+            return Err(RuntimeError::InvalidInput {
+                field: "args".to_string(),
+                message: format!(
+                    "args serialize to more than {MAX_RUN_ARGS_LEN} bytes; the limit is \
+                     {MAX_RUN_ARGS_LEN}"
+                ),
+            });
+        }
+        let flavor = tokio::runtime::Handle::current().runtime_flavor();
+        if flavor != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err(RuntimeError::Internal {
+                message: format!(
+                    "run_playbook needs a multi-thread Tokio runtime, not {flavor:?}: the \
+                     sandbox's host bridge blocks its worker thread on graph writes"
+                ),
+                source: None,
+            });
         }
         let extensions = self.inner.extensions()?;
         self.observer.event(RuntimeEvent::ExecutingPlaybook {
@@ -760,7 +816,58 @@ mod tests {
         assert!(!failed.success());
     }
 
+    /// `block_in_place` panics on a current-thread runtime, so the call is refused
+    /// there before any connection or event; `#[tokio::test]` is current-thread.
     #[tokio::test]
+    async fn run_playbook_refuses_a_current_thread_runtime() {
+        let recording = Arc::new(RecordingObserver::default());
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
+            .database("d")
+            .with_observer(recording.clone());
+        let err = db.run_playbook("playbooks/p", None).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::Internal { .. }), "{err}");
+        assert!(err.to_string().contains("multi-thread"), "{err}");
+        assert!(recording.events().is_empty());
+    }
+
+    #[test]
+    fn args_over_limit_stops_counting_past_the_limit() {
+        let small: Map<String, Json> = serde_json::from_str(r#"{"a":1}"#).unwrap();
+        assert!(!args_over_limit(&small).unwrap());
+        let mut big = Map::new();
+        big.insert("blob".into(), json!("x".repeat(MAX_RUN_ARGS_LEN)));
+        assert!(args_over_limit(&big).unwrap());
+    }
+
+    /// The borrowed serialization pins the wire shape: field order, `failure`
+    /// omitted on success.
+    #[test]
+    fn execution_outcome_serializes_borrowed_with_a_pinned_wire_format() {
+        let ok = ExecutionOutcome::succeeded(json!({"r": 1}), 7);
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            r#"{"success":true,"output":{"r":1},"duration_ms":7}"#
+        );
+        let failed = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Timeout,
+                message: "t".into(),
+            },
+            Json::Null,
+            9,
+        );
+        let text = serde_json::to_string(&failed).unwrap();
+        assert!(
+            text.starts_with(r#"{"success":false,"output":null,"duration_ms":9,"failure":{"#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ExecutionOutcome>(&text).unwrap(),
+            failed
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn run_playbook_announces_the_run_then_reports_the_schema_read_failure() {
         let recording = Arc::new(RecordingObserver::default());
         let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
@@ -792,7 +899,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn run_playbook_refuses_a_bad_extension_selection_before_announcing_the_run() {
         let bad = GeckoConfig {
             extensions: crate::config::ExtSel {
