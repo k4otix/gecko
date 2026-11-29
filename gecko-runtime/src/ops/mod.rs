@@ -10,16 +10,17 @@ use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
 use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
 use gecko_extension_api::{
-    Embedder, EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SemanticIndex,
+    EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SemanticIndex,
 };
-use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use tracing::info;
 
-use crate::config::{self, GeckoConfig, check_extension_schemas};
+use crate::RuntimeInner;
+use crate::config::check_extension_schemas;
 use crate::error::RuntimeError;
 
 pub mod lifecycle;
 pub mod query;
+pub(crate) mod resources;
 pub mod run;
 pub mod status;
 pub mod sync;
@@ -141,16 +142,17 @@ pub(crate) async fn apply_all_schemas(
 ///
 /// - **Disabled** ⇒ `MemWriter::without_index` (recall falls back to the non-vector
 ///   path; no drag).
-/// - **Enabled** ⇒ `database`'s own `HnswIndex` file and the configured `Embedder`,
-///   reconciled with the graph before serving recalls, recording retrieval
-///   provenance per config. The `SemanticIndex` trait is the swap seam: a future
-///   `typedb-native` backend drops in here.
+/// - **Enabled** ⇒ `database`'s own `HnswIndex` and the configured `Embedder`, both
+///   shared by every run on `inner`, reconciled with the graph before serving
+///   recalls, recording retrieval provenance per config. The `SemanticIndex` trait
+///   is the swap seam: a future `typedb-native` backend drops in here.
 pub(crate) async fn build_epistemic_writer(
     store: Arc<dyn GraphStore>,
-    cfg: &GeckoConfig,
+    inner: &RuntimeInner,
     edges: mem_gecko::BeliefEdgeRegistry,
     database: &str,
 ) -> Result<Arc<mem_gecko::MemWriter>, RuntimeError> {
+    let cfg = &inner.cfg;
     let sic = &cfg.semantic_index;
     if !sic.enabled {
         return Ok(Arc::new(
@@ -168,61 +170,10 @@ pub(crate) async fn build_epistemic_writer(
         ));
     }
 
-    // `"stub"` is the deterministic hash embedder (always compiled); `"candle"` is
-    // the real `CandleEmbedder`, which exists only in a `real-embedder` build. Any
-    // other value is an error rather than a silent fallback.
-    let (embedder, embedder_kind): (Arc<dyn Embedder>, &str) = if sic.embedder == "stub" {
-        (Arc::new(StubEmbedder::new(384)), "stub")
-    } else if sic.embedder == "candle" {
-        #[cfg(feature = "real-embedder")]
-        {
-            // The model is a runtime asset resolved to a path; it loads lazily on
-            // the first embed, never here.
-            let model_dir = {
-                let cfg = cfg.clone();
-                blocking("model path", move || config::model_path(&cfg)).await??
-            };
-            let candle = gecko_semantic_index::CandleEmbedder::new(
-                sic.model_id.clone(),
-                model_dir,
-                sic.auto_fetch,
-                sic.model_source.clone(),
-            );
-            (Arc::new(candle), "candle")
-        }
-        #[cfg(not(feature = "real-embedder"))]
-        {
-            return Err(RuntimeError::config_message(
-                Some("semantic_index.embedder"),
-                "semantic_index.embedder 'candle' selects the real embedder, which is not \
-                 compiled into this binary (build with `--features real-embedder`); only \
-                 'stub' is available in this build",
-            ));
-        }
-    } else {
-        return Err(RuntimeError::config_message(
-            Some("semantic_index.embedder"),
-            format!(
-                "unknown semantic_index.embedder '{}': expected 'stub' or 'candle'",
-                sic.embedder
-            ),
-        ));
-    };
+    let (embedder, embedder_kind) = inner.resources.embedder(cfg).await?;
     let dim = embedder.dim();
-
-    // Resolving this database's index file and replaying its snapshot are file I/O
-    // plus an ANN build: off the async thread.
-    let (index_path, index) = {
-        let (cfg, database) = (cfg.clone(), database.to_string());
-        let model_id = embedder.model_id().to_string();
-        blocking("index-open", move || {
-            let path = config::index_file(&cfg, &database)?;
-            let index = HnswIndex::open(&path, &model_id, dim).map_err(storage_error)?;
-            Ok::<_, RuntimeError>((path, index))
-        })
-        .await??
-    };
-    let index: Arc<dyn SemanticIndex> = Arc::new(index);
+    let (index_path, index) = inner.resources.index(cfg, database, &embedder).await?;
+    let index: Arc<dyn SemanticIndex> = index;
 
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index))
         .with_retrieval_provenance(sic.record_provenance())
@@ -244,7 +195,7 @@ pub(crate) async fn build_epistemic_writer(
 }
 
 /// A storage error whose message is the epistemic error's own.
-fn storage_error(err: gecko_extension_api::EpistemicError) -> RuntimeError {
+pub(crate) fn storage_error(err: gecko_extension_api::EpistemicError) -> RuntimeError {
     RuntimeError::Storage {
         message: err.to_string(),
         source: Some(Box::new(err)),
@@ -259,14 +210,14 @@ fn storage_error(err: gecko_extension_api::EpistemicError) -> RuntimeError {
 /// imports are reachable from the sandbox.
 pub(crate) async fn build_host_bridge(
     run_ctx: &RunContext,
-    cfg: &GeckoConfig,
+    inner: &RuntimeInner,
     store: Arc<RouterGraphStore>,
     database: &str,
     extensions: Arc<[Box<dyn GeckoExtension>]>,
 ) -> Result<ExtensionCallback, RuntimeError> {
     // A bad extension declaration fails the run before anything executes.
     let edges = check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &extensions)?;
-    let mem_writer = build_epistemic_writer(store.clone(), cfg, edges, database).await?;
+    let mem_writer = build_epistemic_writer(store.clone(), inner, edges, database).await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
     // the same object (shared per-run scratch). See docs/refactor/KNOWN-LIMITATIONS.md.

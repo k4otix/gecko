@@ -9,8 +9,6 @@ use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::pipeline::{self, PipelineError, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
-use gecko_engine::sandbox::wasm_pool::SandboxPool;
-use gecko_engine::state::registry::StateRegistry;
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
@@ -364,12 +362,13 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        let ext_cb = build_host_bridge(&run_ctx, &self.inner.cfg, store, &self.name, extensions)
+        let ext_cb = build_host_bridge(&run_ctx, &self.inner, store, &self.name, extensions)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
 
-        // The pipeline owns the state-handle lifecycle (RAII), the sandbox pool and
-        // the execution record. The playbook's stored timeout bounds the run.
+        // The pipeline owns the state-handle lifecycle (RAII) and the execution
+        // record; the sandbox pool and state registry are the runtime's, shared by
+        // every run. The playbook's stored timeout bounds the run.
         let run = PlaybookRun {
             concept_id,
             program: &playbook.code_block,
@@ -380,8 +379,8 @@ impl Database {
         let result = pipeline::execute_playbook(
             &run,
             &mut db,
-            &StateRegistry::new(),
-            &SandboxPool::new(),
+            &self.inner.resources.state,
+            &self.inner.resources.sandbox,
             &HostImports::default(),
             Some(ext_cb),
         )

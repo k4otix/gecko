@@ -52,6 +52,8 @@ pub(crate) struct RuntimeInner {
     /// Assembled on first use, so a command that needs no extension never fails on
     /// the `[extensions]` selection.
     pub(crate) extensions: OnceLock<Extensions>,
+    /// What playbook runs share, each part built on first use.
+    pub(crate) resources: ops::resources::RunResources,
 }
 
 impl RuntimeInner {
@@ -111,6 +113,7 @@ impl GeckoRuntime {
                 conn,
                 address,
                 extensions: OnceLock::new(),
+                resources: ops::resources::RunResources::default(),
             }),
             observer: Arc::new(NoopObserver),
         }
@@ -269,12 +272,16 @@ pub(crate) mod tests {
             "model_fetch",
             rt.model_fetch(Some("BAAI/bge@<revision>"), None).await,
         );
+        assert!(rt.inner.extensions.get().is_none());
+        assert!(rt.inner.resources.is_untouched(), "no run resource built");
 
         let mut compose = bad();
         compose.typedb.mode = crate::config::TypedbMode::Compose;
         let rt = runtime_at("127.0.0.1:1", compose);
         assert_no_extension_error("up", rt.up().await);
         assert_no_extension_error("down", rt.down().await);
+        assert!(rt.inner.extensions.get().is_none());
+        assert!(rt.inner.resources.is_untouched(), "no run resource built");
     }
 
     #[test]

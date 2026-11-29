@@ -357,17 +357,18 @@ impl GeckoRuntime {
     }
 
     /// Deletes `database` (a no-op when it does not exist; the reserved `gecko`
-    /// database is refused), then removes its index file when the semantic index is
-    /// enabled. Index cleanup is best-effort: a failure is a warning, not an error.
+    /// database is refused) and forgets this runtime's handle onto its index, then
+    /// removes its index file when the semantic index is enabled. Index cleanup is
+    /// best-effort: a failure is a warning, not an error.
     pub async fn drop_database(&self, database: &str) -> Result<DropOutcome, RuntimeError> {
         let inner = &self.inner;
-        inner
-            .router(database)
-            .delete_database(database)
-            .await
-            .map_err(|e| {
-                inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
-            })?;
+        let deleted = inner.router(database).delete_database(database).await;
+        // A database recreated under this name must not see the old index handle.
+        // A failed delete may still have removed the database, so evict either way.
+        inner.resources.evict_index(database);
+        deleted.map_err(|e| {
+            inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
+        })?;
         self.observer.event(RuntimeEvent::DatabaseDropped {
             database: database.to_string(),
         });
