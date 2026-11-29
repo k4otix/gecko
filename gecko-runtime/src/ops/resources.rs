@@ -35,9 +35,22 @@ pub(crate) struct RunResources {
     /// Host-side state; each run allocates its own handle, released when it ends.
     pub(crate) state: StateRegistry,
     embedder: OnceCell<BuiltEmbedder>,
-    indexes: Mutex<HashMap<String, OpenIndex>>,
+    indexes: Mutex<IndexCache>,
     #[cfg(test)]
     pub(crate) index_opens: std::sync::atomic::AtomicUsize,
+}
+
+/// The open index handles, by database name.
+///
+/// It keeps one in-memory index for every database a run has touched until
+/// `drop_database` evicts it, with no other bound: a network-facing host serving
+/// many databases must bound or evict it itself.
+#[derive(Default)]
+struct IndexCache {
+    open: HashMap<String, OpenIndex>,
+    /// How many times each name has been evicted. A handle opened before an
+    /// eviction is never cached after it.
+    generations: HashMap<String, u64>,
 }
 
 impl RunResources {
@@ -58,9 +71,13 @@ impl RunResources {
         database: &str,
         embedder: &Arc<dyn Embedder>,
     ) -> Result<OpenIndex, RuntimeError> {
-        if let Some(open) = self.cached_index(database) {
-            return Ok(open);
-        }
+        let generation = {
+            let cache = self.cache();
+            if let Some((path, index)) = cache.open.get(database) {
+                return Ok((path.clone(), Arc::clone(index)));
+            }
+            cache.generations.get(database).copied().unwrap_or(0)
+        };
         // Resolving the index file and replaying its snapshot are file I/O plus an
         // ANN build: off the async thread.
         let opened = {
@@ -76,39 +93,47 @@ impl RunResources {
         #[cfg(test)]
         self.index_opens
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // A concurrent first run may have opened it too; the first one cached wins,
-        // so every run shares one handle.
-        let mut indexes = self.indexes.lock().unwrap_or_else(|e| e.into_inner());
-        let (path, index) = indexes.entry(database.to_string()).or_insert(opened);
-        Ok((path.clone(), Arc::clone(index)))
+        Ok(self.cache_opened(database, generation, opened))
+    }
+
+    /// Caches `opened`, which was opened at eviction `generation` of `database`,
+    /// and returns the handle runs share. A concurrent first run may have opened
+    /// it too, and the first one cached wins; a handle opened before an eviction
+    /// is returned to its run but not cached.
+    fn cache_opened(&self, database: &str, generation: u64, opened: OpenIndex) -> OpenIndex {
+        let mut cache = self.cache();
+        if cache.generations.get(database).copied().unwrap_or(0) != generation {
+            return opened;
+        }
+        let (path, index) = cache.open.entry(database.to_string()).or_insert(opened);
+        (path.clone(), Arc::clone(index))
     }
 
     /// The cached handle onto `database`'s index, if one is open.
+    #[cfg(test)]
     pub(crate) fn cached_index(&self, database: &str) -> Option<OpenIndex> {
-        self.indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.cache()
+            .open
             .get(database)
             .map(|(path, index)| (path.clone(), Arc::clone(index)))
     }
 
-    /// Forgets `database`'s index handle, so the next run opens its file afresh.
+    /// Forgets `database`'s index handle, so the next run opens its file afresh,
+    /// and keeps a handle opened before now from being cached.
     pub(crate) fn evict_index(&self, database: &str) {
-        self.indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(database);
+        let mut cache = self.cache();
+        cache.open.remove(database);
+        *cache.generations.entry(database.to_string()).or_insert(0) += 1;
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, IndexCache> {
+        self.indexes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether anything a run needs has been built.
     #[cfg(test)]
     pub(crate) fn is_untouched(&self) -> bool {
-        self.embedder.get().is_none()
-            && self
-                .indexes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
+        self.embedder.get().is_none() && self.cache().open.is_empty()
     }
 }
 
@@ -293,6 +318,41 @@ mod tests {
             &a.inner.resources.state,
             &b.inner.resources.state
         ));
+    }
+
+    /// A handle opened before an eviction serves its own run but is not cached, so
+    /// a database recreated after `drop_database` opens its file afresh.
+    #[tokio::test]
+    async fn a_handle_opened_before_an_eviction_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let open = || {
+            let path = dir.path().join("x.hnsw");
+            let index = Arc::new(HnswIndex::open(&path, "m@1", 4).unwrap());
+            (path, index)
+        };
+
+        // The run read generation 0, then the database was dropped mid-open.
+        res.evict_index("d");
+        let stale = open();
+        let (_, served) = res.cache_opened("d", 0, stale.clone());
+        assert!(Arc::ptr_eq(&served, &stale.1), "the run keeps its handle");
+        assert!(
+            res.cached_index("d").is_none(),
+            "the stale handle is not cached"
+        );
+
+        // A run that opened after the eviction caches its handle.
+        let fresh = open();
+        let (_, cached) = res.cache_opened("d", 1, fresh.clone());
+        assert!(Arc::ptr_eq(&cached, &fresh.1));
+        let (_, again) = res.cached_index("d").expect("cached");
+        assert!(Arc::ptr_eq(&again, &fresh.1));
+
+        // A first open that races another keeps the one cached first.
+        let (_, raced) = res.cache_opened("d", 1, open());
+        assert!(Arc::ptr_eq(&raced, &fresh.1));
     }
 
     #[tokio::test]
