@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::RuntimeError;
 use crate::observer::{BundleKind, Observer, RuntimeEvent};
 use crate::ops::lifecycle::parse_error;
+#[cfg(feature = "cyber")]
+use crate::ops::sync_bundle_applied;
 use crate::ops::{blocking, sync_manifest};
 use crate::{Database, Extensions, GeckoRuntime, RuntimeInner};
 
@@ -211,6 +213,15 @@ impl Database {
         bundle_name: Option<&str>,
     ) -> Result<SyncStixOutcome, RuntimeError> {
         let extensions = self.inner.extensions()?;
+        require_cyber(&extensions)?;
+        if let Some(name) = bundle_name
+            && name.trim().is_empty()
+        {
+            return Err(RuntimeError::InvalidInput {
+                field: "bundle_name".to_string(),
+                message: "--bundle-name must not be empty".to_string(),
+            });
+        }
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Stix,
             path: bundle_path.to_path_buf(),
@@ -218,8 +229,11 @@ impl Database {
         let bundle_json = tokio::fs::read_to_string(bundle_path)
             .await
             .map_err(|e| read_error("Failed to read STIX JSON", bundle_path, e))?;
-        let (mut manifest, rels) = blocking("STIX conversion", move || {
-            cyber_gecko::stix::to_okf(&bundle_json)
+        let (mut manifest, rels, writes) = blocking("STIX conversion", move || {
+            cyber_gecko::stix::to_okf(&bundle_json).map(|(manifest, rels)| {
+                let writes = cyber_gecko::stix::cyber_post_sync(&rels);
+                (manifest, rels, writes)
+            })
         })
         .await?
         .map_err(|e| RuntimeError::InvalidInput {
@@ -227,12 +241,6 @@ impl Database {
             message: format!("STIX parse error: {e}"),
         })?;
         if let Some(name) = bundle_name {
-            if name.trim().is_empty() {
-                return Err(RuntimeError::InvalidInput {
-                    field: "bundle_name".to_string(),
-                    message: "--bundle-name must not be empty".to_string(),
-                });
-            }
             manifest.bundle_name = name.to_string();
         }
         manifest.bundle_path = tokio::fs::canonicalize(bundle_path)
@@ -247,7 +255,6 @@ impl Database {
             bundle_name: manifest.bundle_name.clone(),
             database: self.name.clone(),
         });
-        let writes = cyber_gecko::stix::cyber_post_sync(&rels);
         self.observer.event(RuntimeEvent::StixLinking {
             typed: rels.typed.len(),
             requirements: rels.requirements.len(),
@@ -287,6 +294,7 @@ impl Database {
         use gecko_extension_api::GraphReader;
 
         let extensions = self.inner.extensions()?;
+        require_cyber(&extensions)?;
         let bundle_name = bundle_name.unwrap_or(sensors::DEFAULT_BUNDLE_NAME);
         if !sensors::is_valid_name(bundle_name) {
             return Err(RuntimeError::InvalidInput {
@@ -373,7 +381,7 @@ impl Database {
             bundle_name: manifest.bundle_name.clone(),
             database: database.clone(),
         });
-        let result = sync_manifest(&mut db, &extensions, &manifest, &[])
+        let result = sync_bundle_applied(&mut db, &manifest, &[])
             .await
             .map_err(|e| inner.with_mode(e))?;
         self.observer.event(RuntimeEvent::SyncCompleted {
@@ -396,6 +404,19 @@ impl Database {
             notices,
         })
     }
+}
+
+/// Refuses an operation that needs the cyber extension when the config has not
+/// enabled it.
+#[cfg(feature = "cyber")]
+fn require_cyber(extensions: &Extensions) -> Result<(), RuntimeError> {
+    if extensions.iter().any(|ext| ext.name() == "cyber-gecko") {
+        return Ok(());
+    }
+    Err(RuntimeError::config_message(
+        Some("extensions.enabled"),
+        "this command needs the cyber extension; add \"cyber\" to [extensions] enabled in gecko.toml",
+    ))
 }
 
 /// Classifies a failed sensor check: a rejection is the user's input to change,
@@ -687,12 +708,62 @@ mod tests {
             assert_eq!(manifest.bundle_name, STIX_DEFAULT_BUNDLE_NAME);
         }
 
+        /// A config with the cyber extension enabled.
+        fn cyber_config() -> GeckoConfig {
+            GeckoConfig {
+                extensions: crate::config::ExtSel {
+                    enabled: vec!["cyber".into()],
+                },
+                ..GeckoConfig::default()
+            }
+        }
+
+        fn assert_needs_cyber(err: RuntimeError) {
+            match err {
+                RuntimeError::Config { field, message, .. } => {
+                    assert_eq!(field.as_deref(), Some("extensions.enabled"));
+                    assert!(message.contains("cyber"), "{message}");
+                }
+                other => panic!("expected a Config error, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn sync_stix_requires_the_cyber_extension_before_reading_the_file() {
+            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let err = db
+                .sync_stix(Path::new("/nonexistent/attack.json"), None)
+                .await
+                .unwrap_err();
+            assert_needs_cyber(err);
+        }
+
+        #[tokio::test]
+        async fn sync_sensors_requires_the_cyber_extension_before_connecting() {
+            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let err = db
+                .sync_sensors(Path::new("/nonexistent/sensors.yaml"), None)
+                .await
+                .unwrap_err();
+            assert_needs_cyber(err);
+        }
+
+        #[tokio::test]
+        async fn sync_stix_validates_the_bundle_name_before_reading_the_file() {
+            let db = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).database("d");
+            let err = db
+                .sync_stix(Path::new("/nonexistent/attack.json"), Some("  "))
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "--bundle-name must not be empty");
+        }
+
         #[tokio::test]
         async fn sync_stix_refuses_an_empty_bundle_name() {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("attack.json");
             std::fs::write(&file, r#"{"type":"bundle","objects":[]}"#).unwrap();
-            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let db = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).database("d");
             let err = db.sync_stix(&file, Some("  ")).await.unwrap_err();
             assert!(
                 matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "bundle_name"),
@@ -705,7 +776,7 @@ mod tests {
         async fn sync_sensors_refuses_a_malformed_bundle_name_before_connecting() {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("sensors.yaml");
-            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let db = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).database("d");
             let err = db.sync_sensors(&file, Some("a b")).await.unwrap_err();
             assert_eq!(
                 err.to_string(),

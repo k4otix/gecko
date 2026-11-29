@@ -73,6 +73,16 @@ pub(crate) async fn sync_manifest(
     apply_all_schemas(db, extensions, None)
         .await
         .map_err(|e| e.context("Failed to ensure database schema"))?;
+    sync_bundle_applied(db, manifest, extension_writes).await
+}
+
+/// Syncs a parsed bundle into a database whose schema the caller has already
+/// applied, running `extension_writes` in the same transaction.
+pub(crate) async fn sync_bundle_applied(
+    db: &mut TypeDbRouter,
+    manifest: &OkfBundle,
+    extension_writes: &[GraphWrite],
+) -> Result<SyncResult, RuntimeError> {
     let address = db.address().to_string();
     sync_bundle(db, manifest, extension_writes, mem_gecko::BELIEF_TIER_ROOT)
         .await
