@@ -6,8 +6,7 @@
 //! (cyber-gecko, mem-gecko), and dispatches to the appropriate handler.
 //! This is the only crate that depends on both gecko-engine AND extensions (design §2).
 
-mod doctor;
-mod orchestrator;
+mod render;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -41,7 +40,9 @@ use gecko_runtime::RuntimeError;
 use gecko_runtime::config::{
     self, GeckoConfig, TypedbMode, build_extensions, check_extension_schemas,
 };
+use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::ops::apply_all_schemas;
+use gecko_runtime::orchestrator;
 
 #[derive(Parser)]
 #[command(
@@ -196,8 +197,33 @@ enum Commands {
 
         /// Run only a single named check (clap validates against the known set).
         #[arg(long)]
-        check: Option<doctor::DoctorCheck>,
+        check: Option<DoctorCheckArg>,
     },
+}
+
+/// The `--check` values of `gecko doctor`, one per [`DoctorCheck`]; clap renders
+/// each kebab-cased (`CacheDir` is `cache-dir`) and rejects any other name.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DoctorCheckArg {
+    Config,
+    CacheDir,
+    Typedb,
+    Model,
+    Index,
+    Embedder,
+}
+
+impl From<DoctorCheckArg> for DoctorCheck {
+    fn from(arg: DoctorCheckArg) -> Self {
+        match arg {
+            DoctorCheckArg::Config => DoctorCheck::Config,
+            DoctorCheckArg::CacheDir => DoctorCheck::CacheDir,
+            DoctorCheckArg::Typedb => DoctorCheck::Typedb,
+            DoctorCheckArg::Model => DoctorCheck::Model,
+            DoctorCheckArg::Index => DoctorCheck::Index,
+            DoctorCheckArg::Embedder => DoctorCheck::Embedder,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -243,7 +269,21 @@ async fn main() -> ExitCode {
     // and must run even with a broken/absent gecko.toml — so it short-circuits
     // BEFORE run()'s strict config load + extension assembly.
     if let Commands::Doctor { json, quiet, check } = &cli.command {
-        return doctor::run_doctor(&cli, *check, *json, *quiet).await;
+        let report = doctor::run(&DoctorOpts {
+            config_path: cli.config.clone(),
+            address_override: cli.address.clone(),
+            username: cli.username.clone(),
+            password: cli.password.clone(),
+            tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
+            only: check.map(DoctorCheck::from),
+        })
+        .await;
+        render_doctor(&report, *json, *quiet);
+        return if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     match run(cli).await {
@@ -252,6 +292,41 @@ async fn main() -> ExitCode {
         Err(e) => {
             error!("{}", render_error(&e));
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Renders a doctor report: `--json` prints the report as `{ "ok", "checks" }`;
+/// `--quiet` prints nothing (only the exit code is meaningful); otherwise aligned
+/// `✓/⚠/✗ <name>  <detail>` lines with a remediation line for non-Ok checks.
+fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) {
+    if quiet {
+        return;
+    }
+    if json {
+        match serde_json::to_string_pretty(report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => eprintln!("failed to serialize doctor results: {e}"),
+        }
+        return;
+    }
+    let width = report
+        .checks
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(0);
+    for c in &report.checks {
+        let sym = match c.status {
+            Status::Ok => "✓",
+            Status::Warn => "⚠",
+            Status::Fail => "✗",
+        };
+        println!("{sym} {:<width$}  {}", c.name, c.detail, width = width);
+        if c.status != Status::Ok
+            && let Some(fix) = &c.fix
+        {
+            println!("  {:<width$}  → fix: {fix}", "", width = width);
         }
     }
 }
@@ -537,7 +612,17 @@ async fn cmd_up(cli: &Cli, cfg: &GeckoConfig, address: &str) -> Result<()> {
                 orchestrator::PINNED_TYPEDB
             );
             let tls = tls_mode(cli.tls, cli.ca_cert.as_deref());
-            match orchestrator::up(&cache_root, address, &cli.username, &cli.password, tls).await? {
+            let observer = std::sync::Arc::new(render::CliObserver);
+            match orchestrator::up(
+                &cache_root,
+                address,
+                &cli.username,
+                &cli.password,
+                tls,
+                observer,
+            )
+            .await?
+            {
                 orchestrator::UpOutcome::AlreadyRunning => {
                     println!("✓ TypeDB already running at {address} — nothing to do.");
                 }

@@ -6,19 +6,18 @@
 //! bash script that would hardcode drifting expectations.
 //!
 //! Each precondition is a [`CheckResult`] (`Ok | Warn | Fail` + detail + optional
-//! remediation). [`run_doctor`] runs them (or a single `--check <name>`), renders
-//! aligned `✓/⚠/✗` lines (or `--json`, or nothing under `--quiet`), and returns a
-//! process exit code that is **FAILURE iff any check is `Fail`** — warnings do not
-//! fail it. `scripts/setup.sh`'s idempotency is built on that exit code.
+//! remediation). [`run`] runs them (or a single [`DoctorCheck`]) and returns a
+//! [`DoctorReport`] whose `ok` is **false iff any check is `Fail`** — warnings do
+//! not fail it. The caller renders the report and derives its exit code from `ok`;
+//! `scripts/setup.sh`'s idempotency is built on that exit code.
 //!
 //! Config is loaded **leniently**: doctor must run and report even when
 //! `gecko.toml` is absent or unparseable (that *is* what `check_config` reports),
 //! so a broken config never panics the checker.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 // `fetch::is_cached` is only reachable in the model-present probe, which is
@@ -26,15 +25,11 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 #[cfg(feature = "real-embedder")]
 use gecko_semantic_index::fetch;
 
-use crate::Cli;
+use crate::config::{self, GeckoConfig, TypedbMode};
 use crate::orchestrator::PINNED_TYPEDB;
-use gecko_runtime::config::{self, GeckoConfig, TypedbMode};
 
-/// The precondition checks `gecko doctor` can run — also the accepted
-/// `--check <name>` values. clap renders each variant kebab-cased for the CLI
-/// (`CacheDir` → `cache-dir`), and validates `--check` against this set, so no
-/// hand-rolled name list is needed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// The precondition checks `gecko doctor` can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorCheck {
     Config,
     CacheDir,
@@ -46,7 +41,7 @@ pub enum DoctorCheck {
 
 impl DoctorCheck {
     /// The stable string name, matching [`CheckResult::name`].
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             DoctorCheck::Config => "config",
             DoctorCheck::CacheDir => "cache-dir",
@@ -59,7 +54,7 @@ impl DoctorCheck {
 }
 
 /// Outcome of a single precondition check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Precondition satisfied.
@@ -71,23 +66,23 @@ pub enum Status {
 }
 
 /// The result of one precondition check.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
-    /// Stable check identifier (matches `--check <name>`).
-    pub name: &'static str,
+    /// Stable check identifier (matches [`DoctorCheck::as_str`]).
+    pub name: String,
     /// Ok / Warn / Fail.
     pub status: Status,
     /// Human-readable detail of what was found.
     pub detail: String,
     /// Optional one-line remediation, printed for non-Ok results.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
 }
 
 impl CheckResult {
     fn ok(name: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Ok,
             detail: detail.into(),
             fix: None,
@@ -95,7 +90,7 @@ impl CheckResult {
     }
     fn warn(name: &'static str, detail: impl Into<String>, fix: Option<&str>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Warn,
             detail: detail.into(),
             fix: fix.map(str::to_string),
@@ -103,11 +98,41 @@ impl CheckResult {
     }
     fn fail(name: &'static str, detail: impl Into<String>, fix: Option<&str>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Fail,
             detail: detail.into(),
             fix: fix.map(str::to_string),
         }
+    }
+}
+
+/// What `doctor` runs against.
+#[derive(Debug, Clone)]
+pub struct DoctorOpts {
+    /// The `gecko.toml` to read leniently.
+    pub config_path: PathBuf,
+    /// The server address; `None` defers to the `[typedb] endpoint` in the config.
+    pub address_override: Option<String>,
+    pub username: String,
+    pub password: String,
+    pub tls: TlsMode,
+    /// Run only this check; `None` runs all of them.
+    pub only: Option<DoctorCheck>,
+}
+
+/// The outcome of a doctor run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// False iff any check is [`Status::Fail`].
+    pub ok: bool,
+    pub checks: Vec<CheckResult>,
+}
+
+impl DoctorReport {
+    /// Wraps `checks`, deriving `ok` from them.
+    pub fn from_checks(checks: Vec<CheckResult>) -> Self {
+        let ok = checks.iter().all(|c| c.status != Status::Fail);
+        Self { ok, checks }
     }
 }
 
@@ -425,20 +450,15 @@ fn check_embedder() -> CheckResult {
 
 // ── driver ──────────────────────────────────────────────────────────────────
 
-/// Runs the requested checks and returns the process exit code (FAILURE iff any
-/// check is `Fail`). `only` restricts to a single named check; `json` serializes;
-/// `quiet` suppresses all normal output (only the exit code is meaningful).
-pub async fn run_doctor(cli: &Cli, only: Option<DoctorCheck>, json: bool, quiet: bool) -> ExitCode {
-    // `--check` is a clap `ValueEnum`, so an unknown name is rejected before we
-    // ever get here — no manual validation needed.
-    let loaded = load_config_lenient(&cli.config);
+/// Runs the requested checks. Only the checks asked for run: `--check model` (used
+/// by setup.sh) must not connect to TypeDB, and `--check config` does no network
+/// I/O.
+pub async fn run(opts: &DoctorOpts) -> DoctorReport {
+    let loaded = load_config_lenient(&opts.config_path);
     let cfg = &loaded.cfg;
-    let only_name = only.map(DoctorCheck::as_str);
+    let only_name = opts.only.map(DoctorCheck::as_str);
     let want = |name: &str| only_name.is_none_or(|o| o == name);
 
-    // Only run the checks that were asked for — importantly, `--check model` (used
-    // by setup.sh) must NOT connect to TypeDB, and `--check config` must not do
-    // any network I/O. So we run conditionally rather than run-all-then-filter.
     let mut checks: Vec<CheckResult> = Vec::new();
     if want("config") {
         checks.push(check_config(&loaded));
@@ -447,13 +467,20 @@ pub async fn run_doctor(cli: &Cli, only: Option<DoctorCheck>, json: bool, quiet:
         checks.push(check_cache_dir(cfg));
     }
     if want("typedb") {
-        let tls = crate::tls_mode(cli.tls, cli.ca_cert.as_deref());
-        let address = cli
-            .address
+        let address = opts
+            .address_override
             .clone()
             .unwrap_or_else(|| cfg.typedb.endpoint.clone());
-        checks
-            .push(check_typedb(&address, &cli.username, &cli.password, tls, cfg.typedb.mode).await);
+        checks.push(
+            check_typedb(
+                &address,
+                &opts.username,
+                &opts.password,
+                opts.tls.clone(),
+                cfg.typedb.mode,
+            )
+            .await,
+        );
     }
     if want("model") {
         checks.push(check_model(cfg));
@@ -465,48 +492,13 @@ pub async fn run_doctor(cli: &Cli, only: Option<DoctorCheck>, json: bool, quiet:
         checks.push(check_embedder());
     }
 
-    render(&checks, json, quiet);
-
-    if checks.iter().any(|c| c.status == Status::Fail) {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
-}
-
-/// Renders the results: `--json` serializes the array; `--quiet` prints nothing;
-/// otherwise aligned `✓/⚠/✗ <name>  <detail>` with a remediation line for non-Ok.
-fn render(checks: &[CheckResult], json: bool, quiet: bool) {
-    if quiet {
-        return;
-    }
-    if json {
-        match serde_json::to_string_pretty(checks) {
-            Ok(s) => println!("{s}"),
-            Err(e) => eprintln!("failed to serialize doctor results: {e}"),
-        }
-        return;
-    }
-    let width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
-    for c in checks {
-        let sym = match c.status {
-            Status::Ok => "✓",
-            Status::Warn => "⚠",
-            Status::Fail => "✗",
-        };
-        println!("{sym} {:<width$}  {}", c.name, c.detail, width = width);
-        if c.status != Status::Ok
-            && let Some(fix) = &c.fix
-        {
-            println!("  {:<width$}  → fix: {fix}", "", width = width);
-        }
-    }
+    DoctorReport::from_checks(checks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gecko_runtime::config::SemanticIndexConfig;
+    use crate::config::SemanticIndexConfig;
 
     #[test]
     fn version_status_equal_is_ok() {
@@ -648,6 +640,43 @@ mod tests {
         let r = check_model(&cfg);
         assert_eq!(r.status, Status::Fail);
         assert_eq!(r.fix.as_deref(), Some("gecko model fetch"));
+    }
+
+    /// The wrapped report shape `{ "ok", "checks" }` round-trips, and `ok`
+    /// tracks whether any check failed (a warning alone keeps it true).
+    #[test]
+    fn doctor_report_serde_roundtrip_and_ok_flag() {
+        let ok = DoctorReport::from_checks(vec![
+            CheckResult::ok("config", "fine"),
+            CheckResult::warn("model", "absent", Some("gecko model fetch")),
+        ]);
+        assert!(ok.ok);
+        let failed =
+            DoctorReport::from_checks(vec![CheckResult::fail("typedb", "down", Some("gecko up"))]);
+        assert!(!failed.ok);
+
+        for report in [ok, failed] {
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(value["ok"], serde_json::json!(report.ok));
+            assert_eq!(
+                value["checks"].as_array().unwrap().len(),
+                report.checks.len()
+            );
+            let back: DoctorReport = serde_json::from_value(value).unwrap();
+            assert_eq!(back, report);
+        }
+
+        let value = serde_json::to_value(DoctorReport::from_checks(vec![CheckResult::warn(
+            "model", "absent", None,
+        )]))
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": true,
+                "checks": [{ "name": "model", "status": "warn", "detail": "absent" }]
+            })
+        );
     }
 
     /// The `typedb` Fail path against a dead endpoint — hermetic (binds then

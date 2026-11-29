@@ -51,17 +51,6 @@ typedb-driver.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 proptest.workspace = true
 
-# TypeDB orchestration (`orchestrator` module, plan P3): download + extract the
-# pinned server dist and manage it as a child process. Kept light — a blocking
-# HTTP client (matches gecko-semantic-index) + archive extraction + POSIX signals.
-ureq = "3"
-flate2 = "1"
-tar = "0.4"
-zip = { version = "9", default-features = false, features = ["deflate"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 serde_yaml.workspace = true
 tempfile = "3.27.0"

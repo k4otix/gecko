@@ -11,9 +11,11 @@ use std::fmt;
 use gecko_engine::db::router::TlsMode;
 
 pub mod config;
+pub mod doctor;
 pub mod error;
 pub mod observer;
 pub mod ops;
+pub mod orchestrator;
 
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
