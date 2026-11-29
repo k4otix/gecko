@@ -140,7 +140,7 @@ impl DoctorReport {
 /// Config as doctor sees it: a best-effort [`GeckoConfig`] (the parsed file, or
 /// the default when the file is absent or unparseable) plus the *reason* the file
 /// could not be used — which is exactly what `check_config` reports.
-pub struct LoadedConfig {
+struct LoadedConfig {
     path: PathBuf,
     cfg: GeckoConfig,
     status: ConfigState,
@@ -151,43 +151,43 @@ enum ConfigState {
     Present,
     /// File absent.
     Missing,
-    /// File present but could not be read/parsed (carries the reason).
-    Broken(String),
+    /// File present but not valid TOML for [`GeckoConfig`] (carries the reason).
+    Unparseable(String),
+    /// File present but could not be read as text (carries the reason).
+    Unreadable(String),
 }
 
-/// Loads `gecko.toml` leniently — never errors. A missing or unparseable file
-/// yields the default config so the *other* checks can still run; the reason is
-/// carried in [`ConfigState`] for `check_config` to surface.
-pub(crate) fn load_config_lenient(path: &Path) -> LoadedConfig {
+/// Loads `gecko.toml` leniently — never errors. A missing, unreadable or
+/// unparseable file yields the default config so the *other* checks can still
+/// run; the reason is carried in [`ConfigState`] for `check_config` to surface.
+fn load_config_lenient(path: &Path) -> LoadedConfig {
+    let loaded = |cfg, status| LoadedConfig {
+        path: path.to_path_buf(),
+        cfg,
+        status,
+    };
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<GeckoConfig>(&text) {
-            Ok(cfg) => LoadedConfig {
-                path: path.to_path_buf(),
-                cfg,
-                status: ConfigState::Present,
-            },
-            Err(e) => LoadedConfig {
-                path: path.to_path_buf(),
-                cfg: GeckoConfig::default(),
-                status: ConfigState::Broken(e.to_string()),
-            },
+            Ok(cfg) => loaded(cfg, ConfigState::Present),
+            Err(e) => loaded(
+                GeckoConfig::default(),
+                ConfigState::Unparseable(e.to_string()),
+            ),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedConfig {
-            path: path.to_path_buf(),
-            cfg: GeckoConfig::default(),
-            status: ConfigState::Missing,
-        },
-        Err(e) => LoadedConfig {
-            path: path.to_path_buf(),
-            cfg: GeckoConfig::default(),
-            status: ConfigState::Broken(e.to_string()),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            loaded(GeckoConfig::default(), ConfigState::Missing)
+        }
+        Err(e) => loaded(
+            GeckoConfig::default(),
+            ConfigState::Unreadable(e.to_string()),
+        ),
     }
 }
 
 // ── individual checks ───────────────────────────────────────────────────────
 
-/// `config`: FAIL if `gecko.toml` is missing or won't parse.
+/// `config`: FAIL if `gecko.toml` is missing, unreadable or won't parse. Only a
+/// missing file is fixed by `gecko init`, which never overwrites one.
 fn check_config(loaded: &LoadedConfig) -> CheckResult {
     let p = loaded.path.display();
     match &loaded.status {
@@ -195,12 +195,51 @@ fn check_config(loaded: &LoadedConfig) -> CheckResult {
         ConfigState::Missing => {
             CheckResult::fail("config", format!("{p} not found"), Some("gecko init"))
         }
-        ConfigState::Broken(why) => CheckResult::fail(
+        ConfigState::Unparseable(why) => CheckResult::fail(
             "config",
             format!("{p} could not be parsed: {why}"),
-            Some("gecko init"),
+            Some(
+                "correct the reported error, or move the file aside and run gecko init \
+                 for a fresh one",
+            ),
+        ),
+        ConfigState::Unreadable(why) => CheckResult::fail(
+            "config",
+            format!("{p} could not be read: {why}"),
+            Some("make the config path a readable UTF-8 file (check its type and permissions)"),
         ),
     }
+}
+
+/// Where to point the user when the cache root is unusable.
+const CACHE_DIR_FIX: &str = "check GECKO_CACHE_DIR (or `cache_dir` in gecko.toml)";
+
+/// Proves `dir` writable by creating a file in it. The name is unique per call
+/// and the file is created with `create_new` (`O_CREAT | O_EXCL`), which fails
+/// rather than follow a symlink or reuse an existing file, so concurrent runs
+/// never share a probe and nothing outside `dir` is written.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let probe = dir.join(format!(
+        ".gecko-doctor-write-probe.{}.{nanos}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut file| file.write_all(b"ok"));
+    if written.is_ok() || probe.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(&probe);
+    }
+    written
 }
 
 /// `cache-dir`: FAIL if the cache root is unresolvable or not writable.
@@ -209,23 +248,19 @@ fn check_cache_dir(cfg: &GeckoConfig) -> CheckResult {
         Ok(dir) => {
             // Prove writability rather than assume it: the resolver created the
             // directory, but the mount could still be read-only.
-            let probe = dir.join(".gecko-doctor-write-probe");
-            match std::fs::write(&probe, b"ok") {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&probe);
-                    CheckResult::ok("cache-dir", format!("{} (writable)", dir.display()))
-                }
+            match probe_writable(&dir) {
+                Ok(()) => CheckResult::ok("cache-dir", format!("{} (writable)", dir.display())),
                 Err(e) => CheckResult::fail(
                     "cache-dir",
                     format!("{} is not writable: {e}", dir.display()),
-                    Some("check GECKO_CACHE_DIR (or [cache_dir] in gecko.toml)"),
+                    Some(CACHE_DIR_FIX),
                 ),
             }
         }
         Err(e) => CheckResult::fail(
             "cache-dir",
             format!("cache root unresolvable: {e:#}"),
-            Some("check GECKO_CACHE_DIR (or [cache_dir] in gecko.toml)"),
+            Some(CACHE_DIR_FIX),
         ),
     }
 }
@@ -507,7 +542,7 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
             Err(e) => LoadedConfig {
                 path,
                 cfg: GeckoConfig::default(),
-                status: ConfigState::Broken(e.to_string()),
+                status: ConfigState::Unreadable(e.to_string()),
             },
         },
     );
@@ -621,6 +656,69 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(check_cache_dir(&cfg).status, Status::Ok);
+    }
+
+    #[test]
+    fn check_config_tells_unparseable_from_unreadable_and_never_offers_init_over_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("bad.toml");
+        std::fs::write(&bad, "this is = = not toml [[[").unwrap();
+        let r = check_config(&load_config_lenient(&bad));
+        assert_eq!(r.status, Status::Fail);
+        let fix = r.fix.as_deref().unwrap_or_default();
+        assert_ne!(fix, "gecko init", "init never overwrites an existing file");
+        assert!(fix.contains("move the file aside"), "{r:?}");
+
+        // A directory where the file should be: present, but unreadable as text.
+        let dir = tmp.path().join("dir.toml");
+        std::fs::create_dir(&dir).unwrap();
+        let r = check_config(&load_config_lenient(&dir));
+        assert_eq!(r.status, Status::Fail);
+        assert!(r.detail.contains("could not be read"), "{r:?}");
+        assert!(!r.detail.contains("parsed"), "{r:?}");
+        assert_ne!(r.fix.as_deref(), Some("gecko init"), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_cache_dir_probe_never_writes_through_a_planted_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let outside = tmp.path().join("outside");
+        std::os::unix::fs::symlink(&outside, cache.join(".gecko-doctor-write-probe")).unwrap();
+        let cfg = GeckoConfig {
+            cache_dir: Some(cache.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(check_cache_dir(&cfg).status, Status::Ok);
+        assert!(!outside.exists(), "the probe followed a symlink");
+        let left: Vec<_> = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "only the planted link remains: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_cache_dir_fix_names_the_top_level_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let cfg = GeckoConfig {
+            cache_dir: Some(cache.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let r = check_cache_dir(&cfg);
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.status, Status::Fail, "{r:?}");
+        let fix = r.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("`cache_dir`"), "{fix}");
+        assert!(!fix.contains("[cache_dir]"), "{fix}");
     }
 
     #[test]
