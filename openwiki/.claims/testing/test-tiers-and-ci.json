@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:163e6085387dbe692addccf805ab9e42e9078bd9de3b88af2d1becb8574a7397",
+  "pageVersion": "sha256:bd77e3d70fdcf34ef263b009f8e0bc93305d42af5322246903ec167992993d8a",
   "claims": [
     {
       "id": "claim_779e80de1ec54ac1a073b5310aa18d6c",
@@ -65,10 +65,30 @@
           "version": "repo-file-v1:sha256:ed745987cf85768149e1ec6b9b378a713dd43fd9974e1804986abe2b40f08f84"
         }
       ]
+    },
+    {
+      "id": "claim_ba27f5ca208c42dbbedb7f4829ddfa77",
+      "statement": "The OpenWiki Update workflow runs daily and on manual dispatch, runs openwiki code --update, and opens a pull request with the refreshed openwiki/ pages.",
+      "evidence": [
+        {
+          "resource": "repo://.github/workflows/openwiki-update.yml#L1-L84",
+          "version": "repo-lines-v1:sha256:97764fe86228ce1bef7f33b0f2ca7b152efd706be61e288556734d94619ce624:eyJzZWxlY3RlZExpbmVDb3VudCI6ODQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2MDI3ODdhZjZkY2MwODM0ZGUxMjFjYmIxY2I5NWY5NDU5YjcyMWVhYjAzNDlmMTA1MDFiOTk2YzFjNzdmZmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg2OTZiMWE3ZDI4MzMxMDgwNWIyZWIwMzViN2M0OWQ5ZWZmNDc3ODIxZjhlOTZhNjgwZTVlYmMzZWNkM2I0MTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI0YTQ1ZDcyMzdkYmQ0NjVkYzc2Mjc0NTVmMzg1OWVhNjRmNzEwMjY1NDNkZDE3YmY2Nzc3ODkxOTQyZDVjYzMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c185dbebd1d94825a01d9e6f158ab8f4",
+      "statement": "okf_v02_test parses the repository's own openwiki/ bundle and requires it to produce no parser warnings.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/tests/okf_v02_test.rs#L49-L60",
+          "version": "repo-lines-v1:sha256:1b1ed687aa1fed4319a6d2b52897ddb0dea05bb892058ec106902d91fc32de24:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyY2Q0ZGI0OGEzNTBlOGYwYjQ3OTQ0YzQ2ZTNmZmRiYmExMzJkMjI5MGE5MWQ3MDEyYjU2ZWI0NmM4YWI0ZjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlNzVjNzBkOTQ2MzYyNWUxMDc5ZmQ4ZmM4ZWU2MmFkMmU5MmM0MmJlYWFiZmQ4NWI3OGQ4ZTBhNDk3OWI5NGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBiMzYxZjc5ODVkNjM2MGM3NDVhNzIyZGQzOGM2YTBlYmM5NGUxNjUyMzc4NDBiYmYzMDg3ZmI1MjNmNGIwMjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjlkZGJmNzM4ZGM0ODhjZmJhZjI5ZDc5MDhlODE5NmRhMjVlN2MwMGEzNjA2M2ZlODliYzJlMzFhMTFjNjE2NTEifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

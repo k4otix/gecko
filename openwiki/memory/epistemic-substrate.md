@@ -5,7 +5,7 @@ description: The always-on mem-gecko substrate — its bitemporal memory-item/ep
 tags: [mem, epistemic, beliefs, bitemporal, provenance, invariants]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-8d801566a819b445226b1496
     resource: repo://core/gecko-extension-api/src/epistemic.rs
@@ -23,7 +23,7 @@ sources:
     resource: repo://core/mem-gecko/src/writer/reader.rs
   - id: openwiki-source-4dc8a7ddb7ec8833bbee8c2d
     resource: repo://docs/refactor/KNOWN-LIMITATIONS.md
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Epistemic Memory Substrate (mem-gecko)
@@ -51,8 +51,7 @@ The schema has two fragments, `schema/mem_types.tql` and `schema/mem_functions.t
 - Relations: `derivation`, `supersession`, `retraction`, `contradiction`, `source-link`, `ownership` (with `visibility` `private`/`team`/`shared`), `rests-on`, `pivot`, `prediction-resolution`, `resolves`, and the retrieval ledger `surfaced` and `informs-synthesis`. Also `agent` and `doc-run` entities.
 - Persisted functions include `is-superseded`, `believed-at`, `derivation-chain`, `blast-radius`/`blast-step`, `visible-to`, `gate`, `select-for-context`, `retrieval-score`, `retrieval-provenance-of`, `contradicts`, and the provable-only `canonical-entity`/`canonical-entity-at` closure over `resolution` beliefs (invariant 9: cross-source identity is a belief, never a merge).
 
-<!-- openwiki: broken internal link [/openwiki/database/typedb-and-schemas.md] link "/openwiki/database/typedb-and-schemas.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Schema upgrades on existing databases go through `MEM_MIGRATIONS` (see [TypeDB Access, Schemas and Migrations](/openwiki/database/typedb-and-schemas.md)).
+Schema upgrades on existing databases go through `MEM_MIGRATIONS` (see [TypeDB Access, Schemas and Migrations](../database/typedb-and-schemas.md)).
 
 ## `MemWriter`
 
@@ -87,7 +86,4 @@ Schema upgrades on existing databases go through `MEM_MIGRATIONS` (see [TypeDB A
 - `core/mem-gecko/tests/closure_functions_test.rs`, `schema_acceptance_test.rs`, `schema_migration_test.rs`.
 - `gecko-bin/tests/no_drag_test.rs` — the record path stays off the belief tier.
 
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/memory/belief-edges.md] link "/openwiki/memory/belief-edges.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/semantic-index/index-and-embedders.md] link "/openwiki/semantic-index/index-and-embedders.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Related: [Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md), [Belief Edges](/openwiki/memory/belief-edges.md), [Semantic Index and Embedders](/openwiki/semantic-index/index-and-embedders.md).
+Related: [Sandbox → mem Bridge](sandbox-mem-bridge.md), [Belief Edges](belief-edges.md), [Semantic Index and Embedders](../semantic-index/index-and-embedders.md).

@@ -5,7 +5,7 @@ description: The prebuilt Boa JavaScript engine compiled to wasm32-wasip1 that r
 tags: [sandbox, javascript, boa, wasm, playbooks, guest]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-8d0ae7f670f80081d8e3b8ba
     resource: repo://core/js-sandbox/src/main.rs
@@ -13,13 +13,12 @@ sources:
     resource: repo://docs/refactor/guest-wasm.md
   - id: openwiki-source-c59fe4336a371ea1052a01dd
     resource: repo://justfile
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # JavaScript Guest (Boa) and Playbook API
 
-<!-- openwiki: broken internal link [/openwiki/sandbox/wasm-executor.md] link "/openwiki/sandbox/wasm-executor.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Every playbook runs inside one guest program: a **Boa** JS engine built from `core/js-sandbox/src/main.rs` for `wasm32-wasip1` and checked in prebuilt as `core/gecko-engine/src/sandbox/quickjs.wasm`. The name is historical; the engine is not QuickJS, but `engine: quickjs` (or `js`/`javascript`) in frontmatter selects it. The host side is described in [WASM Sandbox Executor and Host ABI](/openwiki/sandbox/wasm-executor.md); the authoritative ABI notes are `docs/refactor/guest-wasm.md`.
+Every playbook runs inside one guest program: a **Boa** JS engine built from `core/js-sandbox/src/main.rs` for `wasm32-wasip1` and checked in prebuilt as `core/gecko-engine/src/sandbox/quickjs.wasm`. The name is historical; the engine is not QuickJS, but `engine: quickjs` (or `js`/`javascript`) in frontmatter selects it. The host side is described in [WASM Sandbox Executor and Host ABI](wasm-executor.md); the authoritative ABI notes are `docs/refactor/guest-wasm.md`.
 
 ## Startup
 
@@ -46,8 +45,7 @@ Every playbook runs inside one guest program: a **Boa** JS engine built from `co
 | `mem.restsOn(resting, assumptions)` | host fn `rests_on` |
 | `mem.contest(claims)` | `{claims}` |
 
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Guest methods check argument shape and rename camelCase options to snake_case wire keys, but forward values unconverted: the host is the single authority on types and ranges, and it re-validates everything ([Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md)). The guest never sends provenance keys; the host strips and stamps them.
+Guest methods check argument shape and rename camelCase options to snake_case wire keys, but forward values unconverted: the host is the single authority on types and ranges, and it re-validates everything ([Sandbox → mem Bridge](../memory/sandbox-mem-bridge.md)). The guest never sends provenance keys; the host strips and stamps them.
 
 Every host call still needs the matching S3 scope (`mem:recall`, `cyber-gecko:claim`, …) in the concept's `scopes` frontmatter.
 

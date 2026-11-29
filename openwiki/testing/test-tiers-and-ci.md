@@ -5,7 +5,7 @@ description: How GECKO is tested and gated — the three test tiers (serviceless
 tags: [testing, ci, nextest, typedb, model, hooks]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-bf5be0c9253ed1d07b502e10
     resource: repo://.githooks/pre-commit
@@ -13,13 +13,17 @@ sources:
     resource: repo://.github/workflows/ci.yml
   - id: openwiki-source-b7503e764849fcb04a9d7ad1
     resource: repo://.github/workflows/model-integration.yml
+  - id: openwiki-source-6d4b4e707b8d60b6ccfa3425
+    resource: repo://.github/workflows/openwiki-update.yml
+  - id: openwiki-source-1d5bcac654e571395833728c
+    resource: repo://core/gecko-engine/tests/okf_v02_test.rs
   - id: openwiki-source-a450e50015cfef6d6d9e8d56
     resource: repo://gecko-bin/tests/common/mod.rs
   - id: openwiki-source-c59fe4336a371ea1052a01dd
     resource: repo://justfile
   - id: openwiki-source-96cd2a2a68b5ccf6ba5c7b3e
     resource: repo://scripts/setup-hooks.sh
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Test Tiers, Integration Tests and CI
@@ -68,20 +72,18 @@ Runs on pull requests and on pushes to `main`.
 
 **`model-bump-gate`** (PRs only): diffs `gecko-bin/src/config.rs` (`default_model_id`, `model_id`, `bge-large-en-v1.5@` literals) and `model-integration.yml` (`MODEL_REVISION`, `MODEL_ID`). If the pinned model changed, the job fails unless the PR has the `tier3-validated` label.
 
-<!-- openwiki: broken internal link [/openwiki/sandbox/js-guest.md] link "/openwiki/sandbox/js-guest.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-`js-sandbox` is excluded everywhere; the guest wasm is consumed prebuilt ([JavaScript Guest](/openwiki/sandbox/js-guest.md)).
+`js-sandbox` is excluded everywhere; the guest wasm is consumed prebuilt ([JavaScript Guest](../sandbox/js-guest.md)).
 
 ## Tier-3 workflow (`.github/workflows/model-integration.yml`)
 
-<!-- openwiki: broken internal link [/openwiki/semantic-index/index-and-embedders.md] link "/openwiki/semantic-index/index-and-embedders.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-This workflow is `workflow_dispatch` only. It pins `MODEL_ID`/`MODEL_REVISION` in lockstep with `PINNED_MODEL_REVISION`, caches `~/.cache/gecko/models` keyed on the immutable revision, optionally uses a `MODEL_MIRROR_URL` secret, stages the model with `gecko model fetch`, and runs the real-model tests against a TypeDB 3.15.0 service. A green run plus the `tier3-validated` label is required to merge a model bump; see [Semantic Index and Embedders](/openwiki/semantic-index/index-and-embedders.md).
+This workflow is `workflow_dispatch` only. It pins `MODEL_ID`/`MODEL_REVISION` in lockstep with `PINNED_MODEL_REVISION`, caches `~/.cache/gecko/models` keyed on the immutable revision, optionally uses a `MODEL_MIRROR_URL` secret, stages the model with `gecko model fetch`, and runs the real-model tests against a TypeDB 3.15.0 service. A green run plus the `tier3-validated` label is required to merge a model bump; see [Semantic Index and Embedders](../semantic-index/index-and-embedders.md).
 
 ## Other workflows
 
-<!-- openwiki: broken internal link [/openwiki/operations/cli-config-and-orchestration.md] link "/openwiki/operations/cli-config-and-orchestration.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-- `release.yml` — per-platform release binaries ([CLI, Configuration and TypeDB Orchestration](/openwiki/operations/cli-config-and-orchestration.md)).
+- `release.yml` — per-platform release binaries ([CLI, Configuration and TypeDB Orchestration](../operations/cli-config-and-orchestration.md)).
 - `codeql.yml` — code scanning.
 - `dependabot-auto-merge.yml` with `.github/dependabot.yml`.
+- `openwiki-update.yml` — a daily (and manual) `openwiki code --update` run that opens a pull request refreshing `openwiki/`.
 
 ## Git hooks
 
@@ -92,7 +94,8 @@ This workflow is `workflow_dispatch` only. It pins `MODEL_ID`/`MODEL_REVISION` i
 | Area | Tests |
 | --- | --- |
 | Sandbox | `core/gecko-engine/tests/wasm_tests.rs`, `pipeline_tests.rs`, `gecko-bin/tests/sandbox_test.rs` |
-| Sync | `bundle_sync_test.rs`, `multi_bundle_test.rs`, `belief_tier_reconciliation_test.rs`, `no_drag_test.rs` |
+| OKF parse | unit tests in `core/gecko-engine/src/okf/{parser,linker,sources}.rs`; `core/gecko-engine/tests/okf_v02_test.rs` (fixtures, and the repo's own `openwiki/` bundle parsing with no warnings) |
+| Sync | `bundle_sync_test.rs` (including provenance, supersessions, bundle metadata and `sources` citations), `multi_bundle_test.rs`, `belief_tier_reconciliation_test.rs`, `no_drag_test.rs` |
 | Schema | `schema_init_test.rs`, `core/mem-gecko/tests/schema_*_test.rs` |
 | Memory | `core/mem-gecko/tests/writer_reader_integration.rs`, `mem_recall_e2e_test.rs`, `epistemic_bridge_test.rs` |
 | Belief tier | `belief_tier_monopoly_test.rs`, `belief_tier_surface_test.rs`, `belief_edge_registry_test.rs` |

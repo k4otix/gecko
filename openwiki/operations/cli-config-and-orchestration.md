@@ -5,7 +5,7 @@ description: Operating the gecko binary — its subcommands and global flags, ge
 tags: [cli, config, operations, typedb, doctor, install]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-4d1d392666be6dfdd7a91a2e
     resource: repo://.github/workflows/release.yml
@@ -19,7 +19,7 @@ sources:
     resource: repo://gecko-bin/src/main.rs
   - id: openwiki-source-4f131df82629fe201181be1f
     resource: repo://gecko-bin/src/orchestrator.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # CLI, Configuration and TypeDB Orchestration
@@ -33,23 +33,20 @@ The `gecko` binary (`gecko-bin/src/main.rs`) is the Assembler: it parses CLI arg
 | `init` | Writes `default_gecko_toml()` if no config exists; never clobbers. Runs before config load. |
 | `up` / `down` | Start/stop TypeDB per `[typedb] mode` (below). |
 | `schema-init [bundle] [--schema f]` | Applies core + every registered extension schema (with migrations). |
-<!-- openwiki: broken internal link [/openwiki/okf/graph-sync.md] link "/openwiki/okf/graph-sync.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| `sync <bundle>` | Parse and sync an OKF bundle ([Bundle Sync](/openwiki/okf/graph-sync.md)). |
+| `sync <bundle>` | Parse and sync an OKF bundle, printing each parser `warning:` line and then the inserted/updated/skipped/deleted/released/retired concept counts and the attempted link, citation and supersession counts ([Bundle Sync](../okf/graph-sync.md)). |
 | `run <concept-id> [--args json]` | Fetch and execute a playbook; exits non-zero when it fails. |
 | `query '<TypeQL>'` | Ad-hoc read query. |
 | `status` | List synced bundles. |
 | `databases` / `drop <name>` | List / delete databases. `drop` refuses `gecko` and, when the index is enabled, removes that database's index file best-effort. |
 | `model fetch` | Stage the pinned embedding model into the cache. |
 | `doctor [--check n] [--json] [--quiet]` | Precondition report. |
-<!-- openwiki: broken internal link [/openwiki/extensions/cyber-gecko.md] link "/openwiki/extensions/cyber-gecko.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| `sync-stix`, `sync-sensors` | `cyber` builds only ([cyber-gecko](/openwiki/extensions/cyber-gecko.md)). |
+| `sync-stix`, `sync-sensors` | `cyber` builds only ([cyber-gecko](../extensions/cyber-gecko.md)). |
 
 Global flags: `--address` (overrides `[typedb] endpoint`), `--database`, `--username`/`--password` (default `admin`/`password`), `--tls`, `--ca-cert`, `--config` (default `gecko.toml`).
 
 **Database resolution** (`resolve_db`): explicit `--database`, else the bundle name for `schema-init`/`sync`/`sync-stix`, else `gecko`. `sync-sensors` requires `--database`. Running `gecko run` without `--database` targets the reserved `gecko` database.
 
-<!-- openwiki: broken internal link [/openwiki/architecture/assembler-and-extensions.md] link "/openwiki/architecture/assembler-and-extensions.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Extensions are assembled only in the `SchemaInit`/`Sync`/`SyncStix`/`SyncSensors`/`Run` arms, so a bad `[extensions] enabled` never breaks `up`/`down`/`query`/`status`/`drop`/`databases`/`model` ([Assembler Pattern](/openwiki/architecture/assembler-and-extensions.md)).
+Extensions are assembled only in the `SchemaInit`/`Sync`/`SyncStix`/`SyncSensors`/`Run` arms, so a bad `[extensions] enabled` never breaks `up`/`down`/`query`/`status`/`drop`/`databases`/`model` ([Assembler Pattern](../architecture/assembler-and-extensions.md)).
 
 ## `gecko.toml`
 
@@ -83,8 +80,7 @@ The repository's own `gecko.toml` enables `cyber` and the index with the stub em
 - **Model dir** (`model_path`): `model_path` override, else `cache_dir/models/<model_id>/`, content-addressed by the pinned id.
 - **Index** (`index_dir`/`index_file`): `[semantic_index] dir`, else `cache_dir/index/`, one `<database>.hnsw` per database. A legacy `path` key is refused with guidance.
 
-<!-- openwiki: broken internal link [/openwiki/semantic-index/index-and-embedders.md] link "/openwiki/semantic-index/index-and-embedders.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-The model id is single-sourced from `PINNED_MODEL_REVISION`; the `BAAI/` org prefix is required. See [Semantic Index and Embedders](/openwiki/semantic-index/index-and-embedders.md).
+The model id is single-sourced from `PINNED_MODEL_REVISION`; the `BAAI/` org prefix is required. See [Semantic Index and Embedders](../semantic-index/index-and-embedders.md).
 
 ## TypeDB run modes
 

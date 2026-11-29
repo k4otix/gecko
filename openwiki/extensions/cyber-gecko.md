@@ -5,7 +5,7 @@ description: The optional cyber-gecko domain extension — its STIX/ATT&CK schem
 tags: [cyber, extension, stix, attack, detection, sensors]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-95fa3adec5dda1f54bd35e1b
     resource: repo://extensions/cyber-gecko/src/detect/mod.rs
@@ -17,13 +17,12 @@ sources:
     resource: repo://extensions/cyber-gecko/src/stix/mod.rs
   - id: openwiki-source-c42ae122f8faf30c8246ac70
     resource: repo://gecko-bin/src/main.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # cyber-gecko Detection-Engineering Extension
 
-<!-- openwiki: broken internal link [/openwiki/architecture/assembler-and-extensions.md] link "/openwiki/architecture/assembler-and-extensions.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-`extensions/cyber-gecko` is the reference domain extension. It compiles in under the `cyber` feature of `gecko-bin` and is activated with `enabled = ["cyber"]` in `gecko.toml`. It follows the contract in [Assembler Pattern and Extension Contract](/openwiki/architecture/assembler-and-extensions.md) and depends only on `gecko-extension-api`. The user-facing reference, with a full worked example against ATT&CK Enterprise, is `extensions/cyber-gecko/README.md`.
+`extensions/cyber-gecko` is the reference domain extension. It compiles in under the `cyber` feature of `gecko-bin` and is activated with `enabled = ["cyber"]` in `gecko.toml`. It follows the contract in [Assembler Pattern and Extension Contract](../architecture/assembler-and-extensions.md) and depends only on `gecko-extension-api`. The user-facing reference, with a full worked example against ATT&CK Enterprise, is `extensions/cyber-gecko/README.md`.
 
 ## Schema
 
@@ -36,8 +35,7 @@ generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
   - `alert-disposition` — belief role `disposition-belief`; player `dispositioned-logic`; required owned attribute `detection-verdict`.
 - **TypeDB functions** back the reports: `undetected-techniques`, `requirement-covered`, `analytic-gaps`, `live-analytic`, `has-live-requirement`, `claim-platforms`.
 
-<!-- openwiki: broken internal link [/openwiki/memory/belief-edges.md] link "/openwiki/memory/belief-edges.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Belief edges are written through mem's `BeliefEdgeWriter` so the belief and its edge commit together; see [Belief Edges and the Belief-Tier Boundary](/openwiki/memory/belief-edges.md).
+Belief edges are written through mem's `BeliefEdgeWriter` so the belief and its edge commit together; see [Belief Edges and the Belief-Tier Boundary](../memory/belief-edges.md).
 
 ## Import paths
 
@@ -64,8 +62,7 @@ Each call needs its S3 scope in the playbook frontmatter, e.g. `scopes: [cyber-g
 | `recommend_sources` | Greedy planner (`detect/recommend.rs`): each step adds the analytic log sources that unblind the most (claim, platform) pairs per new source; lists `unfixable` pairs. |
 | `precision` | TP / (TP + FP) over a trailing `window` (1 s – 100 years); `benign-true` counts as neither; `null` when both are 0. Does not validate that `logic_id` exists. |
 
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Withdrawing a claim is a mem operation: `mem.retract(belief_id, reason)` from a playbook granted `mem:retract`. It returns the blast radius, i.e. beliefs that rest on the claim, for example a verdict recorded with `assumes` (a `rests-on` edge via `mem.restsOn`). See [Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md).
+Withdrawing a claim is a mem operation: `mem.retract(belief_id, reason)` from a playbook granted `mem:retract`. It returns the blast radius, i.e. beliefs that rest on the claim, for example a verdict recorded with `assumes` (a `rests-on` edge via `mem.restsOn`). See [Sandbox → mem Bridge](../memory/sandbox-mem-bridge.md).
 
 ## Sample assets
 

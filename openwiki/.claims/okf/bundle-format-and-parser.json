@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:fff2c0013a6913d741f67a984380c78d937918ff6de1063277de6491ded185d8",
+  "pageVersion": "sha256:7782ccb2d1bde237437161862dfad7a45ab4e504df5668deefd81c1cb811e98f",
   "claims": [
     {
       "id": "claim_3736fdfb242a44f8a659452ecbdee9d4",
       "statement": "A concept id is the bundle-relative file path without the .md extension and with no namespace prefix.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L42-L75",
-          "version": "repo-lines-v1:sha256:5956e5b74c40d6b0f47b34d20558fe8a5262aeb24a1ab369a4311cdab4b58030:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzM2IwOTk0ZTEwOTBkNTE0MzU1MGMzZGEyNDYxMGEwNmQyNWQwZDRhOWFkNjQ3NGE4YTU4MzkzNzg1ZDMxZjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY3NzIxOGJjMjFmYWIzMzc1ZjE1MjIzYzJkYmRiNDBhYmE3MTc0ZDRiZjcyNzA1YzZiNThhM2JiODdjY2RhM2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI3MGUzODJjNWMyMDFkMzhkZTJlNmZiMjE2ODM3OWFlZGI0MTkyYmZjODk2MWIzNDE0YzEyNjBiZmRhM2RjYzMifQ"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L77-L100",
+          "version": "repo-lines-v1:sha256:cd2c635f0ccd1004d758f69841b558c4c12ec56810556628754bf3b1d43f1413:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY3OGVlM2I3ODI5MWM3NTkxZWMxNGJjNDk1OTgxMGIxYmMyNDgxYjY0MDNjYjMxYjA1NDI0NDkxZGRlZjJkOTAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA2NDBiZDg2OTZjZTAwMzRhMDU3NDgzNTRjYjk2OTYxZGFkMGJhNmJiNzAyZmY1OTE4NThiZTBkMGVlMWM3ODMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkzYWQyYzRjNDg2YmNmYjFkMjg2ZjI3YjYyNmQxYjUwODU1YWU3NWRhNTMzMTk2ODE0NmMyMGE4M2JmZTFiNTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBjNzljYWViY2IxMDZhOTQxNjQwOWVlZTUxZDZjMDAwYWZkMzhkOWQ4YzY5MDBiNGRkNzQ3MWRlZDMyOGJhYzUifQ"
         }
       ]
     },
@@ -17,30 +17,30 @@
       "statement": "parse_bundle walks .md files recursively in sorted order, skips reserved index.md and log.md, and takes the bundle name from bundle.json's name, falling back to the directory name on a missing or invalid manifest.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L242-L270",
-          "version": "repo-lines-v1:sha256:2d5464078d6a3f715093bea326f5dff46c1e62c201ca48ffbf2fb184889f01ed:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkZTFlMDJkMmVkZWVlMjExOTA3OWQ3N2E4MTJjNzVlYTlhYjRjOTM4YzdkYzIwMzQ0OWM0MWQ5NmUwNmFjMDAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVlNmU3ZTZhNWU1MmE2NGMyNDJhNmMzMWY5Zjc2ZTFlNzQ5MWE5NGM1OTZhYjAxMzlmZDIxNDdiNTY0MzM5ZTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI4NjhjMTAxZThiODMzOTBiOTczZjFjZGMwZDdhZGNlMzc2NTI5ZWY5NTE5MWNhYjFhOWViZjBkZjA3MWJmNzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ4NDdjNzYxZDg2OTgyMzdlZjkwOWFmMTE4MjU5N2M3NTdhM2ZkZDA0NjA2NjAxYjNjMTZlMjRkM2Q5MTUzNmIifQ"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L101-L112",
+          "version": "repo-lines-v1:sha256:4b2bb914461d41401591bdb4bbf98f06c1d92862d0d42a636aa92f470e9e1197:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhYzAwMzdiNTE3ZjViYmFjYzU3ZmQ1ZGQ3OWNlNDIwZTQwZjBjYjM2YjQ3MmQxYWNkMjQxZDgzNDI4NWMzOGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM0NzczMzgxNWZhZTE4NGI5MTIyMDNhN2NkN2FlMzk3NWI5NTBiYWUwMDg0ODE3MGJkMjM0OGE5ODEzOTY1NjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJjNGZlMWI0Mzc0MWYxODZlNmNiNzhiNWM1ZjYxY2M5NWU4OGU5NmYyZTlmNGNhYzJlYzQwZmYyZTM2NGExODciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNiNDkzNjI4ZmMzNGFjOWI5MjU2MmM0ZTQyMmM3ZDdlODNiNmE3MzYyYTQxYzcwYzE5NTFlNjQ1MWMzMzYyMTgifQ"
         },
         {
-          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L341-L374",
-          "version": "repo-lines-v1:sha256:cc29a8d3b4fb460cf274fd7977c1b0fc89f26a4891bd458f931ee3bcdd92f3a8:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViMDg3Yzg2ZmQ4YTc5MDQ0NjZjN2NhYWY3NmEzMTE0M2MzNTE0YjJlODgwNDIzMzUwMzJlNmEzODhiN2YyNWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjA2ZjlhNDVlNDI2ZmRkMTE5ZjUwMzU4N2U3YzVjZmRmMWZiZWJiODAzMTc1YmExZmIxNTk0YWZmZWU1MTVlMTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY0NWEwYzgzNjMwZDJiZDE4OGVhMzY1NTY3MmU0NzBhN2VkNTlkZTliZWExNGQzNDk0ODVkM2VkMGYxNmZhYjEifQ"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L374-L402",
+          "version": "repo-lines-v1:sha256:55008a52626e6d6bf99e234ed4a44bf1e64d51327cb6d6eaed46249a62994cb2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkZTFlMDJkMmVkZWVlMjExOTA3OWQ3N2E4MTJjNzVlYTlhYjRjOTM4YzdkYzIwMzQ0OWM0MWQ5NmUwNmFjMDAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI4NjhjMTAxZThiODMzOTBiOTczZjFjZGMwZDdhZGNlMzc2NTI5ZWY5NTE5MWNhYjFhOWViZjBkZjA3MWJmNzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU0NmY1YTk3MjNkMzdlZDU0Y2EyZTdlN2RmMjcxNzg5ZjJlYTQ3OGZhMmVmMzYwNDliMDNlODVlMWY5ZmRlMWMifQ"
         },
         {
-          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L93-L101",
-          "version": "repo-lines-v1:sha256:fdb7b066febd5648e4a5c866a877d4e095dd82a792e48bd7471af2915ecfc7e8:eyJzZWxlY3RlZExpbmVDb3VudCI6OSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDg5M2Y0MGUzNzgxZWI4OTZjODJkMDQ2YTA4MDY3YTExZTM1Y2RmMmYxZGZhZjI2ZmVhOTBiOGRiNjY3NjQxMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYmM5Y2RmMzMzMjE3YzI0MWY3NjU5MzA3ZDI5OTYxYWQyZDM5MjQyMzBjNTZlNjYzOGZmOTEwZmJiMzMwYTRjOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZTg4MTgxY2QwNzNhODg5NTg1ZGY0Y2RiNGUwZTU2YzNiZDAwOWVhMzJlYmJiODgxNjkxM2ExYTIyYjAyZjI1ZCJ9"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L548-L592",
+          "version": "repo-lines-v1:sha256:460b78e6a1a77355742bfe493bc380c9a0b00f79dc8d8c84165d55ded647adb9:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5YWQ5NWNhY2NjZTZkODdiNGRhMGU1YzFhNTkyMmRiNzdjMzM0YzA0ZGFkMzE1ZjZiMjQzMTA5ODY1ZmJiMzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjMWFhM2UzNDllNTk5NTdhYTk5ZTUwY2E0MTQ5ZmQ2NDFlODZmNzJiMTVhYTUxNGVmNDQ3MDhjZDBiYTU2ZWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImVjOGM5Mjg0ZTFlYzM0NTY1NjgzMjkwNzAyOTBiMGU2ZGRmZDIyNjUyMTg0NGVjYzIwYzlhMmNiOGNhMDk4ZmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjhmZmRlYWY3MjFkZmI4MzY0MThmYjMyMjNjOGFhODYxZDFkM2YwNjNiYzRlNzkzOWYxZDYwYTdjMGViZWZiNzUifQ"
         }
       ]
     },
     {
       "id": "claim_9494a3c204204feea3e8fe0a63cd71cf",
-      "statement": "parse_concept requires a non-empty type field, maps engine through ScriptEngine::from_lang (only js/javascript/quickjs are executable), rejects timeout-ms outside 1..=MAX_TIMEOUT_MS, and keeps unrecognized keys as extra_metadata.",
+      "statement": "parse_concept treats a file without a non-empty type as not a concept, refuses an engine other than js/javascript/quickjs (InvalidEngine), a declared engine with no matching fence (MissingProgram), a scopes that is not a list of non-blank unpadded strings (InvalidScopes) and a timeout-ms outside 1..=MAX_TIMEOUT_MS, and keeps unrecognized keys as extra_metadata.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L138-L240",
-          "version": "repo-lines-v1:sha256:e1e1ffbc97148ed2ef5a6caf435af33a20520c6a96036ea8b7b5fdf3c5c63e1e:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAzLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5MDM5ODZjMmZmNDhjNmE4NzM4ZTI5MDZjNDE2NjMzNmMzZjg4YTBjNmNmY2QwZDg4ODEwYTRmMGZiZDBlMWNjIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NmI3ZTg2Y2FjOWVjMWMxM2E3MzY1NmIzZjM2MTIyYjEzN2FmNTY5M2Q2MGQzZDNmZTM0NmJkNDNmMDg1NTUwIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI3N2ZlNWUyNzExZjc0MTJmNmY1MTNiMDNmNWQyMDYzODg1MDc5MGRjYzFlNjQ1MTk4YWFiNmY5NzAwYmVlZjM1IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI0NDMwMTc5NGM4YTRkNTU2MGQ4ZTZmOTBhNzNkZmY3YzYxZmY3NWI4ZTQ4MWM3MjM1MGRiYTM0ZDEyZWYyM2YxIn0"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L1143-L1170",
+          "version": "repo-lines-v1:sha256:7a34c059c6cf0e86c58a78221cbb36ff392097693dc7687d4db28bf7a0c0f16d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1YjVkYzllNDZhMzA1YTc4MDEyMmM0NTZkMjk5ODRmYzZjNjM4NzkwYjViYWJiMDQ1NjhlOTBlZWFmNWQxMDUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQwM2EwMTUxMTE4MWFmNjhjNWZiZmQ0MTE3ZjQ1N2FjMzAzNGZjNDkxOWQ3OWViYmFiYjMwN2M4YWQzODVjZDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc4MzMwMTA2NWIyMDViNmU0NTc2NThjMzg2ODAzMDEyNmI1ZGJhNmZmNTUwMzU0ZDAyY2E1ZWEyMmJmNzY0NzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQ4MjZiM2IzYzE4MTUzZTUwMWMyNTVkMjdmMThlZWM5MTljOTA5YWVjNWRhOTllN2M5OWM4ZDBiM2FkM2M5MDEifQ"
         },
         {
-          "resource": "repo://core/gecko-extension-api/src/okf.rs#L20-L44",
-          "version": "repo-lines-v1:sha256:c335459c8aa36c91e1a758190a58c66c53d6e98cb4305b8dbe0c23ff92a2a5cb:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAwNzdjZjk5ZDdkMmI4Yzg0Y2IwODcyMTE4NDc2ZTdhZjQzZGZjMDU1ZWYzOTg3MDViOGYxZmQ4ZGIwZmFmZmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkOThjYTgzYjg2ZmQ3NGM1OTIyNDAwYTY1YmI2ZWRjMTViOTU2OThhMTA2MzUxMTQxZmE0MDQyNWZmZmNmMDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNhNmM5NWU3MDAyNmUzYzYyMjRjN2E1NzEzOTg5NDZjODA3OWEzODQ2YjU1ZDg4ZTNkY2MwMTU5ZmQ4Nzc5MDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNmNjFlOTIwZWZhZDYyZWIwNWM4OGYwMjNhZjUwM2U4YjNiYzYxMDZhYTgyNmI4YmZlMGRlODQwNjRhOWE2ZDAifQ"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L221-L345",
+          "version": "repo-lines-v1:sha256:197e55510a36dfe5331c9708d76f1b86662bcbcb7c4f776467a6ead9b9feb6a8:eyJzZWxlY3RlZExpbmVDb3VudCI6MTI1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJlYjFhMjk3NDc4ZmEzNzE2NmVjZGQ4OGU3YTZiNjQ4ZGJiY2Y0YTNiMmFjYjBiMmUzMTA1OGQxMTdkYzRjMDA4IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIyMWJmZTNjNjU2OTk5NjM5MmM2MWZlOTY5NGYxNDRmNjMzMjkyYmI0NjY1NDI5M2Y3YmE0OGRlZmZkY2E1ZDFhIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI3YjQwYjYzZjQzN2ZjNjY1OGFjM2IxMGU2OTYyZTgzMjllMjZkODdkYzEwODhlYmQwNDU2M2UzYzg2NWQzNjNhIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIxNGI1MmQxMTc0YjU1NWYyZmNkODk3OWE2ZThhMWVkYTBiZmRjZjBjOTA3ZTQxM2Y5ODUzMGZmZWY3ZTk0ZmMwIn0"
         }
       ]
     },
@@ -49,28 +49,100 @@
       "statement": "extract_program concatenates, in document order, only the code fences whose language resolves to the declared engine, returning None when there is no engine or no matching fence.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L75-L100",
-          "version": "repo-lines-v1:sha256:6cd4a78366d8e7853c29f8de1c756960437913b01011510757a67267c38ccb02:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg3YWM1YmMwNjcyMTUyMzBiYjFhZTRmMzY3ZGIzNGFmOTkzM2RlZDI3YTBlMDZkZDQ0MmYzNjVjMmVmMmQxNmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMTM0N2JhM2IyMjQ1NWI2OWZkNmY5ZjAyM2UyZTFhYzI1MTJhYjdjZWEzOWI5NzQ4MTZjZTkzOTMyNmQ2NmEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ4ODU5MjEwZWJjYjEyY2Y2OGM2MTYyMjJmYzU2MGMxZjY4ZTJmYTMxZjYzMDQ5M2RmODA5NTg4ODdkNTdhZjkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNjMWQxNDQyNTViODAxMDIzZTgxNzJkM2ZhMTEyZGI4MGM4ZTY0ZGM0ZWM5MWFhNzIwZTBiZWE0NjUwN2YyZDQifQ"
+          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L80-L110",
+          "version": "repo-lines-v1:sha256:01bbc6909a3ff4e12b0145ba9065839636db320c4a74f934a2b4d0b4102b6d69:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImEyZWJiYTNhNThmMzQ2YzVhYjRjZWQ1ODMwYjk1NDcyMjhlMDlhOTk1MWYyOTRkMDk0N2YwMTE5Njk2NDE0OTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ5ZWY3YTZjNTU1YjRiNDhiYWFkZDg2OThjOWUzYzkxMTU5NTRjN2M3N2M0Yzc4ODdiNTliMGNiMjVkOGQ3N2YiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY0YWIxMDQ0NDkwNzQwODY3ZjcxYTFmODViZTFjMDc1M2EwNTk5Mjc1NWU1ODQzNjNhNzg4YmQzN2U0NjdiYjcifQ"
         }
       ]
     },
     {
       "id": "claim_1b386eb2fcf8433ba71a92761858a4ba",
-      "statement": "extract_links treats http(s) targets as citations, .md targets as internal links resolved relative to the source concept, and skips image links.",
+      "statement": "extract_links treats http(s) targets as body-link citations, .md targets as internal links resolved through resolve_relative_path, and skips image links; parse_bundle keeps a concept's body-link citations only when it has no sources.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L100-L130",
-          "version": "repo-lines-v1:sha256:00f83001dba9461b34e81eb55534bf94a7e3b039cb89304031fad57d6ea6b94a:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMTM0N2JhM2IyMjQ1NWI2OWZkNmY5ZjAyM2UyZTFhYzI1MTJhYjdjZWEzOWI5NzQ4MTZjZTkzOTMyNmQ2NmEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNjY2FjNjkwYmUzMGZkZGNhYWU0ZjI2MDA1MWZiOWI4YjU5NjEyZWM1MzUyOTk3MGZiZjUzZTY2MTk5ZGM1NzkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjgwYTI2MmE2NzY4YTZhMzg4YWRkMWY0YzE3ZDI1MzYzNjIyYmQyYmJlN2E4OWU1YjNlNjMwMzljYzUyMWM3ZWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJhODMzMGMxMDdkNzg4ZTQ2MDU4NTFjMjkwY2MwYjM5MThmM2M3MjhhYzdlNTQ4YWY3MzZjYzU5MDIzZTZlMjYifQ"
+          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L24-L62",
+          "version": "repo-lines-v1:sha256:884d44a0125ddf5fde95cca55076ae6d3115eee19ecd1dc72f132bdff3c98e8e:eyJzZWxlY3RlZExpbmVDb3VudCI6MzksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE0ZmIwZmQxODAyY2Q2ZmYyM2FmODI3OGE3MTU4ZjMwNmUyY2Y1OTQ4MmY0MzY5ZDQ0MmRhOTBlNzc4ZjVlNzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRkM2Y0ZDUwOTQ2NzM3ZDNiOWE5MDk0ODA2ZDkzMjAyMGVkY2YyNmIyOTIwMmJlMDgzNDU3YjIzNDZkNDdhNjkifQ"
         },
         {
-          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L20-L56",
-          "version": "repo-lines-v1:sha256:421ce0f7e0749996211cbbe20451777209f9563effbb257b19461f4fd391b4ea:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNjMzk5YmEwMWM3NjhkMmNlOWFmOTAyMTA1MGRmMDdkMjdmOWE4YTFlNTEyZmNkMTMzZDFkNDE5MzJjYjRlZjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMzMmY4Nzk5YWYxNjYwMWQyZmYxOTc5OTU4ZGUyMjhhOTYzODMwODg2NjZmY2Y5NGJjMWM2MWUwNmM5M2QxMTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjZlYTA3NDgwMjYxMTdjZmNhYWU2Yzc0MzYyOWFlMTY1YjdkMjI0MTJhZWZmNGQwYzhkNjEwYjYyYWZlYTk3YjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVhNDk1ZTBkYWYzNGIzNDY4MzkwZTRiZjRmODFmZGM0MzUwY2Y3YmI1ZWMzM2Q4OGIxM2MwNmI2M2VjZmRhOWUifQ"
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L417-L424",
+          "version": "repo-lines-v1:sha256:9b706dd1a6f58fb584a919e7c0dddbe455ea33e7dd2e2ae0bcf611562bdc0327:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMmIyZTdlMmNkNTdhMThlMmQzZDA2Yjg1NjIzZDA3ZjFhMzU0ZWE3YzY3NDBlNmM0ODI3ZWQxMTJiYzYzNWI2NiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzY3OTFkNDU3MWJjMDRmYWY4NDEzYmQ5YTM4OWViNTU1YWNjZDNlNDQ1MjFhOTY2NGQ3MjRmNDc3NjU5N2Y1OSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_a912947e84514008a6a17c9072cbef0a",
+      "statement": "Links and path fields resolve through one resolver that treats a URI scheme as an absolute URL, strips the fragment and query, percent-decodes each segment (refusing invalid escapes and segments decoding to a slash, NUL or invalid UTF-8), and resolves a leading slash from the bundle root and anything else from the file's directory.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L125-L190",
+          "version": "repo-lines-v1:sha256:1cedf4bdbb41df6134a0874f1f9001d30418604bc84b02f0cc029ec9c484cb6a:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYzZGU0Y2I5NDM5NWQ0MTc1N2RjZTYzYzFjMDU0MGExYjM0Y2Q4NDAzM2M3YThiYjM4ODcyYTBhNDQwZTBmMTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNkNjQ3ZTM4OWM5Mjc0MWFmYzE1NDA4ZTYyNDI3MzkyMTBlMjdiYTQ1NmIyNmNjZDhkYjU5MTVhOTAyYjMzYTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjExZjlkYWRkNjIwOTI2ZmU2NmIzNjZhYmZhNTBhYWM0MDZmYWJjYzYwYjkyNmI1MjE1ODc1MTI2ZTJiNzhiODQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_6868d705d06841a48b636708155ae504",
+      "statement": "Path fields get the v0.2 root fallback only in a bundle declaring no version or exactly major.minor at or below 0.2, and only for a value without a leading slash that names no concept from its directory; links never fall back.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L995-L1040",
+          "version": "repo-lines-v1:sha256:4f3082ca5fd3e8f4112824b8e9eb1d7eb6fbcbb971c2b0c69aceafe8b9fda698:eyJzZWxlY3RlZExpbmVDb3VudCI6NDYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkODEzZDM1YTY3Y2I5NGRkYWIxMjNkY2RkMTIyZDkxNGYxYzhmODBkN2MzMmFjZmQ1NDUwYWM4N2FkNjA2MWEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjcwOGU1NjE5ZWIzMjQ1NTRmMDk4NDQ0MmY3NjdiN2I1YmQ5NDAzMmFkMjBjOGUxZGVkZjlmOWM3NWQ3NGEyYmYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk1NTRiNjgzMDkyZDgxMjQ1OGRlZjE1NDU2NDIxMzNhZTllZTdjODlkOTRiZTQxNjczMjgyMDM1ZTcxNDNjMGIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1554b8b69a89473eb27e0965f07a72a3",
+      "statement": "Each sources entry resolves to an external resource as written for a URI scheme or a value naming no concept, to the cited concept when it names another concept of the bundle, and to no citation with a warning when it names the concept itself; a skipped, untyped or unknown entry keeps the raw sources in metadata-json.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L918-L995",
+          "version": "repo-lines-v1:sha256:1c583e03a3851cd028349540ef51bcaced281fd7b20e22ba7c5561ac2cd3e137:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhlNzA1ODdmNDMwODc0NzlkNDFlNzI2MmFmYWY3N2U3M2YzMzU0ZGQzZWEzYmY4MTYyNGJhYzE0NWU1NThkZDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc0NDVjMGJiZGJhZDZkMWFlNzY0MGM5NzE4YTEzNzdjMTNkMTQxYzY2OTFiODVhZWQ4MDUzNTM5MGJhNzU5OGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg0YmJkN2MyYWI5ZGVkOGNhYzFmMjEwYmU5MDFjY2FlZDdhN2E3Zjc2YTU0YWNiN2NkMGM3Y2NmMmE0NGNhMzgifQ"
+        },
+        {
+          "resource": "repo://core/gecko-engine/src/okf/sources.rs#L1-L60",
+          "version": "repo-lines-v1:sha256:937aaa6518aa600577c8cce1a0fbe0f68937034c46255edd5beb161221cdbd7a:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI5NmNmZmNmZDc3N2IwM2IzYzRjMzUyMDk1ZTYyYzdlNGY1YzJkYmY2Y2Q0Yzc2YTczYWNkOGM4MTY5ZjU0ZjEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU2YmU2NDU1ZjA5YzY2MGYyMjAxMTA3OGYyNzgzNjliOGNkZTYyZmExYzZiZGRiZDdlMDM4ZTU0NjYyNTgxOWMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZkZjc0ZGUwMjBjMjdmZTk1NTJkZDUzODc3NjFiZjMxZTYxZDZhNWY2M2RlZTlhNzUxNGNlYWZjYjE3MGY0MTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_a9d6197ec04241f2b8775bac973e169d",
+      "statement": "A concept with sources or a string superseded_by has its file hash salted with its length-prefixed resolution outcomes, so a change in another file that changes an outcome rewrites the concept.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L1036-L1068",
+          "version": "repo-lines-v1:sha256:072b113bb4724cfcb478e49b2ce44b39f1ec96906db2da437f7ba8209922b615:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0N2JkZTc5YmZjM2FiNmUyOTE1OWI5MzU1ZTdlNTgyYzQ2NmI0ZGY1ZDI2ODA3ZjI2YzFjYzk5MDkxOTFmODciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY0YzZhMDZhMWJhMmJiY2UyNDQ5OTFkODBmMzYzZGRkNzRmMTFlZTRhODI5ZDRkYmEyY2JmZDY2ZTEzZWMwYzgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA2YzJjZDg3ZDg2NGY0YzdkZjFjMWEyN2UxMWQyZWM5MzU0NmYwMGJiYjMyODU2Mjc0ZTRlMGM2ZGVjNjgzYWYifQ"
+        },
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L460-L490",
+          "version": "repo-lines-v1:sha256:e41623d12ad3048f5392d68e785c99478043b74ff168fd076ef375ec7fcd3146:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBjNjQ3OWNjMjMwNDQwZmQ0MWU4MjI0MjE4Njc5Njk4NTU5ZDI4OTNiZDY3YjQzODBhZmFiODExYjM4YTU1YWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ1YTNmYWUxOTg5YTFiNTE1ODkzZDYzMjVlMjRhNzIwMDNhZDQzZDUxNjIwOGQzNzYzMzZmODVhZjlhNGQyODAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdkNmVjNTg0OGVjN2RiNTk0MGU4ZDQzYjU0YmU5Y2U5NzFhNTI3NzMyZDI2ZDFmOTc1M2Q4MWIwY2M3NmIyMGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjllNjAwZGE5MWEzZjBjMjNiZWU1NTJlYzk2M2IyNmYzZTZhMDk0ZWYyOTlmMzBiMzQxOGFlZjk1YWIyZjY4OTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7be23ccc7c1f4139ba15a925a885fa2d",
+      "statement": "In a concept whose sources declare an id, a footnote label matching no declared id is warned about; a concept whose sources declare no id is not checked.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/linker.rs#L186-L245",
+          "version": "repo-lines-v1:sha256:5afa02461f3a90dd05f717a0a5ff1aa52bb08ec6cff2c1bf3610274358631495:eyJzZWxlY3RlZExpbmVDb3VudCI6NjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE3NjZiMjQzZDU0MzBlODdlYjZiZWZmNjI0NzkxMzE4NTg0MWI4ZWZlMDNhYWIyOWZiZTIxOGY4MDg2ZDcwNzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhmOWM4YThhYmYwZTQ0MzI5NjI4ZmUzNGU5Y2ZhMTdmMmY0ZjQ1Nzg1YzgxOWNiNzU0NTM0YTgyYjRkYTI3NzQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjFhNDU1ZmFjZjAwOWFlNTNjNGIwNGViODBkZGJhZDkyOWQzODBjYmVjZDJjYTY3MjRiM2M3ODIxYzhiOTE4OWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMyM2JjZjNlOWJhNjkxNDgzM2RkMzhjNTg5NTJmMWMyYTBkZjI3ZTVkY2Q4MTBkZmE3N2U1NTdlNzI1OWM4OTcifQ"
+        },
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L484-L503",
+          "version": "repo-lines-v1:sha256:8c56fcf89005e54e1166f458c341251e5e3acf5a0c950e98d4b843aefe68260e:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5NDk2OTFhMDIyMjNiZjcxNGNlNjU4YmQxOTk5ZjIzNTUwNjc2ZjMzN2Q0MmU0Y2JjMmZmNjc3ODJmNjUwY2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRkNTMxMGM2NmQ4ZDVkNGNiMTM5Y2IwNWVkN2RjM2E0OGRkYmVjNTAzMzM0YWIxZTU4ZjlkYzk4ZDk4ZjA0M2YiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjIwY2Q4MzA1Y2YwMWE0YmI0YjdjYzM4OWY5MjE3MDhmZGE4YjY0NDg5ZjEyMmU1NDRjZDZkNjAzZTk2YjkxMzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJlZmRmOTkwN2YxNjRhNjM1MDU1ZTQ0YTUxMzRmNzI3YjQwMmU3ODBlZDhhZGVkNTkxNjI1M2E0MTU2MzUxOGQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0a79b1294a7b4ec5b6e5356c02de8285",
+      "statement": "The bundle description comes from the root index.md when it gives one and falls back to bundle.json's.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L517-L524",
+          "version": "repo-lines-v1:sha256:9bb15922c46a21960aea49a78854ff4f5550e1fd0e187a3eea310d9b3c0097fa:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMDA1OTBiNzRjNmYwNjgwN2UxZTA4MjA4YjU3OWY2ZDhkYTdhOTFkZDg0MDU3NzVlZDQyYWVmNTQyNTg5M2QwNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTRlMzRmNDc1M2M5YjdmN2I3ZmFhMmE5YmY1ODc1YTFkNzkzZmFlNWFjZTNjOGJhMzRhZmViNTM0YTEyZjY2ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTU1YjA1ZDU5MGIwODBhYTcwODI0ZmU3ZjNkZjhhZDMzMGU5MmIxN2E5ZjU1ZWQ4OTZiOTI2NjE1ZjRhNzQ4ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTMwZTZkMTkyMjI2MTBiMmNjNDliYjU5Y2I5MjcyYmRkYmQ0OThhOTNjMWI4M2U4OTM5MGFhN2U0NTM4ZjkzZiJ9"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

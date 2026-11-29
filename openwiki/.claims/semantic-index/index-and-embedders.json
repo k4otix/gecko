@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:6850a0412a788627164ae962b9c0959a88f9d9785dee4eac0ed3a4e4e7e4ed1d",
+  "pageVersion": "sha256:d793efd5996eb0906233b1301f67ea24fa8c9d7eadefa1f57c1d9b9b9e5637f8",
   "claims": [
     {
       "id": "claim_db7f21e159dc40628a4999996cdf9e4d",
@@ -61,7 +61,7 @@
       "statement": "build_epistemic_writer uses no index when disabled, accepts only the hnsw backend and the stub or candle embedder, opens the per-database index file on the blocking pool, and reconciles it with the graph before serving recalls.",
       "evidence": [
         {
-          "resource": "repo://gecko-bin/src/main.rs#L1007-L1095",
+          "resource": "repo://gecko-bin/src/main.rs#L1015-L1103",
           "version": "repo-lines-v1:sha256:58607f8b4f230856a75d2e568b8469607d733f63c5a3f8b464f4c67eed5a5e69:eyJzZWxlY3RlZExpbmVDb3VudCI6ODksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM0ZDJhM2I2Yzk1ZTYzMTNhNDRhZGM5MzEwOGMwYjYxZjhiNTM3OTg0MDY3YzJmYjFmNmExOWMzNGIxYWU1NTgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUwN2ViN2VkMzg0NDU4NjcwOGZjM2Y0NmQ2MjliNTNkM2RjMTlhZGNkMGRjYzdmMmI5Njc0NzVjM2ZlNDdmNzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJmMDA4ZmI0ODZlYWNlYzFmM2RmMGY0ZmUzMzJlZmQ5MTlkMmE0ZTIyYjc4ZTkzNDdiZmJmODBiOWY0ODA2MDkifQ"
         }
       ]
@@ -79,6 +79,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

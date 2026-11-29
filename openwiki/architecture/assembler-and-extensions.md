@@ -5,7 +5,7 @@ description: How GECKO composes the core engine with domain extensions at compil
 tags: [architecture, extensions, assembler, host-bridge, schema]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-970e511107776faf68c7ab0f
     resource: repo://core/gecko-extension-api/src/lib.rs
@@ -15,7 +15,7 @@ sources:
     resource: repo://gecko-bin/src/main.rs
   - id: openwiki-source-a406fa03fc281d8b70222054
     resource: repo://scripts/check-extension-deps.sh
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Assembler Pattern and Extension Contract
@@ -40,8 +40,7 @@ GECKO ships as one binary (`gecko-bin`) that statically links the core engine wi
 | `on_init()` | Hook run after the extension's schema is applied. |
 | `call_import(name, args)` | Synchronous dispatch; the default errors with `Import '<name>' not implemented`. |
 
-<!-- openwiki: broken internal link [/openwiki/database/typedb-and-schemas.md] link "/openwiki/database/typedb-and-schemas.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-A `SchemaMigration` runs only while the database's exported schema text still contains its `applies_when` marker, so it is skipped on fresh databases and on ones already migrated. See [TypeDB Access, Schemas and Migrations](/openwiki/database/typedb-and-schemas.md).
+A `SchemaMigration` runs only while the database's exported schema text still contains its `applies_when` marker, so it is skipped on fresh databases and on ones already migrated. See [TypeDB Access, Schemas and Migrations](../database/typedb-and-schemas.md).
 
 ## Registration and activation
 
@@ -66,8 +65,7 @@ Fragment authoring rules (subtype the concrete `concept` for records, persist qu
 
 ## Host-import seams
 
-<!-- openwiki: broken internal link [/openwiki/sandbox/wasm-executor.md] link "/openwiki/sandbox/wasm-executor.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-A playbook calls `gecko.callExtension(ext, func, args)`. The sandbox checks the S3 scope before anything else (see [WASM Sandbox Executor and Host ABI](/openwiki/sandbox/wasm-executor.md)), then invokes a single `ExtensionCallback` (`Arc<dyn Fn(&str, &str, Value) -> Result<Value, String>>`). Two seams service that callback:
+A playbook calls `gecko.callExtension(ext, func, args)`. The sandbox checks the S3 scope before anything else (see [WASM Sandbox Executor and Host ABI](../sandbox/wasm-executor.md)), then invokes a single `ExtensionCallback` (`Arc<dyn Fn(&str, &str, Value) -> Result<Value, String>>`). Two seams service that callback:
 
 - **`call_import`** — synchronous, receives only `name` and `args`; no graph, no writer, no run identity. Missing or invalid fields must error, never default.
 - **Host bridge** — a wrapper callback that captures host-owned capabilities, intercepts its own extension's functions, and delegates every other call to the callback it wraps. Bridges drive async work with `tokio::task::block_in_place` + `Handle::block_on`, which requires the multi-thread runtime.
@@ -87,9 +85,7 @@ cyber_extension_callback (if cyber-gecko registered)
 - It mints exactly one `RunContext` per run (actor `system`, source `ExecutableDoc { concept_id }`). The sandbox can never construct one.
 - The cyber bridge gets the store as a read-only `GraphReader` and a `BeliefEdgeWriter` bound to cyber-gecko's declared edges (`MemWriter::edge_writer_for("cyber-gecko")`), which fails if the registry has no cyber edges.
 
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/extensions/cyber-gecko.md] link "/openwiki/extensions/cyber-gecko.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-No extension is ever handed mem's `EpistemicWriter`; the binary binds it to mem's own bridge only. The bridge type lives in the API crate so an extension can define its bridge without the engine, but the fold happens in the binary because the host owns everything a bridge captures. Details of each bridge: [Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md) and [cyber-gecko](/openwiki/extensions/cyber-gecko.md).
+No extension is ever handed mem's `EpistemicWriter`; the binary binds it to mem's own bridge only. The bridge type lives in the API crate so an extension can define its bridge without the engine, but the fold happens in the binary because the host owns everything a bridge captures. Details of each bridge: [Sandbox → mem Bridge](../memory/sandbox-mem-bridge.md) and [cyber-gecko](../extensions/cyber-gecko.md).
 
 ## Adding an extension
 

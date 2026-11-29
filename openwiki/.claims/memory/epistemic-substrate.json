@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:3511fd148a5616248c1b301e0285ecebf7f6014b44efe3256dfb4b744a9ad391",
+  "pageVersion": "sha256:13f92942acb8124d3c502b4c1fb77335a9f687d742a0a6adbc0730ba760031ca",
   "claims": [
     {
       "id": "claim_39f6385e86734cfbacd6b8d7845b44a9",
@@ -95,7 +95,7 @@
       "statement": "supersede, retract, contest, rests_on and derive evidence act only on beliefs visible to the RunContext actor, refusing another agent's private belief with the same message as a missing one.",
       "evidence": [
         {
-          "resource": "repo://docs/refactor/KNOWN-LIMITATIONS.md#L200-L243",
+          "resource": "repo://docs/refactor/KNOWN-LIMITATIONS.md#L344-L387",
           "version": "repo-lines-v1:sha256:5df6f951bbb0b9009edfc1392c365fc8163bd8b377c6f484ed0c627af43a5dc2:eyJzZWxlY3RlZExpbmVDb3VudCI6NDQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJjMzcxNjUyOTU0YzQ5ZmUyOTdkY2RlMjI4OWQ5MmI5ODg3ODc1ZWU5NmZhY2NjZDdkODA1MDUyMWFjMjlhMjgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBhZjBhZmRjYzkzZTQwNGI0M2ExNzNjZTQ1NTA4YmI3MzI3ZTQ0MWVhODE3NjU0ZTk1MTllMDc4YzZjMzkyZTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMzMzM5NWI1YjBiMWRjN2IyNTdkMDlmNjljOGY2ZGFmNzVjMjZhODQ4MTBkNzdlNDE5Mzc5ZjVjYmIyMzI5NTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI2MGQxZjEzNTJkMjNlMWMzOWM3MmIyNTg1NjU5ZDZhNTg0N2FhMDhmODJiY2UxZmQ0NGUwZTZiOGM1YWZiZDYifQ"
         }
       ]
@@ -103,6 +103,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }
