@@ -269,6 +269,8 @@ pub struct OkfBundle {
     pub bundle_license: Option<String>,
     pub concepts: Vec<OkfConcept>,
     pub links: Vec<OkfLink>,
+    /// Each concept's citations, in concept order: its resolved `sources` entries, or,
+    /// for a concept without `sources`, its http(s) body links.
     pub citations: Vec<OkfCitation>,
     pub hierarchy: Vec<HierarchyEdge>,
     /// Each deprecated concept's resolved `superseded_by`, in concept order.
@@ -278,7 +280,8 @@ pub struct OkfBundle {
     /// Warnings about what the parser skipped or could not read: the root index's
     /// metadata, then each skipped symlink in walk order, then each Markdown file
     /// that is not a concept and each unreadable concept value, in file order, then each
-    /// `superseded_by` that gives no edge, in concept order. A concept's value stays in
+    /// `superseded_by` that gives no edge, then each `sources` entry that names its own
+    /// concept or repeats an earlier target, in concept order. A concept's value stays in
     /// its `metadata-json` as written; an unreadable root-index value (`okf_version`,
     /// `title`, `description` or `license`) is not recorded.
     pub warnings: Vec<String>,

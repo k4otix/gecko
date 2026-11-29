@@ -36,7 +36,6 @@ pub struct SourceEntry {
 /// A concept's `sources`: its readable entries in order, the value as written, and
 /// whether that value must stay in `metadata-json`.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct ConceptSources {
     pub entries: Vec<SourceEntry>,
     pub raw: Value,

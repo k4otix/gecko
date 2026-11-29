@@ -13,7 +13,8 @@ use super::linker::{extract_links, extract_program, has_uri_scheme, resolve_path
 use super::provenance::{is_empty_value, take_provenance};
 use super::sources::{ConceptSources, take_sources};
 use super::types::{
-    HierarchyEdge, OkfBundle, OkfConcept, OkfSupersession, SCRIPT_ENGINE_LANGS, ScriptEngine,
+    CitationOrigin, CitationTarget, HierarchyEdge, OkfBundle, OkfCitation, OkfConcept,
+    OkfSourceSignals, OkfSupersession, SCRIPT_ENGINE_LANGS, ScriptEngine,
 };
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
@@ -107,7 +108,7 @@ pub fn is_reserved_file(file_path: &Path) -> bool {
 /// The version of how this parser reads an OKF file, salted into every concept's
 /// `file-hash`. Bump it whenever a parser change alters what an unchanged file stores:
 /// every stored hash then differs once, so the next sync re-reads each file.
-pub const OKF_READ_VERSION: &str = "2";
+pub const OKF_READ_VERSION: &str = "3";
 
 /// A concept's change-detection hash: SHA-256 over [`OKF_READ_VERSION`], a NUL
 /// separator, then the file's raw bytes, as lowercase hex.
@@ -166,7 +167,6 @@ pub(crate) enum ParsedFile {
         concept: Box<OkfConcept>,
         warnings: Vec<String>,
         superseded_by: Option<String>,
-        #[cfg_attr(not(test), expect(dead_code))]
         sources: Option<ConceptSources>,
     },
     NotAConcept(Option<String>),
@@ -385,6 +385,7 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     let mut citations = Vec::new();
     let mut hierarchy = Vec::new();
     let mut superseded = Vec::new();
+    let mut sources = Vec::new();
     let mut warnings = Vec::new();
     let root_index = read_root_index(&bundle_root, &mut warnings);
 
@@ -397,14 +398,14 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
             continue;
         }
 
-        let (concept, concept_warnings, superseded_by) =
+        let (concept, concept_warnings, superseded_by, concept_sources) =
             match parse_concept(file_path, &bundle_root)? {
                 ParsedFile::Concept {
                     concept,
                     warnings,
                     superseded_by,
-                    sources: _,
-                } => (*concept, warnings, superseded_by),
+                    sources,
+                } => (*concept, warnings, superseded_by, sources),
                 ParsedFile::NotAConcept(w) => {
                     warnings.extend(w);
                     continue;
@@ -412,10 +413,12 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
             };
         warnings.extend(concept_warnings);
 
-        // Extract links and citations
+        // Links, and the body-link citations of a concept without `sources`.
         let (concept_links, concept_citations) = extract_links(&concept.body, &concept.concept_id);
         links.extend(concept_links);
-        citations.extend(concept_citations);
+        if concept_sources.is_none() {
+            citations.extend(concept_citations);
+        }
 
         // Determine parent directory for hierarchy. Since concept IDs are the
         // bundle-relative path (no prefix), a parent directory's path IS the
@@ -458,15 +461,37 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
 
         concepts.push(concept);
         superseded.push(superseded_by);
+        sources.push(concept_sources);
     }
     let fallback = path_fallback(root_index.okf_version.as_deref());
-    let supersessions = resolve_supersessions(
+    let ids: HashSet<String> = concepts.iter().map(|c| c.concept_id.clone()).collect();
+    let (supersessions, superseded_outcomes) = resolve_supersessions(
         &bundle_root,
         &mut concepts,
         superseded,
+        &ids,
         fallback,
         &mut warnings,
     );
+    let resolution = resolve_sources(
+        &bundle_root,
+        &mut concepts,
+        sources,
+        &ids,
+        fallback,
+        &mut warnings,
+    );
+    citations.extend(resolution.citations);
+    for ((concept, superseded), mut outcomes) in concepts
+        .iter_mut()
+        .zip(superseded_outcomes)
+        .zip(resolution.outcomes)
+    {
+        outcomes.splice(0..0, superseded);
+        if !outcomes.is_empty() {
+            concept.file_hash = salt_with_outcomes(&concept.file_hash, &outcomes);
+        }
+    }
 
     // Deduplicate hierarchy edges
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -790,19 +815,24 @@ fn take_superseded_by(
 /// It gives an edge only for a concept whose `status` is `deprecated` and a value that
 /// resolves to another concept of the bundle. Otherwise the value goes back into the
 /// concept's `extra_metadata` as written, with a warning unless it is an external URL
-/// on a deprecated concept. Each concept with a value has its `file_hash` salted with
-/// the outcome, so a change in another file that changes it rewrites the concept.
+/// on a deprecated concept. It returns the edges and, per concept, the outcome its
+/// hash is salted with, so a change in another file that changes it rewrites the
+/// concept.
 fn resolve_supersessions(
     bundle_root: &Path,
     concepts: &mut [OkfConcept],
     superseded: Vec<Option<String>>,
+    ids: &HashSet<String>,
     fallback: bool,
     warnings: &mut Vec<String>,
-) -> Vec<OkfSupersession> {
-    let ids: HashSet<String> = concepts.iter().map(|c| c.concept_id.clone()).collect();
+) -> (Vec<OkfSupersession>, Vec<Option<Outcome>>) {
     let mut edges = Vec::new();
+    let mut outcomes = Vec::new();
     for (concept, value) in concepts.iter_mut().zip(superseded) {
-        let Some(value) = value else { continue };
+        let Some(value) = value else {
+            outcomes.push(None);
+            continue;
+        };
         let path = bundle_root.join(&concept.source_path);
         let path = path.display();
         let problem = if concept.provenance.status.as_deref() != Some("deprecated") {
@@ -810,10 +840,10 @@ fn resolve_supersessions(
         } else if has_uri_scheme(&value) {
             None
         } else {
-            match concept_target(&value, &concept.concept_id, &ids, fallback) {
+            match concept_target(&value, &concept.concept_id, ids, fallback) {
                 Some(target) if target == concept.concept_id => Some("names the concept itself"),
                 Some(target) => {
-                    concept.file_hash = salt_with_outcome(&concept.file_hash, Some(&target));
+                    outcomes.push(Some(Outcome::Supersession(Some(target.clone()))));
                     edges.push(OkfSupersession {
                         source_id: concept.concept_id.clone(),
                         target_id: target,
@@ -829,12 +859,121 @@ fn resolve_supersessions(
                  kept in metadata-json"
             ));
         }
-        concept.file_hash = salt_with_outcome(&concept.file_hash, None);
+        outcomes.push(Some(Outcome::Supersession(None)));
         concept
             .extra_metadata
             .insert("superseded_by".to_string(), value);
     }
-    edges
+    (edges, outcomes)
+}
+
+/// What a source entry cites once the bundle is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceOutcome {
+    Concept(String),
+    External(String),
+    SelfCitation,
+}
+
+/// A resolution outcome that depends on other files, salted into a concept's hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// A `superseded_by`: its target, or `None` when the value is kept.
+    Supersession(Option<String>),
+    Source(SourceOutcome),
+}
+
+/// The citations resolved from the bundle's `sources`, and per concept, in concept
+/// order, the outcomes to salt its hash with and the `id`s its entries declare.
+struct SourceResolution {
+    citations: Vec<OkfCitation>,
+    outcomes: Vec<Vec<Outcome>>,
+    declared_ids: Vec<Vec<String>>,
+}
+
+/// Resolves each concept's `sources` entries (OKF §5.1, §6) against the bundle's
+/// concepts. A `resource` with a URI scheme cites an external resource as written;
+/// one that resolves to another concept cites it; one that names the concept itself
+/// cites nothing, with a warning; anything else cites an external resource as written.
+/// A later entry without an `id` that cites the same target as an earlier one is
+/// skipped, with a warning unless it is identical. When anything was skipped, left
+/// untyped or unknown, the `sources` value goes back into `extra_metadata` as written.
+fn resolve_sources(
+    bundle_root: &Path,
+    concepts: &mut [OkfConcept],
+    sources: Vec<Option<ConceptSources>>,
+    ids: &HashSet<String>,
+    fallback: bool,
+    warnings: &mut Vec<String>,
+) -> SourceResolution {
+    let mut resolution = SourceResolution {
+        citations: Vec::new(),
+        outcomes: Vec::new(),
+        declared_ids: Vec::new(),
+    };
+    for (concept, concept_sources) in concepts.iter_mut().zip(sources) {
+        let mut outcomes = Vec::new();
+        let mut declared = Vec::new();
+        if let Some(concept_sources) = concept_sources {
+            let path = bundle_root.join(&concept.source_path);
+            let path = path.display();
+            let mut keep_raw = concept_sources.keep_raw;
+            let mut unkeyed: Vec<(CitationTarget, &OkfSourceSignals)> = Vec::new();
+            for entry in &concept_sources.entries {
+                let resource = entry.resource.as_str();
+                declared.extend(entry.signals.id.clone());
+                let outcome = if has_uri_scheme(resource) {
+                    SourceOutcome::External(resource.to_string())
+                } else {
+                    match concept_target(resource, &concept.concept_id, ids, fallback) {
+                        Some(target) if target == concept.concept_id => SourceOutcome::SelfCitation,
+                        Some(target) => SourceOutcome::Concept(target),
+                        None => SourceOutcome::External(resource.to_string()),
+                    }
+                };
+                outcomes.push(Outcome::Source(outcome.clone()));
+                let target = match outcome {
+                    SourceOutcome::Concept(id) => CitationTarget::Concept(id),
+                    SourceOutcome::External(value) => CitationTarget::External(value),
+                    SourceOutcome::SelfCitation => {
+                        warnings.push(format!(
+                            "Concept file '{path}' has a 'sources' entry ({resource}) that \
+                             names the concept itself; it is kept in metadata-json"
+                        ));
+                        keep_raw = true;
+                        continue;
+                    }
+                };
+                if entry.signals.id.is_none() {
+                    if let Some((_, earlier)) = unkeyed.iter().find(|(t, _)| *t == target) {
+                        if **earlier != entry.signals {
+                            warnings.push(format!(
+                                "Concept file '{path}' has a 'sources' entry ({resource}) \
+                                 without an id that cites what an earlier one does; it is \
+                                 skipped and kept in metadata-json"
+                            ));
+                        }
+                        keep_raw = true;
+                        continue;
+                    }
+                    unkeyed.push((target.clone(), &entry.signals));
+                }
+                resolution.citations.push(OkfCitation {
+                    source_id: concept.concept_id.clone(),
+                    target,
+                    origin: CitationOrigin::Source(entry.signals.clone()),
+                });
+            }
+            if keep_raw {
+                concept
+                    .extra_metadata
+                    .insert("sources".to_string(), kept_as_written(concept_sources.raw));
+            }
+        }
+        resolution.outcomes.push(outcomes);
+        resolution.declared_ids.push(declared);
+    }
+    resolution
 }
 
 /// Whether a bundle's path fields get the v0.2 root fallback (OKF §6.2, §12.1): it
@@ -879,18 +1018,26 @@ fn concept_target(
     })
 }
 
-/// `file_hash` salted with a `superseded_by` outcome: SHA-256 over the hash, a NUL, and
-/// `edge\0<target>` for an edge or `kept` for a value kept in `metadata-json`.
-fn salt_with_outcome(file_hash: &str, target: Option<&str>) -> String {
+/// `file_hash` salted with the resolution `outcomes` of its concept: SHA-256 over the
+/// hash, then each outcome's tag and value, each preceded by its byte length as a
+/// big-endian `u64`, so adjacent outcomes cannot run together.
+fn salt_with_outcomes(file_hash: &str, outcomes: &[Outcome]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(file_hash.as_bytes());
-    hasher.update([0]);
-    match target {
-        Some(target) => {
-            hasher.update(b"edge\0");
-            hasher.update(target.as_bytes());
-        }
-        None => hasher.update(b"kept"),
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    for outcome in outcomes {
+        let (tag, value) = match outcome {
+            Outcome::Supersession(Some(target)) => ("edge", target.as_str()),
+            Outcome::Supersession(None) => ("kept", ""),
+            Outcome::Source(SourceOutcome::Concept(id)) => ("concept", id.as_str()),
+            Outcome::Source(SourceOutcome::External(value)) => ("external", value.as_str()),
+            Outcome::Source(SourceOutcome::SelfCitation) => ("self", ""),
+        };
+        field(tag.as_bytes());
+        field(value.as_bytes());
     }
     hasher
         .finalize()
@@ -1272,6 +1419,7 @@ def calculate_monthly_revenue():
     fn the_read_version_salts_the_file_hash() {
         let raw = "---\ntype: guide\n---\n";
         let c = concept_of(raw);
+        assert_eq!(OKF_READ_VERSION, "3");
         assert_eq!(c.file_hash, concept_file_hash(raw.as_bytes()));
         assert_ne!(c.file_hash, sha256_hex(raw.as_bytes()));
         assert_eq!(c.file_hash.len(), 64);
@@ -2999,6 +3147,241 @@ mod supersession_tests {
         assert_eq!(
             concept(&with, "new").file_hash,
             concept_file_hash(raw.as_bytes())
+        );
+    }
+}
+
+#[cfg(test)]
+mod sources_resolution_tests {
+    use super::*;
+    use crate::okf::types::{CitationOrigin, CitationTarget};
+    use std::fs;
+
+    /// Parses a bundle of `(path, frontmatter, body)` files; a `None` frontmatter
+    /// writes the body alone.
+    fn bundle_with(files: &[(&str, Option<&str>, &str)]) -> OkfBundle {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, frontmatter, body) in files {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = match frontmatter {
+                Some(f) => format!("---\ntype: guide\n{f}\n---\n\n{body}\n"),
+                None => format!("{body}\n"),
+            };
+            fs::write(path, content).unwrap();
+        }
+        parse_bundle(dir.path()).unwrap()
+    }
+
+    fn concept<'a>(b: &'a OkfBundle, id: &str) -> &'a OkfConcept {
+        b.concepts.iter().find(|c| c.concept_id == id).unwrap()
+    }
+
+    fn targets<'a>(b: &'a OkfBundle, id: &str) -> Vec<&'a CitationTarget> {
+        b.citations
+            .iter()
+            .filter(|c| c.source_id == id)
+            .map(|c| &c.target)
+            .collect()
+    }
+
+    fn external(v: &str) -> CitationTarget {
+        CitationTarget::External(v.into())
+    }
+
+    fn cites(id: &str) -> CitationTarget {
+        CitationTarget::Concept(id.into())
+    }
+
+    #[test]
+    fn each_resource_form_cites_its_target() {
+        let resources = [
+            "https://x",
+            "repo://a/b.rs",
+            "v2:new.md",
+            "/b.md",
+            "b.md",
+            "b.md#part",
+            "all queries in project X",
+            "missing.md",
+            "data.csv",
+            "../../out.md",
+            "a%zz.md",
+            "a%2Fb.md",
+        ];
+        let entries: String = resources
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("  - {{ id: s{i}, resource: \"{r}\" }}\n"))
+            .collect();
+        let b = bundle_with(&[
+            ("a.md", Some(&format!("sources:\n{entries}")), "Body."),
+            ("b.md", Some(""), "Body."),
+        ]);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        let expected: Vec<CitationTarget> = resources
+            .iter()
+            .map(|r| match *r {
+                "/b.md" | "b.md" | "b.md#part" => cites("b"),
+                other => external(other),
+            })
+            .collect();
+        assert_eq!(targets(&b, "a"), expected.iter().collect::<Vec<_>>());
+        assert!(b.citations.iter().all(|c| matches!(
+            &c.origin,
+            CitationOrigin::Source(s) if s.id.is_some()
+        )));
+    }
+
+    #[test]
+    fn a_self_citation_gives_no_edge_and_keeps_the_raw_value() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { id: me, resource: /a.md }"),
+            "",
+        )]);
+        assert!(b.citations.is_empty(), "{:?}", b.citations);
+        assert_eq!(b.warnings.len(), 1, "{:?}", b.warnings);
+        assert!(
+            b.warnings[0].contains("a.md") && b.warnings[0].contains("itself"),
+            "{}",
+            b.warnings[0]
+        );
+        assert!(concept(&b, "a").extra_metadata.contains_key("sources"));
+    }
+
+    /// Regression: a readable `sources` leaves `metadata-json`.
+    #[test]
+    fn a_valid_sources_leaves_metadata_json() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { id: s, resource: https://x }"),
+            "",
+        )]);
+        assert!(!concept(&b, "a").extra_metadata.contains_key("sources"));
+    }
+
+    #[test]
+    fn a_kept_raw_sources_is_written_as_written() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { resource: https://x, x-weight: 3 }"),
+            "",
+        )]);
+        let kept = &concept(&b, "a").extra_metadata["sources"];
+        assert!(
+            kept.contains("x-weight") && kept.contains("https://x"),
+            "{kept}"
+        );
+        assert_eq!(targets(&b, "a"), [&external("https://x")]);
+    }
+
+    #[test]
+    fn a_repeated_target_without_id_is_skipped() {
+        let differing = bundle_with(&[
+            (
+                "a.md",
+                Some(
+                    "sources:\n  - { resource: b.md, title: one }\n  - { resource: /b.md, title: two }",
+                ),
+                "",
+            ),
+            ("b.md", Some(""), ""),
+        ]);
+        assert_eq!(targets(&differing, "a"), [&cites("b")]);
+        assert_eq!(differing.warnings.len(), 1, "{:?}", differing.warnings);
+        assert!(
+            concept(&differing, "a")
+                .extra_metadata
+                .contains_key("sources")
+        );
+
+        let identical = bundle_with(&[
+            (
+                "a.md",
+                Some("sources:\n  - { resource: b.md }\n  - { resource: b.md }"),
+                "",
+            ),
+            ("b.md", Some(""), ""),
+        ]);
+        assert_eq!(targets(&identical, "a"), [&cites("b")]);
+        assert!(identical.warnings.is_empty(), "{:?}", identical.warnings);
+        assert!(
+            concept(&identical, "a")
+                .extra_metadata
+                .contains_key("sources")
+        );
+    }
+
+    #[test]
+    fn sources_suppress_body_link_citations() {
+        let body_links = |frontmatter: &str| {
+            let b = bundle_with(&[("a.md", Some(frontmatter), "See [y](https://y).")]);
+            b.citations
+                .iter()
+                .filter(|c| matches!(c.origin, CitationOrigin::BodyLink { .. }))
+                .count()
+        };
+        assert_eq!(body_links("sources:\n  - { resource: https://x }"), 0);
+        assert_eq!(body_links("sources: 5"), 0);
+        assert_eq!(body_links("sources:\n  - { title: no resource }"), 0);
+        assert_eq!(body_links("sources: []"), 1);
+        assert_eq!(body_links(""), 1);
+    }
+
+    #[test]
+    fn a_source_falls_back_to_the_root_in_an_old_bundle() {
+        let a = ("sub/a.md", Some("sources:\n  - { resource: b.md }"), "");
+        let b_md = ("b.md", Some(""), "");
+        let unversioned = bundle_with(&[a, b_md]);
+        assert_eq!(targets(&unversioned, "sub/a"), [&cites("b")]);
+        let v03 = bundle_with(&[("index.md", Some("okf_version: \"0.3\""), ""), a, b_md]);
+        assert_eq!(targets(&v03, "sub/a"), [&external("b.md")]);
+    }
+
+    #[test]
+    fn the_source_outcome_salts_the_hash() {
+        let a = ("a.md", Some("sources:\n  - { resource: /b.md }"), "");
+        let hash = |b: &OkfBundle, id: &str| concept(b, id).file_hash.clone();
+        let missing = bundle_with(&[a]);
+        let typed = bundle_with(&[a, ("b.md", Some(""), "")]);
+        let untyped = bundle_with(&[a, ("b.md", None, "No frontmatter.")]);
+        assert_ne!(
+            hash(&missing, "a"),
+            hash(&typed, "a"),
+            "the target became a concept"
+        );
+        assert_ne!(
+            hash(&typed, "a"),
+            hash(&untyped, "a"),
+            "the target lost its type"
+        );
+        assert_eq!(
+            hash(&missing, "a"),
+            hash(&untyped, "a"),
+            "both cite the value"
+        );
+
+        let sub = ("sub/a.md", Some("sources:\n  - { resource: b.md }"), "");
+        let b_md = ("b.md", Some(""), "");
+        let old = bundle_with(&[sub, b_md]);
+        let new = bundle_with(&[("index.md", Some("okf_version: \"0.3\""), ""), sub, b_md]);
+        assert_ne!(
+            hash(&old, "sub/a"),
+            hash(&new, "sub/a"),
+            "the fallback stopped"
+        );
+
+        let raw = "---\ntype: guide\n\n---\n\n\n";
+        assert_eq!(hash(&typed, "b"), concept_file_hash(raw.as_bytes()));
+    }
+
+    #[test]
+    fn outcomes_cannot_run_together() {
+        let ext = |v: &str| Outcome::Source(SourceOutcome::External(v.into()));
+        assert_ne!(
+            salt_with_outcomes("h", &[ext("ab"), ext("c")]),
+            salt_with_outcomes("h", &[ext("a"), ext("bc")])
         );
     }
 }
