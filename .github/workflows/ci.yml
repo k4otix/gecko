@@ -147,6 +147,11 @@ jobs:
       - name: Clippy (gecko-runtime, no orchestrate)
         run: cargo clippy -p gecko-runtime --no-default-features --all-targets --locked -- -D warnings
 
+      # The tests gated on `cfg(not(feature = "orchestrate"))` run only in a build
+      # without the feature, which the workspace test step below never makes.
+      - name: Test (gecko-runtime, no orchestrate)
+        run: cargo nextest run -p gecko-runtime --no-default-features --lib --locked
+
       # Structural guard: this job must NEVER compile candle. `--no-default-
       # features` drops `real-embedder` (default-on since P4), so candle should
       # not appear anywhere in this dependency graph. Fail loudly if it does —
