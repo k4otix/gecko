@@ -111,7 +111,8 @@ pub fn take_sources(
         let field = |name: &str| m.get(name).filter(|v| !is_empty_value(v));
         let Some(resource) = field("resource")
             .and_then(Value::as_str)
-            .filter(|r| !r.trim().is_empty())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
         else {
             warnings.push(invalid(path, &format!("sources[{i}]"), item));
             keep_raw = true;
@@ -271,6 +272,14 @@ sources:
             }
         );
         assert_eq!(s.entries[1].signals, OkfSourceSignals::default());
+    }
+
+    #[test]
+    fn a_resource_is_trimmed() {
+        let (s, w, _) = take("sources:\n  - { resource: \" https://x \" }\n");
+        let s = s.unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(resources(&s), ["https://x"]);
     }
 
     #[test]

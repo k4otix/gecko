@@ -185,20 +185,33 @@ fn decode_segment(raw: &str) -> Option<String> {
 /// Each distinct footnote reference label (`[^label]`) of a Markdown body, in the order
 /// first seen. It skips fenced code (three or more backticks or tildes, closed by a
 /// fence of the same character at least as long; an unclosed fence runs to the end),
-/// code spans within a line, and the label that opens a `[^label]:` definition line.
+/// lines indented four columns or more, code spans within a line, and the label that
+/// opens a `[^label]:` definition line.
 /// A reference in a definition's text is still read.
 pub fn footnote_labels(body: &str) -> Vec<String> {
     let mut labels: Vec<String> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     for line in body.lines() {
-        let trimmed = line.trim_start_matches(' ');
-        let indented = line.len() - trimmed.len() > 3;
+        // A line indented four columns or more (a tab reaching the next multiple of
+        // four) is an indented code block, or code nested under a list item: skipped.
+        let indent = line
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .fold(
+                0,
+                |col, c| if c == '\t' { col / 4 * 4 + 4 } else { col + 1 },
+            );
+        if indent > 3 {
+            continue;
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
         let run = |c: char| trimmed.chars().take_while(|&x| x == c).count();
+        // A backtick fence's info string holds no backtick (CommonMark), so a one-line
+        // ```` ```code``` ```` span opens nothing.
         let opener = ['`', '~']
             .into_iter()
             .map(|c| (c, run(c)))
-            .find(|(_, n)| *n >= 3)
-            .filter(|_| !indented);
+            .find(|&(c, n)| n >= 3 && (c == '~' || !trimmed[n..].contains('`')));
         match (fence, opener) {
             (None, Some(open)) => {
                 fence = Some(open);
@@ -213,7 +226,7 @@ pub fn footnote_labels(body: &str) -> Vec<String> {
             (Some(_), _) => continue,
             (None, None) => {}
         }
-        let text = match trimmed.strip_prefix("[^").filter(|_| !indented) {
+        let text = match trimmed.strip_prefix("[^") {
             Some(rest) => match rest.find("]:") {
                 Some(end) if is_label(&rest[..end]) => &rest[end + 2..],
                 _ => line,
@@ -565,6 +578,18 @@ And [Config](config.md#section)."#;
     fn non_ascii_text_is_scanned_without_panicking() {
         let body = "Caf\u{e9}\u{2026} `\u{e9}` [^\u{e9}t\u{e9}] \u{2026}[^a]\n";
         assert_eq!(footnote_labels(body), ["\u{e9}t\u{e9}", "a"]);
+    }
+
+    #[test]
+    fn indented_lines_are_code_and_skipped() {
+        let body = "Para.[^a]\n\n    let re = \"[^a-z]\";\n\n- item\n\n      ```\n      [^b-c]\n      ```\n\tx[^tab]\n";
+        assert_eq!(footnote_labels(body), ["a"]);
+    }
+
+    #[test]
+    fn a_one_line_backtick_span_does_not_open_a_fence() {
+        let body = "```x``` and [^typo]\nLater.[^b]\n";
+        assert_eq!(footnote_labels(body), ["typo", "b"]);
     }
 
     #[test]

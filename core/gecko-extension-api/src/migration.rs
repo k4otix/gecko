@@ -16,9 +16,9 @@
 //!   `@doc(`, ignoring an `@abstract` annotation after the label;
 //! - an `undefine T;` or `undefine fun F;`, where the shipped schema declares no `T`
 //!   or `F`;
-//! - a `redefine relation R relates L @doc("…");`, where the shipped `R` (or a
-//!   supertype) declares role `L` with that `@doc`; a specialized role's `@doc`
-//!   changes only through this form, without its `as`;
+//! - a `redefine relation R relates L @doc("…");`, where the shipped `R` declares
+//!   role `L` with that `@doc`; a specialized role's `@doc` changes only through this
+//!   form, so one written with its `as` is refused;
 //! - a `redefine X;`, where the shipped schema contains `X`.
 //!
 //! Every entry's `applies_when` text must also be absent from the shipped schema.
@@ -130,17 +130,36 @@ fn check_one(
     if let Some(rest) = tql.strip_prefix("redefine relation ") {
         let body = normalize(single_statement(rest, "a `redefine X;`")?);
         if let Some((relation, rest)) = body.split_once(" relates ")
-            && let Some((role, doc)) = rest.split_once(' ')
+            && let Some((role, after)) = rest.split_once(' ')
             && is_label(relation)
             && is_label(role)
-            && doc.starts_with("@doc(")
         {
-            let clause = find_clause(raw, relation, &format!("relates {role}"))
-                .ok_or_else(|| format!("the shipped {relation} declares no role {role}"))?;
-            if !normalize(&clause).contains(doc) {
-                return Err(format!("the shipped {relation} gives role {role} no {doc}"));
+            if after.starts_with("as ") {
+                return Err(
+                    "a specialized role's @doc is redefined without its `as`, which the \
+                     engine refuses"
+                        .to_string(),
+                );
             }
-            return Ok(());
+            if after.starts_with("@doc(") {
+                // The role is matched by its clause's first two words, so words inside
+                // any `@doc` text never misdirect it.
+                let clause = statements_of(raw, relation)
+                    .into_iter()
+                    .flat_map(|s| split_top_level(s, ','))
+                    .map(|c| normalize(&c))
+                    .find(|c| {
+                        let mut words = c.split_whitespace();
+                        words.next() == Some("relates") && words.next() == Some(role)
+                    })
+                    .ok_or_else(|| format!("the shipped {relation} declares no role {role}"))?;
+                if !clause.contains(after) {
+                    return Err(format!(
+                        "the shipped {relation} gives role {role} no {after}"
+                    ));
+                }
+                return Ok(());
+            }
         }
     }
     if let Some(installed) = tql.strip_prefix("redefine ") {
@@ -730,6 +749,35 @@ mod tests {
                 "redefine relation link relates note @doc(\"The note.\");",
             )],
             ROLE_SCHEMA,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_role_doc_redefine_with_its_as_is_rejected() {
+        let err = check_migrations(
+            &[entry(
+                "redefine relation link relates note as end @doc(\"The note.\");",
+            )],
+            ROLE_SCHEMA,
+        )
+        .unwrap_err();
+        assert!(err.contains("without its `as`"), "{err}");
+    }
+
+    #[test]
+    fn a_role_doc_redefine_ignores_words_inside_a_doc() {
+        const SCHEMA: &str = r#"define
+  relation base @abstract @doc("A base."),
+    relates end @doc("An end.");
+  relation link sub base @doc("A link: it relates note to sub owns, so these words are prose."),
+    relates note as end @card(1) @doc("The note.");
+"#;
+        check_migrations(
+            &[entry(
+                "redefine relation link relates note @doc(\"The note.\");",
+            )],
+            SCHEMA,
         )
         .unwrap();
     }

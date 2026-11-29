@@ -234,8 +234,8 @@ whatever `okf_version` a bundle declares. Designs:
   concept, carrying its `id`, `title`, `author`, `usage_count`, `last_modified` and window as
   `source-id`, `source-title`, `source-author`, `usage-count`, `source-last-modified`,
   `usage-window-from` and `usage-window-to`.
-  - A `resource` with a URI scheme (`https://…`, `repo://…`, `v2:new.md`) cites an
-    `external-resource`, as written. One that resolves to another concept of the bundle
+  - A `resource` is trimmed. One with a URI scheme (`https://…`, `repo://…`, `v2:new.md`)
+    cites an `external-resource`, as written. One that resolves to another concept of the bundle
     cites that concept. Anything else (a scope descriptor, a missing file, an asset, a path
     above the root) cites an `external-resource` as written, without a warning, since a scope
     descriptor has no shape to tell it from a missing path.
@@ -260,9 +260,10 @@ whatever `okf_version` a bundle declares. Designs:
   concept whose `sources` is present gets none from its body, even when `sources` can't be
   read (`sources: 5`) or every entry is skipped.
 - **Footnotes are checked, not stored.** In a concept whose sources declare an `id`, a
-  `[^label]` that matches none, compared exactly, is warned about once. Fenced code, code
-  spans and the label opening a `[^label]:` definition are skipped. Code spans are matched
-  within one line. A concept whose sources declare no `id` uses plain GFM footnotes and is
+  `[^label]` that matches none, compared exactly, is warned about once. Fenced code, lines
+  indented four columns or more, code spans and the label opening a `[^label]:` definition are
+  skipped. Code spans are matched within one line, and a footnote in a paragraph indented that
+  deep under a list item is not checked. A concept whose sources declare no `id` uses plain GFM footnotes and is
   never warned.
 - **One path rule for links and path fields** (§6). A value with a URI scheme is a URL. Else a
   `#fragment` and then a `?query` are stripped, and each `/` segment is percent-decoded; an

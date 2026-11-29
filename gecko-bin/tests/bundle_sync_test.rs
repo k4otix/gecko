@@ -2058,6 +2058,7 @@ async fn a_cited_concept_that_comes_and_goes_switches_the_edge() {
     assert_eq!(all_citations(&mut db).await, 1);
 }
 
+/// Each signal stays on its own edge: the one keyed by `id` and the one without.
 #[tokio::test]
 async fn mixed_keys_on_one_target_stay_two_edges() {
     let test_db = TestDb::new("gecko_test_sync_source_mixed_keys");
@@ -2074,6 +2075,23 @@ async fn mixed_keys_on_one_target_stay_two_edges() {
         assert_eq!(all_citations(&mut db).await, 2);
         assert_eq!(citations_with(&mut db, "source-id", Some("\"a\"")).await, 1);
         assert_eq!(citations_with(&mut db, "source-title", None).await, 2);
+        assert_eq!(
+            count(
+                &mut db,
+                r#"match $x isa citation, has source-id "a", has source-title "One";"#
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &mut db,
+                r#"match $x isa citation, has source-title "Two";
+                         not { $x has source-id $i; };"#
+            )
+            .await,
+            1
+        );
     }
 }
 
