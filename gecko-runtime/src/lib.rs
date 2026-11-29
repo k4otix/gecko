@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use gecko_engine::db::router::{DbConfig, DbError, TypeDbRouter};
+use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
 pub mod config;
@@ -49,6 +49,8 @@ pub(crate) struct RuntimeInner {
     pub(crate) conn: ConnectionOpts,
     /// The server address: the connection's, else the `[typedb] endpoint`.
     pub(crate) address: String,
+    /// The one TypeDB connection every operation shares, opened on first use.
+    pub(crate) connection: Arc<SharedConnection>,
     /// Assembled on first use, so a command that needs no extension never fails on
     /// the `[extensions]` selection.
     pub(crate) extensions: OnceLock<Extensions>,
@@ -66,16 +68,10 @@ impl RuntimeInner {
         Ok(Arc::clone(self.extensions.get_or_init(|| built)))
     }
 
-    /// A router onto `database` with this runtime's connection settings. It
-    /// connects on first use.
+    /// A router onto `database` over this runtime's shared connection, which
+    /// connects on the first request any router makes.
     pub(crate) fn router(&self, database: &str) -> TypeDbRouter {
-        TypeDbRouter::new(DbConfig {
-            address: self.address.clone(),
-            database: database.to_string(),
-            username: self.conn.username.clone(),
-            password: self.conn.password.clone(),
-            tls: self.conn.tls.clone(),
-        })
+        self.connection.router(database)
     }
 
     /// Marks an unreachable server as one `gecko up` starts when the run mode is
@@ -107,11 +103,19 @@ impl GeckoRuntime {
             .address
             .clone()
             .unwrap_or_else(|| cfg.typedb.endpoint.clone());
+        let connection = Arc::new(SharedConnection::new(DbConfig {
+            address: address.clone(),
+            database: String::new(),
+            username: conn.username.clone(),
+            password: conn.password.clone(),
+            tls: conn.tls.clone(),
+        }));
         GeckoRuntime {
             inner: Arc::new(RuntimeInner {
                 cfg,
                 conn,
                 address,
+                connection,
                 extensions: OnceLock::new(),
                 resources: ops::resources::RunResources::default(),
             }),
@@ -135,6 +139,21 @@ impl GeckoRuntime {
     /// The TypeDB server address in use.
     pub fn effective_address(&self) -> &str {
         &self.inner.address
+    }
+
+    /// Whether the runtime holds an open TypeDB connection. Operations share one
+    /// connection, opened by the first that needs the server; a failed connect is
+    /// not kept.
+    pub fn is_connected(&self) -> bool {
+        self.inner.connection.is_connected()
+    }
+
+    /// Discards the runtime's TypeDB connection, so the next operation reconnects;
+    /// operations in flight finish on the connection they hold. An operation that
+    /// finds the server unreachable discards it too, and so does `down`, or `up`
+    /// when it starts a server.
+    pub fn disconnect(&self) {
+        self.inner.connection.disconnect();
     }
 
     /// A handle onto the database `name`, reporting to this runtime's observer.
@@ -282,6 +301,23 @@ pub(crate) mod tests {
         assert_no_extension_error("down", rt.down().await);
         assert!(rt.inner.extensions.get().is_none());
         assert!(rt.inner.resources.is_untouched(), "no run resource built");
+    }
+
+    /// A failed connect leaves no connection behind: each operation tries again and
+    /// reports its own failure.
+    #[tokio::test]
+    async fn a_failed_connect_is_retried_by_the_next_operation() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        for _ in 0..2 {
+            let err = rt.databases().await.unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+                "{err}"
+            );
+            assert!(!rt.is_connected());
+        }
+        let db = rt.database("d");
+        assert!(Arc::ptr_eq(&rt.inner.connection, &db.inner.connection));
     }
 
     #[test]

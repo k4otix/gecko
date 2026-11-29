@@ -272,7 +272,11 @@ impl GeckoRuntime {
         .await?;
         let (outcome, pid) = match outcome {
             UpOutcome::AlreadyRunning => (UpStatus::AlreadyRunning, None),
-            UpOutcome::Started { pid } => (UpStatus::Started, Some(pid)),
+            UpOutcome::Started { pid } => {
+                // A connection cached before is to a server that was not answering.
+                inner.connection.disconnect();
+                (UpStatus::Started, Some(pid))
+            }
         };
         Ok(UpReport {
             mode: TypedbMode::Orchestrated,
@@ -322,8 +326,11 @@ impl GeckoRuntime {
         use crate::orchestrator::{self, DownOutcome};
         let cache_root = cache_dir(&self.inner).await?;
         // Stopping waits on SIGTERM, then SIGKILL, in a sleeping poll loop.
-        let outcome =
-            blocking("TypeDB shutdown", move || orchestrator::down(&cache_root)).await??;
+        let stopped = blocking("TypeDB shutdown", move || orchestrator::down(&cache_root)).await;
+        // Whatever `down` stopped, a connection cached before it is not to be
+        // trusted after it.
+        self.inner.connection.disconnect();
+        let outcome = stopped??;
         let (outcome, pid, graceful) = match outcome {
             DownOutcome::NotRunning => (DownStatus::NotRunning, None, None),
             DownOutcome::Stopped { pid, graceful } => {

@@ -3,9 +3,11 @@
 //! Core TypeDB router and connection manager for dual Core/Cloud
 //! targeting via `TlsMode`.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -214,16 +216,11 @@ impl fmt::Debug for DbConfig {
 
 /// Builds a `map_err` closure that turns any displayable error into the given
 /// [`DbError`] variant via `.to_string()`; `ctor` is one of `DbError`'s
-/// tuple-variant constructors (e.g. `DbError::ConnectionConfig`). Driver errors go
-/// through [`classified`] instead, so a lost connection keeps its class.
+/// tuple-variant constructors (e.g. `DbError::ConnectionConfig`). A request's
+/// driver errors go through [`Lease::failed`] instead, so a lost connection keeps
+/// its class.
 fn to_db_err<E: std::fmt::Display>(ctor: fn(String) -> DbError) -> impl Fn(E) -> DbError {
     move |e| ctor(e.to_string())
-}
-
-/// Builds a `map_err` closure that classifies a driver error with [`classify`],
-/// falling back to `otherwise`.
-fn classified(otherwise: fn(String) -> DbError) -> impl Fn(typedb_driver::Error) -> DbError {
-    move |e| classify(e, otherwise)
 }
 
 /// Driver connection errors that mean the server could not be reached or did not
@@ -321,77 +318,285 @@ fn classify_connect_error(e: typedb_driver::Error) -> DbError {
     classify(e, DbError::Admin)
 }
 
+/// Opens a driver onto the server `config` names; its `database` is unused.
+async fn open_driver(config: &DbConfig) -> Result<TypeDBDriver, DbError> {
+    let addresses = Addresses::try_from_address_str(&config.address)
+        .map_err(to_db_err(DbError::ConnectionConfig))?;
+    let credentials = Credentials::new(&config.username, &config.password);
+    let tls_config = match &config.tls {
+        TlsMode::Disabled => DriverTlsConfig::disabled(),
+        TlsMode::Enabled { ca_cert } => {
+            if let Some(cert_path) = ca_cert {
+                DriverTlsConfig::enabled_with_root_ca(cert_path)
+                    .map_err(to_db_err(DbError::ConnectionConfig))?
+            } else {
+                DriverTlsConfig::enabled_with_native_root_ca()
+            }
+        }
+    };
+    let driver = TypeDBDriver::new(addresses, credentials, DriverOptions::new(tls_config))
+        .await
+        .map_err(classify_connect_error)?;
+    info!(address = %config.address, "Connected to TypeDB");
+    Ok(driver)
+}
+
+/// A driver closed when its last holder releases it.
+struct OwnedDriver(TypeDBDriver);
+
+impl Drop for OwnedDriver {
+    fn drop(&mut self) {
+        let _ = self.0.force_close();
+    }
+}
+
+/// A driver checked out for requests, with the [`SharedConnection`] it came from
+/// (none for a router's own driver). A request through it that loses the server
+/// discards the connection's cached driver, so the next checkout reconnects.
+#[derive(Clone)]
+struct Lease {
+    driver: Arc<OwnedDriver>,
+    source: Option<Arc<SharedConnection>>,
+}
+
+impl Lease {
+    /// Builds a `map_err` closure that classifies a driver error with [`classify`],
+    /// falling back to `otherwise`, and discards the source's cached driver when
+    /// the error is [`DbError::Unreachable`].
+    fn failed(
+        &self,
+        otherwise: fn(String) -> DbError,
+    ) -> impl Fn(typedb_driver::Error) -> DbError + use<> {
+        let lease = self.clone();
+        move |e| {
+            let err = classify(e, otherwise);
+            if let (DbError::Unreachable(_), Some(source)) = (&err, &lease.source) {
+                source.invalidate(&lease.driver);
+            }
+            err
+        }
+    }
+}
+
+impl Deref for Lease {
+    type Target = TypeDBDriver;
+
+    fn deref(&self) -> &TypeDBDriver {
+        &self.driver.0
+    }
+}
+
+/// The cached driver of a [`SharedConnection`].
+#[derive(Default)]
+struct DriverSlot {
+    driver: Option<Arc<OwnedDriver>>,
+    /// Counts [`SharedConnection::disconnect`] calls, so a connect that began
+    /// before one does not cache its driver after it.
+    epoch: u64,
+}
+
+/// One TypeDB server connection that many [`TypeDbRouter`]s share, with one
+/// write gate per database.
+///
+/// The driver is opened on the first request any of its routers makes and reused
+/// by every later one; concurrent first requests open it once. A failed connect is
+/// not cached, so the next request tries again and classifies its own failure.
+/// Dropping a router leaves the driver open. A request that finds the server
+/// unreachable discards the cached driver, as does [`disconnect`](Self::disconnect),
+/// so the request after either reconnects; a discarded driver closes once the last
+/// request still holding it ends.
+///
+/// Routers onto one database share one single-permit write gate, so
+/// [`GraphHandle::begin_write`] serializes that database's writers across every
+/// operation on the connection.
+pub struct SharedConnection {
+    /// The server to reach; each router names its own database.
+    config: DbConfig,
+    slot: Mutex<DriverSlot>,
+    /// Held while a driver is opened, so concurrent first requests open one.
+    connecting: tokio::sync::Mutex<()>,
+    /// The write gate of each database a live router or handle holds.
+    write_gates: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+impl SharedConnection {
+    /// A connection onto the server `config` names. Its `database` is unused: each
+    /// [`router`](Self::router) names its own. Nothing connects until a request.
+    pub fn new(config: DbConfig) -> Self {
+        Self {
+            config,
+            slot: Mutex::new(DriverSlot::default()),
+            connecting: tokio::sync::Mutex::new(()),
+            write_gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A router onto `database` over this connection.
+    pub fn router(self: &Arc<Self>, database: &str) -> TypeDbRouter {
+        TypeDbRouter {
+            config: DbConfig {
+                database: database.to_string(),
+                ..self.config.clone()
+            },
+            shared: Some(Arc::clone(self)),
+            driver: None,
+            write_gate: self.write_gate(database),
+            connected: false,
+        }
+    }
+
+    /// Whether an open driver is cached.
+    pub fn is_connected(&self) -> bool {
+        self.lock_slot()
+            .driver
+            .as_ref()
+            .is_some_and(|d| d.0.is_open())
+    }
+
+    /// Discards the cached driver, so the next router's first request reconnects.
+    /// A router, handle or transaction already holding the driver keeps it until
+    /// dropped.
+    pub fn disconnect(&self) {
+        let mut slot = self.lock_slot();
+        slot.driver = None;
+        slot.epoch += 1;
+    }
+
+    /// The cached open driver, else a newly opened one, cached unless a
+    /// [`disconnect`](Self::disconnect) came while it opened.
+    async fn driver(&self) -> Result<Arc<OwnedDriver>, DbError> {
+        if let Some(driver) = self.cached() {
+            return Ok(driver);
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(driver) = self.cached() {
+            return Ok(driver);
+        }
+        let epoch = self.lock_slot().epoch;
+        let driver = Arc::new(OwnedDriver(open_driver(&self.config).await?));
+        let mut slot = self.lock_slot();
+        if slot.epoch == epoch {
+            slot.driver = Some(Arc::clone(&driver));
+        }
+        Ok(driver)
+    }
+
+    /// The cached driver if it is still open; a closed one is discarded.
+    fn cached(&self) -> Option<Arc<OwnedDriver>> {
+        let mut slot = self.lock_slot();
+        match &slot.driver {
+            Some(driver) if driver.0.is_open() => Some(Arc::clone(driver)),
+            Some(_) => {
+                slot.driver = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Discards the cached driver if it is `stale`; a driver cached since is kept.
+    fn invalidate(&self, stale: &Arc<OwnedDriver>) {
+        let mut slot = self.lock_slot();
+        if slot.driver.as_ref().is_some_and(|d| Arc::ptr_eq(d, stale)) {
+            slot.driver = None;
+            info!(address = %self.config.address, "Discarded the TypeDB connection: the server was lost");
+        }
+    }
+
+    /// `database`'s write gate: the one a live router or handle holds, else a new
+    /// one. Gates no one holds are pruned.
+    fn write_gate(&self, database: &str) -> Arc<Semaphore> {
+        let mut gates = self.write_gates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(database).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(Semaphore::new(1));
+        gates.insert(database.to_string(), Arc::downgrade(&gate));
+        gate
+    }
+
+    fn lock_slot(&self) -> std::sync::MutexGuard<'_, DriverSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// TypeDB connection and transaction router.
 ///
 /// Owns the driver lifecycle (connect, database creation, schema application) and
 /// vends short-lived transactions to callers that hold it exclusively. For the
 /// shared read/write hot path, [`Self::graph_handle`] hands out a cheap, cloneable
 /// [`GraphHandle`] that opens transactions without going through this router again.
+///
+/// A router from [`TypeDbRouter::new`] opens its own driver and write gate and
+/// closes the driver when dropped. One from [`SharedConnection::router`] takes the
+/// connection's driver on its first request and holds it until dropped, so a
+/// transaction it returned outlives a [`SharedConnection::disconnect`]; it shares
+/// its database's write gate and leaves the driver open for the connection's other
+/// routers.
 pub struct TypeDbRouter {
     config: DbConfig,
-    driver: Option<Arc<TypeDBDriver>>,
+    /// The connection the driver comes from; none for a router's own driver.
+    shared: Option<Arc<SharedConnection>>,
+    /// The driver this router's requests use, taken on the first one.
+    driver: Option<Arc<OwnedDriver>>,
     write_gate: Arc<Semaphore>,
+    /// Whether a request of this router has obtained a driver.
+    connected: bool,
 }
 
 impl TypeDbRouter {
     pub fn new(config: DbConfig) -> Self {
         Self {
             config,
+            shared: None,
             driver: None,
             write_gate: Arc::new(Semaphore::new(1)),
+            connected: false,
         }
     }
 
     /// Establish connection with the TypeDB server.
     pub async fn connect(&mut self) -> Result<(), DbError> {
-        if self.driver.is_some() {
-            return Ok(());
-        }
-
-        let addresses = Addresses::try_from_address_str(&self.config.address)
-            .map_err(to_db_err(DbError::ConnectionConfig))?;
-
-        let credentials = Credentials::new(&self.config.username, &self.config.password);
-
-        let tls_config = match &self.config.tls {
-            TlsMode::Disabled => DriverTlsConfig::disabled(),
-            TlsMode::Enabled { ca_cert } => {
-                if let Some(cert_path) = ca_cert {
-                    DriverTlsConfig::enabled_with_root_ca(cert_path)
-                        .map_err(to_db_err(DbError::ConnectionConfig))?
-                } else {
-                    DriverTlsConfig::enabled_with_native_root_ca()
-                }
-            }
-        };
-
-        let options = DriverOptions::new(tls_config);
-
-        let driver = TypeDBDriver::new(addresses, credentials, options)
-            .await
-            .map_err(classify_connect_error)?;
-
-        info!(address = %self.config.address, "Connected to TypeDB");
-        self.driver = Some(Arc::new(driver));
-        Ok(())
+        self.driver().await.map(|_| ())
     }
 
-    /// Close connection to TypeDB.
+    /// Closes this router's own driver. A router over a [`SharedConnection`]
+    /// releases its hold on the shared driver instead, leaving it open.
     pub fn close(&mut self) {
-        if let Some(driver) = self.driver.take() {
-            let _ = driver.force_close();
+        if let Some(driver) = self.driver.take()
+            && self.shared.is_none()
+        {
+            let _ = driver.0.force_close();
             info!("TypeDB connection closed");
         }
     }
 
-    /// Returns a shared handle to the active driver, connecting if necessary. The
-    /// clone is cheap — `TypeDBDriver` is an `Arc`-backed handle that multiplexes
-    /// concurrent transactions.
-    async fn driver(&mut self) -> Result<Arc<TypeDBDriver>, DbError> {
-        self.connect().await?;
-        self.driver
-            .clone()
-            .ok_or_else(|| DbError::Admin("Driver not available after connect".into()))
+    /// Whether a request of this router has obtained a connected driver, so a
+    /// failure after it may have reached the server.
+    pub fn has_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Returns a lease on the active driver, connecting if necessary. The clone is
+    /// cheap: one driver multiplexes concurrent transactions.
+    async fn driver(&mut self) -> Result<Lease, DbError> {
+        let driver = match &self.driver {
+            Some(driver) => Arc::clone(driver),
+            None => {
+                let driver = match &self.shared {
+                    Some(shared) => shared.driver().await?,
+                    None => Arc::new(OwnedDriver(open_driver(&self.config).await?)),
+                };
+                self.driver = Some(Arc::clone(&driver));
+                driver
+            }
+        };
+        self.connected = true;
+        Ok(Lease {
+            driver,
+            source: self.shared.clone(),
+        })
     }
 
     /// Connects if necessary and returns a cheap, cloneable [`GraphHandle`] for the
@@ -399,9 +604,9 @@ impl TypeDbRouter {
     /// (lock-free) and serializes writers through this router's single-permit gate,
     /// so belief-tier commits stay one-at-a-time and atomic.
     pub async fn graph_handle(&mut self) -> Result<GraphHandle, DbError> {
-        let driver = self.driver().await?;
+        let lease = self.driver().await?;
         Ok(GraphHandle {
-            driver,
+            lease,
             database: self.config.database.clone(),
             write_gate: self.write_gate.clone(),
         })
@@ -416,14 +621,14 @@ impl TypeDbRouter {
             .databases()
             .contains(&db_name)
             .await
-            .map_err(classified(DbError::Admin))?;
+            .map_err(driver.failed(DbError::Admin))?;
 
         if !exists {
             driver
                 .databases()
                 .create(&db_name)
                 .await
-                .map_err(classified(DbError::Admin))?;
+                .map_err(driver.failed(DbError::Admin))?;
             info!(database = %db_name, "Created database");
         }
 
@@ -447,17 +652,17 @@ impl TypeDbRouter {
             .databases()
             .contains(name)
             .await
-            .map_err(classified(DbError::Admin))?;
+            .map_err(driver.failed(DbError::Admin))?;
         if exists {
             let database = driver
                 .databases()
                 .get(name)
                 .await
-                .map_err(classified(DbError::Admin))?;
+                .map_err(driver.failed(DbError::Admin))?;
             database
                 .delete()
                 .await
-                .map_err(classified(DbError::Admin))?;
+                .map_err(driver.failed(DbError::Admin))?;
             info!(database = %name, "Deleted database");
         }
         Ok(())
@@ -470,7 +675,7 @@ impl TypeDbRouter {
             .databases()
             .all()
             .await
-            .map_err(classified(DbError::Admin))?;
+            .map_err(driver.failed(DbError::Admin))?;
         Ok(all.iter().map(|d| d.name().to_string()).collect())
     }
 
@@ -483,10 +688,10 @@ impl TypeDbRouter {
             .databases()
             .get(&db_name)
             .await
-            .map_err(classified(DbError::Schema))?
+            .map_err(driver.failed(DbError::Schema))?
             .schema()
             .await
-            .map_err(classified(DbError::Schema))
+            .map_err(driver.failed(DbError::Schema))
     }
 
     /// Installs a TypeQL schema definition into the database, safely re-appliable.
@@ -526,7 +731,7 @@ impl TypeDbRouter {
         let tx = driver
             .transaction(&db_name, TransactionType::Schema)
             .await
-            .map_err(classified(DbError::Schema))?;
+            .map_err(driver.failed(DbError::Schema))?;
 
         for m in &pending {
             tx.query(m.tql)
@@ -536,10 +741,10 @@ impl TypeDbRouter {
         for query in &queries {
             tx.query(query.as_str())
                 .await
-                .map_err(classified(DbError::Schema))?;
+                .map_err(driver.failed(DbError::Schema))?;
         }
 
-        tx.commit().await.map_err(classified(DbError::Schema))?;
+        tx.commit().await.map_err(driver.failed(DbError::Schema))?;
 
         for m in &pending {
             info!(database = %db_name, migration = m.id, "Schema migration applied");
@@ -556,7 +761,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Write)
             .await
-            .map_err(classified(DbError::Transaction))
+            .map_err(driver.failed(DbError::Transaction))
     }
 
     /// Begins a schema transaction, bypassing [`apply_schema`](Self::apply_schema)'s
@@ -569,7 +774,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Schema)
             .await
-            .map_err(classified(DbError::Schema))
+            .map_err(driver.failed(DbError::Schema))
     }
 
     /// Begins a read transaction.
@@ -580,7 +785,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Read)
             .await
-            .map_err(classified(DbError::Transaction))
+            .map_err(driver.failed(DbError::Transaction))
     }
 
     /// Reads the connected server's version string (e.g. `"3.12.0"`), connecting
@@ -592,7 +797,7 @@ impl TypeDbRouter {
         let version = driver
             .server_version()
             .await
-            .map_err(classified(DbError::Admin))?;
+            .map_err(driver.failed(DbError::Admin))?;
         Ok(version.version().to_string())
     }
 
@@ -622,7 +827,7 @@ impl Drop for TypeDbRouter {
 /// driver and gate; construct one via [`TypeDbRouter::graph_handle`].
 #[derive(Clone)]
 pub struct GraphHandle {
-    driver: Arc<TypeDBDriver>,
+    lease: Lease,
     database: String,
     write_gate: Arc<Semaphore>,
 }
@@ -630,10 +835,10 @@ pub struct GraphHandle {
 impl GraphHandle {
     /// Opens a read transaction. Independent of any other reader or writer.
     pub async fn begin_read(&self) -> Result<Transaction, DbError> {
-        self.driver
+        self.lease
             .transaction(&self.database, TransactionType::Read)
             .await
-            .map_err(classified(DbError::Transaction))
+            .map_err(self.lease.failed(DbError::Transaction))
     }
 
     /// Acquires the single-writer gate, then opens a write transaction. Acquiring
@@ -648,12 +853,13 @@ impl GraphHandle {
             .await
             .map_err(|_| DbError::Transaction("write gate closed".to_string()))?;
         let tx = self
-            .driver
+            .lease
             .transaction(&self.database, TransactionType::Write)
             .await
-            .map_err(classified(DbError::Transaction))?;
+            .map_err(self.lease.failed(DbError::Transaction))?;
         Ok(WriteTransaction {
             tx,
+            lease: self.lease.clone(),
             _permit: permit,
         })
     }
@@ -666,6 +872,7 @@ impl GraphHandle {
 /// dropped — after the commit completes — so no other writer can start mid-batch.
 pub struct WriteTransaction {
     tx: Transaction,
+    lease: Lease,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -677,8 +884,10 @@ impl WriteTransaction {
 
     /// Commits the batch, holding the writer gate until the commit resolves.
     pub async fn commit(self) -> Result<(), DbError> {
-        let WriteTransaction { tx, _permit } = self;
-        tx.commit().await.map_err(classified(DbError::Transaction))
+        let WriteTransaction { tx, lease, _permit } = self;
+        tx.commit()
+            .await
+            .map_err(lease.failed(DbError::Transaction))
     }
 }
 
@@ -856,6 +1065,55 @@ mod tests {
         let err = router.connect().await.unwrap_err();
         assert!(err.to_string().contains("[CXN38]"), "{err}");
         assert!(matches!(err, DbError::ConnectionConfig(_)), "{err:?}");
+    }
+
+    /// A failed connect caches nothing: each request tries again and classifies
+    /// its own failure.
+    #[tokio::test]
+    async fn a_failed_shared_connect_is_not_cached() {
+        let conn = Arc::new(SharedConnection::new(unreachable_config()));
+        for _ in 0..2 {
+            let mut router = conn.router("d");
+            let err = router.list_databases().await.unwrap_err();
+            assert!(matches!(err, DbError::Unreachable(_)), "{err:?}");
+            assert!(!router.has_connected());
+            assert!(!conn.is_connected());
+        }
+        let mut bad = Arc::new(SharedConnection::new(DbConfig {
+            address: "not a host".to_string(),
+            ..unreachable_config()
+        }))
+        .router("d");
+        let err = bad.connect().await.unwrap_err();
+        assert!(matches!(err, DbError::ConnectionConfig(_)), "{err:?}");
+    }
+
+    /// Routers onto one database share its write gate; another database has its
+    /// own, and a gate no router holds is pruned.
+    #[test]
+    fn shared_routers_share_one_write_gate_per_database() {
+        let conn = Arc::new(SharedConnection::new(unreachable_config()));
+        let (a1, a2, b) = (conn.router("a"), conn.router("a"), conn.router("b"));
+        assert!(Arc::ptr_eq(&a1.write_gate, &a2.write_gate));
+        assert!(!Arc::ptr_eq(&a1.write_gate, &b.write_gate));
+        assert_eq!(a1.database(), "a");
+        assert_eq!(b.database(), "b");
+
+        drop((a1, a2));
+        let _c = conn.router("c");
+        let gates = conn.write_gates.lock().unwrap();
+        assert!(!gates.contains_key("a"), "the unheld gate of `a` is pruned");
+        assert!(gates.contains_key("b") && gates.contains_key("c"));
+    }
+
+    /// Two routers from `new` each own their gate.
+    #[test]
+    fn owned_routers_do_not_share_a_write_gate() {
+        let (a, b) = (
+            TypeDbRouter::new(unreachable_config()),
+            TypeDbRouter::new(unreachable_config()),
+        );
+        assert!(!Arc::ptr_eq(&a.write_gate, &b.write_gate));
     }
 
     #[tokio::test]
