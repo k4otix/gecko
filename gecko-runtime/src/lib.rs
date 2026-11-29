@@ -46,7 +46,6 @@ pub(crate) type Extensions = Arc<[Box<dyn GeckoExtension>]>;
 /// State every handle onto one runtime shares.
 pub(crate) struct RuntimeInner {
     pub(crate) cfg: GeckoConfig,
-    pub(crate) conn: ConnectionOpts,
     /// The server address: the connection's, else the `[typedb] endpoint`.
     pub(crate) address: String,
     /// The one TypeDB connection every operation shares, opened on first use.
@@ -99,21 +98,23 @@ impl GeckoRuntime {
     /// A runtime over `cfg` reaching the server through `conn`, reporting to a
     /// [`NoopObserver`].
     pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
-        let address = conn
-            .address
-            .clone()
-            .unwrap_or_else(|| cfg.typedb.endpoint.clone());
+        let ConnectionOpts {
+            address,
+            username,
+            password,
+            tls,
+        } = conn;
+        let address = address.unwrap_or_else(|| cfg.typedb.endpoint.clone());
         let connection = Arc::new(SharedConnection::new(DbConfig {
             address: address.clone(),
             database: String::new(),
-            username: conn.username.clone(),
-            password: conn.password.clone(),
-            tls: conn.tls.clone(),
+            username,
+            password,
+            tls,
         }));
         GeckoRuntime {
             inner: Arc::new(RuntimeInner {
                 cfg,
-                conn,
                 address,
                 connection,
                 extensions: OnceLock::new(),

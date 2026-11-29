@@ -445,6 +445,11 @@ impl SharedConnection {
         }
     }
 
+    /// The server this connection reaches; its `database` is unused.
+    pub fn server(&self) -> &DbConfig {
+        &self.config
+    }
+
     /// Whether an open driver is cached.
     pub fn is_connected(&self) -> bool {
         self.lock_slot()

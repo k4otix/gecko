@@ -262,12 +262,13 @@ impl GeckoRuntime {
             version: PINNED_TYPEDB.to_string(),
             address: inner.address.clone(),
         });
+        let server = inner.connection.server();
         let outcome = orchestrator::up(
             &cache_root,
             &inner.address,
-            &inner.conn.username,
-            &inner.conn.password,
-            inner.conn.tls.clone(),
+            &server.username,
+            &server.password,
+            server.tls.clone(),
             Arc::clone(&self.observer),
         )
         .await?;
