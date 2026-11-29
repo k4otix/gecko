@@ -1,12 +1,32 @@
-//! `gecko --json` through the real binary: the single JSON document on stdout, for
-//! the outcomes and failures that need no TypeDB server. Every test that names a
-//! server points it at the unreachable `127.0.0.1:1`, so none can reach a real one.
+//! `gecko --json` through the real binary: the single JSON document on stdout.
+//!
+//! The serviceless tests need no TypeDB server; every one that names a server points
+//! it at the unreachable `127.0.0.1:1`, so none can reach a real one. The live tests
+//! run against `localhost:1729` in uniquely named throwaway databases that delete
+//! themselves; none names the `gecko` database.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use gecko_runtime::{ErrorCode, ErrorEnvelope, InitOutcome};
+use gecko_engine::sandbox::engine::FailureKind;
+use gecko_runtime::{
+    DatabasesOutcome, DropOutcome, ErrorCode, ErrorEnvelope, InitOutcome, QueryOutcome,
+    QueryPayload, RunOutcome, SchemaInitOutcome, StatusOutcome, SyncOkfOutcome,
+};
 use serde_json::Value;
+
+// The shared helpers serve many test binaries; this one uses a few of them.
+#[allow(dead_code)]
+mod common;
+use common::TestDb;
+#[cfg(feature = "cyber")]
+#[allow(dead_code)]
+#[path = "common/attack.rs"]
+mod attack;
+#[cfg(feature = "cyber")]
+#[allow(dead_code)]
+#[path = "common/stix_objects.rs"]
+mod stix_objects;
 
 /// The address nothing listens on.
 const UNREACHABLE: &str = "127.0.0.1:1";
@@ -143,4 +163,272 @@ fn cli_json_blank_actor_in_config_emits_config_error() {
     let envelope = error_envelope(&out);
     assert_eq!(envelope.code, ErrorCode::ConfigError);
     assert_eq!(envelope.field.as_deref(), Some("identity.actor"));
+}
+
+// ---------------------------------------------------------------------------
+// Live TypeDB
+// ---------------------------------------------------------------------------
+
+/// The sample bundle at the repository root.
+const SAMPLE_BUNDLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sample-bundle");
+
+/// A playbook whose script throws.
+const FAILING_PLAYBOOK: &str = "---\ntype: playbook\ntitle: Always fails\nengine: quickjs\n---\n\n\
+     # Always fails\n\n```javascript\nthrow new Error(\"boom\");\n```\n";
+
+/// A working directory for one live test: a config against the live server with the
+/// stub-embedder semantic index on, and its own cache.
+struct Rig {
+    tmp: tempfile::TempDir,
+    config: PathBuf,
+}
+
+impl Rig {
+    /// A rig whose config enables `extensions` (a TOML array).
+    fn new(extensions: &str) -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("gecko.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
+                 [extensions]\nenabled = {extensions}\n\n\
+                 [semantic_index]\nenabled = true\nembedder = \"stub\"\ndir = {:?}\n",
+                tmp.path().join("idx")
+            ),
+        )
+        .unwrap();
+        Rig { tmp, config }
+    }
+
+    /// Runs the binary against `config` and the rig's cache.
+    fn gecko(&self, config: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_gecko"))
+            .arg("--config")
+            .arg(config)
+            .args(args)
+            .env("GECKO_CACHE_DIR", self.tmp.path().join("cache"))
+            .output()
+            .expect("failed to run gecko binary")
+    }
+
+    /// Runs `gecko --json --database <db> <args>`.
+    fn json(&self, db: &str, args: &[&str]) -> Output {
+        let mut all = vec!["--json", "--database", db];
+        all.extend_from_slice(args);
+        self.gecko(&self.config, &all)
+    }
+
+    /// Like [`Rig::json`], asserting success and parsing the whole of stdout as the
+    /// one document it must be.
+    fn ok<T: serde::de::DeserializeOwned>(&self, db: &str, args: &[&str]) -> T {
+        let out = self.json(db, args);
+        assert!(out.status.success(), "gecko {args:?} failed: {out:?}");
+        parse_whole(&out, args)
+    }
+}
+
+/// Parses the whole of stdout as one JSON value, so any stray text fails.
+fn parse_whole<T: serde::de::DeserializeOwned>(out: &Output, what: impl std::fmt::Debug) -> T {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what:?}: stdout is not one JSON document ({e}): {out:?}"))
+}
+
+/// The number of `---` row terminators in human-mode query output.
+fn human_rows(out: &Output) -> usize {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| *l == "---")
+        .count()
+}
+
+/// Regression test: every `--json` command of a database's lifecycle prints one
+/// JSON document of its outcome shape, a playbook that fails prints its full
+/// outcome and exits 1, the run's actor is the configured one and is recorded on
+/// the `agent` it wrote, bad credentials are `TYPEDB_AUTH_FAILED`, and an unbounded
+/// human `query` prints every row.
+#[test]
+fn cli_json_full_lifecycle_roundtrip() {
+    let db = TestDb::new("gecko_test_cli_json");
+    let rig = Rig::new("[]");
+    let name = db.name.as_str();
+
+    let init: SchemaInitOutcome = rig.ok(name, &["schema-init"]);
+    assert_eq!(init.database, name);
+
+    let synced: SyncOkfOutcome = rig.ok(name, &["sync", SAMPLE_BUNDLE]);
+    assert_eq!(synced.database, name);
+    assert_eq!(synced.bundle_name, "gecko-sample");
+    assert!(synced.concepts_found >= 3, "{synced:?}");
+
+    let status: StatusOutcome = rig.ok(name, &["status"]);
+    assert_eq!(status.database, name);
+    assert!(status.bundles.iter().any(|b| b.name == "gecko-sample"));
+
+    let databases: DatabasesOutcome = rig.ok(name, &["databases"]);
+    assert!(
+        databases.databases.iter().any(|d| d == name),
+        "{databases:?}"
+    );
+
+    // Documents, truncated at the limit.
+    let docs: QueryOutcome = rig.ok(
+        name,
+        &[
+            "query",
+            "match $c isa concept; fetch { \"id\": $c.concept-id };",
+            "--limit",
+            "1",
+        ],
+    );
+    assert_eq!(docs.database, name);
+    assert!(docs.truncated);
+    match docs.payload {
+        QueryPayload::Documents { documents } => assert_eq!(documents.len(), 1),
+        other => panic!("expected documents: {other:?}"),
+    }
+
+    // Rows carry structured concepts.
+    let rows: Value = rig.ok(
+        name,
+        &[
+            "query",
+            "match $c isa concept, has concept-id $id; select $c, $id;",
+            "--limit",
+            "2",
+        ],
+    );
+    assert_eq!(rows["kind"], "rows", "{rows}");
+    assert_eq!(rows["truncated"], true);
+    let rows = rows["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["c"]["kind"], "entity", "{row}");
+        assert!(row["c"]["iid"].is_string(), "{row}");
+        assert_eq!(row["id"]["kind"], "attribute", "{row}");
+        assert_eq!(row["id"]["type"], "concept-id", "{row}");
+        assert!(row["id"]["value"].is_string(), "{row}");
+    }
+
+    // A playbook run is an outcome, not an error document.
+    let hello = rig.json(name, &["run", "playbooks/hello_js"]);
+    assert!(hello.status.success(), "{hello:?}");
+    let doc: Value = parse_whole(&hello, "run hello_js");
+    assert!(doc.get("error").is_none(), "{doc}");
+    let outcome: RunOutcome = serde_json::from_value(doc).unwrap();
+    assert_eq!(outcome.actor, "system");
+    assert_eq!(outcome.database, name);
+    assert!(outcome.execution.success, "{outcome:?}");
+    assert!(outcome.execution.failure.is_none());
+
+    // A configured actor is the run's actor and the `agent` it writes.
+    let actor_config = rig.tmp.path().join("actor.toml");
+    let base = std::fs::read_to_string(&rig.config).unwrap();
+    std::fs::write(
+        &actor_config,
+        format!("{base}\n[identity]\nactor = \"human:eddie\"\n"),
+    )
+    .unwrap();
+    let demo = rig.gecko(
+        &actor_config,
+        &[
+            "--json",
+            "--database",
+            name,
+            "run",
+            "playbooks/mem_recall_demo",
+        ],
+    );
+    assert!(demo.status.success(), "{demo:?}");
+    let demo: RunOutcome = parse_whole(&demo, "run mem_recall_demo");
+    assert_eq!(demo.actor, "human:eddie");
+    assert!(demo.execution.success, "{demo:?}");
+    let agents: Value = rig.ok(
+        name,
+        &["query", "match $a isa agent, has agent-id $id; select $id;"],
+    );
+    let ids: Vec<&Value> = agents["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| &r["id"]["value"])
+        .collect();
+    assert!(ids.contains(&&Value::from("human:eddie")), "{ids:?}");
+
+    // A playbook that ran and failed prints its full outcome and exits 1.
+    let bundle = rig.tmp.path().join("failing");
+    std::fs::create_dir_all(bundle.join("playbooks")).unwrap();
+    std::fs::write(bundle.join("bundle.json"), "{\"name\": \"failing\"}").unwrap();
+    std::fs::write(bundle.join("playbooks/boom.md"), FAILING_PLAYBOOK).unwrap();
+    let _: SyncOkfOutcome = rig.ok(name, &["sync", bundle.to_str().unwrap()]);
+    let failed = rig.json(name, &["run", "playbooks/boom"]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let doc: Value = parse_whole(&failed, "run boom");
+    assert!(doc.get("error").is_none(), "{doc}");
+    let outcome: RunOutcome = serde_json::from_value(doc).unwrap();
+    assert!(!outcome.execution.success);
+    let failure = outcome.execution.failure.expect("a failure");
+    assert_eq!(failure.kind, FailureKind::Script);
+
+    // Human mode: an unbounded query prints every row, not just the first.
+    let query = "match $c isa concept, has concept-id $id; select $id;";
+    let all = human_rows(&rig.gecko(&rig.config, &["--database", name, "query", query]));
+    let one = human_rows(&rig.gecko(
+        &rig.config,
+        &["--database", name, "query", query, "--limit", "1"],
+    ));
+    assert_eq!(one, 1);
+    assert!(all > one, "an unbounded query prints every row: {all}");
+
+    // Bad credentials, read-only: no database is touched.
+    let denied = rig.gecko(
+        &rig.config,
+        &["--json", "--password", "not-the-password", "databases"],
+    );
+    let envelope = error_envelope(&denied);
+    assert_eq!(envelope.code, ErrorCode::TypedbAuthFailed, "{envelope:?}");
+    assert!(!envelope.message.contains("gecko up"), "{envelope:?}");
+
+    let dropped: DropOutcome = rig.ok(name, &["drop", name]);
+    assert_eq!(dropped.database, name);
+    let databases: DatabasesOutcome = rig.ok(name, &["databases"]);
+    assert!(!databases.databases.iter().any(|d| d == name));
+}
+
+/// Regression test: `sync-stix` and `sync-sensors` print their outcome under
+/// `--json`, and `sync-sensors` against an absent database is `DATABASE_NOT_FOUND`.
+#[cfg(feature = "cyber")]
+#[test]
+fn cli_json_sync_stix_and_sensors_roundtrip() {
+    use gecko_runtime::{SyncSensorsOutcome, SyncStixOutcome};
+
+    let db = TestDb::new("gecko_test_cli_json_cyber");
+    let absent = TestDb::new("gecko_test_cli_json_absent");
+    let rig = Rig::new("[\"cyber\"]");
+    let name = db.name.as_str();
+
+    let stix = rig.tmp.path().join("attack.json");
+    std::fs::write(&stix, attack::fixture_json()).unwrap();
+    let outcome: SyncStixOutcome = rig.ok(name, &["sync-stix", stix.to_str().unwrap()]);
+    assert_eq!(outcome.database, name);
+    assert!(outcome.concepts_found > 0, "{outcome:?}");
+
+    let sensors = rig.tmp.path().join("sensors.yaml");
+    std::fs::write(
+        &sensors,
+        "platforms: [Windows]\nsensors:\n  - name: edr\n    platforms: [Windows]\n    \
+         components: [Process Creation]\n",
+    )
+    .unwrap();
+    let outcome: SyncSensorsOutcome = rig.ok(name, &["sync-sensors", sensors.to_str().unwrap()]);
+    assert_eq!(outcome.database, name);
+    assert_eq!(outcome.sensors_found, 1);
+
+    let out = rig.json(&absent.name, &["sync-sensors", sensors.to_str().unwrap()]);
+    let envelope = error_envelope(&out);
+    assert_eq!(envelope.code, ErrorCode::DatabaseNotFound, "{envelope:?}");
+
+    let dropped: DropOutcome = rig.ok(name, &["drop", name]);
+    assert_eq!(dropped.database, name);
 }

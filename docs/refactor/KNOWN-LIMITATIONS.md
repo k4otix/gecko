@@ -388,6 +388,16 @@ check visibility.
 Another agent may supersede or retract a team or shared belief; a supersede may use a
 private replacement. Either removes the belief from its original owner's recall.
 
+## Changing `[identity] actor` hides the previous actor's private beliefs
+
+Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is
+absent), and a belief written with no wider visibility is owned by that actor. Because
+`visible-to` admits a private belief only to its owner, changing the actor makes the private
+beliefs written under the earlier one invisible to recall, and to `supersede`, `retract`,
+`contest`, `rests_on` and `derive` evidence, for runs under the new actor. The beliefs are
+not lost: switching the actor back makes them visible again. Team and shared beliefs are
+unaffected. Keep the actor stable for a database whose private beliefs still matter.
+
 ## cyber-gecko `blinded`: ATT&CK's current detection model
 
 - **Needs current ATT&CK and a synced sensor file.** `blinded` reads detection

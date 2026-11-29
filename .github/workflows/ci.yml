@@ -24,7 +24,8 @@ permissions:
 
 jobs:
   # Plan P5's one accepted tradeoff, enforced: a change to the pinned embedding
-  # model (model_id in gecko-runtime/src/config.rs, or MODEL_REVISION in
+  # model (model_id in gecko-runtime/src/config.rs (formerly
+  # gecko-bin/src/config.rs), or MODEL_REVISION in
   # model-integration.yml) is NOT validated by this per-push job (it never runs
   # the real model). It requires a manual Tier-3 run
   # (workflow_dispatch on model-integration.yml) BEFORE merge — this job fails
@@ -47,7 +48,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          CONFIG_DIFF="$(git diff -U10 "$BASE_SHA" "$HEAD_SHA" -- gecko-runtime/src/config.rs || true)"
+          CONFIG_DIFF="$(git diff -M -U10 "$BASE_SHA" "$HEAD_SHA" -- gecko-bin/src/config.rs gecko-runtime/src/config.rs || true)"
           WORKFLOW_DIFF="$(git diff "$BASE_SHA" "$HEAD_SHA" -- .github/workflows/model-integration.yml || true)"
 
           # Token-adjacency hits: direct references to model_id / default_model_id.
@@ -138,6 +139,11 @@ jobs:
 
       - name: Clippy (candle-free, cyber)
         run: cargo clippy --workspace --exclude js-sandbox --no-default-features --features cyber --all-targets --locked -- -D warnings
+
+      # The workspace build unifies `orchestrate` on through gecko-bin; this is the
+      # only step that compiles gecko-runtime without it.
+      - name: Clippy (gecko-runtime, no orchestrate)
+        run: cargo clippy -p gecko-runtime --no-default-features --all-targets --locked -- -D warnings
 
       # Structural guard: this job must NEVER compile candle. `--no-default-
       # features` drops `real-embedder` (default-on since P4), so candle should

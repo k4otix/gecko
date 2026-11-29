@@ -123,7 +123,9 @@ Nothing is queued. The user names the next item, from [Open work](#open-work) or
 
 ## Open work
 
-Nothing open.
+| ID | Item | Status |
+|---|---|---|
+| **N11** | Runtime Stage 1: the CLI's business logic moves from `gecko-bin` into the library crate `gecko-runtime`, and a global `--json` flag makes `gecko-bin` print one JSON document on stdout (the command's outcome, or `{"error": …}` with exit 1; a failed playbook prints its `RunOutcome` and exits 1). `query` gains `--limit` and a structured row encoding. Stages 2 and 3 are not listed until their trigger. Design: `docs/superpowers/specs/2026-11-29-gecko-runtime-and-cli-json-design.md`; plan: `docs/superpowers/plans/2026-11-29-gecko-runtime-and-cli-json.md` | Ready for PR; `cli_json_test.rs` pins the `--json` contract |
 
 ## Landed since the review
 

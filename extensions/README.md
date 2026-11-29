@@ -29,7 +29,7 @@ constructor the Assembler can register:
 | `host_imports()` | Declares the callable host functions (`HostImportDef { name, description }`). |
 | `call_import(name, args)` | **Synchronous** dispatch for host imports that need nothing but their arguments. |
 
-Register it in the Assembler (`build_extensions` in `gecko-bin/src/config.rs`), and
+Register it in the Assembler (`build_extensions` in `gecko-runtime/src/config.rs`), and
 build the extension only inside the CLI arms that use it — a typo in
 `[extensions] enabled` must not break unrelated commands like `up`/`drop`.
 
@@ -115,7 +115,7 @@ around the sandbox's `ExtensionCallback` that captures the capabilities and
 intercepts this extension's calls, delegating everything else to the inner
 callback.
 
-Two reference bridges exist, wired in `build_host_bridge` (`gecko-bin/src/main.rs`):
+Two reference bridges exist, wired in `build_host_bridge` (`gecko-runtime/src/ops/mod.rs`):
 
 - **mem** — `epistemic_extension_callback` (`core/gecko-engine/src/sandbox/mem_host.rs`)
   routes `mem.*` to the `EpistemicWriter`/`EpistemicReader`.
