@@ -9,7 +9,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::linker::{extract_links, extract_program, resolve_relative_path};
+use super::linker::{extract_links, extract_program, has_uri_scheme, resolve_path};
 use super::provenance::{is_empty_value, take_provenance};
 use super::types::{
     HierarchyEdge, OkfBundle, OkfConcept, OkfSupersession, SCRIPT_ENGINE_LANGS, ScriptEngine,
@@ -440,8 +440,14 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
         concepts.push(concept);
         superseded.push(superseded_by);
     }
-    let supersessions =
-        resolve_supersessions(&bundle_root, &mut concepts, superseded, &mut warnings);
+    let fallback = path_fallback(root_index.okf_version.as_deref());
+    let supersessions = resolve_supersessions(
+        &bundle_root,
+        &mut concepts,
+        superseded,
+        fallback,
+        &mut warnings,
+    );
 
     // Deduplicate hierarchy edges
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -771,6 +777,7 @@ fn resolve_supersessions(
     bundle_root: &Path,
     concepts: &mut [OkfConcept],
     superseded: Vec<Option<String>>,
+    fallback: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<OkfSupersession> {
     let ids: HashSet<String> = concepts.iter().map(|c| c.concept_id.clone()).collect();
@@ -784,7 +791,7 @@ fn resolve_supersessions(
         } else if has_uri_scheme(&value) {
             None
         } else {
-            match concept_target(&value, &concept.concept_id, &ids) {
+            match concept_target(&value, &concept.concept_id, &ids, fallback) {
                 Some(target) if target == concept.concept_id => Some("names the concept itself"),
                 Some(target) => {
                     concept.file_hash = salt_with_outcome(&concept.file_hash, Some(&target));
@@ -811,24 +818,46 @@ fn resolve_supersessions(
     edges
 }
 
-/// Whether a path field value is an absolute URL (OKF §6, rule 1).
-fn has_uri_scheme(value: &str) -> bool {
-    value.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
+/// Whether a bundle's path fields get the v0.2 root fallback (OKF §6.2, §12.1): it
+/// declares no version, or exactly `<major>.<minor>` at or below 0.2.
+fn path_fallback(okf_version: Option<&str>) -> bool {
+    let Some(version) = okf_version else {
+        return true;
+    };
+    let number = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    match version.split_once('.') {
+        Some((major, minor)) => match (number(major), number(minor)) {
+            (Some(major), Some(minor)) => (major, minor) <= (0, 2),
+            _ => false,
+        },
+        None => false,
+    }
 }
 
 /// The concept of `ids` that an in-bundle path `value` in `source_id`'s file names, if
-/// any. The path must name a `.md` file; a `#fragment` or `?query` is ignored.
-fn concept_target(value: &str, source_id: &str, ids: &HashSet<String>) -> Option<String> {
-    let path = value.split(['#', '?']).next().unwrap_or(value);
-    if !path.ends_with(".md") {
-        return None;
-    }
-    resolve_relative_path(path, source_id).filter(|id| ids.contains(id))
+/// any. The path must name a `.md` file. With `fallback`, a value without a leading `/`
+/// that names no concept from the file's directory is tried from the bundle root.
+fn concept_target(
+    value: &str,
+    source_id: &str,
+    ids: &HashSet<String>,
+    fallback: bool,
+) -> Option<String> {
+    let from = |source: &str| {
+        resolve_path(value, source)?
+            .strip_suffix(".md")
+            .map(str::to_string)
+            .filter(|id| ids.contains(id))
+    };
+    from(source_id).or_else(|| {
+        (fallback && !value.starts_with('/'))
+            .then(|| from(""))
+            .flatten()
+    })
 }
 
 /// `file_hash` salted with a `superseded_by` outcome: SHA-256 over the hash, a NUL, and
@@ -2696,6 +2725,90 @@ mod supersession_tests {
             w.contains("old.md") && w.contains("'superseded_by'") && w.contains(shown),
             "{w}"
         );
+    }
+
+    #[test]
+    fn path_fallback_reads_the_declared_version() {
+        assert!(path_fallback(None));
+        for v in ["0.2", "0.1", "0.0"] {
+            assert!(path_fallback(Some(v)), "{v}");
+        }
+        for v in ["0.3", "0.10", "1", "0.2.0", "v0.2", "latest"] {
+            assert!(!path_fallback(Some(v)), "{v}");
+        }
+    }
+
+    const OLD_IN_SUB: &str = "status: deprecated\nsuperseded_by: new.md";
+
+    #[test]
+    fn superseded_by_falls_back_to_the_root_in_an_old_bundle() {
+        let unversioned = bundle_of(&[("sub/old.md", Some(OLD_IN_SUB)), ("new.md", Some(""))]);
+        assert_eq!(unversioned.supersessions, [edge("sub/old", "new")]);
+
+        let v02 = bundle_of(&[
+            ("index.md", Some("okf_version: \"0.2\"")),
+            ("sub/old.md", Some(OLD_IN_SUB)),
+            ("new.md", Some("")),
+        ]);
+        assert_eq!(v02.supersessions, [edge("sub/old", "new")]);
+
+        let v03 = bundle_of(&[
+            ("index.md", Some("okf_version: \"0.3\"")),
+            ("sub/old.md", Some(OLD_IN_SUB)),
+            ("new.md", Some("")),
+        ]);
+        assert!(v03.supersessions.is_empty(), "{:?}", v03.supersessions);
+        assert!(
+            v03.warnings.iter().any(|w| w.contains("names no concept")),
+            "{:?}",
+            v03.warnings
+        );
+    }
+
+    /// Regression: the v0.2 fallback never applies to a root-absolute value.
+    #[test]
+    fn a_root_absolute_value_never_falls_back() {
+        let b = bundle_of(&[
+            (
+                "sub/old.md",
+                Some("status: deprecated\nsuperseded_by: /sub/new.md"),
+            ),
+            ("new.md", Some("")),
+        ]);
+        assert!(b.supersessions.is_empty(), "{:?}", b.supersessions);
+        assert!(
+            b.warnings.iter().any(|w| w.contains("names no concept")),
+            "{:?}",
+            b.warnings
+        );
+    }
+
+    #[test]
+    fn superseded_by_decodes_its_path() {
+        let b = bundle_of(&[
+            (
+                "old.md",
+                Some("status: deprecated\nsuperseded_by: my%20new.md"),
+            ),
+            ("my new.md", Some("")),
+        ]);
+        assert_eq!(b.supersessions, [edge("old", "my new")]);
+    }
+
+    /// Regression: the v0.2 fallback is for path fields only (OKF §6.2), never links.
+    #[test]
+    fn a_link_never_falls_back_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(
+            dir.path().join("sub/a.md"),
+            "---\ntype: guide\n---\n\n[x](new.md)\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("new.md"), "---\ntype: guide\n---\n").unwrap();
+        let b = parse_bundle(dir.path()).unwrap();
+        let targets: Vec<_> = b.links.iter().map(|l| l.target_id.as_str()).collect();
+        assert_eq!(targets, ["sub/new"]);
     }
 
     #[test]

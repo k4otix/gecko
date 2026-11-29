@@ -101,8 +101,8 @@ pub fn extract_program(body: &str, engine: Option<&ScriptEngine>) -> Option<Stri
 }
 
 /// Resolves a (possibly relative) markdown link target to a normalized concept ID,
-/// relative to the source concept's directory. A target whose `..` climbs above the
-/// bundle root resolves to `None`: it names no concept of this bundle.
+/// relative to the source concept's directory, by [`resolve_path`] without its `.md`.
+/// A target that names no path of this bundle resolves to `None`.
 ///
 /// # Example
 /// ```
@@ -114,42 +114,80 @@ pub fn extract_program(body: &str, engine: Option<&ScriptEngine>) -> Option<Stri
 /// );
 /// ```
 pub fn resolve_relative_path(target: &str, source_concept_id: &str) -> Option<String> {
-    // Strip anchors and query parameters
-    let path_part = target.split('#').next().unwrap_or(target);
-    let path_part = path_part.split('?').next().unwrap_or(path_part);
+    let path = resolve_path(target, source_concept_id)?;
+    Some(match path.strip_suffix(".md") {
+        Some(id) => id.to_string(),
+        None => path,
+    })
+}
 
-    // Strip trailing .md
-    let path_part = path_part.strip_suffix(".md").unwrap_or(path_part);
+/// The bundle-relative path that a link target or path field value in the file of
+/// `source_concept_id` names (OKF §6), with its extension. A `#fragment` and then a
+/// `?query` are stripped, and each `/`-separated segment is percent-decoded. A leading
+/// `/` resolves from the bundle root, anything else from the file's directory.
+///
+/// It is `None` for a value with a URI scheme, an invalid escape, a segment that
+/// decodes to `/`, NUL or invalid UTF-8, and a path that climbs above the root.
+pub fn resolve_path(value: &str, source_concept_id: &str) -> Option<String> {
+    if has_uri_scheme(value) {
+        return None;
+    }
+    let path = value.split('#').next().unwrap_or(value);
+    let path = path.split('?').next().unwrap_or(path);
 
-    // Concept IDs are plain bundle-relative paths, and a link resolves only within
-    // its own bundle at sync time. The source directory is everything before the
-    // last `/`.
-    let source_dir = match source_concept_id.rfind('/') {
-        Some(idx) => &source_concept_id[..idx],
-        None => "", // root-level concept
-    };
-
-    // OKF absolute links begin with `/` and are bundle-root-relative; relative
-    // links resolve against the source concept's directory.
-    let combined = if source_dir.is_empty() || path_part.starts_with('/') {
-        path_part.trim_start_matches('/').to_string()
-    } else {
-        format!("{source_dir}/{path_part}")
-    };
-
-    // Normalize by resolving `.` and `..` components.
-    let mut parts: Vec<&str> = Vec::new();
-    for component in combined.split('/') {
-        match component {
-            "." | "" => continue,
+    // Concept IDs are plain bundle-relative paths: the source directory is everything
+    // before the last `/`.
+    let mut parts: Vec<String> = Vec::new();
+    if !path.starts_with('/')
+        && let Some((dir, _)) = source_concept_id.rsplit_once('/')
+    {
+        parts.extend(dir.split('/').map(str::to_string));
+    }
+    for raw in path.split('/') {
+        let segment = decode_segment(raw)?;
+        match segment.as_str() {
+            "." | "" => {}
             ".." => {
                 parts.pop()?;
             }
-            _ => parts.push(component),
+            _ => parts.push(segment),
         }
     }
-
     Some(parts.join("/"))
+}
+
+/// One path segment with its `%XX` escapes decoded, or `None` when an escape is
+/// invalid or the result is not UTF-8 or holds a `/` or NUL.
+fn decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    (!decoded.contains(['/', '\0'])).then_some(decoded)
+}
+
+/// Whether a link target or path field value is an absolute URL (OKF §6, rule 1).
+pub(crate) fn has_uri_scheme(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 #[cfg(test)]
@@ -359,6 +397,57 @@ And [Config](config.md#section)."#;
             resolve_relative_path("../a/../b.md", "okf/page"),
             Some("b".to_string())
         );
+    }
+
+    #[test]
+    fn percent_encoded_segments_decode() {
+        assert_eq!(
+            resolve_relative_path("my%20concept.md", "a/b"),
+            Some("a/my concept".to_string())
+        );
+    }
+
+    #[test]
+    fn an_encoded_slash_or_nul_resolves_to_nothing() {
+        assert_eq!(resolve_relative_path("a%2Fb.md", "c"), None);
+        assert_eq!(resolve_relative_path("a%2fb.md", "c"), None);
+        assert_eq!(resolve_relative_path("a%00b.md", "c"), None);
+    }
+
+    #[test]
+    fn a_bad_escape_resolves_to_nothing() {
+        for value in ["a%zz.md", "a%.md", "a%2.md"] {
+            assert_eq!(resolve_relative_path(value, "c"), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_or_non_ascii_escape_resolves_to_nothing() {
+        for value in ["x.md%", "x.md%2", "a%\u{e9}.md", "%FF.md"] {
+            assert_eq!(resolve_path(value, "c"), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_link_with_a_uri_scheme_is_not_a_concept_link() {
+        let (links, _) = extract_links("[x](v2:new.md)", "c");
+        assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn an_encoded_climb_cannot_leave_the_root() {
+        assert_eq!(resolve_relative_path("..%2F..%2Fx.md", "a/b"), None);
+        assert_eq!(
+            resolve_relative_path("%2E%2E/x.md", "a/b"),
+            Some("x".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_links_decodes_targets() {
+        let (links, _) = extract_links("[x](my%20concept.md)", "c");
+        let targets: Vec<_> = links.iter().map(|l| l.target_id.as_str()).collect();
+        assert_eq!(targets, ["my concept"]);
     }
 
     #[test]
