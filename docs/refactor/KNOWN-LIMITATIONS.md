@@ -246,7 +246,7 @@ whatever `okf_version` a bundle declares. Designs:
     with `from <= to`. A number or boolean `id`, `title` or `author` is kept as its string
     form, so `id: 1` matches `[^1]`.
   - A window is stored only with a `usage_count`. An entry's own `usage_window` wins over the
-    sibling one.
+    sibling one; when it can't be read, the edge gets no window rather than the sibling's.
   - One footnote label has one meaning, so a later entry reusing an `id` is skipped with a
     warning. A later entry without an `id` that cites the same target as an earlier one is
     skipped too, with a warning unless it is identical.

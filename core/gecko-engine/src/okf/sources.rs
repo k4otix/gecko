@@ -154,22 +154,25 @@ pub fn take_sources(
                 }
             }
         }
-        let mut own_window = None;
+        // `Some` when the entry states its own window, `Some(None)` when that window
+        // cannot be read: the sibling then never stands in for it.
+        let mut own_window: Option<Option<Window>> = None;
         if let Some(v) = field("usage_window") {
             match read_window(v) {
                 Ok((window, extra)) => {
-                    own_window = window;
+                    own_window = Some(window);
                     keep_raw |= extra;
                 }
                 Err(BadWindow) => {
                     warnings.push(invalid(path, &key("usage_window"), v));
                     keep_raw = true;
+                    own_window = Some(None);
                 }
             }
         }
         // A window is the range of a count (§5.1), so it is kept only with one.
         if signals.usage_count.is_some() {
-            signals.usage_window = own_window.or(sibling);
+            signals.usage_window = own_window.unwrap_or(sibling);
         }
 
         // One footnote label has one meaning: a later entry reusing an `id` is skipped.
@@ -411,6 +414,18 @@ sources:
         let june = Some((time("2026-06-01T00:00:00Z"), time("2026-06-30T00:00:00Z")));
         assert_eq!(s.entries[0].signals.usage_window, june);
         assert_eq!(s.entries[1].signals.usage_window, None);
+    }
+
+    #[test]
+    fn a_bad_entry_window_is_not_replaced_by_the_sibling() {
+        let (s, w, _) = take(&format!(
+            "usage_window: {JUNE}\nsources:\n  - {{ resource: a, usage_count: 1, usage_window: {{ from: \"2026-07-01\" }} }}\n"
+        ));
+        let s = s.unwrap();
+        assert_eq!(s.entries[0].signals.usage_window, None);
+        assert!(s.keep_raw);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("'sources[0].usage_window'"), "{}", w[0]);
     }
 
     #[test]
