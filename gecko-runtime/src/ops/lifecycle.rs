@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{self, TypedbMode};
 use crate::error::RuntimeError;
 use crate::observer::RuntimeEvent;
-use crate::ops::{apply_all_schemas, blocking};
+use crate::ops::{apply_all_schemas, blocking, read_failure};
 use crate::orchestrator::PINNED_TYPEDB;
 use crate::{Database, GeckoRuntime, RuntimeInner};
 
@@ -194,14 +194,10 @@ pub async fn bundle_name(path: &Path) -> Result<String, RuntimeError> {
 /// content the parser refuses is [`RuntimeError::InvalidInput`].
 pub(crate) fn parse_error(context: &str, path: &Path, err: ParseError) -> RuntimeError {
     match err {
-        ParseError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
-            RuntimeError::NotFound {
-                resource: "bundle".to_string(),
-                id: path.display().to_string(),
-                message: format!("{context}: {err}"),
-            }
+        ParseError::Io { ref source, .. } => {
+            let kind = source.kind();
+            read_failure("bundle", context, path, kind, err)
         }
-        ParseError::Io { .. } => RuntimeError::io(context, err),
         other => RuntimeError::InvalidInput {
             field: "bundle_path".to_string(),
             message: format!("{context}: {other}"),
@@ -326,9 +322,8 @@ impl GeckoRuntime {
         use crate::orchestrator::{self, DownOutcome};
         let cache_root = cache_dir(&self.inner).await?;
         // Stopping waits on SIGTERM, then SIGKILL, in a sleeping poll loop.
-        let outcome = tokio::task::spawn_blocking(move || orchestrator::down(&cache_root))
-            .await
-            .map_err(|e| RuntimeError::internal("TypeDB shutdown task panicked", e))??;
+        let outcome =
+            blocking("TypeDB shutdown", move || orchestrator::down(&cache_root)).await??;
         let (outcome, pid, graceful) = match outcome {
             DownOutcome::NotRunning => (DownStatus::NotRunning, None, None),
             DownOutcome::Stopped { pid, graceful } => {
@@ -353,13 +348,11 @@ impl GeckoRuntime {
     /// Lists the databases on the server.
     pub async fn databases(&self) -> Result<DatabasesOutcome, RuntimeError> {
         let inner = &self.inner;
-        let databases = inner.router("").list_databases().await.map_err(|e| {
-            inner.with_mode(RuntimeError::from_db(
-                e,
-                &inner.address,
-                Some("Failed to list databases"),
-            ))
-        })?;
+        let databases = inner
+            .router("")
+            .list_databases()
+            .await
+            .map_err(|e| inner.db_error(e, Some("Failed to list databases")))?;
         Ok(DatabasesOutcome { databases })
     }
 
@@ -373,11 +366,7 @@ impl GeckoRuntime {
             .delete_database(database)
             .await
             .map_err(|e| {
-                inner.with_mode(RuntimeError::from_db(
-                    e,
-                    &inner.address,
-                    Some(&format!("Failed to delete database '{database}'")),
-                ))
+                inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
             })?;
         self.observer.event(RuntimeEvent::DatabaseDropped {
             database: database.to_string(),

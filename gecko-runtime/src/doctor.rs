@@ -25,6 +25,7 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 #[cfg(feature = "real-embedder")]
 use gecko_semantic_index::fetch;
 
+use crate::ConnectionOpts;
 use crate::config::{self, GeckoConfig, TypedbMode};
 use crate::orchestrator::PINNED_TYPEDB;
 
@@ -111,11 +112,9 @@ impl CheckResult {
 pub struct DoctorOpts {
     /// The `gecko.toml` to read leniently.
     pub config_path: PathBuf,
-    /// The server address; `None` defers to the `[typedb] endpoint` in the config.
-    pub address_override: Option<String>,
-    pub username: String,
-    pub password: String,
-    pub tls: TlsMode,
+    /// How to reach the server; an unset address defers to the `[typedb] endpoint`
+    /// in the config.
+    pub conn: ConnectionOpts,
     /// Run only this check; `None` runs all of them.
     pub only: Option<DoctorCheck>,
 }
@@ -157,7 +156,7 @@ enum ConfigState {
 /// Loads `gecko.toml` leniently — never errors. A missing or unparseable file
 /// yields the default config so the *other* checks can still run; the reason is
 /// carried in [`ConfigState`] for `check_config` to surface.
-pub fn load_config_lenient(path: &Path) -> LoadedConfig {
+pub(crate) fn load_config_lenient(path: &Path) -> LoadedConfig {
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<GeckoConfig>(&text) {
             Ok(cfg) => LoadedConfig {
@@ -468,15 +467,16 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
     }
     if want("typedb") {
         let address = opts
-            .address_override
+            .conn
+            .address
             .clone()
             .unwrap_or_else(|| cfg.typedb.endpoint.clone());
         checks.push(
             check_typedb(
                 &address,
-                &opts.username,
-                &opts.password,
-                opts.tls.clone(),
+                &opts.conn.username,
+                &opts.conn.password,
+                opts.conn.tls.clone(),
                 cfg.typedb.mode,
             )
             .await,
@@ -709,5 +709,22 @@ mod tests {
         )
         .await;
         assert_eq!(ext.status, Status::Warn);
+    }
+
+    #[test]
+    fn doctor_opts_debug_redacts_password() {
+        let opts = DoctorOpts {
+            config_path: PathBuf::from("gecko.toml"),
+            conn: ConnectionOpts {
+                address: Some("localhost:1729".into()),
+                username: "admin".into(),
+                password: "hunter2-doctor-secret".into(),
+                tls: TlsMode::Disabled,
+            },
+            only: None,
+        };
+        let shown = format!("{opts:?}");
+        assert!(!shown.contains("hunter2-doctor-secret"), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
     }
 }

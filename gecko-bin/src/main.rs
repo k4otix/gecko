@@ -1,10 +1,10 @@
 //! # gecko-bin
 //!
-//! The Assembler executable for the GECKO framework.
+//! The `gecko` command line over `gecko-runtime`.
 //!
-//! Parses CLI arguments, instantiates the core engine, wires extension structs
-//! (cyber-gecko, mem-gecko), and dispatches to the appropriate handler.
-//! This is the only crate that depends on both gecko-engine AND extensions (design §2).
+//! Parses CLI arguments, runs each command through a [`GeckoRuntime`] (which
+//! assembles the core engine with the activated extensions), and renders its
+//! outcome as human text or, with `--json`, as JSON.
 
 mod render;
 
@@ -16,12 +16,10 @@ use clap::{Parser, Subcommand};
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
-use gecko_engine::db::router::TlsMode;
-
 use gecko_runtime::config::GeckoConfig;
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::{
-    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RuntimeError,
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RuntimeError, TlsMode,
 };
 
 use render::CliObserver;
@@ -260,10 +258,7 @@ async fn main() -> ExitCode {
     if let Commands::Doctor { quiet, check } = &cli.command {
         let report = doctor::run(&DoctorOpts {
             config_path: cli.config.clone(),
-            address_override: cli.address.clone(),
-            username: cli.username.clone(),
-            password: cli.password.clone(),
-            tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
+            conn: connection_opts(&cli),
             only: check.map(DoctorCheck::from),
         })
         .await;

@@ -338,7 +338,7 @@ impl RuntimeError {
     /// Classifies a database error by its variant. `context` names the failing
     /// operation and prefixes the message; `address` is the server the router was
     /// connecting to.
-    pub fn from_db(err: DbError, address: &str, context: Option<&str>) -> Self {
+    pub(crate) fn from_db(err: DbError, address: &str, context: Option<&str>) -> Self {
         let message = |e: &DbError| prefixed(context, &e.to_string());
         match err {
             DbError::Unreachable(_) => RuntimeError::TypeDbUnreachable {
@@ -1119,8 +1119,8 @@ mod tests {
         assert_eq!(env.details, Some(json!({ "database": "attack" })));
     }
 
-    /// Regression test: a database error classified with an operation context keeps
-    /// the text the CLI printed for the equivalent `anyhow` chain.
+    /// Regression test: a database error classified with an operation context
+    /// carries that context as the prefix of its message.
     #[test]
     fn from_db_keeps_the_operation_context_in_the_message() {
         let err = RuntimeError::from_db(

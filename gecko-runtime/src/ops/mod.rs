@@ -34,10 +34,34 @@ where
         .map_err(|e| RuntimeError::internal(&format!("the {what} task failed"), e))
 }
 
+/// Classifies a failure to read `path`: an I/O failure of `kind` `NotFound` is
+/// [`RuntimeError::NotFound`] for `resource`, any other [`RuntimeError::Io`]. Both
+/// messages are `context: err`.
+pub(crate) fn read_failure<E>(
+    resource: &str,
+    context: &str,
+    path: &Path,
+    kind: std::io::ErrorKind,
+    err: E,
+) -> RuntimeError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if kind == std::io::ErrorKind::NotFound {
+        RuntimeError::NotFound {
+            resource: resource.to_string(),
+            id: path.display().to_string(),
+            message: format!("{context}: {err}"),
+        }
+    } else {
+        RuntimeError::io(context, err)
+    }
+}
+
 /// Ensures the database schema (applied idempotently, so one call serves a fresh
 /// database or a shared one) and syncs a parsed bundle, running `extension_writes`
 /// in the same transaction.
-pub async fn sync_manifest(
+pub(crate) async fn sync_manifest(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
     manifest: &OkfBundle,
@@ -57,7 +81,7 @@ pub async fn sync_manifest(
 /// unchanged types re-`define` idempotently, functions the database already holds
 /// are `redefine`d, and each extension's pending schema migrations bring changed
 /// type annotations forward first.
-pub async fn apply_all_schemas(
+pub(crate) async fn apply_all_schemas(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
     custom_schema: Option<&Path>,
@@ -119,7 +143,7 @@ pub async fn apply_all_schemas(
 ///   reconciled with the graph before serving recalls, recording retrieval
 ///   provenance per config. The `SemanticIndex` trait is the swap seam: a future
 ///   `typedb-native` backend drops in here.
-pub async fn build_epistemic_writer(
+pub(crate) async fn build_epistemic_writer(
     store: Arc<dyn GraphStore>,
     cfg: &GeckoConfig,
     edges: mem_gecko::BeliefEdgeRegistry,
@@ -231,7 +255,7 @@ fn storage_error(err: gecko_extension_api::EpistemicError) -> RuntimeError {
 /// `source`). When cyber is activated, its bridge folds on top. No extension
 /// receives the writer. Registration is the gate: only the activated extensions'
 /// imports are reachable from the sandbox.
-pub async fn build_host_bridge(
+pub(crate) async fn build_host_bridge(
     run_ctx: &RunContext,
     cfg: &GeckoConfig,
     store: Arc<RouterGraphStore>,

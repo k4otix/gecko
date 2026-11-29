@@ -1,10 +1,9 @@
 //! Renders the runtime's progress events and outcomes as the text the CLI prints.
 
-use gecko_engine::syncer::bundle::SyncResult;
 use gecko_runtime::{
     BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeError, RuntimeEvent,
-    SchemaInitOutcome, StatusOutcome, UpReport, UpStatus,
+    SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
 };
 use serde_json::Value as Json;
 

@@ -9,18 +9,22 @@
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+use gecko_engine::db::router::{DbConfig, DbError, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
 pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod observer;
-pub mod ops;
+pub(crate) mod ops;
 pub mod orchestrator;
 
 pub use config::GeckoConfig;
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
+pub use gecko_engine::db::router::TlsMode;
+pub use gecko_engine::db::surface::BeliefTierChange;
+pub use gecko_engine::sandbox::engine::FailureKind;
+pub use gecko_engine::syncer::bundle::SyncResult;
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
 pub use ops::exec::{
     BundleStatus, ConceptValue, DEFAULT_QUERY_LIMIT, ExecutionFailure, ExecutionOutcome, QueryOpts,
@@ -75,6 +79,12 @@ impl RuntimeInner {
     /// orchestrated.
     pub(crate) fn with_mode(&self, err: RuntimeError) -> RuntimeError {
         err.with_typedb_mode(self.cfg.typedb.mode)
+    }
+
+    /// Classifies a database error from this runtime's server, `context` naming the
+    /// failing operation, with the `gecko up` hint the run mode calls for.
+    pub(crate) fn db_error(&self, err: DbError, context: Option<&str>) -> RuntimeError {
+        self.with_mode(RuntimeError::from_db(err, &self.address, context))
     }
 }
 
@@ -224,6 +234,46 @@ pub(crate) mod tests {
         let db = rt.database("d");
         assert!(Arc::ptr_eq(&first, &db.inner.extensions().unwrap()));
         assert_eq!(first[0].name(), "mem-gecko");
+    }
+
+    /// Regression test: the server operations and the read-only database
+    /// operations assemble no extension, so a bad `[extensions] enabled` never
+    /// fails them. Port 1 is unreachable, so each one fails on connect (or returns
+    /// before any network I/O) instead.
+    #[tokio::test]
+    async fn server_and_read_ops_never_assemble_extensions() {
+        let bad = || GeckoConfig {
+            extensions: ExtSel {
+                enabled: vec!["no-such".into()],
+            },
+            ..GeckoConfig::default()
+        };
+        fn assert_no_extension_error<T>(op: &str, result: Result<T, RuntimeError>) {
+            if let Err(RuntimeError::Config { field, message, .. }) = &result {
+                panic!("{op} assembled extensions: {field:?}: {message}");
+            }
+        }
+
+        let rt = runtime_at("127.0.0.1:1", bad());
+        assert_no_extension_error("databases", rt.databases().await);
+        assert_no_extension_error("drop_database", rt.drop_database("x").await);
+        let db = rt.database("x");
+        assert_no_extension_error("status", db.status().await);
+        assert_no_extension_error(
+            "query",
+            db.query("match $x isa entity;", crate::QueryOpts::default())
+                .await,
+        );
+        assert_no_extension_error(
+            "model_fetch",
+            rt.model_fetch(Some("BAAI/bge@<revision>"), None).await,
+        );
+
+        let mut compose = bad();
+        compose.typedb.mode = crate::config::TypedbMode::Compose;
+        let rt = runtime_at("127.0.0.1:1", compose);
+        assert_no_extension_error("up", rt.up().await);
+        assert_no_extension_error("down", rt.down().await);
     }
 
     #[test]

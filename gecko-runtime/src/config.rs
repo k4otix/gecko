@@ -398,7 +398,9 @@ mode = "orchestrated"
 /// not-compiled extension is a hard error, so the `#[cfg]` arms below and the
 /// operator's config can never silently disagree.
 #[allow(clippy::vec_init_then_push)]
-pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
+pub(crate) fn build_extensions(
+    cfg: &GeckoConfig,
+) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
     // Initialize-then-push (not `vec![..]`): the later domain-extension pushes are
     // `#[cfg]`-gated, so under `--no-default-features` (no `cyber`) nothing else
     // pushes — folding mem into `vec![..]` would then leave `mut` unused. Keeping
@@ -445,7 +447,7 @@ pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>
 /// Builds the belief-edge registry from the core schema and every extension, refusing
 /// any extension schema or migration that modifies what core or mem introduces. Run
 /// before any extension schema reaches the database.
-pub fn check_extension_schemas(
+pub(crate) fn check_extension_schemas(
     core_schema: &str,
     extensions: &[Box<dyn GeckoExtension>],
 ) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {

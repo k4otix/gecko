@@ -55,22 +55,14 @@ pub struct SyncSensorsOutcome {
 /// [`RuntimeError::NotFound`], any other failure [`RuntimeError::Io`].
 #[cfg(feature = "cyber")]
 fn read_error(context: &str, path: &Path, err: std::io::Error) -> RuntimeError {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        RuntimeError::NotFound {
-            resource: "file".to_string(),
-            id: path.display().to_string(),
-            message: format!("{context}: {err}"),
-        }
-    } else {
-        RuntimeError::io(context, err)
-    }
+    crate::ops::read_failure("file", context, path, err.kind(), err)
 }
 
 /// Replaces a concept-ID collision from a STIX import with STIX guidance: imports
 /// that ship the same STIX objects, such as two ATT&CK domains, each need their own
 /// database. Any other error passes through unchanged.
 #[cfg(feature = "cyber")]
-pub fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
+pub(crate) fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
     match err {
         RuntimeError::ConceptIdCollision {
             bundle,
@@ -306,9 +298,7 @@ impl Database {
         }
 
         let (inner, database) = (&self.inner, &self.name);
-        let db_err = |e, context: Option<&str>| {
-            inner.with_mode(RuntimeError::from_db(e, &inner.address, context))
-        };
+        let db_err = |e, context: Option<&str>| inner.db_error(e, context);
         let mut db = inner.router(database);
         let exists = db
             .list_databases()

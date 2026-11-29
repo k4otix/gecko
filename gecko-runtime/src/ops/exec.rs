@@ -49,6 +49,9 @@ pub struct StatusOutcome {
 }
 
 /// Options for a bounded [`Database::query`].
+///
+/// `Some(n)` is honoured as given, with no upper bound: a caller that takes the
+/// limit from the network must clamp it before passing it here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryOpts {
     /// The most rows or documents to return; `None` is [`DEFAULT_QUERY_LIMIT`].
@@ -172,14 +175,10 @@ pub fn encode_value(value: &Value) -> Json {
 
 /// Encodes a struct's fields as a JSON object, an absent field as `null`.
 fn encode_struct_fields(fields: &HashMap<String, Option<Value>>) -> Json {
-    let sorted: BTreeMap<&String, Json> = fields
-        .iter()
-        .map(|(name, v)| (name, v.as_ref().map_or(Json::Null, encode_value)))
-        .collect();
     Json::Object(
-        sorted
-            .into_iter()
-            .map(|(name, v)| (name.clone(), v))
+        fields
+            .iter()
+            .map(|(name, v)| (name.clone(), v.as_ref().map_or(Json::Null, encode_value)))
             .collect(),
     )
 }
@@ -282,16 +281,21 @@ pub fn parse_run_args(raw: &str) -> Result<Map<String, Json>, RuntimeError> {
             r#"--args must be a JSON object, such as '{"logic_id": "detections/x"}'"#.to_string(),
         ));
     };
-    let serialized = serde_json::to_string(&map)
-        .map_err(|e| RuntimeError::Internal {
-            message: e.to_string(),
-            source: Some(Box::new(e)),
-        })?
-        .len();
+    let serialized = serialized_args_len(&map)?;
     if serialized > MAX_RUN_ARGS_LEN {
         return Err(too_long(serialized));
     }
     Ok(map)
+}
+
+/// The length of `args` serialized for the guest.
+fn serialized_args_len(args: &Map<String, Json>) -> Result<usize, RuntimeError> {
+    serde_json::to_string(args)
+        .map(|s| s.len())
+        .map_err(|e| RuntimeError::Internal {
+            message: e.to_string(),
+            source: Some(Box::new(e)),
+        })
 }
 
 /// Turns the sandbox's result into an [`ExecutionOutcome`]. A failure the sandbox
@@ -351,6 +355,15 @@ where
 fn stream_error(context: &str, err: typedb_driver::Error) -> RuntimeError {
     RuntimeError::Query {
         message: format!("{context}: {err}"),
+        source: Some(Box::new(err)),
+    }
+}
+
+/// A driver error from running a query, worded as a [`DbError::Query`] and kept as
+/// the source.
+fn query_error(err: typedb_driver::Error) -> RuntimeError {
+    RuntimeError::Query {
+        message: DbError::Query(err.to_string()).to_string(),
         source: Some(Box::new(err)),
     }
 }
@@ -426,8 +439,7 @@ async fn fetch_playbook(
     db: &mut TypeDbRouter,
     concept_id: &str,
 ) -> Result<FetchedPlaybook, RuntimeError> {
-    let db_err =
-        |e, context| inner.with_mode(RuntimeError::from_db(e, &inner.address, Some(context)));
+    let db_err = |e, context| inner.db_error(e, Some(context));
     // A database whose schema lacks `retired-at` has no retired concept, and one
     // lacking `timeout-ms` stores no timeout, so each projection is omitted there.
     let schema = db
@@ -599,24 +611,14 @@ fn stored_timeout(concept_id: &str, projected: Option<&Json>) -> Result<Option<u
 }
 
 impl Database {
-    /// Classifies a database error, marking an unreachable server as one `gecko up`
-    /// starts in orchestrated mode.
-    fn db_error(&self, err: DbError, context: Option<&str>) -> RuntimeError {
-        self.inner
-            .with_mode(RuntimeError::from_db(err, &self.inner.address, context))
-    }
-
     /// Opens a read transaction and runs `tql` in it.
     async fn open_query(&self, tql: &str) -> Result<OpenQuery, RuntimeError> {
         let mut db = self.inner.router(&self.name);
-        let tx = db
-            .begin_read()
-            .await
-            .map_err(|e| self.db_error(e, Some("Failed to begin read transaction")))?;
-        let answer = tx
-            .query(tql)
-            .await
-            .map_err(|e| self.db_error(DbError::Query(e.to_string()), None))?;
+        let tx = db.begin_read().await.map_err(|e| {
+            self.inner
+                .db_error(e, Some("Failed to begin read transaction"))
+        })?;
+        let answer = tx.query(tql).await.map_err(query_error)?;
         Ok(OpenQuery {
             _db: db,
             _tx: tx,
@@ -736,7 +738,9 @@ impl Database {
 
     /// Runs the playbook `concept_id` in the sandbox, with `args` as its
     /// `gecko.args`. A playbook that runs and fails is an `Ok` outcome whose
-    /// `execution.success` is false; an error means it could not be run.
+    /// `execution.success` is false; an error means it could not be run. `args`
+    /// that serialize to more than [`MAX_RUN_ARGS_LEN`] bytes are refused as
+    /// [`RuntimeError::InvalidInput`] before anything runs.
     ///
     /// One connection serves the whole run: the playbook fetch, the pipeline, and
     /// (through a graph handle onto the same driver) the host bridge.
@@ -745,6 +749,17 @@ impl Database {
         concept_id: &str,
         args: Option<&Map<String, Json>>,
     ) -> Result<RunOutcome, RuntimeError> {
+        if let Some(args) = args {
+            let len = serialized_args_len(args)?;
+            if len > MAX_RUN_ARGS_LEN {
+                return Err(RuntimeError::InvalidInput {
+                    field: "args".to_string(),
+                    message: format!(
+                        "args serialize to {len} bytes; the limit is {MAX_RUN_ARGS_LEN}"
+                    ),
+                });
+            }
+        }
         let extensions = self.inner.extensions()?;
         self.observer.event(RuntimeEvent::ExecutingPlaybook {
             concept_id: concept_id.to_string(),
@@ -771,7 +786,7 @@ impl Database {
         let handle = db
             .graph_handle()
             .await
-            .map_err(|e| self.db_error(e, None))?;
+            .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
         let ext_cb = build_host_bridge(&run_ctx, &self.inner.cfg, store, &self.name, extensions)
             .await
@@ -796,9 +811,9 @@ impl Database {
         )
         .await
         .map_err(|e| match e {
-            PipelineError::Db(e) => {
-                self.db_error(e, Some("Pipeline execution failed: Database error"))
-            }
+            PipelineError::Db(e) => self
+                .inner
+                .db_error(e, Some("Pipeline execution failed: Database error")),
             other => RuntimeError::internal("Pipeline execution failed", other),
         })?;
 
@@ -859,6 +874,41 @@ mod tests {
                 MAX_RUN_ARGS_LEN + 1
             )
         );
+    }
+
+    /// A library caller's oversized args map is refused as input before any
+    /// connection: port 1 is unreachable, so a missing check fails on connect.
+    #[tokio::test]
+    async fn run_playbook_refuses_oversized_args_as_invalid_input() {
+        let rt = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let mut args = Map::new();
+        args.insert("blob".into(), json!("x".repeat(MAX_RUN_ARGS_LEN)));
+        let err = rt
+            .database("d")
+            .run_playbook("playbooks/x", Some(&args))
+            .await
+            .unwrap_err();
+        assert!(is_args_input(&err), "{err}");
+        assert!(
+            err.to_string()
+                .ends_with(&format!("the limit is {MAX_RUN_ARGS_LEN}")),
+            "{err}"
+        );
+    }
+
+    /// A query the driver refuses keeps the driver error as its typed source, with
+    /// the message a context-free [`DbError::Query`] classification gives.
+    #[test]
+    fn query_error_keeps_the_driver_error_as_its_source() {
+        let err = query_error(typedb_driver::Error::Other("boom".into()));
+        assert!(matches!(err, RuntimeError::Query { .. }), "{err}");
+        assert_eq!(
+            err.to_string(),
+            RuntimeError::from_db(DbError::Query("boom".into()), "x", None).to_string()
+        );
+        assert_eq!(err.to_string(), "TypeDB query error: boom");
+        let source = std::error::Error::source(&err).expect("a typed source");
+        assert!(source.is::<typedb_driver::Error>(), "{source}");
     }
 
     /// Regression test: an object parses into its map.
