@@ -378,11 +378,24 @@ mod host {
         }
     }
 
+    /// `pid` as a `pid_t` naming exactly one process, or `None` for a value
+    /// `kill(2)` reads as a process group: `0` (the caller's own group) and anything
+    /// above `i32::MAX`, which wraps to `-1` (every process the user may signal)
+    /// or to some `-pgid`.
+    fn single_process_pid(pid: u32) -> Option<libc::pid_t> {
+        libc::pid_t::try_from(pid).ok().filter(|&raw| raw > 0)
+    }
+
+    /// Sends `sig` to the single process `pid`; `false` when it was not sent,
+    /// including for a pid that would name a process group.
     #[cfg(unix)]
     fn signal(pid: u32, sig: i32) -> bool {
-        // SAFETY: `kill(2)` with a valid pid is a simple syscall; sig 0 only checks
-        // existence. A stale/reused pid at worst returns an error we treat as false.
-        unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+        let Some(raw) = single_process_pid(pid) else {
+            return false;
+        };
+        // SAFETY: `kill(2)` takes no pointers; `raw` is positive, so it names one
+        // process. A stale or reused pid at worst returns an error, read as false.
+        unsafe { libc::kill(raw, sig) == 0 }
     }
 
     /// Whether a process with `pid` currently exists (signal 0 is the POSIX
@@ -433,9 +446,11 @@ mod host {
             .map_err(|e| caused(format!("cannot write pidfile {}", path.display()), e))
     }
 
-    /// Reads a PID from a pidfile, returning `None` if absent or unparseable.
+    /// Reads a PID from a pidfile, returning `None` if absent, unparseable, or a
+    /// value that names no single process (see [`single_process_pid`]).
     fn read_pidfile(path: &Path) -> Option<u32> {
-        fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+        let pid = fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()?;
+        single_process_pid(pid).map(|_| pid)
     }
 
     // ── Public entry points ─────────────────────────────────────────────────────
@@ -683,6 +698,30 @@ mod host {
             // Own PID is alive; an implausible PID is not.
             assert!(process_alive(std::process::id()));
             assert!(!process_alive(2_000_000_000));
+        }
+
+        #[test]
+        fn read_pidfile_rejects_pids_kill_would_treat_as_groups() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pf = tmp.path().join("typedb.pid");
+            for bad in ["0", "4294967295", "2147483648"] {
+                fs::write(&pf, bad).unwrap();
+                assert_eq!(read_pidfile(&pf), None, "pidfile holding {bad}");
+            }
+            fs::write(&pf, "2147483647").unwrap();
+            assert_eq!(read_pidfile(&pf), Some(2_147_483_647));
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn signal_refuses_pids_that_name_a_process_group() {
+            // Signal 0 only probes. Unguarded, `kill(0, 0)` probes this process's
+            // own group and `kill(-1, 0)` every process of this user — both
+            // succeed, so either reporting `true` means the pid reached `kill`.
+            assert!(!signal(0, 0));
+            assert!(!signal(u32::MAX, 0));
+            assert!(!signal(i32::MAX as u32 + 1, 0));
+            assert!(signal(std::process::id(), 0));
         }
 
         #[test]
