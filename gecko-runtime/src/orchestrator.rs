@@ -40,11 +40,11 @@ pub use host::{DownOutcome, UpOutcome, down, up};
 mod host {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+    use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 
     use super::PINNED_TYPEDB;
     use crate::error::{BoxError, RuntimeError};
@@ -102,13 +102,13 @@ mod host {
     // ── Pure platform / URL / path derivations (unit-tested) ────────────────────
 
     /// Maps a Rust `target_os` / `target_arch` pair to TypeDB's dist platform token
-    /// (e.g. `mac-arm64`, `linux-x86_64`). Errors on an unsupported platform rather
-    /// than guessing an artifact that does not exist.
+    /// (e.g. `mac-arm64`, `linux-x86_64`). Errors on a platform orchestration does
+    /// not support — including Windows, which TypeDB ships but whose server this
+    /// module cannot stop — before anything is downloaded.
     fn artifact_platform(os: &str, arch: &str) -> Result<String> {
         let os_tok = match os {
             "macos" => "mac",
             "linux" => "linux",
-            "windows" => "windows",
             other => {
                 return Err(fail(format!(
                     "unsupported OS for orchestrated TypeDB: {other} (use compose/external mode)"
@@ -127,7 +127,7 @@ mod host {
         Ok(format!("{os_tok}-{arch_tok}"))
     }
 
-    /// The archive extension for a platform: mac/windows ship `.zip`, linux `.tar.gz`.
+    /// The archive extension for a platform: mac ships `.zip`, linux `.tar.gz`.
     fn artifact_ext(os: &str) -> &'static str {
         match os {
             "linux" => "tar.gz",
@@ -172,18 +172,31 @@ mod host {
     }
 
     /// Extracts the port from a `host:port` endpoint. Orchestrated mode binds the
-    /// managed child to `127.0.0.1:<port>` (local-only).
+    /// managed child to `127.0.0.1:<port>` (local-only), so the host must be
+    /// `localhost` or `127.0.0.1` and the port non-zero: any other endpoint would
+    /// never reach the server it starts.
     fn port_of(endpoint: &str) -> Result<u16> {
-        let port = endpoint
+        let (host, port) = endpoint
             .rsplit_once(':')
-            .map(|(_, p)| p)
             .ok_or_else(|| fail(format!("endpoint '{endpoint}' is missing a ':<port>'")))?;
-        port.parse::<u16>().map_err(|e| {
+        if host != "localhost" && host != "127.0.0.1" {
+            return Err(fail(format!(
+                "orchestrated mode starts TypeDB on 127.0.0.1, which endpoint '{endpoint}' \
+                 does not reach: use localhost or 127.0.0.1, or set [typedb] mode to external"
+            )));
+        }
+        let port = port.parse::<u16>().map_err(|e| {
             caused(
                 format!("endpoint '{endpoint}' has a non-numeric port '{port}'"),
                 e,
             )
-        })
+        })?;
+        if port == 0 {
+            return Err(fail(format!(
+                "endpoint '{endpoint}' has port 0, which names no fixed port to serve on"
+            )));
+        }
+        Ok(port)
     }
 
     // ── Dist acquisition ────────────────────────────────────────────────────────
@@ -306,10 +319,11 @@ mod host {
 
     // ── Process lifecycle ───────────────────────────────────────────────────────
 
-    /// Spawns the server as a detached child (stdout/stderr → the logfile). Returns
-    /// its PID. The child intentionally OUTLIVES this process: `gecko up` exits, the
-    /// orphaned server keeps serving, and `gecko down` finds it via the pidfile.
-    fn spawn_server(server_bin: &Path, port: u16, data: &Path, log: &Path) -> Result<u32> {
+    /// Spawns the server as a child (stdout/stderr → the logfile). The caller holds
+    /// the [`Child`] until the server is ready, so an early exit is seen and the
+    /// process is reaped; a ready server goes to [`reap_in_background`] and
+    /// outlives `gecko up`, and `gecko down` finds it via the pidfile.
+    fn spawn_server(server_bin: &Path, port: u16, data: &Path, log: &Path) -> Result<Child> {
         let log_out = fs::File::create(log)
             .map_err(|e| caused(format!("cannot create server log {}", log.display()), e))?;
         let log_err = log_out
@@ -337,13 +351,81 @@ mod host {
             .spawn()
             .map_err(|e| caused(format!("failed to spawn {}", server_bin.display()), e))?;
 
-        Ok(child.id())
+        Ok(child)
+    }
+
+    /// Spawns the server and records its pid. A pidfile that cannot be written
+    /// leaves no record for `down()` to find, so the child is stopped and the
+    /// error returned.
+    fn start_server(
+        server_bin: &Path,
+        port: u16,
+        data: &Path,
+        log: &Path,
+        pidfile: &Path,
+    ) -> Result<Child> {
+        let mut child = spawn_server(server_bin, port, data, log)?;
+        let pid = child.id();
+        if let Err(e) = write_pidfile(pidfile, pid) {
+            let outer = match stop_child(&mut child, GRACEFUL_STOP_TIMEOUT) {
+                Ok(_) => format!("stopped the spawned TypeDB (pid {pid}): its pid is unrecorded"),
+                Err(stop) => {
+                    reap_in_background(child);
+                    format!(
+                        "the spawned TypeDB (pid {pid}) is unrecorded and could not be \
+                         stopped ({stop}) — stop it manually"
+                    )
+                }
+            };
+            return Err(e.context(&outer));
+        }
+        Ok(child)
+    }
+
+    /// Hands `child` to a detached thread that waits on it, so the server is
+    /// reaped whenever it exits. Dropping a [`Child`] neither stops nor reaps it: a
+    /// host that outlives the server (an embedding process, or one that later runs
+    /// `down()`) would otherwise keep it as a zombie, which `kill(pid, 0)` still
+    /// reports alive. The thread ends with the process, so the server still
+    /// outlives a short-lived `gecko up`.
+    fn reap_in_background(mut child: Child) {
+        let pid = child.id();
+        let spawned = std::thread::Builder::new()
+            .name(format!("typedb-reaper-{pid}"))
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(pid, error = %e, "cannot start the TypeDB reaper thread");
+        }
+    }
+
+    /// The outcome of one readiness probe.
+    enum Probe {
+        /// The server listed its databases.
+        Ready,
+        /// No usable answer yet; carries the cause for the timeout message.
+        NotReady(DbError),
+        /// The server refused the credentials, or the connection settings are
+        /// unusable: retrying cannot succeed.
+        Fatal(RuntimeError),
+    }
+
+    /// Classifies a database listing as a readiness [`Probe`].
+    fn classify_probe(listing: std::result::Result<Vec<String>, DbError>, endpoint: &str) -> Probe {
+        match listing {
+            Ok(_) => Probe::Ready,
+            Err(e @ (DbError::Auth(_) | DbError::ConnectionConfig(_))) => Probe::Fatal(
+                RuntimeError::from_db(e, endpoint, Some(&format!("probing TypeDB at {endpoint}"))),
+            ),
+            Err(e) => Probe::NotReady(e),
+        }
     }
 
     /// One readiness probe: connect the driver and list databases. A successful
     /// listing is the health signal (the driver exposes no dedicated health RPC).
     /// Uses the caller's TLS mode so a `--tls` endpoint is probed over TLS.
-    async fn probe_once(endpoint: &str, username: &str, password: &str, tls: &TlsMode) -> bool {
+    async fn probe_once(endpoint: &str, username: &str, password: &str, tls: &TlsMode) -> Probe {
         let config = DbConfig {
             address: endpoint.to_string(),
             database: "gecko".to_string(),
@@ -352,25 +434,38 @@ mod host {
             tls: tls.clone(),
         };
         let mut router = TypeDbRouter::new(config);
-        router.list_databases().await.is_ok()
+        classify_probe(router.list_databases().await, endpoint)
     }
 
-    /// Retries the readiness probe until it succeeds or `timeout` elapses.
+    /// Retries the readiness probe until it succeeds or `timeout` elapses. Fails
+    /// at once on a [`Probe::Fatal`] answer or when `child` exits.
     async fn wait_ready(
         endpoint: &str,
         username: &str,
         password: &str,
         tls: &TlsMode,
         timeout: Duration,
+        child: &mut Child,
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if probe_once(endpoint, username, password, tls).await {
-                return Ok(());
+            let last = match probe_once(endpoint, username, password, tls).await {
+                Probe::Ready => return Ok(()),
+                Probe::Fatal(e) => return Err(e),
+                Probe::NotReady(e) => e,
+            };
+            // `try_wait` is a non-blocking `waitpid(WNOHANG)`.
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| caused("cannot poll the spawned TypeDB process", e))?
+            {
+                return Err(fail(format!(
+                    "TypeDB exited before becoming ready at {endpoint} ({status})"
+                )));
             }
             if Instant::now() >= deadline {
                 return Err(fail(format!(
-                    "TypeDB did not become ready at {endpoint} within {}s",
+                    "TypeDB did not become ready at {endpoint} within {}s (last probe: {last})",
                     timeout.as_secs()
                 )));
             }
@@ -469,9 +564,13 @@ mod host {
         // Idempotency first: if anything is already serving the endpoint (a prior
         // `gecko up`, or an externally-run server on this port), do nothing. This is
         // what `just up` / `setup.sh` rely on, and it means `gecko up` never disturbs
-        // a server it did not start.
-        if probe_once(endpoint, username, password, &tls).await {
-            return Ok(UpOutcome::AlreadyRunning);
+        // a server it did not start. A server that answers but rejects these
+        // credentials or connection settings is reported, not raced with a second
+        // spawn on its port.
+        match probe_once(endpoint, username, password, &tls).await {
+            Probe::Ready => return Ok(UpOutcome::AlreadyRunning),
+            Probe::Fatal(e) => return Err(e),
+            Probe::NotReady(_) => {}
         }
 
         let port = port_of(endpoint)?;
@@ -491,57 +590,85 @@ mod host {
 
         // Creating the data dir and log, spawning the child and writing the pidfile
         // are blocking filesystem and process calls — run them off the async runtime.
-        let pid = {
+        let mut child = {
             let log = log.clone();
-            tokio::task::spawn_blocking(move || -> Result<u32> {
+            tokio::task::spawn_blocking(move || -> Result<Child> {
                 fs::create_dir_all(&data)
                     .map_err(|e| caused(format!("cannot create data dir {}", data.display()), e))?;
-                let pid = spawn_server(&server_bin, port, &data, &log)?;
-                write_pidfile(&pidfile, pid)?;
-                Ok(pid)
+                start_server(&server_bin, port, &data, &log, &pidfile)
             })
             .await
             .map_err(|e| caused("TypeDB spawn task panicked", e))??
         };
+        let pid = child.id();
 
-        match wait_ready(endpoint, username, password, &tls, READY_TIMEOUT).await {
-            Ok(()) => Ok(UpOutcome::Started { pid }),
+        match wait_ready(
+            endpoint,
+            username,
+            password,
+            &tls,
+            READY_TIMEOUT,
+            &mut child,
+        )
+        .await
+        {
+            Ok(()) => {
+                reap_in_background(child);
+                Ok(UpOutcome::Started { pid })
+            }
             Err(e) => {
                 // Cleanup blocks on SIGTERM → wait → SIGKILL — run it off the runtime.
                 let cache_root = cache_root.to_path_buf();
                 let log = log.clone();
                 let context = tokio::task::spawn_blocking(move || {
-                    cleanup_after_ready_timeout(&cache_root, pid, &log)
+                    cleanup_failed_start(&cache_root, child, &log)
                 })
                 .await
                 .unwrap_or_else(|_| {
                     format!("spawned TypeDB (pid {pid}) never became ready; cleanup task panicked")
                 });
-                Err(caused(context, e))
+                Err(e.context(&context))
             }
         }
     }
 
-    /// Called when a just-spawned child never reaches readiness: never leave it
-    /// orphaned. Stops it via the same path `down()` uses and, only once the stop
-    /// actually ran, removes the pidfile (so a stop failure does not erase the
-    /// only record of a still-running process). Returns the context string to
-    /// attach to the readiness error.
-    fn cleanup_after_ready_timeout(cache_root: &Path, pid: u32, log: &Path) -> String {
-        if stop_process(pid, GRACEFUL_STOP_TIMEOUT).is_ok() {
-            let _ = fs::remove_file(pidfile_path(cache_root, PINNED_TYPEDB));
-            format!(
-                "spawned TypeDB (pid {pid}) never became ready within the timeout; \
-             it has been stopped so it is not left orphaned. See the log at {}",
-                log.display()
-            )
-        } else {
-            format!(
-                "spawned TypeDB (pid {pid}) never became ready within the timeout, \
-             AND it could not be stopped automatically — you may need to stop \
-             it manually. See the log at {}",
-                log.display()
-            )
+    /// Stops a server this process spawned (see [`stop_with`]). It is gone once
+    /// `try_wait` has reaped it, and until then its pid cannot be reused, so no
+    /// signal reaches another process. A `try_wait` error counts as gone: the
+    /// process is no longer this one's to signal.
+    fn stop_child(child: &mut Child, grace: Duration) -> Result<bool> {
+        let pid = child.id();
+        stop_with(pid, grace, || !matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// Called when a just-spawned child did not reach readiness: never leave it
+    /// orphaned. Stops and reaps it and, only once it is gone, removes the pidfile
+    /// (so a stop failure does not erase the only record of a still-running
+    /// process). Returns the context string to attach to the readiness error.
+    fn cleanup_failed_start(cache_root: &Path, mut child: Child, log: &Path) -> String {
+        let pid = child.id();
+        let exited_on_its_own = matches!(child.try_wait(), Ok(Some(_)));
+        match stop_child(&mut child, GRACEFUL_STOP_TIMEOUT) {
+            Ok(_) => {
+                let _ = fs::remove_file(pidfile_path(cache_root, PINNED_TYPEDB));
+                let what = if exited_on_its_own {
+                    "exited"
+                } else {
+                    "has been stopped so it is not left orphaned"
+                };
+                format!(
+                    "spawned TypeDB (pid {pid}) did not become ready and {what}. See the log at {}",
+                    log.display()
+                )
+            }
+            Err(_) => {
+                reap_in_background(child);
+                format!(
+                    "spawned TypeDB (pid {pid}) did not become ready, AND it could not be \
+                     stopped automatically — you may need to stop it manually. See the log at {}",
+                    log.display()
+                )
+            }
         }
     }
 
@@ -655,7 +782,6 @@ mod host {
         #[test]
         fn artifact_ext_is_zip_for_mac_targz_for_linux() {
             assert_eq!(artifact_ext("macos"), "zip");
-            assert_eq!(artifact_ext("windows"), "zip");
             assert_eq!(artifact_ext("linux"), "tar.gz");
         }
 
@@ -874,6 +1000,7 @@ mod host {
             drop(listener);
             let endpoint = format!("127.0.0.1:{port}");
 
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
             let start = Instant::now();
             // Low, test-only timeout (the injectable `timeout` param on
             // `wait_ready`) so this runs in a couple of seconds, not 60s.
@@ -883,9 +1010,12 @@ mod host {
                 "pass",
                 &TlsMode::Disabled,
                 Duration::from_secs(2),
+                &mut child,
             )
             .await;
             let elapsed = start.elapsed();
+            child.kill().unwrap();
+            child.wait().unwrap();
 
             let err = result.expect_err("probing a dead port must fail, never hang or succeed");
             let msg = format!("{err:#}").to_lowercase();
@@ -899,22 +1029,74 @@ mod host {
             );
         }
 
-        // ── orphan-prevention on readiness timeout ───────────────────────────────
+        #[tokio::test]
+        #[cfg(unix)]
+        async fn wait_ready_fails_as_soon_as_the_child_exits() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let endpoint = format!("127.0.0.1:{port}");
+
+            let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+            let start = Instant::now();
+            let err = wait_ready(
+                &endpoint,
+                "user",
+                "pass",
+                &TlsMode::Disabled,
+                Duration::from_secs(30),
+                &mut child,
+            )
+            .await
+            .expect_err("a server that exited is never ready");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "an exited server is detected without waiting out the timeout: {:?}",
+                start.elapsed()
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("exited before becoming ready"), "{msg}");
+            assert!(msg.contains('3'), "the exit status is reported: {msg}");
+        }
+
+        #[test]
+        fn probe_classification_stops_on_credentials_and_configuration() {
+            let endpoint = "localhost:1729";
+            assert!(matches!(classify_probe(Ok(vec![]), endpoint), Probe::Ready));
+            assert!(matches!(
+                classify_probe(Err(DbError::Unreachable("refused".into())), endpoint),
+                Probe::NotReady(DbError::Unreachable(_))
+            ));
+            assert!(matches!(
+                classify_probe(Err(DbError::Admin("starting".into())), endpoint),
+                Probe::NotReady(DbError::Admin(_))
+            ));
+            assert!(matches!(
+                classify_probe(Err(DbError::Auth("denied".into())), endpoint),
+                Probe::Fatal(RuntimeError::TypeDbAuthFailed { .. })
+            ));
+            assert!(matches!(
+                classify_probe(Err(DbError::ConnectionConfig("tls".into())), endpoint),
+                Probe::Fatal(RuntimeError::TypeDbConnectionConfig { .. })
+            ));
+        }
+
+        // ── orphan-prevention on a failed start ──────────────────────────────────
 
         #[test]
         #[cfg(unix)]
-        fn ready_timeout_cleanup_stops_the_child_and_clears_the_pidfile() {
-            // Exercises the up()-timeout path (`cleanup_after_ready_timeout`)
-            // without needing a real TypeDB binary or network: spawn a long-lived
-            // child directly, pretend it never became ready, and confirm the
-            // cleanup helper stops it (not left orphaned) and removes the pidfile.
+        fn failed_start_cleanup_stops_and_reaps_the_child_and_clears_the_pidfile() {
+            // Exercises the up()-failure path (`cleanup_failed_start`) without
+            // needing a real TypeDB binary or network: spawn a long-lived child
+            // directly, pretend it never became ready, and confirm the cleanup
+            // stops and reaps it and removes the pidfile.
             let tmp = tempfile::tempdir().unwrap();
             let vdir = version_dir(tmp.path(), PINNED_TYPEDB);
             fs::create_dir_all(&vdir).unwrap();
             let pf = pidfile_path(tmp.path(), PINNED_TYPEDB);
             let log = logfile_path(tmp.path(), PINNED_TYPEDB);
 
-            let mut child = Command::new("sleep")
+            let child = Command::new("sleep")
                 .arg("30")
                 .spawn()
                 .expect("failed to spawn `sleep 30` for the test");
@@ -922,29 +1104,93 @@ mod host {
             write_pidfile(&pf, pid).unwrap();
             assert!(process_alive(pid), "test child should start out alive");
 
-            // A `std::process::Child` that nobody `.wait()`s on becomes a zombie
-            // once it exits — and `kill(pid, 0)` still reports a zombie as
-            // "alive". In production that's harmless (the short-lived `gecko`
-            // process exits right after, and the zombie gets reaped/reparented),
-            // but this test process is long-lived, so reap concurrently on a
-            // background thread — exactly what lets `process_alive` observe the
-            // child as truly gone once `stop_process`'s SIGTERM lands.
-            let reaper = std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-
-            let context = cleanup_after_ready_timeout(tmp.path(), pid, &log);
-            assert!(context.contains("stopped"), "got: {context}");
-
-            reaper.join().expect("reaper thread panicked");
+            let context = cleanup_failed_start(tmp.path(), child, &log);
+            assert!(context.contains("has been stopped"), "got: {context}");
             assert!(
                 !process_alive(pid),
-                "a never-ready spawn must be stopped, not left orphaned"
+                "a never-ready spawn is stopped and reaped, not left a zombie"
             );
             assert!(
                 !pf.exists(),
                 "the pidfile should be cleared once the child is stopped"
             );
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn failed_start_cleanup_reports_a_child_that_exited_on_its_own() {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::create_dir_all(version_dir(tmp.path(), PINNED_TYPEDB)).unwrap();
+            let pf = pidfile_path(tmp.path(), PINNED_TYPEDB);
+            let mut child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+            write_pidfile(&pf, child.id()).unwrap();
+            while child.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let log = logfile_path(tmp.path(), PINNED_TYPEDB);
+            let context = cleanup_failed_start(tmp.path(), child, &log);
+            assert!(
+                context.contains("did not become ready and exited"),
+                "{context}"
+            );
+            assert!(!pf.exists());
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn start_server_stops_the_child_when_the_pidfile_cannot_be_written() {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            // A stand-in server that idles, whatever arguments it is given.
+            let bin = tmp.path().join(TYPEDB_SERVER_BIN_NAME);
+            fs::write(&bin, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let unwritable = tmp.path().join("missing-dir").join("typedb.pid");
+            let log = tmp.path().join("typedb.log");
+
+            let err = start_server(&bin, 1, tmp.path(), &log, &unwritable)
+                .expect_err("an unrecorded server is not reported as started");
+            let msg = err.to_string();
+            assert!(msg.contains("cannot write pidfile"), "{msg}");
+            let pid: u32 = msg
+                .split_once("stopped the spawned TypeDB (pid ")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .and_then(|(pid, _)| pid.parse().ok())
+                .unwrap_or_else(|| panic!("the message names the stopped pid: {msg}"));
+            assert!(
+                !process_alive(pid),
+                "the unrecorded server was stopped and reaped"
+            );
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn a_ready_server_is_reaped_when_it_later_exits() {
+            let child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            reap_in_background(child);
+            assert!(signal(pid, libc::SIGKILL));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !process_alive(pid),
+                "an exited server must not linger as a zombie of this process"
+            );
+        }
+
+        #[test]
+        fn port_of_requires_a_loopback_host_and_a_nonzero_port() {
+            assert!(port_of("localhost:0").is_err());
+            assert!(port_of("db.example.com:1729").is_err());
+            assert!(port_of("10.0.0.5:1729").is_err());
+            assert!(port_of("[::1]:1729").is_err());
+        }
+
+        #[test]
+        fn artifact_platform_rejects_windows_before_any_download() {
+            assert!(artifact_platform("windows", "x86_64").is_err());
         }
     }
 }
