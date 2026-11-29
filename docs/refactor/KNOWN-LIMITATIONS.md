@@ -157,11 +157,13 @@ proven through the real sandbox against live TypeDB.
 GECKO reads OKF by the v0.3 consumer rules
 (<https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md>),
 whatever `okf_version` a bundle declares. Designs:
-`docs/superpowers/specs/2026-11-28-okf-v03-reads-design.md` and
-`docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md`.
+`docs/superpowers/specs/2026-11-28-okf-v03-reads-design.md`,
+`docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md` and
+`docs/superpowers/specs/2026-11-28-okf-v03-sources-design.md`.
 
 - **A malformed value is warned about, not refused.** `title`, `description`, `resource`,
-  `generated`, `timestamp`, `verified`, `status`, `stale_after` and `tags` follow OKF §11.2: a value the parser can't
+  `generated`, `timestamp`, `verified`, `status`, `stale_after`, `tags`, `sources` and
+  `usage_window` follow OKF §11.2: a value the parser can't
   read (`stale_after: next tuesday`, `verified: 5`) gets no typed attribute, stays in
   `metadata-json` as written, and `gecko sync` prints a `warning:` line naming the file, key
   and value. `engine`, `timeout-ms` and `scopes` still fail the sync.
@@ -181,7 +183,7 @@ whatever `okf_version` a bundle declares. Designs:
 - **The first sync after a reader change rewrites every Markdown concept once.** The
   change-detection hash is salted with `OKF_READ_VERSION`, so that sync reports each concept
   as updated, at the cost of one full sync per bundle. Cyber's STIX and sensor imports hash
-  their own way and are not rewritten. The reader version is `2`.
+  their own way and are not rewritten. The reader version is `3`.
 - **Which `.md` files are concepts.** A file needs frontmatter with a non-empty `type` (§3.2).
   - One without frontmatter (a `README.md`) is skipped quietly.
   - One that is not valid UTF-8, has no `type`, or has an unclosed `---`, is skipped with a
@@ -218,8 +220,7 @@ whatever `okf_version` a bundle declares. Designs:
     is not deprecated, a value naming the concept itself, or one naming no concept of the
     bundle (no such file, not a concept, above the root, or not a `.md` path).
   - An external URL on a deprecated concept stays there quietly.
-  - The path resolves from the bundle root with a leading `/`, else from the file's directory.
-    There is no v0.2 root fallback (§6.2) and no percent-decoding (§6), as for links.
+  - The path resolves by the shared path rule below, with the v0.2 root fallback.
   - A value whose first segment holds a colon (`v2:new.md`) has a URI scheme (§6, rule 1;
     RFC 3986), so on a deprecated concept it is kept quietly as an external replacement.
     Write such a path as `./v2:new.md`.
@@ -229,6 +230,57 @@ whatever `okf_version` a bundle declares. Designs:
   - A concept contained by two bundles of one database resolves against whichever bundle
     syncs. If its replacement is in only one of them, each bundle's sync rewrites the concept,
     adding or removing the edge.
+- **`sources` becomes citations** (§5.1). Each readable entry is a `citation` from the
+  concept, carrying its `id`, `title`, `author`, `usage_count`, `last_modified` and window as
+  `source-id`, `source-title`, `source-author`, `usage-count`, `source-last-modified`,
+  `usage-window-from` and `usage-window-to`.
+  - A `resource` with a URI scheme (`https://…`, `repo://…`, `v2:new.md`) cites an
+    `external-resource`, as written. One that resolves to another concept of the bundle
+    cites that concept. Anything else (a scope descriptor, a missing file, an asset, a path
+    above the root) cites an `external-resource` as written, without a warning, since a scope
+    descriptor has no shape to tell it from a missing path.
+  - A `resource` naming the concept itself cites nothing, with a warning.
+  - An entry that is not a mapping or has no usable `resource` is skipped with a warning
+    (§11.2 rule 3). A signal that can't be read is left off the edge with a warning:
+    `usage_count` is an integer from 0 to `i64::MAX`, and a window needs both `from` and `to`,
+    with `from <= to`. A number or boolean `id`, `title` or `author` is kept as its string
+    form, so `id: 1` matches `[^1]`.
+  - A window is stored only with a `usage_count`. An entry's own `usage_window` wins over the
+    sibling one.
+  - One footnote label has one meaning, so a later entry reusing an `id` is skipped with a
+    warning. A later entry without an `id` that cites the same target as an earlier one is
+    skipped too, with a warning unless it is identical.
+  - When anything was skipped, left off or unknown, the whole `sources` stays in
+    `metadata-json` as written; otherwise it leaves. An unknown entry key keeps it there
+    quietly (§4.1).
+  - The concept's change hash covers each source's target, so a cited concept that appears or
+    leaves switches the edge between the concept and the `external-resource` on the next sync.
+- **Body links are citations only without `sources`.** A concept with no `sources` (absent,
+  null, `""` or `[]`) keeps each http(s) body link as a citation with its `link-text`. A
+  concept whose `sources` is present gets none from its body, even when `sources` can't be
+  read (`sources: 5`) or every entry is skipped.
+- **Footnotes are checked, not stored.** In a concept whose sources declare an `id`, a
+  `[^label]` that matches none, compared exactly, is warned about once. Fenced code, code
+  spans and the label opening a `[^label]:` definition are skipped. Code spans are matched
+  within one line. A concept whose sources declare no `id` uses plain GFM footnotes and is
+  never warned.
+- **One path rule for links and path fields** (§6). A value with a URI scheme is a URL. Else a
+  `#fragment` and then a `?query` are stripped, and each `/` segment is percent-decoded; an
+  invalid escape, or a segment decoding to `/`, NUL or invalid UTF-8, resolves to nothing. A
+  leading `/` resolves from the bundle root, anything else from the file's directory, and a
+  climb above the root resolves to nothing.
+  - **The v0.2 fallback** (§6.2, §12.1) applies to path fields (`superseded_by`,
+    `sources[].resource`), never to links: a value without a leading `/` that names no concept
+    from its directory is tried from the root, in a bundle declaring no version or exactly
+    `<major>.<minor>` at or below `0.2`. Any other declared version (`0.3`, `0.2.0`,
+    `"v0.2"`) gets no fallback.
+- **An external source is keyed by its value as written.** Two concepts writing the same value
+  share one `external-resource`, which is harmless because each concept's signals sit on its
+  own edge. The same relative value written from two directories names two files but shares
+  a node.
+- **`external-resource` nodes are never collected.** One that no concept cites any more stays
+  in the database. mem's `source-link:origin` can reference one, so collecting them needs
+  belief-tier protection first.
 - **Bundle metadata follows its sources on every sync.** `okf_version`, `title`,
   `description` and `license` (stored as `okf-version` and `okf-license`, as written) come
   from the root `index.md` (§8.1), and `description` falls back to `bundle.json`'s. All four
