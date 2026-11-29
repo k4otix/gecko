@@ -1,7 +1,7 @@
 //! Managed TypeDB child-process orchestration — the `orchestrated` run mode.
 //!
 //! `gecko up` (orchestrated) downloads a **hard-pinned** TypeDB server once into
-//! the runtime cache, spawns it as a managed child on the configured port with a
+//! the runtime cache, verified against a pinned per-platform SHA-256, spawns it as a managed child on the configured port with a
 //! data dir under the cache, waits for driver readiness, and records the child
 //! PID in a pidfile. `gecko down` reads that pidfile and stops the child
 //! (SIGTERM → wait → SIGKILL). The user runs `gecko up` + `gecko sync` and never
@@ -145,11 +145,6 @@ mod host {
         ))
     }
 
-    /// The dist URL for the host platform this binary was built for.
-    fn host_dist_url(version: &str) -> Result<String> {
-        dist_url(version, std::env::consts::OS, std::env::consts::ARCH)
-    }
-
     /// `<cache>/typedb/<version>/` — the root of one pinned install.
     fn version_dir(cache_root: &Path, version: &str) -> PathBuf {
         cache_root.join("typedb").join(version)
@@ -228,9 +223,32 @@ mod host {
         walk(dist, 4)
     }
 
-    /// Ensures the pinned server binary is present under the cache, downloading and
-    /// extracting the platform dist on first run. Returns the server-binary path.
-    /// Idempotent: a subsequent call with the bin already extracted is a no-op.
+    /// The SHA-256 of the dist archive for `version` on `platform`, as TypeDB's
+    /// package repository (Cloudsmith, behind [`DIST_HOST`]) publishes it for each
+    /// file. A pin bump adds the new version's digests here; a version without
+    /// them is never downloaded.
+    fn pinned_sha256(version: &str, platform: &str) -> Option<&'static str> {
+        match (version, platform) {
+            ("3.15.0", "mac-arm64") => {
+                Some("1ac70cb489ea090bb982e434c47fcfa43260fd9d907a23d0cb2609e9c67aa70e")
+            }
+            ("3.15.0", "mac-x86_64") => {
+                Some("b580a0790e7bec56856e1c02b5a5610c2dadc62afd044a2d8150d7568f2a1b3c")
+            }
+            ("3.15.0", "linux-arm64") => {
+                Some("eb62aa8fa031c3d1f17d43efa5a80998bab6540fc2605893ca64a9fc7a897978")
+            }
+            ("3.15.0", "linux-x86_64") => {
+                Some("20db1527ddd71a730745a5356ab31f4b20d09b1dfc80f204234116cdc31fb8b2")
+            }
+            _ => None,
+        }
+    }
+
+    /// Ensures the pinned server binary is present under the cache, downloading,
+    /// verifying and installing the platform dist on first run. Returns the
+    /// server-binary path. Idempotent: a subsequent call with the bin already
+    /// installed is a no-op.
     fn ensure_present(
         cache_root: &Path,
         version: &str,
@@ -241,8 +259,16 @@ mod host {
             return Ok(bin);
         }
 
-        let url = host_dist_url(version)?;
-        let ext = artifact_ext(std::env::consts::OS);
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let url = dist_url(version, os, arch)?;
+        let platform = artifact_platform(os, arch)?;
+        let expected = pinned_sha256(version, &platform).ok_or_else(|| {
+            fail(format!(
+                "no pinned SHA-256 for the TypeDB {version} {platform} dist; \
+                 it cannot be verified, so it is not downloaded"
+            ))
+        })?;
+        let ext = artifact_ext(os);
         let vdir = version_dir(cache_root, version);
         fs::create_dir_all(&vdir).map_err(|e| {
             caused(
@@ -250,39 +276,99 @@ mod host {
                 e,
             )
         })?;
-        let archive = vdir.join(format!("typedb-all.{ext}"));
+        // Per-process names, so two concurrent `gecko up`s never write one file.
+        let archive = vdir.join(format!("typedb-all.{}.{ext}", std::process::id()));
 
         observer.event(RuntimeEvent::DownloadingTypeDb {
             version: version.to_string(),
             archive: archive.clone(),
             url: url.clone(),
         });
-        download(&url, &archive)
-            .map_err(|e| caused(format!("failed to download TypeDB dist from {url}"), e))?;
-
-        fs::create_dir_all(&dist)
-            .map_err(|e| caused(format!("cannot create dist dir {}", dist.display()), e))?;
-        extract(&archive, &dist, ext)
-            .map_err(|e| caused(format!("failed to extract {}", archive.display()), e))?;
-        // The archive is no longer needed once extracted.
+        let installed = download(&url, &archive)
+            .map_err(|e| e.context(&format!("failed to download TypeDB dist from {url}")))
+            .and_then(|()| install_archive(&archive, ext, expected, &dist));
+        // The archive is not needed once installed, and is untrusted otherwise.
         let _ = fs::remove_file(&archive);
+        installed
+    }
 
-        let bin = find_server_bin(&dist).ok_or_else(|| {
+    /// Installs a downloaded dist `archive` as `dist`: verifies its SHA-256
+    /// against `expected_sha256`, extracts it into a sibling staging directory,
+    /// marks the server binary executable, then renames the staging directory
+    /// into place. `dist` therefore either holds a whole verified install or does
+    /// not exist; the staging directory is removed on any failure. Returns the
+    /// installed server-binary path.
+    fn install_archive(
+        archive: &Path,
+        ext: &str,
+        expected_sha256: &str,
+        dist: &Path,
+    ) -> Result<PathBuf> {
+        gecko_semantic_index::fetch::verify_file_sha256(archive, expected_sha256)
+            .map_err(|e| caused("refusing to install the downloaded TypeDB dist", e))?;
+        let staging = dist.with_file_name(format!("dist.tmp.{}", std::process::id()));
+        // A staging dir of this pid is the remains of an earlier failed attempt.
+        let _ = fs::remove_dir_all(&staging);
+        let installed = stage(archive, ext, &staging).and_then(|()| publish(&staging, dist));
+        if installed.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        installed
+    }
+
+    /// Extracts `archive` into a fresh `staging` dir and marks its server binary
+    /// executable.
+    fn stage(archive: &Path, ext: &str, staging: &Path) -> Result<()> {
+        fs::create_dir_all(staging).map_err(|e| {
+            caused(
+                format!("cannot create staging dir {}", staging.display()),
+                e,
+            )
+        })?;
+        extract(archive, staging, ext)
+            .map_err(|e| e.context(&format!("failed to extract {}", archive.display())))?;
+        let bin = find_server_bin(staging).ok_or_else(|| {
             fail(format!(
-                "extracted TypeDB dist but no `typedb_server_bin` found under {}",
-                dist.display()
+                "the TypeDB dist {} holds no `typedb_server_bin`",
+                archive.display()
             ))
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&bin)
-                .map_err(|e| caused(format!("cannot stat {}", bin.display()), e))?
-                .permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&bin, perms);
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
+                .map_err(|e| caused(format!("cannot make {} executable", bin.display()), e))?;
         }
-        Ok(bin)
+        Ok(())
+    }
+
+    /// Renames a complete `staging` dir to `dist`. A `dist` without the server
+    /// binary is the remains of an interrupted install and is replaced; one that
+    /// another process installed meanwhile is kept, and `staging` discarded.
+    fn publish(staging: &Path, dist: &Path) -> Result<PathBuf> {
+        if dist.exists() && find_server_bin(dist).is_none() {
+            fs::remove_dir_all(dist).map_err(|e| {
+                caused(
+                    format!("cannot remove the incomplete dist {}", dist.display()),
+                    e,
+                )
+            })?;
+        }
+        if let Err(e) = fs::rename(staging, dist) {
+            if find_server_bin(dist).is_none() {
+                return Err(caused(
+                    format!("cannot move {} to {}", staging.display(), dist.display()),
+                    e,
+                ));
+            }
+            let _ = fs::remove_dir_all(staging);
+        }
+        find_server_bin(dist).ok_or_else(|| {
+            fail(format!(
+                "installed TypeDB dist but no `typedb_server_bin` found under {}",
+                dist.display()
+            ))
+        })
     }
 
     /// Streams a URL to a file with a blocking HTTP client (matches the model
@@ -798,6 +884,120 @@ mod host {
                 "https://repo.typedb.com/public/public-release/raw/names/\
              typedb-all-linux-x86_64/versions/3.12.0/typedb-all-linux-x86_64-3.12.0.tar.gz"
             );
+        }
+
+        #[test]
+        fn every_supported_platform_has_a_pinned_digest() {
+            for (os, arch) in [
+                ("macos", "aarch64"),
+                ("macos", "x86_64"),
+                ("linux", "aarch64"),
+                ("linux", "x86_64"),
+            ] {
+                let platform = artifact_platform(os, arch).unwrap();
+                let digest = pinned_sha256(PINNED_TYPEDB, &platform)
+                    .unwrap_or_else(|| panic!("no digest for {platform}"));
+                assert_eq!(digest.len(), 64, "{platform}");
+                assert!(
+                    digest
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                    "{platform}: {digest}"
+                );
+            }
+            assert_eq!(pinned_sha256("0.0.0", "mac-arm64"), None);
+        }
+
+        /// Writes a `.tar.gz` holding `entries` (path, mode, bytes) and returns its
+        /// SHA-256.
+        fn write_tar_gz(path: &Path, entries: &[(&str, u32, &[u8])]) -> String {
+            let file = fs::File::create(path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            for (name, mode, bytes) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(*mode);
+                header.set_cksum();
+                builder.append_data(&mut header, name, *bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+            gecko_semantic_index::fetch::sha256_file(path).unwrap()
+        }
+
+        /// The names in `dir` that start with `dist.tmp`.
+        fn staging_dirs(dir: &Path) -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("dist.tmp"))
+                .collect()
+        }
+
+        const SERVER_ENTRY: &str = "typedb-all-test/server/typedb_server_bin";
+
+        #[test]
+        fn install_archive_installs_a_verified_archive_whole() {
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("typedb-all.tar.gz");
+            let digest = write_tar_gz(
+                &archive,
+                &[
+                    (SERVER_ENTRY, 0o644, b"#!/bin/sh\n"),
+                    ("typedb-all-test/server/config.yml", 0o644, b"x: 1\n"),
+                ],
+            );
+            let dist = tmp.path().join("dist");
+            let bin = install_archive(&archive, "tar.gz", &digest, &dist).unwrap();
+            assert_eq!(bin, dist.join(SERVER_ENTRY));
+            assert!(dist.join("typedb-all-test/server/config.yml").is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755);
+            }
+            assert!(staging_dirs(tmp.path()).is_empty());
+        }
+
+        #[test]
+        fn install_archive_refuses_an_archive_whose_digest_differs() {
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("typedb-all.tar.gz");
+            write_tar_gz(&archive, &[(SERVER_ENTRY, 0o755, b"#!/bin/sh\n")]);
+            let dist = tmp.path().join("dist");
+            let err = install_archive(&archive, "tar.gz", &"0".repeat(64), &dist)
+                .expect_err("an unverified archive is never extracted");
+            assert!(err.to_string().contains("checksum mismatch"), "{err}");
+            assert!(!dist.exists());
+            assert!(staging_dirs(tmp.path()).is_empty());
+        }
+
+        #[test]
+        fn install_archive_leaves_no_dist_when_the_server_binary_is_missing() {
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("typedb-all.tar.gz");
+            let digest = write_tar_gz(&archive, &[("typedb-all-test/LICENSE", 0o644, b"l")]);
+            let dist = tmp.path().join("dist");
+            let err = install_archive(&archive, "tar.gz", &digest, &dist)
+                .expect_err("a dist without the server is not installed");
+            assert!(err.to_string().contains("typedb_server_bin"), "{err}");
+            assert!(!dist.exists(), "no half-installed dist is left to reuse");
+            assert!(staging_dirs(tmp.path()).is_empty());
+        }
+
+        #[test]
+        fn install_archive_replaces_the_remains_of_an_interrupted_install() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dist = tmp.path().join("dist");
+            fs::create_dir_all(dist.join("typedb-all-test/console")).unwrap();
+            fs::write(dist.join("typedb-all-test/console/partial"), b"p").unwrap();
+            let archive = tmp.path().join("typedb-all.tar.gz");
+            let digest = write_tar_gz(&archive, &[(SERVER_ENTRY, 0o755, b"#!/bin/sh\n")]);
+            let bin = install_archive(&archive, "tar.gz", &digest, &dist).unwrap();
+            assert!(bin.is_file());
+            assert!(!dist.join("typedb-all-test/console/partial").exists());
         }
 
         #[test]
