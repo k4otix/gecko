@@ -2,6 +2,7 @@
 //! STIX bundles and sensor files.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::okf::types::OkfBundle;
@@ -98,10 +99,12 @@ pub fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
 }
 
 /// A parsed OKF bundle ready to sync, so a caller can name the target database
-/// after the bundle without reading it twice.
+/// after the bundle without reading it twice. It syncs only into a database of the
+/// runtime that prepared it, whose extensions it carries.
 pub struct PreparedOkfSync {
     manifest: OkfBundle,
     extensions: Extensions,
+    origin: Arc<RuntimeInner>,
 }
 
 impl PreparedOkfSync {
@@ -114,7 +117,7 @@ impl PreparedOkfSync {
 /// Assembles the extensions, reports the parse to `observer`, and parses the bundle
 /// at `bundle_path` off the async runtime.
 async fn prepare_okf(
-    inner: &RuntimeInner,
+    inner: &Arc<RuntimeInner>,
     observer: &dyn Observer,
     bundle_path: &Path,
 ) -> Result<PreparedOkfSync, RuntimeError> {
@@ -131,6 +134,7 @@ async fn prepare_okf(
     Ok(PreparedOkfSync {
         manifest,
         extensions,
+        origin: Arc::clone(inner),
     })
 }
 
@@ -156,7 +160,7 @@ impl Database {
 
     /// Syncs a bundle [`GeckoRuntime::prepare_okf_sync`] parsed, ensuring the
     /// schema first. The parser's warnings are reported before anything touches the
-    /// database.
+    /// database. A bundle another runtime prepared is refused.
     pub async fn sync_prepared(
         &self,
         prepared: PreparedOkfSync,
@@ -164,7 +168,18 @@ impl Database {
         let PreparedOkfSync {
             manifest,
             extensions,
+            origin,
         } = prepared;
+        if !Arc::ptr_eq(&origin, &self.inner) {
+            return Err(RuntimeError::InvalidInput {
+                field: "prepared".to_string(),
+                message: format!(
+                    "bundle '{}' was prepared by another runtime; prepare it with the runtime \
+                     that owns database '{}'",
+                    manifest.bundle_name, self.name
+                ),
+            });
+        }
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Okf,
             count: manifest.concepts.len(),
@@ -278,7 +293,6 @@ impl Database {
         use cyber_gecko::sensors;
         use gecko_engine::db::RouterGraphStore;
         use gecko_extension_api::GraphReader;
-        use std::sync::Arc;
 
         let extensions = self.inner.extensions()?;
         let bundle_name = bundle_name.unwrap_or(sensors::DEFAULT_BUNDLE_NAME);
@@ -395,7 +409,6 @@ mod tests {
     use crate::observer::RecordingObserver;
     use crate::ops::lifecycle::tests::assert_shape;
     use serde_json::json;
-    use std::sync::Arc;
 
     /// A bundle whose root index has frontmatter that is not a mapping: the parser
     /// warns about it and still parses the one concept.
@@ -513,6 +526,30 @@ mod tests {
                 RuntimeEvent::BundleWarning { .. }
             ]
         ));
+    }
+
+    /// A prepared sync carries its runtime's extensions, so a database of another
+    /// runtime refuses it before reporting or touching anything.
+    #[tokio::test]
+    async fn a_prepared_sync_is_refused_by_a_database_of_another_runtime() {
+        let bundle = bundle_with_a_warning();
+        let preparer = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let prepared = preparer.prepare_okf_sync(bundle.path()).await.unwrap();
+
+        let events = Arc::new(RecordingObserver::default());
+        let other = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = other
+            .database("warned")
+            .with_observer(events.clone())
+            .sync_prepared(prepared)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "prepared"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("another runtime"), "{err}");
+        assert!(events.events().is_empty(), "{:?}", events.events());
     }
 
     #[test]

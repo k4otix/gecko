@@ -134,18 +134,10 @@ pub struct SchemaInitOutcome {
 /// existing file is never touched.
 pub async fn init_config(path: &Path) -> Result<InitOutcome, RuntimeError> {
     let target = path.to_path_buf();
-    let created = blocking("config write", move || -> std::io::Result<bool> {
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        file.write_all(config::default_gecko_toml().as_bytes())?;
-        Ok(true)
+    let created = blocking("config write", move || {
+        create_new_with(&target, |file| {
+            file.write_all(config::default_gecko_toml().as_bytes())
+        })
     })
     .await?
     .map_err(|e| RuntimeError::io(&format!("Failed to write {}", path.display()), e))?;
@@ -153,6 +145,31 @@ pub async fn init_config(path: &Path) -> Result<InitOutcome, RuntimeError> {
         path: path.to_path_buf(),
         created,
     })
+}
+
+/// Creates `path` and fills it with `write`, returning `false` without touching it
+/// when a file is already there. A failed `write` removes the file it created, so
+/// no partial file is left to pass for an existing one.
+fn create_new_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = write(&mut file) {
+        drop(file);
+        // Best effort: the write error is the one worth reporting.
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 /// Reads the name an OKF bundle declares (its `bundle.json` name, else its
@@ -190,6 +207,12 @@ pub(crate) fn parse_error(context: &str, path: &Path, err: ParseError) -> Runtim
             message: format!("{context}: {other}"),
         },
     }
+}
+
+/// Resolves and creates the runtime cache root off the async runtime.
+async fn cache_dir(inner: &Arc<RuntimeInner>) -> Result<PathBuf, RuntimeError> {
+    let inner = Arc::clone(inner);
+    blocking("cache dir", move || config::cache_dir(&inner.cfg)).await?
 }
 
 /// The error for an orchestrated run mode in a build without orchestration.
@@ -237,7 +260,7 @@ impl GeckoRuntime {
     async fn up_orchestrated(&self) -> Result<UpReport, RuntimeError> {
         use crate::orchestrator::{self, UpOutcome};
         let inner = &self.inner;
-        let cache_root = config::cache_dir(&inner.cfg)?;
+        let cache_root = cache_dir(inner).await?;
         self.observer.event(RuntimeEvent::BringingUpTypeDb {
             version: PINNED_TYPEDB.to_string(),
             address: inner.address.clone(),
@@ -301,7 +324,7 @@ impl GeckoRuntime {
     #[cfg(feature = "orchestrate")]
     async fn down_orchestrated(&self) -> Result<DownReport, RuntimeError> {
         use crate::orchestrator::{self, DownOutcome};
-        let cache_root = config::cache_dir(&self.inner.cfg)?;
+        let cache_root = cache_dir(&self.inner).await?;
         // Stopping waits on SIGTERM, then SIGKILL, in a sleeping poll loop.
         let outcome = tokio::task::spawn_blocking(move || orchestrator::down(&cache_root))
             .await
@@ -420,7 +443,7 @@ impl GeckoRuntime {
         let override_dir = path
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| sic.model_path.clone());
-        let cache_root = config::cache_dir(&self.inner.cfg)?;
+        let cache_root = cache_dir(&self.inner).await?;
         let dest = fetch::model_dir(&cache_root, &model_id, override_dir.as_deref());
         let mirror = sic.model_source.clone();
         self.observer.event(RuntimeEvent::FetchingModel {
@@ -575,6 +598,28 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# edited by hand\n"
+        );
+    }
+
+    /// A write that fails after the file was created leaves no partial file behind,
+    /// so a later `init` writes the full default instead of reporting it present.
+    #[tokio::test]
+    async fn a_failed_config_write_removes_the_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        let err = create_new_with(&path, |file| {
+            file.write_all(b"[typedb]\n")?;
+            Err(std::io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert!(!path.exists(), "the partial file was left behind");
+
+        let outcome = init_config(&path).await.unwrap();
+        assert!(outcome.created);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            crate::config::default_gecko_toml()
         );
     }
 
