@@ -3,7 +3,7 @@
 > **Working surface, not a spec.** It tracks and sequences; the owning document of each item
 > decides. An item is listed only if something that ships today would use it: a CLI command,
 > the `mem.*` sandbox surface, a production code path, or the cyber detection flow.
-> Last reconciled 2026-11-28 against `main` @ `30eeaaa` (after PR #106), with O3 closed on its branch.
+> Last reconciled 2026-11-28 against `main` @ `7869046` (after PR #107), with the OpenWiki refresh on its branch.
 >
 > - Landed and closed work, with its test inventories and measurements:
 >   [`LEDGER-HISTORY.md`](./LEDGER-HISTORY.md) up to the review, and
@@ -113,7 +113,6 @@ The only place priority is stated. Sizes: S (a day or less), M (a few days).
 Nothing is queued. The user names the next item, from [Open work](#open-work) or elsewhere.
 
 **Outside this repo,** with no ledger ID, done when the user asks:
-- **An OpenWiki update run** that rewrites `openwiki/`'s 67 root-absolute links (`/openwiki/…`) as relative paths. It goes through the lifecycle (`openwiki_begin` → pages → `openwiki_finish`), applying the relative-link rule by hand, because OpenWiki's Claude Code integration doesn't supply it. If `openwiki_begin` returns `noop`, say so rather than forcing a run. Its prerequisite, the bundle-root escape fix (PR #101), has landed.
 - **Upstream OpenWiki issues.** Two are already open:
   - the Claude Code integration lacks the relative-link rule;
   - `producerActor: "claude-code"` breaks OKF §7's `<producer>/<version>`.
