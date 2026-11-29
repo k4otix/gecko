@@ -1,6 +1,6 @@
 [package]
 name = "gecko-bin"
-description = "GECKO CLI assembler: wires extensions into the core engine and provides the command-line interface"
+description = "GECKO command-line interface: renders the gecko-runtime operations as text or JSON"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

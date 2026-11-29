@@ -9,7 +9,9 @@ repository.workspace = true
 [features]
 default = ["orchestrate"]
 # TypeDB server orchestration (download, extract, spawn). Off for embedders that
-# only connect to a server they run themselves.
+# only connect to a server they run themselves. Turning it off drops `tar` and
+# `zip` from the build and this crate's own use of `libc`; `ureq` and `flate2`
+# still arrive through gecko-semantic-index's model fetch.
 orchestrate = ["dep:ureq", "dep:tar", "dep:flate2", "dep:zip", "dep:libc"]
 # The optional cyber domain extension.
 cyber = ["dep:cyber-gecko"]

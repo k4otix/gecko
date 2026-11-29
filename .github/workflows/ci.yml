@@ -24,14 +24,16 @@ permissions:
 
 jobs:
   # Plan P5's one accepted tradeoff, enforced: a change to the pinned embedding
-  # model (model_id in gecko-runtime/src/config.rs (formerly
-  # gecko-bin/src/config.rs), or MODEL_REVISION in
+  # model (model_id in gecko-runtime/src/config.rs, or MODEL_REVISION in
   # model-integration.yml) is NOT validated by this per-push job (it never runs
   # the real model). It requires a manual Tier-3 run
   # (workflow_dispatch on model-integration.yml) BEFORE merge — this job fails
   # loudly on a detected bump unless the PR carries the `tier3-validated` label,
-  # so the rule is explicit and hard to bypass silently. To be load-bearing this
-  # job must be added as a required status check in branch protection.
+  # so the rule is explicit and hard to bypass silently. The gate diffs
+  # gecko-runtime/src/config.rs and, rename-aware (-M), gecko-bin/src/config.rs,
+  # so a move of the config file between them is not read as a bump. To be
+  # load-bearing this job must be added as a required status check in branch
+  # protection.
   model-bump-gate:
     name: Model revision bump gate
     runs-on: ubuntu-latest

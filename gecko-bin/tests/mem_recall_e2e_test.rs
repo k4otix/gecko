@@ -11,7 +11,8 @@
 //!
 //! The whole recall→derive pair shares ONE host-minted `RunContext` (the "gecko
 //! run" identity) — that shared per-run scratch is what makes the correlation
-//! cross the two mem calls. The wiring mirrors `gecko run` (`gecko-bin/src/main.rs`).
+//! cross the two mem calls. The wiring mirrors `gecko run`
+//! (`build_host_bridge` in `gecko-runtime/src/ops/mod.rs`).
 //!
 //! Every test provisions a throwaway, self-deleting database + a temp index file
 //! and cleans both up. The real `gecko` database is never touched.
@@ -170,7 +171,7 @@ fn provenance_writer(fx: &Fixture) -> (MemWriter, std::path::PathBuf) {
     (writer, path)
 }
 
-/// The SAME bridge `gecko run` wires (`gecko-bin/src/main.rs`): the mem writer is
+/// The SAME bridge `gecko run` wires (`gecko-runtime/src/ops/mod.rs`): the mem writer is
 /// also the reader, sharing one per-run scratch. `run_ctx` is moved in and is the
 /// single per-run identity every mem call in the program observes.
 fn run_callback(run_ctx: RunContext, writer: Arc<dyn EpistemicWriter>) -> ExtensionCallback {
