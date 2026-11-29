@@ -1706,3 +1706,244 @@ async fn a_concept_synced_by_the_previous_reader_is_rewritten() {
     );
     assert!(retired_at(&mut db, &referenced).await.is_empty());
 }
+
+// -- superseded_by (OKF §5.4) --
+
+/// The number of `concept-supersession` edges from `old` to `new`.
+async fn supersessions(db: &mut TypeDbRouter, old: &str, new: &str) -> usize {
+    count(
+        db,
+        &format!(
+            r#"match $o isa concept, has concept-id "{old}";
+                     $n isa concept, has concept-id "{new}";
+                     $s isa concept-supersession,
+                        links (superseded-concept: $o, replacing-concept: $n);"#
+        ),
+    )
+    .await
+}
+
+/// The number of `concept-supersession` edges in the database.
+async fn all_supersessions(db: &mut TypeDbRouter) -> usize {
+    count(db, "match $s isa concept-supersession;").await
+}
+
+/// Whether the concept `id`'s stored `metadata-json` holds a `superseded_by` key.
+async fn keeps_superseded_by(db: &mut TypeDbRouter, id: &str) -> bool {
+    count(
+        db,
+        &format!(
+            r#"match $c isa concept, has concept-id "{id}", has metadata-json $m;
+                     $m contains "superseded_by";"#
+        ),
+    )
+    .await
+        == 1
+}
+
+const DEPRECATED_OLD: &str = "status: deprecated\nsuperseded_by: /new.md";
+
+#[tokio::test]
+async fn a_supersession_round_trips() {
+    let test_db = TestDb::new("gecko_test_sync_supersession");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+
+    let bundle = parse_bundle(dir.path()).expect("parse");
+    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("sync");
+    assert_eq!(r.supersessions_attempted, 1, "{r:?}");
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await);
+
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 1, "a re-sync adds none");
+}
+
+#[tokio::test]
+async fn metadata_json_follows_the_replacement() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_follows");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await);
+
+    fs::remove_file(dir.path().join("new.md")).unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
+
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    assert!(!keeps_superseded_by(&mut db, "old").await, "no duplicate");
+
+    fs::write(dir.path().join("new.md"), "No frontmatter.\n").unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_concept_that_is_no_longer_deprecated_loses_its_edge() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_undeprecated");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "old.md", DEPRECATED_OLD);
+    write_concept_with(dir.path(), "new.md", "title: New");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+
+    write_concept_with(
+        dir.path(),
+        "old.md",
+        "status: stable\nsuperseded_by: /new.md",
+    );
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+    assert!(
+        keeps_superseded_by(&mut db, "old").await,
+        "the value is kept"
+    );
+}
+
+/// Regression: GC and retirement remove every relation a concept plays through
+/// generic paths, so a replacement that leaves the bundle takes its edge.
+#[tokio::test]
+async fn a_replacement_that_leaves_the_bundle_takes_its_edge() {
+    let test_db = TestDb::new("gecko_test_sync_supersession_replacement_leaves");
+    let mut db = test_db.router();
+    let temp_dir = TempDir::new().unwrap();
+    let (_full, referenced, _dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
+    let dir = temp_dir.path();
+
+    // GC: the replacement's file is deleted.
+    write_concept_with(dir, "old.md", DEPRECATED_OLD);
+    write_concept_with(dir, "new.md", "title: New");
+    sync_dir(&mut db, dir).await;
+    assert_eq!(supersessions(&mut db, "old", "new").await, 1);
+    fs::remove_file(dir.join("new.md")).unwrap();
+    sync_dir(&mut db, dir).await;
+    assert_eq!(all_supersessions(&mut db).await, 0);
+
+    // Retirement: the replacement a belief references loses its type.
+    write_concept_with(
+        dir,
+        "old.md",
+        &format!("status: deprecated\nsuperseded_by: /{referenced}.md"),
+    );
+    sync_dir(&mut db, dir).await;
+    assert_eq!(supersessions(&mut db, "old", &referenced).await, 1);
+    fs::write(
+        dir.join(format!("{referenced}.md")),
+        "---\ntitle: Test Concept\n---\n\nNo type any more.\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir).await;
+    assert_eq!(retired_at(&mut db, &referenced).await.len(), 1);
+    assert_eq!(all_supersessions(&mut db).await, 0);
+}
+
+// -- Bundle metadata (OKF §8.1) --
+
+/// The bundle's values of `attr`, sorted.
+async fn bundle_values(db: &mut TypeDbRouter, attr: &str) -> Vec<String> {
+    let tx = db.begin_read().await.expect("Failed to begin read");
+    let rows: Vec<_> = tx
+        .query(format!("match $b isa bundle, has {attr} $v; select $v;"))
+        .await
+        .expect("bundle attribute query failed")
+        .into_rows()
+        .collect::<Vec<_>>()
+        .await;
+    let mut values: Vec<String> = rows
+        .into_iter()
+        .map(|r| {
+            r.expect("row")
+                .get("v")
+                .expect("v")
+                .expect("bound")
+                .try_get_string()
+                .expect("a string")
+                .to_string()
+        })
+        .collect();
+    values.sort();
+    values
+}
+
+#[tokio::test]
+async fn bundle_metadata_follows_the_root_index() {
+    let test_db = TestDb::new("gecko_test_sync_bundle_metadata");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "page.md", "title: Page");
+
+    fs::write(
+        dir.path().join("index.md"),
+        "---\ntitle: A\ndescription: D1.\nlicense: MIT\n---\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "title").await, ["A"]);
+    assert_eq!(bundle_values(&mut db, "description").await, ["D1."]);
+    assert_eq!(bundle_values(&mut db, "okf-license").await, ["MIT"]);
+
+    fs::write(
+        dir.path().join("index.md"),
+        "---\ntitle: B\ndescription: D2.\nlicense: Apache-2.0\n---\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "title").await, ["B"]);
+    assert_eq!(bundle_values(&mut db, "description").await, ["D2."]);
+    assert_eq!(bundle_values(&mut db, "okf-license").await, ["Apache-2.0"]);
+
+    fs::write(dir.path().join("index.md"), "# Files\n").unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert!(bundle_values(&mut db, "title").await.is_empty());
+    assert!(bundle_values(&mut db, "description").await.is_empty());
+    assert!(bundle_values(&mut db, "okf-license").await.is_empty());
+}
+
+#[tokio::test]
+async fn an_edited_bundle_json_description_reaches_the_database() {
+    let test_db = TestDb::new("gecko_test_sync_bundle_json_description");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "page.md", "title: Page");
+    let manifest = |description: Option<&str>| {
+        let mut json = serde_json::json!({ "name": "manifest-bundle" });
+        if let Some(d) = description {
+            json["description"] = d.into();
+        }
+        fs::write(dir.path().join("bundle.json"), json.to_string()).unwrap();
+    };
+
+    manifest(Some("One."));
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "description").await, ["One."]);
+    manifest(Some("Two."));
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(bundle_values(&mut db, "description").await, ["Two."]);
+    manifest(None);
+    sync_dir(&mut db, dir.path()).await;
+    assert!(bundle_values(&mut db, "description").await.is_empty());
+}

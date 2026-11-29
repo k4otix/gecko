@@ -46,7 +46,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use gecko_extension_api::GraphWrite;
 
 use crate::db::graph_store::run_graph_writes;
-use crate::db::required::{defines_attribute, required_attributes};
+use crate::db::required::{defines_attribute, defines_relation, required_attributes};
 use crate::db::router::{DbError, TypeDbRouter};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
@@ -69,6 +69,7 @@ pub struct SyncResult {
     pub concepts_retired: usize,
     pub links_attempted: usize,
     pub citations_attempted: usize,
+    pub supersessions_attempted: usize,
 }
 
 /// A concept already in the graph: its stored content hash, the names of every
@@ -228,11 +229,14 @@ pub async fn sync_bundle(
         return Err(DbError::InvalidTimeout { concept_id, value });
     }
     // One schema read serves the retirement step and the OKF guards: a library
-    // caller may sync against a schema that predates `verification` and `okf-version`,
-    // and a delete naming an undefined type fails to parse.
+    // caller may sync against a schema that predates `verification`, `okf-version`,
+    // `concept-supersession` or `okf-license`, and a delete naming an undefined type
+    // fails to parse.
     let schema = db.database_schema().await?;
     let has_verification = defines_attribute(&schema, "verified-by");
     let has_okf_version = defines_attribute(&schema, "okf-version");
+    let has_supersession = defines_relation(&schema, "concept-supersession");
+    let has_okf_license = defines_attribute(&schema, "okf-license");
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
@@ -334,7 +338,7 @@ pub async fn sync_bundle(
     }
 
     // 4. Ensure the bundle entity and its metadata.
-    upsert_bundle(&tx, manifest, has_okf_version).await?;
+    upsert_bundle(&tx, manifest, has_okf_version, has_okf_license).await?;
 
     // 5. Garbage-collect orphans: retire those this bundle owns alone that a
     //    belief edge references (unless already retired), delete the rest it owns
@@ -372,7 +376,7 @@ pub async fn sync_bundle(
         .iter()
         .map(|&i| manifest.concepts[i].concept_id.as_str())
         .collect();
-    clear_concept_content(&tx, &update_ids, has_verification).await?;
+    clear_concept_content(&tx, &update_ids, has_verification, has_supersession).await?;
 
     insert_concept_entities(&tx, &new_concepts).await?;
     attach_concept_content(&tx, &write_concepts).await?;
@@ -389,6 +393,7 @@ pub async fn sync_bundle(
     create_hierarchy(&tx, manifest).await?;
     let links_attempted = create_links(&tx, manifest).await?;
     let citations_attempted = create_citations(&tx, manifest).await?;
+    let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
     // 9. Extension writes share the transaction, so they commit or roll back with it.
     run_graph_writes(&tx, extension_writes)
@@ -416,6 +421,7 @@ pub async fn sync_bundle(
         concepts_retired: retire_ids.len(),
         links_attempted,
         citations_attempted,
+        supersessions_attempted,
     };
     info!(
         inserted = result.concepts_inserted,
@@ -426,6 +432,7 @@ pub async fn sync_bundle(
         retired = result.concepts_retired,
         links_attempted = result.links_attempted,
         citations_attempted = result.citations_attempted,
+        supersessions_attempted = result.supersessions_attempted,
         "Bundle sync complete"
     );
     Ok(result)
@@ -469,13 +476,16 @@ async fn run_rows(
 }
 
 /// Ensures this sync's bundle entity exists (keyed on bundle-name), sets its
-/// provenance metadata once (path/description), and replaces its `okf-version` with
-/// the one the bundle declares. `has_okf_version` says whether the schema defines
-/// `okf-version`; without it the clear is skipped.
+/// `bundle-path` once (machine-local provenance), and replaces its `title`,
+/// `description`, `okf-version` and `okf-license` with the values the bundle declares
+/// now. `has_okf_version` and `has_okf_license` say whether the schema defines those
+/// attributes; without one, its delete is skipped, and a bundle that declares the
+/// value fails the sync on the insert.
 async fn upsert_bundle(
     tx: &Transaction,
     manifest: &OkfBundle,
     has_okf_version: bool,
+    has_okf_license: bool,
 ) -> Result<(), DbError> {
     run_rows(
         tx,
@@ -500,43 +510,54 @@ async fn upsert_bundle(
     )
     .await?;
 
-    if let Some(desc) = &manifest.bundle_description {
-        run_rows(
-            tx,
-            "given $name: string, $desc: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                   not { $b has description $existing; }; \
-             insert $b has description == $desc;",
-            &["name", "desc"],
-            vec![vec![str_entry(&manifest.bundle_name), str_entry(desc)]],
-        )
-        .await?;
+    for (attr, value, defined) in [
+        ("title", &manifest.bundle_title, true),
+        ("description", &manifest.bundle_description, true),
+        ("okf-version", &manifest.okf_version, has_okf_version),
+        ("okf-license", &manifest.bundle_license, has_okf_license),
+    ] {
+        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref(), defined).await?;
     }
+    Ok(())
+}
 
-    if has_okf_version {
+/// Replaces the bundle `name`'s `attr` with `value`: deletes the stored value when the
+/// schema defines `attr` (`defined`), then inserts `value` when there is one. `attr`
+/// is one of [`upsert_bundle`]'s fixed labels, never input.
+async fn replace_bundle_attr(
+    tx: &Transaction,
+    name: &str,
+    attr: &str,
+    value: Option<&str>,
+    defined: bool,
+) -> Result<(), DbError> {
+    if defined {
         run_rows(
             tx,
-            "given $name: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                   $b has okf-version $v; \
-             delete has $v of $b;",
+            &format!(
+                "given $name: string; \
+                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                       $b has {attr} $v; \
+                 delete has $v of $b;"
+            ),
             &["name"],
-            vec![vec![str_entry(&manifest.bundle_name)]],
+            vec![vec![str_entry(name)]],
         )
         .await?;
     }
-    if let Some(version) = &manifest.okf_version {
+    if let Some(value) = value {
         run_rows(
             tx,
-            "given $name: string, $v: string; \
-             match $b isa bundle, has bundle-name $bn; $bn == $name; \
-             insert $b has okf-version == $v;",
+            &format!(
+                "given $name: string, $v: string; \
+                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                 insert $b has {attr} == $v;"
+            ),
             &["name", "v"],
-            vec![vec![str_entry(&manifest.bundle_name), str_entry(version)]],
+            vec![vec![str_entry(name), str_entry(value)]],
         )
         .await?;
     }
-
     Ok(())
 }
 
@@ -916,6 +937,7 @@ async fn clear_concept_content(
     tx: &Transaction,
     ids: &[&str],
     has_verification: bool,
+    has_supersession: bool,
 ) -> Result<(), DbError> {
     if ids.is_empty() {
         return Ok(());
@@ -956,6 +978,21 @@ async fn clear_concept_content(
         rows(),
     )
     .await?;
+
+    // Remove outgoing supersessions (re-derived from the new frontmatter). Incoming
+    // ones are left intact.
+    if has_supersession {
+        run_rows(
+            tx,
+            "given $id: string; \
+             match $c isa concept, has concept-id $cid; $cid == $id; \
+                   $s isa concept-supersession, links (superseded-concept: $c); \
+             delete $s;",
+            &["id"],
+            rows(),
+        )
+        .await?;
+    }
 
     // Remove the verification events (re-derived from the new frontmatter).
     if has_verification {
@@ -1362,6 +1399,36 @@ async fn create_links(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, D
                not { $l isa concept-link, links (source: $s, target: $t); }; \
          insert $nl isa concept-link, links (source: $s, target: $t), has link-text == $txt;",
         &["src", "tgt", "txt"],
+        rows,
+    )
+    .await?;
+    Ok(attempted)
+}
+
+/// Creates each deprecated concept's `concept-supersession` to its replacement.
+/// Returns the number of supersessions attempted.
+async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, DbError> {
+    let ids = bundle_ids(manifest);
+    // One write must not carry two rows for one pair: the `not` guard cannot see
+    // relations inserted by the same query.
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let rows: Vec<Vec<GivenRowEntry>> = manifest
+        .supersessions
+        .iter()
+        .filter(|s| ids.contains(s.source_id.as_str()) && ids.contains(s.target_id.as_str()))
+        .filter(|s| seen.insert((s.source_id.as_str(), s.target_id.as_str())))
+        .map(|s| vec![str_entry(&s.source_id), str_entry(&s.target_id)])
+        .collect();
+    let attempted = rows.len();
+    run_rows(
+        tx,
+        "given $old: string, $new: string; \
+         match $o isa concept, has concept-id $oid; $oid == $old; \
+               $n isa concept, has concept-id $nid; $nid == $new; \
+               not { $s isa concept-supersession, \
+                     links (superseded-concept: $o, replacing-concept: $n); }; \
+         insert concept-supersession (superseded-concept: $o, replacing-concept: $n);",
+        &["old", "new"],
         rows,
     )
     .await?;

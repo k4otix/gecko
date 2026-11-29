@@ -1603,3 +1603,110 @@ async fn an_unstamped_rests_on_fails_the_upgrade() {
         .await
         .expect("with the row removed, the shipped mem schema applies");
 }
+
+/// The shipped core schema without the `concept-supersession` relation.
+const SUPERSESSION_SCHEMA: [&str; 3] = [
+    "  relation concept-supersession sub okf-link @doc(\"A deprecated concept's OKF superseded_by: the concept that replaces it.\"),\n    relates superseded-concept as source @card(1) @doc(\"The deprecated concept.\"),\n    relates replacing-concept as target @card(1) @doc(\"The concept that replaces it.\");\n",
+    "    plays concept-supersession:superseded-concept,\n",
+    "    plays concept-supersession:replacing-concept,\n",
+];
+
+/// `schema` with each of `texts` removed, asserting each was present.
+fn without(schema: &str, texts: &[&str]) -> String {
+    let mut out = schema.to_string();
+    for text in texts {
+        assert!(out.contains(text), "the shipped schema lacks {text:?}");
+        out = out.replace(text, "");
+    }
+    out
+}
+
+/// Parses and syncs the OKF bundle at `dir`.
+async fn sync_okf(
+    db: &mut gecko_engine::db::router::TypeDbRouter,
+    dir: &std::path::Path,
+) -> Result<gecko_engine::syncer::bundle::SyncResult, gecko_engine::db::router::DbError> {
+    let bundle = gecko_engine::okf::parser::parse_bundle(dir).expect("parse");
+    gecko_engine::syncer::bundle::sync_bundle(db, &bundle, &[], mem_gecko::BELIEF_TIER_ROOT).await
+}
+
+/// Writes the OKF concept `rel` with `frontmatter` under `dir`.
+fn write_okf(dir: &std::path::Path, rel: &str, frontmatter: &str) {
+    std::fs::write(
+        dir.join(rel),
+        format!("---\ntype: Note\n{frontmatter}\n---\n\nBody.\n"),
+    )
+    .expect("write a concept");
+}
+
+#[tokio::test]
+async fn a_supersession_against_an_older_schema_fails_the_sync() {
+    use gecko_engine::db::CORE_SCHEMA;
+
+    let test_db = TestDb::new("gecko_test_supersession_older_schema");
+    let mut db = test_db.router();
+    db.apply_schema(&without(CORE_SCHEMA, &SUPERSESSION_SCHEMA))
+        .await
+        .expect("the older core schema");
+    db.apply_schema(MemGecko::new().schema())
+        .await
+        .expect("mem schema");
+
+    let okf = tempfile::TempDir::new().expect("temp dir");
+    write_okf(okf.path(), "a.md", "title: A");
+    write_okf(okf.path(), "b.md", "title: B");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("a bundle without superseded_by syncs");
+    write_okf(okf.path(), "a.md", "title: A, edited");
+    let r = sync_okf(&mut db, okf.path())
+        .await
+        .expect("an edited concept re-syncs: the supersession delete is guarded");
+    assert_eq!(r.concepts_updated, 1, "{r:?}");
+
+    write_okf(
+        okf.path(),
+        "a.md",
+        "status: deprecated\nsuperseded_by: /b.md",
+    );
+    let err = sync_okf(&mut db, okf.path())
+        .await
+        .expect_err("a supersession the schema can't hold fails the sync");
+    assert!(err.to_string().contains("concept-supersession"), "{err}");
+}
+
+/// The shipped core schema without the `okf-license` attribute.
+const LICENSE_SCHEMA: [&str; 2] = [
+    "  attribute okf-license @doc(\"The license of a bundle's content as its root index declares it (OKF §8.1): an SPDX expression or a path, as written.\"), value string;\n",
+    "    owns okf-license @card(0..1),\n",
+];
+
+#[tokio::test]
+async fn a_license_against_an_older_schema_fails_the_sync() {
+    use gecko_engine::db::CORE_SCHEMA;
+
+    let test_db = TestDb::new("gecko_test_license_older_schema");
+    let mut db = test_db.router();
+    db.apply_schema(&without(CORE_SCHEMA, &LICENSE_SCHEMA))
+        .await
+        .expect("the older core schema");
+    db.apply_schema(MemGecko::new().schema())
+        .await
+        .expect("mem schema");
+
+    let okf = tempfile::TempDir::new().expect("temp dir");
+    write_okf(okf.path(), "a.md", "title: A");
+    std::fs::write(okf.path().join("index.md"), "---\ntitle: T\n---\n").expect("index");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("a bundle without a license syncs");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("and re-syncs: the license delete is guarded");
+
+    std::fs::write(okf.path().join("index.md"), "---\nlicense: MIT\n---\n").expect("index");
+    let err = sync_okf(&mut db, okf.path())
+        .await
+        .expect_err("a license the schema can't hold fails the sync");
+    assert!(err.to_string().contains("okf-license"), "{err}");
+}

@@ -47,6 +47,10 @@ define
     relates cited-resource as target @card(1) @doc("The external resource being cited."),
     owns link-text @card(0..1);
 
+  relation concept-supersession sub okf-link @doc("A deprecated concept's OKF superseded_by: the concept that replaces it."),
+    relates superseded-concept as source @card(1) @doc("The deprecated concept."),
+    relates replacing-concept as target @card(1) @doc("The concept that replaces it.");
+
   # ── Concrete operational types ──────────────────────────────
   # Several bundles may share a database; each is keyed on its declared name
   # (from bundle.json). bundle-path is machine-local provenance, not identity.
@@ -57,6 +61,7 @@ define
     owns description @card(0..1),
     owns synced-at @card(0..1),
     owns okf-version @card(0..1),
+    owns okf-license @card(0..1),
     plays containment:container;
 
   attribute engine value string;           # execution engine for code-blocks
@@ -69,6 +74,7 @@ define
   attribute verified-by @doc("The actor that confirmed a concept in one verification event."), value string;
   attribute verified-at @doc("When one verification event confirmed a concept."), value datetime;
   attribute okf-version @doc("The OKF version a bundle's root index declares, as written."), value string;
+  attribute okf-license @doc("The license of a bundle's content as its root index declares it (OKF §8.1): an SPDX expression or a path, as written."), value string;
 
   relation verification @doc("One OKF verified event: an actor confirming a concept at an instant."),
     relates verified-concept @card(1) @doc("The concept the event confirms."),
@@ -101,6 +107,8 @@ define
     plays hierarchy:child,
     plays okf-link:source,
     plays okf-link:target,
+    plays concept-supersession:superseded-concept,
+    plays concept-supersession:replacing-concept,
     plays citation:citing-concept;
 
   entity external-resource @doc("An external citation target addressed by absolute URL; the cited endpoint of a citation."),
