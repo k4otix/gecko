@@ -239,7 +239,7 @@ pub fn query_item(item: &QueryStreamItem) {
 
 pub fn run(outcome: &RunOutcome) {
     let execution = &outcome.execution;
-    match &execution.failure {
+    match execution.failure() {
         None => {
             println!("Execution successful!");
             println!("Output: {}", execution.output);

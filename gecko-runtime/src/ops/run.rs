@@ -28,15 +28,88 @@ pub struct ExecutionFailure {
     pub message: String,
 }
 
-/// The sandbox's verdict on a run.
+/// The sandbox's verdict on a run: a success, or a failure with its kind and
+/// message.
+///
+/// It serializes as `success`, `output`, `duration_ms` and, for a failure,
+/// `failure`; deserializing refuses a value whose `success` disagrees with its
+/// `failure`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "ExecutionOutcomeRecord", try_from = "ExecutionOutcomeRecord")]
 pub struct ExecutionOutcome {
-    pub success: bool,
     pub output: Json,
     pub duration_ms: u64,
-    /// Set exactly when `success` is false.
+    failure: Option<ExecutionFailure>,
+}
+
+impl ExecutionOutcome {
+    /// A successful run with its output.
+    pub fn succeeded(output: Json, duration_ms: u64) -> Self {
+        ExecutionOutcome {
+            output,
+            duration_ms,
+            failure: None,
+        }
+    }
+
+    /// A failed run with whatever output it produced.
+    pub fn failed(failure: ExecutionFailure, output: Json, duration_ms: u64) -> Self {
+        ExecutionOutcome {
+            output,
+            duration_ms,
+            failure: Some(failure),
+        }
+    }
+
+    /// Whether the run succeeded.
+    pub fn success(&self) -> bool {
+        self.failure.is_none()
+    }
+
+    /// Why the run failed; `None` on success.
+    pub fn failure(&self) -> Option<&ExecutionFailure> {
+        self.failure.as_ref()
+    }
+}
+
+/// The serialized form of an [`ExecutionOutcome`].
+#[derive(Serialize, Deserialize)]
+struct ExecutionOutcomeRecord {
+    success: bool,
+    output: Json,
+    duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<ExecutionFailure>,
+    failure: Option<ExecutionFailure>,
+}
+
+impl From<ExecutionOutcome> for ExecutionOutcomeRecord {
+    fn from(outcome: ExecutionOutcome) -> Self {
+        ExecutionOutcomeRecord {
+            success: outcome.success(),
+            output: outcome.output,
+            duration_ms: outcome.duration_ms,
+            failure: outcome.failure,
+        }
+    }
+}
+
+impl TryFrom<ExecutionOutcomeRecord> for ExecutionOutcome {
+    type Error = String;
+
+    fn try_from(record: ExecutionOutcomeRecord) -> Result<Self, Self::Error> {
+        if record.success != record.failure.is_none() {
+            return Err(format!(
+                "inconsistent execution outcome: success {} with failure {:?}; a success has \
+                 no failure and a failure has one",
+                record.success, record.failure
+            ));
+        }
+        Ok(ExecutionOutcome {
+            output: record.output,
+            duration_ms: record.duration_ms,
+            failure: record.failure,
+        })
+    }
 }
 
 /// The result of `run`. A playbook that ran and failed is still an outcome, with
@@ -101,11 +174,9 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
             kind,
             message: message.to_string(),
         });
-    ExecutionOutcome {
-        success: result.success(),
-        output: result.output,
-        duration_ms: result.duration_ms,
-        failure,
+    match failure {
+        None => ExecutionOutcome::succeeded(result.output, result.duration_ms),
+        Some(failure) => ExecutionOutcome::failed(failure, result.output, result.duration_ms),
     }
 }
 
@@ -595,21 +666,15 @@ mod tests {
 
     #[test]
     fn run_outcome_has_no_top_level_error_key_and_roundtrips() {
-        let passing = run_outcome(ExecutionOutcome {
-            success: true,
-            output: json!({ "ok": 1 }),
-            duration_ms: 12,
-            failure: None,
-        });
-        let failing = run_outcome(ExecutionOutcome {
-            success: false,
-            output: serde_json::Value::Null,
-            duration_ms: 3,
-            failure: Some(ExecutionFailure {
+        let passing = run_outcome(ExecutionOutcome::succeeded(json!({ "ok": 1 }), 12));
+        let failing = run_outcome(ExecutionOutcome::failed(
+            ExecutionFailure {
                 kind: FailureKind::Script,
                 message: "boom".into(),
-            }),
-        });
+            },
+            serde_json::Value::Null,
+            3,
+        ));
         for outcome in [&passing, &failing] {
             let value = serde_json::to_value(outcome).unwrap();
             assert!(value.get("error").is_none(), "{value}");
@@ -635,18 +700,50 @@ mod tests {
         assert_eq!(value["execution"]["success"], false);
     }
 
+    /// The serialized text of each outcome, field order included.
+    #[test]
+    fn execution_outcome_wire_format_is_pinned_and_roundtrips() {
+        let ok = ExecutionOutcome::succeeded(json!({ "r": 1 }), 7);
+        let ok_text = r#"{"success":true,"output":{"r":1},"duration_ms":7}"#;
+        assert_eq!(serde_json::to_string(&ok).unwrap(), ok_text);
+        let bad = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message: "boom".into(),
+            },
+            Json::Null,
+            3,
+        );
+        let bad_text = r#"{"success":false,"output":null,"duration_ms":3,"failure":{"kind":"script","message":"boom"}}"#;
+        assert_eq!(serde_json::to_string(&bad).unwrap(), bad_text);
+        for (text, outcome) in [(ok_text, &ok), (bad_text, &bad)] {
+            let back: ExecutionOutcome = serde_json::from_str(text).unwrap();
+            assert_eq!(&back, outcome);
+        }
+    }
+
+    /// A serialized outcome whose `success` disagrees with its `failure` is refused.
+    #[test]
+    fn execution_outcome_refuses_a_success_that_disagrees_with_its_failure() {
+        for text in [
+            r#"{"success":true,"output":null,"duration_ms":1,"failure":{"kind":"script","message":"m"}}"#,
+            r#"{"success":false,"output":null,"duration_ms":1}"#,
+        ] {
+            let err = serde_json::from_str::<ExecutionOutcome>(text)
+                .err()
+                .unwrap_or_else(|| panic!("{text} must be refused"));
+            assert!(
+                err.to_string().contains("inconsistent execution outcome"),
+                "{text}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn execution_outcome_carries_the_failure_kind_and_message() {
         let ok = execution_outcome(ExecutionResult::succeeded(json!({ "r": 1 }), 7));
-        assert_eq!(
-            ok,
-            ExecutionOutcome {
-                success: true,
-                output: json!({ "r": 1 }),
-                duration_ms: 7,
-                failure: None,
-            }
-        );
+        assert_eq!(ok, ExecutionOutcome::succeeded(json!({ "r": 1 }), 7));
+        assert!(ok.success());
         let failed = execution_outcome(ExecutionResult::failed(
             FailureKind::Timeout,
             "timed out".into(),
@@ -654,13 +751,13 @@ mod tests {
             9,
         ));
         assert_eq!(
-            failed.failure,
-            Some(ExecutionFailure {
+            failed.failure(),
+            Some(&ExecutionFailure {
                 kind: FailureKind::Timeout,
                 message: "timed out".into(),
             })
         );
-        assert!(!failed.success);
+        assert!(!failed.success());
     }
 
     #[tokio::test]

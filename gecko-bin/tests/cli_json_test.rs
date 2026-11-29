@@ -319,8 +319,8 @@ fn cli_json_full_lifecycle_roundtrip() {
     let outcome: RunOutcome = serde_json::from_value(doc).unwrap();
     assert_eq!(outcome.actor, "system");
     assert_eq!(outcome.database, name);
-    assert!(outcome.execution.success, "{outcome:?}");
-    assert!(outcome.execution.failure.is_none());
+    assert!(outcome.execution.success(), "{outcome:?}");
+    assert!(outcome.execution.failure().is_none());
 
     // A configured actor is the run's actor and the `agent` it writes.
     let actor_config = rig.tmp.path().join("actor.toml");
@@ -343,7 +343,7 @@ fn cli_json_full_lifecycle_roundtrip() {
     assert!(demo.status.success(), "{demo:?}");
     let demo: RunOutcome = parse_whole(&demo, "run mem_recall_demo");
     assert_eq!(demo.actor, "human:eddie");
-    assert!(demo.execution.success, "{demo:?}");
+    assert!(demo.execution.success(), "{demo:?}");
     let agents: Value = rig.ok(
         name,
         &["query", "match $a isa agent, has agent-id $id; select $id;"],
@@ -367,8 +367,8 @@ fn cli_json_full_lifecycle_roundtrip() {
     let doc: Value = parse_whole(&failed, "run boom");
     assert!(doc.get("error").is_none(), "{doc}");
     let outcome: RunOutcome = serde_json::from_value(doc).unwrap();
-    assert!(!outcome.execution.success);
-    let failure = outcome.execution.failure.expect("a failure");
+    assert!(!outcome.execution.success());
+    let failure = outcome.execution.failure().expect("a failure");
     assert_eq!(failure.kind, FailureKind::Script);
 
     // Human mode: an unbounded query prints every row, not just the first.

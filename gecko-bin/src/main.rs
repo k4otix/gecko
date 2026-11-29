@@ -504,7 +504,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
             } else {
                 render::run(&outcome);
             }
-            if !outcome.execution.success {
+            if !outcome.execution.success() {
                 return Ok(ExitCode::FAILURE);
             }
         }
