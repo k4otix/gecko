@@ -300,6 +300,10 @@ impl WasmExecutor {
 
         let engine = Engine::new(&config)?;
 
+        // Compile the module once; reused across executions. Compiled before the
+        // ticker starts so a compile failure leaves no thread behind.
+        let module = Module::from_binary(&engine, wasm)?;
+
         // Background thread advances the epoch every tick; exits on Drop.
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_shutdown = Arc::clone(&shutdown);
@@ -310,9 +314,6 @@ impl WasmExecutor {
                 ticker_engine.increment_epoch();
             }
         });
-
-        // Compile the module once; reused across executions.
-        let module = Module::from_binary(&engine, wasm)?;
 
         Ok(Self {
             engine,
