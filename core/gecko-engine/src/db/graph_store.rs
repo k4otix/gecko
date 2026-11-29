@@ -24,34 +24,58 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::db::router::{GraphHandle, TypeDbRouter};
 
-/// A [`GraphStore`] backed by a shared [`TypeDbRouter`].
+/// A [`GraphStore`] backed by a TypeDB connection.
 ///
 /// Reads open independent transactions and run concurrently; writes are serialized
 /// one-at-a-time through the router's writer gate and each commits atomically, so a
-/// belief-tier write never overlaps another and never blocks a recall. The router
-/// is locked exactly once, lazily, to establish the connection and cache a
-/// [`GraphHandle`]; every query after that bypasses the lock entirely.
+/// belief-tier write never overlaps another and never blocks a recall. A store
+/// built with [`new`](Self::new) locks its router exactly once, lazily, to
+/// establish the connection and cache a [`GraphHandle`]; one built with
+/// [`from_handle`](Self::from_handle) never locks a router. Every query bypasses
+/// the router lock once a handle is held.
 pub struct RouterGraphStore {
-    router: Arc<Mutex<TypeDbRouter>>,
-    handle: OnceCell<GraphHandle>,
+    source: ConnectionSource,
+}
+
+/// Where a [`RouterGraphStore`] gets its [`GraphHandle`].
+enum ConnectionSource {
+    /// A shared router, connected and cached on first use.
+    Lazy {
+        router: Arc<Mutex<TypeDbRouter>>,
+        handle: OnceCell<GraphHandle>,
+    },
+    /// A handle the caller already established.
+    Ready(GraphHandle),
 }
 
 impl RouterGraphStore {
     /// Wraps a shared router as a graph store.
     pub fn new(router: Arc<Mutex<TypeDbRouter>>) -> Self {
         Self {
-            router,
-            handle: OnceCell::new(),
+            source: ConnectionSource::Lazy {
+                router,
+                handle: OnceCell::new(),
+            },
         }
     }
 
-    /// The cached connection handle, connecting and caching it on first use. A
+    /// Wraps an established connection handle as a graph store.
+    pub fn from_handle(handle: GraphHandle) -> Self {
+        Self {
+            source: ConnectionSource::Ready(handle),
+        }
+    }
+
+    /// The connection handle. A lazy store connects and caches it on first use; a
     /// failed connect is not cached, so a later call retries.
     async fn handle(&self) -> Result<&GraphHandle, EpistemicError> {
-        self.handle
-            .get_or_try_init(|| async { self.router.lock().await.graph_handle().await })
-            .await
-            .map_err(store_err)
+        match &self.source {
+            ConnectionSource::Lazy { router, handle } => handle
+                .get_or_try_init(|| async { router.lock().await.graph_handle().await })
+                .await
+                .map_err(store_err),
+            ConnectionSource::Ready(handle) => Ok(handle),
+        }
     }
 }
 
@@ -204,4 +228,24 @@ async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>
         out.push(json);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::router::DbConfig;
+
+    #[test]
+    fn the_graph_store_from_a_handle_never_locks_a_router() {
+        // A `GraphHandle` needs a live driver, so the `Ready` side is pinned by
+        // signature: `from_handle` takes only a handle, never a router.
+        let _: fn(GraphHandle) -> RouterGraphStore = RouterGraphStore::from_handle;
+
+        let router = Arc::new(Mutex::new(TypeDbRouter::new(DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..DbConfig::default()
+        })));
+        let store = RouterGraphStore::new(router);
+        assert!(matches!(store.source, ConnectionSource::Lazy { .. }));
+    }
 }

@@ -37,6 +37,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
@@ -57,7 +58,7 @@ use crate::okf::types::{
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 /// Results of a bundle sync operation.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncResult {
     pub concepts_inserted: usize,
     pub concepts_updated: usize,
@@ -1654,6 +1655,26 @@ fn signal_value(signals: &OkfSourceSignals, attr: &str) -> Option<GivenRowEntry>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_result_serde_roundtrip() {
+        let result = SyncResult {
+            concepts_inserted: 1,
+            concepts_updated: 2,
+            concepts_skipped: 3,
+            concepts_deleted: 4,
+            concepts_released: 5,
+            concepts_retired: 6,
+            links_attempted: 7,
+            citations_attempted: 8,
+            supersessions_attempted: 9,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["concepts_retired"], 6);
+        assert_eq!(json["links_attempted"], 7);
+        let back: SyncResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back, result.clone());
+    }
 
     fn concept(id: &str, hash: &str) -> OkfConcept {
         OkfConcept {

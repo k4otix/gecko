@@ -3,6 +3,7 @@
 //! Core TypeDB router and connection manager for dual Core/Cloud
 //! targeting via `TlsMode`.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,13 +17,32 @@ use super::schema_apply;
 use super::surface::BeliefTierChange;
 use typedb_driver::{
     Addresses, Credentials, DriverOptions, DriverTlsConfig, Transaction, TransactionType,
-    TypeDBDriver,
+    TypeDBDriver, error::ConnectionError,
 };
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    /// The server could not be reached.
     #[error("TypeDB connection error: {0}")]
-    Connection(String),
+    Unreachable(String),
+
+    /// The server refused the credentials.
+    #[error("TypeDB authentication error: {0}")]
+    Auth(String),
+
+    /// The connection settings are unusable: a malformed address or a TLS
+    /// configuration the driver or server rejects.
+    #[error("TypeDB connection configuration error: {0}")]
+    ConnectionConfig(String),
+
+    /// A request to delete the reserved database `name`.
+    #[error("refusing to delete the reserved '{name}' database")]
+    ReservedDatabase { name: String },
+
+    /// A server-level admin request failed after connecting, or connecting failed
+    /// for a reason that is neither reachability, credentials nor configuration.
+    #[error("TypeDB admin error: {0}")]
+    Admin(String),
 
     #[error("TypeDB transaction error: {0}")]
     Transaction(String),
@@ -153,8 +173,8 @@ pub enum TlsMode {
     Enabled { ca_cert: Option<PathBuf> },
 }
 
-/// Configuration for TypeDB connections.
-#[derive(Debug, Clone)]
+/// Configuration for TypeDB connections. Its `Debug` output redacts the password.
+#[derive(Clone)]
 pub struct DbConfig {
     /// Server address. Core default: "localhost:1729".
     pub address: String,
@@ -180,13 +200,103 @@ impl Default for DbConfig {
     }
 }
 
+impl fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DbConfig")
+            .field("address", &self.address)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
 /// Builds a `map_err` closure that turns any displayable driver error into the
 /// given [`DbError`] variant via `.to_string()`. Factors out the
 /// `.map_err(|e| DbError::X(e.to_string()))` pattern repeated across this
 /// module's driver calls; `ctor` is one of `DbError`'s tuple-variant
-/// constructors (e.g. `DbError::Connection`).
+/// constructors (e.g. `DbError::Admin`).
 fn to_db_err<E: std::fmt::Display>(ctor: fn(String) -> DbError) -> impl Fn(E) -> DbError {
     move |e| ctor(e.to_string())
+}
+
+/// Driver connection errors that mean the server could not be reached.
+fn is_unreachable(e: &ConnectionError) -> bool {
+    matches!(
+        e,
+        ConnectionError::ServerConnectionFailed { .. }
+            | ConnectionError::ServerConnectionFailedWithError { .. }
+            | ConnectionError::ServerConnectionFailedNetworking { .. }
+            | ConnectionError::ConnectionRefusedNetworking
+            | ConnectionError::BrokenPipe
+            | ConnectionError::ServerConnectionIsClosed
+            | ConnectionError::ServerConnectionIsClosedUnexpectedly
+            | ConnectionError::UnexpectedConnectionClose
+            | ConnectionError::NoPrimaryServer
+    )
+}
+
+/// Driver connection errors that mean the connection settings are unusable.
+fn is_connection_config(e: &ConnectionError) -> bool {
+    matches!(
+        e,
+        ConnectionError::MissingPort { .. }
+            | ConnectionError::EncryptionSettingsMismatch
+            | ConnectionError::SslCertificateNotValidated
+            | ConnectionError::AbsentTlsConfigForTlsConnection
+            | ConnectionError::SchemeTlsSettingsMismatch { .. }
+    )
+}
+
+/// The class of the credential or configuration cause a
+/// [`ConnectionError::ServerConnectionFailed`] carries in its `details`, if any.
+/// The driver collapses every per-address connection error of a connect into
+/// that one variant, keeping only their rendered text, so a wrong password and a
+/// refused port both arrive as `ServerConnectionFailed`; the stable error code
+/// each cause renders (`[CXN16]`, …) is what tells them apart.
+fn wrapped_cause(details: &str) -> Option<fn(String) -> DbError> {
+    let carries = |cause: ConnectionError| details.contains(&cause.format_code());
+    if carries(ConnectionError::TokenCredentialInvalid) {
+        return Some(DbError::Auth);
+    }
+    let config = [
+        ConnectionError::EncryptionSettingsMismatch,
+        ConnectionError::SslCertificateNotValidated,
+        ConnectionError::AbsentTlsConfigForTlsConnection,
+        ConnectionError::MissingPort {
+            address: String::new(),
+        },
+    ];
+    if config.into_iter().any(carries) {
+        return Some(DbError::ConnectionConfig);
+    }
+    None
+}
+
+/// Classifies an error from `TypeDBDriver::new` by its driver variant. A
+/// `ServerConnectionFailed` whose details carry the error code of a credential or
+/// configuration cause takes that cause's class; anything unrecognised is
+/// [`DbError::Admin`].
+fn classify_connect_error(e: typedb_driver::Error) -> DbError {
+    let message = e.to_string();
+    let typedb_driver::Error::Connection(conn) = &e else {
+        return DbError::Admin(message);
+    };
+    if let ConnectionError::ServerConnectionFailed { details, .. } = conn
+        && let Some(ctor) = wrapped_cause(details)
+    {
+        return ctor(message);
+    }
+    if matches!(conn, ConnectionError::TokenCredentialInvalid) {
+        DbError::Auth(message)
+    } else if is_connection_config(conn) {
+        DbError::ConnectionConfig(message)
+    } else if is_unreachable(conn) {
+        DbError::Unreachable(message)
+    } else {
+        DbError::Admin(message)
+    }
 }
 
 /// TypeDB connection and transaction router.
@@ -217,7 +327,7 @@ impl TypeDbRouter {
         }
 
         let addresses = Addresses::try_from_address_str(&self.config.address)
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(to_db_err(DbError::ConnectionConfig))?;
 
         let credentials = Credentials::new(&self.config.username, &self.config.password);
 
@@ -226,7 +336,7 @@ impl TypeDbRouter {
             TlsMode::Enabled { ca_cert } => {
                 if let Some(cert_path) = ca_cert {
                     DriverTlsConfig::enabled_with_root_ca(cert_path)
-                        .map_err(to_db_err(DbError::Connection))?
+                        .map_err(to_db_err(DbError::ConnectionConfig))?
                 } else {
                     DriverTlsConfig::enabled_with_native_root_ca()
                 }
@@ -237,7 +347,7 @@ impl TypeDbRouter {
 
         let driver = TypeDBDriver::new(addresses, credentials, options)
             .await
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(classify_connect_error)?;
 
         info!(address = %self.config.address, "Connected to TypeDB");
         self.driver = Some(Arc::new(driver));
@@ -259,7 +369,7 @@ impl TypeDbRouter {
         self.connect().await?;
         self.driver
             .clone()
-            .ok_or_else(|| DbError::Connection("Driver not available after connect".into()))
+            .ok_or_else(|| DbError::Admin("Driver not available after connect".into()))
     }
 
     /// Connects if necessary and returns a cheap, cloneable [`GraphHandle`] for the
@@ -284,14 +394,14 @@ impl TypeDbRouter {
             .databases()
             .contains(&db_name)
             .await
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(to_db_err(DbError::Admin))?;
 
         if !exists {
             driver
                 .databases()
                 .create(&db_name)
                 .await
-                .map_err(to_db_err(DbError::Connection))?;
+                .map_err(to_db_err(DbError::Admin))?;
             info!(database = %db_name, "Created database");
         }
 
@@ -306,26 +416,23 @@ impl TypeDbRouter {
     /// guard.
     pub async fn delete_database(&mut self, name: &str) -> Result<(), DbError> {
         if name == "gecko" {
-            return Err(DbError::Connection(
-                "refusing to delete the reserved 'gecko' database".to_string(),
-            ));
+            return Err(DbError::ReservedDatabase {
+                name: name.to_string(),
+            });
         }
         let driver = self.driver().await?;
         let exists = driver
             .databases()
             .contains(name)
             .await
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(to_db_err(DbError::Admin))?;
         if exists {
             let database = driver
                 .databases()
                 .get(name)
                 .await
-                .map_err(to_db_err(DbError::Connection))?;
-            database
-                .delete()
-                .await
-                .map_err(to_db_err(DbError::Connection))?;
+                .map_err(to_db_err(DbError::Admin))?;
+            database.delete().await.map_err(to_db_err(DbError::Admin))?;
             info!(database = %name, "Deleted database");
         }
         Ok(())
@@ -338,7 +445,7 @@ impl TypeDbRouter {
             .databases()
             .all()
             .await
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(to_db_err(DbError::Admin))?;
         Ok(all.iter().map(|d| d.name().to_string()).collect())
     }
 
@@ -460,7 +567,7 @@ impl TypeDbRouter {
         let version = driver
             .server_version()
             .await
-            .map_err(to_db_err(DbError::Connection))?;
+            .map_err(to_db_err(DbError::Admin))?;
         Ok(version.version().to_string())
     }
 
@@ -566,6 +673,114 @@ mod tests {
         assert!(!msg.contains("id20"), "{msg}");
         assert!(msg.contains("and 5 more"), "{msg}");
         assert!(msg.contains("fresh database"), "{msg}");
+    }
+
+    /// A config pointing at a port nothing listens on, so no test here can reach
+    /// a live server.
+    fn unreachable_config() -> DbConfig {
+        DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..DbConfig::default()
+        }
+    }
+
+    #[test]
+    fn db_config_debug_redacts_password() {
+        let config = DbConfig {
+            password: "super-secret-pw".to_string(),
+            ..unreachable_config()
+        };
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("super-secret-pw"), "{debug}");
+        assert!(debug.contains("127.0.0.1:1"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn delete_reserved_database_returns_reserved_database_variant() {
+        let mut router = TypeDbRouter::new(unreachable_config());
+        let err = router.delete_database("gecko").await.unwrap_err();
+        let message = err.to_string();
+        match err {
+            DbError::ReservedDatabase { name } => assert_eq!(name, "gecko"),
+            other => panic!("expected ReservedDatabase, got {other:?}"),
+        }
+        assert!(
+            message.contains("refusing to delete the reserved 'gecko' database"),
+            "{message}"
+        );
+    }
+
+    /// The `ServerConnectionFailed` the driver's connect returns, wrapping the
+    /// per-address error `inner`.
+    fn connect_failed(inner: ConnectionError) -> typedb_driver::Error {
+        let addresses = Addresses::try_from_address_str("127.0.0.1:1").unwrap();
+        typedb_driver::Error::Connection(ConnectionError::ServerConnectionFailed {
+            configured_addresses: addresses.clone(),
+            accessed_addresses: addresses,
+            details: inner.to_string(),
+        })
+    }
+
+    #[test]
+    fn connect_errors_are_classified_by_driver_variant() {
+        let refused = connect_failed(ConnectionError::ServerConnectionFailedNetworking {
+            error: "tcp connect error: Connection refused (os error 61)".to_string(),
+        });
+        assert!(
+            matches!(classify_connect_error(refused), DbError::Unreachable(_)),
+            "a refused port"
+        );
+        assert!(matches!(
+            classify_connect_error(ConnectionError::ConnectionRefusedNetworking.into()),
+            DbError::Unreachable(_)
+        ));
+
+        let bad_password = connect_failed(ConnectionError::TokenCredentialInvalid);
+        assert!(
+            matches!(classify_connect_error(bad_password), DbError::Auth(_)),
+            "a wrong password"
+        );
+        assert!(matches!(
+            classify_connect_error(ConnectionError::TokenCredentialInvalid.into()),
+            DbError::Auth(_)
+        ));
+
+        let tls = connect_failed(ConnectionError::EncryptionSettingsMismatch);
+        assert!(
+            matches!(classify_connect_error(tls), DbError::ConnectionConfig(_)),
+            "an encryption mismatch"
+        );
+        assert!(matches!(
+            classify_connect_error(ConnectionError::EncryptionSettingsMismatch.into()),
+            DbError::ConnectionConfig(_)
+        ));
+
+        assert!(matches!(
+            classify_connect_error(typedb_driver::Error::Other("boom".to_string())),
+            DbError::Admin(_)
+        ));
+        assert!(matches!(
+            classify_connect_error(ConnectionError::QueryStreamNoResponse.into()),
+            DbError::Admin(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_address_is_a_connection_config_error() {
+        let mut router = TypeDbRouter::new(DbConfig {
+            address: "not a host".to_string(),
+            ..unreachable_config()
+        });
+        let err = router.connect().await.unwrap_err();
+        assert!(matches!(err, DbError::ConnectionConfig(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_closed_port_is_unreachable() {
+        let mut router = TypeDbRouter::new(unreachable_config());
+        let err = router.connect().await.unwrap_err();
+        assert!(matches!(err, DbError::Unreachable(_)), "{err:?}");
     }
 
     #[test]

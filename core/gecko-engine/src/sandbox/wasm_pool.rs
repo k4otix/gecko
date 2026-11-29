@@ -10,9 +10,8 @@ use std::sync::OnceLock;
 use tracing::info;
 use uuid::Uuid;
 
-use super::engine::{ExecutionResult, ExtensionCallback, HostImports};
+use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use super::wasm_executor::{SandboxRun, WasmExecutor};
-use crate::okf::types::ScriptEngine;
 
 /// Pool wrapping the lazily-initialized [`WasmExecutor`].
 pub struct SandboxPool {
@@ -51,13 +50,7 @@ impl SandboxPool {
                 wasm.evaluate(run, handle_id, host_imports, extension_callback)
                     .await
             }
-            Err(e) => ExecutionResult {
-                output: serde_json::Value::Null,
-                duration_ms: 0,
-                engine: ScriptEngine::QuickJs,
-                success: false,
-                error: Some(e),
-            },
+            Err(e) => ExecutionResult::failed(FailureKind::Setup, e, serde_json::Value::Null, 0),
         }
     }
 }

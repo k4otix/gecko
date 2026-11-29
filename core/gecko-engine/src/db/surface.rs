@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
 
@@ -33,7 +34,8 @@ pub struct BeliefTierSurface {
 }
 
 /// One count a fingerprint records for a surface label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BeliefTierMeasure {
     /// Instances of the label, subtypes included.
     Instances,
@@ -54,7 +56,7 @@ impl fmt::Display for BeliefTierMeasure {
 }
 
 /// A count that differs between two fingerprints of one surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeliefTierChange {
     pub label: String,
     pub measure: BeliefTierMeasure,
@@ -353,6 +355,25 @@ pub async fn belief_tier_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn belief_tier_change_serde_roundtrip() {
+        let change = BeliefTierChange {
+            label: "belief".to_string(),
+            measure: BeliefTierMeasure::Attributes,
+            before: 3,
+            after: 5,
+        };
+        let json = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "label": "belief", "measure": "attributes", "before": 3, "after": 5
+            })
+        );
+        let back: BeliefTierChange = serde_json::from_value(json).unwrap();
+        assert_eq!(back, change);
+    }
 
     #[test]
     fn changes_to_reports_each_differing_key() {
