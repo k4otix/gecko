@@ -117,11 +117,26 @@ fn print_sync_result(result: &SyncResult) {
     );
 }
 
-/// Prints `value` as the one JSON document `--json` promises on stdout.
+/// The pretty-printed JSON of `value`; when it cannot be serialized, the
+/// `{ "error": … }` document of an `INTERNAL` failure.
+fn encode_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| {
+        let err = RuntimeError::internal("failed to serialize the result as JSON", e);
+        serde_json::to_string_pretty(&serde_json::json!({ "error": err.to_envelope() }))
+            .expect("an error envelope serializes")
+    })
+}
+
+/// Prints `value` as the one JSON document `--json` promises on stdout. A value
+/// that cannot be serialized is a failure: stdout carries an `INTERNAL` error
+/// document and the process exits with status 1.
 pub fn json<T: serde::Serialize>(value: &T) {
-    match serde_json::to_string_pretty(value) {
+    match encode_json(value) {
         Ok(text) => println!("{text}"),
-        Err(e) => eprintln!("failed to serialize the result as JSON: {e}"),
+        Err(document) => {
+            println!("{document}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -301,6 +316,19 @@ mod tests {
         assert_eq!(
             typedb_json(&doc),
             r#"{"big": 1e300, "empty": {}, "list": [true, null, "s"], "n": 3, "name": "a \"q\" \\ \n", "nested": {"k": -1}, "x": 2.0}"#
+        );
+    }
+
+    #[test]
+    fn an_unserializable_value_becomes_an_internal_error_document() {
+        // A map keyed by a tuple has no JSON representation.
+        let value = std::collections::HashMap::from([((1, 2), 3)]);
+        let document = encode_json(&value).expect_err("not serializable");
+        let parsed: Json = serde_json::from_str(&document).expect("one JSON document");
+        assert_eq!(parsed["error"]["code"], "INTERNAL", "{document}");
+        assert_eq!(
+            encode_json(&serde_json::json!({ "a": 1 })).unwrap(),
+            "{\n  \"a\": 1\n}"
         );
     }
 }
