@@ -86,8 +86,9 @@ fn type_label(label: Option<&str>) -> String {
     label.unwrap_or("unknown").to_string()
 }
 
-impl From<&Concept> for ConceptValue {
-    fn from(concept: &Concept) -> Self {
+impl ConceptValue {
+    /// Encodes a concept a query row binds.
+    pub(crate) fn from_concept(concept: &Concept) -> Self {
         let ty = |category, label: &str| ConceptValue::Type {
             category,
             label: label.to_string(),
@@ -120,7 +121,7 @@ impl From<&Concept> for ConceptValue {
 /// natively, a finite double as a number and a non-finite one as `"NaN"`,
 /// `"Infinity"` or `"-Infinity"`, decimals and temporal values as their exact text,
 /// and a struct as an object of its fields.
-pub fn encode_value(value: &Value) -> Json {
+pub(crate) fn encode_value(value: &Value) -> Json {
     match value {
         Value::Boolean(b) => Json::Bool(*b),
         Value::Integer(i) => Json::from(*i),
@@ -224,6 +225,25 @@ where
     }
     Ok(QueryStreamSummary {
         count,
+        truncated: false,
+    })
+}
+
+/// Passes the answer of a query that returns no rows or documents, which counts as
+/// one item: a limit of zero lets it through to no one and reports it truncated.
+fn pass_ok_answer(
+    limit: Option<usize>,
+    mut on_item: impl FnMut(QueryStreamItem) -> Result<(), RuntimeError>,
+) -> Result<QueryStreamSummary, RuntimeError> {
+    if limit == Some(0) {
+        return Ok(QueryStreamSummary {
+            count: 0,
+            truncated: true,
+        });
+    }
+    on_item(QueryStreamItem::Ok("ok".to_string()))?;
+    Ok(QueryStreamSummary {
+        count: 1,
         truncated: false,
     })
 }
@@ -337,10 +357,13 @@ fn bound_columns<'r>(
 }
 
 /// A query's answer, with the connection and transaction it streams from.
+///
+/// The fields drop in declaration order, so the answer goes before the
+/// transaction it streams from, and the transaction before the connection.
 pub(crate) struct OpenQuery {
-    pub(crate) _db: TypeDbRouter,
-    pub(crate) _tx: Transaction,
     pub(crate) answer: QueryAnswer,
+    pub(crate) _tx: Transaction,
+    pub(crate) _db: TypeDbRouter,
 }
 
 impl Database {
@@ -353,16 +376,16 @@ impl Database {
         })?;
         let answer = tx.query(tql).await.map_err(query_error)?;
         Ok(OpenQuery {
-            _db: db,
-            _tx: tx,
             answer,
+            _tx: tx,
+            _db: db,
         })
     }
 
     /// Runs the read query `tql` and returns its answer, at most `opts.cap()` rows
     /// or documents of it.
     pub async fn query(&self, tql: &str, opts: QueryOpts) -> Result<QueryOutcome, RuntimeError> {
-        let OpenQuery { _db, _tx, answer } = self.open_query(tql).await?;
+        let OpenQuery { answer, _tx, _db } = self.open_query(tql).await?;
         let (payload, truncated) = if answer.is_row_stream() {
             let mut rows = Vec::new();
             let summary = drain_limited(
@@ -372,7 +395,7 @@ impl Database {
                 |row| {
                     let mut values = BTreeMap::new();
                     bound_columns(&row, |col, concept| {
-                        values.insert(col.to_string(), ConceptValue::from(concept));
+                        values.insert(col.to_string(), ConceptValue::from_concept(concept));
                     })?;
                     rows.push(values);
                     Ok(())
@@ -405,7 +428,8 @@ impl Database {
 
     /// Runs the read query `tql`, passing each row or document to `on_item` as it
     /// arrives, at most `limit` of them (`None`: all). A query that returns no rows
-    /// or documents passes its answer once.
+    /// or documents passes its answer once, as the text `ok`, unless `limit` is
+    /// `Some(0)`, which passes nothing and reports the answer truncated.
     pub async fn query_stream<F>(
         &self,
         tql: &str,
@@ -415,7 +439,7 @@ impl Database {
     where
         F: FnMut(QueryStreamItem) -> Result<(), RuntimeError>,
     {
-        let OpenQuery { _db, _tx, answer } = self.open_query(tql).await?;
+        let OpenQuery { answer, _tx, _db } = self.open_query(tql).await?;
         if answer.is_row_stream() {
             drain_limited(
                 answer.into_rows(),
@@ -439,11 +463,7 @@ impl Database {
             )
             .await
         } else {
-            on_item(QueryStreamItem::Ok(format!("{answer:?}")))?;
-            Ok(QueryStreamSummary {
-                count: 1,
-                truncated: false,
-            })
+            pass_ok_answer(limit, on_item)
         }
     }
 }
@@ -462,6 +482,24 @@ mod tests {
 
     /// A query the driver refuses keeps the driver error as its typed source, with
     /// the message a context-free [`DbError::Query`] classification gives.
+    #[test]
+    fn an_ok_answer_is_passed_once_as_stable_text() {
+        let mut items = Vec::new();
+        let summary = pass_ok_answer(None, |item| {
+            items.push(item);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(items, vec![QueryStreamItem::Ok("ok".to_string())]);
+        assert_eq!((summary.count, summary.truncated), (1, false));
+    }
+
+    #[test]
+    fn an_ok_answer_under_a_zero_limit_is_withheld_and_reported_truncated() {
+        let summary = pass_ok_answer(Some(0), |_| panic!("no item passes a zero limit")).unwrap();
+        assert_eq!((summary.count, summary.truncated), (0, true));
+    }
+
     #[test]
     fn query_error_keeps_the_driver_error_as_its_source() {
         let err = query_error(typedb_driver::Error::Other("boom".into()));

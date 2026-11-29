@@ -32,7 +32,7 @@ pub use ops::lifecycle::{
 };
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
-    QueryStreamSummary, TypeCategory, encode_value,
+    QueryStreamSummary, TypeCategory,
 };
 pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
 pub use ops::status::{BundleStatus, StatusOutcome};
