@@ -328,11 +328,23 @@ impl Database {
             db.graph_handle().await.map_err(|e| db_err(e, None))?,
         ));
         sensors::check_attack(&graph).await.map_err(|e| {
-            sensor_check_error(e, "database", &format!("database {database} rejected"))
+            sensor_check_error(
+                e,
+                "database",
+                &format!("database {database} rejected"),
+                &format!("reading database {database} to check that it holds ATT&CK"),
+            )
         })?;
         sensors::check_bundle_name(&graph, bundle_name)
             .await
-            .map_err(|e| sensor_check_error(e, "bundle_name", "--bundle-name rejected"))?;
+            .map_err(|e| {
+                sensor_check_error(
+                    e,
+                    "bundle_name",
+                    "--bundle-name rejected",
+                    &format!("reading database {database} to check the bundle name"),
+                )
+            })?;
 
         crate::ops::apply_all_schemas(&mut db, &extensions, None)
             .await
@@ -340,7 +352,14 @@ impl Database {
 
         sensors::check_against_graph(&graph, &parsed)
             .await
-            .map_err(|e| sensor_check_error(e, "file", "sensor file rejected"))?;
+            .map_err(|e| {
+                sensor_check_error(
+                    e,
+                    "file",
+                    "sensor file rejected",
+                    &format!("reading database {database} to check the sensor file contents"),
+                )
+            })?;
 
         let mut manifest = sensors::to_okf(&parsed, bundle_name);
         manifest.bundle_path = tokio::fs::canonicalize(file)
@@ -381,13 +400,14 @@ impl Database {
 
 /// Classifies a failed sensor check: a rejection is the user's input to change,
 /// `field` naming it and `rejected` leading the message, while a failed or
-/// unreadable graph read is a storage failure keeping the check's error as its
-/// source.
+/// unreadable graph read is a storage failure, `reading` naming the database and
+/// the check, keeping the check's error as its source.
 #[cfg(feature = "cyber")]
 fn sensor_check_error(
     err: cyber_gecko::sensors::SensorError,
     field: &str,
     rejected: &str,
+    reading: &str,
 ) -> RuntimeError {
     use cyber_gecko::sensors::SensorError;
     match err {
@@ -395,7 +415,7 @@ fn sensor_check_error(
             field: field.to_string(),
             message: format!("{rejected}: {reason}"),
         },
-        other => RuntimeError::storage("reading the database to check the sensor file", other),
+        other => RuntimeError::storage(reading, other),
     }
 }
 
@@ -700,6 +720,7 @@ mod tests {
                 SensorError::Rejected("no ATT&CK".into()),
                 "database",
                 "database d rejected",
+                "reading database d to check that it holds ATT&CK",
             );
             match &err {
                 RuntimeError::InvalidInput { field, message } => {
@@ -718,9 +739,15 @@ mod tests {
                 SensorError::GraphRead(EpistemicError::Storage("connection refused".into())),
                 "file",
                 "sensor file rejected",
+                "reading database d to check the sensor file contents",
             );
             match &err {
                 RuntimeError::Storage { message, source } => {
+                    assert!(
+                        message
+                            .starts_with("reading database d to check the sensor file contents: "),
+                        "{message}"
+                    );
                     assert!(message.contains("connection refused"), "{message}");
                     assert!(source.is_some());
                 }
