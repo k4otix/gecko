@@ -10,6 +10,7 @@ mod render;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -20,15 +21,12 @@ use tracing_subscriber::EnvFilter;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::required::defines_attribute;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
-use gecko_engine::okf::parser::parse_bundle;
-use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::sandbox::engine::HostImports;
 use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
-use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
 
 use gecko_extension_api::{
-    ActorId, ConceptId, Embedder, EpistemicWriter, GeckoExtension, GraphStore, GraphWrite,
-    ProvenanceSource, RunContext, SemanticIndex,
+    ActorId, ConceptId, Embedder, EpistemicWriter, GeckoExtension, GraphStore, ProvenanceSource,
+    RunContext, SemanticIndex,
 };
 #[cfg(feature = "real-embedder")]
 use gecko_semantic_index::CandleEmbedder;
@@ -36,13 +34,13 @@ use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use gecko_runtime::RuntimeError;
 use gecko_runtime::config::{
     self, GeckoConfig, TypedbMode, build_extensions, check_extension_schemas,
 };
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
-use gecko_runtime::ops::apply_all_schemas;
-use gecko_runtime::orchestrator;
+use gecko_runtime::{ConnectionOpts, GeckoRuntime, RuntimeError};
+
+use render::CliObserver;
 
 #[derive(Parser)]
 #[command(
@@ -290,7 +288,10 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.downcast_ref::<PlaybookFailed>().is_some() => ExitCode::FAILURE,
         Err(e) => {
-            error!("{}", render_error(&e));
+            match e.downcast_ref::<RuntimeError>() {
+                Some(err) => error!("{err}"),
+                None => error!("{}", render_error(&e)),
+            }
             ExitCode::FAILURE
         }
     }
@@ -354,47 +355,6 @@ fn resolve_db(explicit: &Option<String>, derived: Option<&str>) -> String {
         .unwrap_or_else(|| "gecko".to_string())
 }
 
-/// Names a converted STIX bundle: `bundle_name` (when given) replaces the default
-/// name, and the STIX file's canonical path becomes the recorded `bundle-path`.
-#[cfg(feature = "cyber")]
-fn apply_stix_naming(
-    manifest: &mut OkfBundle,
-    bundle_name: Option<&str>,
-    stix_file: &Path,
-) -> Result<()> {
-    if let Some(name) = bundle_name {
-        anyhow::ensure!(!name.trim().is_empty(), "--bundle-name must not be empty");
-        manifest.bundle_name = name.to_string();
-    }
-    manifest.bundle_path = std::fs::canonicalize(stix_file)
-        .context("Failed to resolve STIX file path")?
-        .to_string_lossy()
-        .into_owned();
-    Ok(())
-}
-
-/// Replaces a concept-ID collision from a STIX import with STIX guidance: imports
-/// that ship the same STIX objects, such as two ATT&CK domains, each need their own
-/// database. Any other error passes through unchanged.
-#[cfg(feature = "cyber")]
-fn stix_collision_guidance(err: anyhow::Error) -> anyhow::Error {
-    use gecko_engine::db::router::{DbError, collision_list};
-    let Some(DbError::ConceptIdCollision { bundle, ids }) =
-        err.chain().find_map(|e| e.downcast_ref::<DbError>())
-    else {
-        return err;
-    };
-    anyhow::anyhow!(
-        "STIX bundle `{bundle}` ships {} object(s) this database already holds in another \
-         import: {}. STIX imports that ship the same objects, such as two ATT&CK domains \
-         (Enterprise, Mobile, ICS), cannot share a database: import this bundle into its own \
-         database with `--database <name>`. Importing it under the bundle name that holds them \
-         would replace that import, not add to it. Nothing was committed.",
-        ids.len(),
-        collision_list(ids)
-    )
-}
-
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`]. Shared by
 /// `make_config`, `gecko doctor`'s typedb check, and the orchestrator's readiness
 /// probe so all three connect with the same TLS posture.
@@ -429,133 +389,123 @@ fn resolve_address(cli: &Cli, cfg: &GeckoConfig) -> String {
         .unwrap_or_else(|| cfg.typedb.endpoint.clone())
 }
 
+/// The connection settings the shared `--address`/`--username`/`--password`/`--tls`
+/// flags select.
+fn connection_opts(cli: &Cli) -> ConnectionOpts {
+    ConnectionOpts {
+        address: cli.address.clone(),
+        username: cli.username.clone(),
+        password: cli.password.clone(),
+        tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
+    }
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    // `gecko init` writes config and must run WITHOUT assembling extensions or
-    // touching TypeDB — it exists to bring a gecko.toml into being.
-    // Handle this BEFORE loading config so we don't warn about a missing gecko.toml
-    // that this command is about to create.
+    // `gecko init` brings a gecko.toml into being, so it runs before the config is
+    // loaded (no warning about the file it is about to write) and touches no server.
     if let Commands::Init = &cli.command {
-        return cmd_init_config(&cli.config);
+        let outcome = gecko_runtime::init_config(&cli.config).await?;
+        render::init(&outcome);
+        return Ok(());
     }
 
-    // Load the runtime config (design §2: The Assembler Pattern). The config
-    // selects which registered extensions are activated; mem is forced-on and
-    // registered first so schemas apply in subtyping order. Registration is the
-    // gate — only these extensions get functions loaded and write-paths opened.
-    //
-    // Extensions are assembled per-command, only in the arms that use them
-    // (SchemaInit / Sync / Run), so a typo in `[extensions] enabled` can only fail
-    // those commands — never server management or read-only ones (up/down/query/
-    // status/drop/databases/model).
+    // The config selects which registered extensions are activated (design §2: the
+    // Assembler Pattern). The runtime assembles them only for the commands that use
+    // them, so a typo in `[extensions] enabled` never fails server management or
+    // read-only commands.
     let cfg = GeckoConfig::load(&cli.config)?;
-    let address = resolve_address(&cli, &cfg);
-
-    // `gecko up`/`down` manage (or point at) the server itself — they route on the
-    // run mode and never assemble a DB connection like the query commands below.
     match &cli.command {
-        Commands::Up => return cmd_up(&cli, &cfg, &address).await,
-        Commands::Down => return cmd_down(&cfg, &address).await,
-        _ => {}
+        Commands::Query { .. } | Commands::Status | Commands::Run { .. } => {
+            direct_command(&cli, cfg).await
+        }
+        _ => runtime_command(&cli, cfg).await.map_err(anyhow::Error::new),
     }
+}
 
-    let result = match &cli.command {
-        Commands::Init | Commands::Up | Commands::Down => unreachable!("handled above"),
-        Commands::Doctor { .. } => unreachable!("handled in main before run()"),
+/// Runs a command through the runtime, which reports progress to a [`CliObserver`]
+/// as it happens; the final summary is rendered here.
+async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<(), RuntimeError> {
+    let rt = GeckoRuntime::new(cfg, connection_opts(cli)).with_observer(Arc::new(CliObserver));
+    match &cli.command {
+        Commands::Up => render::up(&rt.up().await?),
+        Commands::Down => render::down(&rt.down().await?),
         Commands::SchemaInit { bundle, schema } => {
-            let extensions = build_extensions(&cfg)?;
             let derived = match bundle {
-                Some(path) => Some(
-                    gecko_engine::okf::parser::bundle_name(path)
-                        .with_context(|| format!("Failed to read bundle at {}", path.display()))?,
-                ),
+                Some(path) => Some(gecko_runtime::bundle_name(path).await?),
                 None => None,
             };
-            let config = make_config(
-                &cli,
-                &address,
-                resolve_db(&cli.database, derived.as_deref()),
-            );
-            cmd_schema_init(config, &extensions, schema.clone()).await
+            let db = rt.database(resolve_db(&cli.database, derived.as_deref()));
+            render::schema_init(&db.schema_init(schema.as_deref()).await?);
         }
         Commands::Sync { bundle_path } => {
-            let extensions = build_extensions(&cfg)?;
-            println!("Parsing bundle at {}...", bundle_path.display());
-            let manifest = parse_bundle(bundle_path).context("Failed to parse OKF bundle")?;
-            let config = make_config(
-                &cli,
-                &address,
-                resolve_db(&cli.database, Some(&manifest.bundle_name)),
-            );
-            cmd_sync(config, &extensions, manifest).await
+            let name = match &cli.database {
+                Some(name) => name.clone(),
+                None => gecko_runtime::bundle_name(bundle_path).await?,
+            };
+            rt.database(name).sync_okf(bundle_path).await?;
         }
         #[cfg(feature = "cyber")]
         Commands::SyncStix {
             bundle_path,
             bundle_name,
         } => {
-            let extensions = build_extensions(&cfg)?;
-            println!("Parsing STIX bundle at {}...", bundle_path.display());
-            let bundle_json =
-                std::fs::read_to_string(bundle_path).context("Failed to read STIX JSON")?;
-            let (mut manifest, rels) = cyber_gecko::stix::to_okf(&bundle_json)
-                .map_err(|e| anyhow::anyhow!("STIX parse error: {}", e))?;
-            apply_stix_naming(&mut manifest, bundle_name.as_deref(), bundle_path)?;
-            let config = make_config(
-                &cli,
-                &address,
-                resolve_db(&cli.database, Some(&manifest.bundle_name)),
-            );
-
-            println!(
-                "Found {} STIX concepts. Syncing bundle '{}' to database '{}'...",
-                manifest.concepts.len(),
-                manifest.bundle_name,
-                config.database
-            );
-
-            let writes = cyber_gecko::stix::cyber_post_sync(&rels);
-            println!(
-                "Linking {} typed relations and {} analytic requirements...",
-                rels.typed.len(),
-                rels.requirements.len()
-            );
-            let result = sync_manifest(config, &extensions, &manifest, &writes)
-                .await
-                .map_err(stix_collision_guidance)?;
-            print_sync_result(&result);
-
-            Ok(())
+            let derived = bundle_name
+                .as_deref()
+                .unwrap_or(gecko_runtime::STIX_DEFAULT_BUNDLE_NAME);
+            rt.database(resolve_db(&cli.database, Some(derived)))
+                .sync_stix(bundle_path, bundle_name.as_deref())
+                .await?;
         }
         #[cfg(feature = "cyber")]
         Commands::SyncSensors { file, bundle_name } => {
             let database = cli
                 .database
                 .clone()
-                .context("sync-sensors needs --database: the database holding the ATT&CK bundle")?;
-            let extensions = build_extensions(&cfg)?;
-            cmd_sync_sensors(
-                make_config(&cli, &address, database),
-                &extensions,
-                file,
-                bundle_name.as_deref(),
-            )
-            .await
+                .ok_or_else(|| RuntimeError::InvalidInput {
+                    field: "database".to_string(),
+                    message: "sync-sensors needs --database: the database holding the ATT&CK \
+                              bundle"
+                        .to_string(),
+                })?;
+            rt.database(database)
+                .sync_sensors(file, bundle_name.as_deref())
+                .await?;
         }
+        Commands::Drop { database } => {
+            rt.drop_database(database).await?;
+        }
+        Commands::Databases => render::databases(&rt.databases().await?),
+        Commands::Model {
+            command: ModelCommands::Fetch { model, path },
+        } => render::model_fetch(&rt.model_fetch(model.as_deref(), path.as_deref()).await?),
+        Commands::Init
+        | Commands::Doctor { .. }
+        | Commands::Query { .. }
+        | Commands::Status
+        | Commands::Run { .. } => unreachable!("dispatched before the runtime commands"),
+    }
+    Ok(())
+}
+
+/// Runs `query`, `status` and `run` directly against the engine.
+async fn direct_command(cli: &Cli, cfg: GeckoConfig) -> Result<()> {
+    let address = resolve_address(cli, &cfg);
+    let result = match &cli.command {
         Commands::Query { query_str } => {
             cmd_query(
-                make_config(&cli, &address, resolve_db(&cli.database, None)),
+                make_config(cli, &address, resolve_db(&cli.database, None)),
                 query_str,
             )
             .await
         }
         Commands::Status => {
-            cmd_status(make_config(&cli, &address, resolve_db(&cli.database, None))).await
+            cmd_status(make_config(cli, &address, resolve_db(&cli.database, None))).await
         }
         Commands::Run { concept_id, args } => {
             let args = args.as_deref().map(parse_run_args).transpose()?;
             let extensions = build_extensions(&cfg)?;
             cmd_run(
-                make_config(&cli, &address, resolve_db(&cli.database, None)),
+                make_config(cli, &address, resolve_db(&cli.database, None)),
                 &cfg,
                 concept_id,
                 args.as_ref(),
@@ -563,24 +513,18 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Drop { database } => {
-            cmd_drop(make_config(&cli, &address, database.clone()), &cfg).await
-        }
-        Commands::Databases => {
-            cmd_databases(make_config(&cli, &address, resolve_db(&cli.database, None))).await
-        }
-        Commands::Model { command } => match command {
-            ModelCommands::Fetch { model, path } => {
-                cmd_model_fetch(&cfg, model.clone(), path.clone())
-            }
-        },
+        _ => unreachable!("only query, status and run run directly"),
     };
 
     // In orchestrated mode, a connection failure almost always means the managed
     // server was never started — `gecko *` does NOT auto-spawn TypeDB (that is
-    // `gecko up`'s job). Turn the raw driver error into an actionable hint.
+    // `gecko up`'s job). Turn the raw driver error into an actionable hint. A
+    // `RuntimeError` is classified by type and already carries the hint when due.
     result.map_err(|e| {
-        if cfg.typedb.mode == TypedbMode::Orchestrated && looks_like_connection_failure(&e) {
+        if cfg.typedb.mode == TypedbMode::Orchestrated
+            && !e.is::<RuntimeError>()
+            && looks_like_connection_failure(&e)
+        {
             e.context(format!(
                 "could not reach the orchestrated TypeDB at '{address}' — run `gecko up` first \
                  to start it (or set `[typedb] mode` to external/compose)"
@@ -600,393 +544,6 @@ fn looks_like_connection_failure(e: &anyhow::Error) -> bool {
         || msg.contains("unable to connect")
         || msg.contains("transport")
         || msg.contains("refused")
-}
-
-/// `gecko up` — bring up TypeDB for the configured run mode.
-async fn cmd_up(cli: &Cli, cfg: &GeckoConfig, address: &str) -> Result<()> {
-    match cfg.typedb.mode {
-        TypedbMode::Orchestrated => {
-            let cache_root = config::cache_dir(cfg)?;
-            println!(
-                "Bringing up orchestrated TypeDB {} (endpoint {address})...",
-                orchestrator::PINNED_TYPEDB
-            );
-            let tls = tls_mode(cli.tls, cli.ca_cert.as_deref());
-            let observer = std::sync::Arc::new(render::CliObserver);
-            match orchestrator::up(
-                &cache_root,
-                address,
-                &cli.username,
-                &cli.password,
-                tls,
-                observer,
-            )
-            .await?
-            {
-                orchestrator::UpOutcome::AlreadyRunning => {
-                    println!("✓ TypeDB already running at {address} — nothing to do.");
-                }
-                orchestrator::UpOutcome::Started { pid } => {
-                    println!("✓ Started managed TypeDB (pid {pid}) at {address}, ready.");
-                }
-            }
-        }
-        TypedbMode::Compose => {
-            println!(
-                "[typedb] mode = compose: gecko does not manage the Docker stack.\n\
-                 Run:  docker compose up -d\n\
-                 (TypeDB will be available at {address}.)"
-            );
-        }
-        TypedbMode::External => {
-            println!(
-                "[typedb] mode = external: gecko connects to a TypeDB you run yourself.\n\
-                 Start your server and point `[typedb] endpoint` (currently {address}) at it;\n\
-                 gecko will not spawn or manage a process."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `gecko down` — tear down TypeDB for the configured run mode.
-async fn cmd_down(cfg: &GeckoConfig, address: &str) -> Result<()> {
-    match cfg.typedb.mode {
-        TypedbMode::Orchestrated => {
-            let cache_root = config::cache_dir(cfg)?;
-            // `down` blocks on SIGTERM → wait → SIGKILL (a `std::thread::sleep`
-            // poll loop); run it off the async runtime so it never stalls the
-            // reactor thread.
-            let outcome = tokio::task::spawn_blocking(move || orchestrator::down(&cache_root))
-                .await
-                .context("TypeDB shutdown task panicked")??;
-            match outcome {
-                orchestrator::DownOutcome::NotRunning => {
-                    println!("No managed TypeDB is running — nothing to stop.");
-                }
-                orchestrator::DownOutcome::Stopped { pid, graceful } => {
-                    if graceful {
-                        println!("✓ Stopped managed TypeDB (pid {pid}).");
-                    } else {
-                        println!("✓ Stopped managed TypeDB (pid {pid}) — needed SIGKILL.");
-                    }
-                }
-            }
-        }
-        TypedbMode::Compose => {
-            println!(
-                "[typedb] mode = compose: gecko does not manage the Docker stack.\n\
-                 Run:  docker compose down"
-            );
-        }
-        TypedbMode::External => {
-            println!(
-                "[typedb] mode = external: gecko never started a server, so there is nothing \
-                 to stop (the server at {address} is yours to manage)."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `gecko model fetch` — stage the embedding model into the runtime cache.
-///
-/// Resolves the target `model_id` (flag > `[semantic_index] model_id`) and the
-/// destination dir (`--path` > `[semantic_index] model_path` > derived
-/// `cache_dir/models/<model_id>/`), then downloads the required files from the
-/// configured source (mirror > HuggingFace) with progress + checksum logging.
-/// Idempotent: a second run is a cache-hit no-op. Load-bearing rule #1: bytes only
-/// ever land in the cache dir, OUTSIDE the build tree.
-fn cmd_model_fetch(
-    cfg: &GeckoConfig,
-    model_flag: Option<String>,
-    path_flag: Option<PathBuf>,
-) -> Result<()> {
-    use gecko_semantic_index::fetch::{self, FetchOutcome};
-
-    let model_id = model_flag.unwrap_or_else(|| cfg.semantic_index.model_id.clone());
-    // Guard against fetching the unresolved placeholder — it can't map to a real
-    // upstream revision.
-    if model_id.contains("<revision>") {
-        anyhow::bail!(
-            "model_id '{model_id}' has an unresolved '<revision>' placeholder; pin a real \
-             revision in gecko.toml ([semantic_index] model_id) or pass --model \
-             '<model>@<revision-hash>'"
-        );
-    }
-
-    // Destination precedence: --path > config model_path > derived under cache root.
-    let override_dir = path_flag
-        .map(|p| p.to_string_lossy().into_owned())
-        .or_else(|| cfg.semantic_index.model_path.clone());
-    let cache_root = config::cache_dir(cfg)?;
-    let dest = fetch::model_dir(&cache_root, &model_id, override_dir.as_deref());
-
-    println!("Fetching model '{model_id}' → {}", dest.display());
-    if let Some(src) = cfg.semantic_index.model_source.as_deref() {
-        println!("Source (mirror): {src}");
-    } else {
-        println!("Source: HuggingFace Hub ({})", fetch::DEFAULT_HF_BASE);
-    }
-
-    let outcome = fetch::fetch_model(
-        &model_id,
-        &dest,
-        cfg.semantic_index.model_source.as_deref(),
-        false,
-        fetch::known_checksums(&model_id),
-    )
-    .context("model fetch failed")?;
-
-    match outcome {
-        FetchOutcome::CacheHit => {
-            println!("✓ Already staged (cache hit) — nothing to do.");
-        }
-        FetchOutcome::Downloaded { files } => {
-            println!("✓ Staged {} files to {}", files.len(), dest.display());
-        }
-    }
-    Ok(())
-}
-
-/// `gecko init` — write a default `gecko.toml` at `path` if absent. Idempotent:
-/// an existing file is NEVER clobbered.
-fn cmd_init_config(path: &std::path::Path) -> Result<()> {
-    if path.exists() {
-        println!("✓ {} already exists — leaving it untouched", path.display());
-        return Ok(());
-    }
-    std::fs::write(path, config::default_gecko_toml())
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    println!("✓ Wrote default config to {}", path.display());
-    Ok(())
-}
-
-/// Delete a database by name.
-async fn cmd_drop(config: DbConfig, cfg: &GeckoConfig) -> Result<()> {
-    let name = config.database.clone();
-    let mut db = TypeDbRouter::new(config);
-    db.delete_database(&name)
-        .await
-        .with_context(|| format!("Failed to delete database '{name}'"))?;
-    println!("✓ Dropped database '{name}'");
-    if cfg.semantic_index.enabled {
-        remove_index_file(cfg, &name);
-    }
-    Ok(())
-}
-
-/// Deletes a dropped database's index file and any temp files a crash left beside
-/// it, best-effort: the next run on a database of that name reconciles its index
-/// anyway, so a failure only warns.
-fn remove_index_file(cfg: &GeckoConfig, database: &str) {
-    let path = match config::index_file(cfg, database) {
-        Ok(path) => path,
-        Err(e) => {
-            eprintln!("warning: could not resolve the index file of '{database}': {e:#}");
-            return;
-        }
-    };
-    match std::fs::remove_file(&path) {
-        Ok(()) => println!("✓ Removed index file {}", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("warning: could not remove {}: {e}", path.display()),
-    }
-    // Temp files are named `<file>.<pid>.<n>.tmp` beside the index file.
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let prefix = format!("{}.", file.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix)
-            && name.ends_with(".tmp")
-            && let Err(e) = std::fs::remove_file(entry.path())
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("warning: could not remove {}: {e}", entry.path().display());
-        }
-    }
-}
-
-/// List all databases on the server.
-async fn cmd_databases(config: DbConfig) -> Result<()> {
-    let mut db = TypeDbRouter::new(config);
-    let names = db
-        .list_databases()
-        .await
-        .context("Failed to list databases")?;
-    if names.is_empty() {
-        println!("No databases.");
-    } else {
-        for n in names {
-            println!("{n}");
-        }
-    }
-    Ok(())
-}
-
-/// Initialize TypeDB with core schema + extension schemas.
-async fn cmd_schema_init(
-    config: DbConfig,
-    extensions: &[Box<dyn GeckoExtension>],
-    custom_schema: Option<PathBuf>,
-) -> Result<()> {
-    let database = config.database.clone();
-    let mut db = TypeDbRouter::new(config);
-    apply_all_schemas(&mut db, extensions, custom_schema.as_deref()).await?;
-    println!(
-        "✓ Schema initialized in '{}' (core + {} extensions)",
-        database,
-        extensions.len()
-    );
-    Ok(())
-}
-
-/// Ensures the bundle's database schema (applied idempotently, so one command
-/// serves a fresh database or a shared one) and syncs a parsed bundle, running
-/// `extension_writes` in the same transaction.
-async fn sync_manifest(
-    config: DbConfig,
-    extensions: &[Box<dyn GeckoExtension>],
-    manifest: &OkfBundle,
-    extension_writes: &[GraphWrite],
-) -> Result<SyncResult> {
-    let mut db = TypeDbRouter::new(config);
-    apply_all_schemas(&mut db, extensions, None)
-        .await
-        .context("Failed to ensure database schema")?;
-    let result = sync_bundle(
-        &mut db,
-        manifest,
-        extension_writes,
-        mem_gecko::BELIEF_TIER_ROOT,
-    )
-    .await
-    .context("Failed to sync bundle")?;
-    Ok(result)
-}
-
-fn print_sync_result(result: &SyncResult) {
-    println!("✓ Sync complete!");
-    println!("  Concepts inserted: {}", result.concepts_inserted);
-    println!("  Concepts updated:  {}", result.concepts_updated);
-    println!("  Concepts skipped:  {}", result.concepts_skipped);
-    println!("  Concepts deleted:  {}", result.concepts_deleted);
-    println!("  Concepts released: {}", result.concepts_released);
-    println!("  Concepts retired:  {}", result.concepts_retired);
-    println!("  Links attempted:    {}", result.links_attempted);
-    println!("  Citations attempted: {}", result.citations_attempted);
-    println!(
-        "  Supersessions attempted: {}",
-        result.supersessions_attempted
-    );
-}
-
-async fn cmd_sync(
-    config: DbConfig,
-    extensions: &[Box<dyn GeckoExtension>],
-    manifest: OkfBundle,
-) -> Result<()> {
-    println!(
-        "Found {} concepts. Syncing bundle '{}' to database '{}'...",
-        manifest.concepts.len(),
-        manifest.bundle_name,
-        config.database
-    );
-    // Printed before the sync, so a sync that fails for another reason still shows them.
-    for warning in &manifest.warnings {
-        println!("  warning: {warning}");
-    }
-
-    let result = sync_manifest(config, extensions, &manifest, &[]).await?;
-    print_sync_result(&result);
-
-    Ok(())
-}
-
-/// Syncs a sensor file into an existing ATT&CK database: refuses a missing
-/// database, parses the file, refuses a database without ATT&CK detection data
-/// and a bundle name that holds other records,
-/// ensures the schema, refuses a file the graph does not resolve, syncs it, and
-/// prints what it declares that ATT&CK does not use.
-#[cfg(feature = "cyber")]
-async fn cmd_sync_sensors(
-    config: DbConfig,
-    extensions: &[Box<dyn GeckoExtension>],
-    file: &Path,
-    bundle_name: Option<&str>,
-) -> Result<()> {
-    use cyber_gecko::sensors;
-
-    let bundle_name = bundle_name.unwrap_or(sensors::DEFAULT_BUNDLE_NAME);
-    anyhow::ensure!(
-        sensors::is_valid_name(bundle_name),
-        "--bundle-name '{bundle_name}' is not of the form [A-Za-z0-9._-]+"
-    );
-
-    let database = config.database.clone();
-    let mut db = TypeDbRouter::new(config.clone());
-    let exists = db
-        .list_databases()
-        .await
-        .context("Failed to list databases")?
-        .contains(&database);
-    anyhow::ensure!(
-        exists,
-        "database {database} does not exist; sync the ATT&CK bundle into it first"
-    );
-
-    println!("Parsing sensor file at {}...", file.display());
-    let yaml = tokio::fs::read_to_string(file)
-        .await
-        .context("Failed to read sensor file")?;
-    let parsed = sensors::parse(&yaml).map_err(|e| anyhow::anyhow!("sensor file error: {e}"))?;
-
-    let graph: std::sync::Arc<dyn gecko_extension_api::GraphReader> =
-        std::sync::Arc::new(RouterGraphStore::new(std::sync::Arc::new(
-            tokio::sync::Mutex::new(TypeDbRouter::new(config.clone())),
-        )));
-    sensors::check_attack(&graph)
-        .await
-        .map_err(|e| anyhow::anyhow!("database {database} rejected: {e}"))?;
-    sensors::check_bundle_name(&graph, bundle_name)
-        .await
-        .map_err(|e| anyhow::anyhow!("--bundle-name rejected: {e}"))?;
-
-    apply_all_schemas(&mut db, extensions, None)
-        .await
-        .context("Failed to ensure database schema")?;
-
-    sensors::check_against_graph(&graph, &parsed)
-        .await
-        .map_err(|e| anyhow::anyhow!("sensor file rejected: {e}"))?;
-
-    let mut manifest = sensors::to_okf(&parsed, bundle_name);
-    manifest.bundle_path = tokio::fs::canonicalize(file)
-        .await
-        .context("Failed to resolve sensor file path")?
-        .to_string_lossy()
-        .into_owned();
-    println!(
-        "Found {} sensors. Syncing bundle '{}' to database '{}'...",
-        parsed.sensors.len(),
-        manifest.bundle_name,
-        database
-    );
-    let result = sync_manifest(config, extensions, &manifest, &[]).await?;
-    print_sync_result(&result);
-
-    let notices = sensors::notices(&graph, &parsed)
-        .await
-        .map_err(|e| anyhow::anyhow!("reading the post-sync notices: {e}"))?;
-    for notice in notices {
-        println!("  notice: {notice}");
-    }
-    Ok(())
 }
 
 /// Run an ad-hoc TypeQL query.
@@ -1617,18 +1174,6 @@ mod tests {
 
     #[cfg(feature = "cyber")]
     #[test]
-    fn stix_collision_guidance_passes_other_errors_through() {
-        let err = anyhow::Error::new(gecko_engine::db::router::DbError::Query("boom".into()))
-            .context("Failed to sync bundle");
-        let out = stix_collision_guidance(err);
-        assert_eq!(
-            format!("{out:#}"),
-            "Failed to sync bundle: TypeDB query error: boom"
-        );
-    }
-
-    #[cfg(feature = "cyber")]
-    #[test]
     fn cyber_bridge_requires_cyber_belief_edges() {
         // A store that is never used: building the writer does not connect.
         let store = std::sync::Arc::new(RouterGraphStore::new(std::sync::Arc::new(
@@ -1648,47 +1193,5 @@ mod tests {
             format!("{err:#}").contains("declares no belief edges"),
             "unexpected error: {err:#}"
         );
-    }
-
-    #[cfg(feature = "cyber")]
-    fn stix_manifest_and_file() -> (OkfBundle, tempfile::TempDir, PathBuf) {
-        let (manifest, _) = cyber_gecko::stix::to_okf(r#"{"type":"bundle","objects":[]}"#)
-            .expect("empty STIX bundle converts");
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("attack.json");
-        std::fs::write(&file, "{}").unwrap();
-        (manifest, dir, file)
-    }
-
-    #[cfg(feature = "cyber")]
-    #[test]
-    fn stix_naming_keeps_the_default_name() {
-        let (mut manifest, _dir, file) = stix_manifest_and_file();
-        apply_stix_naming(&mut manifest, None, &file).unwrap();
-        assert_eq!(manifest.bundle_name, "stix-sync");
-        assert_eq!(
-            manifest.bundle_path,
-            std::fs::canonicalize(&file).unwrap().to_string_lossy()
-        );
-    }
-
-    #[cfg(feature = "cyber")]
-    #[test]
-    fn stix_naming_overrides_the_name_and_records_the_file_path() {
-        let (mut manifest, _dir, file) = stix_manifest_and_file();
-        apply_stix_naming(&mut manifest, Some("attack-mobile"), &file).unwrap();
-        assert_eq!(manifest.bundle_name, "attack-mobile");
-        assert_eq!(
-            manifest.bundle_path,
-            std::fs::canonicalize(&file).unwrap().to_string_lossy()
-        );
-    }
-
-    #[cfg(feature = "cyber")]
-    #[test]
-    fn stix_naming_refuses_an_empty_bundle_name() {
-        let (mut manifest, _dir, file) = stix_manifest_and_file();
-        let err = apply_stix_naming(&mut manifest, Some("  "), &file).unwrap_err();
-        assert!(format!("{err:#}").contains("--bundle-name"), "{err:#}");
     }
 }

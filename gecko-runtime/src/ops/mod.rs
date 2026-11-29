@@ -3,11 +3,46 @@
 use std::path::Path;
 
 use gecko_engine::db::router::TypeDbRouter;
-use gecko_extension_api::GeckoExtension;
+use gecko_engine::okf::types::OkfBundle;
+use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
+use gecko_extension_api::{GeckoExtension, GraphWrite};
 use tracing::info;
 
 use crate::config::check_extension_schemas;
 use crate::error::RuntimeError;
+
+pub mod lifecycle;
+pub mod sync;
+
+/// Runs blocking work off the async runtime. `what` names the work in the error a
+/// panic in it becomes.
+pub(crate) async fn blocking<T, F>(what: &str, work: F) -> Result<T, RuntimeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| RuntimeError::internal(&format!("the {what} task failed"), e))
+}
+
+/// Ensures the database schema (applied idempotently, so one call serves a fresh
+/// database or a shared one) and syncs a parsed bundle, running `extension_writes`
+/// in the same transaction.
+pub async fn sync_manifest(
+    db: &mut TypeDbRouter,
+    extensions: &[Box<dyn GeckoExtension>],
+    manifest: &OkfBundle,
+    extension_writes: &[GraphWrite],
+) -> Result<SyncResult, RuntimeError> {
+    apply_all_schemas(db, extensions, None)
+        .await
+        .map_err(|e| e.context("Failed to ensure database schema"))?;
+    let address = db.address().to_string();
+    sync_bundle(db, manifest, extension_writes, mem_gecko::BELIEF_TIER_ROOT)
+        .await
+        .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
+}
 
 /// Applies the core schema (embedded or a custom file) plus every extension
 /// schema, and runs each extension's init hook. Safe to re-run on every sync:
@@ -111,6 +146,31 @@ mod tests {
                 "Failed to read schema file: {}",
                 missing.display()
             )),
+            "{err}"
+        );
+    }
+
+    /// A sync that cannot ensure the schema names both operations, outermost first.
+    #[tokio::test]
+    async fn sync_manifest_names_the_schema_step_that_failed() {
+        let mut db = TypeDbRouter::new(DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..DbConfig::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = gecko_engine::okf::parser::parse_bundle(dir.path()).unwrap();
+        let err = sync_manifest(&mut db, &[mem_gecko::extension()], &manifest, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().starts_with(
+                "Failed to ensure database schema: Failed to apply core schema: \
+                 TypeDB connection error"
+            ),
             "{err}"
         );
     }

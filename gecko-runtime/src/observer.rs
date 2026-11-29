@@ -56,6 +56,9 @@ pub enum RuntimeEvent {
         dest: PathBuf,
         mirror: Option<String>,
     },
+    /// The server deleted `database` (or it did not exist); its index file is
+    /// cleaned up next.
+    DatabaseDropped { database: String },
     /// A dropped database's index file was removed.
     IndexRemoved { path: PathBuf },
     /// Removing or locating a dropped database's index file failed. The index is a
@@ -75,6 +78,26 @@ pub struct NoopObserver;
 
 impl Observer for NoopObserver {
     fn event(&self, _event: RuntimeEvent) {}
+}
+
+/// An [`Observer`] that keeps every event it receives, in order.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RecordingObserver(std::sync::Mutex<Vec<RuntimeEvent>>);
+
+#[cfg(test)]
+impl RecordingObserver {
+    /// The events received so far.
+    pub(crate) fn events(&self) -> Vec<RuntimeEvent> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(test)]
+impl Observer for RecordingObserver {
+    fn event(&self, event: RuntimeEvent) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
 }
 
 #[cfg(test)]

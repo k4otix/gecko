@@ -7,8 +7,10 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
-use gecko_engine::db::router::TlsMode;
+use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+use gecko_extension_api::GeckoExtension;
 
 pub mod config;
 pub mod doctor;
@@ -17,8 +19,138 @@ pub mod observer;
 pub mod ops;
 pub mod orchestrator;
 
+pub use config::GeckoConfig;
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use ops::lifecycle::{
+    DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
+    ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
+};
+pub use ops::sync::{
+    STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
+};
+
+/// The activated extensions, in registration (schema-application) order.
+pub(crate) type Extensions = Arc<[Box<dyn GeckoExtension>]>;
+
+/// State every handle onto one runtime shares.
+pub(crate) struct RuntimeInner {
+    pub(crate) cfg: GeckoConfig,
+    pub(crate) conn: ConnectionOpts,
+    /// The server address: the connection's, else the `[typedb] endpoint`.
+    pub(crate) address: String,
+    /// Assembled on first use, so a command that needs no extension never fails on
+    /// the `[extensions]` selection.
+    pub(crate) extensions: OnceLock<Extensions>,
+}
+
+impl RuntimeInner {
+    /// The activated extensions, assembled once from the config.
+    pub(crate) fn extensions(&self) -> Result<Extensions, RuntimeError> {
+        if let Some(built) = self.extensions.get() {
+            return Ok(Arc::clone(built));
+        }
+        let built: Extensions = config::build_extensions(&self.cfg)?.into();
+        Ok(Arc::clone(self.extensions.get_or_init(|| built)))
+    }
+
+    /// A router onto `database` with this runtime's connection settings. It
+    /// connects on first use.
+    pub(crate) fn router(&self, database: &str) -> TypeDbRouter {
+        TypeDbRouter::new(DbConfig {
+            address: self.address.clone(),
+            database: database.to_string(),
+            username: self.conn.username.clone(),
+            password: self.conn.password.clone(),
+            tls: self.conn.tls.clone(),
+        })
+    }
+
+    /// Marks an unreachable server as one `gecko up` starts when the run mode is
+    /// orchestrated.
+    pub(crate) fn with_mode(&self, err: RuntimeError) -> RuntimeError {
+        err.with_typedb_mode(self.cfg.typedb.mode)
+    }
+}
+
+/// A handle onto one GECKO configuration and TypeDB server. Cloning it is cheap.
+/// Construction does no I/O, opens no connection and assembles no extension.
+#[derive(Clone)]
+pub struct GeckoRuntime {
+    pub(crate) inner: Arc<RuntimeInner>,
+    pub(crate) observer: Arc<dyn Observer>,
+}
+
+impl GeckoRuntime {
+    /// A runtime over `cfg` reaching the server through `conn`, reporting to a
+    /// [`NoopObserver`].
+    pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
+        let address = conn
+            .address
+            .clone()
+            .unwrap_or_else(|| cfg.typedb.endpoint.clone());
+        GeckoRuntime {
+            inner: Arc::new(RuntimeInner {
+                cfg,
+                conn,
+                address,
+                extensions: OnceLock::new(),
+            }),
+            observer: Arc::new(NoopObserver),
+        }
+    }
+
+    /// This runtime reporting to `observer` instead.
+    pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
+        GeckoRuntime {
+            inner: Arc::clone(&self.inner),
+            observer,
+        }
+    }
+
+    /// The configuration the runtime was built with.
+    pub fn config(&self) -> &GeckoConfig {
+        &self.inner.cfg
+    }
+
+    /// The TypeDB server address in use.
+    pub fn effective_address(&self) -> &str {
+        &self.inner.address
+    }
+
+    /// A handle onto the database `name`, reporting to this runtime's observer.
+    pub fn database(&self, name: impl Into<String>) -> Database {
+        Database {
+            inner: Arc::clone(&self.inner),
+            name: name.into(),
+            observer: Arc::clone(&self.observer),
+        }
+    }
+}
+
+/// A handle onto one database of a [`GeckoRuntime`]. Cloning it is cheap.
+#[derive(Clone)]
+pub struct Database {
+    pub(crate) inner: Arc<RuntimeInner>,
+    pub(crate) name: String,
+    pub(crate) observer: Arc<dyn Observer>,
+}
+
+impl Database {
+    /// The database name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// This handle reporting to `observer` instead.
+    pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
+        Database {
+            inner: Arc::clone(&self.inner),
+            name: self.name.clone(),
+            observer,
+        }
+    }
+}
 
 /// How to reach a TypeDB server.
 #[derive(Clone)]
@@ -42,8 +174,69 @@ impl fmt::Debug for ConnectionOpts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::config::ExtSel;
+
+    /// A runtime over `cfg` that connects to `address`.
+    pub(crate) fn runtime_at(address: &str, cfg: GeckoConfig) -> GeckoRuntime {
+        GeckoRuntime::new(
+            cfg,
+            ConnectionOpts {
+                address: Some(address.to_string()),
+                username: "admin".into(),
+                password: "password".into(),
+                tls: TlsMode::Disabled,
+            },
+        )
+    }
+
+    #[test]
+    fn lazy_extensions_not_built_at_new_and_cached_in_once_cell() {
+        let bad = GeckoConfig {
+            extensions: ExtSel {
+                enabled: vec!["no-such-extension".into()],
+            },
+            ..GeckoConfig::default()
+        };
+        // Construction assembles nothing, so a bad selection is no error yet.
+        let rt = runtime_at("127.0.0.1:1", bad);
+        let err = rt
+            .inner
+            .extensions()
+            .err()
+            .expect("an unknown extension is refused");
+        assert!(
+            matches!(err, RuntimeError::Config { field: Some(ref f), .. } if f == "extensions.enabled"),
+            "{err}"
+        );
+
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        assert!(rt.inner.extensions.get().is_none(), "nothing built at new");
+        let first = rt.inner.extensions().unwrap();
+        let again = rt.inner.extensions().unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let db = rt.database("d");
+        assert!(Arc::ptr_eq(&first, &db.inner.extensions().unwrap()));
+        assert_eq!(first[0].name(), "mem-gecko");
+    }
+
+    #[test]
+    fn effective_address_prefers_the_connection_over_the_config() {
+        let rt = runtime_at("db.example:1729", GeckoConfig::default());
+        assert_eq!(rt.effective_address(), "db.example:1729");
+        let rt = GeckoRuntime::new(
+            GeckoConfig::default(),
+            ConnectionOpts {
+                address: None,
+                username: "admin".into(),
+                password: "password".into(),
+                tls: TlsMode::Disabled,
+            },
+        );
+        assert_eq!(rt.effective_address(), "localhost:1729");
+        assert_eq!(rt.database("x").name(), "x");
+    }
 
     #[test]
     fn connection_opts_debug_redacts_password() {

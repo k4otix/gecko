@@ -85,14 +85,17 @@ pub enum RuntimeError {
         message: String,
     },
 
-    /// The target database does not exist.
-    #[error("database '{database}' does not exist")]
-    DatabaseNotFound { database: String },
+    /// The target database does not exist. `message` says what the operation
+    /// needed it for.
+    #[error("{message}")]
+    DatabaseNotFound { database: String, message: String },
 
-    /// The target database is the reserved `gecko` database.
-    #[error("{source}")]
+    /// The target database is the reserved `gecko` database. `context` is the
+    /// operation that was refused.
+    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
     ReservedDatabase {
         database: String,
+        context: Option<String>,
         #[source]
         source: DbError,
     },
@@ -116,38 +119,43 @@ pub enum RuntimeError {
         source: DbError,
     },
 
-    /// A sync changed the belief tier and was refused.
-    #[error("{source}")]
+    /// A sync changed the belief tier and was refused. `context` is the operation
+    /// that was refused.
+    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
     BeliefTierWrite {
         changes: Vec<BeliefTierChange>,
+        context: Option<String>,
         #[source]
         source: DbError,
     },
 
     /// A sync changed the type of concepts a belief edge references. `ids` holds
     /// (concept id, stored type, new type).
-    #[error("{source}")]
+    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
     TypeChangeReferenced {
         ids: Vec<(String, String, String)>,
+        context: Option<String>,
         #[source]
         source: DbError,
     },
 
     /// A sync changed the type of concepts another bundle also contains. `ids` holds
     /// (concept id, stored type, new type).
-    #[error("{source}")]
+    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
     TypeChangeShared {
         ids: Vec<(String, String, String)>,
+        context: Option<String>,
         #[source]
         source: DbError,
     },
 
     /// A concept's `timeout-ms` is outside `1..=max`.
-    #[error("{source}")]
+    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
     InvalidTimeout {
         concept_id: String,
         value: u64,
         max: u64,
+        context: Option<String>,
         #[source]
         source: DbError,
     },
@@ -328,8 +336,7 @@ impl RuntimeError {
 
     /// Classifies a database error by its variant. `context` names the failing
     /// operation and prefixes the message; `address` is the server the router was
-    /// connecting to. The refused-sync variants carry a complete message of their
-    /// own and ignore `context`.
+    /// connecting to.
     pub fn from_db(err: DbError, address: &str, context: Option<&str>) -> Self {
         let message = |e: &DbError| prefixed(context, &e.to_string());
         match err {
@@ -350,6 +357,7 @@ impl RuntimeError {
             },
             DbError::ReservedDatabase { ref name } => RuntimeError::ReservedDatabase {
                 database: name.clone(),
+                context: context.map(str::to_string),
                 source: err,
             },
             DbError::Admin(_) | DbError::Transaction(_) => RuntimeError::Storage {
@@ -375,14 +383,17 @@ impl RuntimeError {
             },
             DbError::BeliefTierWrite { ref changes } => RuntimeError::BeliefTierWrite {
                 changes: changes.clone(),
+                context: context.map(str::to_string),
                 source: err,
             },
             DbError::TypeChangeReferenced { ref ids } => RuntimeError::TypeChangeReferenced {
                 ids: ids.clone(),
+                context: context.map(str::to_string),
                 source: err,
             },
             DbError::TypeChangeShared { ref ids } => RuntimeError::TypeChangeShared {
                 ids: ids.clone(),
+                context: context.map(str::to_string),
                 source: err,
             },
             DbError::InvalidTimeout {
@@ -392,7 +403,175 @@ impl RuntimeError {
                 concept_id: concept_id.clone(),
                 value,
                 max: gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS,
+                context: context.map(str::to_string),
                 source: err,
+            },
+        }
+    }
+
+    /// A missing-database error whose `message` says what the operation needed the
+    /// database for.
+    pub fn database_not_found(database: &str, message: impl Into<String>) -> Self {
+        RuntimeError::DatabaseNotFound {
+            database: database.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// Prefixes the message with the `outer` operation that failed, keeping the
+    /// variant and its data. [`RuntimeError::ConceptRetired`] is returned unchanged:
+    /// its message is complete on its own.
+    pub fn context(self, outer: &str) -> Self {
+        let wrap = |message: String| format!("{outer}: {message}");
+        let nest = |context: Option<String>| {
+            Some(match context {
+                Some(inner) => format!("{outer}: {inner}"),
+                None => outer.to_string(),
+            })
+        };
+        use RuntimeError as E;
+        match self {
+            E::InvalidInput { field, message } => E::InvalidInput {
+                field,
+                message: wrap(message),
+            },
+            E::Config {
+                field,
+                message,
+                source,
+            } => E::Config {
+                field,
+                message: wrap(message),
+                source,
+            },
+            E::NotFound {
+                resource,
+                id,
+                message,
+            } => E::NotFound {
+                resource,
+                id,
+                message: wrap(message),
+            },
+            E::DatabaseNotFound { database, message } => E::DatabaseNotFound {
+                database,
+                message: wrap(message),
+            },
+            E::ReservedDatabase {
+                database,
+                context,
+                source,
+            } => E::ReservedDatabase {
+                database,
+                context: nest(context),
+                source,
+            },
+            retired @ E::ConceptRetired { .. } => retired,
+            E::NotExecutable {
+                concept_id,
+                message,
+            } => E::NotExecutable {
+                concept_id,
+                message: wrap(message),
+            },
+            E::ConceptIdCollision {
+                bundle,
+                ids,
+                message,
+                source,
+            } => E::ConceptIdCollision {
+                bundle,
+                ids,
+                message: wrap(message),
+                source,
+            },
+            E::BeliefTierWrite {
+                changes,
+                context,
+                source,
+            } => E::BeliefTierWrite {
+                changes,
+                context: nest(context),
+                source,
+            },
+            E::TypeChangeReferenced {
+                ids,
+                context,
+                source,
+            } => E::TypeChangeReferenced {
+                ids,
+                context: nest(context),
+                source,
+            },
+            E::TypeChangeShared {
+                ids,
+                context,
+                source,
+            } => E::TypeChangeShared {
+                ids,
+                context: nest(context),
+                source,
+            },
+            E::InvalidTimeout {
+                concept_id,
+                value,
+                max,
+                context,
+                source,
+            } => E::InvalidTimeout {
+                concept_id,
+                value,
+                max,
+                context: nest(context),
+                source,
+            },
+            E::Schema { message, source } => E::Schema {
+                message: wrap(message),
+                source,
+            },
+            E::TypeDbUnreachable {
+                address,
+                orchestrated_hint,
+                context,
+                source,
+            } => E::TypeDbUnreachable {
+                address,
+                orchestrated_hint,
+                context: nest(context),
+                source,
+            },
+            E::TypeDbAuthFailed {
+                address,
+                context,
+                source,
+            } => E::TypeDbAuthFailed {
+                address,
+                context: nest(context),
+                source,
+            },
+            E::TypeDbConnectionConfig { message, source } => E::TypeDbConnectionConfig {
+                message: wrap(message),
+                source,
+            },
+            E::Orchestrator { message, source } => E::Orchestrator {
+                message: wrap(message),
+                source,
+            },
+            E::Query { message, source } => E::Query {
+                message: wrap(message),
+                source,
+            },
+            E::Storage { message, source } => E::Storage {
+                message: wrap(message),
+                source,
+            },
+            E::Io { message, source } => E::Io {
+                message: wrap(message),
+                source,
+            },
+            E::Internal { message, source } => E::Internal {
+                message: wrap(message),
+                source,
             },
         }
     }
@@ -428,7 +607,7 @@ impl RuntimeError {
                 None,
                 Some(json!({ "resource": resource, "id": id })),
             ),
-            RuntimeError::DatabaseNotFound { database } => (
+            RuntimeError::DatabaseNotFound { database, .. } => (
                 ErrorCode::DatabaseNotFound,
                 Some("database".to_string()),
                 Some(json!({ "database": database })),
@@ -594,9 +773,7 @@ mod tests {
                 Some(json!({ "resource": "concept", "id": "p/x" })),
             ),
             (
-                RuntimeError::DatabaseNotFound {
-                    database: "d".into(),
-                },
+                RuntimeError::database_not_found("d", "database d does not exist"),
                 ErrorCode::DatabaseNotFound,
                 Some("database"),
                 Some(json!({ "database": "d" })),
@@ -790,10 +967,7 @@ mod tests {
     fn error_codes_serialize_as_screaming_snake_case() {
         let json = serde_json::to_string(&ErrorCode::TypedbConnectionConfig).unwrap();
         assert_eq!(json, "\"TYPEDB_CONNECTION_CONFIG\"");
-        let env = RuntimeError::DatabaseNotFound {
-            database: "d".into(),
-        }
-        .to_envelope();
+        let env = RuntimeError::database_not_found("d", "database d does not exist").to_envelope();
         let value = serde_json::to_value(&env).unwrap();
         assert!(value.get("field").is_some());
         let bare = serde_json::to_value(RuntimeError::io_message("x").to_envelope()).unwrap();
@@ -863,6 +1037,81 @@ mod tests {
             },
         };
         assert_eq!(collision.to_string(), guidance);
+    }
+
+    /// An outer operation prefixes every kind of message, the refused-sync variants
+    /// included, and keeps the variant and its structured data.
+    #[test]
+    fn context_prefixes_the_message_and_keeps_the_variant() {
+        let outer = "Failed to sync bundle";
+        let refused = [
+            DbError::BeliefTierWrite { changes: vec![] },
+            DbError::TypeChangeShared {
+                ids: vec![("c/1".into(), "a".into(), "b".into())],
+            },
+            DbError::ReservedDatabase {
+                name: "gecko".into(),
+            },
+            DbError::Unreachable("refused".into()),
+            DbError::Query("boom".into()),
+        ];
+        for db_err in refused {
+            let plain = db_err.to_string();
+            let err = RuntimeError::from_db(db_err, "localhost:1729", None).context(outer);
+            assert_eq!(err.to_string(), format!("{outer}: {plain}"));
+            let twice = err.context("outermost");
+            assert_eq!(twice.to_string(), format!("outermost: {outer}: {plain}"));
+        }
+
+        let err = RuntimeError::from_db(
+            DbError::BeliefTierWrite { changes: vec![] },
+            "localhost:1729",
+            Some("inner"),
+        )
+        .context(outer);
+        assert!(matches!(err, RuntimeError::BeliefTierWrite { .. }));
+        assert!(
+            err.to_string()
+                .starts_with("Failed to sync bundle: inner: ")
+        );
+
+        let hinted = RuntimeError::from_db(
+            DbError::Unreachable("refused".into()),
+            "localhost:1729",
+            Some("Failed to apply core schema"),
+        )
+        .context("Failed to ensure database schema")
+        .with_typedb_mode(TypedbMode::Orchestrated);
+        assert!(
+            hinted.to_string().ends_with(
+                "(or set `[typedb] mode` to external/compose): Failed to ensure database \
+                 schema: Failed to apply core schema: TypeDB connection error: refused"
+            ),
+            "{hinted}"
+        );
+
+        let missing = RuntimeError::database_not_found("d", "database d does not exist");
+        assert_eq!(
+            missing.context("ctx").to_string(),
+            "ctx: database d does not exist"
+        );
+    }
+
+    /// Regression test: a missing database reads as the message the caller gave.
+    #[test]
+    fn database_not_found_displays_its_message() {
+        let err = RuntimeError::database_not_found(
+            "attack",
+            "database attack does not exist; sync the ATT&CK bundle into it first",
+        );
+        assert_eq!(
+            err.to_string(),
+            "database attack does not exist; sync the ATT&CK bundle into it first"
+        );
+        let env = err.to_envelope();
+        assert_eq!(env.code, ErrorCode::DatabaseNotFound);
+        assert_eq!(env.field.as_deref(), Some("database"));
+        assert_eq!(env.details, Some(json!({ "database": "attack" })));
     }
 
     /// Regression test: a database error classified with an operation context keeps

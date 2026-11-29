@@ -1,0 +1,570 @@
+//! Syncing bundles into a database: OKF bundles and, with the cyber extension,
+//! STIX bundles and sensor files.
+
+use std::path::Path;
+
+use gecko_engine::okf::parser::parse_bundle;
+use gecko_engine::syncer::bundle::SyncResult;
+use serde::{Deserialize, Serialize};
+
+use crate::Database;
+use crate::error::RuntimeError;
+use crate::observer::{BundleKind, RuntimeEvent};
+use crate::ops::lifecycle::parse_error;
+use crate::ops::{blocking, sync_manifest};
+
+/// The bundle name a STIX import gets when none is given.
+pub const STIX_DEFAULT_BUNDLE_NAME: &str = "stix-sync";
+
+/// The result of syncing an OKF bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOkfOutcome {
+    pub database: String,
+    pub bundle_name: String,
+    pub concepts_found: usize,
+    /// What the parser skipped or could not read.
+    pub warnings: Vec<String>,
+    pub result: SyncResult,
+}
+
+/// The result of syncing a STIX bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStixOutcome {
+    pub database: String,
+    pub bundle_name: String,
+    pub concepts_found: usize,
+    pub typed_relations: usize,
+    pub analytic_requirements: usize,
+    pub result: SyncResult,
+}
+
+/// The result of syncing a sensor file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSensorsOutcome {
+    pub database: String,
+    pub bundle_name: String,
+    pub sensors_found: usize,
+    pub result: SyncResult,
+    /// What the file declares that ATT&CK does not use.
+    pub notices: Vec<String>,
+}
+
+/// Classifies a failure to read an input file: a file that does not exist is
+/// [`RuntimeError::NotFound`], any other failure [`RuntimeError::Io`].
+#[cfg(feature = "cyber")]
+fn read_error(context: &str, path: &Path, err: std::io::Error) -> RuntimeError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        RuntimeError::NotFound {
+            resource: "file".to_string(),
+            id: path.display().to_string(),
+            message: format!("{context}: {err}"),
+        }
+    } else {
+        RuntimeError::io(context, err)
+    }
+}
+
+/// Replaces a concept-ID collision from a STIX import with STIX guidance: imports
+/// that ship the same STIX objects, such as two ATT&CK domains, each need their own
+/// database. Any other error passes through unchanged.
+#[cfg(feature = "cyber")]
+pub fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
+    match err {
+        RuntimeError::ConceptIdCollision {
+            bundle,
+            ids,
+            source,
+            ..
+        } => {
+            let message = format!(
+                "STIX bundle `{bundle}` ships {} object(s) this database already holds in another \
+                 import: {}. STIX imports that ship the same objects, such as two ATT&CK domains \
+                 (Enterprise, Mobile, ICS), cannot share a database: import this bundle into its \
+                 own database with `--database <name>`. Importing it under the bundle name that \
+                 holds them would replace that import, not add to it. Nothing was committed.",
+                ids.len(),
+                gecko_engine::db::router::collision_list(&ids)
+            );
+            RuntimeError::ConceptIdCollision {
+                bundle,
+                ids,
+                message,
+                source,
+            }
+        }
+        other => other,
+    }
+}
+
+impl Database {
+    /// Parses the OKF bundle at `bundle_path` and syncs it, ensuring the schema
+    /// first. The parser's warnings are reported before anything touches the
+    /// database, so they reach the observer even when the sync then fails.
+    pub async fn sync_okf(&self, bundle_path: &Path) -> Result<SyncOkfOutcome, RuntimeError> {
+        let extensions = self.inner.extensions()?;
+        self.observer.event(RuntimeEvent::ParsingBundle {
+            kind: BundleKind::Okf,
+            path: bundle_path.to_path_buf(),
+        });
+        let manifest = {
+            let root = bundle_path.to_path_buf();
+            blocking("bundle parse", move || parse_bundle(&root)).await?
+        }
+        .map_err(|e| parse_error("Failed to parse OKF bundle", bundle_path, e))?;
+        self.observer.event(RuntimeEvent::BundleConceptsFound {
+            kind: BundleKind::Okf,
+            count: manifest.concepts.len(),
+            bundle_name: manifest.bundle_name.clone(),
+            database: self.name.clone(),
+        });
+        for warning in &manifest.warnings {
+            self.observer.event(RuntimeEvent::BundleWarning {
+                message: warning.clone(),
+            });
+        }
+
+        let mut db = self.inner.router(&self.name);
+        let result = sync_manifest(&mut db, &extensions, &manifest, &[])
+            .await
+            .map_err(|e| self.inner.with_mode(e))?;
+        self.observer.event(RuntimeEvent::SyncCompleted {
+            result: result.clone(),
+        });
+        Ok(SyncOkfOutcome {
+            database: self.name.clone(),
+            bundle_name: manifest.bundle_name,
+            concepts_found: manifest.concepts.len(),
+            warnings: manifest.warnings,
+            result,
+        })
+    }
+
+    /// Converts the STIX 2.1 bundle at `bundle_path` and syncs it with its typed
+    /// relations and analytic requirements. `bundle_name` replaces
+    /// [`STIX_DEFAULT_BUNDLE_NAME`]; the file's canonical path is the recorded
+    /// bundle path.
+    #[cfg(feature = "cyber")]
+    pub async fn sync_stix(
+        &self,
+        bundle_path: &Path,
+        bundle_name: Option<&str>,
+    ) -> Result<SyncStixOutcome, RuntimeError> {
+        let extensions = self.inner.extensions()?;
+        self.observer.event(RuntimeEvent::ParsingBundle {
+            kind: BundleKind::Stix,
+            path: bundle_path.to_path_buf(),
+        });
+        let bundle_json = tokio::fs::read_to_string(bundle_path)
+            .await
+            .map_err(|e| read_error("Failed to read STIX JSON", bundle_path, e))?;
+        let (mut manifest, rels) = blocking("STIX conversion", move || {
+            cyber_gecko::stix::to_okf(&bundle_json)
+        })
+        .await?
+        .map_err(|e| RuntimeError::InvalidInput {
+            field: "bundle_path".to_string(),
+            message: format!("STIX parse error: {e}"),
+        })?;
+        if let Some(name) = bundle_name {
+            if name.trim().is_empty() {
+                return Err(RuntimeError::InvalidInput {
+                    field: "bundle_name".to_string(),
+                    message: "--bundle-name must not be empty".to_string(),
+                });
+            }
+            manifest.bundle_name = name.to_string();
+        }
+        manifest.bundle_path = tokio::fs::canonicalize(bundle_path)
+            .await
+            .map_err(|e| RuntimeError::io("Failed to resolve STIX file path", e))?
+            .to_string_lossy()
+            .into_owned();
+
+        self.observer.event(RuntimeEvent::BundleConceptsFound {
+            kind: BundleKind::Stix,
+            count: manifest.concepts.len(),
+            bundle_name: manifest.bundle_name.clone(),
+            database: self.name.clone(),
+        });
+        let writes = cyber_gecko::stix::cyber_post_sync(&rels);
+        self.observer.event(RuntimeEvent::StixLinking {
+            typed: rels.typed.len(),
+            requirements: rels.requirements.len(),
+        });
+
+        let mut db = self.inner.router(&self.name);
+        let result = sync_manifest(&mut db, &extensions, &manifest, &writes)
+            .await
+            .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
+        self.observer.event(RuntimeEvent::SyncCompleted {
+            result: result.clone(),
+        });
+        Ok(SyncStixOutcome {
+            database: self.name.clone(),
+            bundle_name: manifest.bundle_name,
+            concepts_found: manifest.concepts.len(),
+            typed_relations: rels.typed.len(),
+            analytic_requirements: rels.requirements.len(),
+            result,
+        })
+    }
+
+    /// Syncs a sensor file into this database, which must already hold the ATT&CK
+    /// bundle. Refuses a missing database, a database without ATT&CK detection
+    /// data, a bundle name that holds other records, and a file the graph does not
+    /// resolve; after the sync, reports what the file declares that ATT&CK does
+    /// not use. `bundle_name` defaults to `sensors`. One connection serves every
+    /// step.
+    #[cfg(feature = "cyber")]
+    pub async fn sync_sensors(
+        &self,
+        file: &Path,
+        bundle_name: Option<&str>,
+    ) -> Result<SyncSensorsOutcome, RuntimeError> {
+        use cyber_gecko::sensors;
+        use gecko_engine::db::RouterGraphStore;
+        use gecko_extension_api::GraphReader;
+        use std::sync::Arc;
+
+        let extensions = self.inner.extensions()?;
+        let bundle_name = bundle_name.unwrap_or(sensors::DEFAULT_BUNDLE_NAME);
+        if !sensors::is_valid_name(bundle_name) {
+            return Err(RuntimeError::InvalidInput {
+                field: "bundle_name".to_string(),
+                message: format!(
+                    "--bundle-name '{bundle_name}' is not of the form [A-Za-z0-9._-]+"
+                ),
+            });
+        }
+
+        let (inner, database) = (&self.inner, &self.name);
+        let db_err = |e, context: Option<&str>| {
+            inner.with_mode(RuntimeError::from_db(e, &inner.address, context))
+        };
+        let mut db = inner.router(database);
+        let exists = db
+            .list_databases()
+            .await
+            .map_err(|e| db_err(e, Some("Failed to list databases")))?
+            .contains(database);
+        if !exists {
+            return Err(RuntimeError::database_not_found(
+                database,
+                format!("database {database} does not exist; sync the ATT&CK bundle into it first"),
+            ));
+        }
+
+        self.observer.event(RuntimeEvent::ParsingBundle {
+            kind: BundleKind::Sensors,
+            path: file.to_path_buf(),
+        });
+        let yaml = tokio::fs::read_to_string(file)
+            .await
+            .map_err(|e| read_error("Failed to read sensor file", file, e))?;
+        let parsed = sensors::parse(&yaml).map_err(|e| RuntimeError::InvalidInput {
+            field: "file".to_string(),
+            message: format!("sensor file error: {e}"),
+        })?;
+
+        let graph: Arc<dyn GraphReader> = Arc::new(RouterGraphStore::from_handle(
+            db.graph_handle().await.map_err(|e| db_err(e, None))?,
+        ));
+        sensors::check_attack(&graph)
+            .await
+            .map_err(|e| RuntimeError::InvalidInput {
+                field: "database".to_string(),
+                message: format!("database {database} rejected: {e}"),
+            })?;
+        sensors::check_bundle_name(&graph, bundle_name)
+            .await
+            .map_err(|e| RuntimeError::InvalidInput {
+                field: "bundle_name".to_string(),
+                message: format!("--bundle-name rejected: {e}"),
+            })?;
+
+        crate::ops::apply_all_schemas(&mut db, &extensions, None)
+            .await
+            .map_err(|e| inner.with_mode(e.context("Failed to ensure database schema")))?;
+
+        sensors::check_against_graph(&graph, &parsed)
+            .await
+            .map_err(|e| RuntimeError::InvalidInput {
+                field: "file".to_string(),
+                message: format!("sensor file rejected: {e}"),
+            })?;
+
+        let mut manifest = sensors::to_okf(&parsed, bundle_name);
+        manifest.bundle_path = tokio::fs::canonicalize(file)
+            .await
+            .map_err(|e| RuntimeError::io("Failed to resolve sensor file path", e))?
+            .to_string_lossy()
+            .into_owned();
+        self.observer.event(RuntimeEvent::BundleConceptsFound {
+            kind: BundleKind::Sensors,
+            count: parsed.sensors.len(),
+            bundle_name: manifest.bundle_name.clone(),
+            database: database.clone(),
+        });
+        let result = sync_manifest(&mut db, &extensions, &manifest, &[])
+            .await
+            .map_err(|e| inner.with_mode(e))?;
+        self.observer.event(RuntimeEvent::SyncCompleted {
+            result: result.clone(),
+        });
+
+        let notices =
+            sensors::notices(&graph, &parsed)
+                .await
+                .map_err(|e| RuntimeError::Storage {
+                    message: format!("reading the post-sync notices: {e}"),
+                    source: None,
+                })?;
+        for notice in &notices {
+            self.observer.event(RuntimeEvent::SensorNotice {
+                message: notice.clone(),
+            });
+        }
+        Ok(SyncSensorsOutcome {
+            database: database.clone(),
+            bundle_name: manifest.bundle_name,
+            sensors_found: parsed.sensors.len(),
+            result,
+            notices,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GeckoConfig;
+    use crate::observer::RecordingObserver;
+    use crate::ops::lifecycle::tests::assert_shape;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// A bundle whose root index has frontmatter that is not a mapping: the parser
+    /// warns about it and still parses the one concept.
+    fn bundle_with_a_warning() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bundle.json"), r#"{"name":"warned"}"#).unwrap();
+        std::fs::write(dir.path().join("index.md"), "---\n- a\n---\n# Root\n").unwrap();
+        std::fs::write(
+            dir.path().join("page.md"),
+            "---\ntype: note\ntitle: Page\n---\n# Page\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn observer_receives_pre_sync_warnings_before_error() {
+        let bundle = bundle_with_a_warning();
+        let recording = Arc::new(RecordingObserver::default());
+        let rt = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
+            .with_observer(recording.clone());
+
+        let err = rt
+            .database("warned")
+            .sync_okf(bundle.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+
+        let events = recording.events();
+        assert!(
+            matches!(
+                &events[0],
+                RuntimeEvent::ParsingBundle { kind: BundleKind::Okf, path } if path == bundle.path()
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                &events[1],
+                RuntimeEvent::BundleConceptsFound {
+                    kind: BundleKind::Okf,
+                    bundle_name,
+                    database,
+                    ..
+                } if bundle_name == "warned" && database == "warned"
+            ),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[2], RuntimeEvent::BundleWarning { message } if message.contains("not a mapping")),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::SyncCompleted { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_okf_reports_a_missing_bundle_after_announcing_the_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        let recording = Arc::new(RecordingObserver::default());
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
+            .database("d")
+            .with_observer(recording.clone());
+        let err = db.sync_okf(&missing).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::NotFound { .. }), "{err}");
+        assert!(
+            err.to_string().starts_with("Failed to parse OKF bundle: "),
+            "{err}"
+        );
+        assert_eq!(recording.events().len(), 1);
+    }
+
+    #[test]
+    fn sync_dtos_serde_roundtrip_and_shape_snapshots() {
+        let result = SyncResult {
+            concepts_inserted: 1,
+            ..SyncResult::default()
+        };
+        let result_json = serde_json::to_value(&result).unwrap();
+        assert_eq!(result_json["concepts_inserted"], json!(1));
+        assert_shape(
+            &SyncOkfOutcome {
+                database: "d".into(),
+                bundle_name: "b".into(),
+                concepts_found: 3,
+                warnings: vec!["w".into()],
+                result: result.clone(),
+            },
+            json!({
+                "database": "d",
+                "bundle_name": "b",
+                "concepts_found": 3,
+                "warnings": ["w"],
+                "result": result_json,
+            }),
+        );
+        assert_shape(
+            &SyncStixOutcome {
+                database: "d".into(),
+                bundle_name: "stix-sync".into(),
+                concepts_found: 3,
+                typed_relations: 4,
+                analytic_requirements: 5,
+                result: result.clone(),
+            },
+            json!({
+                "database": "d",
+                "bundle_name": "stix-sync",
+                "concepts_found": 3,
+                "typed_relations": 4,
+                "analytic_requirements": 5,
+                "result": result_json,
+            }),
+        );
+        assert_shape(
+            &SyncSensorsOutcome {
+                database: "d".into(),
+                bundle_name: "sensors".into(),
+                sensors_found: 2,
+                result,
+                notices: vec!["n".into()],
+            },
+            json!({
+                "database": "d",
+                "bundle_name": "sensors",
+                "sensors_found": 2,
+                "result": result_json,
+                "notices": ["n"],
+            }),
+        );
+    }
+
+    #[cfg(feature = "cyber")]
+    mod cyber {
+        use super::*;
+        use gecko_engine::db::router::DbError;
+
+        /// Regression test: an error that is not a collision passes through unchanged.
+        #[test]
+        fn stix_collision_guidance_passes_other_errors_through() {
+            let err = RuntimeError::from_db(
+                DbError::Query("boom".into()),
+                "localhost:1729",
+                Some("Failed to sync bundle"),
+            );
+            let out = stix_collision_guidance(err);
+            assert!(matches!(out, RuntimeError::Query { .. }));
+            assert_eq!(
+                out.to_string(),
+                "Failed to sync bundle: TypeDB query error: boom"
+            );
+        }
+
+        /// Regression test: a collision reads as the STIX guidance alone, keeping
+        /// its structured ids.
+        #[test]
+        fn stix_collision_guidance_replaces_a_collision_message() {
+            let err = RuntimeError::from_db(
+                DbError::ConceptIdCollision {
+                    bundle: "attack-mobile".into(),
+                    ids: vec![("attack-pattern--1".into(), Some("stix-sync".into()))],
+                },
+                "localhost:1729",
+                Some("Failed to sync bundle"),
+            );
+            let out = stix_collision_guidance(err);
+            let text = out.to_string();
+            assert!(
+                text.starts_with("STIX bundle `attack-mobile` ships 1 object(s)"),
+                "{text}"
+            );
+            assert!(text.contains("`attack-pattern--1` (bundle `stix-sync`)"));
+            assert!(text.ends_with("Nothing was committed."), "{text}");
+            match out {
+                RuntimeError::ConceptIdCollision { bundle, ids, .. } => {
+                    assert_eq!(bundle, "attack-mobile");
+                    assert_eq!(ids.len(), 1);
+                }
+                other => panic!("expected a collision, got {other}"),
+            }
+        }
+
+        /// The default STIX bundle name is the name the converter gives a bundle.
+        #[test]
+        fn the_default_stix_bundle_name_matches_the_converter() {
+            let (manifest, _) = cyber_gecko::stix::to_okf(r#"{"type":"bundle","objects":[]}"#)
+                .expect("an empty STIX bundle converts");
+            assert_eq!(manifest.bundle_name, STIX_DEFAULT_BUNDLE_NAME);
+        }
+
+        #[tokio::test]
+        async fn sync_stix_refuses_an_empty_bundle_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("attack.json");
+            std::fs::write(&file, r#"{"type":"bundle","objects":[]}"#).unwrap();
+            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let err = db.sync_stix(&file, Some("  ")).await.unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "bundle_name"),
+                "{err}"
+            );
+            assert_eq!(err.to_string(), "--bundle-name must not be empty");
+        }
+
+        #[tokio::test]
+        async fn sync_sensors_refuses_a_malformed_bundle_name_before_connecting() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("sensors.yaml");
+            let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+            let err = db.sync_sensors(&file, Some("a b")).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "--bundle-name 'a b' is not of the form [A-Za-z0-9._-]+"
+            );
+        }
+    }
+}
