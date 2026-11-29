@@ -21,7 +21,7 @@ cyber = ["gecko-runtime/cyber", "dep:cyber-gecko"]
 # release ship a working embedder. `--no-default-features` drops BOTH `cyber` and
 # `real-embedder` → the candle-free, stub-only fast build. The `gecko model fetch`
 # subcommand is compiled REGARDLESS of this feature.
-real-embedder = ["gecko-runtime/real-embedder", "gecko-semantic-index/real-embedder"]
+real-embedder = ["gecko-runtime/real-embedder"]
 # Forwards to gecko-semantic-index's `integration-model` (implies `real-embedder`).
 # NON-default; the ONLY flag that compiles the Tier-3 real-model tests. Defined here
 # too so `cargo test --features integration-model` resolves at the workspace root
@@ -30,8 +30,6 @@ integration-model = ["gecko-semantic-index/integration-model", "real-embedder"]
 
 [dependencies]
 gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate"] }
-gecko-engine = { path = "../core/gecko-engine" }
-gecko-semantic-index = { path = "../core/gecko-semantic-index" }  # A5 accelerator (rip-out surface)
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
 tokio = { workspace = true }
@@ -43,6 +41,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+gecko-engine = { path = "../core/gecko-engine" }
+gecko-semantic-index = { path = "../core/gecko-semantic-index" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
 mem-gecko = { path = "../core/mem-gecko" }
 serde_yaml.workspace = true
