@@ -261,8 +261,9 @@ fn references(line: &str) -> Vec<&str> {
             i = close.unwrap_or(after);
             continue;
         }
-        if line[i..].starts_with("[^")
-            && let Some(end) = line[i + 2..].find(']')
+        // `[`, `^` and `]` are ASCII, so these byte offsets are char boundaries.
+        if bytes[i..].starts_with(b"[^")
+            && let Some(end) = bytes[i + 2..].iter().position(|&b| b == b']')
         {
             let label = &line[i + 2..i + 2 + end];
             if is_label(label) {
@@ -558,6 +559,12 @@ And [Config](config.md#section)."#;
     fn footnote_labels_are_read_in_order_once() {
         let body = "One.[^b] Two.[^a] Again.[^b]\n\n[^a]: First.\n[^b]: Second.\n";
         assert_eq!(footnote_labels(body), ["b", "a"]);
+    }
+
+    #[test]
+    fn non_ascii_text_is_scanned_without_panicking() {
+        let body = "Caf\u{e9}\u{2026} `\u{e9}` [^\u{e9}t\u{e9}] \u{2026}[^a]\n";
+        assert_eq!(footnote_labels(body), ["\u{e9}t\u{e9}", "a"]);
     }
 
     #[test]
