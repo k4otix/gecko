@@ -51,8 +51,15 @@ pub struct StatusOutcome {
 /// Options for a bounded [`Database::query`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryOpts {
-    /// The most rows or documents to return; `None` returns every one.
+    /// The most rows or documents to return; `None` is [`DEFAULT_QUERY_LIMIT`].
     pub limit: Option<usize>,
+}
+
+impl QueryOpts {
+    /// The most rows or documents a buffered query returns under these options.
+    pub fn cap(&self) -> usize {
+        self.limit.unwrap_or(DEFAULT_QUERY_LIMIT)
+    }
 }
 
 impl Default for QueryOpts {
@@ -639,7 +646,7 @@ impl Database {
         })
     }
 
-    /// Runs the read query `tql` and returns its answer, at most `opts.limit` rows
+    /// Runs the read query `tql` and returns its answer, at most `opts.cap()` rows
     /// or documents of it.
     pub async fn query(&self, tql: &str, opts: QueryOpts) -> Result<QueryOutcome, RuntimeError> {
         let OpenQuery { _db, _tx, answer } = self.open_query(tql).await?;
@@ -647,7 +654,7 @@ impl Database {
             let mut rows = Vec::new();
             let summary = drain_limited(
                 answer.into_rows(),
-                opts.limit,
+                Some(opts.cap()),
                 |e| stream_error("error reading query row stream", e),
                 |row| {
                     let mut values = BTreeMap::new();
@@ -664,7 +671,7 @@ impl Database {
             let mut documents = Vec::new();
             let summary = drain_limited(
                 answer.into_documents(),
-                opts.limit,
+                Some(opts.cap()),
                 |e| stream_error("error reading query document stream", e),
                 |doc| {
                     documents.push(document_json(doc)?);
@@ -1222,6 +1229,10 @@ mod tests {
             json!({ "database": "d", "kind": "ok", "truncated": false }),
         );
         assert_eq!(QueryOpts::default().limit, Some(DEFAULT_QUERY_LIMIT));
+        assert_eq!(QueryOpts::default().cap(), DEFAULT_QUERY_LIMIT);
+        // No limit given is the default cap, never an unbounded buffered answer.
+        assert_eq!(QueryOpts { limit: None }.cap(), 1_000);
+        assert_eq!(QueryOpts { limit: Some(5) }.cap(), 5);
         assert_eq!(DEFAULT_QUERY_LIMIT, 1_000);
     }
 
