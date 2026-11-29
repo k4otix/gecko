@@ -271,19 +271,54 @@ fn node_json(node: Node, header: &Arc<ConceptDocumentHeader>) -> Result<Json, Ru
             .map(|child| node_json(child, header))
             .collect::<Result<Vec<Json>, RuntimeError>>()
             .map(Json::Array),
+        // The driver encodes an attribute leaf as its value alone.
         Node::Leaf(Some(Leaf::Concept(
-            Concept::Value(value @ Value::Double(_))
-            | Concept::Attribute(Attribute {
-                value: value @ Value::Double(_),
-                ..
-            }),
-        ))) => Ok(encode_value(&value)),
-        // The driver encodes a single leaf only as the root of a document.
-        leaf @ Node::Leaf(_) => {
-            serde_json::to_value(ConceptDocument::new(Arc::clone(header), Some(leaf)).into_json())
-                .map_err(|e| RuntimeError::internal("failed to serialize a query document", e))
-        }
+            Concept::Value(value) | Concept::Attribute(Attribute { value, .. }),
+        ))) => value_json(value, header),
+        leaf @ Node::Leaf(_) => driver_leaf_json(leaf, header),
     }
+}
+
+/// A value in a fetched document as JSON: a double through [`encode_value`], a
+/// struct field by field, and any other value as the driver encodes it.
+fn value_json(value: Value, header: &Arc<ConceptDocumentHeader>) -> Result<Json, RuntimeError> {
+    match value {
+        Value::Double(_) => Ok(encode_value(&value)),
+        Value::Struct(fields, name) => struct_json(&name, fields.fields(), header),
+        other => driver_leaf_json(
+            Node::Leaf(Some(Leaf::Concept(Concept::Value(other)))),
+            header,
+        ),
+    }
+}
+
+/// A struct value in the driver's shape, `{name: {field: value}}`, an absent
+/// field as `null` and each present one through [`value_json`].
+fn struct_json(
+    name: &str,
+    fields: &HashMap<String, Option<Value>>,
+    header: &Arc<ConceptDocumentHeader>,
+) -> Result<Json, RuntimeError> {
+    let body = fields
+        .iter()
+        .map(|(field, value)| {
+            let json = match value {
+                None => Json::Null,
+                Some(value) => value_json(value.clone(), header)?,
+            };
+            Ok((field.clone(), json))
+        })
+        .collect::<Result<Map<String, Json>, RuntimeError>>()?;
+    Ok(Json::Object(Map::from_iter([(
+        name.to_string(),
+        Json::Object(body),
+    )])))
+}
+
+/// A leaf as the driver encodes it, which it does only for the root of a document.
+fn driver_leaf_json(leaf: Node, header: &Arc<ConceptDocumentHeader>) -> Result<Json, RuntimeError> {
+    serde_json::to_value(ConceptDocument::new(Arc::clone(header), Some(leaf)).into_json())
+        .map_err(|e| RuntimeError::internal("failed to serialize a query document", e))
 }
 
 /// Calls `visit` with each column a row binds, skipping unbound optional columns.
@@ -597,6 +632,47 @@ mod tests {
             .map(|d| (Value::Double(d), encode_value(&Value::Double(d))))
         {
             assert_eq!(document_json(document(value_leaf(value))).unwrap(), row);
+        }
+    }
+
+    /// A struct keeps the driver's `{name: {field: value}}` shape, its non-finite
+    /// doubles encode as in a row, and every other field keeps the driver's own
+    /// encoding of that value. The 3.15 driver cannot build a `Value::Struct`
+    /// (its fields are crate-private and decoding one is unimplemented), so the
+    /// fields are given as the map a struct holds.
+    #[test]
+    fn struct_json_encodes_non_finite_fields_and_keeps_the_driver_shape() {
+        let header = Arc::new(ConceptDocumentHeader {
+            query_type: QueryType::ReadQuery,
+        });
+        let decimal = Value::Decimal(Decimal::from_parts(
+            12,
+            Decimal::FRACTIONAL_PART_DENOMINATOR / 2,
+        ));
+        let fields = HashMap::from([
+            ("nan".to_string(), Some(Value::Double(f64::NAN))),
+            ("inf".to_string(), Some(Value::Double(f64::INFINITY))),
+            ("neg".to_string(), Some(Value::Double(f64::NEG_INFINITY))),
+            ("ratio".to_string(), Some(Value::Double(0.25))),
+            ("dec".to_string(), Some(decimal.clone())),
+            ("n".to_string(), Some(Value::Integer(3))),
+            ("flag".to_string(), Some(Value::Boolean(false))),
+            ("missing".to_string(), None),
+        ]);
+        let json = struct_json("point", &fields, &header).unwrap();
+        assert_eq!(
+            serde_json::to_string(&json).unwrap(),
+            r#"{"point":{"dec":"12.5dec","flag":false,"inf":"Infinity","missing":null,"n":3,"nan":"NaN","neg":"-Infinity","ratio":0.25}}"#
+        );
+        // Each finite or non-double field is exactly the driver's encoding of it.
+        for (name, value) in [
+            ("dec", decimal),
+            ("n", Value::Integer(3)),
+            ("flag", Value::Boolean(false)),
+            ("ratio", Value::Double(0.25)),
+        ] {
+            let driver = serde_json::to_value(document(value_leaf(value)).into_json()).unwrap();
+            assert_eq!(json["point"][name], driver, "{name}");
         }
     }
 
