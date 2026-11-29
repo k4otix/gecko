@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use super::linker::{extract_links, extract_program, has_uri_scheme, resolve_path};
 use super::provenance::{is_empty_value, take_provenance};
+use super::sources::{ConceptSources, take_sources};
 use super::types::{
     HierarchyEdge, OkfBundle, OkfConcept, OkfSupersession, SCRIPT_ENGINE_LANGS, ScriptEngine,
 };
@@ -135,6 +136,8 @@ const OKF_KEYS: &[&str] = &[
     "status",
     "stale_after",
     "superseded_by",
+    "sources",
+    "usage_window",
 ];
 
 /// What a Markdown file's leading frontmatter block is, if any.
@@ -156,10 +159,16 @@ enum Frontmatter<'a> {
 /// is not a concept (OKF §3.2), with the warning to show when the author likely meant
 /// one.
 #[derive(Debug)]
-pub enum ParsedFile {
-    /// A concept, its warnings, and its string `superseded_by`, which only the whole
-    /// bundle can resolve.
-    Concept(Box<OkfConcept>, Vec<String>, Option<String>),
+pub(crate) enum ParsedFile {
+    /// A concept with its warnings, and the values only the whole bundle can resolve:
+    /// its string `superseded_by` and its `sources`.
+    Concept {
+        concept: Box<OkfConcept>,
+        warnings: Vec<String>,
+        superseded_by: Option<String>,
+        #[cfg_attr(not(test), expect(dead_code))]
+        sources: Option<ConceptSources>,
+    },
     NotAConcept(Option<String>),
 }
 
@@ -207,7 +216,10 @@ fn split_frontmatter(content: &str) -> Frontmatter<'_> {
 /// Parses one Markdown file of a bundle. A file with frontmatter and a non-empty `type`
 /// is a concept, returned with its frontmatter, links and code, and a warning for each
 /// OKF value it could not read; any other file is not a concept (OKF §3.2).
-pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile, ParseError> {
+pub(crate) fn parse_concept(
+    file_path: &Path,
+    bundle_root: &Path,
+) -> Result<ParsedFile, ParseError> {
     let bytes = std::fs::read(file_path).map_err(|e| io_err(file_path, e))?;
     let file_hash = concept_file_hash(&bytes);
 
@@ -274,6 +286,7 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
         &mut warnings,
     );
     let superseded_by = take_superseded_by(&mut metadata, &path_str, &mut warnings);
+    let sources = take_sources(&mut metadata, &path_str, &mut warnings);
     let timestamp = provenance.timestamp;
     let provenance = provenance.provenance;
 
@@ -327,8 +340,8 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
     }
     let engine = engine.map(|(e, _)| e);
 
-    Ok(ParsedFile::Concept(
-        Box::new(OkfConcept {
+    Ok(ParsedFile::Concept {
+        concept: Box::new(OkfConcept {
             concept_id,
             concept_type,
             type_hint: None,
@@ -350,7 +363,8 @@ pub fn parse_concept(file_path: &Path, bundle_root: &Path) -> Result<ParsedFile,
         }),
         warnings,
         superseded_by,
-    ))
+        sources,
+    })
 }
 
 /// Recursively parses a directory tree into a complete `OkfBundle`, finding all OKF
@@ -385,7 +399,12 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
 
         let (concept, concept_warnings, superseded_by) =
             match parse_concept(file_path, &bundle_root)? {
-                ParsedFile::Concept(concept, w, s) => (*concept, w, s),
+                ParsedFile::Concept {
+                    concept,
+                    warnings,
+                    superseded_by,
+                    sources: _,
+                } => (*concept, warnings, superseded_by),
                 ParsedFile::NotAConcept(w) => {
                     warnings.extend(w);
                     continue;
@@ -732,7 +751,7 @@ fn extract_string(map: &mut HashMap<String, serde_yaml::Value>, key: &str) -> Op
 }
 
 /// A string, number or boolean as written; `None` for anything else.
-fn scalar_string(v: serde_yaml::Value) -> Option<String> {
+pub(crate) fn scalar_string(v: serde_yaml::Value) -> Option<String> {
     match v {
         serde_yaml::Value::String(s) => Some(s),
         serde_yaml::Value::Number(n) => Some(n.to_string()),
@@ -990,7 +1009,9 @@ mod tests {
         bundle_root: &Path,
     ) -> Result<(OkfConcept, Vec<String>), ParseError> {
         match super::parse_concept(file_path, bundle_root)? {
-            ParsedFile::Concept(c, w, _) => Ok((*c, w)),
+            ParsedFile::Concept {
+                concept, warnings, ..
+            } => Ok((*concept, warnings)),
             ParsedFile::NotAConcept(w) => panic!("not a concept: {w:?}"),
         }
     }
@@ -1014,7 +1035,7 @@ mod tests {
     /// The concept `content` parses to; panics when it is not one.
     fn concept_of(content: &str) -> OkfConcept {
         match parse_file(content) {
-            ParsedFile::Concept(c, _, _) => *c,
+            ParsedFile::Concept { concept, .. } => *concept,
             other => panic!("{content:?}: expected a concept, got {other:?}"),
         }
     }
@@ -1887,6 +1908,22 @@ Playbook body.
             let (c, w) = parse_warned(&format!("generated: {{ by: a/1, at: \"{v}\" }}"));
             assert!(w.is_empty(), "{v}: {w:?}");
             assert_eq!(c.timestamp, Some(utc(want)), "{v}");
+        }
+    }
+
+    #[test]
+    fn sources_empty_forms_are_absent() {
+        for v in ["[]", "\"\"", ""] {
+            let content = format!("---\ntype: guide\nsources: {v}\n---\n");
+            match parse_file(&content) {
+                ParsedFile::Concept {
+                    concept, sources, ..
+                } => {
+                    assert!(sources.is_none(), "sources: {v}");
+                    assert!(!concept.extra_metadata.contains_key("sources"), "{v}");
+                }
+                ParsedFile::NotAConcept(w) => panic!("not a concept: {w:?}"),
+            }
         }
     }
 

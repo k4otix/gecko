@@ -6,4 +6,5 @@
 pub mod linker;
 pub mod parser;
 mod provenance;
+mod sources;
 pub mod types;

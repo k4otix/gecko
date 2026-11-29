@@ -6,7 +6,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::types::{OkfCitation, OkfLink, ScriptEngine};
+use super::types::{CitationOrigin, CitationTarget, OkfCitation, OkfLink, ScriptEngine};
 
 /// Matches markdown links `[text](target)`. Group 1 captures an optional leading `!`
 /// (marking an image link), group 2 the link text, group 3 the target.
@@ -39,8 +39,10 @@ pub fn extract_links(body: &str, source_concept_id: &str) -> (Vec<OkfLink>, Vec<
             // External citation
             citations.push(OkfCitation {
                 source_id: source_concept_id.to_string(),
-                target_url: target.to_string(),
-                link_text: text.to_string(),
+                target: CitationTarget::External(target.to_string()),
+                origin: CitationOrigin::BodyLink {
+                    link_text: text.to_string(),
+                },
             });
         } else if target.ends_with(".md") || target.contains(".md#") || target.contains(".md?") {
             // Internal concept link
@@ -286,8 +288,16 @@ And [Config](config.md#section)."#;
         assert_eq!(links[1].link_text, "Config");
 
         assert_eq!(citations.len(), 1);
-        assert_eq!(citations[0].target_url, "https://google.com");
-        assert_eq!(citations[0].link_text, "Google");
+        assert_eq!(
+            citations[0].target,
+            CitationTarget::External("https://google.com".into())
+        );
+        assert_eq!(
+            citations[0].origin,
+            CitationOrigin::BodyLink {
+                link_text: "Google".into()
+            }
+        );
     }
 
     #[test]

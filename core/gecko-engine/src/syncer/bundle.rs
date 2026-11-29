@@ -50,7 +50,7 @@ use crate::db::required::{defines_attribute, defines_relation, required_attribut
 use crate::db::router::{DbError, TypeDbRouter};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
-use crate::okf::types::{OkfBundle, OkfConcept, TypedAttrValue};
+use crate::okf::types::{CitationOrigin, CitationTarget, OkfBundle, OkfConcept, TypedAttrValue};
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 /// Results of a bundle sync operation.
@@ -1438,12 +1438,19 @@ async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<
 /// Creates external-resource citation nodes and links. Returns the number of
 /// citations attempted.
 async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, DbError> {
-    // Deduplicate the external-resource URLs (keyed by target-url).
-    let mut urls: Vec<&str> = manifest
+    // Body links: an external URL and its link text.
+    let body_links: Vec<(&str, &str, &str)> = manifest
         .citations
         .iter()
-        .map(|c| c.target_url.as_str())
+        .filter_map(|c| match (&c.target, &c.origin) {
+            (CitationTarget::External(url), CitationOrigin::BodyLink { link_text }) => {
+                Some((c.source_id.as_str(), url.as_str(), link_text.as_str()))
+            }
+            _ => None,
+        })
         .collect();
+    // Deduplicate the external-resource URLs (keyed by target-url).
+    let mut urls: Vec<&str> = body_links.iter().map(|(_, url, _)| *url).collect();
     urls.sort();
     urls.dedup();
     let ext_rows: Vec<Vec<GivenRowEntry>> = urls.iter().map(|u| vec![str_entry(u)]).collect();
@@ -1457,17 +1464,10 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
 
     // One row per (citing concept, URL); the first occurrence keeps its text.
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let rows: Vec<Vec<GivenRowEntry>> = manifest
-        .citations
+    let rows: Vec<Vec<GivenRowEntry>> = body_links
         .iter()
-        .filter(|c| seen.insert((c.source_id.as_str(), c.target_url.as_str())))
-        .map(|c| {
-            vec![
-                str_entry(&c.source_id),
-                str_entry(&c.target_url),
-                str_entry(&c.link_text),
-            ]
-        })
+        .filter(|(source, url, _)| seen.insert((*source, *url)))
+        .map(|(source, url, text)| vec![str_entry(source), str_entry(url), str_entry(text)])
         .collect();
     let attempted = rows.len();
     run_rows(
