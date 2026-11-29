@@ -21,6 +21,7 @@ pub struct HostImports {
 /// Why a sandboxed execution failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FailureKind {
     /// The guest ran and reported `"success": false`, or its script threw.
     Script,
@@ -43,8 +44,8 @@ pub enum FailureKind {
 ///
 /// It serializes as `output`, `duration_ms`, `engine`, `success`, `error` and
 /// `failure_kind`; deserializing refuses a value whose last three disagree.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(into = "ExecutionRecord", try_from = "ExecutionRecord")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ExecutionRecord")]
 pub struct ExecutionResult {
     /// Structured output from the script.
     pub output: serde_json::Value,
@@ -98,8 +99,8 @@ impl ExecutionResult {
     }
 }
 
-/// The serialized form of an [`ExecutionResult`].
-#[derive(Serialize, Deserialize)]
+/// The deserialized form of an [`ExecutionResult`].
+#[derive(Deserialize)]
 struct ExecutionRecord {
     output: serde_json::Value,
     duration_ms: u64,
@@ -110,18 +111,29 @@ struct ExecutionRecord {
     failure_kind: Option<FailureKind>,
 }
 
-impl From<ExecutionResult> for ExecutionRecord {
-    fn from(result: ExecutionResult) -> Self {
-        let success = result.success();
-        let (failure_kind, error) = result.failure.unzip();
-        ExecutionRecord {
-            output: result.output,
-            duration_ms: result.duration_ms,
-            engine: result.engine,
-            success,
-            error,
-            failure_kind,
+/// The serialized form of an [`ExecutionResult`], borrowing its fields so that
+/// serializing never copies the output.
+#[derive(Serialize)]
+struct ExecutionRecordRef<'a> {
+    output: &'a serde_json::Value,
+    duration_ms: u64,
+    engine: &'a ScriptEngine,
+    success: bool,
+    error: Option<&'a str>,
+    failure_kind: Option<FailureKind>,
+}
+
+impl Serialize for ExecutionResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ExecutionRecordRef {
+            output: &self.output,
+            duration_ms: self.duration_ms,
+            engine: &self.engine,
+            success: self.success(),
+            error: self.error(),
+            failure_kind: self.failure_kind(),
         }
+        .serialize(serializer)
     }
 }
 
