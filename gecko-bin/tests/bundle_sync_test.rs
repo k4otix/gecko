@@ -2116,18 +2116,50 @@ async fn a_concept_that_gains_sources_loses_its_body_citations() {
     assert_eq!(cites_external(&mut db, "a", "https://x").await, 1);
 }
 
+/// The `sources` entries the concept files under `dir` write, counted from the text:
+/// OpenWiki writes each entry's `resource` on its own line, indented four spaces, in
+/// the frontmatter. The reserved `index.md` and `log.md` are not concepts.
+fn sources_entries_written(dir: &Path) -> usize {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            total += sources_entries_written(&path);
+        } else if name.ends_with(".md") && name != "index.md" && name != "log.md" {
+            let text = fs::read_to_string(&path).unwrap();
+            total += text
+                .lines()
+                .skip(1)
+                .take_while(|l| l.trim_end() != "---")
+                .filter(|l| l.starts_with("    resource: "))
+                .count();
+        }
+    }
+    total
+}
+
 #[tokio::test]
 async fn the_openwiki_bundle_syncs_its_sources() {
     let test_db = TestDb::new("gecko_test_sync_openwiki_sources");
     let mut db = test_db.router();
     apply_core(&mut db, true).await;
-    let bundle = parse_bundle(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../openwiki"))
-        .expect("openwiki/ parses");
-    assert_eq!(bundle.citations.len(), 75, "one citation per sources entry");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../openwiki");
+    let bundle = parse_bundle(&root).expect("openwiki/ parses");
+    let entries = sources_entries_written(&root);
+    assert!(entries > 0, "openwiki/ states sources");
+    assert_eq!(
+        bundle.citations.len(),
+        entries,
+        "one citation per sources entry"
+    );
     sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
         .await
         .expect("openwiki/ syncs");
-    assert_eq!(all_citations(&mut db).await, 75);
+    assert_eq!(all_citations(&mut db).await, entries);
     assert_eq!(
         count(
             &mut db,
