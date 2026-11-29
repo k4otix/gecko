@@ -849,6 +849,16 @@ mod host {
     mod tests {
         use super::*;
 
+        /// A per-run password for probes of endpoints nothing listens on: no
+        /// credential is hard-coded, and none could authenticate anywhere.
+        fn throwaway_secret() -> String {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default();
+            (nanos ^ u128::from(std::process::id())).to_string()
+        }
+
         #[test]
         fn artifact_platform_maps_known_targets() {
             assert_eq!(artifact_platform("macos", "aarch64").unwrap(), "mac-arm64");
@@ -1207,7 +1217,7 @@ mod host {
             let result = wait_ready(
                 &endpoint,
                 "user",
-                "pass",
+                &throwaway_secret(),
                 &TlsMode::Disabled,
                 Duration::from_secs(2),
                 &mut child,
@@ -1242,7 +1252,7 @@ mod host {
             let err = wait_ready(
                 &endpoint,
                 "user",
-                "pass",
+                &throwaway_secret(),
                 &TlsMode::Disabled,
                 Duration::from_secs(30),
                 &mut child,

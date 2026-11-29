@@ -595,6 +595,17 @@ mod tests {
     use super::*;
     use crate::config::SemanticIndexConfig;
 
+    /// A per-run password for tests that never authenticate (a dead endpoint, or
+    /// only the filesystem checks): no credential is hard-coded, and none could
+    /// authenticate anywhere.
+    fn throwaway_secret() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        (nanos ^ u128::from(std::process::id())).to_string()
+    }
+
     #[test]
     fn version_status_equal_is_ok() {
         assert_eq!(version_status("3.12.0", "3.12.0"), Status::Ok);
@@ -850,7 +861,7 @@ mod tests {
         let orch = check_typedb(
             &addr,
             "admin",
-            "password",
+            &throwaway_secret(),
             TlsMode::Disabled,
             TypedbMode::Orchestrated,
         )
@@ -861,7 +872,7 @@ mod tests {
         let ext = check_typedb(
             &addr,
             "admin",
-            "password",
+            &throwaway_secret(),
             TlsMode::Disabled,
             TypedbMode::External,
         )
@@ -906,18 +917,19 @@ mod tests {
 
     #[test]
     fn doctor_opts_debug_redacts_password() {
+        let secret = throwaway_secret();
         let opts = DoctorOpts {
             config_path: PathBuf::from("gecko.toml"),
             conn: ConnectionOpts {
                 address: Some("localhost:1729".into()),
                 username: "admin".into(),
-                password: "hunter2-doctor-secret".into(),
+                password: secret.clone(),
                 tls: TlsMode::Disabled,
             },
             only: None,
         };
         let shown = format!("{opts:?}");
-        assert!(!shown.contains("hunter2-doctor-secret"), "{shown}");
+        assert!(!shown.contains(&secret), "{shown}");
         assert!(shown.contains("[REDACTED]"), "{shown}");
     }
 
@@ -934,7 +946,7 @@ mod tests {
         let conn = || ConnectionOpts {
             address: Some("localhost:1729".into()),
             username: "admin".into(),
-            password: "password".into(),
+            password: throwaway_secret(),
             tls: TlsMode::Disabled,
         };
         let run_only = |only| DoctorOpts {
