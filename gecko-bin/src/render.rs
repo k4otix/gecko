@@ -116,32 +116,29 @@ fn print_sync_result(result: &SyncResult) {
     );
 }
 
-/// The pretty-printed JSON of `value`; when it cannot be serialized, the
-/// `{ "error": … }` document of an `INTERNAL` failure.
-fn encode_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    serde_json::to_string_pretty(value).map_err(|e| {
-        let err = RuntimeError::internal("failed to serialize the result as JSON", e);
-        serde_json::to_string_pretty(&serde_json::json!({ "error": err.to_envelope() }))
-            .expect("an error envelope serializes")
-    })
+/// Prints `value` as the one JSON document `--json` promises on stdout. A value
+/// that cannot be serialized prints nothing and is an `INTERNAL` error for the
+/// caller to report with [`json_error`].
+pub fn json<T: serde::Serialize>(value: &T) -> Result<(), RuntimeError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| RuntimeError::internal("failed to serialize the result as JSON", e))?;
+    println!("{text}");
+    Ok(())
 }
 
-/// Prints `value` as the one JSON document `--json` promises on stdout. A value
-/// that cannot be serialized is a failure: stdout carries an `INTERNAL` error
-/// document and the process exits with status 1.
-pub fn json<T: serde::Serialize>(value: &T) {
-    match encode_json(value) {
-        Ok(text) => println!("{text}"),
-        Err(document) => {
-            println!("{document}");
-            std::process::exit(1);
-        }
-    }
+/// The `{ "error": <envelope> }` document of a failure. The envelope is plain
+/// strings, so it always serializes; a fixed document stands in if it ever did not.
+fn error_document(err: &RuntimeError) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({ "error": err.to_envelope() })).unwrap_or_else(
+        |_| {
+            r#"{"error":{"code":"INTERNAL","message":"failed to serialize the error"}}"#.to_string()
+        },
+    )
 }
 
 /// Prints a failure as `{ "error": <envelope> }` on stdout.
 pub fn json_error(err: &RuntimeError) {
-    json(&serde_json::json!({ "error": err.to_envelope() }));
+    println!("{}", error_document(err));
 }
 
 pub fn init(outcome: &InitOutcome) {
@@ -322,12 +319,11 @@ mod tests {
     fn an_unserializable_value_becomes_an_internal_error_document() {
         // A map keyed by a tuple has no JSON representation.
         let value = std::collections::HashMap::from([((1, 2), 3)]);
-        let document = encode_json(&value).expect_err("not serializable");
+        let err = json(&value).expect_err("not serializable");
+        assert!(matches!(err, RuntimeError::Internal { .. }), "{err:?}");
+        let document = error_document(&err);
         let parsed: Json = serde_json::from_str(&document).expect("one JSON document");
         assert_eq!(parsed["error"]["code"], "INTERNAL", "{document}");
-        assert_eq!(
-            encode_json(&serde_json::json!({ "a": 1 })).unwrap(),
-            "{\n  \"a\": 1\n}"
-        );
+        assert!(json(&serde_json::json!({ "a": 1 })).is_ok());
     }
 }

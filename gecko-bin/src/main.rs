@@ -262,7 +262,10 @@ async fn main() -> ExitCode {
             only: check.map(DoctorCheck::from),
         })
         .await;
-        render_doctor(&report, cli.json, *quiet);
+        if let Err(err) = render_doctor(&report, cli.json, *quiet) {
+            render::json_error(&err);
+            return ExitCode::FAILURE;
+        }
         return if report.ok {
             ExitCode::SUCCESS
         } else {
@@ -287,13 +290,12 @@ async fn main() -> ExitCode {
 /// Renders a doctor report: `--json` prints the report as `{ "ok", "checks" }`;
 /// `--quiet` prints nothing (only the exit code is meaningful); otherwise aligned
 /// `✓/⚠/✗ <name>  <detail>` lines with a remediation line for non-Ok checks.
-fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) {
+fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) -> Result<(), RuntimeError> {
     if quiet {
-        return;
+        return Ok(());
     }
     if json {
-        render::json(report);
-        return;
+        return render::json(report);
     }
     let width = report
         .checks
@@ -314,6 +316,7 @@ fn render_doctor(report: &DoctorReport, json: bool, quiet: bool) {
             println!("  {:<width$}  → fix: {fix}", "", width = width);
         }
     }
+    Ok(())
 }
 
 /// Resolves the target database: an explicit `--database` wins; otherwise the
@@ -357,7 +360,7 @@ async fn run(cli: Cli) -> Result<ExitCode, RuntimeError> {
     if let Commands::Init = &cli.command {
         let outcome = gecko_runtime::init_config(&cli.config).await?;
         if cli.json {
-            render::json(&outcome);
+            render::json(&outcome)?;
         } else {
             render::init(&outcome);
         }
@@ -387,7 +390,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         Commands::Up => {
             let report = rt.up().await?;
             if json {
-                render::json(&report);
+                render::json(&report)?;
             } else {
                 render::up(&report);
             }
@@ -395,7 +398,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         Commands::Down => {
             let report = rt.down().await?;
             if json {
-                render::json(&report);
+                render::json(&report)?;
             } else {
                 render::down(&report);
             }
@@ -408,7 +411,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
             let db = rt.database(resolve_db(&cli.database, derived.as_deref()));
             let outcome = db.schema_init(schema.as_deref()).await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             } else {
                 render::schema_init(&outcome);
             }
@@ -418,7 +421,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
             let database = resolve_db(&cli.database, Some(prepared.bundle_name()));
             let outcome = rt.database(database).sync_prepared(prepared).await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             }
         }
         #[cfg(feature = "cyber")]
@@ -434,7 +437,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 .sync_stix(bundle_path, bundle_name.as_deref())
                 .await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             }
         }
         #[cfg(feature = "cyber")]
@@ -453,14 +456,14 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 .sync_sensors(file, bundle_name.as_deref())
                 .await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             }
         }
         Commands::Query { query_str, limit } => {
             let db = rt.database(resolve_db(&cli.database, None));
             if json {
                 let opts = QueryOpts { limit: *limit };
-                render::json(&db.query(query_str, opts).await?);
+                render::json(&db.query(query_str, opts).await?)?;
             } else {
                 let summary = db
                     .query_stream(query_str, *limit, |item| {
@@ -482,7 +485,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 .status()
                 .await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             } else {
                 render::status(&outcome);
             }
@@ -497,7 +500,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 .run_playbook(concept_id, args.as_ref())
                 .await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             } else {
                 render::run(&outcome);
             }
@@ -508,13 +511,13 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         Commands::Drop { database } => {
             let outcome = rt.drop_database(database).await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             }
         }
         Commands::Databases => {
             let outcome = rt.databases().await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             } else {
                 render::databases(&outcome);
             }
@@ -524,7 +527,7 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         } => {
             let outcome = rt.model_fetch(model.as_deref(), path.as_deref()).await?;
             if json {
-                render::json(&outcome);
+                render::json(&outcome)?;
             } else {
                 render::model_fetch(&outcome);
             }
