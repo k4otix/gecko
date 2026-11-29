@@ -1,12 +1,15 @@
 //! The runtime's shared TypeDB connection against live TypeDB (`localhost:1729`):
 //! one driver serves every operation and outlives each router, losing the server
-//! discards it so the next request reconnects. Each test uses throwaway
+//! discards it so the next request reconnects, and a dropped database's index
+//! handle is evicted when the delete reached the server. Each test uses throwaway
 //! databases; the real `gecko` database is never reached.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
+use gecko_runtime::config::SemanticIndexConfig;
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -86,6 +89,7 @@ impl Relay {
 async fn shared_routers_reuse_one_driver_that_outlives_each_router() {
     let conn = Arc::new(SharedConnection::new(server(LIVE)));
     let db = unique("gecko_conn_shared");
+    let _cleanup = Cleanup(db.clone());
     let mut router = conn.router(&db);
     router.ensure_database().await.expect("create the database");
     let handle = router.graph_handle().await.expect("graph handle");
@@ -147,4 +151,86 @@ async fn losing_the_server_discards_the_driver_and_the_next_request_reconnects()
         .expect("the next request reconnects");
     assert!(conn.is_connected());
     relay.cut().await;
+}
+/// Deletes the database `0` when dropped, so a failing test leaves none behind.
+struct Cleanup(String);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        // A fresh runtime on its own thread: this may drop inside a test runtime.
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            runtime.block_on(async {
+                let conn = Arc::new(SharedConnection::new(server(LIVE)));
+                let _ = conn.router(&name).delete_database(&name).await;
+            });
+        })
+        .join();
+    }
+}
+
+/// A runtime on the live server with the semantic index under `dir`.
+fn indexed_runtime(dir: &std::path::Path) -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        semantic_index: SemanticIndexConfig {
+            enabled: true,
+            dir: Some(dir.join("idx").display().to_string()),
+            ..SemanticIndexConfig::default()
+        },
+        cache_dir: Some(dir.join("cache").display().to_string()),
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(
+        cfg,
+        ConnectionOpts {
+            address: Some(LIVE.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    )
+}
+
+/// Writes a one-playbook OKF bundle under `dir` and returns its path.
+fn bundle(dir: &std::path::Path) -> std::path::PathBuf {
+    let okf = dir.join("okf");
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(okf.join("bundle.json"), r#"{"name":"conn-rig"}"#).unwrap();
+    std::fs::write(
+        okf.join("playbooks/hello.md"),
+        "---\ntype: playbook\ntitle: Hello\nengine: quickjs\n---\n\n# Hello\n\n\
+         ```javascript\n({ ok: true })\n```\n",
+    )
+    .unwrap();
+    okf
+}
+
+/// Operations on one runtime share its connection; a drop that reached the server
+/// evicts the database's index handle, and `evict_index` reports whether one was
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_reuses_its_connection_and_a_reached_drop_evicts_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = indexed_runtime(tmp.path());
+    let name = unique("gecko_conn_rt");
+    let _cleanup = Cleanup(name.clone());
+    let db = rt.database(&name);
+    assert!(!rt.is_connected(), "construction connects nothing");
+
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    assert!(rt.is_connected());
+    let run = db.run_playbook("playbooks/hello", None).await.expect("run");
+    assert!(run.execution.success(), "{run:?}");
+    assert!(rt.evict_index(&name), "the run opened the index");
+    assert!(!rt.evict_index(&name), "nothing is left to evict");
+
+    db.run_playbook("playbooks/hello", None).await.expect("run");
+    rt.drop_database(&name).await.expect("drop");
+    assert!(!rt.evict_index(&name), "the drop evicted the index");
+
+    rt.disconnect();
+    assert!(!rt.is_connected());
+    rt.databases().await.expect("the next operation reconnects");
+    assert!(rt.is_connected());
 }

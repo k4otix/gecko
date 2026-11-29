@@ -156,6 +156,16 @@ impl GeckoRuntime {
         self.inner.connection.disconnect();
     }
 
+    /// Forgets this runtime's open handle onto `database`'s semantic index, so the
+    /// next run on it reopens the index file and reconciles it with the graph, and
+    /// returns whether a handle was open. Runs still holding the handle finish with
+    /// it but no longer write the file. The runtime keeps one handle per database a
+    /// run has touched, with no other bound: a host serving many databases calls
+    /// this to release the ones it is done with. `drop_database` evicts too.
+    pub fn evict_index(&self, database: &str) -> bool {
+        self.inner.resources.evict_index(database)
+    }
+
     /// A handle onto the database `name`, reporting to this runtime's observer.
     pub fn database(&self, name: impl Into<String>) -> Database {
         Database {

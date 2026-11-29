@@ -172,8 +172,9 @@ pub(crate) async fn build_epistemic_writer(
 
     let (embedder, embedder_kind) = inner.resources.embedder(cfg).await?;
     let dim = embedder.dim();
-    let (index_path, index) = inner.resources.index(cfg, database, &embedder).await?;
-    let index: Arc<dyn SemanticIndex> = index;
+    let open = inner.resources.index(cfg, database, &embedder).await?;
+    let index_path = &open.path;
+    let index: Arc<dyn SemanticIndex> = open.index.clone();
 
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index))
         .with_retrieval_provenance(sic.record_provenance())
