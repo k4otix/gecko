@@ -27,7 +27,7 @@ pub use ops::lifecycle::{
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
 };
 pub use ops::sync::{
-    STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
+    PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
 
 /// The activated extensions, in registration (schema-application) order.

@@ -438,11 +438,9 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<(), RuntimeError
             render::schema_init(&db.schema_init(schema.as_deref()).await?);
         }
         Commands::Sync { bundle_path } => {
-            let name = match &cli.database {
-                Some(name) => name.clone(),
-                None => gecko_runtime::bundle_name(bundle_path).await?,
-            };
-            rt.database(name).sync_okf(bundle_path).await?;
+            let prepared = rt.prepare_okf_sync(bundle_path).await?;
+            let database = resolve_db(&cli.database, Some(prepared.bundle_name()));
+            rt.database(database).sync_prepared(prepared).await?;
         }
         #[cfg(feature = "cyber")]
         Commands::SyncStix {

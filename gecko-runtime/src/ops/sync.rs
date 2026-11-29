@@ -4,14 +4,15 @@
 use std::path::Path;
 
 use gecko_engine::okf::parser::parse_bundle;
+use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::syncer::bundle::SyncResult;
 use serde::{Deserialize, Serialize};
 
-use crate::Database;
 use crate::error::RuntimeError;
-use crate::observer::{BundleKind, RuntimeEvent};
+use crate::observer::{BundleKind, Observer, RuntimeEvent};
 use crate::ops::lifecycle::parse_error;
 use crate::ops::{blocking, sync_manifest};
+use crate::{Database, Extensions, GeckoRuntime, RuntimeInner};
 
 /// The bundle name a STIX import gets when none is given.
 pub const STIX_DEFAULT_BUNDLE_NAME: &str = "stix-sync";
@@ -96,21 +97,74 @@ pub fn stix_collision_guidance(err: RuntimeError) -> RuntimeError {
     }
 }
 
+/// A parsed OKF bundle ready to sync, so a caller can name the target database
+/// after the bundle without reading it twice.
+pub struct PreparedOkfSync {
+    manifest: OkfBundle,
+    extensions: Extensions,
+}
+
+impl PreparedOkfSync {
+    /// The name the bundle declares.
+    pub fn bundle_name(&self) -> &str {
+        &self.manifest.bundle_name
+    }
+}
+
+/// Assembles the extensions, reports the parse to `observer`, and parses the bundle
+/// at `bundle_path` off the async runtime.
+async fn prepare_okf(
+    inner: &RuntimeInner,
+    observer: &dyn Observer,
+    bundle_path: &Path,
+) -> Result<PreparedOkfSync, RuntimeError> {
+    let extensions = inner.extensions()?;
+    observer.event(RuntimeEvent::ParsingBundle {
+        kind: BundleKind::Okf,
+        path: bundle_path.to_path_buf(),
+    });
+    let manifest = {
+        let root = bundle_path.to_path_buf();
+        blocking("bundle parse", move || parse_bundle(&root)).await?
+    }
+    .map_err(|e| parse_error("Failed to parse OKF bundle", bundle_path, e))?;
+    Ok(PreparedOkfSync {
+        manifest,
+        extensions,
+    })
+}
+
+impl GeckoRuntime {
+    /// Parses the OKF bundle at `bundle_path` for a later
+    /// [`Database::sync_prepared`], reporting the parse first.
+    pub async fn prepare_okf_sync(
+        &self,
+        bundle_path: &Path,
+    ) -> Result<PreparedOkfSync, RuntimeError> {
+        prepare_okf(&self.inner, self.observer.as_ref(), bundle_path).await
+    }
+}
+
 impl Database {
     /// Parses the OKF bundle at `bundle_path` and syncs it, ensuring the schema
     /// first. The parser's warnings are reported before anything touches the
     /// database, so they reach the observer even when the sync then fails.
     pub async fn sync_okf(&self, bundle_path: &Path) -> Result<SyncOkfOutcome, RuntimeError> {
-        let extensions = self.inner.extensions()?;
-        self.observer.event(RuntimeEvent::ParsingBundle {
-            kind: BundleKind::Okf,
-            path: bundle_path.to_path_buf(),
-        });
-        let manifest = {
-            let root = bundle_path.to_path_buf();
-            blocking("bundle parse", move || parse_bundle(&root)).await?
-        }
-        .map_err(|e| parse_error("Failed to parse OKF bundle", bundle_path, e))?;
+        let prepared = prepare_okf(&self.inner, self.observer.as_ref(), bundle_path).await?;
+        self.sync_prepared(prepared).await
+    }
+
+    /// Syncs a bundle [`GeckoRuntime::prepare_okf_sync`] parsed, ensuring the
+    /// schema first. The parser's warnings are reported before anything touches the
+    /// database.
+    pub async fn sync_prepared(
+        &self,
+        prepared: PreparedOkfSync,
+    ) -> Result<SyncOkfOutcome, RuntimeError> {
+        let PreparedOkfSync {
+            manifest,
+            extensions,
+        } = prepared;
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Okf,
             count: manifest.concepts.len(),
@@ -421,6 +475,44 @@ mod tests {
             "{err}"
         );
         assert_eq!(recording.events().len(), 1);
+    }
+
+    /// A prepared sync names its bundle after one parse, and syncing it reports the
+    /// rest of the sync to the database's observer.
+    #[tokio::test]
+    async fn a_prepared_sync_names_the_bundle_then_syncs_it() {
+        let bundle = bundle_with_a_warning();
+        let parse_events = Arc::new(RecordingObserver::default());
+        let rt = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let prepared = rt
+            .with_observer(parse_events.clone())
+            .prepare_okf_sync(bundle.path())
+            .await
+            .unwrap();
+        assert_eq!(prepared.bundle_name(), "warned");
+        assert!(matches!(
+            parse_events.events().as_slice(),
+            [RuntimeEvent::ParsingBundle { .. }]
+        ));
+
+        let sync_events = Arc::new(RecordingObserver::default());
+        let err = rt
+            .database(prepared.bundle_name().to_string())
+            .with_observer(sync_events.clone())
+            .sync_prepared(prepared)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+        assert!(matches!(
+            sync_events.events().as_slice(),
+            [
+                RuntimeEvent::BundleConceptsFound { .. },
+                RuntimeEvent::BundleWarning { .. }
+            ]
+        ));
     }
 
     #[test]
