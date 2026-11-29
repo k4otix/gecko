@@ -5,7 +5,38 @@ use gecko_runtime::{
     ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeError, RuntimeEvent,
     SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
 };
+use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value as Json;
+use std::sync::Mutex;
+
+/// The progress bar of the model file downloading, drawn on stderr.
+static MODEL_PROGRESS: Mutex<Option<ProgressBar>> = Mutex::new(None);
+
+/// Moves the model download's progress bar to `received` of `total` bytes,
+/// drawing it on the first call.
+fn model_progress(received: u64, total: Option<u64>) {
+    let mut slot = MODEL_PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    let bar = slot.get_or_insert_with(|| {
+        let bar = ProgressBar::new(total.unwrap_or(0));
+        bar.set_style(
+            ProgressStyle::with_template(
+                "{spinner} [{elapsed_precise}] [{bar:40}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
+            )
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
+            .progress_chars("=>-"),
+        );
+        bar
+    });
+    bar.set_position(received);
+}
+
+/// Removes the model download's progress bar, if one is drawn.
+fn clear_model_progress() {
+    let mut slot = MODEL_PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bar) = slot.take() {
+        bar.finish_and_clear();
+    }
+}
 
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
 /// notices on stdout, index-cleanup warnings on stderr.
@@ -66,16 +97,29 @@ impl Observer for CliObserver {
                 model_id,
                 dest,
                 mirror,
+                source,
             } => {
                 println!("Fetching model '{model_id}' → {}", dest.display());
                 match mirror {
                     Some(src) => println!("Source (mirror): {src}"),
-                    None => println!(
-                        "Source: HuggingFace Hub ({})",
-                        gecko_semantic_index::fetch::DEFAULT_HF_BASE
-                    ),
+                    None => println!("Source: HuggingFace Hub ({source})"),
                 }
             }
+            RuntimeEvent::FetchingModelFile { filename, url } => {
+                println!("Fetching {filename} ← {url}");
+            }
+            RuntimeEvent::ModelFileProgress {
+                received, total, ..
+            } => model_progress(received, total),
+            RuntimeEvent::ModelFileVerified { filename } => {
+                clear_model_progress();
+                println!("  verified {filename} (sha256 ok)");
+            }
+            RuntimeEvent::ModelFileHashed { filename, sha256 } => {
+                clear_model_progress();
+                println!("  {filename} sha256: {sha256}");
+            }
+            RuntimeEvent::ModelFetchEnded => clear_model_progress(),
             RuntimeEvent::DatabaseDropped { database } => {
                 println!("✓ Dropped database '{database}'");
             }

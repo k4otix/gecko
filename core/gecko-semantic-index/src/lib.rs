@@ -29,6 +29,10 @@
 //! callers only ever see `Vec<(ConceptId, f32)>` → TypeDB fetch → `gate`. The trait
 //! **is** the seam; there is deliberately no shared code to disentangle.
 
+// The crate reports progress through return values and callbacks; a stray print
+// would corrupt a caller's `--json` stdout.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod embedder;
 pub mod fetch;
 mod index;

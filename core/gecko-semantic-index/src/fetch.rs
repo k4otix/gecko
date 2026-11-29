@@ -16,11 +16,15 @@
 //! 1. Present in the dest dir (all required files) → no-op cache hit.
 //! 2. Otherwise download the required files (weights, tokenizer, config) from the
 //!    source — HuggingFace Hub by default, or a configured mirror base URL —
-//!    with a progress indicator, then (best-effort) verify checksums.
+//!    reporting progress to the caller's sink, then verify checksums.
+//!
+//! This module prints nothing: every line of progress reaches the caller as a
+//! [`FetchEvent`].
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -179,23 +183,46 @@ pub fn is_cached(dir: &Path) -> bool {
     })
 }
 
+/// One step of a fetch, reported to the caller's sink instead of being printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchEvent<'a> {
+    /// `filename` is about to download from `url`.
+    FileStarted { filename: &'a str, url: &'a str },
+    /// `received` bytes of `filename` have arrived; `total` is the size the server
+    /// announced, or `None` when it did not.
+    FileProgress {
+        filename: &'a str,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// `filename` matched its pinned SHA-256.
+    FileVerified { filename: &'a str },
+    /// `filename` has no pinned digest; its computed SHA-256 is `sha256`.
+    FileHashed { filename: &'a str, sha256: &'a str },
+}
+
+/// The shortest interval between two [`FetchEvent::FileProgress`] events of one file.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Fetches `model_id` into `dest_dir` (see the acquisition priority above).
 ///
 /// 1. If every required file is already present → [`FetchOutcome::CacheHit`]
 ///    (unless `force`), so a second run is a no-op.
 /// 2. Otherwise download each required file from `source` (mirror) or HuggingFace,
-///    showing progress, verifying any known checksums, writing atomically.
+///    verifying any known checksums, writing atomically.
 ///
 /// `expected` maps filename → expected SHA-256 for ENFORCED verification (a
-/// mismatch aborts the fetch); files absent from the map are hashed + logged
+/// mismatch aborts the fetch); files absent from the map are hashed and reported
 /// best-effort. Callers pass [`known_checksums`]`(model_id)` so the shipped
-/// default model is verified, and custom models fall back to logging.
+/// default model is verified, and custom models fall back to reporting. Progress
+/// goes to `on_event`; this function prints nothing.
 pub fn fetch_model(
     model_id: &str,
     dest_dir: &Path,
     source: Option<&str>,
     force: bool,
     expected: &[(&str, &str)],
+    on_event: &mut dyn FnMut(FetchEvent<'_>),
 ) -> Result<FetchOutcome> {
     let (model, revision) = parse_model_id(model_id)?;
 
@@ -210,17 +237,23 @@ pub fn fetch_model(
     for filename in REQUIRED_FILES {
         let url = file_url(source, model, revision, filename);
         let dest = dest_dir.join(filename);
-        println!("Fetching {filename} ← {url}");
-        download_file(&url, &dest)
+        on_event(FetchEvent::FileStarted {
+            filename,
+            url: &url,
+        });
+        download_file(&url, &dest, filename, on_event)
             .with_context(|| format!("failed to download {filename} from {url}"))?;
 
         if let Some((_, want)) = expected.iter().find(|(f, _)| *f == filename) {
             verify_file_sha256(&dest, want)
                 .with_context(|| format!("checksum verification failed for {filename}"))?;
-            println!("  verified {filename} (sha256 ok)");
+            on_event(FetchEvent::FileVerified { filename });
         } else {
             let got = sha256_file(&dest)?;
-            println!("  {filename} sha256: {got}");
+            on_event(FetchEvent::FileHashed {
+                filename,
+                sha256: &got,
+            });
         }
         downloaded.push(filename.to_string());
     }
@@ -228,29 +261,22 @@ pub fn fetch_model(
     Ok(FetchOutcome::Downloaded { files: downloaded })
 }
 
-/// Downloads `url` to `dest` atomically (temp file + rename) with a progress bar.
-fn download_file(url: &str, dest: &Path) -> Result<()> {
-    use indicatif::{ProgressBar, ProgressStyle};
-
+/// Downloads `url` to `dest` atomically (temp file + rename), reporting progress.
+fn download_file(
+    url: &str,
+    dest: &Path,
+    filename: &str,
+    on_event: &mut dyn FnMut(FetchEvent<'_>),
+) -> Result<()> {
     let resp = ureq::get(url)
         .call()
         .with_context(|| format!("HTTP GET failed for {url}"))?;
 
-    let total: u64 = resp
+    let total: Option<u64> = resp
         .headers()
         .get("Content-Length")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template(
-            "{spinner} [{elapsed_precise}] [{bar:40}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})",
-        )
-        .unwrap_or_else(|_| ProgressStyle::default_bar())
-        .progress_chars("=>-"),
-    );
+        .and_then(|s| s.parse().ok());
 
     // Unique per invocation (process id + a monotonic counter), not just `dest`'s
     // basename: two concurrent fetches into the same dest dir (e.g. two processes,
@@ -264,13 +290,41 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     let download = (|| -> Result<()> {
         let file = std::fs::File::create(&tmp)
             .with_context(|| format!("cannot create {}", tmp.display()))?;
-        let mut writer = pb.wrap_write(std::io::BufWriter::new(file));
+        let mut writer = std::io::BufWriter::new(file);
         let mut reader = resp.into_body().into_reader();
-        std::io::copy(&mut reader, &mut writer)
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut received = 0u64;
+        let mut last_report = Instant::now();
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .with_context(|| format!("stream copy failed for {url}"))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .with_context(|| format!("stream copy failed for {url}"))?;
+            received += n as u64;
+            if last_report.elapsed() >= PROGRESS_INTERVAL {
+                last_report = Instant::now();
+                on_event(FetchEvent::FileProgress {
+                    filename,
+                    received,
+                    total,
+                });
+            }
+        }
+        writer
+            .flush()
             .with_context(|| format!("stream copy failed for {url}"))?;
+        on_event(FetchEvent::FileProgress {
+            filename,
+            received,
+            total,
+        });
         Ok(())
     })();
-    pb.finish_and_clear();
 
     if let Err(e) = download {
         let _ = std::fs::remove_file(&tmp); // best-effort: don't leave an orphaned .part
@@ -417,7 +471,15 @@ mod tests {
         for f in REQUIRED_FILES {
             std::fs::write(tmp.path().join(f), b"x").unwrap();
         }
-        let out = fetch_model("bge-large-en-v1.5@abc", tmp.path(), None, false, &[]).unwrap();
+        let out = fetch_model(
+            "bge-large-en-v1.5@abc",
+            tmp.path(),
+            None,
+            false,
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(out, FetchOutcome::CacheHit);
     }
 }

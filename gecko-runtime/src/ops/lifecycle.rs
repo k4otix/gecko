@@ -207,9 +207,36 @@ pub(crate) fn parse_error(context: &str, path: &Path, err: ParseError) -> Runtim
 }
 
 /// Resolves and creates the runtime cache root off the async runtime.
+#[cfg(feature = "orchestrate")]
 async fn cache_dir(inner: &Arc<RuntimeInner>) -> Result<PathBuf, RuntimeError> {
     let inner = Arc::clone(inner);
     blocking("cache dir", move || config::cache_dir(&inner.cfg)).await?
+}
+
+/// The runtime event for one step of a model fetch.
+fn model_fetch_event(event: fetch::FetchEvent<'_>) -> RuntimeEvent {
+    match event {
+        fetch::FetchEvent::FileStarted { filename, url } => RuntimeEvent::FetchingModelFile {
+            filename: filename.to_string(),
+            url: url.to_string(),
+        },
+        fetch::FetchEvent::FileProgress {
+            filename,
+            received,
+            total,
+        } => RuntimeEvent::ModelFileProgress {
+            filename: filename.to_string(),
+            received,
+            total,
+        },
+        fetch::FetchEvent::FileVerified { filename } => RuntimeEvent::ModelFileVerified {
+            filename: filename.to_string(),
+        },
+        fetch::FetchEvent::FileHashed { filename, sha256 } => RuntimeEvent::ModelFileHashed {
+            filename: filename.to_string(),
+            sha256: sha256.to_string(),
+        },
+    }
 }
 
 /// The error for an orchestrated run mode in a build without orchestration.
@@ -438,39 +465,44 @@ impl GeckoRuntime {
     ) -> Result<ModelFetchOutcome, RuntimeError> {
         let sic = &self.inner.cfg.semantic_index;
         let model_id = model.map_or_else(|| sic.model_id.clone(), str::to_string);
+        // The error for a bad id: a `--model` value is input, a configured one is config.
+        let refuse = |message: String| match model {
+            Some(_) => RuntimeError::InvalidInput {
+                field: "model".to_string(),
+                message,
+            },
+            None => RuntimeError::config_message(Some("semantic_index.model_id"), message),
+        };
+        // Refused before any disk access or event: the id is both the URL path and
+        // the cache directory name.
+        config::validate_model_id(&model_id).map_err(&refuse)?;
         // The placeholder names no upstream revision to fetch.
         if model_id.contains("<revision>") {
-            let message = format!(
+            return Err(refuse(format!(
                 "model_id '{model_id}' has an unresolved '<revision>' placeholder; pin a real \
                  revision in gecko.toml ([semantic_index] model_id) or pass --model \
                  '<model>@<revision-hash>'"
-            );
-            return Err(match model {
-                Some(_) => RuntimeError::InvalidInput {
-                    field: "model".to_string(),
-                    message,
-                },
-                None => RuntimeError::config_message(Some("semantic_index.model_id"), message),
-            });
+            )));
         }
 
-        let override_dir = path
-            .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| sic.model_path.clone());
-        let cache_root = cache_dir(&self.inner).await?;
-        let dest = fetch::model_dir(&cache_root, &model_id, override_dir.as_deref());
+        let dest = match path {
+            Some(explicit) => explicit.to_path_buf(),
+            None => config::model_dir_for(&self.inner.cfg, &model_id)?,
+        };
         let mirror = sic.model_source.clone();
+        let source = mirror
+            .clone()
+            .unwrap_or_else(|| fetch::DEFAULT_HF_BASE.to_string());
         self.observer.event(RuntimeEvent::FetchingModel {
             model_id: model_id.clone(),
             dest: dest.clone(),
             mirror: mirror.clone(),
+            source: source.clone(),
         });
 
-        let source = mirror
-            .clone()
-            .unwrap_or_else(|| fetch::DEFAULT_HF_BASE.to_string());
         let fetched = {
             let (model_id, dest) = (model_id.clone(), dest.clone());
+            let observer = Arc::clone(&self.observer);
             blocking("model fetch", move || {
                 fetch::fetch_model(
                     &model_id,
@@ -478,11 +510,13 @@ impl GeckoRuntime {
                     mirror.as_deref(),
                     false,
                     fetch::known_checksums(&model_id),
+                    &mut |event| observer.event(model_fetch_event(event)),
                 )
             })
-            .await?
-        }
-        .map_err(|e| RuntimeError::Io {
+            .await
+        };
+        self.observer.event(RuntimeEvent::ModelFetchEnded);
+        let fetched = fetched?.map_err(|e| RuntimeError::Io {
             message: format!("model fetch failed: {e:#}"),
             source: Some(e.into()),
         })?;

@@ -49,13 +49,31 @@ pub enum RuntimeEvent {
     SyncCompleted { result: SyncResult },
     /// A notice the sensors sync raised after committing.
     SensorNotice { message: String },
-    /// The embedding model `model_id` is being fetched into `dest`; `mirror` is the
-    /// mirror it comes from, or `None` for the default HuggingFace Hub.
+    /// The embedding model `model_id` is being fetched into `dest` from `source`,
+    /// the base URL it downloads from; `mirror` is that mirror, or `None` for the
+    /// default HuggingFace Hub.
     FetchingModel {
         model_id: String,
         dest: PathBuf,
         mirror: Option<String>,
+        source: String,
     },
+    /// The model file `filename` is about to download from `url`.
+    FetchingModelFile { filename: String, url: String },
+    /// `received` bytes of the model file `filename` have arrived, of `total` when
+    /// the server announced a size.
+    ModelFileProgress {
+        filename: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// The model file `filename` matched its pinned SHA-256.
+    ModelFileVerified { filename: String },
+    /// The model file `filename` has no pinned digest; `sha256` is the one computed.
+    ModelFileHashed { filename: String, sha256: String },
+    /// The model fetch finished, whether it succeeded or failed; no further model
+    /// events follow.
+    ModelFetchEnded,
     /// The server deleted `database` (or it did not exist); its index file is
     /// cleaned up next.
     DatabaseDropped { database: String },

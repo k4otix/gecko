@@ -94,6 +94,34 @@ fn cli_json_unreachable_server_carries_the_up_hint_only_when_orchestrated() {
 }
 
 #[test]
+fn cli_json_model_fetch_failure_is_one_error_document_with_no_progress_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("staged");
+    // Nothing listens on port 1, so the first download fails after the fetch has
+    // announced itself.
+    let config = write_config(
+        dir.path(),
+        "[semantic_index]\nmodel_id = \"tiny-model@rev1\"\nmodel_source = \"http://127.0.0.1:1\"\n",
+    );
+    let out = gecko(&[
+        "--json",
+        "--config",
+        &config,
+        "model",
+        "fetch",
+        "--path",
+        staged.to_str().unwrap(),
+    ]);
+    let envelope = error_envelope(&out);
+    assert_eq!(envelope.code, ErrorCode::IoError, "{envelope:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn cli_json_init_creates_then_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("gecko.toml");

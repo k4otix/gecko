@@ -334,6 +334,7 @@ impl GeckoConfig {
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
 pub use paths::{cache_dir, index_dir, index_file, model_path};
+pub(crate) use paths::{model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
 /// struct defaults above so it round-trips through [`GeckoConfig::load`].
