@@ -461,18 +461,35 @@ mod tests {
         ));
     }
 
+    /// A drop that never reached the server keeps the database's index handle: the
+    /// database is still there, and so are the runs on it.
     #[tokio::test]
-    async fn drop_database_evicts_only_that_database_index() {
+    async fn a_drop_that_never_reached_the_server_keeps_the_index() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
         let (inner, res) = (&rt.inner, &rt.inner.resources);
-        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
-        res.index(&inner.cfg, "gone", &embedder).await.unwrap();
-        res.index(&inner.cfg, "kept", &embedder).await.unwrap();
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+        let kept = res.index(&inner.cfg, "kept", &embedder).await.unwrap();
+        let reserved = res.index(&inner.cfg, "gecko", &embedder).await.unwrap();
 
-        // Port 1 is unreachable, so the delete fails; the handle is evicted anyway.
-        assert!(rt.drop_database("gone").await.is_err());
-        assert!(res.cached_index("gone").is_none());
-        assert!(res.cached_index("kept").is_some());
+        // Port 1 is unreachable, so the delete fails on connect.
+        let err = rt.drop_database("kept").await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+        let cached = res.cached_index("kept").expect("still cached");
+        assert!(Arc::ptr_eq(&cached, &kept));
+
+        // The reserved database is refused before any request.
+        let err = rt.drop_database("gecko").await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::ReservedDatabase { .. }),
+            "{err}"
+        );
+        let cached = res.cached_index("gecko").expect("still cached");
+        assert!(Arc::ptr_eq(&cached, &reserved));
+        upsert(&reserved.index, "x");
+        assert!(reserved.path.exists(), "the kept handle still persists");
     }
 }

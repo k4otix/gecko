@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gecko_engine::db::router::DbError;
 use gecko_engine::okf::parser::ParseError;
 use gecko_semantic_index::fetch;
 use serde::{Deserialize, Serialize};
@@ -367,12 +368,27 @@ impl GeckoRuntime {
     /// database is refused) and forgets this runtime's handle onto its index, then
     /// removes its index file when the semantic index is enabled. Index cleanup is
     /// best-effort: a failure is a warning, not an error.
+    ///
+    /// A delete the server may have seen evicts the index handle even when it
+    /// failed, since the database may be gone; one refused before any request (the
+    /// reserved name, a failed connect, rejected credentials or settings) keeps it,
+    /// so runs still serving the database go on sharing their one handle.
     pub async fn drop_database(&self, database: &str) -> Result<DropOutcome, RuntimeError> {
         let inner = &self.inner;
-        let deleted = inner.router(database).delete_database(database).await;
-        // A database recreated under this name must not see the old index handle.
-        // A failed delete may still have removed the database, so evict either way.
-        inner.resources.evict_index(database);
+        let mut router = inner.router(database);
+        let deleted = router.delete_database(database).await;
+        let may_have_reached = match &deleted {
+            Ok(()) => true,
+            Err(DbError::Auth(_) | DbError::ConnectionConfig(_)) => false,
+            Err(_) => router.has_connected(),
+        };
+        drop(router);
+        // A database recreated under this name must not see the old index handle;
+        // evicting detaches it, so a run still holding it cannot rewrite the file
+        // removed below.
+        if inner.cfg.semantic_index.enabled && may_have_reached {
+            inner.resources.evict_index(database);
+        }
         deleted.map_err(|e| {
             inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
         })?;
@@ -534,8 +550,16 @@ fn remove_index_file(inner: &RuntimeInner, database: &str) -> Vec<IndexCleanup> 
         return steps;
     };
     let prefix = format!("{}.", file.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return steps;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return steps,
+        Err(e) => {
+            steps.push(IndexCleanup::Warning(format!(
+                "could not list {} for leftover temp files: {e}",
+                dir.display()
+            )));
+            return steps;
+        }
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -725,6 +749,43 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("unresolved '<revision>'"), "{err}");
+    }
+
+    /// An index directory that cannot be listed is a cleanup warning, not a
+    /// silent skip of the temp-file sweep.
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_index_dir_is_a_cleanup_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let idx = dir.path().join("idx");
+        std::fs::create_dir(&idx).unwrap();
+        let mut cfg = GeckoConfig::default();
+        cfg.semantic_index.enabled = true;
+        cfg.semantic_index.dir = Some(idx.display().to_string());
+        let rt = crate::tests::runtime_at("127.0.0.1:1", cfg);
+        let file = config::index_file(&rt.inner.cfg, "d").unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+
+        // Write and search but no read: the file can be removed, the dir not listed.
+        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let steps = remove_index_file(&rt.inner, "d");
+        std::fs::set_permissions(&idx, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(&steps[0], IndexCleanup::Removed(p) if *p == file));
+        let warnings: Vec<&String> = steps
+            .iter()
+            .filter_map(|s| match s {
+                IndexCleanup::Warning(m) => Some(m),
+                IndexCleanup::Removed(_) => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning for the unlistable dir");
+        assert!(
+            warnings[0].contains(&idx.display().to_string()),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[test]
