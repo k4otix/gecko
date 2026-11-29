@@ -182,6 +182,100 @@ fn decode_segment(raw: &str) -> Option<String> {
     (!decoded.contains(['/', '\0'])).then_some(decoded)
 }
 
+/// Each distinct footnote reference label (`[^label]`) of a Markdown body, in the order
+/// first seen. It skips fenced code (three or more backticks or tildes, closed by a
+/// fence of the same character at least as long; an unclosed fence runs to the end),
+/// code spans within a line, and the label that opens a `[^label]:` definition line.
+/// A reference in a definition's text is still read.
+pub fn footnote_labels(body: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        let indented = line.len() - trimmed.len() > 3;
+        let run = |c: char| trimmed.chars().take_while(|&x| x == c).count();
+        let opener = ['`', '~']
+            .into_iter()
+            .map(|c| (c, run(c)))
+            .find(|(_, n)| *n >= 3)
+            .filter(|_| !indented);
+        match (fence, opener) {
+            (None, Some(open)) => {
+                fence = Some(open);
+                continue;
+            }
+            (Some((c, n)), Some((oc, on)))
+                if c == oc && on >= n && trimmed[on..].trim().is_empty() =>
+            {
+                fence = None;
+                continue;
+            }
+            (Some(_), _) => continue,
+            (None, None) => {}
+        }
+        let text = match trimmed.strip_prefix("[^").filter(|_| !indented) {
+            Some(rest) => match rest.find("]:") {
+                Some(end) if is_label(&rest[..end]) => &rest[end + 2..],
+                _ => line,
+            },
+            None => line,
+        };
+        for label in references(text) {
+            if !labels.iter().any(|l| l == label) {
+                labels.push(label.to_string());
+            }
+        }
+    }
+    labels
+}
+
+/// Whether `s` can be a footnote label: non-empty, without whitespace or brackets.
+fn is_label(s: &str) -> bool {
+    !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c == '[' || c == ']')
+}
+
+/// The `[^label]` references of one line outside its code spans.
+fn references(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let n = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let after = i + n;
+            // A code span closes at the next run of exactly `n` backticks.
+            let mut j = after;
+            let mut close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let m = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                    if m == n {
+                        close = Some(j + m);
+                        break;
+                    }
+                    j += m;
+                } else {
+                    j += 1;
+                }
+            }
+            i = close.unwrap_or(after);
+            continue;
+        }
+        if line[i..].starts_with("[^")
+            && let Some(end) = line[i + 2..].find(']')
+        {
+            let label = &line[i + 2..i + 2 + end];
+            if is_label(label) {
+                found.push(label);
+                i += 3 + end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Whether a link target or path field value is an absolute URL (OKF §6, rule 1).
 pub(crate) fn has_uri_scheme(value: &str) -> bool {
     value.split_once(':').is_some_and(|(scheme, _)| {
@@ -458,6 +552,31 @@ And [Config](config.md#section)."#;
         let (links, _) = extract_links("[x](my%20concept.md)", "c");
         let targets: Vec<_> = links.iter().map(|l| l.target_id.as_str()).collect();
         assert_eq!(targets, ["my concept"]);
+    }
+
+    #[test]
+    fn footnote_labels_are_read_in_order_once() {
+        let body = "One.[^b] Two.[^a] Again.[^b]\n\n[^a]: First.\n[^b]: Second.\n";
+        assert_eq!(footnote_labels(body), ["b", "a"]);
+    }
+
+    #[test]
+    fn labels_in_code_are_skipped() {
+        let body = "```md\n[^fence]\n```\n~~~\n[^tilde]\n~~~\n\
+                    Inline `[^one]` and ``a [^two] b`` but [^real].\n";
+        assert_eq!(footnote_labels(body), ["real"]);
+    }
+
+    #[test]
+    fn definition_lines_are_skipped() {
+        let body = "Text.\n\n[^a]: See also [^b].\n   [^c]: Indented.\n";
+        assert_eq!(footnote_labels(body), ["b"]);
+    }
+
+    #[test]
+    fn an_unclosed_fence_hides_the_rest() {
+        let body = "Before.[^a]\n````\n[^b]\n```\n[^c]\n";
+        assert_eq!(footnote_labels(body), ["a"]);
     }
 
     #[test]

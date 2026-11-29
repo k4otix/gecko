@@ -9,7 +9,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::linker::{extract_links, extract_program, has_uri_scheme, resolve_path};
+use super::linker::{
+    extract_links, extract_program, footnote_labels, has_uri_scheme, resolve_path,
+};
 use super::provenance::{is_empty_value, take_provenance};
 use super::sources::{ConceptSources, take_sources};
 use super::types::{
@@ -482,6 +484,21 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
         &mut warnings,
     );
     citations.extend(resolution.citations);
+    // A footnote label is the join key into `sources` (OKF §5.1); in a concept whose
+    // sources declare no id, footnotes are plain GFM and are not checked.
+    for (concept, declared) in concepts.iter().zip(&resolution.declared_ids) {
+        if declared.is_empty() {
+            continue;
+        }
+        for label in footnote_labels(&concept.body) {
+            if !declared.contains(&label) {
+                warnings.push(format!(
+                    "Concept file '{}' cites footnote '[^{label}]', which matches no sources id",
+                    bundle_root.join(&concept.source_path).display()
+                ));
+            }
+        }
+    }
     for ((concept, superseded), mut outcomes) in concepts
         .iter_mut()
         .zip(superseded_outcomes)
@@ -3374,6 +3391,65 @@ mod sources_resolution_tests {
 
         let raw = "---\ntype: guide\n\n---\n\n\n";
         assert_eq!(hash(&typed, "b"), concept_file_hash(raw.as_bytes()));
+    }
+
+    /// The footnote warnings of a bundle.
+    fn footnote_warnings(b: &OkfBundle) -> Vec<&String> {
+        b.warnings
+            .iter()
+            .filter(|w| w.contains("footnote"))
+            .collect()
+    }
+
+    #[test]
+    fn an_unmatched_footnote_warns_once() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { id: a, resource: https://x }"),
+            "Claim.[^a] Typo.[^typo] Again.[^typo]",
+        )]);
+        let w = footnote_warnings(&b);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("a.md") && w[0].contains("[^typo]"),
+            "{}",
+            w[0]
+        );
+    }
+
+    #[test]
+    fn labels_match_ids_exactly() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { id: a, resource: https://x }"),
+            "Claim.[^A]",
+        )]);
+        assert_eq!(footnote_warnings(&b).len(), 1, "{:?}", b.warnings);
+    }
+
+    /// Regression: a footnote that needs no warning gets none.
+    #[test]
+    fn footnotes_without_ids_are_plain_gfm() {
+        let b = bundle_with(&[
+            ("a.md", Some(""), "A note.[^1]\n\n[^1]: Plain."),
+            (
+                "b.md",
+                Some("sources:\n  - { resource: https://x }"),
+                "A note.[^1]\n\n[^1]: Plain.",
+            ),
+        ]);
+        assert!(footnote_warnings(&b).is_empty(), "{:?}", b.warnings);
+    }
+
+    /// Regression: a footnote that needs no warning gets none.
+    #[test]
+    fn a_self_citation_id_matches_its_footnote() {
+        let b = bundle_with(&[(
+            "a.md",
+            Some("sources:\n  - { id: me, resource: /a.md }"),
+            "Claim.[^me]",
+        )]);
+        assert!(footnote_warnings(&b).is_empty(), "{:?}", b.warnings);
     }
 
     #[test]
