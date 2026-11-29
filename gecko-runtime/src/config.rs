@@ -293,27 +293,33 @@ impl GeckoConfig {
     }
 
     /// Parses the text of the `gecko.toml` at `path`. A failure names
-    /// `identity.actor` when that key is what the parser refused.
+    /// `identity.actor` when that key is present and is not a valid actor name,
+    /// even if another key is also at fault; any other failure names no field.
     fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
         let parse_err = match toml::from_str::<GeckoConfig>(text) {
             Ok(cfg) => return Ok(cfg),
             Err(e) => e,
         };
         let context = format!("Failed to parse {}", path.display());
-        let bad_actor = toml::from_str::<toml::Table>(text)
+        let actor = toml::from_str::<toml::Table>(text)
             .ok()
-            .and_then(|doc| {
-                doc.get("identity")?
-                    .get("actor")?
-                    .as_str()
-                    .map(str::to_string)
-            })
-            .and_then(|raw| ActorName::try_from(raw).err());
-        Err(match bad_actor {
-            Some(actor_err) => RuntimeError::config(
+            .and_then(|doc| doc.get("identity")?.get("actor").cloned());
+        Err(match actor {
+            Some(toml::Value::String(raw)) => match ActorName::try_from(raw) {
+                Err(actor_err) => RuntimeError::config(
+                    Some("identity.actor"),
+                    &format!("{context}: invalid `identity.actor`"),
+                    actor_err,
+                ),
+                Ok(_) => RuntimeError::config(None, &context, parse_err),
+            },
+            Some(other) => RuntimeError::config(
                 Some("identity.actor"),
-                &format!("{context}: invalid `identity.actor`"),
-                actor_err,
+                &format!(
+                    "{context}: `identity.actor` must be a string, not {}",
+                    other.type_str()
+                ),
+                parse_err,
             ),
             None => RuntimeError::config(None, &context, parse_err),
         })
@@ -412,7 +418,14 @@ pub(crate) fn build_extensions(
     extensions.push(mem_gecko::extension());
     info!(extension = "mem-gecko", "Registered substrate (forced-on)");
 
+    let mut seen = std::collections::HashSet::new();
     for name in &cfg.extensions.enabled {
+        if !seen.insert(name.as_str()) {
+            return Err(RuntimeError::config_message(
+                Some("extensions.enabled"),
+                format!("extension '{name}' is listed more than once"),
+            ));
+        }
         match name.as_str() {
             // Already forced-on; listing it explicitly is a harmless no-op.
             "mem" => {}
@@ -564,6 +577,66 @@ mod tests {
         std::fs::write(&path, "[identity]\nactor = \" human:eddie \"\n").unwrap();
         let cfg = GeckoConfig::load(&path).unwrap();
         assert_eq!(cfg.identity.actor.as_str(), "human:eddie");
+    }
+
+    #[test]
+    fn a_non_string_actor_names_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(&path, "[identity]\nactor = 123\n").unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field.as_deref(), Some("identity.actor"));
+                assert!(
+                    message.contains("must be a string, not integer"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a Config error on identity.actor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unrelated_parse_error_names_no_field_beside_a_valid_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[identity]\nactor = \"human:eddie\"\n[typedb]\nmode = \"nonsense\"\n",
+        )
+        .unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field, None);
+                assert!(message.contains("mode"), "{message}");
+            }
+            other => panic!("expected a Config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_duplicate_extension_name_is_a_config_error() {
+        let cases: &[[&str; 2]] = &[
+            ["mem", "mem"],
+            #[cfg(feature = "cyber")]
+            ["cyber", "cyber"],
+        ];
+        for names in cases {
+            let cfg = GeckoConfig {
+                extensions: ExtSel {
+                    enabled: names.iter().map(|n| n.to_string()).collect(),
+                },
+                ..GeckoConfig::default()
+            };
+            match build_extensions(&cfg) {
+                Err(RuntimeError::Config { field, message, .. }) => {
+                    assert_eq!(field.as_deref(), Some("extensions.enabled"));
+                    assert!(message.contains(names[0]), "{message}");
+                    assert!(message.contains("more than once"), "{message}");
+                }
+                other => panic!("expected a Config error, got {:?}", other.err()),
+            }
+        }
     }
 
     #[test]
