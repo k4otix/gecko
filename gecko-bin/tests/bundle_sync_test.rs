@@ -1947,3 +1947,193 @@ async fn an_edited_bundle_json_description_reaches_the_database() {
     sync_dir(&mut db, dir.path()).await;
     assert!(bundle_values(&mut db, "description").await.is_empty());
 }
+
+const SIGNALS: &str = "sources:
+  - id: ga4
+    resource: https://example.com/schema
+    title: GA4 schema
+    author: \"team:ga4\"
+    usage_count: 5000
+    last_modified: \"2026-05-30T00:00:00Z\"
+    usage_window: { from: \"2026-06-01T00:00:00Z\", to: \"2026-06-30T00:00:00Z\" }";
+
+/// The citations from concept `id` to the external resource `url`.
+async fn cites_external(db: &mut TypeDbRouter, id: &str, url: &str) -> usize {
+    count(
+        db,
+        &format!(
+            r#"match $c isa concept, has concept-id "{id}";
+                     $e isa external-resource, has target-url "{url}";
+                     $x isa citation, links (citing-concept: $c, cited-resource: $e);"#
+        ),
+    )
+    .await
+}
+
+/// The citations from concept `from` to concept `to`.
+async fn cites_concept(db: &mut TypeDbRouter, from: &str, to: &str) -> usize {
+    count(
+        db,
+        &format!(
+            r#"match $c isa concept, has concept-id "{from}";
+                     $t isa concept, has concept-id "{to}";
+                     $x isa citation, links (citing-concept: $c, cited-resource: $t);"#
+        ),
+    )
+    .await
+}
+
+async fn all_citations(db: &mut TypeDbRouter) -> usize {
+    count(db, "match $x isa citation;").await
+}
+
+/// The citations owning attribute `attr`, with value `value` when given.
+async fn citations_with(db: &mut TypeDbRouter, attr: &str, value: Option<&str>) -> usize {
+    let has = match value {
+        Some(v) => format!("has {attr} {v}"),
+        None => format!("has {attr} $v"),
+    };
+    count(db, &format!("match $x isa citation, {has};")).await
+}
+
+#[tokio::test]
+async fn an_external_source_round_trips_with_its_signals() {
+    let test_db = TestDb::new("gecko_test_sync_source_signals");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "a.md", SIGNALS);
+    for _ in 0..2 {
+        sync_dir(&mut db, dir.path()).await;
+        assert_eq!(
+            cites_external(&mut db, "a", "https://example.com/schema").await,
+            1
+        );
+        assert_eq!(all_citations(&mut db).await, 1);
+        for (attr, value) in [
+            ("source-id", Some("\"ga4\"")),
+            ("source-title", Some("\"GA4 schema\"")),
+            ("source-author", Some("\"team:ga4\"")),
+            ("usage-count", Some("5000")),
+            ("source-last-modified", None),
+            ("usage-window-from", None),
+            ("usage-window-to", None),
+        ] {
+            assert_eq!(citations_with(&mut db, attr, value).await, 1, "{attr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_source_to_a_concept_cites_the_concept() {
+    let test_db = TestDb::new("gecko_test_sync_source_concept");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "a.md", "sources:\n  - { resource: /b.md }");
+    write_concept_with(dir.path(), "b.md", "title: B");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_concept(&mut db, "a", "b").await, 1);
+    assert_eq!(count(&mut db, "match $e isa external-resource;").await, 0);
+}
+
+#[tokio::test]
+async fn a_cited_concept_that_comes_and_goes_switches_the_edge() {
+    let test_db = TestDb::new("gecko_test_sync_source_drift");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "a.md", "sources:\n  - { resource: /b.md }");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_external(&mut db, "a", "/b.md").await, 1);
+
+    write_concept_with(dir.path(), "b.md", "title: B");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_concept(&mut db, "a", "b").await, 1);
+    assert_eq!(all_citations(&mut db).await, 1, "no stale external edge");
+
+    fs::remove_file(dir.path().join("b.md")).unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_external(&mut db, "a", "/b.md").await, 1);
+    assert_eq!(all_citations(&mut db).await, 1);
+}
+
+/// Each signal stays on its own edge: the one keyed by `id` and the one without.
+#[tokio::test]
+async fn mixed_keys_on_one_target_stay_two_edges() {
+    let test_db = TestDb::new("gecko_test_sync_source_mixed_keys");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(
+        dir.path(),
+        "a.md",
+        "sources:\n  - { id: a, resource: https://x, title: One }\n  - { resource: https://x, title: Two }",
+    );
+    for _ in 0..2 {
+        sync_dir(&mut db, dir.path()).await;
+        assert_eq!(all_citations(&mut db).await, 2);
+        assert_eq!(citations_with(&mut db, "source-id", Some("\"a\"")).await, 1);
+        assert_eq!(citations_with(&mut db, "source-title", None).await, 2);
+        assert_eq!(
+            count(
+                &mut db,
+                r#"match $x isa citation, has source-id "a", has source-title "One";"#
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &mut db,
+                r#"match $x isa citation, has source-title "Two";
+                         not { $x has source-id $i; };"#
+            )
+            .await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_concept_that_gains_sources_loses_its_body_citations() {
+    let test_db = TestDb::new("gecko_test_sync_source_replaces_body");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    let page = dir.path().join("a.md");
+    fs::write(&page, "---\ntype: guide\n---\n\nSee [y](https://y).\n").unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_external(&mut db, "a", "https://y").await, 1);
+
+    fs::write(
+        &page,
+        "---\ntype: guide\nsources:\n  - { resource: https://x }\n---\n\nSee [y](https://y).\n",
+    )
+    .unwrap();
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(cites_external(&mut db, "a", "https://y").await, 0);
+    assert_eq!(cites_external(&mut db, "a", "https://x").await, 1);
+}
+
+#[tokio::test]
+async fn the_openwiki_bundle_syncs_its_sources() {
+    let test_db = TestDb::new("gecko_test_sync_openwiki_sources");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let bundle = parse_bundle(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../openwiki"))
+        .expect("openwiki/ parses");
+    assert_eq!(bundle.citations.len(), 75, "one citation per sources entry");
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("openwiki/ syncs");
+    assert_eq!(all_citations(&mut db).await, 75);
+    assert_eq!(
+        count(
+            &mut db,
+            r#"match $c isa concept, has metadata-json $m; $m contains "\"sources\"";"#
+        )
+        .await,
+        0
+    );
+}

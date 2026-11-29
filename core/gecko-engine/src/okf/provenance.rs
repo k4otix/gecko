@@ -176,7 +176,7 @@ pub(crate) fn take_provenance(
 
 /// A timestamp in one of OKF §5's two forms, as UTC: an RFC 3339 `date-time` (seconds
 /// and an offset required), or a `full-date`, which means the start of that day in UTC.
-fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     let s = v.as_str()?;
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Some(t.with_timezone(&Utc));

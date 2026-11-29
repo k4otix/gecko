@@ -188,12 +188,55 @@ pub struct OkfSupersession {
     pub target_id: String,
 }
 
-/// An external citation link (e.g. a URL) found in a concept's body.
+/// What a citation cites: a concept of the same bundle, or a source outside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CitationTarget {
+    /// A concept of the bundle, by its id.
+    Concept(String),
+    /// A source outside the bundle, as written: a URL, a locator nobody can follow, or
+    /// a scope descriptor.
+    External(String),
+}
+
+/// Where a citation comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CitationOrigin {
+    /// An http(s) link in the body of a concept that has no `sources`.
+    BodyLink {
+        /// The link's display text.
+        link_text: String,
+    },
+    /// An entry of the concept's OKF `sources` (§5.1), with its signals.
+    Source(OkfSourceSignals),
+}
+
+/// The keys of one OKF `sources` entry (§5.1) besides its `resource`. Each is `None`
+/// when the entry does not state it, or states it in a form that cannot be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OkfSourceSignals {
+    /// The key a footnote label names to attribute a claim to this source.
+    pub id: Option<String>,
+    /// A label for humans.
+    pub title: Option<String>,
+    /// Who or what made the source, as an actor.
+    pub author: Option<String>,
+    /// How often something used the resource during `usage_window`.
+    pub usage_count: Option<i64>,
+    /// When the source itself last changed.
+    pub last_modified: Option<DateTime<Utc>>,
+    /// The `(from, to)` range of `usage_count`; present only with a count.
+    pub usage_window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+/// A concept's citation of a source: an OKF `sources` entry, or a body link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OkfCitation {
+    /// The citing concept.
     pub source_id: String,
-    pub target_url: String,
-    pub link_text: String,
+    /// What it cites.
+    pub target: CitationTarget,
+    /// Where the citation comes from.
+    pub origin: CitationOrigin,
 }
 
 /// A parent-child directory hierarchy edge.
@@ -226,6 +269,9 @@ pub struct OkfBundle {
     pub bundle_license: Option<String>,
     pub concepts: Vec<OkfConcept>,
     pub links: Vec<OkfLink>,
+    /// The bundle's citations: the http(s) body links of each concept without
+    /// `sources`, then the resolved `sources` entries of each concept with them, each
+    /// group in concept order.
     pub citations: Vec<OkfCitation>,
     pub hierarchy: Vec<HierarchyEdge>,
     /// Each deprecated concept's resolved `superseded_by`, in concept order.
@@ -235,7 +281,9 @@ pub struct OkfBundle {
     /// Warnings about what the parser skipped or could not read: the root index's
     /// metadata, then each skipped symlink in walk order, then each Markdown file
     /// that is not a concept and each unreadable concept value, in file order, then each
-    /// `superseded_by` that gives no edge, in concept order. A concept's value stays in
+    /// `superseded_by` that gives no edge, then each `sources` entry that names its own
+    /// concept or repeats an earlier target, then each footnote label that matches no
+    /// `sources` id, in concept order. A concept's value stays in
     /// its `metadata-json` as written; an unreadable root-index value (`okf_version`,
     /// `title`, `description` or `license`) is not recorded.
     pub warnings: Vec<String>,

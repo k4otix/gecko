@@ -50,7 +50,10 @@ use crate::db::required::{defines_attribute, defines_relation, required_attribut
 use crate::db::router::{DbError, TypeDbRouter};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
-use crate::okf::types::{OkfBundle, OkfConcept, TypedAttrValue};
+use crate::okf::types::{
+    CitationOrigin, CitationTarget, OkfBundle, OkfCitation, OkfConcept, OkfSourceSignals,
+    TypedAttrValue,
+};
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 /// Results of a bundle sync operation.
@@ -230,13 +233,14 @@ pub async fn sync_bundle(
     }
     // One schema read serves the retirement step and the OKF guards: a library
     // caller may sync against a schema that predates `verification`, `okf-version`,
-    // `concept-supersession` or `okf-license`, and a delete naming an undefined type
-    // fails to parse.
+    // `concept-supersession`, `okf-license` or `source-id`, and a query naming an
+    // undefined type fails to parse.
     let schema = db.database_schema().await?;
     let has_verification = defines_attribute(&schema, "verified-by");
     let has_okf_version = defines_attribute(&schema, "okf-version");
     let has_supersession = defines_relation(&schema, "concept-supersession");
     let has_okf_license = defines_attribute(&schema, "okf-license");
+    let has_source_id = defines_attribute(&schema, "source-id");
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
@@ -392,7 +396,7 @@ pub async fn sync_bundle(
     // 8. Hierarchy, links, citations (idempotent via not-exists guards).
     create_hierarchy(&tx, manifest).await?;
     let links_attempted = create_links(&tx, manifest).await?;
-    let citations_attempted = create_citations(&tx, manifest).await?;
+    let citations_attempted = create_citations(&tx, manifest, has_source_id).await?;
     let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
     // 9. Extension writes share the transaction, so they commit or roll back with it.
@@ -1435,14 +1439,36 @@ async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<
     Ok(attempted)
 }
 
-/// Creates external-resource citation nodes and links. Returns the number of
-/// citations attempted.
-async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, DbError> {
-    // Deduplicate the external-resource URLs (keyed by target-url).
-    let mut urls: Vec<&str> = manifest
+/// Creates each citation of the bundle: the `external-resource` nodes it cites (`put`
+/// by `target-url`), then one edge per key (citing concept, target, `source-id`),
+/// then each signal of a `sources` entry on its edge. Returns the number of edges
+/// attempted.
+///
+/// The parser already gives one citation per key; the dedup here keeps one write
+/// from carrying two rows the `not` guard cannot tell apart. `has_source_id` says
+/// whether the schema defines `source-id`: the guard for an edge without one names
+/// it only then, so a body-link citation still syncs against an older schema.
+async fn create_citations(
+    tx: &Transaction,
+    manifest: &OkfBundle,
+    has_source_id: bool,
+) -> Result<usize, DbError> {
+    let mut seen: BTreeSet<(&str, bool, &str, Option<&str>)> = BTreeSet::new();
+    let edges: Vec<&OkfCitation> = manifest
         .citations
         .iter()
-        .map(|c| c.target_url.as_str())
+        .filter(|c| {
+            let (concept, target) = target_of(c);
+            seen.insert((c.source_id.as_str(), concept, target, source_id(c)))
+        })
+        .collect();
+
+    let mut urls: Vec<&str> = edges
+        .iter()
+        .filter_map(|c| match &c.target {
+            CitationTarget::External(url) => Some(url.as_str()),
+            CitationTarget::Concept(_) => None,
+        })
         .collect();
     urls.sort();
     urls.dedup();
@@ -1455,33 +1481,161 @@ async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usiz
     )
     .await?;
 
-    // One row per (citing concept, URL); the first occurrence keeps its text.
-    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-    let rows: Vec<Vec<GivenRowEntry>> = manifest
-        .citations
-        .iter()
-        .filter(|c| seen.insert((c.source_id.as_str(), c.target_url.as_str())))
-        .map(|c| {
-            vec![
-                str_entry(&c.source_id),
-                str_entry(&c.target_url),
-                str_entry(&c.link_text),
-            ]
-        })
-        .collect();
-    let attempted = rows.len();
-    run_rows(
-        tx,
-        "given $src: string, $url: string, $txt: string; \
-         match $s isa concept, has concept-id $sid; $sid == $src; \
-               $ext isa external-resource, has target-url $eu; $eu == $url; \
-               not { $cit isa citation, links (citing-concept: $s, cited-resource: $ext); }; \
-         insert $nc isa citation, links (citing-concept: $s, cited-resource: $ext), has link-text == $txt;",
-        &["src", "url", "txt"],
-        rows,
-    )
-    .await?;
-    Ok(attempted)
+    let unkeyed_guard = if has_source_id {
+        "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
+               not { $cit has source-id $x; }; };"
+    } else {
+        "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); };"
+    };
+    for concept_target in [true, false] {
+        let target_match = if concept_target {
+            "$t isa concept, has concept-id $tid; $tid == $tgt;"
+        } else {
+            "$t isa external-resource, has target-url $tu; $tu == $tgt;"
+        };
+        let ends =
+            format!("match $s isa concept, has concept-id $scid; $scid == $src; {target_match} ");
+        let of_kind: Vec<&&OkfCitation> = edges
+            .iter()
+            .filter(|c| target_of(c).0 == concept_target)
+            .collect();
+        let row = |c: &OkfCitation| vec![str_entry(&c.source_id), str_entry(target_of(c).1)];
+
+        let mut keyed = Vec::new();
+        let mut unkeyed = Vec::new();
+        let mut body_links = Vec::new();
+        for c in &of_kind {
+            match (&c.origin, source_id(c)) {
+                (_, Some(id)) => keyed.push([row(c), vec![str_entry(id)]].concat()),
+                (CitationOrigin::Source(_), None) => unkeyed.push(row(c)),
+                (CitationOrigin::BodyLink { link_text }, None) => {
+                    body_links.push([row(c), vec![str_entry(link_text)]].concat())
+                }
+            }
+        }
+        run_rows(
+            tx,
+            &format!(
+                "given $src: string, $tgt: string, $sid: string; {ends}\
+                 not {{ $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
+                        has source-id $i; $i == $sid; }}; \
+                 insert $nc isa citation, links (citing-concept: $s, cited-resource: $t), \
+                        has source-id == $sid;"
+            ),
+            &["src", "tgt", "sid"],
+            keyed,
+        )
+        .await?;
+        run_rows(
+            tx,
+            &format!(
+                "given $src: string, $tgt: string; {ends}{unkeyed_guard} \
+                 insert $nc isa citation, links (citing-concept: $s, cited-resource: $t);"
+            ),
+            &["src", "tgt"],
+            unkeyed,
+        )
+        .await?;
+        run_rows(
+            tx,
+            &format!(
+                "given $src: string, $tgt: string, $txt: string; {ends}{unkeyed_guard} \
+                 insert $nc isa citation, links (citing-concept: $s, cited-resource: $t), \
+                        has link-text == $txt;"
+            ),
+            &["src", "tgt", "txt"],
+            body_links,
+        )
+        .await?;
+
+        // Each signal is attached to its edge, found by the same key.
+        for (attr, value_type) in SIGNAL_ATTRIBUTES {
+            let mut keyed = Vec::new();
+            let mut unkeyed = Vec::new();
+            for c in &of_kind {
+                let CitationOrigin::Source(signals) = &c.origin else {
+                    continue;
+                };
+                let Some(value) = signal_value(signals, attr) else {
+                    continue;
+                };
+                match source_id(c) {
+                    Some(id) => keyed.push([row(c), vec![str_entry(id), value]].concat()),
+                    None => unkeyed.push([row(c), vec![value]].concat()),
+                }
+            }
+            run_rows(
+                tx,
+                &format!(
+                    "given $src: string, $tgt: string, $sid: string, $val: {value_type}; {ends}\
+                     $cit isa citation, links (citing-concept: $s, cited-resource: $t), \
+                          has source-id $i; $i == $sid; \
+                     insert $cit has {attr} == $val;"
+                ),
+                &["src", "tgt", "sid", "val"],
+                keyed,
+            )
+            .await?;
+            run_rows(
+                tx,
+                &format!(
+                    "given $src: string, $tgt: string, $val: {value_type}; {ends}\
+                     $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
+                     not {{ $cit has source-id $x; }}; \
+                     insert $cit has {attr} == $val;"
+                ),
+                &["src", "tgt", "val"],
+                unkeyed,
+            )
+            .await?;
+        }
+    }
+    Ok(edges.len())
+}
+
+/// The `source-id` of a citation from a `sources` entry, if it has one.
+fn source_id(c: &OkfCitation) -> Option<&str> {
+    match &c.origin {
+        CitationOrigin::Source(signals) => signals.id.as_deref(),
+        CitationOrigin::BodyLink { .. } => None,
+    }
+}
+
+/// Whether a citation's target is a concept, and its concept id or value.
+fn target_of(c: &OkfCitation) -> (bool, &str) {
+    match &c.target {
+        CitationTarget::Concept(id) => (true, id.as_str()),
+        CitationTarget::External(value) => (false, value.as_str()),
+    }
+}
+
+/// The signal attributes a `sources` entry's citation owns besides `source-id`, with
+/// their value types.
+const SIGNAL_ATTRIBUTES: [(&str, &str); 6] = [
+    ("source-title", "string"),
+    ("source-author", "string"),
+    ("usage-count", "integer"),
+    ("source-last-modified", "datetime"),
+    ("usage-window-from", "datetime"),
+    ("usage-window-to", "datetime"),
+];
+
+/// The value of the signal `attr` (one of [`SIGNAL_ATTRIBUTES`]), when the entry has it.
+fn signal_value(signals: &OkfSourceSignals, attr: &str) -> Option<GivenRowEntry> {
+    match attr {
+        "source-title" => signals.title.as_deref().map(str_entry),
+        "source-author" => signals.author.as_deref().map(str_entry),
+        "usage-count" => signals
+            .usage_count
+            .map(|n| GivenRowEntry::Value(Value::Integer(n))),
+        "source-last-modified" => signals.last_modified.as_ref().map(dt_entry),
+        "usage-window-from" => signals
+            .usage_window
+            .as_ref()
+            .map(|(from, _)| dt_entry(from)),
+        "usage-window-to" => signals.usage_window.as_ref().map(|(_, to)| dt_entry(to)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
