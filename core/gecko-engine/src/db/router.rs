@@ -212,16 +212,22 @@ impl fmt::Debug for DbConfig {
     }
 }
 
-/// Builds a `map_err` closure that turns any displayable driver error into the
-/// given [`DbError`] variant via `.to_string()`. Factors out the
-/// `.map_err(|e| DbError::X(e.to_string()))` pattern repeated across this
-/// module's driver calls; `ctor` is one of `DbError`'s tuple-variant
-/// constructors (e.g. `DbError::Admin`).
+/// Builds a `map_err` closure that turns any displayable error into the given
+/// [`DbError`] variant via `.to_string()`; `ctor` is one of `DbError`'s
+/// tuple-variant constructors (e.g. `DbError::ConnectionConfig`). Driver errors go
+/// through [`classified`] instead, so a lost connection keeps its class.
 fn to_db_err<E: std::fmt::Display>(ctor: fn(String) -> DbError) -> impl Fn(E) -> DbError {
     move |e| ctor(e.to_string())
 }
 
-/// Driver connection errors that mean the server could not be reached.
+/// Builds a `map_err` closure that classifies a driver error with [`classify`],
+/// falling back to `otherwise`.
+fn classified(otherwise: fn(String) -> DbError) -> impl Fn(typedb_driver::Error) -> DbError {
+    move |e| classify(e, otherwise)
+}
+
+/// Driver connection errors that mean the server could not be reached or did not
+/// answer.
 fn is_unreachable(e: &ConnectionError) -> bool {
     matches!(
         e,
@@ -234,6 +240,8 @@ fn is_unreachable(e: &ConnectionError) -> bool {
             | ConnectionError::ServerConnectionIsClosedUnexpectedly
             | ConnectionError::UnexpectedConnectionClose
             | ConnectionError::NoPrimaryServer
+            | ConnectionError::RequestTimeout { .. }
+            | ConnectionError::ServerUnavailable { .. }
     )
 }
 
@@ -248,6 +256,12 @@ fn is_connection_config(e: &ConnectionError) -> bool {
             | ConnectionError::SchemeTlsSettingsMismatch { .. }
     )
 }
+
+/// The rendered code of [`ConnectionError::SchemeTlsSettingsMismatch`], which
+/// cannot be built here to render it: its `scheme` field is an `http` type this
+/// crate does not depend on. `a_scheme_tls_mismatch_is_a_connection_config_error`
+/// pins it against the driver.
+const SCHEME_TLS_MISMATCH_CODE: &str = "[CXN38]";
 
 /// The class of the credential or configuration cause a
 /// [`ConnectionError::ServerConnectionFailed`] carries in its `details`, if any.
@@ -268,20 +282,22 @@ fn wrapped_cause(details: &str) -> Option<fn(String) -> DbError> {
             address: String::new(),
         },
     ];
-    if config.into_iter().any(carries) {
+    if config.into_iter().any(carries) || details.contains(SCHEME_TLS_MISMATCH_CODE) {
         return Some(DbError::ConnectionConfig);
     }
     None
 }
 
-/// Classifies an error from `TypeDBDriver::new` by its driver variant. A
-/// `ServerConnectionFailed` whose details carry the error code of a credential or
-/// configuration cause takes that cause's class; anything unrecognised is
-/// [`DbError::Admin`].
-fn classify_connect_error(e: typedb_driver::Error) -> DbError {
+/// Classifies a driver error by its variant: a connection error that is a
+/// credential, configuration or reachability failure takes that class (a
+/// `ServerConnectionFailed` whose details carry the code of a credential or
+/// configuration cause takes that cause's class), and anything else is
+/// `otherwise`. Connecting and every later request classify alike, so a server
+/// lost mid-session is [`DbError::Unreachable`] whatever the request was.
+fn classify(e: typedb_driver::Error, otherwise: fn(String) -> DbError) -> DbError {
     let message = e.to_string();
     let typedb_driver::Error::Connection(conn) = &e else {
-        return DbError::Admin(message);
+        return otherwise(message);
     };
     if let ConnectionError::ServerConnectionFailed { details, .. } = conn
         && let Some(ctor) = wrapped_cause(details)
@@ -295,8 +311,14 @@ fn classify_connect_error(e: typedb_driver::Error) -> DbError {
     } else if is_unreachable(conn) {
         DbError::Unreachable(message)
     } else {
-        DbError::Admin(message)
+        otherwise(message)
     }
+}
+
+/// Classifies an error from `TypeDBDriver::new`; anything unrecognised is
+/// [`DbError::Admin`].
+fn classify_connect_error(e: typedb_driver::Error) -> DbError {
+    classify(e, DbError::Admin)
 }
 
 /// TypeDB connection and transaction router.
@@ -394,14 +416,14 @@ impl TypeDbRouter {
             .databases()
             .contains(&db_name)
             .await
-            .map_err(to_db_err(DbError::Admin))?;
+            .map_err(classified(DbError::Admin))?;
 
         if !exists {
             driver
                 .databases()
                 .create(&db_name)
                 .await
-                .map_err(to_db_err(DbError::Admin))?;
+                .map_err(classified(DbError::Admin))?;
             info!(database = %db_name, "Created database");
         }
 
@@ -425,14 +447,17 @@ impl TypeDbRouter {
             .databases()
             .contains(name)
             .await
-            .map_err(to_db_err(DbError::Admin))?;
+            .map_err(classified(DbError::Admin))?;
         if exists {
             let database = driver
                 .databases()
                 .get(name)
                 .await
-                .map_err(to_db_err(DbError::Admin))?;
-            database.delete().await.map_err(to_db_err(DbError::Admin))?;
+                .map_err(classified(DbError::Admin))?;
+            database
+                .delete()
+                .await
+                .map_err(classified(DbError::Admin))?;
             info!(database = %name, "Deleted database");
         }
         Ok(())
@@ -445,7 +470,7 @@ impl TypeDbRouter {
             .databases()
             .all()
             .await
-            .map_err(to_db_err(DbError::Admin))?;
+            .map_err(classified(DbError::Admin))?;
         Ok(all.iter().map(|d| d.name().to_string()).collect())
     }
 
@@ -458,10 +483,10 @@ impl TypeDbRouter {
             .databases()
             .get(&db_name)
             .await
-            .map_err(to_db_err(DbError::Schema))?
+            .map_err(classified(DbError::Schema))?
             .schema()
             .await
-            .map_err(to_db_err(DbError::Schema))
+            .map_err(classified(DbError::Schema))
     }
 
     /// Installs a TypeQL schema definition into the database, safely re-appliable.
@@ -501,7 +526,7 @@ impl TypeDbRouter {
         let tx = driver
             .transaction(&db_name, TransactionType::Schema)
             .await
-            .map_err(to_db_err(DbError::Schema))?;
+            .map_err(classified(DbError::Schema))?;
 
         for m in &pending {
             tx.query(m.tql)
@@ -511,10 +536,10 @@ impl TypeDbRouter {
         for query in &queries {
             tx.query(query.as_str())
                 .await
-                .map_err(to_db_err(DbError::Schema))?;
+                .map_err(classified(DbError::Schema))?;
         }
 
-        tx.commit().await.map_err(to_db_err(DbError::Schema))?;
+        tx.commit().await.map_err(classified(DbError::Schema))?;
 
         for m in &pending {
             info!(database = %db_name, migration = m.id, "Schema migration applied");
@@ -531,7 +556,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Write)
             .await
-            .map_err(to_db_err(DbError::Transaction))
+            .map_err(classified(DbError::Transaction))
     }
 
     /// Begins a schema transaction, bypassing [`apply_schema`](Self::apply_schema)'s
@@ -544,7 +569,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Schema)
             .await
-            .map_err(to_db_err(DbError::Schema))
+            .map_err(classified(DbError::Schema))
     }
 
     /// Begins a read transaction.
@@ -555,7 +580,7 @@ impl TypeDbRouter {
         driver
             .transaction(&db_name, TransactionType::Read)
             .await
-            .map_err(to_db_err(DbError::Transaction))
+            .map_err(classified(DbError::Transaction))
     }
 
     /// Reads the connected server's version string (e.g. `"3.12.0"`), connecting
@@ -567,7 +592,7 @@ impl TypeDbRouter {
         let version = driver
             .server_version()
             .await
-            .map_err(to_db_err(DbError::Admin))?;
+            .map_err(classified(DbError::Admin))?;
         Ok(version.version().to_string())
     }
 
@@ -608,7 +633,7 @@ impl GraphHandle {
         self.driver
             .transaction(&self.database, TransactionType::Read)
             .await
-            .map_err(to_db_err(DbError::Transaction))
+            .map_err(classified(DbError::Transaction))
     }
 
     /// Acquires the single-writer gate, then opens a write transaction. Acquiring
@@ -626,7 +651,7 @@ impl GraphHandle {
             .driver
             .transaction(&self.database, TransactionType::Write)
             .await
-            .map_err(to_db_err(DbError::Transaction))?;
+            .map_err(classified(DbError::Transaction))?;
         Ok(WriteTransaction {
             tx,
             _permit: permit,
@@ -653,7 +678,7 @@ impl WriteTransaction {
     /// Commits the batch, holding the writer gate until the commit resolves.
     pub async fn commit(self) -> Result<(), DbError> {
         let WriteTransaction { tx, _permit } = self;
-        tx.commit().await.map_err(to_db_err(DbError::Transaction))
+        tx.commit().await.map_err(classified(DbError::Transaction))
     }
 }
 
@@ -756,6 +781,15 @@ mod tests {
             DbError::ConnectionConfig(_)
         ));
 
+        let timeout = ConnectionError::request_timeout(std::time::Duration::from_secs(2));
+        assert!(
+            matches!(
+                classify_connect_error(timeout.into()),
+                DbError::Unreachable(_)
+            ),
+            "an unresponsive server"
+        );
+
         assert!(matches!(
             classify_connect_error(typedb_driver::Error::Other("boom".to_string())),
             DbError::Admin(_)
@@ -766,6 +800,41 @@ mod tests {
         ));
     }
 
+    /// A request after connecting keeps a lost connection's class instead of the
+    /// request's own; any other failure is the request's.
+    #[test]
+    fn post_connect_errors_keep_their_connection_class() {
+        for otherwise in [DbError::Admin, DbError::Transaction, DbError::Schema] {
+            let lost = classify(ConnectionError::ServerConnectionIsClosed.into(), otherwise);
+            assert!(matches!(lost, DbError::Unreachable(_)), "{lost:?}");
+            let expired = classify(
+                connect_failed(ConnectionError::TokenCredentialInvalid),
+                otherwise,
+            );
+            assert!(matches!(expired, DbError::Auth(_)), "{expired:?}");
+        }
+        let other = || typedb_driver::Error::Other("no such database".to_string());
+        assert!(matches!(
+            classify(other(), DbError::Admin),
+            DbError::Admin(_)
+        ));
+        assert!(matches!(
+            classify(other(), DbError::Transaction),
+            DbError::Transaction(_)
+        ));
+        assert!(matches!(
+            classify(other(), DbError::Schema),
+            DbError::Schema(_)
+        ));
+        assert!(matches!(
+            classify(
+                ConnectionError::TransactionIsClosed.into(),
+                DbError::Transaction
+            ),
+            DbError::Transaction(_)
+        ));
+    }
+
     #[tokio::test]
     async fn a_malformed_address_is_a_connection_config_error() {
         let mut router = TypeDbRouter::new(DbConfig {
@@ -773,6 +842,19 @@ mod tests {
             ..unreachable_config()
         });
         let err = router.connect().await.unwrap_err();
+        assert!(matches!(err, DbError::ConnectionConfig(_)), "{err:?}");
+    }
+
+    /// The driver refuses an `https://` address with TLS disabled before any network
+    /// I/O, wrapping `[CXN38]` in the `ServerConnectionFailed` of the connect.
+    #[tokio::test]
+    async fn a_scheme_tls_mismatch_is_a_connection_config_error() {
+        let mut router = TypeDbRouter::new(DbConfig {
+            address: "https://127.0.0.1:1".to_string(),
+            ..unreachable_config()
+        });
+        let err = router.connect().await.unwrap_err();
+        assert!(err.to_string().contains("[CXN38]"), "{err}");
         assert!(matches!(err, DbError::ConnectionConfig(_)), "{err:?}");
     }
 
