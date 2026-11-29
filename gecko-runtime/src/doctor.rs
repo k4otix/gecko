@@ -16,6 +16,7 @@
 //! so a broken config never panics the checker.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,7 @@ use gecko_semantic_index::fetch;
 
 use crate::ConnectionOpts;
 use crate::config::{self, GeckoConfig, TypedbMode};
+use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
 
 /// The precondition checks `gecko doctor` can run.
@@ -449,11 +451,37 @@ fn check_embedder() -> CheckResult {
 
 // ── driver ──────────────────────────────────────────────────────────────────
 
+/// Runs the filesystem-touching check `name` off the async runtime; a panic in it
+/// is a failed check.
+async fn off_thread(
+    name: &'static str,
+    check: impl FnOnce() -> CheckResult + Send + 'static,
+) -> CheckResult {
+    blocking(name, check)
+        .await
+        .unwrap_or_else(|e| CheckResult::fail(name, e.to_string(), None))
+}
+
 /// Runs the requested checks. Only the checks asked for run: `--check model` (used
 /// by setup.sh) must not connect to TypeDB, and `--check config` does no network
 /// I/O.
 pub async fn run(opts: &DoctorOpts) -> DoctorReport {
-    let loaded = load_config_lenient(&opts.config_path);
+    let path = opts.config_path.clone();
+    let loaded = Arc::new(
+        match blocking("config load", {
+            let path = path.clone();
+            move || load_config_lenient(&path)
+        })
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(e) => LoadedConfig {
+                path,
+                cfg: GeckoConfig::default(),
+                status: ConfigState::Broken(e.to_string()),
+            },
+        },
+    );
     let cfg = &loaded.cfg;
     let only_name = opts.only.map(DoctorCheck::as_str);
     let want = |name: &str| only_name.is_none_or(|o| o == name);
@@ -463,7 +491,8 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
         checks.push(check_config(&loaded));
     }
     if want("cache-dir") {
-        checks.push(check_cache_dir(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("cache-dir", move || check_cache_dir(&loaded.cfg)).await);
     }
     if want("typedb") {
         let address = opts
@@ -483,10 +512,12 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
         );
     }
     if want("model") {
-        checks.push(check_model(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("model", move || check_model(&loaded.cfg)).await);
     }
     if want("index") {
-        checks.push(check_index(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("index", move || check_index(&loaded.cfg)).await);
     }
     if want("embedder") {
         checks.push(check_embedder());
@@ -726,5 +757,43 @@ mod tests {
         let shown = format!("{opts:?}");
         assert!(!shown.contains("hunter2-doctor-secret"), "{shown}");
         assert!(shown.contains("[REDACTED]"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn run_reports_the_filesystem_checks_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let config = tmp.path().join("gecko.toml");
+        std::fs::write(
+            &config,
+            format!("cache_dir = {:?}\n", cache.to_string_lossy()),
+        )
+        .unwrap();
+        let conn = || ConnectionOpts {
+            address: Some("localhost:1729".into()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        };
+        let run_only = |only| DoctorOpts {
+            config_path: config.clone(),
+            conn: conn(),
+            only: Some(only),
+        };
+
+        let report = run(&run_only(DoctorCheck::Config)).await;
+        assert_eq!(report.checks[0].status, Status::Ok);
+        let report = run(&run_only(DoctorCheck::Index)).await;
+        assert_eq!(report.checks[0].name, "index");
+        let report = run(&run_only(DoctorCheck::Model)).await;
+        assert_eq!(report.checks[0].name, "model");
+
+        let missing = DoctorOpts {
+            config_path: tmp.path().join("absent.toml"),
+            conn: conn(),
+            only: Some(DoctorCheck::Config),
+        };
+        assert_eq!(run(&missing).await.checks[0].status, Status::Fail);
+        assert!(!cache.exists(), "doctor creates nothing");
     }
 }

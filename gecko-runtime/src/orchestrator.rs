@@ -471,12 +471,23 @@ mod host {
             .map_err(|e| caused("TypeDB dist acquisition task panicked", e))??
         };
         let data = data_dir(cache_root, PINNED_TYPEDB);
-        fs::create_dir_all(&data)
-            .map_err(|e| caused(format!("cannot create data dir {}", data.display()), e))?;
         let log = logfile_path(cache_root, PINNED_TYPEDB);
+        let pidfile = pidfile_path(cache_root, PINNED_TYPEDB);
 
-        let pid = spawn_server(&server_bin, port, &data, &log)?;
-        write_pidfile(&pidfile_path(cache_root, PINNED_TYPEDB), pid)?;
+        // Creating the data dir and log, spawning the child and writing the pidfile
+        // are blocking filesystem and process calls — run them off the async runtime.
+        let pid = {
+            let log = log.clone();
+            tokio::task::spawn_blocking(move || -> Result<u32> {
+                fs::create_dir_all(&data)
+                    .map_err(|e| caused(format!("cannot create data dir {}", data.display()), e))?;
+                let pid = spawn_server(&server_bin, port, &data, &log)?;
+                write_pidfile(&pidfile, pid)?;
+                Ok(pid)
+            })
+            .await
+            .map_err(|e| caused("TypeDB spawn task panicked", e))??
+        };
 
         match wait_ready(endpoint, username, password, &tls, READY_TIMEOUT).await {
             Ok(()) => Ok(UpOutcome::Started { pid }),
