@@ -1152,7 +1152,14 @@ mod host {
             )
             .unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut child = Command::new(&bin).spawn().unwrap();
+            // No inherited stdio: the shell's `sleep` outlives a SIGKILLed shell
+            // briefly and must not hold the test harness's output pipes open.
+            let mut child = Command::new(&bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
             let pid = child.id();
             fs::create_dir_all(version_dir(cache_root, PINNED_TYPEDB)).unwrap();
             write_pidfile(&pidfile_path(cache_root, PINNED_TYPEDB), pid).unwrap();
