@@ -528,7 +528,7 @@ mod host {
     /// only record of a still-running process). Returns the context string to
     /// attach to the readiness error.
     fn cleanup_after_ready_timeout(cache_root: &Path, pid: u32, log: &Path) -> String {
-        if stop_process(pid).is_ok() {
+        if stop_process(pid, GRACEFUL_STOP_TIMEOUT).is_ok() {
             let _ = fs::remove_file(pidfile_path(cache_root, PINNED_TYPEDB));
             format!(
                 "spawned TypeDB (pid {pid}) never became ready within the timeout; \
@@ -546,8 +546,14 @@ mod host {
     }
 
     /// `gecko down` in orchestrated mode. Stops the managed child (SIGTERM → wait →
-    /// SIGKILL) and removes the pidfile. No-op if nothing is running.
+    /// SIGKILL) and removes the pidfile. No-op if nothing is running. A process
+    /// that outlives SIGKILL is an error, and its pidfile is kept.
     pub fn down(cache_root: &Path) -> Result<DownOutcome> {
+        down_with_grace(cache_root, GRACEFUL_STOP_TIMEOUT)
+    }
+
+    /// [`down`], escalating to SIGKILL once `grace` has passed after SIGTERM.
+    fn down_with_grace(cache_root: &Path, grace: Duration) -> Result<DownOutcome> {
         let pidfile = pidfile_path(cache_root, PINNED_TYPEDB);
         let Some(pid) = read_pidfile(&pidfile) else {
             return Ok(DownOutcome::NotRunning);
@@ -566,48 +572,64 @@ mod host {
             return Ok(DownOutcome::NotRunning);
         }
 
-        stop_process(pid)?;
+        let graceful = stop_process(pid, grace)?;
         let _ = fs::remove_file(&pidfile);
-        Ok(DownOutcome::Stopped {
-            pid,
-            graceful: process_stopped_gracefully(pid),
-        })
+        Ok(DownOutcome::Stopped { pid, graceful })
     }
 
-    /// SIGTERM the process, wait up to the graceful timeout, then SIGKILL. Returns
-    /// once the process is gone (or a best-effort SIGKILL was sent).
-    #[cfg(unix)]
-    fn stop_process(pid: u32) -> Result<()> {
-        signal(pid, libc::SIGTERM);
-        let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-        while process_alive(pid) {
-            if Instant::now() >= deadline {
-                signal(pid, libc::SIGKILL);
-                break;
+    /// How long a stop waits for the process to vanish after SIGKILL.
+    const KILL_WAIT: Duration = Duration::from_secs(5);
+    /// Delay between checks while waiting for a signalled process to exit.
+    const EXIT_POLL: Duration = Duration::from_millis(50);
+
+    /// Polls `exited` until it reports true or `within` elapses; returns its last
+    /// answer.
+    fn wait_for_exit(exited: &mut impl FnMut() -> bool, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if exited() {
+                return true;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(EXIT_POLL);
         }
-        Ok(())
+    }
+
+    /// Stops `pid`: SIGTERM, then SIGKILL once `grace` has passed. `exited`
+    /// reports whether the process is gone and is consulted before each signal.
+    /// `Ok(true)` when SIGTERM sufficed, `Ok(false)` when SIGKILL was needed; an
+    /// error when the process outlived SIGKILL too.
+    #[cfg(unix)]
+    fn stop_with(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> Result<bool> {
+        if exited() {
+            return Ok(true);
+        }
+        signal(pid, libc::SIGTERM);
+        if wait_for_exit(&mut exited, grace) {
+            return Ok(true);
+        }
+        signal(pid, libc::SIGKILL);
+        if wait_for_exit(&mut exited, KILL_WAIT) {
+            return Ok(false);
+        }
+        Err(fail(format!(
+            "TypeDB (pid {pid}) is still running {}s after SIGKILL",
+            KILL_WAIT.as_secs()
+        )))
     }
     #[cfg(not(unix))]
-    fn stop_process(_pid: u32) -> Result<()> {
+    fn stop_with(_pid: u32, _grace: Duration, _exited: impl FnMut() -> bool) -> Result<bool> {
         Err(fail(
             "orchestrated mode is only supported on Unix; use compose or external mode",
         ))
     }
 
-    /// Records (for the [`DownOutcome`]) whether the process exited before the
-    /// graceful deadline. Called after [`stop_process`] returns, so a still-alive
-    /// pid means SIGKILL was used.
-    fn process_stopped_gracefully(pid: u32) -> bool {
-        // Give a moment for a SIGKILL'd process to be reaped, then check.
-        for _ in 0..10 {
-            if !process_alive(pid) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
+    /// Stops a process this one did not spawn (see [`stop_with`]); it is gone once
+    /// `kill(pid, 0)` fails.
+    fn stop_process(pid: u32, grace: Duration) -> Result<bool> {
+        stop_with(pid, grace, || !process_alive(pid))
     }
 
     #[cfg(test)]
@@ -770,6 +792,74 @@ mod host {
                 process_alive(own_pid),
                 "down() must never signal a PID that is not the TypeDB server"
             );
+        }
+
+        /// Writes an executable script named `typedb_server_bin` (so `down()`'s
+        /// identity guard accepts it) that loops forever, ignoring SIGTERM when
+        /// `ignore_term` is set, and starts it with its pid in the pidfile. The
+        /// returned thread reaps it, so `kill(pid, 0)` sees it gone once it exits.
+        #[cfg(unix)]
+        fn start_fake_server(
+            cache_root: &Path,
+            ignore_term: bool,
+        ) -> (u32, std::thread::JoinHandle<()>) {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = cache_root.join(TYPEDB_SERVER_BIN_NAME);
+            let ready = cache_root.join("fake-server-ready");
+            let trap = if ignore_term { "trap '' TERM\n" } else { "" };
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\n{trap}: > '{}'\nwhile :; do sleep 1; done\n",
+                    ready.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut child = Command::new(&bin).spawn().unwrap();
+            let pid = child.id();
+            fs::create_dir_all(version_dir(cache_root, PINNED_TYPEDB)).unwrap();
+            write_pidfile(&pidfile_path(cache_root, PINNED_TYPEDB), pid).unwrap();
+            // The marker appears once any trap is installed.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(pid_is_typedb_server(pid), "the fake server is identifiable");
+            let reaper = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            (pid, reaper)
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn down_reports_graceful_only_when_sigterm_sufficed() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (pid, reaper) = start_fake_server(tmp.path(), false);
+            let outcome = down_with_grace(tmp.path(), Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                outcome,
+                DownOutcome::Stopped {
+                    pid,
+                    graceful: true
+                }
+            );
+            reaper.join().unwrap();
+
+            let tmp = tempfile::tempdir().unwrap();
+            let (pid, reaper) = start_fake_server(tmp.path(), true);
+            let outcome = down_with_grace(tmp.path(), Duration::from_millis(300)).unwrap();
+            assert_eq!(
+                outcome,
+                DownOutcome::Stopped {
+                    pid,
+                    graceful: false
+                },
+                "a process that ignored SIGTERM was stopped by SIGKILL"
+            );
+            reaper.join().unwrap();
+            assert!(!pidfile_path(tmp.path(), PINNED_TYPEDB).exists());
         }
 
         // ── readiness-timeout behavior against a dead port ───────────────────────
