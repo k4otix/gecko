@@ -1,5 +1,6 @@
-//! `gecko doctor` output and exit code, driven through the real binary. Only the
-//! `config` check runs, so nothing touches a TypeDB server or the network.
+//! `gecko doctor` output and exit code, driven through the real binary. The
+//! `config` tests touch no TypeDB server or network; the `typedb` test makes one
+//! read-only, failing authentication against the live server on `localhost:1729`.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -34,6 +35,42 @@ fn json_output_is_a_report_object_with_ok_and_checks() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["checks"][0]["status"], "fail");
     assert_eq!(report["checks"][0]["fix"], "gecko init");
+}
+
+/// A per-run value no server account uses.
+fn throwaway_secret() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    (nanos ^ u128::from(std::process::id())).to_string()
+}
+
+#[test]
+fn rejected_credentials_fail_the_typedb_check_even_in_external_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("gecko.toml");
+    std::fs::write(
+        &config,
+        "[typedb]\nmode = \"external\"\nendpoint = \"localhost:1729\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .arg("--config")
+        .arg(&config)
+        .args(["--password", &throwaway_secret()])
+        .args(["doctor", "--check", "typedb", "--json"])
+        .output()
+        .expect("failed to run gecko binary");
+
+    assert!(!out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let check = &report["checks"][0];
+    assert_eq!(check["name"], "typedb");
+    assert_eq!(check["status"], "fail", "{check}");
+    let fix = check["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("--password"), "{check}");
+    assert!(!fix.contains("gecko up"), "{check}");
 }
 
 #[test]

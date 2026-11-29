@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 // `fetch::is_cached` is only reachable in the model-present probe, which is
 // compiled only when the real embedder is (stub builds need no model file).
 #[cfg(feature = "real-embedder")]
@@ -264,9 +264,10 @@ fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
     Some((major, num(it.next()), num(it.next())))
 }
 
-/// `typedb`: FAIL if the endpoint is unreachable (orchestrated/compose mode) or
-/// the version differs from pinned; WARN if newer-but-compatible, or if external
-/// mode is simply not up yet (gecko manages nothing there).
+/// `typedb`: FAIL if the endpoint is unreachable (orchestrated/compose mode), the
+/// server rejects the credentials or connection settings, or the version differs
+/// from pinned; WARN if newer-but-compatible, or if external mode is simply not up
+/// yet (gecko manages nothing there).
 async fn check_typedb(
     address: &str,
     username: &str,
@@ -303,7 +304,17 @@ async fn check_typedb(
                 ),
             ),
         },
-        Err(e) => match mode {
+        Err(e) => typedb_unavailable(address, mode, &e),
+    }
+}
+
+/// The `typedb` result for a server version request that failed with `e`. Only an
+/// unreachable server depends on the run mode; a server that rejected the
+/// credentials, unusable connection settings, or any other failure is a Fail
+/// whatever the mode, since starting a server cannot fix it.
+fn typedb_unavailable(address: &str, mode: TypedbMode, e: &DbError) -> CheckResult {
+    match e {
+        DbError::Unreachable(_) => match mode {
             // External mode: gecko manages nothing, so an unreachable endpoint is
             // "your server isn't up yet", not a gecko misconfiguration — a warning.
             TypedbMode::External => CheckResult::warn(
@@ -322,6 +333,24 @@ async fn check_typedb(
                 Some("docker compose up -d"),
             ),
         },
+        DbError::Auth(_) => CheckResult::fail(
+            "typedb",
+            format!("TypeDB at {address} rejected the credentials ({e})"),
+            Some("pass the server's account with --username/--password"),
+        ),
+        DbError::ConnectionConfig(_) => CheckResult::fail(
+            "typedb",
+            format!("the connection settings for {address} are unusable ({e})"),
+            Some(
+                "check the [typedb] endpoint (or --address) and the TLS settings: \
+                 --tls and --ca-cert must match the server",
+            ),
+        ),
+        _ => CheckResult::fail(
+            "typedb",
+            format!("TypeDB at {address} did not report its version ({e})"),
+            None,
+        ),
     }
 }
 
@@ -740,6 +769,41 @@ mod tests {
         )
         .await;
         assert_eq!(ext.status, Status::Warn);
+    }
+
+    #[test]
+    fn typedb_failures_other_than_unreachable_fail_in_every_mode() {
+        let addr = "localhost:1729";
+        for mode in [
+            TypedbMode::External,
+            TypedbMode::Orchestrated,
+            TypedbMode::Compose,
+        ] {
+            let auth = typedb_unavailable(addr, mode, &DbError::Auth("denied".into()));
+            assert_eq!(auth.status, Status::Fail, "{mode:?}");
+            assert!(auth.detail.contains("rejected the credentials"), "{auth:?}");
+            assert!(
+                auth.fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("--password")),
+                "{auth:?}"
+            );
+
+            let config = typedb_unavailable(addr, mode, &DbError::ConnectionConfig("tls".into()));
+            assert_eq!(config.status, Status::Fail, "{mode:?}");
+            assert!(
+                config.fix.as_deref().is_some_and(|f| f.contains("--tls")),
+                "{config:?}"
+            );
+
+            let other = typedb_unavailable(addr, mode, &DbError::Admin("boom".into()));
+            assert_eq!(other.status, Status::Fail, "{mode:?}");
+
+            for r in [&auth, &config, &other] {
+                assert!(!r.detail.contains("no TypeDB reachable"), "{r:?}");
+                assert_ne!(r.fix.as_deref(), Some("gecko up"), "{r:?}");
+            }
+        }
     }
 
     #[test]
