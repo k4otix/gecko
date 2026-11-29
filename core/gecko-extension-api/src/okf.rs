@@ -269,8 +269,9 @@ pub struct OkfBundle {
     pub bundle_license: Option<String>,
     pub concepts: Vec<OkfConcept>,
     pub links: Vec<OkfLink>,
-    /// Each concept's citations, in concept order: its resolved `sources` entries, or,
-    /// for a concept without `sources`, its http(s) body links.
+    /// The bundle's citations: the http(s) body links of each concept without
+    /// `sources`, then the resolved `sources` entries of each concept with them, each
+    /// group in concept order.
     pub citations: Vec<OkfCitation>,
     pub hierarchy: Vec<HierarchyEdge>,
     /// Each deprecated concept's resolved `superseded_by`, in concept order.
