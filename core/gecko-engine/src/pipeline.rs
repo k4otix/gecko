@@ -120,7 +120,7 @@ pub async fn execute_playbook(
         .await;
 
     // Step 4: record on success; skip recording on failure.
-    let recorded = if execution.success {
+    let recorded = if execution.success() {
         match record_execution(db, run.concept_id, &execution) {
             Ok(()) => {
                 info!(concept_id = %run.concept_id, "Pipeline: execution recorded");
@@ -134,7 +134,7 @@ pub async fn execute_playbook(
     } else {
         warn!(
             concept_id = %run.concept_id,
-            error = ?execution.error,
+            error = ?execution.error(),
             "Pipeline: execution failed, not recording"
         );
         false

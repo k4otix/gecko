@@ -38,9 +38,13 @@ pub enum FailureKind {
 }
 
 /// Result of a sandboxed script execution. Build one with
-/// [`succeeded`](Self::succeeded) or [`failed`](Self::failed), which keep
-/// `success`, `error` and `failure_kind` in agreement.
+/// [`succeeded`](Self::succeeded) or [`failed`](Self::failed); a failed result
+/// always carries both its kind and its message, and a successful one neither.
+///
+/// It serializes as `output`, `duration_ms`, `engine`, `success`, `error` and
+/// `failure_kind`; deserializing refuses a value whose last three disagree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "ExecutionRecord", try_from = "ExecutionRecord")]
 pub struct ExecutionResult {
     /// Structured output from the script.
     pub output: serde_json::Value,
@@ -48,13 +52,8 @@ pub struct ExecutionResult {
     pub duration_ms: u64,
     /// Which engine was used.
     pub engine: ScriptEngine,
-    /// Whether execution completed successfully.
-    pub success: bool,
-    /// Error message if execution failed.
-    pub error: Option<String>,
-    /// Why execution failed; `None` on success.
-    #[serde(default)]
-    pub failure_kind: Option<FailureKind>,
+    /// Why execution failed and its message; `None` on success.
+    failure: Option<(FailureKind, String)>,
 }
 
 impl ExecutionResult {
@@ -64,9 +63,7 @@ impl ExecutionResult {
             output,
             duration_ms,
             engine: ScriptEngine::QuickJs,
-            success: true,
-            error: None,
-            failure_kind: None,
+            failure: None,
         }
     }
 
@@ -81,10 +78,73 @@ impl ExecutionResult {
             output,
             duration_ms,
             engine: ScriptEngine::QuickJs,
-            success: false,
-            error: Some(message),
-            failure_kind: Some(kind),
+            failure: Some((kind, message)),
         }
+    }
+
+    /// Whether execution completed successfully.
+    pub fn success(&self) -> bool {
+        self.failure.is_none()
+    }
+
+    /// The error message of a failed run; `None` on success.
+    pub fn error(&self) -> Option<&str> {
+        self.failure.as_ref().map(|(_, message)| message.as_str())
+    }
+
+    /// Why execution failed; `None` on success.
+    pub fn failure_kind(&self) -> Option<FailureKind> {
+        self.failure.as_ref().map(|(kind, _)| *kind)
+    }
+}
+
+/// The serialized form of an [`ExecutionResult`].
+#[derive(Serialize, Deserialize)]
+struct ExecutionRecord {
+    output: serde_json::Value,
+    duration_ms: u64,
+    engine: ScriptEngine,
+    success: bool,
+    error: Option<String>,
+    #[serde(default)]
+    failure_kind: Option<FailureKind>,
+}
+
+impl From<ExecutionResult> for ExecutionRecord {
+    fn from(result: ExecutionResult) -> Self {
+        let success = result.success();
+        let (failure_kind, error) = result.failure.unzip();
+        ExecutionRecord {
+            output: result.output,
+            duration_ms: result.duration_ms,
+            engine: result.engine,
+            success,
+            error,
+            failure_kind,
+        }
+    }
+}
+
+impl TryFrom<ExecutionRecord> for ExecutionResult {
+    type Error = String;
+
+    fn try_from(record: ExecutionRecord) -> Result<Self, Self::Error> {
+        let failure = match (record.success, record.failure_kind, record.error) {
+            (true, None, None) => None,
+            (false, Some(kind), Some(message)) => Some((kind, message)),
+            (success, kind, error) => {
+                return Err(format!(
+                    "inconsistent execution result: success {success} with failure kind \
+                     {kind:?} and error {error:?}; a success has neither, a failure both"
+                ));
+            }
+        };
+        Ok(ExecutionResult {
+            output: record.output,
+            duration_ms: record.duration_ms,
+            engine: record.engine,
+            failure,
+        })
     }
 }
 
@@ -95,9 +155,9 @@ mod tests {
     #[test]
     fn execution_result_constructors_keep_success_error_and_kind_in_step() {
         let ok = ExecutionResult::succeeded(serde_json::json!({"r": 1}), 7);
-        assert!(ok.success);
-        assert_eq!(ok.error, None);
-        assert_eq!(ok.failure_kind, None);
+        assert!(ok.success());
+        assert_eq!(ok.error(), None);
+        assert_eq!(ok.failure_kind(), None);
         assert_eq!(ok.output, serde_json::json!({"r": 1}));
         assert_eq!(ok.duration_ms, 7);
 
@@ -107,9 +167,9 @@ mod tests {
             serde_json::Value::Null,
             9,
         );
-        assert!(!bad.success);
-        assert_eq!(bad.error.as_deref(), Some("m"));
-        assert_eq!(bad.failure_kind, Some(FailureKind::Timeout));
+        assert!(!bad.success());
+        assert_eq!(bad.error(), Some("m"));
+        assert_eq!(bad.failure_kind(), Some(FailureKind::Timeout));
         assert_eq!(bad.duration_ms, 9);
 
         assert_eq!(
@@ -125,6 +185,61 @@ mod tests {
             "error": null
         }))
         .unwrap();
-        assert_eq!(legacy.failure_kind, None);
+        assert_eq!(legacy.failure_kind(), None);
+    }
+
+    /// The serialized shape of each outcome, field order included.
+    #[test]
+    fn execution_result_wire_format_is_pinned_and_roundtrips() {
+        let ok = ExecutionResult::succeeded(serde_json::json!({"r": 1}), 7);
+        let ok_text = r#"{"output":{"r":1},"duration_ms":7,"engine":"quickjs","success":true,"error":null,"failure_kind":null}"#;
+        assert_eq!(serde_json::to_string(&ok).unwrap(), ok_text);
+
+        let bad = ExecutionResult::failed(
+            FailureKind::Script,
+            "boom".to_string(),
+            serde_json::json!([1]),
+            9,
+        );
+        let bad_text = r#"{"output":[1],"duration_ms":9,"engine":"quickjs","success":false,"error":"boom","failure_kind":"script"}"#;
+        assert_eq!(serde_json::to_string(&bad).unwrap(), bad_text);
+
+        for text in [ok_text, bad_text] {
+            let back: ExecutionResult = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), text);
+        }
+    }
+
+    /// A serialized result whose success, error and failure kind disagree is
+    /// refused rather than read into an inconsistent value.
+    #[test]
+    fn execution_result_refuses_an_inconsistent_serialized_value() {
+        let base = |success: bool, error: serde_json::Value, kind: serde_json::Value| {
+            serde_json::json!({
+                "output": null,
+                "duration_ms": 1,
+                "engine": "quickjs",
+                "success": success,
+                "error": error,
+                "failure_kind": kind,
+            })
+        };
+        use serde_json::{Value::Null, json};
+        for value in [
+            base(true, json!("m"), Null),
+            base(true, Null, json!("script")),
+            base(true, json!("m"), json!("script")),
+            base(false, Null, Null),
+            base(false, json!("m"), Null),
+            base(false, Null, json!("timeout")),
+        ] {
+            let err = serde_json::from_value::<ExecutionResult>(value.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{value} must be refused"));
+            assert!(
+                err.to_string().contains("inconsistent execution result"),
+                "{value}: {err}"
+            );
+        }
     }
 }

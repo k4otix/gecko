@@ -628,21 +628,21 @@ mod tests {
         let guest = WasmExecutor::new().unwrap();
 
         let ok = evaluate_with(&guest, "({ result: 1 })", None).await;
-        assert!(ok.success, "{:?}", ok.error);
-        assert_eq!(ok.failure_kind, None);
+        assert!(ok.success(), "{:?}", ok.error());
+        assert_eq!(ok.failure_kind(), None);
 
         let script = evaluate_with(&guest, "({ success: false, error: 'boom' })", None).await;
-        assert_eq!(script.failure_kind, Some(FailureKind::Script));
-        assert_eq!(script.error.as_deref(), Some("boom"));
+        assert_eq!(script.failure_kind(), Some(FailureKind::Script));
+        assert_eq!(script.error(), Some("boom"));
 
         let timeout = evaluate_with(&guest, "while (true) {}", Some(30)).await;
-        assert_eq!(timeout.failure_kind, Some(FailureKind::Timeout));
-        assert!(!timeout.success);
+        assert_eq!(timeout.failure_kind(), Some(FailureKind::Timeout));
+        assert!(!timeout.success());
 
         let silent = WasmExecutor::with_module(SILENT_MODULE).unwrap();
         let invalid = evaluate_with(&silent, "", None).await;
-        assert_eq!(invalid.failure_kind, Some(FailureKind::InvalidOutput));
-        assert_eq!(invalid.error.as_deref(), Some("guest wrote no output"));
+        assert_eq!(invalid.failure_kind(), Some(FailureKind::InvalidOutput));
+        assert_eq!(invalid.error(), Some("guest wrote no output"));
     }
 
     fn quote_of(stdout: &str) -> String {

@@ -50,9 +50,9 @@ async fn test_pipeline_executes_program() {
     .expect("pipeline should not error");
 
     assert!(
-        result.execution.success,
+        result.execution.success(),
         "error: {:?}",
-        result.execution.error
+        result.execution.error()
     );
     assert_eq!(result.execution.output, serde_json::json!({ "answer": 42 }));
     assert!(result.recorded, "a successful run should be recorded");
@@ -89,6 +89,6 @@ async fn test_pipeline_enforces_scopes() {
     .await
     .expect("pipeline returns Ok even when the script fails");
 
-    assert!(!result.execution.success, "ungranted host call must fail");
+    assert!(!result.execution.success(), "ungranted host call must fail");
     assert!(!result.recorded, "a failed run must not be recorded");
 }

@@ -92,26 +92,21 @@ fn serialized_args_len(args: &Map<String, Json>) -> Result<usize, RuntimeError> 
         })
 }
 
-/// Turns the sandbox's result into an [`ExecutionOutcome`]. A failure the sandbox
-/// reports without its kind or message is an internal fault.
-fn execution_outcome(result: ExecutionResult) -> Result<ExecutionOutcome, RuntimeError> {
-    let failure = match (result.success, result.failure_kind, result.error) {
-        (true, _, _) => None,
-        (false, Some(kind), Some(message)) => Some(ExecutionFailure { kind, message }),
-        (false, _, _) => {
-            return Err(RuntimeError::Internal {
-                message: "the sandbox reported a failed run without its failure kind and message"
-                    .to_string(),
-                source: None,
-            });
-        }
-    };
-    Ok(ExecutionOutcome {
-        success: result.success,
+/// Turns the sandbox's result into an [`ExecutionOutcome`].
+fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
+    let failure = result
+        .failure_kind()
+        .zip(result.error())
+        .map(|(kind, message)| ExecutionFailure {
+            kind,
+            message: message.to_string(),
+        });
+    ExecutionOutcome {
+        success: result.success(),
         output: result.output,
         duration_ms: result.duration_ms,
         failure,
-    })
+    }
 }
 
 /// A concept's executable program plus what running it needs: the
@@ -398,7 +393,7 @@ impl Database {
             actor: run_ctx.actor.as_str().to_string(),
             concept_id: concept_id.to_string(),
             extensions: extension_names,
-            execution: execution_outcome(result.execution)?,
+            execution: execution_outcome(result.execution),
         })
     }
 }
@@ -642,7 +637,7 @@ mod tests {
 
     #[test]
     fn execution_outcome_carries_the_failure_kind_and_message() {
-        let ok = execution_outcome(ExecutionResult::succeeded(json!({ "r": 1 }), 7)).unwrap();
+        let ok = execution_outcome(ExecutionResult::succeeded(json!({ "r": 1 }), 7));
         assert_eq!(
             ok,
             ExecutionOutcome {
@@ -657,8 +652,7 @@ mod tests {
             "timed out".into(),
             serde_json::Value::Null,
             9,
-        ))
-        .unwrap();
+        ));
         assert_eq!(
             failed.failure,
             Some(ExecutionFailure {
@@ -667,14 +661,6 @@ mod tests {
             })
         );
         assert!(!failed.success);
-
-        // A failure the sandbox reports without its kind is an internal fault, not a
-        // failure with an invented kind.
-        let mut kindless =
-            ExecutionResult::failed(FailureKind::Trap, "t".into(), serde_json::Value::Null, 1);
-        kindless.failure_kind = None;
-        let err = execution_outcome(kindless).unwrap_err();
-        assert!(matches!(err, RuntimeError::Internal { .. }), "{err}");
     }
 
     #[tokio::test]
