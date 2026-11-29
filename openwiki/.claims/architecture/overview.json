@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:eaec92bfd0d1d47fac8f34acf771d80aceaf4da32486d290e503165ba44feaac",
+  "pageVersion": "sha256:0609c4c8a2949ef140a17f93451a333281fc05a52b43639baa2a889d5ad54a4a",
   "claims": [
     {
       "id": "claim_7d49a2fafc0a4fd982c7560ea9b3b3ec",
@@ -17,7 +17,7 @@
       "statement": "cmd_run fetches the playbook, builds the host bridge on a second connection to the same database for belief writes, runs it through the pipeline, and returns an error (non-zero exit) when the playbook fails.",
       "evidence": [
         {
-          "resource": "repo://gecko-bin/src/main.rs#L1398-L1455",
+          "resource": "repo://gecko-bin/src/main.rs#L1406-L1463",
           "version": "repo-lines-v1:sha256:89a842791d71b16fdc66ebcc3278d90e333e5f0f6de741097592506677adca25:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjExNTdmYmJlZTkzNGYyZTg2ZDliZTc5NTdjZjVlYjhkZjY2NzVkZmJkYTQ4YTdmNjU2OTIwM2U3ZjQ1OTlmYTEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI1YjkxMWUyNTExYmNhNGNiYTc2OGVlYmMzNjkwNzU0ZmI0NDE5MjczYjdjODlhOTU3MTA5M2UyN2Q4YzI3NzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjdiYzk4ZDZiMGRjNDkyYzUwMTZkZjEwODA1YTNhNTRlYjljMTg0YTVhNjEzN2U3ZjRiZWNmYTBjMjIwNTUwZDAifQ"
         }
       ]
@@ -27,7 +27,7 @@
       "statement": "fetch_playbook reads engine, code-block and scopes for the concept id via a parameterized query, projects retired-at and timeout-ms only when the schema defines them, and refuses a retired concept.",
       "evidence": [
         {
-          "resource": "repo://gecko-bin/src/main.rs#L1116-L1190",
+          "resource": "repo://gecko-bin/src/main.rs#L1124-L1198",
           "version": "repo-lines-v1:sha256:0393a87747b72519beebe8c781b33e527f374a8e2540f8088c49e2cc1f8838cd:eyJzZWxlY3RlZExpbmVDb3VudCI6NzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc4NjlhNGRmNzc5NWRlYjE3MTIxY2JiMjc0ZWViOGMzNDJkYTBlMWUwYTk2YjY4YzUyNjg5NjcxNTRmYTAzYzEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OTNmNDBlMzc4MWViODk2YzgyZDA0NmEwODA2N2ExMWUzNWNkZjJmMWRmYWYyNmZlYTkwYjhkYjY2NzY0MTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFmNjdjNWNjYmNlNzMzZjZlY2E0ZmJmYjU4MDE3NTMzMWI3NmJiMDdlNDhkYmI5NjBhZjc3OWM3N2UxYzVmOTciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImEyYzMwY2VlODI4NGQ4MjdlYzVhNWQyYmZhNzI4MGExZjM4N2EyYmQ2ZTQwZjEzN2JmNWJjNWU0NDhiYjU5MGEifQ"
         }
       ]
@@ -59,10 +59,24 @@
           "version": "repo-lines-v1:sha256:2bee609c53810f42309e0c801af46d2026494b169cc370b2095bda9e290bfbe0:eyJzZWxlY3RlZExpbmVDb3VudCI6MTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzNGUxMDJjODYxZjk5NGQyYWFjZTkxMTRkMzkyZGJjMTYyMTkwZTAwYmU4ZmUzNTdkNDcyMTUwY2E0Mzk2MTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4Njk0MTJhMmU4ZDVmM2JhYjQxODg2YzEzYTA2YzZmMDk5MzM4N2NkZTcxMWQ4MzI2ZWRiOGQ1Nzc0ZWM5OWYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRhMjQzMzk3MTk0MWQ5ZmJkY2QzMzRmMWU1OWRhMDMxOTU1NTQzNmIyMWQ1MzQ3N2Y5MDAxOGM5ZDNjZTQwNDgifQ"
         }
       ]
+    },
+    {
+      "id": "claim_551c52c20a644fe6bb70edc04b82a548",
+      "statement": "parse_bundle turns a bundle directory into an OkfBundle that carries the concepts together with their links, citations, directory hierarchy, supersessions and the parser's warnings, which the syncer then writes.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/okf/parser.rs#L374-L380",
+          "version": "repo-lines-v1:sha256:701c05cccd9d362c568a2c3eb605b98539b5d65eca9ad16c4291d1800304a6d1:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiN2RlMWUwMmQyZWRlZWUyMTE5MDc5ZDc3YTgxMmM3NWVhOWFiNGM5MzhjN2RjMjAzNDQ5YzQxZDk2ZTA2YWMwMCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNGIxNWEyMTZlYzIzMzE3NDZhMjUxN2NiZjY2NmEwZmM2MDkyZGEwODMzNjgzYjQ4Y2E3MGZmY2U5OWE5YjAwYSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMjg2OGMxMDFlOGI4MzM5MGI5NzNmMWNkYzBkN2FkY2UzNzY1MjllZjk1MTkxY2FiMWE5ZWJmMGRmMDcxYmY3MyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNWIxY2NmN2IxYzBjYmZjMTk1YWE1YjBiMDdkMGU2ZGVlODhkYmRkNGNlYmJhY2NhMjc1Y2RkYTg0ZjRlZjI2MyJ9"
+        },
+        {
+          "resource": "repo://core/gecko-extension-api/src/okf.rs#L262-L290",
+          "version": "repo-lines-v1:sha256:efbe52eeed5341f55b779a5290647c3c6dcc1bf72477a7b8629ab3022edb4f17:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMzY2MwOTgxYTlmZjI1NWU1OWEzZTBjYWFjYjZkODE5NmE1YzY5M2U5ZTRiNTBlYmYxMzE4M2EyZWUyNGM0N2IiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJkYjVkMjlkNDgyOGZhNGM2NWFmMTgwYzk1OWE5ZGEyNTI1YzY2ODIzYTA3ZGY2MDNmODBmNjg1NjdkNDQ0ZGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

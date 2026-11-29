@@ -5,8 +5,10 @@ description: How GECKO connects to TypeDB 3.15 through TypeDbRouter and GraphHan
 tags: [typedb, database, schema, migrations, typeql]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
+  - id: openwiki-source-075a8bbe6f9672690258282a
+    resource: repo://core/gecko-engine/schema/core_schema.tql
   - id: openwiki-source-1077e5ea2e7746667e674efb
     resource: repo://core/gecko-engine/src/db/graph_store.rs
   - id: openwiki-source-3fa592df9cb836d7cdce9329
@@ -23,7 +25,7 @@ sources:
     resource: repo://core/gecko-engine/src/syncer/bundle.rs
   - id: openwiki-source-85cce32ba4f46a46665d45fd
     resource: repo://core/gecko-extension-api/src/migration.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # TypeDB Access, Schemas and Migrations
@@ -65,33 +67,34 @@ Values always travel through `given` rows. Only schema labels are interpolated i
 3. `schema_apply::plan_queries` splits the fragment into type statements and individual `fun` blocks, compares each function with the stored one, and orders queries: types first, then new functions `define`d and changed ones `redefine`d **callee-first**; unchanged functions are skipped (TypeDB refuses re-`define` of an existing function, `[FUN5]`). Functions the database holds but the fragment omits are left in place.
 4. Run pending migrations, then the planned queries, all in **one schema transaction**, then commit.
 
-<!-- openwiki: broken internal link [/openwiki/architecture/assembler-and-extensions.md] link "/openwiki/architecture/assembler-and-extensions.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-The binary's `apply_all_schemas` drives this for core, then each registered extension; see [Assembler Pattern and Extension Contract](/openwiki/architecture/assembler-and-extensions.md).
+The binary's `apply_all_schemas` drives this for core, then each registered extension; see [Assembler Pattern and Extension Contract](../architecture/assembler-and-extensions.md).
 
 ### Migrations
 
 `SchemaMigration { id, applies_when, tql }` covers changes `define` cannot re-apply — chiefly changed annotations (`@doc`, `@card`, `@values`, `[DEX15]`). Because a migration runs only while its marker text is present, it is skipped on fresh databases and on already-migrated ones (where an identical `redefine` would fail, `[REX25]`).
 
-`CORE_MIGRATIONS` (`db/mod.rs`) currently redefines the `bundle` `@doc` for shared databases and adds cleanup migrations that delete `containment`, `hierarchy`, `concept-link` and `citation` rows missing a role, so the `define` adding `@card(1)` commits.
+`CORE_MIGRATIONS` (`db/mod.rs`) holds, oldest first:
 
-`gecko_extension_api::migration::check_migrations` is a test-time shape check every fragment runs over its migration list. It accepts only: role-cleanup deletes for roles declared `@card(1)`/`@card(1..)`, type-removal deletes followed by an `undefine`, `@range`-bounded `update`s, `undefine @doc from X`, `undefine` of types/functions the shipped schema no longer declares, and `redefine` of text the shipped schema contains. It also requires that no `applies_when` text remains in the shipped schema.
+- `@doc` changes: the `bundle` doc for shared databases; the OKF v0.3 docs of `trust-tier`, `okf-status` and `stale-after`; and the `sources` docs of `citation` (`undefine @doc from citation sub okf-link;`, since `redefine` cannot reach a `@doc` on a `sub` declaration, after which the shipped `define` installs the new text), its `cited-resource` role (`redefine relation citation relates cited-resource @doc(…)`, written without the role's `as`, which TypeDB refuses), and `external-resource` (`redefine entity …`). `target-url` had no `@doc`, so the shipped `define` adds one with no migration.
+- Cleanups that delete `containment`, `hierarchy`, `concept-link` and `citation` rows missing a role, so the `define` adding `@card(1)` commits. The `citation` cleanup is triggered by `citing-concept`'s `@doc` text, so that role's doc is left unchanged.
+
+`gecko_extension_api::migration::check_migrations` is a test-time shape check every fragment runs over its migration list. It accepts only: role-cleanup deletes for roles declared `@card(1)`/`@card(1..)`, type-removal deletes followed by an `undefine`, `@range`-bounded `update`s, `undefine @doc from X`, `undefine` of types/functions the shipped schema no longer declares, a role `@doc` change written `redefine relation R relates L @doc("…");` where the shipped `R` gives role `L` that doc (the role is found by its clause's first words, so prose inside a `@doc` cannot misdirect it, and the form written with `as` is refused), and `redefine` of text the shipped schema contains. It also requires that no `applies_when` text remains in the shipped schema.
 
 ### Reading annotations from schema text
 
-TypeDB 3.15 cannot query annotations, so `db/required.rs` parses the exported schema text: `required_attributes` returns, per entity type, the attributes owned with `@key` or a minimum cardinality ≥ 1 (inherited through `sub`, overridden by a subtype's own `owns`), and `defines_attribute` tests for an attribute label. The syncer uses the former to keep required attributes when retiring a concept; `fetch_playbook` uses the latter to project `retired-at`/`timeout-ms` only where defined.
+TypeDB 3.15 cannot query annotations, so `db/required.rs` parses the exported schema text: `required_attributes` returns, per entity type, the attributes owned with `@key` or a minimum cardinality ≥ 1 (inherited through `sub`, overridden by a subtype's own `owns`), and `defines_attribute` / `defines_relation` test for a whole attribute or relation label. The syncer uses `required_attributes` to keep required attributes when retiring a concept, and the two `defines_*` checks to guard the queries naming types an older schema lacks (`verified-by`, `okf-version`, `okf-license`, `concept-supersession`, `source-id`); `fetch_playbook` uses `defines_attribute` to project `retired-at`/`timeout-ms` only where defined.
 
 ## The core record schema
 
 `core/gecko-engine/schema/core_schema.tql` (embedded as `CORE_SCHEMA`) defines the record tier:
 
-- `okf-concept` (abstract; `concept-id @key`) and its concrete subtype `concept` (body, code blocks, tags, `engine`, `scope`s, `metadata-json`, `file-hash`, `synced-at`, `retired-at`, `timeout-ms @range(1..)`).
-- `bundle` keyed by `bundle-name`, playing `containment:container`.
-- `external-resource` keyed by `target-url`.
-- Relations `containment`, `hierarchy`, abstract `okf-link` with subtypes `concept-link` and `citation`; every role is `@card(1)`.
+- `okf-concept` (abstract; `concept-id @key`) and its concrete subtype `concept` (body, code blocks, tags, `engine`, `scope`s, `metadata-json`, `file-hash`, `synced-at`, `retired-at`, `timeout-ms @range(1..)`, and the OKF provenance facts `generated-by`, `trust-tier`, `okf-status`, `stale-after`).
+- `bundle` keyed by `bundle-name`, playing `containment:container`, with `title`, `description`, `okf-version` and `okf-license` from the bundle-root `index.md`.
+- `external-resource` keyed by `target-url`: a source outside the bundle, as written.
+- Relations `containment`, `hierarchy`, `verification` (one OKF `verified` event, `verified-by`/`verified-at`), and abstract `okf-link` with subtypes `concept-link`, `citation` and `concept-supersession`; every role is `@card(1)`.
+- `citation` relates a citing concept to a `cited-resource` that is an `external-resource` or another `concept`, and owns the `sources` signals `source-id`, `source-title`, `source-author`, `usage-count @range(0..)`, `source-last-modified`, `usage-window-from` and `usage-window-to`, or a body link's `link-text`.
 
-<!-- openwiki: broken internal link [/openwiki/memory/epistemic-substrate.md] link "/openwiki/memory/epistemic-substrate.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/okf/graph-sync.md] link "/openwiki/okf/graph-sync.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Every type, role and function carries a one-sentence `@doc` that clients can read at runtime. The belief tier lives in mem's schema ([Epistemic Memory Substrate](/openwiki/memory/epistemic-substrate.md)); `db/surface.rs` introspects it for the sync guard ([Bundle Sync into TypeDB](/openwiki/okf/graph-sync.md)).
+Every type, role and function carries a one-sentence `@doc` that clients can read at runtime. The belief tier lives in mem's schema ([Epistemic Memory Substrate](../memory/epistemic-substrate.md)); `db/surface.rs` introspects it for the sync guard ([Bundle Sync into TypeDB](../okf/graph-sync.md)).
 
 ## Tests
 

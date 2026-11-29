@@ -5,7 +5,7 @@ description: Orientation for working in the GECKO repository — what the system
 tags: [quickstart, orientation, build, testing, routing]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-c42ae122f8faf30c8246ac70
     resource: repo://gecko-bin/src/main.rs
@@ -15,13 +15,12 @@ sources:
     resource: repo://justfile
   - id: openwiki-source-5f3e739e296777bc21a9a199
     resource: repo://sample-bundle/bundle.json
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # GECKO Quickstart
 
-<!-- openwiki: broken internal link [/openwiki/architecture/overview.md] link "/openwiki/architecture/overview.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-GECKO is a Rust workspace with a TypeDB 3.15 backend. It ingests OKF documentation bundles (Markdown + YAML frontmatter) into a typed knowledge graph, runs playbook code blocks in an all-WebAssembly sandbox (a Boa JS guest under Wasmtime), and maintains an always-on epistemic memory substrate: bitemporal beliefs, provenance, and semantic recall. Start with the [Architecture Overview](/openwiki/architecture/overview.md).
+GECKO is a Rust workspace with a TypeDB 3.15 backend. It ingests OKF documentation bundles (Markdown + YAML frontmatter) into a typed knowledge graph, runs playbook code blocks in an all-WebAssembly sandbox (a Boa JS guest under Wasmtime), and maintains an always-on epistemic memory substrate: bitemporal beliefs, provenance, and semantic recall. Start with the [Architecture Overview](architecture/overview.md).
 
 ## Build and test fast
 
@@ -39,8 +38,7 @@ cargo clippy --workspace --exclude js-sandbox --no-default-features --all-target
 cargo fmt --all -- --check
 ```
 
-<!-- openwiki: broken internal link [/openwiki/testing/test-tiers-and-ci.md] link "/openwiki/testing/test-tiers-and-ci.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Details: [Test Tiers, Integration Tests and CI](/openwiki/testing/test-tiers-and-ci.md).
+Details: [Test Tiers, Integration Tests and CI](testing/test-tiers-and-ci.md).
 
 ## First run
 
@@ -52,8 +50,7 @@ gecko run playbooks/hello_js --database gecko-sample
 gecko doctor                      # ✓/⚠/✗ preconditions
 ```
 
-<!-- openwiki: broken internal link [/openwiki/operations/cli-config-and-orchestration.md] link "/openwiki/operations/cli-config-and-orchestration.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-From source, prefix commands with `cargo run -p gecko-bin --no-default-features --`. Without `--database`, `gecko run` targets the reserved `gecko` database. See [CLI, Configuration and TypeDB Orchestration](/openwiki/operations/cli-config-and-orchestration.md).
+From source, prefix commands with `cargo run -p gecko-bin --no-default-features --`. Without `--database`, `gecko run` targets the reserved `gecko` database. See [CLI, Configuration and TypeDB Orchestration](operations/cli-config-and-orchestration.md).
 
 ## Rules that bite
 
@@ -72,31 +69,17 @@ Repo conventions are in `CLAUDE.md`, the extension contract is in `extensions/RE
 
 | Task | Page |
 | --- | --- |
-<!-- openwiki: broken internal link [/openwiki/architecture/overview.md] link "/openwiki/architecture/overview.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Understand the crates and the run lifecycle | [Architecture Overview](/openwiki/architecture/overview.md) |
-<!-- openwiki: broken internal link [/openwiki/architecture/assembler-and-extensions.md] link "/openwiki/architecture/assembler-and-extensions.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Add or change an extension, host import or bridge | [Assembler Pattern and Extension Contract](/openwiki/architecture/assembler-and-extensions.md) |
-<!-- openwiki: broken internal link [/openwiki/okf/bundle-format-and-parser.md] link "/openwiki/okf/bundle-format-and-parser.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Change bundle parsing or frontmatter (`engine`, `scopes`, `timeout-ms`) | [OKF Bundles and the Parser](/openwiki/okf/bundle-format-and-parser.md) |
-<!-- openwiki: broken internal link [/openwiki/okf/graph-sync.md] link "/openwiki/okf/graph-sync.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Change how bundles land in TypeDB, GC or retirement | [Bundle Sync into TypeDB](/openwiki/okf/graph-sync.md) |
-<!-- openwiki: broken internal link [/openwiki/database/typedb-and-schemas.md] link "/openwiki/database/typedb-and-schemas.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Touch the router, schema application or migrations | [TypeDB Access, Schemas and Migrations](/openwiki/database/typedb-and-schemas.md) |
-<!-- openwiki: broken internal link [/openwiki/sandbox/wasm-executor.md] link "/openwiki/sandbox/wasm-executor.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Sandbox limits, the host ABI or S3 scopes | [WASM Sandbox Executor and Host ABI](/openwiki/sandbox/wasm-executor.md) |
-<!-- openwiki: broken internal link [/openwiki/sandbox/js-guest.md] link "/openwiki/sandbox/js-guest.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Playbook-facing JS API, or rebuilding the guest | [JavaScript Guest and Playbook API](/openwiki/sandbox/js-guest.md) |
-<!-- openwiki: broken internal link [/openwiki/memory/epistemic-substrate.md] link "/openwiki/memory/epistemic-substrate.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Belief schema, supersede/retract and visibility | [Epistemic Memory Substrate](/openwiki/memory/epistemic-substrate.md) |
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| `mem.*` calls and recall → derive provenance | [Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md) |
-<!-- openwiki: broken internal link [/openwiki/memory/belief-edges.md] link "/openwiki/memory/belief-edges.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Linking beliefs to records, and registry refusals | [Belief Edges and the Belief-Tier Boundary](/openwiki/memory/belief-edges.md) |
-<!-- openwiki: broken internal link [/openwiki/semantic-index/index-and-embedders.md] link "/openwiki/semantic-index/index-and-embedders.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Embeddings, HNSW and model fetching | [Semantic Index and Embedders](/openwiki/semantic-index/index-and-embedders.md) |
-<!-- openwiki: broken internal link [/openwiki/extensions/cyber-gecko.md] link "/openwiki/extensions/cyber-gecko.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| ATT&CK, sensors and detection coverage | [cyber-gecko](/openwiki/extensions/cyber-gecko.md) |
-<!-- openwiki: broken internal link [/openwiki/operations/cli-config-and-orchestration.md] link "/openwiki/operations/cli-config-and-orchestration.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Config, `gecko up`/`doctor` and releases | [CLI, Configuration and TypeDB Orchestration](/openwiki/operations/cli-config-and-orchestration.md) |
-<!-- openwiki: broken internal link [/openwiki/testing/test-tiers-and-ci.md] link "/openwiki/testing/test-tiers-and-ci.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-| Tests and CI gates | [Test Tiers, Integration Tests and CI](/openwiki/testing/test-tiers-and-ci.md) |
+| Understand the crates and the run lifecycle | [Architecture Overview](architecture/overview.md) |
+| Add or change an extension, host import or bridge | [Assembler Pattern and Extension Contract](architecture/assembler-and-extensions.md) |
+| Change bundle parsing or frontmatter (`engine`, `scopes`, `timeout-ms`, provenance, `superseded_by`, `sources`), link and path resolution, or footnote checks | [OKF Bundles and the Parser](okf/bundle-format-and-parser.md) |
+| Change how bundles land in TypeDB (citations, supersessions, bundle metadata), GC or retirement | [Bundle Sync into TypeDB](okf/graph-sync.md) |
+| Touch the router, schema application or migrations | [TypeDB Access, Schemas and Migrations](database/typedb-and-schemas.md) |
+| Sandbox limits, the host ABI or S3 scopes | [WASM Sandbox Executor and Host ABI](sandbox/wasm-executor.md) |
+| Playbook-facing JS API, or rebuilding the guest | [JavaScript Guest and Playbook API](sandbox/js-guest.md) |
+| Belief schema, supersede/retract and visibility | [Epistemic Memory Substrate](memory/epistemic-substrate.md) |
+| `mem.*` calls and recall → derive provenance | [Sandbox → mem Bridge](memory/sandbox-mem-bridge.md) |
+| Linking beliefs to records, and registry refusals | [Belief Edges and the Belief-Tier Boundary](memory/belief-edges.md) |
+| Embeddings, HNSW and model fetching | [Semantic Index and Embedders](semantic-index/index-and-embedders.md) |
+| ATT&CK, sensors and detection coverage | [cyber-gecko](extensions/cyber-gecko.md) |
+| Config, `gecko up`/`doctor` and releases | [CLI, Configuration and TypeDB Orchestration](operations/cli-config-and-orchestration.md) |
+| Tests and CI gates | [Test Tiers, Integration Tests and CI](testing/test-tiers-and-ci.md) |

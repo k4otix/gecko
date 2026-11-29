@@ -5,7 +5,7 @@ description: How extensions attach a belief to domain records through declared b
 tags: [mem, beliefs, belief-edges, registry, invariants, security]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-7df3e6f28374ff8b3ba29b34
     resource: repo://core/gecko-engine/src/db/surface.rs
@@ -23,7 +23,7 @@ sources:
     resource: repo://core/mem-gecko/src/writer/mod.rs
   - id: openwiki-source-e85da85ddac07eb806ac54e0
     resource: repo://gecko-bin/tests/belief_tier_monopoly_test.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Belief Edges and the Belief-Tier Boundary
@@ -74,8 +74,7 @@ The registry is built in `check_extension_schemas` (`gecko-bin/src/config.rs`) b
 Beliefs reference records, so the record syncer must neither write the belief tier nor pull records out from under an edge:
 
 - **Surface and fingerprint** (`core/gecko-engine/src/db/surface.rs`). `belief_tier_surface(tx, root)` reads from the live schema the `sub` closure of the root (`memory-item`) plus every relation owning a role played only by that closure. `belief_tier_fingerprint` counts instances, owned attributes and role players for every surface label in at most three grouped reads. `sync_bundle` fingerprints at the start and end of its transaction and refuses with `DbError::BeliefTierWrite` on any change, committing nothing.
-<!-- openwiki: broken internal link [/openwiki/okf/graph-sync.md] link "/openwiki/okf/graph-sync.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-- **Retirement instead of deletion.** A concept that left the bundle while a belief edge still references it is retired (`retired-at` set, ID and containment kept, required attributes kept), not deleted; `gecko run` refuses a retired concept. A type change of a referenced concept is refused (`TypeChangeReferenced`). See [Bundle Sync into TypeDB](/openwiki/okf/graph-sync.md).
+- **Retirement instead of deletion.** A concept that left the bundle while a belief edge still references it is retired (`retired-at` set, ID and containment kept, required attributes kept), not deleted; `gecko run` refuses a retired concept. A type change of a referenced concept is refused (`TypeChangeReferenced`). See [Bundle Sync into TypeDB](../okf/graph-sync.md).
 
 ## The monopoly lint
 
@@ -91,6 +90,4 @@ Beliefs reference records, so the record syncer must neither write the belief ti
 - `gecko-bin/tests/belief_tier_surface_test.rs` — surface and fingerprint against a live schema.
 - `gecko-bin/tests/belief_tier_reconciliation_test.rs` — sync refusal and retirement.
 
-<!-- openwiki: broken internal link [/openwiki/memory/epistemic-substrate.md] link "/openwiki/memory/epistemic-substrate.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/extensions/cyber-gecko.md] link "/openwiki/extensions/cyber-gecko.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Related: [Epistemic Memory Substrate](/openwiki/memory/epistemic-substrate.md), [cyber-gecko](/openwiki/extensions/cyber-gecko.md).
+Related: [Epistemic Memory Substrate](epistemic-substrate.md), [cyber-gecko](../extensions/cyber-gecko.md).

@@ -403,6 +403,7 @@ pub async fn sync_bundle(
     run_graph_writes(&tx, extension_writes)
         .await
         .map_err(|e| DbError::Query(format!("extension write: {e}")))?;
+    collect_unlinked_external_resources(&tx).await?;
 
     // 10. Refuse to commit any change to the belief tier. Returning drops the
     //     transaction uncommitted.
@@ -1591,6 +1592,18 @@ async fn create_citations(
         }
     }
     Ok(edges.len())
+}
+
+/// Deletes every `external-resource` that plays no relation: one no citation of any
+/// bundle in the database cites any more. A node that plays any relation, a mem
+/// `source-link` included, is kept, so this never touches the belief tier. It runs
+/// after every citation and extension write of the sync, so a node cited again in
+/// the same transaction is kept.
+async fn collect_unlinked_external_resources(tx: &Transaction) -> Result<(), DbError> {
+    tx.query("match $e isa external-resource; not { $r links ($e); }; delete $e;")
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
+    Ok(())
 }
 
 /// The `source-id` of a citation from a `sources` entry, if it has one.

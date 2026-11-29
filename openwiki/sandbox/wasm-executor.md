@@ -5,19 +5,18 @@ description: The Wasmtime executor that runs every playbook — S1 resource limi
 tags: [sandbox, wasm, wasmtime, security, abi, scopes]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-8e6f1b70944b54af3591448e
     resource: repo://core/gecko-engine/src/sandbox/wasm_executor.rs
   - id: openwiki-source-4c88f8142f4e53f07bbf6368
     resource: repo://core/gecko-engine/src/sandbox/wasm_pool.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # WASM Sandbox Executor and Host ABI
 
-<!-- openwiki: broken internal link [/openwiki/sandbox/js-guest.md] link "/openwiki/sandbox/js-guest.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-All synced code is untrusted. `core/gecko-engine/src/sandbox/wasm_executor.rs` runs it in Wasmtime inside a single guest module, the Boa JS engine embedded with `include_bytes!("quickjs.wasm")` (see [JavaScript Guest](/openwiki/sandbox/js-guest.md)). The pipeline reaches it through `SandboxPool::execute` (`wasm_pool.rs`), which lazily builds one `WasmExecutor` on first use via a `OnceLock` and caches an initialization failure as a failed `ExecutionResult`.
+All synced code is untrusted. `core/gecko-engine/src/sandbox/wasm_executor.rs` runs it in Wasmtime inside a single guest module, the Boa JS engine embedded with `include_bytes!("quickjs.wasm")` (see [JavaScript Guest](js-guest.md)). The pipeline reaches it through `SandboxPool::execute` (`wasm_pool.rs`), which lazily builds one `WasmExecutor` on first use via a `OnceLock` and caches an initialization failure as a failed `ExecutionResult`.
 
 ## Engine setup (`WasmExecutor::new`)
 
@@ -57,9 +56,7 @@ Takes the pending outcome (readable once) and copies it into the guest buffer, r
 
 ## Where calls go
 
-<!-- openwiki: broken internal link [/openwiki/architecture/assembler-and-extensions.md] link "/openwiki/architecture/assembler-and-extensions.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/memory/sandbox-mem-bridge.md] link "/openwiki/memory/sandbox-mem-bridge.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-The `ExtensionCallback` is the chain composed by `build_host_bridge`: cyber's detect bridge → mem's `epistemic_extension_callback` → the base `call_import` dispatcher ([Assembler Pattern](/openwiki/architecture/assembler-and-extensions.md), [Sandbox → mem Bridge](/openwiki/memory/sandbox-mem-bridge.md)). Because the scope gate runs first, no bridge or handler needs to re-check scopes. Callbacks are synchronous; bridges drive async work with `block_in_place`, so the executor must run on a multi-thread Tokio runtime.
+The `ExtensionCallback` is the chain composed by `build_host_bridge`: cyber's detect bridge → mem's `epistemic_extension_callback` → the base `call_import` dispatcher ([Assembler Pattern](../architecture/assembler-and-extensions.md), [Sandbox → mem Bridge](../memory/sandbox-mem-bridge.md)). Because the scope gate runs first, no bridge or handler needs to re-check scopes. Callbacks are synchronous; bridges drive async work with `block_in_place`, so the executor must run on a multi-thread Tokio runtime.
 
 ## Security tiers in this file
 

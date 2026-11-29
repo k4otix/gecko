@@ -279,9 +279,11 @@ whatever `okf_version` a bundle declares. Designs:
   share one `external-resource`, which is harmless because each concept's signals sit on its
   own edge. The same relative value written from two directories names two files but shares
   a node.
-- **`external-resource` nodes are never collected.** One that no concept cites any more stays
-  in the database. mem's `source-link:origin` can reference one, so collecting them needs
-  belief-tier protection first.
+- **An `external-resource` nothing links is collected.** At the end of every sync, inside its
+  transaction, each `external-resource` that plays no relation is deleted: one no concept of
+  any bundle in the database cites any more. A node that plays any relation stays, a mem
+  `source-link` included, so a belief that names one keeps it and the belief tier is never
+  touched. The first sync after upgrading collects every orphan already there.
 - **Bundle metadata follows its sources on every sync.** `okf_version`, `title`,
   `description` and `license` (stored as `okf-version` and `okf-license`, as written) come
   from the root `index.md` (§8.1), and `description` falls back to `bundle.json`'s. All four

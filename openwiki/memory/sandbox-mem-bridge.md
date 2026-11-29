@@ -5,7 +5,7 @@ description: How a playbook's mem.* calls reach mem-gecko — the host-side epis
 tags: [mem, sandbox, host-bridge, provenance, recall, security]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-d7abfb89abf530a5482f01bf
     resource: repo://core/gecko-engine/src/sandbox/mem_host.rs
@@ -13,7 +13,7 @@ sources:
     resource: repo://core/mem-gecko/src/writer/beliefs.rs
   - id: openwiki-source-78aba063f87d0a556ddbeed7
     resource: repo://gecko-bin/tests/mem_recall_e2e_test.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Sandbox → mem Bridge (mem.* calls)
@@ -48,8 +48,7 @@ epistemic_extension_callback(run_ctx, writer, reader, base_cb)
 | `rests_on` | `resting`, `assumptions` (required, non-empty ids) | `rests_on` | `{resting, assumptions}` |
 | `recall` | `text`, `max_chunks` (default 8), `as_of` | reader `recall` | `{chunks: [{id, text, score}]}` |
 
-<!-- openwiki: broken internal link [/openwiki/memory/epistemic-substrate.md] link "/openwiki/memory/epistemic-substrate.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Malformed values are errors and are never defaulted. A malformed `as_of`, for example, fails instead of silently falling back to present-state recall. `recall` is routed to `dispatch_mem_recall` on the reader bridge; it errors when no reader is wired, and `dispatch_mem_call` refuses it on the write bridge. Writer-side refusals (visibility, entrenchment, already-retracted, …) come back as the error string; see [Epistemic Memory Substrate](/openwiki/memory/epistemic-substrate.md).
+Malformed values are errors and are never defaulted. A malformed `as_of`, for example, fails instead of silently falling back to present-state recall. `recall` is routed to `dispatch_mem_recall` on the reader bridge; it errors when no reader is wired, and `dispatch_mem_call` refuses it on the write bridge. Writer-side refusals (visibility, entrenchment, already-retracted, …) come back as the error string; see [Epistemic Memory Substrate](epistemic-substrate.md).
 
 ## Recall → derive provenance
 
@@ -66,6 +65,4 @@ The playbook only passes recalled ids as evidence; the linking is automatic. `sa
 - `gecko-bin/tests/epistemic_bridge_test.rs` — the bridge against live TypeDB.
 - `gecko-bin/tests/mem_recall_e2e_test.rs` — a real guest program runs recall → derive through the wasm sandbox; asserts `retrieval-provenance = "semantic"`, the `informs-synthesis` edge, and `was-used = true`.
 
-<!-- openwiki: broken internal link [/openwiki/sandbox/wasm-executor.md] link "/openwiki/sandbox/wasm-executor.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-<!-- openwiki: broken internal link [/openwiki/sandbox/js-guest.md] link "/openwiki/sandbox/js-guest.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-Related: [WASM Sandbox Executor and Host ABI](/openwiki/sandbox/wasm-executor.md), [JavaScript Guest](/openwiki/sandbox/js-guest.md).
+Related: [WASM Sandbox Executor and Host ABI](../sandbox/wasm-executor.md), [JavaScript Guest](../sandbox/js-guest.md).

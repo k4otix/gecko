@@ -5,7 +5,7 @@ description: GECKO's optional, rebuildable recall accelerator — the SemanticIn
 tags: [semantic-index, hnsw, embedder, candle, model, invariants]
 verified:
   - by: openwiki/0.9.0
-    at: 2026-11-28T02:42:19.865Z
+    at: 2026-11-29T03:35:00.790Z
 sources:
   - id: openwiki-source-74f8cb8605f4fd293950b0cc
     resource: repo://core/gecko-extension-api/src/semantic.rs
@@ -21,13 +21,12 @@ sources:
     resource: repo://core/mem-gecko/src/writer/index.rs
   - id: openwiki-source-c42ae122f8faf30c8246ac70
     resource: repo://gecko-bin/src/main.rs
-generated: { by: "claude-code", at: "2026-11-28T02:42:19.865Z" }
+generated: { by: "claude-code", at: "2026-11-29T03:35:00.790Z" }
 ---
 
 # Semantic Index and Embedders
 
-<!-- openwiki: broken internal link [/openwiki/memory/epistemic-substrate.md] link "/openwiki/memory/epistemic-substrate.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-`core/gecko-semantic-index` supplies the concrete accelerator behind `mem.recall`. Invariant 8 is load-bearing: the index is **a pure, rebuildable accelerator and never a source of truth**. It stores only `(embedding, concept_id, coarse FilterMeta)` and answers which ids are near a query. mem then fetches and gates every hit from TypeDB ([Epistemic Memory Substrate](/openwiki/memory/epistemic-substrate.md)). Recall works without it, through the non-vector `select-for-context` fallback.
+`core/gecko-semantic-index` supplies the concrete accelerator behind `mem.recall`. Invariant 8 is load-bearing: the index is **a pure, rebuildable accelerator and never a source of truth**. It stores only `(embedding, concept_id, coarse FilterMeta)` and answers which ids are near a query. mem then fetches and gates every hit from TypeDB ([Epistemic Memory Substrate](../memory/epistemic-substrate.md)). Recall works without it, through the non-vector `select-for-context` fallback.
 
 ## Contracts (`gecko-extension-api/src/semantic.rs`)
 
@@ -57,8 +56,7 @@ Bulk paths must use `upsert_many`. Calling `upsert` in a loop re-serializes the 
 - The model id has the form `BAAI/bge-large-en-v1.5@<revision>`. The revision is single-sourced as `PINNED_MODEL_REVISION`, and `default_model_id()` in `gecko-bin/src/config.rs` is built from it. The `BAAI/` org prefix is required, or the HuggingFace fetch returns 401.
 - The fetcher downloads `config.json`, `tokenizer.json` and `model.safetensors` from HuggingFace (or `model_source`) into `cache_dir/models/<model_id>/`, writing atomically. It verifies `known_checksums(model_id)` for the pinned revision; a mismatch is an error.
 - It is candle-free and shared by `gecko model fetch` and `auto_fetch`.
-<!-- openwiki: broken internal link [/openwiki/testing/test-tiers-and-ci.md] link "/openwiki/testing/test-tiers-and-ci.md" is root-absolute, which no real consumer resolves against the repository root (not a coding agent reading the page, not GitHub's Markdown renderer, not a local viewer); use a path relative to this file instead. Fix the href or restore the target, then delete this comment. -->
-- Changing the pinned revision trips CI's `model-bump-gate`, which requires a green Tier-3 run and the `tier3-validated` label ([Test Tiers and CI](/openwiki/testing/test-tiers-and-ci.md)).
+- Changing the pinned revision trips CI's `model-bump-gate`, which requires a green Tier-3 run and the `tier3-validated` label ([Test Tiers and CI](../testing/test-tiers-and-ci.md)).
 
 ## Write and reconcile lifecycle
 

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:9006c232e5aa262fe8811f0312b83187797b26fe658ab2ecdefc7137be561241",
+  "pageVersion": "sha256:1e26f20d84050b070923d7b70b91e5e174cc9e647769fdd0d5404e4f0520658a",
   "claims": [
     {
       "id": "claim_cf14cb96b18444d891906b0c5828fc93",
@@ -41,7 +41,7 @@
       "statement": "build_host_bridge composes the run's ExtensionCallback as a base dispatcher over call_import, wrapped by mem's epistemic_extension_callback, wrapped by cyber_extension_callback when cyber-gecko is registered, with one host-minted RunContext per run.",
       "evidence": [
         {
-          "resource": "repo://gecko-bin/src/main.rs#L1271-L1346",
+          "resource": "repo://gecko-bin/src/main.rs#L1279-L1354",
           "version": "repo-lines-v1:sha256:98af82d5a08621bea35af37324a14a8f472ac0f1e13a6aa7e103b8607ac15f48:eyJzZWxlY3RlZExpbmVDb3VudCI6NzYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmZGVjZTY3ZjY3NjI4YTE4YmQ3MjQ3ZjZiMGQ4ZmFjNTk2NjAzN2I1M2JlYzYxYTc4YjNmYzkwZjUyOWIwY2UiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUwNTMzYWQxZjU1ZWJmNjMzNjE0NTljYjhkY2VkN2NkMDNmNWI4M2FmMWQ1M2VlMjNiNGI4NWYzODVlMGM2NmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYzODc3MWJkYmFhMDVlMGFjOGU3ZTNiZGFlYTRkMzY5M2FjNjU4MjQ3YjNmN2VjOGIzMGYzYmM1ODMyNTBiMzAifQ"
         }
       ]
@@ -69,6 +69,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

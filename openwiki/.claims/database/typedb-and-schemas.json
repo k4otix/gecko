@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:c334437318ef38401f56e59905d8f8567496076db0959be03f8376cd3485ff03",
+  "pageVersion": "sha256:80c2c26941cae5ba9ca362d93c4cec89efc42bc78ba3dccdbcaeef53d980a346",
   "claims": [
     {
       "id": "claim_28b2433ea4524413b97676ce5b81a0b5",
@@ -68,11 +68,11 @@
       "evidence": [
         {
           "resource": "repo://core/gecko-engine/src/db/required.rs#L1-L50",
-          "version": "repo-lines-v1:sha256:3acc570de1737db173ec1cb7849e074b8543406f35845fc4c58bacaf46513ea9:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViNmIwNDRhNGJjMmNlMDU3MTY4YmQxZmRjNzJhODQ0Zjc0YTRkOWQ2ZTczMDkzMGU0ZDI4NDhhMDY2NGQ5OTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMWYyMGQzNzJlM2JkNWMzNWQ0MGE2YWFhNDUzYmNiYzk1NGJkY2IyN2E1OTFmYjc5MzEyNTI5NzZkZmVjNDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZiYTJjNjYwOGQ4ZjA2MjMzYTdmNmY5ZWM1N2VkNGFiNjgzY2E4Njg5YWYzOGNhMDRhOGZlMWNlYjAxZGY1Y2UifQ"
+          "version": "repo-lines-v1:sha256:3acc570de1737db173ec1cb7849e074b8543406f35845fc4c58bacaf46513ea9:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjViNmIwNDRhNGJjMmNlMDU3MTY4YmQxZmRjNzJhODQ0Zjc0YTRkOWQ2ZTczMDkzMGU0ZDI4NDhhMDY2NGQ5OTciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJmMWYyMGQzNzJlM2JkNWMzNWQ0MGE2YWFhNDUzYmNiYzk1NGJkY2IyN2E1OTFmYjc5MzEyNTI5NzZkZmVjNDEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA0MzJlYWY1NDg5OTc5ZjUyMjlkMTMzNDAwNjM5MjNlMzdkN2VmZDc2ZjIxYjA0ZDVmNzMwYTgwYTU0OGE5YjUifQ"
         },
         {
-          "resource": "repo://core/gecko-engine/src/syncer/bundle.rs#L347-L354",
-          "version": "repo-lines-v1:sha256:2167223436f2db04aa3775f6940b6c499481e8f2de674c684a148ba9ee6c46fd:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZjEwOTZjZTZmMDJmODRmYTM2YjQ1M2FmODgyMTg3ZWE0MWYzMjAyN2UwZjg1OTBmOWRhMTk4YmRmYmIzMzBiOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDg5M2Y0MGUzNzgxZWI4OTZjODJkMDQ2YTA4MDY3YTExZTM1Y2RmMmYxZGZhZjI2ZmVhOTBiOGRiNjY3NjQxMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMzcxYWVmZjkzYjM0ODAxNjkzZWM0OTdkODVjM2I3Y2I1YjhjYWMxOWI0N2NmMDZkOTVmNjUwM2Q0ZWY5NzEwNCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjljOWRmYzJlMjJiYjJiYTg3YjA0NWM4ODE0OGExMjU1MzU4YmMxZmEzNzIzNDFlMmNlMDc0NDJiNjU5NGIwMSJ9"
+          "resource": "repo://core/gecko-engine/src/syncer/bundle.rs#L364-L368",
+          "version": "repo-lines-v1:sha256:3a801ae4505a43f8421425ed3c6dcc7105d3aac16a52ed036875ff867eb2edf9:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjA0NjVmY2Q4MTdjMzg4ZGVmMjZiNGUyMTIwZDM0YTllY2NiMjlmOGRjZGY4ZGQyYjA4NTIwYmNiZTg2ZTgwZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDg5M2Y0MGUzNzgxZWI4OTZjODJkMDQ2YTA4MDY3YTExZTM1Y2RmMmYxZGZhZjI2ZmVhOTBiOGRiNjY3NjQxMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTMyMDcxNjRmMWM1MjU4YWNlNmI3NTA1NDU2NDhjN2I1ZTYyNTk0MjgyY2NjZmZhYWU4NDdlOWUxNGU1ZWQ4ZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMjljOWRmYzJlMjJiYjJiYTg3YjA0NWM4ODE0OGExMjU1MzU4YmMxZmEzNzIzNDFlMmNlMDc0NDJiNjU5NGIwMSJ9"
         }
       ]
     },
@@ -81,8 +81,8 @@
       "statement": "CORE_MIGRATIONS includes cleanups deleting containment, hierarchy, concept-link and citation rows missing a now-required role.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-engine/src/db/mod.rs#L15-L45",
-          "version": "repo-lines-v1:sha256:27ba4edcb640d876df95062d65588dd65c991ff0af449d87f1d2c4942f4f21c6:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVmMWFiYTA5YjI5MjVkMWNjMmIwYzhkNTg0YmI1MDhiMzBmYzViYzRkMTU3ZTlmYWMwMDUyODE0NjhlNWI0OGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVhZWRjY2E5Mjc5ZWVlMjllMTE3ODQwY2FjOTY0NjgyMzJmOTEwNGFlOTM1MmVhNjRiYzQzMjY5ZDhmODg5ZmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY3ZjQxMGQ0OTEwY2JlYTQyYjI5MDZiZWRkY2UwMmY4ZWE5OTI5ZjcwMmM1MWMwNjFhZWI3OTA2MjEyYjIzY2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFhZjJmNTdjZTg4YjU1MDJiZWRjMDMyNzQxZWUyZTczYWE2MTM5YmRhNzQyMGRjZTkwOTVjY2RhNTBmMDFjYjYifQ"
+          "resource": "repo://core/gecko-engine/src/db/mod.rs#L58-L80",
+          "version": "repo-lines-v1:sha256:789a7a7746e8a01d76b1d327b3d2a18afe267a1223e08784f9039886b528c4e2:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU5NzZhZTUxNTM2NzdmNDFmOWVjMGQ0NGM3MjBiMGQ3NjZhOTkwODQwNjc5MmQ2Mzc1MjJmMjkxYWY4MDM1MjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIwMmQyYzBkNmRjNWU3NGQ5MmZhMTRiOTFkYmVhMjY0MDkwYmViMzVmZGI5MTg4ZDliMzQxMTgxZGNlOWY0Y2UiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjYzN2VhNjhkNTMyMjU2NzEzMTJhNGZlM2Y2ZDYzOTJjOWM3ZTRiYzRkYWM4OGI0M2ExM2NkZTUzMWRkZjk5MDgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkyMTU1ZDIyYTVmYWMwOGNhMzhjOGQ2Y2Q3ZjVmOTQ5M2FiZjZiNTUzMTNmODU0OGJmZTAyYzk5MmQzOWRmNmIifQ"
         }
       ]
     },
@@ -91,14 +91,48 @@
       "statement": "check_migrations accepts migrations only in a fixed set of shapes and rejects any whose applies_when text remains in the shipped schema.",
       "evidence": [
         {
-          "resource": "repo://core/gecko-extension-api/src/migration.rs#L1-L43",
-          "version": "repo-lines-v1:sha256:a9a8f470710a1d4cd8c00b8a99f7350d7b84109ed0f681ffb64cd888b5d1598f:eyJzZWxlY3RlZExpbmVDb3VudCI6NDMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVjYjAyMjFjMzU0ODc4MTE0NDkxZDAxNDkxZjNmYjhjMjQyYTcwNTRjZDZjOTExNTQyYjVlMGY2MTI3MjlkYzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk0MmY3MjIyNzU1MjM5YTRiMGU5YjkwYjE3NzI2ODA0YWY5Mzc1NDIwNTU0NTdkNTM0NjllNWNlZTFiZDU3MWMifQ"
+          "resource": "repo://core/gecko-extension-api/src/migration.rs#L1-L45",
+          "version": "repo-lines-v1:sha256:d74fd3a863bcfc20d8e6cb07725fd5f7bf7a064dc8704608e59d43b691749086:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVjYjAyMjFjMzU0ODc4MTE0NDkxZDAxNDkxZjNmYjhjMjQyYTcwNTRjZDZjOTExNTQyYjVlMGY2MTI3MjlkYzAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ4OTc3MWZlMWI2NjI4ODc1YWEyM2U3ZGJlNGFhNzE0NjFkMDBjZGZiNjZkZGYxMWI5ZDgyMGFjNTg5N2ZkZjYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjczMzhhZDU2MmU1NDJiNjcwODc2MDI0ODA5NjdhNTQwYTFiNDAyMTJjODJjZTZmNTlmYzYwNmIxMDIxNGNmMGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_1bf8adef59a24731bd74524991d287bf",
+      "statement": "A citation's cited-resource role is played by both external-resource and concept, so a source inside the bundle cites the concept itself, and citation owns the OKF sources signals (source-id, source-title, source-author, usage-count, source-last-modified, usage-window-from, usage-window-to) beside a body link's link-text.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/schema/core_schema.tql#L120-L131",
+          "version": "repo-lines-v1:sha256:0ca81a7da780d9245aaccb8ec839ef47e4dc56757f62ea4cea4d2d52041fee56:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJjN2UxNGNjYjYyYTRmNzM3ODYyODM3OTQxMjdhZjg1YzQ0ZWQ4NmY5ZjNkYjZjODE2OGU1N2VjOGI0MjczOTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdlZjJjNDQyYzFjNGFlNDVmNDU1ODdjYmNlNzE4ZWE5MzE4MTk5YjRhNWM2OTQ0MjFmMjYwYjMxYzQ0NDk0MTQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdjMWYxMmRjMWZhMWZmNTQwMDVkMTcwNGIwYjU5MDgxNWQxYzgzYjVjMTY1MTBiYjVhZTQ2NjYzNDA1NDZhZDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        },
+        {
+          "resource": "repo://core/gecko-engine/schema/core_schema.tql#L52-L63",
+          "version": "repo-lines-v1:sha256:b31fe9e27c944f6c39413965e9efa27b4d23019a0dfd705f4fce875e438cd7c3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU1M2NhMGFjNmE3ZTlkMmYyZDdiMjg1NDE2MGI1YzFmMDNkYjQ0MDg3NDQwYzViNjQyZGM3MTJiMmRlMjU0ODMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg3N2U1OTFmYmIxOTNhMTczNWMzMzI0OThiYTBhMjhmY2I5ZGMwMjcwOTVjNWE3NmM5OWIxMzg3YTE1ODhiMGMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkyNDhjNDNiYWViMTBkMDQzZmE5NzQ0OTMwYjlmZDIxMjgzZWI3YmNjMTk2MDhlMjc2NTNmZTdkNjVhYTMyZjEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b31814b89b424b2c94a0c429318b843a",
+      "statement": "The citation @doc changes through undefine @doc from citation sub okf-link because redefine cannot reach a @doc on a sub declaration, and the cited-resource role's doc through a redefine written without its as.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-engine/src/db/mod.rs#L38-L57",
+          "version": "repo-lines-v1:sha256:3245051c86324b0897789d8890b61bfad4644376d171c03ab298fce42c4ff9cd:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgyYTA3NWVmMTI2ODVmNWYxZDBjYmZiMGEyMjZhN2RlZDhiMGY0ZDgyMDgwNTEzZjViNWViOWNkMmIwYmM3NGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMwYThlNGY2MGY3ODUxNWVkM2ZmNGIyYzdiNTNkZjdlODljZjNlNmI2Zjg2YzYxNzEzODY3MDllYmIzNTYzOWEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUyOWFlNDkwMjI4OTMwNzAzYTJjN2NhZjhmNDY0ZWIzMDBhNzNkNzJkZmMyMWI3ZDhhNjBlNGY0YjgyNjgxOTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg1Mjg1ODJkYzhkZDc0ODI5NGZkN2I3OGVlNzg4NWIyNmUyY2IzYTM5ODNkZmM3OThjMDNhNjY1NjE5NjQzYWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_d39c98370dad45a0a326a6dec6d60a29",
+      "statement": "check_migrations accepts a role @doc change only as redefine relation R relates L @doc(...) where the shipped R gives role L that doc, finds the role by its clause's first words, and refuses the form written with as.",
+      "evidence": [
+        {
+          "resource": "repo://core/gecko-extension-api/src/migration.rs#L130-L170",
+          "version": "repo-lines-v1:sha256:c7ee2723055f4f4a4a37a05dd9a9e626895a7cc5fc7b6e871e6c2ea64463c48d:eyJzZWxlY3RlZExpbmVDb3VudCI6NDEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIxYzE5OWI0ZGFiNmYwOGViZjY2MTNhYjlmZDQ5NTg3NTZkM2JlMzMzY2Q5MDFhMzZmNzExNWQ1MGZjNDNiZTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc4ODdmNjVjMTM1YTJiNDcyY2M5OWFjMjNlYzNiYzAwMWM3MjhhOWQ1NWFiODUwY2VkZjFhODlmMjZlOWNlOTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEwZjM1YTcyMzU2YTEwM2I5OTc5ZTg2ZDI3MDAzMzlkZjBlOTM2YTkxYWFlMTBlNzU4OTA0OGZmYTlkMjc5YzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNhMjc2NDllZmE5NTZkMjE1NzQ1ZThmMDU2ZWIwNDJiOTRjZTUwZjkxMGRmOTRkMGViOGVkZDJlYWMxYzgwYmUifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }

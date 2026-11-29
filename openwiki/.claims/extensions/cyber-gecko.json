@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:6a24d3a248f9c3ab855e6281e39bd180e6636a553fb96be4ed024b37bbe75d2f",
+  "pageVersion": "sha256:8eefbf8fd4e029c33f09d41e20feb30a188594c230f6c1536ff563d078de4536",
   "claims": [
     {
       "id": "claim_655da0087c774eb1a6344b011ef4ede7",
@@ -47,7 +47,7 @@
       "statement": "sync-stix converts the STIX bundle with to_okf and runs cyber_post_sync's parameterized relation writes inside the same sync transaction.",
       "evidence": [
         {
-          "resource": "repo://extensions/cyber-gecko/src/stix/mod.rs#L840-L870",
+          "resource": "repo://extensions/cyber-gecko/src/stix/mod.rs#L846-L876",
           "version": "repo-lines-v1:sha256:fba0b9a943ba91a0f3934260310989809c981e3eac444f8100ad986f22dddcf5:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlmNmIxNGVjZWRmZmMwMGNkNTQyYzE1M2I5NmM4ZmI3YjJlZWZiZTZmN2ZmZTc0MmJhMWIzZTc0NGZiNTZiMjQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI0MGRlOGFjYTE1ODAxOTJjYmUwMDRjYjJiYzVkZmViNzdlMDg5ZGU3Y2Y1Zjk0MmU0M2FmNDVhYmM4N2U5NjYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU5OGQ1MmE0ZTc5NmY4ODU4YmEwYWJhZWMwNDM4NzU0YjZmMjYxZWM5NmNhNDFiOWM1MGZiZWQ3NjVjNGQyNmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA3ZTA5MDliMGQ0MzhjNzAyMDdiOTA5ODNmNThhMWVmYjc5NDllMjQ1ZGZiMThhYzBiNDUwMjE4MWJjZTYwYTgifQ"
         },
         {
@@ -65,7 +65,7 @@
           "version": "repo-lines-v1:sha256:c175257bdf59b174529b589221e23edbf077b2d43f548e7ce58dd91ee52d237b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwODkxMGEzNDhjNjJlNTAzYWE0ZDQ4NmEwNGQ2YTMwZmU2ZWU0YTE3Njg3M2RkOGJiYjhkMDFiMjQzNzYwZjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI0OGJkOTljMjRjOWIxNTQyMmExZjYzMWY3MGY4ODZlZTAxODI2ODU4NmFmMGVlZDdjNmE5ZTllZjZmNjJmNmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYwZDY3NzNmODQxODEwYTZlOTcyODMxYTQ3MmVlMzQ0ZmE3NGFhMGJhODE1N2QyOWZlODdlMmE4ZjQ2Mzc2Y2EifQ"
         },
         {
-          "resource": "repo://gecko-bin/src/main.rs#L853-L883",
+          "resource": "repo://gecko-bin/src/main.rs#L861-L891",
           "version": "repo-lines-v1:sha256:5a1122a0f2c9a212288047f33c22d43971ebc80ce0ad6f6f3a82d4c8f1df1ffc:eyJzZWxlY3RlZExpbmVDb3VudCI6MzEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA4ZjFjYzNlNjkwMDhmYjJlMDY3NjYzZTFmMzg3N2IxNGYyOTlhZTBmYzVmYTk3MjBlNDRkZDlmYTU2MDY1OTkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE3MmUyOGU0NjM1NjAyYzVhMzk1MzA4MTA1OTVhYmVmZWM3YjU0NTRmZjg5M2MyNmU5MDQwOTcxZjI4ZGRmY2MiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJlN2FlMjNmNjAzY2IwMzFjOGE3NjBkZTEyMWYwOGJmMmUyMjIwODliNWMwZTU0YjI1YjRkYmU1OWJiOGFjYjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjMyNjUyYmYwYmI3OWUxNWM1MTQ0NDA3MTk2ZTYyZTk3ZTkxY2MyMWZiMjc1NDcxMTgyN2RlOTA2YzUxMDY3MGMifQ"
         }
       ]
@@ -73,6 +73,6 @@
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T02:42:19.865Z"
+    "at": "2026-11-29T03:35:00.790Z"
   }
 }
