@@ -14,7 +14,14 @@ define
   attribute code-block value string;       # extracted fenced code blocks
   attribute metadata-json value string;    # JSON blob for extension frontmatter keys
   attribute link-text value string;        # display text of a markdown link
-  attribute target-url value string;       # citation target (absolute URL)
+  attribute target-url @doc("A cited source outside the bundle, as written."), value string;
+  attribute source-id @doc("The id of an OKF sources entry, which a footnote label names to attribute a claim to it."), value string;
+  attribute source-title @doc("The title of an OKF sources entry, a label for humans."), value string;
+  attribute source-author @doc("Who or what made the source of an OKF sources entry, as an actor."), value string;
+  attribute usage-count @doc("How often something used the resource of an OKF sources entry during its usage window."), value integer;
+  attribute source-last-modified @doc("When the source of an OKF sources entry itself last changed."), value datetime;
+  attribute usage-window-from @doc("The start of the range the usage count of an OKF sources entry covers."), value datetime;
+  attribute usage-window-to @doc("The end of the range the usage count of an OKF sources entry covers."), value datetime;
   attribute synced-at value datetime;      # last sync timestamp
   attribute file-hash value string;        # content hash for change detection
   attribute retired-at @doc("When a sync retired this concept: its file left the bundle while a belief edge still referenced it."), value datetime;
@@ -42,9 +49,16 @@ define
   relation concept-link sub okf-link @doc("A concept-to-concept reference (a markdown link between documents), with optional display text."),
     owns link-text @card(0..1);
 
-  relation citation sub okf-link @doc("A concept's citation of an external resource, resolved from a markdown link to an absolute URL."),
+  relation citation sub okf-link @doc("A concept's citation of a source it derives from, an OKF sources entry or, for a concept without sources, an http(s) body link; it cites an external resource or another concept."),
     relates citing-concept as source @card(1) @doc("The concept making the citation."),
-    relates cited-resource as target @card(1) @doc("The external resource being cited."),
+    relates cited-resource as target @card(1) @doc("The source being cited: an external resource or another concept."),
+    owns source-id @card(0..1),
+    owns source-title @card(0..1),
+    owns source-author @card(0..1),
+    owns usage-count @card(0..1) @range(0..),
+    owns source-last-modified @card(0..1),
+    owns usage-window-from @card(0..1),
+    owns usage-window-to @card(0..1),
     owns link-text @card(0..1);
 
   relation concept-supersession sub okf-link @doc("A deprecated concept's OKF superseded_by: the concept that replaces it."),
@@ -109,8 +123,9 @@ define
     plays okf-link:target,
     plays concept-supersession:superseded-concept,
     plays concept-supersession:replacing-concept,
+    plays citation:cited-resource,
     plays citation:citing-concept;
 
-  entity external-resource @doc("An external citation target addressed by absolute URL; the cited endpoint of a citation."),
+  entity external-resource @doc("A source outside the bundle, as written: a URL, a locator nobody can follow, or a scope descriptor; the cited end of a citation."),
     owns target-url @key,
     plays citation:cited-resource;

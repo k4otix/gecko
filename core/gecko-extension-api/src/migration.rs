@@ -16,6 +16,9 @@
 //!   `@doc(`, ignoring an `@abstract` annotation after the label;
 //! - an `undefine T;` or `undefine fun F;`, where the shipped schema declares no `T`
 //!   or `F`;
+//! - a `redefine relation R relates L @doc("…");`, where the shipped `R` (or a
+//!   supertype) declares role `L` with that `@doc`; a specialized role's `@doc`
+//!   changes only through this form, without its `as`;
 //! - a `redefine X;`, where the shipped schema contains `X`.
 //!
 //! Every entry's `applies_when` text must also be absent from the shipped schema.
@@ -123,6 +126,22 @@ fn check_one(
             return Err(format!("the shipped schema still declares {type_name}"));
         }
         return Ok(());
+    }
+    if let Some(rest) = tql.strip_prefix("redefine relation ") {
+        let body = normalize(single_statement(rest, "a `redefine X;`")?);
+        if let Some((relation, rest)) = body.split_once(" relates ")
+            && let Some((role, doc)) = rest.split_once(' ')
+            && is_label(relation)
+            && is_label(role)
+            && doc.starts_with("@doc(")
+        {
+            let clause = find_clause(raw, relation, &format!("relates {role}"))
+                .ok_or_else(|| format!("the shipped {relation} declares no role {role}"))?;
+            if !normalize(&clause).contains(doc) {
+                return Err(format!("the shipped {relation} gives role {role} no {doc}"));
+            }
+            return Ok(());
+        }
     }
     if let Some(installed) = tql.strip_prefix("redefine ") {
         let installed = single_statement(installed, "a `redefine X;`")?;
@@ -694,6 +713,45 @@ mod tests {
     fn an_undefine_of_a_shipped_type_is_rejected() {
         let err = check("undefine thing;").unwrap_err();
         assert!(err.contains("still declares thing"), "{err}");
+    }
+
+    /// A relation whose specialized role carries its own `@doc`.
+    const ROLE_SCHEMA: &str = r#"define
+  relation base @abstract @doc("A base."),
+    relates end @doc("An end.");
+  relation link sub base @doc("A link."),
+    relates note as end @card(1) @doc("The note.");
+"#;
+
+    #[test]
+    fn a_role_doc_redefine_is_accepted() {
+        check_migrations(
+            &[entry(
+                "redefine relation link relates note @doc(\"The note.\");",
+            )],
+            ROLE_SCHEMA,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_role_doc_redefine_needs_the_shipped_text() {
+        let err = check_migrations(
+            &[entry(
+                "redefine relation link relates note @doc(\"Other.\");",
+            )],
+            ROLE_SCHEMA,
+        )
+        .unwrap_err();
+        assert!(err.contains("gives role note no"), "{err}");
+        let err = check_migrations(
+            &[entry(
+                "redefine relation link relates other @doc(\"The note.\");",
+            )],
+            ROLE_SCHEMA,
+        )
+        .unwrap_err();
+        assert!(err.contains("declares no role other"), "{err}");
     }
 
     #[test]

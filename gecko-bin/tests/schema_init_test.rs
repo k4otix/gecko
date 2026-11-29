@@ -94,6 +94,26 @@ async fn test_schema_initialization() {
 const OLD_BUNDLE_DOC: &str = "entity bundle @doc(\"The single OKF documentation bundle ingested into this database, keyed by its declared name; bundle-path is machine-local provenance, not identity.\")";
 const NEW_BUNDLE_SENTENCE: &str = "An OKF documentation bundle synced into this database, keyed by its declared name and containing its concepts; several bundles may share a database, and bundle-path is machine-local provenance, not identity.";
 
+/// The citation docs a migration changes: (the previous text, the shipped text).
+const CITATION_DOCS: [(&str, &str); 4] = [
+    (
+        "relation citation sub okf-link @doc(\"A concept's citation of an external resource, resolved from a markdown link to an absolute URL.\")",
+        "relation citation sub okf-link @doc(\"A concept's citation of a source it derives from, an OKF sources entry or, for a concept without sources, an http(s) body link; it cites an external resource or another concept.\")",
+    ),
+    (
+        "relates cited-resource as target @card(1) @doc(\"The external resource being cited.\")",
+        "relates cited-resource as target @card(1) @doc(\"The source being cited: an external resource or another concept.\")",
+    ),
+    (
+        "entity external-resource @doc(\"An external citation target addressed by absolute URL; the cited endpoint of a citation.\")",
+        "entity external-resource @doc(\"A source outside the bundle, as written: a URL, a locator nobody can follow, or a scope descriptor; the cited end of a citation.\")",
+    ),
+    (
+        "attribute target-url value string;",
+        "attribute target-url @doc(\"A cited source outside the bundle, as written.\"), value string;",
+    ),
+];
+
 /// The OKF attribute docs: (attribute, the previous text, the shipped text).
 const OKF_DOCS: [(&str, &str, &str); 3] = [
     (
@@ -130,6 +150,13 @@ async fn previous_core_schema_upgrades_to_the_shipped_schema() {
         );
         previous = previous.replace(&new_doc, &format!("attribute {attr} @doc(\"{old}\")"));
     }
+    for (old, new) in CITATION_DOCS {
+        assert!(
+            previous.contains(new),
+            "the shipped citation doc drifted: {new}"
+        );
+        previous = previous.replace(new, old);
+    }
     assert_ne!(
         previous, CORE_SCHEMA,
         "the previous schema must differ from the shipped one"
@@ -161,6 +188,15 @@ async fn previous_core_schema_upgrades_to_the_shipped_schema() {
     for (attr, old, new) in OKF_DOCS {
         assert!(schema.contains(new), "{attr}: the new doc landed");
         assert!(!schema.contains(old), "{attr}: the old doc is gone");
+    }
+    for (old, new) in CITATION_DOCS {
+        let doc = |text: &str| text[text.find("@doc(").expect("a doc")..].to_string();
+        let new_doc = doc(new);
+        let new_doc = new_doc.trim_end_matches(", value string;");
+        assert!(schema.contains(new_doc), "the new doc landed: {new_doc}");
+        if old.contains("@doc(") {
+            assert!(!schema.contains(&doc(old)), "the old doc is gone: {old}");
+        }
     }
 }
 
@@ -554,7 +590,14 @@ async fn tightening_forms_apply_to_the_pre_tightening_core_and_mem() {
             ),
         ],
     );
-    let mut core_migrations = CORE_MIGRATIONS.to_vec();
+    // The target here is the pre-tightening core, not the shipped one. A `@doc`
+    // migration leads to a schema only when that schema no longer holds the text it
+    // replaces, so one whose old text this target still holds is left out.
+    let mut core_migrations: Vec<_> = CORE_MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|m| m.tql.starts_with("match ") || !core.contains(m.applies_when))
+        .collect();
     core_migrations.push(gecko_extension_api::SchemaMigration {
         id: "probe/containment-one-player",
         applies_when: "relates container @doc(\"The bundle that contains the members.\")",
@@ -1709,4 +1752,91 @@ async fn a_license_against_an_older_schema_fails_the_sync() {
         .await
         .expect_err("a license the schema can't hold fails the sync");
     assert!(err.to_string().contains("okf-license"), "{err}");
+}
+
+/// The shipped core schema's `sources` additions: the signal attributes, their
+/// ownership by `citation`, and `concept` as a cited end.
+const SOURCES_SCHEMA: [&str; 15] = [
+    "  attribute source-id @doc(\"The id of an OKF sources entry, which a footnote label names to attribute a claim to it.\"), value string;\n",
+    "  attribute source-title @doc(\"The title of an OKF sources entry, a label for humans.\"), value string;\n",
+    "  attribute source-author @doc(\"Who or what made the source of an OKF sources entry, as an actor.\"), value string;\n",
+    "  attribute usage-count @doc(\"How often something used the resource of an OKF sources entry during its usage window.\"), value integer;\n",
+    "  attribute source-last-modified @doc(\"When the source of an OKF sources entry itself last changed.\"), value datetime;\n",
+    "  attribute usage-window-from @doc(\"The start of the range the usage count of an OKF sources entry covers.\"), value datetime;\n",
+    "  attribute usage-window-to @doc(\"The end of the range the usage count of an OKF sources entry covers.\"), value datetime;\n",
+    "    owns source-id @card(0..1),\n",
+    "    owns source-title @card(0..1),\n",
+    "    owns source-author @card(0..1),\n",
+    "    owns usage-count @card(0..1) @range(0..),\n",
+    "    owns source-last-modified @card(0..1),\n",
+    "    owns usage-window-from @card(0..1),\n",
+    "    owns usage-window-to @card(0..1),\n",
+    "    plays citation:cited-resource,\n",
+];
+
+#[tokio::test]
+async fn sources_against_an_older_schema_fail_the_sync() {
+    use gecko_engine::db::CORE_SCHEMA;
+
+    let test_db = TestDb::new("gecko_test_sources_older_schema");
+    let mut db = test_db.router();
+    db.apply_schema(&without(CORE_SCHEMA, &SOURCES_SCHEMA))
+        .await
+        .expect("the older core schema");
+    db.apply_schema(MemGecko::new().schema())
+        .await
+        .expect("mem schema");
+
+    let okf = tempfile::TempDir::new().expect("temp dir");
+    write_okf(
+        okf.path(),
+        "a.md",
+        "sources:\n  - { id: s, resource: https://x }",
+    );
+    let err = sync_okf(&mut db, okf.path())
+        .await
+        .expect_err("a source the schema can't hold fails the sync");
+    assert!(err.to_string().contains("source-id"), "{err}");
+}
+
+/// Regression: a body-link citation with no `sources` keeps syncing against a schema
+/// without `source-id`, because the guard naming it is included only when the schema
+/// defines it.
+#[tokio::test]
+async fn body_link_citations_sync_against_an_older_schema() {
+    use gecko_engine::db::CORE_SCHEMA;
+
+    let test_db = TestDb::new("gecko_test_body_links_older_schema");
+    let mut db = test_db.router();
+    db.apply_schema(&without(CORE_SCHEMA, &SOURCES_SCHEMA))
+        .await
+        .expect("the older core schema");
+    db.apply_schema(MemGecko::new().schema())
+        .await
+        .expect("mem schema");
+
+    let okf = tempfile::TempDir::new().expect("temp dir");
+    let page = okf.path().join("a.md");
+    std::fs::write(&page, "---\ntype: Note\n---\n\nSee [y](https://y).\n").expect("write");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("a body link syncs");
+    std::fs::write(
+        &page,
+        "---\ntype: Note\ntitle: A\n---\n\nSee [y](https://y).\n",
+    )
+    .expect("write");
+    sync_okf(&mut db, okf.path())
+        .await
+        .expect("and re-syncs after an edit");
+
+    let tx = db.begin_read().await.expect("read");
+    let rows: Vec<_> = tx
+        .query("match $x isa citation;")
+        .await
+        .expect("query")
+        .into_rows()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(rows.len(), 1);
 }

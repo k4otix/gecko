@@ -35,6 +35,24 @@ pub const CORE_MIGRATIONS: &[SchemaMigration] = &[
         applies_when: "attribute stale-after @doc(\"The instant from which a concept's content is stale (OKF stale_after).\")",
         tql: "redefine attribute stale-after @doc(\"The instant from which a concept's content is stale (OKF stale_after); 1970-01-01T00:00:00Z marks a value that could not be read, which is kept as written in metadata-json.\");",
     },
+    // `citation`'s `@doc` sits on its `sub` declaration, which `redefine` cannot
+    // reach; the shipped `define` sets the new text once the old one is gone.
+    SchemaMigration {
+        id: "core/citation-sources-doc",
+        applies_when: "@doc(\"A concept's citation of an external resource, resolved from a markdown link to an absolute URL.\")",
+        tql: "undefine @doc from citation sub okf-link;",
+    },
+    // A specialized role's `@doc` is redefined without its `as`.
+    SchemaMigration {
+        id: "core/cited-resource-sources-doc",
+        applies_when: "@doc(\"The external resource being cited.\")",
+        tql: "redefine relation citation relates cited-resource @doc(\"The source being cited: an external resource or another concept.\");",
+    },
+    SchemaMigration {
+        id: "core/external-resource-sources-doc",
+        applies_when: "@doc(\"An external citation target addressed by absolute URL; the cited endpoint of a citation.\")",
+        tql: "redefine entity external-resource @doc(\"A source outside the bundle, as written: a URL, a locator nobody can follow, or a scope descriptor; the cited end of a citation.\");",
+    },
     // Cleanups: each deletes the rows missing a role the shipped schema requires,
     // so the `define` that adds the role's card commits. Each runs while the role
     // still prints without a card. `concept-link` inherits `okf-link`'s roles, so
