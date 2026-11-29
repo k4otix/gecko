@@ -64,6 +64,15 @@ pub enum RuntimeEvent {
     /// Removing or locating a dropped database's index file failed. The index is a
     /// rebuildable bolt-on, so the drop itself succeeded.
     IndexWarning { message: String },
+    /// A run of the playbook `concept_id` is starting; the playbook is fetched next.
+    ExecutingPlaybook { concept_id: String },
+    /// The playbook `concept_id` was fetched and is about to run in the sandbox
+    /// with the activated `extensions`. `engine` is its informational engine token.
+    PlaybookResolved {
+        concept_id: String,
+        extensions: Vec<String>,
+        engine: String,
+    },
 }
 
 /// A sink for [`RuntimeEvent`]s.

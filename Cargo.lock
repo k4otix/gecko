@@ -1680,7 +1680,6 @@ dependencies = [
 name = "gecko-bin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "clap",
  "cyber-gecko",
@@ -1747,8 +1746,10 @@ dependencies = [
 name = "gecko-runtime"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cyber-gecko",
  "flate2",
+ "futures-util",
  "gecko-engine",
  "gecko-extension-api",
  "gecko-semantic-index",
@@ -1763,6 +1764,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "typedb-driver",
  "ureq",
  "zip",
 ]

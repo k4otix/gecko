@@ -44,7 +44,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
-anyhow = { workspace = true }
 chrono = { workspace = true }
 futures-util = "0.3.32"
 typedb-driver.workspace = true

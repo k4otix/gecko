@@ -31,6 +31,9 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+typedb-driver = { workspace = true }
+futures-util = "0.3.32"
+chrono = { workspace = true }
 
 # TypeDB orchestration: a blocking HTTP client, archive extraction and POSIX
 # signals.

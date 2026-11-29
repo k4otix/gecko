@@ -149,15 +149,16 @@ pub enum RuntimeError {
         source: DbError,
     },
 
-    /// A concept's `timeout-ms` is outside `1..=max`.
-    #[error("{}", prefixed(.context.as_deref(), &.source.to_string()))]
+    /// A concept's `timeout-ms` is not one integer in `1..=max`. `value` is the
+    /// offending value as given or stored.
+    #[error("{message}")]
     InvalidTimeout {
         concept_id: String,
-        value: u64,
+        value: Value,
         max: u64,
-        context: Option<String>,
+        message: String,
         #[source]
-        source: DbError,
+        source: Option<BoxError>,
     },
 
     /// A schema failed to check, apply or migrate.
@@ -401,10 +402,10 @@ impl RuntimeError {
                 value,
             } => RuntimeError::InvalidTimeout {
                 concept_id: concept_id.clone(),
-                value,
+                value: Value::from(value),
                 max: gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS,
-                context: context.map(str::to_string),
-                source: err,
+                message: message(&err),
+                source: Some(Box::new(err)),
             },
         }
     }
@@ -516,13 +517,13 @@ impl RuntimeError {
                 concept_id,
                 value,
                 max,
-                context,
+                message,
                 source,
             } => E::InvalidTimeout {
                 concept_id,
                 value,
                 max,
-                context: nest(context),
+                message: wrap(message),
                 source,
             },
             E::Schema { message, source } => E::Schema {
@@ -1054,6 +1055,10 @@ mod tests {
             },
             DbError::Unreachable("refused".into()),
             DbError::Query("boom".into()),
+            DbError::InvalidTimeout {
+                concept_id: "p".into(),
+                value: 0,
+            },
         ];
         for db_err in refused {
             let plain = db_err.to_string();

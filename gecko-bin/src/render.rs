@@ -3,8 +3,10 @@
 use gecko_engine::syncer::bundle::SyncResult;
 use gecko_runtime::{
     BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
-    ModelFetchStatus, Observer, RuntimeEvent, SchemaInitOutcome, UpReport, UpStatus,
+    ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeEvent, SchemaInitOutcome,
+    StatusOutcome, UpReport, UpStatus,
 };
+use serde_json::Value as Json;
 
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
 /// notices on stdout, index-cleanup warnings on stderr.
@@ -82,6 +84,18 @@ impl Observer for CliObserver {
                 println!("✓ Removed index file {}", path.display());
             }
             RuntimeEvent::IndexWarning { message } => eprintln!("warning: {message}"),
+            RuntimeEvent::ExecutingPlaybook { concept_id } => {
+                println!("Executing playbook: {concept_id}");
+            }
+            RuntimeEvent::PlaybookResolved {
+                concept_id,
+                extensions,
+                engine,
+            } => {
+                println!("Resolved to: {concept_id}");
+                println!("Extensions loaded: {extensions:?}");
+                println!("Running script using engine: {engine}...");
+            }
             _ => {}
         }
     }
@@ -170,5 +184,110 @@ pub fn model_fetch(outcome: &ModelFetchOutcome) {
             outcome.files.len(),
             outcome.dest.display()
         ),
+    }
+}
+
+pub fn status(outcome: &StatusOutcome) {
+    if outcome.bundles.is_empty() {
+        println!("No bundles synced yet.");
+    }
+    for bundle in &outcome.bundles {
+        let path = bundle.path.as_deref().map_or(Json::Null, Json::from);
+        let doc = serde_json::json!({ "name": bundle.name, "path": path });
+        println!("{}", typedb_json(&doc));
+    }
+}
+
+/// Prints one streamed query item: a row as `$col: concept` lines closed by `---`,
+/// a document as one line of JSON, or the answer of a query with neither.
+pub fn query_item(item: &QueryStreamItem) {
+    match item {
+        QueryStreamItem::Row(columns) => {
+            for (col, concept) in columns {
+                println!("${col}: {concept}");
+            }
+            println!("---");
+        }
+        QueryStreamItem::Document(doc) => println!("{}", typedb_json(doc)),
+        QueryStreamItem::Ok(answer) => println!("{answer}"),
+    }
+}
+
+pub fn run(outcome: &RunOutcome) {
+    let execution = &outcome.execution;
+    match &execution.failure {
+        None => {
+            println!("Execution successful!");
+            println!("Output: {}", execution.output);
+            println!("Duration: {} ms", execution.duration_ms);
+        }
+        Some(failure) => {
+            println!("Execution failed!");
+            println!("Error: {}", failure.message);
+        }
+    }
+}
+
+/// Writes JSON the way the TypeDB driver displays a fetched document: `", "`
+/// between items, `": "` after a key, and a double always with a fractional part or
+/// an exponent.
+fn typedb_json(value: &Json) -> String {
+    let mut out = String::new();
+    write_typedb_json(value, &mut out);
+    out
+}
+
+fn write_typedb_json(value: &Json, out: &mut String) {
+    match value {
+        Json::Object(map) => {
+            out.push('{');
+            for (i, (key, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&Json::from(key.as_str()).to_string());
+                out.push_str(": ");
+                write_typedb_json(v, out);
+            }
+            out.push('}');
+        }
+        Json::Array(items) => {
+            out.push('[');
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_typedb_json(v, out);
+            }
+            out.push(']');
+        }
+        Json::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() => out.push_str(&format!("{f:?}")),
+            _ => out.push_str(&n.to_string()),
+        },
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn documents_print_in_the_typedb_driver_display_format() {
+        let doc = json!({
+            "name": "a \"q\" \\ \n",
+            "n": 3,
+            "x": 2.0,
+            "big": 1e300,
+            "list": [true, null, "s"],
+            "nested": { "k": -1 },
+            "empty": {},
+        });
+        assert_eq!(
+            typedb_json(&doc),
+            r#"{"big": 1e300, "empty": {}, "list": [true, null, "s"], "n": 3, "name": "a \"q\" \\ \n", "nested": {"k": -1}, "x": 2.0}"#
+        );
     }
 }

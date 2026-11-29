@@ -22,6 +22,11 @@ pub mod orchestrator;
 pub use config::GeckoConfig;
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use ops::exec::{
+    BundleStatus, ConceptValue, DEFAULT_QUERY_LIMIT, ExecutionFailure, ExecutionOutcome, QueryOpts,
+    QueryOutcome, QueryPayload, QueryStreamItem, QueryStreamSummary, RunOutcome, StatusOutcome,
+    TypeCategory, encode_value, parse_run_args,
+};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,

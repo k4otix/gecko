@@ -21,7 +21,7 @@ use tracing::{info, warn};
 use crate::error::RuntimeError;
 
 /// Parsed `gecko.toml`.
-#[derive(Debug, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GeckoConfig {
     #[serde(default)]
     pub extensions: ExtSel,
@@ -124,7 +124,7 @@ impl TryFrom<String> for ActorName {
 /// The accelerator is a **pure, rebuildable bolt-on** (invariant 8). When
 /// `enabled = false` the writer runs with no index at all — recall falls back to
 /// the non-vector path and no drag is added.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SemanticIndexConfig {
     /// Whether the semantic index is active. Default `false` (substrate-only).
     #[serde(default)]
@@ -261,7 +261,7 @@ impl SemanticIndexConfig {
 }
 
 /// The `[extensions]` table: the operator's runtime selection.
-#[derive(Debug, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ExtSel {
     /// Short names of extensions to activate (e.g. `"cyber"`). The `mem`
     /// substrate is always-on and need not be listed; unknown names error.
