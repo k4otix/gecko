@@ -18,8 +18,10 @@ use tracing::info;
 use crate::config::{self, GeckoConfig, check_extension_schemas};
 use crate::error::RuntimeError;
 
-pub mod exec;
 pub mod lifecycle;
+pub mod query;
+pub mod run;
+pub mod status;
 pub mod sync;
 
 /// Runs blocking work off the async runtime. `what` names the work in the error a
@@ -413,6 +415,30 @@ mod tests {
             err.to_string()
                 .starts_with("Failed to apply core schema: TypeDB connection error"),
             "{err}"
+        );
+    }
+
+    /// Regression test: the detect bridge needs cyber-gecko's declared belief edges.
+    #[cfg(feature = "cyber")]
+    #[test]
+    fn cyber_bridge_requires_cyber_belief_edges() {
+        // A store that is never used: building the writer does not connect.
+        let store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            TypeDbRouter::new(DbConfig {
+                address: "127.0.0.1:1".to_string(),
+                ..DbConfig::default()
+            }),
+        ))));
+        let mem = Arc::new(
+            mem_gecko::MemWriter::without_index(store)
+                .with_belief_edges(mem_gecko::BeliefEdgeRegistry::default()),
+        );
+        let err = cyber_bridge_handles(&mem)
+            .err()
+            .expect("a writer with no cyber belief edges must refuse the cyber bridge");
+        assert!(
+            err.to_string().contains("declares no belief edges"),
+            "unexpected error: {err}"
         );
     }
 }

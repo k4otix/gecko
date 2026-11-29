@@ -26,15 +26,16 @@ pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
-pub use ops::exec::{
-    BundleStatus, ConceptValue, DEFAULT_QUERY_LIMIT, ExecutionFailure, ExecutionOutcome, QueryOpts,
-    QueryOutcome, QueryPayload, QueryStreamItem, QueryStreamSummary, RunOutcome, StatusOutcome,
-    TypeCategory, encode_value, parse_run_args,
-};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
 };
+pub use ops::query::{
+    ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
+    QueryStreamSummary, TypeCategory, encode_value,
+};
+pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
+pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
