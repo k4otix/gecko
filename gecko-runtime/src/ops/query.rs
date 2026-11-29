@@ -1,14 +1,16 @@
 //! Ad-hoc read queries: bounded answers, streamed answers, and their encoding.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use futures_util::{Stream, StreamExt};
 use gecko_engine::db::router::{DbError, TypeDbRouter};
 use serde::{Deserialize, Serialize};
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 use typedb_driver::Transaction;
+use typedb_driver::answer::concept_document::{ConceptDocumentHeader, Leaf, Node};
 use typedb_driver::answer::{ConceptDocument, ConceptRow, QueryAnswer};
-use typedb_driver::concept::{Concept, Value};
+use typedb_driver::concept::{Attribute, Concept, Value};
 
 use crate::Database;
 use crate::error::RuntimeError;
@@ -243,10 +245,45 @@ fn query_error(err: typedb_driver::Error) -> RuntimeError {
     }
 }
 
-/// A fetched document as JSON.
+/// A fetched document as JSON. A double leaf encodes through [`encode_value`], so
+/// a non-finite one is the same text a row gives; every other leaf keeps the
+/// driver's encoding.
 pub(crate) fn document_json(doc: ConceptDocument) -> Result<Json, RuntimeError> {
-    serde_json::to_value(doc.into_json())
-        .map_err(|e| RuntimeError::internal("failed to serialize a query document", e))
+    let header = Arc::new(ConceptDocumentHeader {
+        query_type: doc.get_query_type(),
+    });
+    match doc.root {
+        None => Ok(Json::Null),
+        Some(root) => node_json(root, &header),
+    }
+}
+
+/// One node of a fetched document as JSON.
+fn node_json(node: Node, header: &Arc<ConceptDocumentHeader>) -> Result<Json, RuntimeError> {
+    match node {
+        Node::Map(entries) => entries
+            .into_iter()
+            .map(|(key, child)| Ok((key, node_json(child, header)?)))
+            .collect::<Result<Map<String, Json>, RuntimeError>>()
+            .map(Json::Object),
+        Node::List(items) => items
+            .into_iter()
+            .map(|child| node_json(child, header))
+            .collect::<Result<Vec<Json>, RuntimeError>>()
+            .map(Json::Array),
+        Node::Leaf(Some(Leaf::Concept(
+            Concept::Value(value @ Value::Double(_))
+            | Concept::Attribute(Attribute {
+                value: value @ Value::Double(_),
+                ..
+            }),
+        ))) => Ok(encode_value(&value)),
+        // The driver encodes a single leaf only as the root of a document.
+        leaf @ Node::Leaf(_) => {
+            serde_json::to_value(ConceptDocument::new(Arc::clone(header), Some(leaf)).into_json())
+                .map_err(|e| RuntimeError::internal("failed to serialize a query document", e))
+        }
+    }
 }
 
 /// Calls `visit` with each column a row binds, skipping unbound optional columns.
@@ -384,8 +421,9 @@ mod tests {
     use chrono::TimeZone as _;
     use serde_json::json;
     use std::collections::HashMap;
-    use typedb_driver::concept::Value;
+    use typedb_driver::answer::QueryType;
     use typedb_driver::concept::value::{Decimal, Duration, TimeZone};
+    use typedb_driver::concept::{AttributeType, EntityType, Value};
 
     /// A query the driver refuses keeps the driver error as its typed source, with
     /// the message a context-free [`DbError::Query`] classification gives.
@@ -493,6 +531,122 @@ mod tests {
         for (concept, shape) in cases {
             assert_shape(&concept, shape);
         }
+    }
+
+    fn document(root: Node) -> ConceptDocument {
+        ConceptDocument::new(
+            Arc::new(ConceptDocumentHeader {
+                query_type: QueryType::ReadQuery,
+            }),
+            Some(root),
+        )
+    }
+
+    fn value_leaf(value: Value) -> Node {
+        Node::Leaf(Some(Leaf::Concept(Concept::Value(value))))
+    }
+
+    fn attribute_leaf(label: &str, value: Value) -> Node {
+        Node::Leaf(Some(Leaf::Concept(Concept::Attribute(Attribute {
+            iid: vec![0x1e].into(),
+            value,
+            type_: Some(AttributeType {
+                label: label.to_string(),
+                value_type: None,
+            }),
+        }))))
+    }
+
+    /// A non-finite double in a document encodes as it does in a row, whether it is
+    /// a value or an attribute's, nested in a list or in an object.
+    #[test]
+    fn document_json_encodes_non_finite_doubles_like_rows() {
+        let doc = document(Node::Map(HashMap::from([
+            (
+                "list".to_string(),
+                Node::List(vec![
+                    value_leaf(Value::Double(f64::NAN)),
+                    value_leaf(Value::Double(f64::INFINITY)),
+                    attribute_leaf("score", Value::Double(f64::NEG_INFINITY)),
+                ]),
+            ),
+            (
+                "object".to_string(),
+                Node::Map(HashMap::from([
+                    (
+                        "nan".to_string(),
+                        attribute_leaf("score", Value::Double(f64::NAN)),
+                    ),
+                    ("inf".to_string(), value_leaf(Value::Double(f64::INFINITY))),
+                    (
+                        "neg".to_string(),
+                        Node::List(vec![value_leaf(Value::Double(f64::NEG_INFINITY))]),
+                    ),
+                ])),
+            ),
+        ])));
+        let json = document_json(doc).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "list": ["NaN", "Infinity", "-Infinity"],
+                "object": { "inf": "Infinity", "nan": "NaN", "neg": ["-Infinity"] },
+            })
+        );
+        for (value, row) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .map(|d| (Value::Double(d), encode_value(&Value::Double(d))))
+        {
+            assert_eq!(document_json(document(value_leaf(value))).unwrap(), row);
+        }
+    }
+
+    /// Every other leaf keeps the driver's own encoding, with sorted keys.
+    #[test]
+    fn document_json_keeps_the_driver_encoding_of_other_leaves() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let doc = || {
+            document(Node::Map(HashMap::from([
+                ("z".to_string(), value_leaf(Value::Double(1.5))),
+                ("b".to_string(), value_leaf(Value::Boolean(true))),
+                ("i".to_string(), attribute_leaf("n", Value::Integer(-4))),
+                ("s".to_string(), value_leaf(Value::String("x".into()))),
+                (
+                    "d".to_string(),
+                    value_leaf(Value::Decimal(Decimal::from_parts(
+                        12,
+                        Decimal::FRACTIONAL_PART_DENOMINATOR / 2,
+                    ))),
+                ),
+                ("t".to_string(), value_leaf(Value::Date(date))),
+                ("e".to_string(), Node::Leaf(Some(Leaf::Empty))),
+                ("none".to_string(), Node::Leaf(None)),
+                (
+                    "ty".to_string(),
+                    Node::Leaf(Some(Leaf::Concept(Concept::EntityType(EntityType {
+                        label: "person".into(),
+                    })))),
+                ),
+                ("l".to_string(), Node::List(vec![])),
+            ])))
+        };
+        let driver = serde_json::to_value(doc().into_json()).unwrap();
+        let ours = document_json(doc()).unwrap();
+        assert_eq!(ours, driver);
+        assert_eq!(
+            serde_json::to_string(&ours).unwrap(),
+            serde_json::to_string(&driver).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&ours).unwrap(),
+            r#"{"b":true,"d":"12.5dec","e":null,"i":-4,"l":[],"none":null,"s":"x","t":"2026-11-29","ty":{"kind":"entity","label":"person"},"z":1.5}"#
+        );
+        let no_root = ConceptDocument::new(
+            Arc::new(ConceptDocumentHeader {
+                query_type: QueryType::ReadQuery,
+            }),
+            None,
+        );
+        assert_eq!(document_json(no_root).unwrap(), Json::Null);
     }
 
     #[test]
