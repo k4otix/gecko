@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use cyber_gecko::CyberGecko;
 use gecko_engine::db::router::{DbError, TypeDbRouter};
 use gecko_engine::extension::GeckoExtension;
-use gecko_engine::okf::parser::parse_bundle;
+use gecko_engine::okf::parser::{is_reserved_file, parse_bundle};
 use gecko_engine::okf::types::{HierarchyEdge, OkfBundle, OkfLink, TypedAttrValue, TypedAttribute};
 use gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 use gecko_engine::syncer::bundle::sync_bundle;
@@ -2116,28 +2116,36 @@ async fn a_concept_that_gains_sources_loses_its_body_citations() {
     assert_eq!(cites_external(&mut db, "a", "https://x").await, 1);
 }
 
-/// The `sources` entries the concept files under `dir` write, counted from the text:
-/// OpenWiki writes each entry's `resource` on its own line, indented four spaces, in
-/// the frontmatter. The reserved `index.md` and `log.md` are not concepts.
+/// The `sources` entries the concept files under `dir` write, read from each file's
+/// frontmatter as YAML: a list counts its items and a single mapping counts as one
+/// (OKF §11.2). Reserved files (`is_reserved_file`) and dot-paths are not concepts.
 fn sources_entries_written(dir: &Path) -> usize {
     let mut total = 0;
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        if path.file_name().unwrap().to_string_lossy().starts_with('.') {
             continue;
         }
         if path.is_dir() {
             total += sources_entries_written(&path);
-        } else if name.ends_with(".md") && name != "index.md" && name != "log.md" {
-            let text = fs::read_to_string(&path).unwrap();
-            total += text
-                .lines()
-                .skip(1)
-                .take_while(|l| l.trim_end() != "---")
-                .filter(|l| l.starts_with("    resource: "))
-                .count();
+            continue;
         }
+        if path.extension().is_none_or(|e| e != "md") || is_reserved_file(&path) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let Some(rest) = text.strip_prefix("---\n") else {
+            continue;
+        };
+        let Some((yaml, _)) = rest.split_once("\n---") else {
+            continue;
+        };
+        let frontmatter: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        total += match frontmatter.get("sources") {
+            Some(serde_yaml::Value::Sequence(entries)) => entries.len(),
+            Some(serde_yaml::Value::Mapping(_)) => 1,
+            _ => 0,
+        };
     }
     total
 }

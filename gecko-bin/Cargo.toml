@@ -62,6 +62,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 libc = "0.2"
 
 [dev-dependencies]
+serde_yaml.workspace = true
 tempfile = "3.27.0"
 uuid = { workspace = true, features = ["v4"] }
 proptest.workspace = true
