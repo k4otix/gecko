@@ -64,7 +64,9 @@ struct Cli {
     config: PathBuf,
 
     /// Print the result as one JSON document on stdout instead of text. A failure
-    /// prints `{"error": {...}}` on stdout and exits 1.
+    /// prints `{"error": {...}}` on stdout and exits 1; `run` and `doctor` instead
+    /// print their own document (the run outcome, the doctor report) when the
+    /// playbook fails or a check fails, and exit 1 too.
     #[arg(long, global = true)]
     json: bool,
 
@@ -139,10 +141,10 @@ enum Commands {
         /// The TypeQL query string
         query_str: String,
 
-        /// The most rows or documents to return. Without it the text output prints
-        /// every item and `--json` returns at most 1,000.
+        /// The most rows or documents to return, at least 1. Without it the text
+        /// output prints every item and `--json` returns at most 1,000.
         #[arg(long)]
-        limit: Option<usize>,
+        limit: Option<std::num::NonZeroUsize>,
     },
 
     /// Show synced bundles and concept counts
@@ -328,10 +330,8 @@ fn resolve_db(explicit: &Option<String>, derived: Option<&str>) -> String {
         .unwrap_or_else(|| "gecko".to_string())
 }
 
-/// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`]. Shared by the
-/// runtime's connection settings and `gecko doctor`'s typedb check so both connect
-/// with the same TLS posture.
-pub(crate) fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
+/// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
+fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
     if tls {
         TlsMode::Enabled {
             ca_cert: ca_cert.map(Path::to_path_buf),
@@ -460,13 +460,14 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
             }
         }
         Commands::Query { query_str, limit } => {
+            let limit = limit.map(std::num::NonZeroUsize::get);
             let db = rt.database(resolve_db(&cli.database, None));
             if json {
-                let opts = QueryOpts { limit: *limit };
+                let opts = QueryOpts { limit };
                 render::json(&db.query(query_str, opts).await?)?;
             } else {
                 let summary = db
-                    .query_stream(query_str, *limit, |item| {
+                    .query_stream(query_str, limit, |item| {
                         render::query_item(&item);
                         Ok(())
                     })

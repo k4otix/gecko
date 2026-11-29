@@ -155,6 +155,16 @@ fn cli_json_invalid_run_args_emits_error_envelope() {
     assert_eq!(envelope.field.as_deref(), Some("args"));
 }
 
+/// A zero limit is refused by the argument parser, before any config or server.
+#[test]
+fn query_refuses_a_zero_limit() {
+    let out = gecko(&["query", "match $x isa thing;", "--limit", "0"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--limit"), "{stderr}");
+    assert!(stderr.contains("non-zero"), "{stderr}");
+}
+
 #[test]
 fn cli_json_blank_actor_in_config_emits_config_error() {
     let dir = tempfile::tempdir().unwrap();
