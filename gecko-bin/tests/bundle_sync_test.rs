@@ -11,6 +11,7 @@ use tempfile::TempDir;
 #[cfg(feature = "cyber")]
 use cyber_gecko::CyberGecko;
 use gecko_engine::db::router::{DbError, TypeDbRouter};
+use gecko_engine::db::run_graph_writes;
 use gecko_engine::extension::GeckoExtension;
 use gecko_engine::okf::parser::{is_reserved_file, parse_bundle};
 use gecko_engine::okf::types::{HierarchyEdge, OkfBundle, OkfLink, TypedAttrValue, TypedAttribute};
@@ -1236,7 +1237,8 @@ async fn garbage_collecting_a_linked_concept_commits() {
     assert_eq!(r.concepts_deleted, 1);
     assert_eq!(count(&mut db, "match $l isa concept-link;").await, 0);
 
-    // Dropping the linking concept deletes its citation; the resource stays.
+    // Dropping the linking concept deletes its citation, and the resource nothing
+    // cites any more goes with it.
     let mut empty = no_target.clone();
     empty.concepts.retain(|c| c.concept_id != "notes/a");
     let r = sync_bundle(&mut db, &empty, &[], BELIEF_TIER_ROOT)
@@ -1245,7 +1247,7 @@ async fn garbage_collecting_a_linked_concept_commits() {
     assert_eq!(r.concepts_deleted, 1);
     assert_eq!(count(&mut db, "match $c isa citation;").await, 0);
     assert_eq!(count(&mut db, "match $c isa containment;").await, 0);
-    assert_eq!(count(&mut db, "match $e isa external-resource;").await, 1);
+    assert_eq!(count(&mut db, "match $e isa external-resource;").await, 0);
 }
 
 /// Writes a one-playbook bundle into `dir`, with `timeout_line` in its frontmatter.
@@ -2051,6 +2053,11 @@ async fn a_cited_concept_that_comes_and_goes_switches_the_edge() {
     sync_dir(&mut db, dir.path()).await;
     assert_eq!(cites_concept(&mut db, "a", "b").await, 1);
     assert_eq!(all_citations(&mut db).await, 1, "no stale external edge");
+    assert_eq!(
+        external_resources(&mut db).await,
+        0,
+        "no stale external node"
+    );
 
     fs::remove_file(dir.path().join("b.md")).unwrap();
     sync_dir(&mut db, dir.path()).await;
@@ -2175,5 +2182,98 @@ async fn the_openwiki_bundle_syncs_its_sources() {
         )
         .await,
         0
+    );
+}
+
+async fn external_resources(db: &mut TypeDbRouter) -> usize {
+    count(db, "match $e isa external-resource;").await
+}
+
+#[tokio::test]
+async fn a_dropped_source_takes_its_external_resource() {
+    let test_db = TestDb::new("gecko_test_sync_external_dropped");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(
+        dir.path(),
+        "a.md",
+        "sources:\n  - { resource: https://x }\n  - { resource: https://y }",
+    );
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(external_resources(&mut db).await, 2);
+
+    write_concept_with(dir.path(), "a.md", "sources:\n  - { resource: https://y }");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(external_resources(&mut db).await, 1);
+    assert_eq!(cites_external(&mut db, "a", "https://y").await, 1);
+}
+
+#[tokio::test]
+async fn a_shared_external_resource_outlives_one_bundle() {
+    let test_db = TestDb::new("gecko_test_sync_external_shared");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let (one, two) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    write_concept_with(one.path(), "a.md", "sources:\n  - { resource: https://x }");
+    write_concept_with(two.path(), "b.md", "sources:\n  - { resource: https://x }");
+    sync_dir(&mut db, one.path()).await;
+    sync_dir(&mut db, two.path()).await;
+    assert_eq!(external_resources(&mut db).await, 1);
+
+    write_concept_with(one.path(), "a.md", "title: A");
+    sync_dir(&mut db, one.path()).await;
+    assert_eq!(
+        external_resources(&mut db).await,
+        1,
+        "the other bundle still cites it"
+    );
+
+    write_concept_with(two.path(), "b.md", "title: B");
+    sync_dir(&mut db, two.path()).await;
+    assert_eq!(external_resources(&mut db).await, 0);
+}
+
+/// Regression: the collection keeps a node any relation links, a belief's included.
+#[tokio::test]
+async fn an_external_resource_a_belief_links_stays() {
+    let test_db = TestDb::new("gecko_test_sync_external_belief");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let dir = TempDir::new().unwrap();
+    write_concept_with(dir.path(), "a.md", "sources:\n  - { resource: https://x }");
+    sync_dir(&mut db, dir.path()).await;
+
+    // No writer links a belief to an external resource, so the edge is seeded raw.
+    let tx = db.begin_write().await.expect("begin write");
+    let setup = [
+        GraphWrite::single(
+            "given $id: string, $st: string; \
+             insert $b isa belief, has concept-id == $id, has belief-state == $st;",
+            vec!["id".into(), "st".into()],
+            vec!["mem/bel/ext".into(), "asserted".into()],
+        )
+        .expecting(1),
+        GraphWrite::single(
+            "given $bid: string, $url: string; \
+             match $b isa belief, has concept-id $bi; $bi == $bid; \
+                   $e isa external-resource, has target-url $u; $u == $url; \
+             insert $l isa source-link, links (memory: $b, origin: $e);",
+            vec!["bid".into(), "url".into()],
+            vec!["mem/bel/ext".into(), "https://x".into()],
+        )
+        .expecting(1),
+    ];
+    let setup = [&setup[..], &provenance::seed_provenance()].concat();
+    run_graph_writes(&tx, &setup).await.expect("belief setup");
+    tx.commit().await.expect("commit belief setup");
+
+    write_concept_with(dir.path(), "a.md", "title: A");
+    sync_dir(&mut db, dir.path()).await;
+    assert_eq!(all_citations(&mut db).await, 0);
+    assert_eq!(
+        external_resources(&mut db).await,
+        1,
+        "a belief still links it"
     );
 }
