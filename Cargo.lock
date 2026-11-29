@@ -1083,12 +1083,14 @@ dependencies = [
 name = "cyber-gecko"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "gecko-extension-api",
  "proptest",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

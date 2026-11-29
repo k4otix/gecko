@@ -327,18 +327,12 @@ impl Database {
         let graph: Arc<dyn GraphReader> = Arc::new(RouterGraphStore::from_handle(
             db.graph_handle().await.map_err(|e| db_err(e, None))?,
         ));
-        sensors::check_attack(&graph)
-            .await
-            .map_err(|e| RuntimeError::InvalidInput {
-                field: "database".to_string(),
-                message: format!("database {database} rejected: {e}"),
-            })?;
+        sensors::check_attack(&graph).await.map_err(|e| {
+            sensor_check_error(e, "database", &format!("database {database} rejected"))
+        })?;
         sensors::check_bundle_name(&graph, bundle_name)
             .await
-            .map_err(|e| RuntimeError::InvalidInput {
-                field: "bundle_name".to_string(),
-                message: format!("--bundle-name rejected: {e}"),
-            })?;
+            .map_err(|e| sensor_check_error(e, "bundle_name", "--bundle-name rejected"))?;
 
         crate::ops::apply_all_schemas(&mut db, &extensions, None)
             .await
@@ -346,10 +340,7 @@ impl Database {
 
         sensors::check_against_graph(&graph, &parsed)
             .await
-            .map_err(|e| RuntimeError::InvalidInput {
-                field: "file".to_string(),
-                message: format!("sensor file rejected: {e}"),
-            })?;
+            .map_err(|e| sensor_check_error(e, "file", "sensor file rejected"))?;
 
         let mut manifest = sensors::to_okf(&parsed, bundle_name);
         manifest.bundle_path = tokio::fs::canonicalize(file)
@@ -370,13 +361,9 @@ impl Database {
             result: result.clone(),
         });
 
-        let notices =
-            sensors::notices(&graph, &parsed)
-                .await
-                .map_err(|e| RuntimeError::Storage {
-                    message: format!("reading the post-sync notices: {e}"),
-                    source: None,
-                })?;
+        let notices = sensors::notices(&graph, &parsed)
+            .await
+            .map_err(|e| RuntimeError::storage("reading the post-sync notices", e))?;
         for notice in &notices {
             self.observer.event(RuntimeEvent::SensorNotice {
                 message: notice.clone(),
@@ -389,6 +376,26 @@ impl Database {
             result,
             notices,
         })
+    }
+}
+
+/// Classifies a failed sensor check: a rejection is the user's input to change,
+/// `field` naming it and `rejected` leading the message, while a failed or
+/// unreadable graph read is a storage failure keeping the check's error as its
+/// source.
+#[cfg(feature = "cyber")]
+fn sensor_check_error(
+    err: cyber_gecko::sensors::SensorError,
+    field: &str,
+    rejected: &str,
+) -> RuntimeError {
+    use cyber_gecko::sensors::SensorError;
+    match err {
+        SensorError::Rejected(reason) => RuntimeError::InvalidInput {
+            field: field.to_string(),
+            message: format!("{rejected}: {reason}"),
+        },
+        other => RuntimeError::storage("reading the database to check the sensor file", other),
     }
 }
 
@@ -684,6 +691,41 @@ mod tests {
                 err.to_string(),
                 "--bundle-name 'a b' is not of the form [A-Za-z0-9._-]+"
             );
+        }
+
+        #[test]
+        fn a_sensor_rejection_is_invalid_input_with_its_message() {
+            use cyber_gecko::sensors::SensorError;
+            let err = sensor_check_error(
+                SensorError::Rejected("no ATT&CK".into()),
+                "database",
+                "database d rejected",
+            );
+            match &err {
+                RuntimeError::InvalidInput { field, message } => {
+                    assert_eq!(field, "database");
+                    assert_eq!(message, "database d rejected: no ATT&CK");
+                }
+                other => panic!("expected InvalidInput, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_failed_sensor_read_is_a_storage_error_with_its_cause() {
+            use cyber_gecko::sensors::SensorError;
+            use gecko_extension_api::EpistemicError;
+            let err = sensor_check_error(
+                SensorError::GraphRead(EpistemicError::Storage("connection refused".into())),
+                "file",
+                "sensor file rejected",
+            );
+            match &err {
+                RuntimeError::Storage { message, source } => {
+                    assert!(message.contains("connection refused"), "{message}");
+                    assert!(source.is_some());
+                }
+                other => panic!("expected Storage, got {other:?}"),
+            }
         }
     }
 }
