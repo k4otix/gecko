@@ -1191,6 +1191,59 @@ async fn reconcile_fills_an_empty_self_managed_index() {
     assert_eq!((report.added, report.removed), (1, 0));
 }
 
+/// A graph whose every read first lets a concurrent run index a belief it commits
+/// after this read, then answers with `mem/bel/live` only.
+struct RacingGraph {
+    index: Arc<ScriptedIndex>,
+    inner: Arc<RecordingGraphStore>,
+}
+#[async_trait]
+impl GraphStore for RacingGraph {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<()> {
+        self.inner.write(ops).await
+    }
+}
+#[async_trait]
+impl GraphReader for RacingGraph {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[gecko_extension_api::GraphValue],
+    ) -> Result<Vec<Value>> {
+        self.index.upsert(
+            ConceptId("mem/bel/concurrent".into()),
+            &[0.1, 0.2, 0.3],
+            FilterMeta {
+                owner: ActorId::new("agent-1"),
+                visibility: Visibility::Private,
+                belief_state: gecko_extension_api::BeliefState::Asserted,
+                valid_from: chrono::Utc::now(),
+            },
+        )?;
+        self.inner.read(query, vars, row).await
+    }
+}
+
+/// Regression test: a belief another run indexes while the graph is enumerated is
+/// not taken for a stale id and removed.
+#[tokio::test]
+async fn reconcile_keeps_a_belief_indexed_during_the_graph_read() {
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let graph = Arc::new(RacingGraph {
+        index: idx.clone(),
+        inner: graph_with_one_item(),
+    });
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    w.reconcile_index().await.unwrap();
+    let held = idx.ids().unwrap();
+    assert!(
+        held.contains(&ConceptId("mem/bel/concurrent".into())),
+        "{held:?}"
+    );
+    assert!(held.contains(&ConceptId("mem/bel/live".into())), "{held:?}");
+}
+
 #[test]
 fn supersession_ops_closes_the_old_window_in_the_same_batch() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")

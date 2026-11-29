@@ -71,14 +71,15 @@ impl MemWriter {
         let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
             return Ok(IndexReconciliation::default());
         };
-        let graph = self.enumerate_current_state_embeddables().await?;
-        let mut report = IndexReconciliation::default();
-
+        // The held ids are read before the graph, so an id another run commits and
+        // indexes meanwhile is at worst embedded again, never removed as stale.
         let held = if idx.model_id() == emb.model_id() {
             idx.ids()
         } else {
             None
         };
+        let graph = self.enumerate_current_state_embeddables().await?;
+        let mut report = IndexReconciliation::default();
         match held {
             Some(held) => {
                 let current: HashSet<&ConceptId> = graph.iter().map(|(id, _, _)| id).collect();
