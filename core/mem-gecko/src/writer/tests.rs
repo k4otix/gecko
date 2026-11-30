@@ -267,6 +267,22 @@ async fn assert_belief_survives_failing_embed() {
         0,
         "embed failed ⇒ no upsert attempt"
     );
+    assert!(w.index_drifted(), "the unindexed belief is flagged");
+}
+
+#[tokio::test]
+async fn a_post_commit_index_update_that_succeeds_raises_no_drift() {
+    let drift = Arc::new(crate::IndexDrift::default());
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore::default()),
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(OkIndex::default())),
+    )
+    .with_index_drift(drift.clone());
+    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
+        .await
+        .unwrap();
+    assert!(!drift.is_raised());
 }
 
 #[tokio::test]
@@ -1189,6 +1205,88 @@ async fn reconcile_fills_an_empty_self_managed_index() {
     let report = w.reconcile_index().await.unwrap();
     assert_eq!(idx.len(), 1, "the graph's item was embedded");
     assert_eq!((report.added, report.removed), (1, 0));
+}
+
+/// A reconciliation that could not embed an item reports it and raises the drift
+/// flag, so a host knows to reconcile again; one that leaves the index in step
+/// raises nothing.
+#[tokio::test]
+async fn reconcile_reports_what_it_could_not_index_and_raises_drift() {
+    let drift = Arc::new(crate::IndexDrift::default());
+    let idx = Arc::new(ScriptedIndex::new("failing-embedder", false, &[]));
+    let w = MemWriter::new(
+        graph_with_one_item(),
+        Some(Arc::new(FailingEmbedder)),
+        Some(idx.clone()),
+    )
+    .with_index_drift(drift.clone());
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.failures), (0, 1));
+    assert!(drift.take(), "the missing item is flagged");
+
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let w = MemWriter::new(
+        graph_with_one_item(),
+        Some(Arc::new(OkEmbedder)),
+        Some(idx.clone()),
+    )
+    .with_index_drift(drift.clone());
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.failures), (1, 0));
+    assert!(!drift.is_raised());
+}
+
+/// A graph whose every read first lets a concurrent run index a belief it commits
+/// after this read, then answers with `mem/bel/live` only.
+struct RacingGraph {
+    index: Arc<ScriptedIndex>,
+    inner: Arc<RecordingGraphStore>,
+}
+#[async_trait]
+impl GraphStore for RacingGraph {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<()> {
+        self.inner.write(ops).await
+    }
+}
+#[async_trait]
+impl GraphReader for RacingGraph {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[gecko_extension_api::GraphValue],
+    ) -> Result<Vec<Value>> {
+        self.index.upsert(
+            ConceptId("mem/bel/concurrent".into()),
+            &[0.1, 0.2, 0.3],
+            FilterMeta {
+                owner: ActorId::new("agent-1"),
+                visibility: Visibility::Private,
+                belief_state: gecko_extension_api::BeliefState::Asserted,
+                valid_from: chrono::Utc::now(),
+            },
+        )?;
+        self.inner.read(query, vars, row).await
+    }
+}
+
+/// Regression test: a belief another run indexes while the graph is enumerated is
+/// not taken for a stale id and removed.
+#[tokio::test]
+async fn reconcile_keeps_a_belief_indexed_during_the_graph_read() {
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let graph = Arc::new(RacingGraph {
+        index: idx.clone(),
+        inner: graph_with_one_item(),
+    });
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    w.reconcile_index().await.unwrap();
+    let held = idx.ids().unwrap();
+    assert!(
+        held.contains(&ConceptId("mem/bel/concurrent".into())),
+        "{held:?}"
+    );
+    assert!(held.contains(&ConceptId("mem/bel/live".into())), "{held:?}");
 }
 
 #[test]

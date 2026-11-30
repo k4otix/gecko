@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
 
-use crate::db::router::DbError;
+use crate::db::router::{DbError, query_failed};
 use crate::db::validate_schema_label;
 
 /// The belief-tier types of a schema: the root's subtype closure and the
@@ -33,7 +34,8 @@ pub struct BeliefTierSurface {
 }
 
 /// One count a fingerprint records for a surface label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BeliefTierMeasure {
     /// Instances of the label, subtypes included.
     Instances,
@@ -54,7 +56,7 @@ impl fmt::Display for BeliefTierMeasure {
 }
 
 /// A count that differs between two fingerprints of one surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeliefTierChange {
     pub label: String,
     pub measure: BeliefTierMeasure,
@@ -124,7 +126,7 @@ fn closure_error(root: &str, e: typedb_driver::Error) -> DbError {
             "belief-tier root type `{root}` is not in the schema: {e}"
         ))
     } else {
-        DbError::Query(format!("belief-tier closure of `{root}`: {e}"))
+        query_failed(format!("belief-tier closure of `{root}`"))(e)
     }
 }
 
@@ -178,7 +180,7 @@ pub async fn belief_tier_surface(
              select $tl, $rl, $reln;",
         )
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
@@ -188,7 +190,7 @@ pub async fn belief_tier_surface(
     // label, so one role can have several relating relations.
     let mut roles: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         let player = string_col(&row, "tl", what)?;
         let role = string_col(&row, "rl", what)?;
         let relation = string_col(&row, "reln", what)?;
@@ -250,17 +252,14 @@ async fn count_grouped<'a>(
         "match {}; $x isa $s{pattern}; reduce $n = count groupby $s;",
         branches.join(" or ")
     );
-    let answer = tx
-        .query(query)
-        .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+    let answer = tx.query(query).await.map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut seen = HashSet::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         let label = row
             .get("s")
             .map_err(|e| DbError::Query(format!("{what}: column `s`: {e}")))?
@@ -295,14 +294,14 @@ async fn attribute_owners(tx: &Transaction) -> Result<HashSet<String>, DbError> 
     let answer = tx
         .query("match $s sub $t; $s owns $at; let $tl = label($t); select $tl; distinct;")
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut owners = HashSet::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         owners.insert(string_col(&row, "tl", what)?);
     }
     Ok(owners)
@@ -353,6 +352,25 @@ pub async fn belief_tier_fingerprint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn belief_tier_change_serde_roundtrip() {
+        let change = BeliefTierChange {
+            label: "belief".to_string(),
+            measure: BeliefTierMeasure::Attributes,
+            before: 3,
+            after: 5,
+        };
+        let json = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "label": "belief", "measure": "attributes", "before": 3, "after": 5
+            })
+        );
+        let back: BeliefTierChange = serde_json::from_value(json).unwrap();
+        assert_eq!(back, change);
+    }
 
     #[test]
     fn changes_to_reports_each_differing_key() {

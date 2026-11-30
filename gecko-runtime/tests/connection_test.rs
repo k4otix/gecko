@@ -1,0 +1,269 @@
+//! The runtime's shared TypeDB connection against live TypeDB (`localhost:1729`):
+//! one driver serves every operation and outlives each router, losing the server
+//! discards it so the next request reconnects, and a dropped database's index
+//! handle is evicted when the delete reached the server. Each test uses throwaway
+//! databases; the real `gecko` database is never reached.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
+use gecko_runtime::config::SemanticIndexConfig;
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+const LIVE: &str = "127.0.0.1:1729";
+
+/// A database name no other test run uses.
+fn unique(prefix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{prefix}_{ts}_{}", std::process::id())
+}
+
+fn server(address: &str) -> DbConfig {
+    DbConfig {
+        address: address.to_string(),
+        database: String::new(),
+        username: "admin".to_string(),
+        password: "password".to_string(),
+        tls: TlsMode::Disabled,
+    }
+}
+
+/// A TCP relay onto the live server that can be cut, standing in for a server
+/// that goes away and comes back at the same address.
+struct Relay {
+    port: u16,
+    accept: JoinHandle<()>,
+    links: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl Relay {
+    /// Starts relaying `port` (any free port for 0) to the live server.
+    async fn start(port: u16) -> Relay {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind the relay port");
+        let port = listener.local_addr().unwrap().port();
+        let links: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+        let held = Arc::clone(&links);
+        let accept = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let link = tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(LIVE).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                held.lock().unwrap().push(link);
+            }
+        });
+        Relay {
+            port,
+            accept,
+            links,
+        }
+    }
+
+    fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    /// Closes the port and every relayed connection.
+    async fn cut(self) {
+        self.accept.abort();
+        let _ = self.accept.await;
+        for link in self.links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Every router over one connection uses its one driver, which no router's drop
+/// closes; a disconnect leaves a handle already taken working.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_routers_reuse_one_driver_that_outlives_each_router() {
+    let conn = Arc::new(SharedConnection::new(server(LIVE)));
+    let db = unique("gecko_conn_shared");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.ensure_database().await.expect("create the database");
+    let handle = router.graph_handle().await.expect("graph handle");
+    drop(router);
+    assert!(
+        conn.is_connected(),
+        "dropping a router keeps the driver open"
+    );
+    handle.begin_read().await.expect("the handle still reads");
+
+    let names = conn.router("").list_databases().await.expect("list");
+    assert!(names.contains(&db));
+
+    let mut holder = conn.router(&db);
+    let tx = holder.begin_read().await.expect("read transaction");
+    conn.disconnect();
+    assert!(!conn.is_connected());
+    handle
+        .begin_read()
+        .await
+        .expect("a handle taken before the disconnect keeps its driver");
+    tx.query("match entity $t;")
+        .await
+        .expect("a transaction opened before the disconnect keeps its driver");
+    drop((tx, holder));
+
+    conn.router(&db)
+        .delete_database(&db)
+        .await
+        .expect("delete the database");
+    assert!(conn.is_connected(), "the next request reconnects");
+}
+
+/// A request that finds the server gone is unreachable and discards the driver,
+/// so the request after the server returns reconnects.
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_server_discards_the_driver_and_the_next_request_reconnects() {
+    let relay = Relay::start(0).await;
+    let port = relay.port;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    conn.router("")
+        .list_databases()
+        .await
+        .expect("list through the relay");
+    assert!(conn.is_connected());
+
+    relay.cut().await;
+    let lost = tokio::time::timeout(Duration::from_secs(60), conn.router("").list_databases())
+        .await
+        .expect("a lost server fails the request in time")
+        .expect_err("the server is gone");
+    assert!(matches!(lost, DbError::Unreachable(_)), "{lost:?}");
+    assert!(!conn.is_connected(), "the lost driver is discarded");
+
+    let relay = Relay::start(port).await;
+    conn.router("")
+        .list_databases()
+        .await
+        .expect("the next request reconnects");
+    assert!(conn.is_connected());
+    relay.cut().await;
+}
+
+/// A query on an open transaction does not pass through the router, so the
+/// router is asked what its error means: a lost server is unreachable and
+/// discards the driver without waiting for a later request to fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_server_mid_transaction_discards_the_driver() {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_midtx");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.ensure_database().await.expect("create the database");
+    let tx = router.begin_read().await.expect("read transaction");
+    tx.query("match entity $t;")
+        .await
+        .expect("the transaction works while the server is there");
+    assert!(conn.is_connected());
+
+    relay.cut().await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), tx.query("match entity $t;"))
+        .await
+        .expect("a lost server fails the query in time");
+    let Err(err) = answer else {
+        panic!("the server is gone");
+    };
+    let failure = router.connection_failure(&err);
+    assert!(
+        matches!(failure, Some(DbError::Unreachable(_))),
+        "{err:?} classified as {failure:?}"
+    );
+    assert!(!conn.is_connected(), "the lost driver is discarded");
+}
+
+/// Deletes the database `0` when dropped, so a failing test leaves none behind.
+struct Cleanup(String);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        // A fresh runtime on its own thread: this may drop inside a test runtime.
+        let _ = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            runtime.block_on(async {
+                let conn = Arc::new(SharedConnection::new(server(LIVE)));
+                let _ = conn.router(&name).delete_database(&name).await;
+            });
+        })
+        .join();
+    }
+}
+
+/// A runtime on the live server with the semantic index under `dir`.
+fn indexed_runtime(dir: &std::path::Path) -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        semantic_index: SemanticIndexConfig {
+            enabled: true,
+            dir: Some(dir.join("idx").display().to_string()),
+            ..SemanticIndexConfig::default()
+        },
+        cache_dir: Some(dir.join("cache").display().to_string()),
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(
+        cfg,
+        ConnectionOpts {
+            address: Some(LIVE.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    )
+}
+
+/// Writes a one-playbook OKF bundle under `dir` and returns its path.
+fn bundle(dir: &std::path::Path) -> std::path::PathBuf {
+    let okf = dir.join("okf");
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(okf.join("bundle.json"), r#"{"name":"conn-rig"}"#).unwrap();
+    std::fs::write(
+        okf.join("playbooks/hello.md"),
+        "---\ntype: playbook\ntitle: Hello\nengine: quickjs\n---\n\n# Hello\n\n\
+         ```javascript\n({ ok: true })\n```\n",
+    )
+    .unwrap();
+    okf
+}
+
+/// Operations on one runtime share its connection; a drop that reached the server
+/// evicts the database's index handle, and `evict_index` reports whether one was
+/// open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_reuses_its_connection_and_a_reached_drop_evicts_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = indexed_runtime(tmp.path());
+    let name = unique("gecko_conn_rt");
+    let _cleanup = Cleanup(name.clone());
+    let db = rt.database(&name);
+    assert!(!rt.is_connected(), "construction connects nothing");
+
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    assert!(rt.is_connected());
+    let run = db.run_playbook("playbooks/hello", None).await.expect("run");
+    assert!(run.execution.success(), "{run:?}");
+    assert!(rt.evict_index(&name), "the run opened the index");
+    assert!(!rt.evict_index(&name), "nothing is left to evict");
+
+    db.run_playbook("playbooks/hello", None).await.expect("run");
+    rt.drop_database(&name).await.expect("drop");
+    assert!(!rt.evict_index(&name), "the drop evicted the index");
+
+    rt.disconnect();
+    assert!(!rt.is_connected());
+    rt.databases().await.expect("the next operation reconnects");
+    assert!(rt.is_connected());
+}

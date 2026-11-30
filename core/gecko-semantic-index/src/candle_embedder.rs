@@ -112,6 +112,7 @@ impl CandleEmbedder {
                     self.source.as_deref(),
                     false,
                     fetch::known_checksums(&self.model_id),
+                    &mut |_| {},
                 )
                 .map_err(|e| {
                     EpistemicError::Embedding(format!(

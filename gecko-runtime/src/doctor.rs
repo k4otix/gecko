@@ -6,35 +6,33 @@
 //! bash script that would hardcode drifting expectations.
 //!
 //! Each precondition is a [`CheckResult`] (`Ok | Warn | Fail` + detail + optional
-//! remediation). [`run_doctor`] runs them (or a single `--check <name>`), renders
-//! aligned `✓/⚠/✗` lines (or `--json`, or nothing under `--quiet`), and returns a
-//! process exit code that is **FAILURE iff any check is `Fail`** — warnings do not
-//! fail it. `scripts/setup.sh`'s idempotency is built on that exit code.
+//! remediation). [`run`] runs them (or a single [`DoctorCheck`]) and returns a
+//! [`DoctorReport`] whose `ok` is **false iff any check is `Fail`** — warnings do
+//! not fail it. The caller renders the report and derives its exit code from `ok`;
+//! `scripts/setup.sh`'s idempotency is built on that exit code.
 //!
 //! Config is loaded **leniently**: doctor must run and report even when
 //! `gecko.toml` is absent or unparseable (that *is* what `check_config` reports),
 //! so a broken config never panics the checker.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 // `fetch::is_cached` is only reachable in the model-present probe, which is
 // compiled only when the real embedder is (stub builds need no model file).
 #[cfg(feature = "real-embedder")]
 use gecko_semantic_index::fetch;
 
-use crate::Cli;
+use crate::ConnectionOpts;
 use crate::config::{self, GeckoConfig, TypedbMode};
+use crate::ops::blocking;
 use crate::orchestrator::PINNED_TYPEDB;
 
-/// The precondition checks `gecko doctor` can run — also the accepted
-/// `--check <name>` values. clap renders each variant kebab-cased for the CLI
-/// (`CacheDir` → `cache-dir`), and validates `--check` against this set, so no
-/// hand-rolled name list is needed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// The precondition checks `gecko doctor` can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorCheck {
     Config,
     CacheDir,
@@ -46,7 +44,7 @@ pub enum DoctorCheck {
 
 impl DoctorCheck {
     /// The stable string name, matching [`CheckResult::name`].
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             DoctorCheck::Config => "config",
             DoctorCheck::CacheDir => "cache-dir",
@@ -59,7 +57,7 @@ impl DoctorCheck {
 }
 
 /// Outcome of a single precondition check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Precondition satisfied.
@@ -71,23 +69,23 @@ pub enum Status {
 }
 
 /// The result of one precondition check.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
-    /// Stable check identifier (matches `--check <name>`).
-    pub name: &'static str,
+    /// Stable check identifier (matches [`DoctorCheck::as_str`]).
+    pub name: String,
     /// Ok / Warn / Fail.
     pub status: Status,
     /// Human-readable detail of what was found.
     pub detail: String,
     /// Optional one-line remediation, printed for non-Ok results.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
 }
 
 impl CheckResult {
     fn ok(name: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Ok,
             detail: detail.into(),
             fix: None,
@@ -95,7 +93,7 @@ impl CheckResult {
     }
     fn warn(name: &'static str, detail: impl Into<String>, fix: Option<&str>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Warn,
             detail: detail.into(),
             fix: fix.map(str::to_string),
@@ -103,7 +101,7 @@ impl CheckResult {
     }
     fn fail(name: &'static str, detail: impl Into<String>, fix: Option<&str>) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             status: Status::Fail,
             detail: detail.into(),
             fix: fix.map(str::to_string),
@@ -111,10 +109,38 @@ impl CheckResult {
     }
 }
 
+/// What `doctor` runs against.
+#[derive(Debug, Clone)]
+pub struct DoctorOpts {
+    /// The `gecko.toml` to read leniently.
+    pub config_path: PathBuf,
+    /// How to reach the server; an unset address defers to the `[typedb] endpoint`
+    /// in the config.
+    pub conn: ConnectionOpts,
+    /// Run only this check; `None` runs all of them.
+    pub only: Option<DoctorCheck>,
+}
+
+/// The outcome of a doctor run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// False iff any check is [`Status::Fail`].
+    pub ok: bool,
+    pub checks: Vec<CheckResult>,
+}
+
+impl DoctorReport {
+    /// Wraps `checks`, deriving `ok` from them.
+    pub fn from_checks(checks: Vec<CheckResult>) -> Self {
+        let ok = checks.iter().all(|c| c.status != Status::Fail);
+        Self { ok, checks }
+    }
+}
+
 /// Config as doctor sees it: a best-effort [`GeckoConfig`] (the parsed file, or
 /// the default when the file is absent or unparseable) plus the *reason* the file
 /// could not be used — which is exactly what `check_config` reports.
-pub struct LoadedConfig {
+struct LoadedConfig {
     path: PathBuf,
     cfg: GeckoConfig,
     status: ConfigState,
@@ -125,43 +151,43 @@ enum ConfigState {
     Present,
     /// File absent.
     Missing,
-    /// File present but could not be read/parsed (carries the reason).
-    Broken(String),
+    /// File present but not valid TOML for [`GeckoConfig`] (carries the reason).
+    Unparseable(String),
+    /// File present but could not be read as text (carries the reason).
+    Unreadable(String),
 }
 
-/// Loads `gecko.toml` leniently — never errors. A missing or unparseable file
-/// yields the default config so the *other* checks can still run; the reason is
-/// carried in [`ConfigState`] for `check_config` to surface.
-pub fn load_config_lenient(path: &Path) -> LoadedConfig {
+/// Loads `gecko.toml` leniently — never errors. A missing, unreadable or
+/// unparseable file yields the default config so the *other* checks can still
+/// run; the reason is carried in [`ConfigState`] for `check_config` to surface.
+fn load_config_lenient(path: &Path) -> LoadedConfig {
+    let loaded = |cfg, status| LoadedConfig {
+        path: path.to_path_buf(),
+        cfg,
+        status,
+    };
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<GeckoConfig>(&text) {
-            Ok(cfg) => LoadedConfig {
-                path: path.to_path_buf(),
-                cfg,
-                status: ConfigState::Present,
-            },
-            Err(e) => LoadedConfig {
-                path: path.to_path_buf(),
-                cfg: GeckoConfig::default(),
-                status: ConfigState::Broken(e.to_string()),
-            },
+            Ok(cfg) => loaded(cfg, ConfigState::Present),
+            Err(e) => loaded(
+                GeckoConfig::default(),
+                ConfigState::Unparseable(e.to_string()),
+            ),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedConfig {
-            path: path.to_path_buf(),
-            cfg: GeckoConfig::default(),
-            status: ConfigState::Missing,
-        },
-        Err(e) => LoadedConfig {
-            path: path.to_path_buf(),
-            cfg: GeckoConfig::default(),
-            status: ConfigState::Broken(e.to_string()),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            loaded(GeckoConfig::default(), ConfigState::Missing)
+        }
+        Err(e) => loaded(
+            GeckoConfig::default(),
+            ConfigState::Unreadable(e.to_string()),
+        ),
     }
 }
 
 // ── individual checks ───────────────────────────────────────────────────────
 
-/// `config`: FAIL if `gecko.toml` is missing or won't parse.
+/// `config`: FAIL if `gecko.toml` is missing, unreadable or won't parse. Only a
+/// missing file is fixed by `gecko init`, which never overwrites one.
 fn check_config(loaded: &LoadedConfig) -> CheckResult {
     let p = loaded.path.display();
     match &loaded.status {
@@ -169,12 +195,51 @@ fn check_config(loaded: &LoadedConfig) -> CheckResult {
         ConfigState::Missing => {
             CheckResult::fail("config", format!("{p} not found"), Some("gecko init"))
         }
-        ConfigState::Broken(why) => CheckResult::fail(
+        ConfigState::Unparseable(why) => CheckResult::fail(
             "config",
             format!("{p} could not be parsed: {why}"),
-            Some("gecko init"),
+            Some(
+                "correct the reported error, or move the file aside and run gecko init \
+                 for a fresh one",
+            ),
+        ),
+        ConfigState::Unreadable(why) => CheckResult::fail(
+            "config",
+            format!("{p} could not be read: {why}"),
+            Some("make the config path a readable UTF-8 file (check its type and permissions)"),
         ),
     }
+}
+
+/// Where to point the user when the cache root is unusable.
+const CACHE_DIR_FIX: &str = "check GECKO_CACHE_DIR (or `cache_dir` in gecko.toml)";
+
+/// Proves `dir` writable by creating a file in it. The name is unique per call
+/// and the file is created with `create_new` (`O_CREAT | O_EXCL`), which fails
+/// rather than follow a symlink or reuse an existing file, so concurrent runs
+/// never share a probe and nothing outside `dir` is written.
+fn probe_writable(dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let probe = dir.join(format!(
+        ".gecko-doctor-write-probe.{}.{nanos}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // A failed open created nothing, so there is nothing of this call's to remove.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let written = file.write_all(b"ok");
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    written
 }
 
 /// `cache-dir`: FAIL if the cache root is unresolvable or not writable.
@@ -183,23 +248,19 @@ fn check_cache_dir(cfg: &GeckoConfig) -> CheckResult {
         Ok(dir) => {
             // Prove writability rather than assume it: the resolver created the
             // directory, but the mount could still be read-only.
-            let probe = dir.join(".gecko-doctor-write-probe");
-            match std::fs::write(&probe, b"ok") {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&probe);
-                    CheckResult::ok("cache-dir", format!("{} (writable)", dir.display()))
-                }
+            match probe_writable(&dir) {
+                Ok(()) => CheckResult::ok("cache-dir", format!("{} (writable)", dir.display())),
                 Err(e) => CheckResult::fail(
                     "cache-dir",
                     format!("{} is not writable: {e}", dir.display()),
-                    Some("check GECKO_CACHE_DIR (or [cache_dir] in gecko.toml)"),
+                    Some(CACHE_DIR_FIX),
                 ),
             }
         }
         Err(e) => CheckResult::fail(
             "cache-dir",
             format!("cache root unresolvable: {e:#}"),
-            Some("check GECKO_CACHE_DIR (or [cache_dir] in gecko.toml)"),
+            Some(CACHE_DIR_FIX),
         ),
     }
 }
@@ -238,9 +299,10 @@ fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
     Some((major, num(it.next()), num(it.next())))
 }
 
-/// `typedb`: FAIL if the endpoint is unreachable (orchestrated/compose mode) or
-/// the version differs from pinned; WARN if newer-but-compatible, or if external
-/// mode is simply not up yet (gecko manages nothing there).
+/// `typedb`: FAIL if the endpoint is unreachable (orchestrated/compose mode), the
+/// server rejects the credentials or connection settings, or the version differs
+/// from pinned; WARN if newer-but-compatible, or if external mode is simply not up
+/// yet (gecko manages nothing there).
 async fn check_typedb(
     address: &str,
     username: &str,
@@ -277,7 +339,17 @@ async fn check_typedb(
                 ),
             ),
         },
-        Err(e) => match mode {
+        Err(e) => typedb_unavailable(address, mode, &e),
+    }
+}
+
+/// The `typedb` result for a server version request that failed with `e`. Only an
+/// unreachable server depends on the run mode; a server that rejected the
+/// credentials, unusable connection settings, or any other failure is a Fail
+/// whatever the mode, since starting a server cannot fix it.
+fn typedb_unavailable(address: &str, mode: TypedbMode, e: &DbError) -> CheckResult {
+    match e {
+        DbError::Unreachable(_) => match mode {
             // External mode: gecko manages nothing, so an unreachable endpoint is
             // "your server isn't up yet", not a gecko misconfiguration — a warning.
             TypedbMode::External => CheckResult::warn(
@@ -296,6 +368,24 @@ async fn check_typedb(
                 Some("docker compose up -d"),
             ),
         },
+        DbError::Auth(_) => CheckResult::fail(
+            "typedb",
+            format!("TypeDB at {address} rejected the credentials ({e})"),
+            Some("pass the server's account with --username/--password"),
+        ),
+        DbError::ConnectionConfig(_) => CheckResult::fail(
+            "typedb",
+            format!("the connection settings for {address} are unusable ({e})"),
+            Some(
+                "check the [typedb] endpoint (or --address) and the TLS settings: \
+                 --tls and --ca-cert must match the server",
+            ),
+        ),
+        _ => CheckResult::fail(
+            "typedb",
+            format!("TypeDB at {address} did not report its version ({e})"),
+            None,
+        ),
     }
 }
 
@@ -425,88 +515,96 @@ fn check_embedder() -> CheckResult {
 
 // ── driver ──────────────────────────────────────────────────────────────────
 
-/// Runs the requested checks and returns the process exit code (FAILURE iff any
-/// check is `Fail`). `only` restricts to a single named check; `json` serializes;
-/// `quiet` suppresses all normal output (only the exit code is meaningful).
-pub async fn run_doctor(cli: &Cli, only: Option<DoctorCheck>, json: bool, quiet: bool) -> ExitCode {
-    // `--check` is a clap `ValueEnum`, so an unknown name is rejected before we
-    // ever get here — no manual validation needed.
-    let loaded = load_config_lenient(&cli.config);
+/// Runs the filesystem-touching check `name` off the async runtime; a panic in it
+/// is a failed check.
+async fn off_thread(
+    name: &'static str,
+    check: impl FnOnce() -> CheckResult + Send + 'static,
+) -> CheckResult {
+    blocking(name, check)
+        .await
+        .unwrap_or_else(|e| CheckResult::fail(name, e.to_string(), None))
+}
+
+/// Runs the requested checks. Only the checks asked for run: `--check model` (used
+/// by setup.sh) must not connect to TypeDB, and `--check config` does no network
+/// I/O.
+pub async fn run(opts: &DoctorOpts) -> DoctorReport {
+    let path = opts.config_path.clone();
+    let loaded = Arc::new(
+        match blocking("config load", {
+            let path = path.clone();
+            move || load_config_lenient(&path)
+        })
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(e) => LoadedConfig {
+                path,
+                cfg: GeckoConfig::default(),
+                status: ConfigState::Unreadable(e.to_string()),
+            },
+        },
+    );
     let cfg = &loaded.cfg;
-    let only_name = only.map(DoctorCheck::as_str);
+    let only_name = opts.only.map(DoctorCheck::as_str);
     let want = |name: &str| only_name.is_none_or(|o| o == name);
 
-    // Only run the checks that were asked for — importantly, `--check model` (used
-    // by setup.sh) must NOT connect to TypeDB, and `--check config` must not do
-    // any network I/O. So we run conditionally rather than run-all-then-filter.
     let mut checks: Vec<CheckResult> = Vec::new();
     if want("config") {
         checks.push(check_config(&loaded));
     }
     if want("cache-dir") {
-        checks.push(check_cache_dir(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("cache-dir", move || check_cache_dir(&loaded.cfg)).await);
     }
     if want("typedb") {
-        let tls = crate::tls_mode(cli.tls, cli.ca_cert.as_deref());
-        let address = cli
+        let address = opts
+            .conn
             .address
             .clone()
             .unwrap_or_else(|| cfg.typedb.endpoint.clone());
-        checks
-            .push(check_typedb(&address, &cli.username, &cli.password, tls, cfg.typedb.mode).await);
+        checks.push(
+            check_typedb(
+                &address,
+                &opts.conn.username,
+                &opts.conn.password,
+                opts.conn.tls.clone(),
+                cfg.typedb.mode,
+            )
+            .await,
+        );
     }
     if want("model") {
-        checks.push(check_model(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("model", move || check_model(&loaded.cfg)).await);
     }
     if want("index") {
-        checks.push(check_index(cfg));
+        let loaded = Arc::clone(&loaded);
+        checks.push(off_thread("index", move || check_index(&loaded.cfg)).await);
     }
     if want("embedder") {
         checks.push(check_embedder());
     }
 
-    render(&checks, json, quiet);
-
-    if checks.iter().any(|c| c.status == Status::Fail) {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
-}
-
-/// Renders the results: `--json` serializes the array; `--quiet` prints nothing;
-/// otherwise aligned `✓/⚠/✗ <name>  <detail>` with a remediation line for non-Ok.
-fn render(checks: &[CheckResult], json: bool, quiet: bool) {
-    if quiet {
-        return;
-    }
-    if json {
-        match serde_json::to_string_pretty(checks) {
-            Ok(s) => println!("{s}"),
-            Err(e) => eprintln!("failed to serialize doctor results: {e}"),
-        }
-        return;
-    }
-    let width = checks.iter().map(|c| c.name.len()).max().unwrap_or(0);
-    for c in checks {
-        let sym = match c.status {
-            Status::Ok => "✓",
-            Status::Warn => "⚠",
-            Status::Fail => "✗",
-        };
-        println!("{sym} {:<width$}  {}", c.name, c.detail, width = width);
-        if c.status != Status::Ok
-            && let Some(fix) = &c.fix
-        {
-            println!("  {:<width$}  → fix: {fix}", "", width = width);
-        }
-    }
+    DoctorReport::from_checks(checks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::SemanticIndexConfig;
+
+    /// A per-run password for tests that never authenticate (a dead endpoint, or
+    /// only the filesystem checks): no credential is hard-coded, and none could
+    /// authenticate anywhere.
+    fn throwaway_secret() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        (nanos ^ u128::from(std::process::id())).to_string()
+    }
 
     #[test]
     fn version_status_equal_is_ok() {
@@ -569,6 +667,69 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(check_cache_dir(&cfg).status, Status::Ok);
+    }
+
+    #[test]
+    fn check_config_tells_unparseable_from_unreadable_and_never_offers_init_over_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("bad.toml");
+        std::fs::write(&bad, "this is = = not toml [[[").unwrap();
+        let r = check_config(&load_config_lenient(&bad));
+        assert_eq!(r.status, Status::Fail);
+        let fix = r.fix.as_deref().unwrap_or_default();
+        assert_ne!(fix, "gecko init", "init never overwrites an existing file");
+        assert!(fix.contains("move the file aside"), "{r:?}");
+
+        // A directory where the file should be: present, but unreadable as text.
+        let dir = tmp.path().join("dir.toml");
+        std::fs::create_dir(&dir).unwrap();
+        let r = check_config(&load_config_lenient(&dir));
+        assert_eq!(r.status, Status::Fail);
+        assert!(r.detail.contains("could not be read"), "{r:?}");
+        assert!(!r.detail.contains("parsed"), "{r:?}");
+        assert_ne!(r.fix.as_deref(), Some("gecko init"), "{r:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_cache_dir_probe_never_writes_through_a_planted_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let outside = tmp.path().join("outside");
+        std::os::unix::fs::symlink(&outside, cache.join(".gecko-doctor-write-probe")).unwrap();
+        let cfg = GeckoConfig {
+            cache_dir: Some(cache.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert_eq!(check_cache_dir(&cfg).status, Status::Ok);
+        assert!(!outside.exists(), "the probe followed a symlink");
+        let left: Vec<_> = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "only the planted link remains: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_cache_dir_fix_names_the_top_level_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let cfg = GeckoConfig {
+            cache_dir: Some(cache.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let r = check_cache_dir(&cfg);
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.status, Status::Fail, "{r:?}");
+        let fix = r.fix.as_deref().unwrap_or_default();
+        assert!(fix.contains("`cache_dir`"), "{fix}");
+        assert!(!fix.contains("[cache_dir]"), "{fix}");
     }
 
     #[test]
@@ -650,6 +811,43 @@ mod tests {
         assert_eq!(r.fix.as_deref(), Some("gecko model fetch"));
     }
 
+    /// The wrapped report shape `{ "ok", "checks" }` round-trips, and `ok`
+    /// tracks whether any check failed (a warning alone keeps it true).
+    #[test]
+    fn doctor_report_serde_roundtrip_and_ok_flag() {
+        let ok = DoctorReport::from_checks(vec![
+            CheckResult::ok("config", "fine"),
+            CheckResult::warn("model", "absent", Some("gecko model fetch")),
+        ]);
+        assert!(ok.ok);
+        let failed =
+            DoctorReport::from_checks(vec![CheckResult::fail("typedb", "down", Some("gecko up"))]);
+        assert!(!failed.ok);
+
+        for report in [ok, failed] {
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(value["ok"], serde_json::json!(report.ok));
+            assert_eq!(
+                value["checks"].as_array().unwrap().len(),
+                report.checks.len()
+            );
+            let back: DoctorReport = serde_json::from_value(value).unwrap();
+            assert_eq!(back, report);
+        }
+
+        let value = serde_json::to_value(DoctorReport::from_checks(vec![CheckResult::warn(
+            "model", "absent", None,
+        )]))
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": true,
+                "checks": [{ "name": "model", "status": "warn", "detail": "absent" }]
+            })
+        );
+    }
+
     /// The `typedb` Fail path against a dead endpoint — hermetic (binds then
     /// drops an ephemeral port, never touching 1729). Orchestrated mode ⇒ Fail
     /// with the `gecko up` remedy; external mode ⇒ Warn (server is the user's).
@@ -663,7 +861,7 @@ mod tests {
         let orch = check_typedb(
             &addr,
             "admin",
-            "password",
+            &throwaway_secret(),
             TlsMode::Disabled,
             TypedbMode::Orchestrated,
         )
@@ -674,11 +872,102 @@ mod tests {
         let ext = check_typedb(
             &addr,
             "admin",
-            "password",
+            &throwaway_secret(),
             TlsMode::Disabled,
             TypedbMode::External,
         )
         .await;
         assert_eq!(ext.status, Status::Warn);
+    }
+
+    #[test]
+    fn typedb_failures_other_than_unreachable_fail_in_every_mode() {
+        let addr = "localhost:1729";
+        for mode in [
+            TypedbMode::External,
+            TypedbMode::Orchestrated,
+            TypedbMode::Compose,
+        ] {
+            let auth = typedb_unavailable(addr, mode, &DbError::Auth("denied".into()));
+            assert_eq!(auth.status, Status::Fail, "{mode:?}");
+            assert!(auth.detail.contains("rejected the credentials"), "{auth:?}");
+            assert!(
+                auth.fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("--password")),
+                "{auth:?}"
+            );
+
+            let config = typedb_unavailable(addr, mode, &DbError::ConnectionConfig("tls".into()));
+            assert_eq!(config.status, Status::Fail, "{mode:?}");
+            assert!(
+                config.fix.as_deref().is_some_and(|f| f.contains("--tls")),
+                "{config:?}"
+            );
+
+            let other = typedb_unavailable(addr, mode, &DbError::Admin("boom".into()));
+            assert_eq!(other.status, Status::Fail, "{mode:?}");
+
+            for r in [&auth, &config, &other] {
+                assert!(!r.detail.contains("no TypeDB reachable"), "{r:?}");
+                assert_ne!(r.fix.as_deref(), Some("gecko up"), "{r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_opts_debug_redacts_password() {
+        let secret = throwaway_secret();
+        let opts = DoctorOpts {
+            config_path: PathBuf::from("gecko.toml"),
+            conn: ConnectionOpts {
+                address: Some("localhost:1729".into()),
+                username: "admin".into(),
+                password: secret.clone(),
+                tls: TlsMode::Disabled,
+            },
+            only: None,
+        };
+        let shown = format!("{opts:?}");
+        assert!(!shown.contains(&secret), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn run_reports_the_filesystem_checks_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let config = tmp.path().join("gecko.toml");
+        std::fs::write(
+            &config,
+            format!("cache_dir = {:?}\n", cache.to_string_lossy()),
+        )
+        .unwrap();
+        let conn = || ConnectionOpts {
+            address: Some("localhost:1729".into()),
+            username: "admin".into(),
+            password: throwaway_secret(),
+            tls: TlsMode::Disabled,
+        };
+        let run_only = |only| DoctorOpts {
+            config_path: config.clone(),
+            conn: conn(),
+            only: Some(only),
+        };
+
+        let report = run(&run_only(DoctorCheck::Config)).await;
+        assert_eq!(report.checks[0].status, Status::Ok);
+        let report = run(&run_only(DoctorCheck::Index)).await;
+        assert_eq!(report.checks[0].name, "index");
+        let report = run(&run_only(DoctorCheck::Model)).await;
+        assert_eq!(report.checks[0].name, "model");
+
+        let missing = DoctorOpts {
+            config_path: tmp.path().join("absent.toml"),
+            conn: conn(),
+            only: Some(DoctorCheck::Config),
+        };
+        assert_eq!(run(&missing).await.checks[0].status, Status::Fail);
+        assert!(!cache.exists(), "doctor creates nothing");
     }
 }

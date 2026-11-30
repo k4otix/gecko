@@ -1083,12 +1083,14 @@ dependencies = [
 name = "cyber-gecko"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "gecko-extension-api",
  "proptest",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -1680,32 +1682,28 @@ dependencies = [
 name = "gecko-bin"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "clap",
  "cyber-gecko",
- "flate2",
  "futures-util",
  "gecko-engine",
  "gecko-extension-api",
+ "gecko-runtime",
  "gecko-semantic-index",
- "libc",
+ "indicatif",
  "mem-gecko",
  "proptest",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
- "tar",
  "tempfile",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
  "typedb-driver",
- "ureq",
  "uuid",
- "zip",
 ]
 
 [[package]]
@@ -1748,6 +1746,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "gecko-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "cyber-gecko",
+ "flate2",
+ "futures-util",
+ "gecko-engine",
+ "gecko-extension-api",
+ "gecko-semantic-index",
+ "libc",
+ "mem-gecko",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "typedb-driver",
+ "ureq",
+ "zip",
+]
+
+[[package]]
 name = "gecko-semantic-index"
 version = "0.1.0"
 dependencies = [
@@ -1758,7 +1784,6 @@ dependencies = [
  "chrono",
  "gecko-extension-api",
  "hnsw_rs",
- "indicatif",
  "safetensors",
  "serde",
  "serde_json",

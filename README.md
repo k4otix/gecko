@@ -156,7 +156,7 @@ backend  = "hnsw"
 record_retrieval_provenance = true
 ```
 
-The index is a pure, rebuildable accelerator: when `enabled = false` (or absent), recall falls back to a non-vector path with zero drag on writes. Each database gets its own index file under `cache_dir/index/` (or `[semantic_index] dir`), reconciled with the graph at the start of every run.
+The index is a pure, rebuildable accelerator: when `enabled = false` (or absent), recall falls back to a non-vector path with zero drag on writes. Each database gets its own index file under `cache_dir/index/` (or `[semantic_index] dir`), reconciled with the graph when a runtime first opens it: at the start of every `gecko run`, and once per opened handle in a long-lived host embedding `gecko-runtime` (which re-reconciles after `GeckoRuntime::evict_index`).
 
 ## Security Model
 

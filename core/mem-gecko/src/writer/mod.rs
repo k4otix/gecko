@@ -30,7 +30,7 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-pub use index::IndexReconciliation;
+pub use index::{IndexDrift, IndexReconciliation};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,
@@ -65,6 +65,8 @@ pub struct MemWriter {
     /// Relations whose declaration has passed the live-schema check against the
     /// database.
     checked_relations: Mutex<HashSet<String>>,
+    /// Raised when an index update this writer attempted failed.
+    index_drift: Arc<IndexDrift>,
 }
 
 impl MemWriter {
@@ -81,7 +83,22 @@ impl MemWriter {
             record_retrieval_provenance: false,
             belief_edges: BeliefEdgeRegistry::default(),
             checked_relations: Mutex::new(HashSet::new()),
+            index_drift: Arc::new(IndexDrift::default()),
         }
+    }
+
+    /// Shares `drift` with this writer, which raises it whenever an index update
+    /// it attempts fails. A host that keeps the index open across runs passes the
+    /// flag it reconciles by; without one the writer keeps its own.
+    pub fn with_index_drift(mut self, drift: Arc<IndexDrift>) -> Self {
+        self.index_drift = drift;
+        self
+    }
+
+    /// Whether an index update this writer (or another sharing its
+    /// [`IndexDrift`]) attempted has failed since the flag was last lowered.
+    pub fn index_drifted(&self) -> bool {
+        self.index_drift.is_raised()
     }
 
     /// A writer over `graph` with no index configured (index disabled).

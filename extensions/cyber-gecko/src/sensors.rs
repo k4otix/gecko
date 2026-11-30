@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gecko_extension_api::okf::{OkfBundle, OkfConcept, TypedAttrValue, TypedAttribute};
-use gecko_extension_api::{GraphReader, GraphValue};
+use gecko_extension_api::{EpistemicError, GraphReader, GraphValue};
 use serde_json::Value as Json;
 use serde_yaml::{Mapping, Value};
 use sha2::{Digest, Sha256};
@@ -72,8 +72,34 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// A sensor file that [`parse`] refuses; its `Display` names the first problem.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct ParseError(String);
+
+/// Why a check of the sensor file against the database failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SensorError {
+    /// The database or the sensor file is wrong, so the user must change
+    /// something; the message says what.
+    #[error("{0}")]
+    Rejected(String),
+
+    /// A graph read failed, so nothing is known about the database's content.
+    #[error("{0}")]
+    GraphRead(#[source] EpistemicError),
+
+    /// A graph row lacked a field the query fetches.
+    #[error("{0}")]
+    MalformedRow(String),
+}
+
 /// Parses and validates a sensor file, naming the first problem it finds.
-pub fn parse(yaml: &str) -> Result<SensorFile, String> {
+pub fn parse(yaml: &str) -> Result<SensorFile, ParseError> {
+    parse_file(yaml).map_err(ParseError)
+}
+
+fn parse_file(yaml: &str) -> Result<SensorFile, String> {
     let doc: Value = serde_yaml::from_str(yaml)
         .map_err(|e| format!("the sensor file is not valid YAML: {e}"))?;
     let top = doc
@@ -335,21 +361,23 @@ async fn read_strings(
     graph: &Arc<dyn GraphReader>,
     query: &str,
     field: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SensorError> {
     graph
         .read(query, &[], &[])
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(SensorError::GraphRead)?
         .iter()
         .map(|row| string_field(row, field))
         .collect()
 }
 
-fn string_field(row: &Json, field: &str) -> Result<String, String> {
+fn string_field(row: &Json, field: &str) -> Result<String, SensorError> {
     row.get(field)
         .and_then(Json::as_str)
         .map(str::to_string)
-        .ok_or_else(|| format!("a graph row has no string `{field}`: {row}"))
+        .ok_or_else(|| {
+            SensorError::MalformedRow(format!("a graph row has no string `{field}`: {row}"))
+        })
 }
 
 /// Refuses a bundle name whose bundle already holds a concept outside
@@ -358,7 +386,7 @@ fn string_field(row: &Json, field: &str) -> Result<String, String> {
 pub async fn check_bundle_name(
     graph: &Arc<dyn GraphReader>,
     bundle_name: &str,
-) -> Result<(), String> {
+) -> Result<(), SensorError> {
     let ids = graph
         .read(
             "given $bn: string; \
@@ -369,17 +397,17 @@ pub async fn check_bundle_name(
             &[GraphValue::from(bundle_name)],
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(SensorError::GraphRead)?;
     let environment = format!("{bundle_name}/environment");
     let sensor_prefix = format!("{bundle_name}/sensor/");
     for row in &ids {
         let id = string_field(row, "id")?;
         if id != environment && !id.starts_with(&sensor_prefix) {
-            return Err(format!(
+            return Err(SensorError::Rejected(format!(
                 "bundle '{bundle_name}' holds records that are not sensors (such as '{id}'); \
                  a sensor sync under that name would delete them, so choose another \
                  --bundle-name"
-            ));
+            )));
         }
     }
     Ok(())
@@ -387,7 +415,7 @@ pub async fn check_bundle_name(
 
 /// Refuses a database that holds no strategy-detects relation, including one whose
 /// schema does not define `strategy-detects` (TypeDB's unknown-label error).
-pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
+pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), SensorError> {
     let strategies = read_strings(
         graph,
         "match $d isa strategy-detects, links (strategy: $s); $s has concept-id $id; \
@@ -395,15 +423,14 @@ pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
         "id",
     )
     .await
-    .map_err(|e| {
-        if e.contains("[INF2]") {
-            NO_ATTACK.to_string()
-        } else {
-            e
+    .map_err(|e| match e {
+        SensorError::GraphRead(ref cause) if cause.to_string().contains("[INF2]") => {
+            SensorError::Rejected(NO_ATTACK.to_string())
         }
+        other => other,
     })?;
     if strategies.is_empty() {
-        return Err(NO_ATTACK.to_string());
+        return Err(SensorError::Rejected(NO_ATTACK.to_string()));
     }
     Ok(())
 }
@@ -415,7 +442,7 @@ pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
 pub async fn check_against_graph(
     graph: &Arc<dyn GraphReader>,
     file: &SensorFile,
-) -> Result<(), String> {
+) -> Result<(), SensorError> {
     check_attack(graph).await?;
 
     let mut bad = misspelled_platforms(graph, file).await?;
@@ -429,12 +456,12 @@ pub async fn check_against_graph(
     if bad.is_empty() {
         Ok(())
     } else {
-        Err(bad.join("; "))
+        Err(SensorError::Rejected(bad.join("; ")))
     }
 }
 
 /// The platforms live analytics run on, as ATT&CK spells them.
-async fn live_platforms(graph: &Arc<dyn GraphReader>) -> Result<BTreeSet<String>, String> {
+async fn live_platforms(graph: &Arc<dyn GraphReader>) -> Result<BTreeSet<String>, SensorError> {
     Ok(read_strings(
         graph,
         &format!("match {LIVE_ANALYTIC} $a has platform $p; fetch {{ \"platform\": $p }};"),
@@ -450,7 +477,7 @@ async fn live_platforms(graph: &Arc<dyn GraphReader>) -> Result<BTreeSet<String>
 async fn misspelled_platforms(
     graph: &Arc<dyn GraphReader>,
     file: &SensorFile,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SensorError> {
     let live = live_platforms(graph).await?;
     let spelling = |p: &str| -> Option<String> {
         if live.contains(p) {
@@ -485,7 +512,7 @@ async fn misspelled_platforms(
 async fn component_errors(
     graph: &Arc<dyn GraphReader>,
     file: &SensorFile,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SensorError> {
     if file.sensors.iter().all(|s| s.components.is_empty()) {
         return Ok(Vec::new());
     }
@@ -500,7 +527,7 @@ async fn component_errors(
             &[],
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(SensorError::GraphRead)?;
     let mut live: HashMap<String, BTreeSet<String>> = HashMap::new();
     for row in &rows {
         live.entry(string_field(row, "key")?)
@@ -533,7 +560,7 @@ async fn component_errors(
 pub async fn notices(
     graph: &Arc<dyn GraphReader>,
     file: &SensorFile,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, SensorError> {
     let used_keys: HashSet<String> = read_strings(
         graph,
         &format!(
@@ -597,7 +624,7 @@ sensors:
 "#;
 
     fn refused(yaml: &str) -> String {
-        parse(yaml).expect_err("the file is refused")
+        parse(yaml).expect_err("the file is refused").to_string()
     }
 
     fn assert_names(err: &str, needles: &[&str]) {
@@ -810,5 +837,146 @@ sensors:
         assert!(!is_valid_name(""));
         assert!(!is_valid_name("a/b"));
         assert!(!is_valid_name("a b"));
+    }
+
+    /// A reader whose first `ok_reads` reads return `rows` and whose later reads
+    /// fail with `error`.
+    struct FakeReader {
+        ok_reads: usize,
+        rows: Vec<Json>,
+        error: &'static str,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeReader {
+        fn failing(error: &'static str) -> Arc<dyn GraphReader> {
+            Self::after(0, Vec::new(), error)
+        }
+
+        fn after(ok_reads: usize, rows: Vec<Json>, error: &'static str) -> Arc<dyn GraphReader> {
+            Arc::new(FakeReader {
+                ok_reads,
+                rows,
+                error,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GraphReader for FakeReader {
+        async fn read(
+            &self,
+            _query: &str,
+            _vars: &[String],
+            _row: &[GraphValue],
+        ) -> Result<Vec<Json>, EpistemicError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call < self.ok_reads {
+                Ok(self.rows.clone())
+            } else {
+                Err(EpistemicError::Storage(self.error.to_string()))
+            }
+        }
+    }
+
+    fn assert_graph_read(err: SensorError, reader_text: &str) {
+        let text = err.to_string();
+        assert!(
+            text.contains(reader_text),
+            "{text:?} should carry {reader_text:?}"
+        );
+        assert!(
+            std::error::Error::source(&err).is_some(),
+            "the reader's error is the source of {text:?}"
+        );
+        assert!(matches!(err, SensorError::GraphRead(_)), "{text:?}");
+    }
+
+    fn sensor_file() -> SensorFile {
+        parse(FILE).expect("parses")
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_a_graph_read_error_in_every_check() {
+        let graph = FakeReader::failing("server unreachable");
+        assert_graph_read(
+            check_attack(&graph).await.unwrap_err(),
+            "server unreachable",
+        );
+        assert_graph_read(
+            check_bundle_name(&graph, "sensors").await.unwrap_err(),
+            "server unreachable",
+        );
+        assert_graph_read(
+            check_against_graph(&graph, &sensor_file())
+                .await
+                .unwrap_err(),
+            "server unreachable",
+        );
+        assert_graph_read(
+            notices(&graph, &sensor_file()).await.unwrap_err(),
+            "server unreachable",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_failed_read_is_a_graph_read_error() {
+        let rows = vec![serde_json::json!({ "id": "a", "platform": "Windows", "key": "k" })];
+        let graph = FakeReader::after(1, rows.clone(), "connection reset");
+        assert_graph_read(
+            check_against_graph(&graph, &sensor_file())
+                .await
+                .unwrap_err(),
+            "connection reset",
+        );
+        let graph = FakeReader::after(1, rows, "connection reset");
+        assert_graph_read(
+            notices(&graph, &sensor_file()).await.unwrap_err(),
+            "connection reset",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_schema_label_is_a_rejection() {
+        let graph = FakeReader::failing("[INF2] unknown type strategy-detects");
+        let err = check_attack(&graph).await.unwrap_err();
+        assert!(
+            matches!(&err, SensorError::Rejected(m) if m == NO_ATTACK),
+            "{err}"
+        );
+        assert_eq!(err.to_string(), NO_ATTACK);
+    }
+
+    #[tokio::test]
+    async fn a_database_without_strategies_is_a_rejection() {
+        let graph = FakeReader::after(1, Vec::new(), "unused");
+        let err = check_attack(&graph).await.unwrap_err();
+        assert!(
+            matches!(&err, SensorError::Rejected(m) if m == NO_ATTACK),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_record_in_the_bundle_is_a_rejection() {
+        let rows = vec![serde_json::json!({ "id": "stix/attack-pattern/x" })];
+        let graph = FakeReader::after(1, rows, "unused");
+        let err = check_bundle_name(&graph, "stix").await.unwrap_err();
+        assert!(matches!(err, SensorError::Rejected(_)), "{err}");
+        let text = err.to_string();
+        assert!(
+            text.contains("'stix'") && text.contains("not sensors"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_row_is_not_a_rejection() {
+        let rows = vec![serde_json::json!({ "other": 1 })];
+        let graph = FakeReader::after(1, rows, "unused");
+        let err = check_bundle_name(&graph, "stix").await.unwrap_err();
+        assert!(matches!(err, SensorError::MalformedRow(_)), "{err}");
+        assert!(err.to_string().contains("no string `id`"));
     }
 }

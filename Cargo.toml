@@ -4,6 +4,7 @@ members = [
     "core/gecko-engine", "core/gecko-extension-api", "core/js-sandbox",
     "core/mem-gecko", "core/gecko-semantic-index",
     "extensions/cyber-gecko",
+    "gecko-runtime",
     "gecko-bin",
 ]
 default-members = [
@@ -12,6 +13,7 @@ default-members = [
     "core/mem-gecko",
     "core/gecko-semantic-index",
     "extensions/cyber-gecko",
+    "gecko-runtime",
     "gecko-bin",
 ]
 

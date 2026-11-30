@@ -1,0 +1,569 @@
+//! What playbook runs on one runtime share: the sandbox pool, the state registry,
+//! the embedder, and one semantic-index handle per database. Each is built on
+//! first use, so an operation that runs no playbook builds none of them.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use gecko_engine::sandbox::wasm_pool::SandboxPool;
+use gecko_engine::state::registry::StateRegistry;
+use gecko_extension_api::Embedder;
+use gecko_semantic_index::{HnswIndex, StubEmbedder};
+use mem_gecko::IndexDrift;
+use tokio::sync::OnceCell;
+
+use crate::config::{self, GeckoConfig};
+use crate::error::RuntimeError;
+use crate::ops::{blocking, storage_error};
+
+/// The embedder and the name of its kind (`"stub"` or `"candle"`).
+pub(crate) type BuiltEmbedder = (Arc<dyn Embedder>, &'static str);
+
+/// A database's open index, the file it persists to, and whether it may be out
+/// of step with the graph.
+pub(crate) struct OpenIndex {
+    pub(crate) path: PathBuf,
+    pub(crate) index: Arc<HnswIndex>,
+    /// Raised from the open until a reconciliation leaves the index in step, and
+    /// again by any run's writer whose index update fails. Every writer over this
+    /// handle shares it.
+    pub(crate) drift: Arc<IndexDrift>,
+    /// Held by the run that reconciles, so concurrent runs wait on one
+    /// reconciliation and none embeds an item twice.
+    reconciling: tokio::sync::Mutex<()>,
+}
+
+impl OpenIndex {
+    fn new(path: PathBuf, index: HnswIndex) -> Self {
+        OpenIndex {
+            path,
+            index: Arc::new(index),
+            drift: Arc::new(IndexDrift::raised()),
+            reconciling: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Runs `reconcile` when the handle may be out of step with the graph: on its
+    /// first run, after a reconciliation that failed or could not embed or store
+    /// every item, and after a run whose post-commit index update failed. A run
+    /// that finds the handle in step reads no graph.
+    ///
+    /// `reconcile` raises [`drift`](Self::drift) itself when an index update fails
+    /// (the writer it drives shares the flag); an error it returns raises it here.
+    ///
+    /// One thing a handle in step does not see is a write another process makes
+    /// to the same database: that is reconciled when the handle is next opened,
+    /// after an eviction
+    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)) or in a
+    /// new runtime.
+    pub(crate) async fn reconcile_if_drifted<F, Fut>(
+        &self,
+        reconcile: F,
+    ) -> Result<(), RuntimeError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), RuntimeError>>,
+    {
+        let _reconciling = self.reconciling.lock().await;
+        // Lowered before reconciling, so an update that fails meanwhile raises it
+        // for the next run.
+        if !self.drift.take() {
+            return Ok(());
+        }
+        reconcile().await.inspect_err(|_| self.drift.raise())
+    }
+}
+
+/// One database's place in the index cache: empty until its first open
+/// completes. Concurrent first runs wait on the one open; a failed open leaves it
+/// empty, so the next run opens again.
+type IndexSlot = Arc<OnceCell<Arc<OpenIndex>>>;
+
+/// The run resources of one runtime.
+///
+/// One handle per database serves every concurrent run on it: the index guards
+/// its state and its snapshot writes with one lock, so sharing a handle keeps
+/// every write in the one snapshot it persists. The index stays a rebuildable
+/// accelerator (invariant 8): a handle is reconciled with the graph before it
+/// serves a recall, and again whenever an update to it has failed.
+#[derive(Default)]
+pub(crate) struct RunResources {
+    /// The sandbox, whose executor compiles the guest once on the first run.
+    pub(crate) sandbox: SandboxPool,
+    /// Host-side state; each run allocates its own handle, released when it ends.
+    pub(crate) state: StateRegistry,
+    embedder: OnceCell<BuiltEmbedder>,
+    /// The index slot of every database a run has touched, until evicted. Nothing
+    /// else bounds it; [`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)
+    /// is how a host serving many databases releases one.
+    indexes: Mutex<HashMap<String, IndexSlot>>,
+    #[cfg(test)]
+    pub(crate) index_opens: std::sync::atomic::AtomicUsize,
+}
+
+impl RunResources {
+    /// The embedder `[semantic_index] embedder` selects, built on the first call. A
+    /// failed build is not kept, so the next call tries again.
+    pub(crate) async fn embedder(&self, cfg: &GeckoConfig) -> Result<BuiltEmbedder, RuntimeError> {
+        self.embedder
+            .get_or_try_init(|| build_embedder(cfg))
+            .await
+            .map(|(embedder, kind)| (Arc::clone(embedder), *kind))
+    }
+
+    /// `database`'s index for `embedder`, opened from its file by the first call
+    /// for that database; concurrent first calls share that one open. A handle
+    /// whose database was evicted while it opened serves its callers but is
+    /// detached, so it never writes the file a later handle owns.
+    pub(crate) async fn index(
+        &self,
+        cfg: &GeckoConfig,
+        database: &str,
+        embedder: &Arc<dyn Embedder>,
+    ) -> Result<Arc<OpenIndex>, RuntimeError> {
+        let slot = self.slot(database);
+        let opened = slot
+            .get_or_try_init(|| self.open_index(cfg, database, embedder))
+            .await;
+        match opened {
+            Ok(open) => {
+                let open = Arc::clone(open);
+                self.settle(database, &slot, &open);
+                Ok(open)
+            }
+            Err(e) => {
+                self.forget_unopened(database, &slot);
+                Err(e)
+            }
+        }
+    }
+
+    /// Drops `slot` from the cache after a failed open, unless a handle has since
+    /// been opened in it or another run still waits on it. A database whose index
+    /// never opens therefore leaves nothing behind.
+    fn forget_unopened(&self, database: &str, slot: &IndexSlot) {
+        let mut cache = self.cache();
+        // Runs take a slot only under the cache lock, so the count is exact here:
+        // the cache's reference and this call's.
+        let unused = slot.get().is_none() && Arc::strong_count(slot) == 2;
+        if unused
+            && cache
+                .get(database)
+                .is_some_and(|cached| Arc::ptr_eq(cached, slot))
+        {
+            cache.remove(database);
+        }
+    }
+
+    /// Resolves `database`'s index file and replays its snapshot: file I/O plus an
+    /// ANN build, so off the async thread.
+    async fn open_index(
+        &self,
+        cfg: &GeckoConfig,
+        database: &str,
+        embedder: &Arc<dyn Embedder>,
+    ) -> Result<Arc<OpenIndex>, RuntimeError> {
+        let (cfg, name) = (cfg.clone(), database.to_string());
+        let (model_id, dim) = (embedder.model_id().to_string(), embedder.dim());
+        let open = blocking("index-open", move || {
+            let path = config::index_file(&cfg, &name)?;
+            let index = HnswIndex::open(&path, &model_id, dim).map_err(storage_error)?;
+            Ok::<_, RuntimeError>(OpenIndex::new(path, index))
+        })
+        .await??;
+        #[cfg(test)]
+        self.index_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::new(open))
+    }
+
+    /// `database`'s slot, added empty when it has none.
+    fn slot(&self, database: &str) -> IndexSlot {
+        Arc::clone(self.cache().entry(database.to_string()).or_default())
+    }
+
+    /// Detaches `open`, the handle `slot` holds, when `slot` was evicted while it
+    /// opened. An eviction after this check finds the handle in the slot and
+    /// detaches it itself.
+    fn settle(&self, database: &str, slot: &IndexSlot, open: &OpenIndex) {
+        let evicted = !self
+            .cache()
+            .get(database)
+            .is_some_and(|cached| Arc::ptr_eq(cached, slot));
+        if evicted {
+            open.index.detach();
+        }
+    }
+
+    /// The cached handle onto `database`'s index, if one is open.
+    #[cfg(test)]
+    pub(crate) fn cached_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
+        self.cache()
+            .get(database)
+            .and_then(|slot| slot.get().cloned())
+    }
+
+    /// Forgets `database`'s index handle and detaches it, so runs still holding it
+    /// stop writing its file and the next run opens the file afresh. An open in
+    /// flight completes on the forgotten slot and detaches its own handle. Returns
+    /// whether an opened handle was evicted.
+    pub(crate) fn evict_index(&self, database: &str) -> bool {
+        let slot = self.cache().remove(database);
+        match slot.and_then(|slot| slot.get().cloned()) {
+            Some(open) => {
+                open.index.detach();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IndexSlot>> {
+        self.indexes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether anything a run needs has been built.
+    #[cfg(test)]
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.embedder.get().is_none() && self.cache().is_empty()
+    }
+}
+
+/// Builds the embedder `[semantic_index] embedder` selects: `"stub"` is the
+/// deterministic hash embedder (always compiled) and `"candle"` the real
+/// `CandleEmbedder`, which exists only in a `real-embedder` build. Any other value
+/// is an error rather than a silent fallback.
+async fn build_embedder(cfg: &GeckoConfig) -> Result<BuiltEmbedder, RuntimeError> {
+    let sic = &cfg.semantic_index;
+    if sic.embedder == "stub" {
+        Ok((Arc::new(StubEmbedder::new(384)), "stub"))
+    } else if sic.embedder == "candle" {
+        #[cfg(feature = "real-embedder")]
+        {
+            // The model is a runtime asset resolved to a path; it loads lazily on
+            // the first embed, never here.
+            let model_dir = {
+                let cfg = cfg.clone();
+                blocking("model path", move || config::model_path(&cfg)).await??
+            };
+            let candle = gecko_semantic_index::CandleEmbedder::new(
+                sic.model_id.clone(),
+                model_dir,
+                sic.auto_fetch,
+                sic.model_source.clone(),
+            );
+            Ok((Arc::new(candle), "candle"))
+        }
+        #[cfg(not(feature = "real-embedder"))]
+        {
+            Err(RuntimeError::config_message(
+                Some("semantic_index.embedder"),
+                "semantic_index.embedder 'candle' selects the real embedder, which is not \
+                 compiled into this binary (build with `--features real-embedder`); only \
+                 'stub' is available in this build",
+            ))
+        }
+    } else {
+        Err(RuntimeError::config_message(
+            Some("semantic_index.embedder"),
+            format!(
+                "unknown semantic_index.embedder '{}': expected 'stub' or 'candle'",
+                sic.embedder
+            ),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::config::SemanticIndexConfig;
+    use crate::tests::runtime_at;
+    use gecko_engine::db::RouterGraphStore;
+    use gecko_engine::db::router::{DbConfig, TypeDbRouter};
+    use gecko_extension_api::{
+        ActorId, BeliefState, ConceptId, FilterMeta, SemanticIndex, Visibility,
+    };
+
+    /// A config with the semantic index on, its files under `dir`.
+    fn indexed(dir: &std::path::Path) -> GeckoConfig {
+        GeckoConfig {
+            semantic_index: SemanticIndexConfig {
+                enabled: true,
+                dir: Some(dir.display().to_string()),
+                ..SemanticIndexConfig::default()
+            },
+            ..GeckoConfig::default()
+        }
+    }
+
+    /// A graph store on an unreachable server.
+    fn unreachable_store() -> Arc<RouterGraphStore> {
+        Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            TypeDbRouter::new(DbConfig {
+                address: "127.0.0.1:1".to_string(),
+                ..DbConfig::default()
+            }),
+        ))))
+    }
+
+    /// Upserts one 4-D vector for `id` into `index`.
+    fn upsert(index: &HnswIndex, id: &str) {
+        let meta = FilterMeta {
+            owner: ActorId::new("u"),
+            visibility: Visibility::Private,
+            belief_state: BeliefState::Asserted,
+            valid_from: chrono::Utc::now(),
+        };
+        index
+            .upsert(ConceptId::new(id), &[1.0, 0.0, 0.0, 0.0], meta)
+            .unwrap();
+    }
+
+    #[test]
+    fn run_resources_are_shareable_across_tasks() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RunResources>();
+        assert_send_sync::<SandboxPool>();
+    }
+
+    #[tokio::test]
+    async fn the_embedder_is_built_once_per_runtime() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let res = &rt.inner.resources;
+        assert!(res.is_untouched());
+        let (first, kind) = res.embedder(&rt.inner.cfg).await.unwrap();
+        let (again, _) = res.embedder(&rt.inner.cfg).await.unwrap();
+        assert_eq!(kind, "stub");
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[tokio::test]
+    async fn a_failed_embedder_build_is_not_kept() {
+        let mut cfg = GeckoConfig::default();
+        cfg.semantic_index.embedder = "no-such".into();
+        let rt = runtime_at("127.0.0.1:1", cfg);
+        for _ in 0..2 {
+            let err = rt
+                .inner
+                .resources
+                .embedder(&rt.inner.cfg)
+                .await
+                .err()
+                .expect("an unknown embedder is refused");
+            assert!(err.to_string().contains("unknown semantic_index.embedder"));
+        }
+        assert!(rt.inner.resources.is_untouched());
+    }
+
+    #[tokio::test]
+    async fn each_database_index_is_opened_once_until_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+
+        let a1 = res.index(&inner.cfg, "a", &embedder).await.unwrap();
+        let a2 = res.index(&inner.cfg, "a", &embedder).await.unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert_eq!(a1.path, config::index_file(&inner.cfg, "a").unwrap());
+        assert_eq!(res.index_opens.load(Ordering::SeqCst), 1);
+
+        let b = res.index(&inner.cfg, "b", &embedder).await.unwrap();
+        assert!(!Arc::ptr_eq(&a1.index, &b.index));
+        assert_eq!(res.index_opens.load(Ordering::SeqCst), 2);
+
+        assert!(res.evict_index("a"));
+        assert!(res.cached_index("a").is_none());
+        assert!(res.cached_index("b").is_some(), "only `a` is evicted");
+        let a3 = res.index(&inner.cfg, "a", &embedder).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&a1.index, &a3.index),
+            "an evicted database reopens its file"
+        );
+        assert_eq!(res.index_opens.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_runs_open_the_index_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        let opens =
+            futures_util::future::join_all((0..8).map(|_| res.index(&inner.cfg, "d", &embedder)))
+                .await;
+        assert_eq!(res.index_opens.load(Ordering::SeqCst), 1, "one open");
+        let first = Arc::clone(opens[0].as_ref().unwrap());
+        assert!(
+            opens
+                .iter()
+                .all(|o| Arc::ptr_eq(o.as_ref().unwrap(), &first))
+        );
+    }
+
+    /// A failed open caches no handle: the next call opens again.
+    #[tokio::test]
+    async fn a_failed_open_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        for _ in 0..2 {
+            // An empty name has no index file.
+            let err = res
+                .index(&inner.cfg, "", &embedder)
+                .await
+                .err()
+                .expect("an empty database name is refused");
+            assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err}");
+            assert!(res.cached_index("").is_none());
+        }
+        assert!(res.cache().is_empty(), "a failed open leaves no slot");
+        assert_eq!(res.index_opens.load(Ordering::SeqCst), 0);
+        assert!(!res.evict_index(""), "no handle was opened");
+    }
+
+    /// Evicting a database no run touched records nothing.
+    #[test]
+    fn evicting_an_untouched_database_records_nothing() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let res = &rt.inner.resources;
+        for name in ["a", "b", "c"] {
+            assert!(!res.evict_index(name));
+        }
+        assert!(res.cache().is_empty());
+    }
+
+    /// An eviction detaches the handle runs still hold, so a write through it
+    /// never brings back the file a drop removed.
+    #[tokio::test]
+    async fn an_evicted_handle_no_longer_writes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+        let held = res.index(&rt.inner.cfg, "d", &embedder).await.unwrap();
+        upsert(&held.index, "before");
+        assert!(held.path.exists());
+
+        assert!(res.evict_index("d"));
+        std::fs::remove_file(&held.path).unwrap();
+        upsert(&held.index, "after");
+        assert!(!held.path.exists(), "the evicted handle wrote its file");
+    }
+
+    /// An open still in flight when its database is evicted completes on the
+    /// forgotten slot: its handle serves the run but is detached and not cached,
+    /// and the next run opens the file afresh.
+    #[tokio::test]
+    async fn an_open_in_flight_across_an_eviction_is_detached_and_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+
+        // The run took the slot and began opening; then the database was dropped.
+        let slot = res.slot("d");
+        assert!(!res.evict_index("d"), "nothing had opened yet");
+        let path = dir.path().join("d.hnsw");
+        let stale = Arc::new(OpenIndex::new(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
+        slot.set(Arc::clone(&stale))
+            .ok()
+            .expect("the open completes");
+        res.settle("d", &slot, &stale);
+        assert!(
+            res.cached_index("d").is_none(),
+            "the stale handle is not cached"
+        );
+        upsert(&stale.index, "x");
+        assert!(!path.exists(), "the stale handle is detached");
+
+        let fresh = res.index(&rt.inner.cfg, "d", &embedder).await.unwrap();
+        assert!(!Arc::ptr_eq(&fresh.index, &stale.index));
+        let cached = res.cached_index("d").expect("the fresh handle is cached");
+        assert!(Arc::ptr_eq(&cached, &fresh));
+        upsert(&fresh.index, "y");
+        assert!(fresh.path.exists(), "the fresh handle persists");
+    }
+
+    /// Two runs' writers on one runtime share its embedder and the database's index.
+    /// The unreachable store fails each one at the graph reconciliation, after both
+    /// are in hand.
+    #[tokio::test]
+    async fn two_runs_on_one_runtime_share_the_embedder_and_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let inner = &rt.inner;
+        for _ in 0..2 {
+            let err = crate::ops::build_epistemic_writer(
+                unreachable_store(),
+                inner,
+                mem_gecko::BeliefEdgeRegistry::default(),
+                "d",
+            )
+            .await
+            .err()
+            .expect("the reconciliation reads the unreachable graph");
+            assert!(matches!(err, RuntimeError::Storage { .. }), "{err}");
+        }
+        assert_eq!(inner.resources.index_opens.load(Ordering::SeqCst), 1);
+        let first = inner.resources.cached_index("d").expect("cached");
+        let (embedder, _) = inner.resources.embedder(&inner.cfg).await.unwrap();
+        let again = inner
+            .resources
+            .index(&inner.cfg, "d", &embedder)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(inner.resources.index_opens.load(Ordering::SeqCst), 1);
+
+        let (a, b) = (rt.database("d"), rt.database("e"));
+        assert!(std::ptr::eq(
+            &a.inner.resources.sandbox,
+            &b.inner.resources.sandbox
+        ));
+        assert!(std::ptr::eq(
+            &a.inner.resources.state,
+            &b.inner.resources.state
+        ));
+    }
+
+    /// A drop that never reached the server keeps the database's index handle: the
+    /// database is still there, and so are the runs on it.
+    #[tokio::test]
+    async fn a_drop_that_never_reached_the_server_keeps_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+        let kept = res.index(&inner.cfg, "kept", &embedder).await.unwrap();
+        let reserved = res.index(&inner.cfg, "gecko", &embedder).await.unwrap();
+
+        // Port 1 is unreachable, so the delete fails on connect.
+        let err = rt.drop_database("kept").await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+        let cached = res.cached_index("kept").expect("still cached");
+        assert!(Arc::ptr_eq(&cached, &kept));
+
+        // The reserved database is refused before any request.
+        let err = rt.drop_database("gecko").await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::ReservedDatabase { .. }),
+            "{err}"
+        );
+        let cached = res.cached_index("gecko").expect("still cached");
+        assert!(Arc::ptr_eq(&cached, &reserved));
+        upsert(&reserved.index, "x");
+        assert!(reserved.path.exists(), "the kept handle still persists");
+    }
+}

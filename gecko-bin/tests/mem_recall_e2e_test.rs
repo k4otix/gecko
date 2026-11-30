@@ -11,7 +11,8 @@
 //!
 //! The whole recall→derive pair shares ONE host-minted `RunContext` (the "gecko
 //! run" identity) — that shared per-run scratch is what makes the correlation
-//! cross the two mem calls. The wiring mirrors `gecko run` (`gecko-bin/src/main.rs`).
+//! cross the two mem calls. The wiring mirrors `gecko run`
+//! (`build_host_bridge` in `gecko-runtime/src/ops/mod.rs`).
 //!
 //! Every test provisions a throwaway, self-deleting database + a temp index file
 //! and cleans both up. The real `gecko` database is never touched.
@@ -170,7 +171,7 @@ fn provenance_writer(fx: &Fixture) -> (MemWriter, std::path::PathBuf) {
     (writer, path)
 }
 
-/// The SAME bridge `gecko run` wires (`gecko-bin/src/main.rs`): the mem writer is
+/// The SAME bridge `gecko run` wires (`gecko-runtime/src/ops/mod.rs`): the mem writer is
 /// also the reader, sharing one per-run scratch. `run_ctx` is moved in and is the
 /// single per-run identity every mem call in the program observes.
 fn run_callback(run_ctx: RunContext, writer: Arc<dyn EpistemicWriter>) -> ExtensionCallback {
@@ -233,7 +234,7 @@ async fn recall_then_derive_records_correlation() {
         .await;
 
     // The whole guest↔host round-trip succeeded.
-    assert!(result.success, "guest run failed: {:?}", result.error);
+    assert!(result.success(), "guest run failed: {:?}", result.error());
     let recalled = result.output["recalled"].as_u64().unwrap_or(0);
     assert!(
         recalled >= 1,
@@ -321,11 +322,11 @@ async fn unscoped_recall_is_denied_by_s3_gate() {
         .await;
 
     assert!(
-        !result.success,
+        !result.success(),
         "un-scoped mem.recall must be rejected, but the run succeeded: {:?}",
         result.output
     );
-    let err = result.error.unwrap_or_default();
+    let err = result.error().unwrap_or_default();
     assert!(
         err.contains("not granted"),
         "S3 gate should explain the scope denial, got: {err}"
@@ -385,7 +386,7 @@ async fn an_oversized_recall_mints_one_retrieval_event() {
         )
         .await;
 
-    assert!(result.success, "guest run failed: {:?}", result.error);
+    assert!(result.success(), "guest run failed: {:?}", result.error());
     assert_eq!(result.output["count"], 12, "{:?}", result.output);
     let total = result.output["totalBytes"].as_u64().unwrap();
     assert!(
@@ -449,7 +450,7 @@ async fn a_playbook_retracts_a_root_and_learns_what_rested_on_it() {
             Some(cb),
         )
         .await;
-    assert!(result.success, "guest run failed: {:?}", result.error);
+    assert!(result.success(), "guest run failed: {:?}", result.error());
     let out = &result.output;
     assert_eq!(
         out["radius"],
@@ -517,7 +518,7 @@ async fn a_playbook_declares_an_assumption_and_learns_what_rested_on_it() {
             Some(cb),
         )
         .await;
-    assert!(result.success, "guest run failed: {:?}", result.error);
+    assert!(result.success(), "guest run failed: {:?}", result.error());
     let out = &result.output;
     assert_eq!(
         out["declared"],

@@ -1,0 +1,417 @@
+//! # gecko-runtime
+//!
+//! The library behind the `gecko` command line: configuration, the typed
+//! [`RuntimeError`], progress reporting through an [`Observer`], and the operations
+//! the commands run. It prints nothing itself.
+
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
+use gecko_extension_api::GeckoExtension;
+
+pub mod config;
+pub mod doctor;
+pub mod error;
+pub mod observer;
+pub(crate) mod ops;
+pub mod orchestrator;
+
+pub use config::GeckoConfig;
+pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
+pub use gecko_engine::db::router::TlsMode;
+pub use gecko_engine::db::surface::BeliefTierChange;
+pub use gecko_engine::sandbox::engine::FailureKind;
+pub use gecko_engine::syncer::bundle::SyncResult;
+pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use ops::lifecycle::{
+    DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
+    ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
+};
+pub use ops::query::{
+    ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
+    QueryStreamSummary, TypeCategory,
+};
+pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
+pub use ops::status::{BundleStatus, StatusOutcome};
+pub use ops::sync::{
+    PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
+};
+
+/// The activated extensions, in registration (schema-application) order.
+pub(crate) type Extensions = Arc<[Box<dyn GeckoExtension>]>;
+
+/// State every handle onto one runtime shares.
+pub(crate) struct RuntimeInner {
+    pub(crate) cfg: GeckoConfig,
+    /// The server address: the connection's, else the `[typedb] endpoint`.
+    pub(crate) address: String,
+    /// The one TypeDB connection every operation shares, opened on first use.
+    pub(crate) connection: Arc<SharedConnection>,
+    /// Assembled on first use, so a command that needs no extension never fails on
+    /// the `[extensions]` selection.
+    pub(crate) extensions: OnceLock<Extensions>,
+    /// The belief-edge registry the extensions' schemas declare, validated on the
+    /// first run.
+    belief_edges: OnceLock<mem_gecko::BeliefEdgeRegistry>,
+    #[cfg(test)]
+    pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
+    /// What playbook runs share, each part built on first use.
+    pub(crate) resources: ops::resources::RunResources,
+}
+
+impl RuntimeInner {
+    /// The activated extensions, assembled once from the config.
+    pub(crate) fn extensions(&self) -> Result<Extensions, RuntimeError> {
+        if let Some(built) = self.extensions.get() {
+            return Ok(Arc::clone(built));
+        }
+        let built: Extensions = config::build_extensions(&self.cfg)?.into();
+        Ok(Arc::clone(self.extensions.get_or_init(|| built)))
+    }
+
+    /// The belief-edge registry of the activated extensions, validated against the
+    /// core schema on the first call; both are fixed for the runtime's life. A
+    /// refused declaration is not kept, so every run reports it.
+    pub(crate) fn belief_edges(&self) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {
+        if let Some(edges) = self.belief_edges.get() {
+            return Ok(edges.clone());
+        }
+        #[cfg(test)]
+        self.edge_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let edges =
+            config::check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &self.extensions()?)?;
+        Ok(self.belief_edges.get_or_init(|| edges).clone())
+    }
+
+    /// A router onto `database` over this runtime's shared connection, which
+    /// connects on the first request any router makes.
+    pub(crate) fn router(&self, database: &str) -> TypeDbRouter {
+        self.connection.router(database)
+    }
+
+    /// Marks an unreachable server as one `gecko up` starts when the run mode is
+    /// orchestrated.
+    pub(crate) fn with_mode(&self, err: RuntimeError) -> RuntimeError {
+        err.with_typedb_mode(self.cfg.typedb.mode)
+    }
+
+    /// Classifies a database error from this runtime's server, `context` naming the
+    /// failing operation, with the `gecko up` hint the run mode calls for.
+    pub(crate) fn db_error(&self, err: DbError, context: Option<&str>) -> RuntimeError {
+        self.with_mode(RuntimeError::from_db(err, &self.address, context))
+    }
+
+    /// The error of a failed request on a transaction `db` began (a query or its
+    /// answer stream): a connection failure is classified as one, and a lost
+    /// server makes `db` discard the shared connection; anything else is
+    /// `otherwise`.
+    pub(crate) fn request_error(
+        &self,
+        db: &TypeDbRouter,
+        context: Option<&str>,
+        err: typedb_driver::Error,
+        otherwise: impl FnOnce(typedb_driver::Error) -> RuntimeError,
+    ) -> RuntimeError {
+        match db.connection_failure(&err) {
+            Some(failure) => self.db_error(failure, context),
+            None => otherwise(err),
+        }
+    }
+
+    /// [`request_error`](Self::request_error) for an answer stream: anything but
+    /// a connection failure is a query error worded `context: cause`.
+    pub(crate) fn stream_error(
+        &self,
+        db: &TypeDbRouter,
+        context: &str,
+        err: typedb_driver::Error,
+    ) -> RuntimeError {
+        self.request_error(db, Some(context), err, |e| {
+            ops::query::stream_error(context, e)
+        })
+    }
+}
+
+/// A handle onto one GECKO configuration and TypeDB server. Cloning it is cheap.
+/// Construction does no I/O, opens no connection and assembles no extension.
+#[derive(Clone)]
+pub struct GeckoRuntime {
+    pub(crate) inner: Arc<RuntimeInner>,
+    pub(crate) observer: Arc<dyn Observer>,
+}
+
+impl GeckoRuntime {
+    /// A runtime over `cfg` reaching the server through `conn`, reporting to a
+    /// [`NoopObserver`].
+    pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
+        let ConnectionOpts {
+            address,
+            username,
+            password,
+            tls,
+        } = conn;
+        let address = address.unwrap_or_else(|| cfg.typedb.endpoint.clone());
+        let connection = Arc::new(SharedConnection::new(DbConfig {
+            address: address.clone(),
+            database: String::new(),
+            username,
+            password,
+            tls,
+        }));
+        GeckoRuntime {
+            inner: Arc::new(RuntimeInner {
+                cfg,
+                address,
+                connection,
+                extensions: OnceLock::new(),
+                belief_edges: OnceLock::new(),
+                #[cfg(test)]
+                edge_checks: Default::default(),
+                resources: ops::resources::RunResources::default(),
+            }),
+            observer: Arc::new(NoopObserver),
+        }
+    }
+
+    /// This runtime reporting to `observer` instead.
+    pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
+        GeckoRuntime {
+            inner: Arc::clone(&self.inner),
+            observer,
+        }
+    }
+
+    /// The configuration the runtime was built with.
+    pub fn config(&self) -> &GeckoConfig {
+        &self.inner.cfg
+    }
+
+    /// The TypeDB server address in use.
+    pub fn effective_address(&self) -> &str {
+        &self.inner.address
+    }
+
+    /// Whether the runtime holds an open TypeDB connection. Operations share one
+    /// connection, opened by the first that needs the server; a failed connect is
+    /// not kept.
+    pub fn is_connected(&self) -> bool {
+        self.inner.connection.is_connected()
+    }
+
+    /// Discards the runtime's TypeDB connection, so the next operation reconnects;
+    /// operations in flight finish on the connection they hold. An operation that
+    /// finds the server unreachable discards it too, and so does `down`, or `up`
+    /// when it starts a server.
+    pub fn disconnect(&self) {
+        self.inner.connection.disconnect();
+    }
+
+    /// Forgets this runtime's open handle onto `database`'s semantic index, so the
+    /// next run on it reopens the index file and reconciles it with the graph, and
+    /// returns whether a handle was open. Runs still holding the handle finish with
+    /// it but no longer write the file. The runtime keeps one handle per database a
+    /// run has touched, with no other bound: a host serving many databases calls
+    /// this to release the ones it is done with. `drop_database` evicts too.
+    pub fn evict_index(&self, database: &str) -> bool {
+        self.inner.resources.evict_index(database)
+    }
+
+    /// A handle onto the database `name`, reporting to this runtime's observer.
+    pub fn database(&self, name: impl Into<String>) -> Database {
+        Database {
+            inner: Arc::clone(&self.inner),
+            name: name.into(),
+            observer: Arc::clone(&self.observer),
+        }
+    }
+}
+
+/// A handle onto one database of a [`GeckoRuntime`]. Cloning it is cheap.
+#[derive(Clone)]
+pub struct Database {
+    pub(crate) inner: Arc<RuntimeInner>,
+    pub(crate) name: String,
+    pub(crate) observer: Arc<dyn Observer>,
+}
+
+impl Database {
+    /// The database name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// This handle reporting to `observer` instead.
+    pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
+        Database {
+            inner: Arc::clone(&self.inner),
+            name: self.name.clone(),
+            observer,
+        }
+    }
+}
+
+/// How to reach a TypeDB server.
+#[derive(Clone)]
+pub struct ConnectionOpts {
+    /// The server address; `None` defers to the `[typedb] endpoint` in `gecko.toml`.
+    pub address: Option<String>,
+    pub username: String,
+    pub password: String,
+    pub tls: TlsMode,
+}
+
+impl fmt::Debug for ConnectionOpts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionOpts")
+            .field("address", &self.address)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::config::ExtSel;
+
+    /// A runtime over `cfg` that connects to `address`.
+    pub(crate) fn runtime_at(address: &str, cfg: GeckoConfig) -> GeckoRuntime {
+        GeckoRuntime::new(
+            cfg,
+            ConnectionOpts {
+                address: Some(address.to_string()),
+                username: "admin".into(),
+                password: "password".into(),
+                tls: TlsMode::Disabled,
+            },
+        )
+    }
+
+    #[test]
+    fn lazy_extensions_not_built_at_new_and_cached_in_once_cell() {
+        let bad = GeckoConfig {
+            extensions: ExtSel {
+                enabled: vec!["no-such-extension".into()],
+            },
+            ..GeckoConfig::default()
+        };
+        // Construction assembles nothing, so a bad selection is no error yet.
+        let rt = runtime_at("127.0.0.1:1", bad);
+        let err = rt
+            .inner
+            .extensions()
+            .err()
+            .expect("an unknown extension is refused");
+        assert!(
+            matches!(err, RuntimeError::Config { field: Some(ref f), .. } if f == "extensions.enabled"),
+            "{err}"
+        );
+
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        assert!(rt.inner.extensions.get().is_none(), "nothing built at new");
+        let first = rt.inner.extensions().unwrap();
+        let again = rt.inner.extensions().unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let db = rt.database("d");
+        assert!(Arc::ptr_eq(&first, &db.inner.extensions().unwrap()));
+        assert_eq!(first[0].name(), "mem-gecko");
+    }
+
+    /// Regression test: the server operations and the read-only database
+    /// operations assemble no extension, so a bad `[extensions] enabled` never
+    /// fails them. Port 1 is unreachable, so each one fails on connect (or returns
+    /// before any network I/O) instead.
+    #[tokio::test]
+    async fn server_and_read_ops_never_assemble_extensions() {
+        let bad = || GeckoConfig {
+            extensions: ExtSel {
+                enabled: vec!["no-such".into()],
+            },
+            ..GeckoConfig::default()
+        };
+        fn assert_no_extension_error<T>(op: &str, result: Result<T, RuntimeError>) {
+            if let Err(RuntimeError::Config { field, message, .. }) = &result {
+                panic!("{op} assembled extensions: {field:?}: {message}");
+            }
+        }
+
+        let rt = runtime_at("127.0.0.1:1", bad());
+        assert_no_extension_error("databases", rt.databases().await);
+        assert_no_extension_error("drop_database", rt.drop_database("x").await);
+        let db = rt.database("x");
+        assert_no_extension_error("status", db.status().await);
+        assert_no_extension_error(
+            "query",
+            db.query("match $x isa entity;", crate::QueryOpts::default())
+                .await,
+        );
+        assert_no_extension_error(
+            "model_fetch",
+            rt.model_fetch(Some("BAAI/bge@<revision>"), None).await,
+        );
+        assert!(rt.inner.extensions.get().is_none());
+        assert!(rt.inner.resources.is_untouched(), "no run resource built");
+
+        let mut compose = bad();
+        compose.typedb.mode = crate::config::TypedbMode::Compose;
+        let rt = runtime_at("127.0.0.1:1", compose);
+        assert_no_extension_error("up", rt.up().await);
+        assert_no_extension_error("down", rt.down().await);
+        assert!(rt.inner.extensions.get().is_none());
+        assert!(rt.inner.resources.is_untouched(), "no run resource built");
+    }
+
+    /// A failed connect leaves no connection behind: each operation tries again and
+    /// reports its own failure.
+    #[tokio::test]
+    async fn a_failed_connect_is_retried_by_the_next_operation() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        for _ in 0..2 {
+            let err = rt.databases().await.unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+                "{err}"
+            );
+            assert!(!rt.is_connected());
+        }
+        let db = rt.database("d");
+        assert!(Arc::ptr_eq(&rt.inner.connection, &db.inner.connection));
+    }
+
+    #[test]
+    fn effective_address_prefers_the_connection_over_the_config() {
+        let rt = runtime_at("db.example:1729", GeckoConfig::default());
+        assert_eq!(rt.effective_address(), "db.example:1729");
+        let rt = GeckoRuntime::new(
+            GeckoConfig::default(),
+            ConnectionOpts {
+                address: None,
+                username: "admin".into(),
+                password: "password".into(),
+                tls: TlsMode::Disabled,
+            },
+        );
+        assert_eq!(rt.effective_address(), "localhost:1729");
+        assert_eq!(rt.database("x").name(), "x");
+    }
+
+    #[test]
+    fn connection_opts_debug_redacts_password() {
+        let opts = ConnectionOpts {
+            address: Some("localhost:1729".into()),
+            username: "admin".into(),
+            password: "hunter2-secret".into(),
+            tls: TlsMode::Disabled,
+        };
+        let shown = format!("{opts:?}");
+        assert!(!shown.contains("hunter2-secret"), "{shown}");
+        assert!(shown.contains("[REDACTED]"), "{shown}");
+        assert!(shown.contains("admin") && shown.contains("localhost:1729"));
+    }
+}

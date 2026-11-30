@@ -1,6 +1,6 @@
 [package]
 name = "gecko-bin"
-description = "GECKO CLI assembler: wires extensions into the core engine and provides the command-line interface"
+description = "GECKO command-line interface: renders the gecko-runtime operations as text or JSON"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,13 +15,13 @@ path = "src/main.rs"
 # optional domain extension a packager can slim out at build time
 # (`--no-default-features`), independent of the runtime `gecko.toml` selection.
 default = ["cyber", "real-embedder"]
-cyber = ["dep:cyber-gecko"]
+cyber = ["gecko-runtime/cyber", "dep:cyber-gecko"]
 # Forwards to gecko-semantic-index's `real-embedder`: compiles the candle-backed
 # CandleEmbedder into the binary. DEFAULT-ON (P4) so `cargo build`/`cargo run`/
 # release ship a working embedder. `--no-default-features` drops BOTH `cyber` and
 # `real-embedder` → the candle-free, stub-only fast build. The `gecko model fetch`
 # subcommand is compiled REGARDLESS of this feature.
-real-embedder = ["gecko-semantic-index/real-embedder"]
+real-embedder = ["gecko-runtime/real-embedder"]
 # Forwards to gecko-semantic-index's `integration-model` (implies `real-embedder`).
 # NON-default; the ONLY flag that compiles the Tier-3 real-model tests. Defined here
 # too so `cargo test --features integration-model` resolves at the workspace root
@@ -29,40 +29,28 @@ real-embedder = ["gecko-semantic-index/real-embedder"]
 integration-model = ["gecko-semantic-index/integration-model", "real-embedder"]
 
 [dependencies]
-gecko-engine = { path = "../core/gecko-engine" }
-gecko-extension-api = { path = "../core/gecko-extension-api" }
-mem-gecko = { path = "../core/mem-gecko" }               # substrate — not optional
-gecko-semantic-index = { path = "../core/gecko-semantic-index" }  # A5 accelerator (rip-out surface)
+gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate"] }
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
+indicatif = "0.18"
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = { workspace = true }
-sha2 = { workspace = true }
-anyhow = { workspace = true }
-chrono = { workspace = true }
-futures-util = "0.3.32"
-typedb-driver.workspace = true
-uuid = { workspace = true, features = ["v4"] }
-proptest.workspace = true
-
-# TypeDB orchestration (`orchestrator` module, plan P3): download + extract the
-# pinned server dist and manage it as a child process. Kept light — a blocking
-# HTTP client (matches gecko-semantic-index) + archive extraction + POSIX signals.
-ureq = "3"
-flate2 = "1"
-tar = "0.4"
-zip = { version = "9", default-features = false, features = ["deflate"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
+gecko-engine = { path = "../core/gecko-engine" }
+gecko-semantic-index = { path = "../core/gecko-semantic-index" }
+gecko-extension-api = { path = "../core/gecko-extension-api" }
+mem-gecko = { path = "../core/mem-gecko" }
 serde_yaml.workspace = true
 tempfile = "3.27.0"
 uuid = { workspace = true, features = ["v4"] }
 proptest.workspace = true
+toml = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+futures-util = "0.3.32"
+typedb-driver.workspace = true

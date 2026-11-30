@@ -37,6 +37,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
@@ -45,9 +46,9 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use gecko_extension_api::GraphWrite;
 
-use crate::db::graph_store::run_graph_writes;
+use crate::db::graph_store::run_writes;
 use crate::db::required::{defines_attribute, defines_relation, required_attributes};
-use crate::db::router::{DbError, TypeDbRouter};
+use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
 use crate::okf::types::{
@@ -57,7 +58,7 @@ use crate::okf::types::{
 use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 /// Results of a bundle sync operation.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncResult {
     pub concepts_inserted: usize,
     pub concepts_updated: usize,
@@ -218,6 +219,18 @@ pub fn plan_sync(concepts: &[OkfConcept], existing: &HashMap<String, Option<Stri
 /// same-count swap: a value replaced in place, or one instance deleted and an
 /// identical-shape one inserted.
 pub async fn sync_bundle(
+    db: &mut TypeDbRouter,
+    manifest: &OkfBundle,
+    extension_writes: &[GraphWrite],
+    belief_tier_root: &str,
+) -> Result<SyncResult, DbError> {
+    let synced = sync_in_one_transaction(db, manifest, extension_writes, belief_tier_root).await;
+    // A server lost inside the transaction is reported by a query, not the router.
+    synced.map_err(|e| db.observe(e))
+}
+
+/// [`sync_bundle`], leaving a lost server for it to report to the router.
+async fn sync_in_one_transaction(
     db: &mut TypeDbRouter,
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
@@ -400,9 +413,9 @@ pub async fn sync_bundle(
     let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
     // 9. Extension writes share the transaction, so they commit or roll back with it.
-    run_graph_writes(&tx, extension_writes)
+    run_writes(&tx, extension_writes)
         .await
-        .map_err(|e| DbError::Query(format!("extension write: {e}")))?;
+        .map_err(|e| e.into_db_error("extension write"))?;
     collect_unlinked_external_resources(&tx).await?;
 
     // 10. Refuse to commit any change to the belief tier. Returning drops the
@@ -415,7 +428,7 @@ pub async fn sync_bundle(
 
     tx.commit()
         .await
-        .map_err(|e| DbError::Transaction(e.to_string()))?;
+        .map_err(|e| classify(e, DbError::Transaction))?;
 
     let result = SyncResult {
         concepts_inserted: plan.to_insert.len(),
@@ -472,11 +485,11 @@ async fn run_rows(
     for row in rows {
         given
             .push_row(row)
-            .map_err(|e| DbError::Query(e.to_string()))?;
+            .map_err(|e| classify(e, DbError::Query))?;
     }
     tx.query_with_rows(query, given)
         .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
+        .map_err(|e| classify(e, DbError::Query))?;
     Ok(())
 }
 
@@ -582,7 +595,7 @@ async fn fetch_stored_concepts(
                        "bundle": $bn };"#,
         )
         .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
+        .map_err(|e| classify(e, DbError::Query))?;
     if !answer.is_document_stream() {
         return Err(DbError::Query(
             "stored-concept read did not return documents".to_string(),
@@ -592,7 +605,7 @@ async fn fetch_stored_concepts(
     let mut out: HashMap<String, StoredConcept> = HashMap::new();
     let mut stream = answer.into_documents();
     while let Some(item) = stream.next().await {
-        let doc = item.map_err(|e| DbError::Query(format!("stored-concept read: {e}")))?;
+        let doc = item.map_err(query_failed("stored-concept read"))?;
         let json = serde_json::to_value(doc.into_json())
             .map_err(|e| DbError::Query(format!("stored-concept document: {e}")))?;
         let id = json.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -654,7 +667,7 @@ async fn played_relations(
     for id in ids {
         given
             .push_row(vec![str_entry(id)])
-            .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+            .map_err(query_failed(&what))?;
     }
     let answer = tx
         .query_with_rows(
@@ -665,14 +678,14 @@ async fn played_relations(
             given,
         )
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut out = Vec::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         out.push((
             row_string(&row, "cid", what)?,
             row_string(&row, "rl", what)?,
@@ -689,14 +702,14 @@ async fn concept_subtypes(tx: &Transaction) -> Result<HashSet<String>, DbError> 
     let answer = tx
         .query("match $t sub concept; let $l = label($t); select $l;")
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut out = HashSet::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         out.insert(row_string(&row, "l", what)?);
     }
     Ok(out)
@@ -820,7 +833,7 @@ async fn concept_types(tx: &Transaction, ids: &[&str]) -> Result<HashMap<String,
     for id in ids {
         given
             .push_row(vec![str_entry(id)])
-            .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+            .map_err(query_failed(&what))?;
     }
     let answer = tx
         .query_with_rows(
@@ -831,14 +844,14 @@ async fn concept_types(tx: &Transaction, ids: &[&str]) -> Result<HashMap<String,
             given,
         )
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut out = HashMap::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         out.insert(
             row_string(&row, "cid", what)?,
             row_string(&row, "tl", what)?,
@@ -1602,7 +1615,7 @@ async fn create_citations(
 async fn collect_unlinked_external_resources(tx: &Transaction) -> Result<(), DbError> {
     tx.query("match $e isa external-resource; not { $r links ($e); }; delete $e;")
         .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
+        .map_err(|e| classify(e, DbError::Query))?;
     Ok(())
 }
 
@@ -1654,6 +1667,26 @@ fn signal_value(signals: &OkfSourceSignals, attr: &str) -> Option<GivenRowEntry>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_result_serde_roundtrip() {
+        let result = SyncResult {
+            concepts_inserted: 1,
+            concepts_updated: 2,
+            concepts_skipped: 3,
+            concepts_deleted: 4,
+            concepts_released: 5,
+            concepts_retired: 6,
+            links_attempted: 7,
+            citations_attempted: 8,
+            supersessions_attempted: 9,
+        };
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["concepts_retired"], 6);
+        assert_eq!(json["links_attempted"], 7);
+        let back: SyncResult = serde_json::from_value(json).unwrap();
+        assert_eq!(back, result.clone());
+    }
 
     fn concept(id: &str, hash: &str) -> OkfConcept {
         OkfConcept {

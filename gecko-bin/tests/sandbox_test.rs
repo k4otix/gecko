@@ -142,9 +142,9 @@ const y = 2;
         .await;
 
     assert!(
-        result.success,
+        result.success(),
         "Script execution failed: {:?}",
-        result.error
+        result.error()
     );
     assert_eq!(result.output, serde_json::json!({ "answer": 42 }));
     assert_eq!(result.engine, ScriptEngine::QuickJs);

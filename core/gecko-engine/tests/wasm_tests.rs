@@ -25,7 +25,7 @@ async fn test_wasm_simple_execution() {
         )
         .await;
 
-    assert!(result.success);
+    assert!(result.success());
     assert_eq!(
         result.output,
         serde_json::json!({"result": 42, "status": "success"})
@@ -61,7 +61,7 @@ async fn test_wasm_host_bindings() {
         )
         .await;
 
-    assert!(result.success);
+    assert!(result.success());
     assert_eq!(result.output, serde_json::json!({"result": "hello"}));
 }
 
@@ -90,8 +90,8 @@ async fn test_wasm_scope_denied() {
         )
         .await;
 
-    assert!(!result.success, "call without a granted scope must fail");
-    let err = result.error.unwrap_or_default();
+    assert!(!result.success(), "call without a granted scope must fail");
+    let err = result.error().unwrap_or_default();
     assert!(
         err.contains("not granted"),
         "error should explain the scope denial, got: {err}"
@@ -119,13 +119,10 @@ async fn test_wasm_epoch_timeout() {
         .await;
 
     assert!(
-        !result.success,
+        !result.success(),
         "Infinite loop should have timed out and failed"
     );
-    assert_eq!(
-        result.error.as_deref(),
-        Some("execution timed out after 50 ms")
-    );
+    assert_eq!(result.error(), Some("execution timed out after 50 ms"));
 }
 
 /// Evaluates `code` with the timeout `timeout_ms`, recording whether a granted host
@@ -158,8 +155,8 @@ async fn eval_with_timeout(code: &str, timeout_ms: Option<u64>) -> (ExecutionRes
 async fn a_zero_timeout_is_refused() {
     let (result, ran) =
         eval_with_timeout(r#"gecko.callExtension("t", "hit", {}); 1"#, Some(0)).await;
-    assert!(!result.success);
-    let err = result.error.expect("an error");
+    assert!(!result.success());
+    let err = result.error().expect("an error");
     assert!(err.contains("timeout") && err.contains("600000"), "{err}");
     assert!(!ran, "the guest must never run");
 }
@@ -171,8 +168,8 @@ async fn a_timeout_over_the_ceiling_is_refused() {
         Some(MAX_TIMEOUT_MS + 1),
     )
     .await;
-    assert!(!result.success);
-    let err = result.error.expect("an error");
+    assert!(!result.success());
+    let err = result.error().expect("an error");
     assert!(err.contains("timeout") && err.contains("600000"), "{err}");
     assert!(!ran, "the guest must never run");
 }
@@ -180,7 +177,7 @@ async fn a_timeout_over_the_ceiling_is_refused() {
 #[tokio::test]
 async fn the_ceiling_itself_is_accepted() {
     let (result, _) = eval_with_timeout("1 + 1", Some(MAX_TIMEOUT_MS)).await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(result.output, serde_json::json!(2));
 }
 
@@ -233,11 +230,8 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
             Some(cb),
         )
         .await;
-    (
-        result.success,
-        result.output,
-        result.error.unwrap_or_default(),
-    )
+    let error = result.error().unwrap_or_default().to_string();
+    (result.success(), result.output, error)
 }
 
 const MEM_SCOPES: [&str; 7] = [
@@ -716,7 +710,7 @@ async fn run_args_reach_the_guest() {
         Some(&sample_args()),
     )
     .await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(
         result.output,
         serde_json::json!({"id": "detections/x", "n": 3, "b": 1, "len": 2})
@@ -730,7 +724,7 @@ async fn absent_run_args_are_an_empty_object() {
         None,
     )
     .await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(result.output, serde_json::json!({"keys": 0, "x": true}));
 }
 
@@ -747,7 +741,7 @@ async fn run_args_are_deep_frozen_in_sloppy_mode() {
            extra: "extra" in gecko.args, same: typeof gecko.args })
     "#;
     let result = eval_with_args(code, Some(&sample_args())).await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(
         result.output,
         serde_json::json!({"n": 3, "b": 1, "len": 2, "extra": false, "same": "object"})
@@ -769,7 +763,7 @@ async fn run_args_are_deep_frozen_in_strict_mode() {
         ]
     "#;
     let result = eval_with_args(code, Some(&sample_args())).await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(
         result.output,
         serde_json::json!([true, true, true, true, true, true])
@@ -799,9 +793,9 @@ async fn oversized_run_args_are_refused() {
             Some(cb),
         )
         .await;
-    assert!(!result.success);
+    assert!(!result.success());
     assert_eq!(result.output, serde_json::Value::Null);
-    let err = result.error.expect("an error");
+    let err = result.error().expect("an error");
     assert!(
         err.contains("GECKO_ARGS") && err.contains("1048576"),
         "{err}"
@@ -819,7 +813,7 @@ async fn run_args_just_under_the_cap_reach_the_guest() {
         MAX_RUN_ARGS_LEN - 16
     );
     let result = eval_with_args("gecko.args.s.length", Some(&args)).await;
-    assert!(result.success, "{:?}", result.error);
+    assert!(result.success(), "{:?}", result.error());
     assert_eq!(result.output, serde_json::json!(len));
 }
 
@@ -840,9 +834,9 @@ async fn a_guest_failure_without_a_message_is_reported() {
         )
         .await;
 
-    assert!(!result.success);
+    assert!(!result.success());
     assert_eq!(
-        result.error.as_deref(),
+        result.error(),
         Some("guest reported failure without an error message")
     );
 }
@@ -864,9 +858,9 @@ async fn output_over_the_cap_names_the_cap() {
         )
         .await;
 
-    assert!(!result.success);
+    assert!(!result.success());
     assert_eq!(
-        result.error.as_deref(),
+        result.error(),
         Some("guest output exceeded the 10 MiB limit")
     );
 }

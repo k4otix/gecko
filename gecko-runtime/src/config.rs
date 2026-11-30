@@ -10,16 +10,18 @@
 //! enabled = ["cyber"]   # mem is substrate — always-on, regardless of this list
 //! ```
 
+use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context, Result};
 use gecko_extension_api::GeckoExtension;
 use gecko_semantic_index::fetch::PINNED_MODEL_REVISION;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::error::RuntimeError;
+
 /// Parsed `gecko.toml`.
-#[derive(Debug, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GeckoConfig {
     #[serde(default)]
     pub extensions: ExtSel,
@@ -30,6 +32,9 @@ pub struct GeckoConfig {
     /// The `[typedb]` table. Absent ⇒ the default endpoint in orchestrated mode.
     #[serde(default)]
     pub typedb: TypedbConfig,
+    /// The `[identity]` table. Absent ⇒ the `system` actor.
+    #[serde(default)]
+    pub identity: IdentityConfig,
     /// Optional override for the GECKO cache root — where all RUNTIME assets
     /// (the ~1.3GB model, the HNSW index, and a downloaded TypeDB) live.
     /// This is a runtime asset location OUTSIDE the build tree; see
@@ -39,12 +44,87 @@ pub struct GeckoConfig {
     pub cache_dir: Option<String>,
 }
 
+/// The `[identity]` table: who the runtime acts as.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct IdentityConfig {
+    /// The actor stamped on every belief the runtime writes. Default `"system"`.
+    #[serde(default)]
+    pub actor: ActorName,
+}
+
+/// Why a string is not a valid [`ActorName`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActorNameError {
+    /// The name is empty or only whitespace.
+    #[error("actor name must not be empty")]
+    Empty,
+    /// The name has a control character.
+    #[error("actor name must not contain control characters")]
+    ControlCharacter,
+    /// The name is longer than [`ActorName::MAX_CHARS`] characters.
+    #[error("actor name is {len} characters; it must be at most {max}", max = ActorName::MAX_CHARS)]
+    TooLong { len: usize },
+}
+
+/// A validated actor name: trimmed, non-empty, free of control characters and at
+/// most [`ActorName::MAX_CHARS`] characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ActorName(String);
+
+impl ActorName {
+    /// The longest name accepted, in characters.
+    pub const MAX_CHARS: usize = 128;
+
+    /// The validated name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for ActorName {
+    fn default() -> Self {
+        ActorName("system".to_string())
+    }
+}
+
+impl AsRef<str> for ActorName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ActorName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for ActorName {
+    type Error = ActorNameError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(ActorNameError::Empty);
+        }
+        if name.chars().any(char::is_control) {
+            return Err(ActorNameError::ControlCharacter);
+        }
+        let len = name.chars().count();
+        if len > Self::MAX_CHARS {
+            return Err(ActorNameError::TooLong { len });
+        }
+        Ok(ActorName(name.to_string()))
+    }
+}
+
 /// The `[semantic_index]` table: the in-process HNSW retrieval accelerator.
 ///
 /// The accelerator is a **pure, rebuildable bolt-on** (invariant 8). When
 /// `enabled = false` the writer runs with no index at all — recall falls back to
 /// the non-vector path and no drag is added.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SemanticIndexConfig {
     /// Whether the semantic index is active. Default `false` (substrate-only).
     #[serde(default)]
@@ -181,7 +261,7 @@ impl SemanticIndexConfig {
 }
 
 /// The `[extensions]` table: the operator's runtime selection.
-#[derive(Debug, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ExtSel {
     /// Short names of extensions to activate (e.g. `"cyber"`). The `mem`
     /// substrate is always-on and need not be listed; unknown names error.
@@ -195,13 +275,9 @@ impl GeckoConfig {
     /// A missing file is not an error: it yields the default (substrate-only)
     /// configuration, so a bare checkout runs `mem` alone. Ship a `gecko.toml`
     /// to activate domain extensions.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self, RuntimeError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let cfg: GeckoConfig = toml::from_str(&text)
-                    .with_context(|| format!("Failed to parse {}", path.display()))?;
-                Ok(cfg)
-            }
+            Ok(text) => Self::parse(&text, path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 warn!(
                     path = %path.display(),
@@ -209,8 +285,44 @@ impl GeckoConfig {
                 );
                 Ok(GeckoConfig::default())
             }
-            Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
+            Err(e) => Err(RuntimeError::io(
+                &format!("Failed to read {}", path.display()),
+                e,
+            )),
         }
+    }
+
+    /// Parses the text of the `gecko.toml` at `path`. A failure names
+    /// `identity.actor` when that key is present and is not a valid actor name,
+    /// even if another key is also at fault; any other failure names no field.
+    fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
+        let parse_err = match toml::from_str::<GeckoConfig>(text) {
+            Ok(cfg) => return Ok(cfg),
+            Err(e) => e,
+        };
+        let context = format!("Failed to parse {}", path.display());
+        let actor = toml::from_str::<toml::Table>(text)
+            .ok()
+            .and_then(|doc| doc.get("identity")?.get("actor").cloned());
+        Err(match actor {
+            Some(toml::Value::String(raw)) => match ActorName::try_from(raw) {
+                Err(actor_err) => RuntimeError::config(
+                    Some("identity.actor"),
+                    &format!("{context}: invalid `identity.actor`"),
+                    actor_err,
+                ),
+                Ok(_) => RuntimeError::config(None, &context, parse_err),
+            },
+            // The parse error may be about another key, so it is not attached here.
+            Some(other) => RuntimeError::config_message(
+                Some("identity.actor"),
+                format!(
+                    "{context}: `identity.actor` must be a string, not {}",
+                    other.type_str()
+                ),
+            ),
+            None => RuntimeError::config(None, &context, parse_err),
+        })
     }
 }
 
@@ -221,12 +333,8 @@ impl GeckoConfig {
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
-pub use paths::{cache_dir, index_dir, index_file};
-// `model_path` is consumed by doctor.rs + `gecko model fetch`, both behind
-// `real-embedder`; under `--no-default-features` it has no caller, matching the
-// `allow(dead_code)` on the underlying fn.
-#[cfg_attr(not(feature = "real-embedder"), allow(unused_imports))]
-pub use paths::model_path;
+pub use paths::{cache_dir, index_dir, index_file, model_path};
+pub(crate) use paths::{model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
 /// struct defaults above so it round-trips through [`GeckoConfig::load`].
@@ -277,6 +385,12 @@ endpoint = "localhost:1729"
 #   external:    point `endpoint` at a TypeDB you run yourself; gecko connects but
 #                never manages a process.
 mode = "orchestrated"
+
+# Who the runtime acts as. The actor is stamped on every belief it writes, and a
+# belief with `private` visibility is `visible-to` that actor alone, so changing the
+# actor hides the previous actor's private beliefs from later runs.
+# [identity]
+# actor = "system"
 "#
 }
 
@@ -291,7 +405,9 @@ mode = "orchestrated"
 /// not-compiled extension is a hard error, so the `#[cfg]` arms below and the
 /// operator's config can never silently disagree.
 #[allow(clippy::vec_init_then_push)]
-pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>>> {
+pub(crate) fn build_extensions(
+    cfg: &GeckoConfig,
+) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
     // Initialize-then-push (not `vec![..]`): the later domain-extension pushes are
     // `#[cfg]`-gated, so under `--no-default-features` (no `cyber`) nothing else
     // pushes — folding mem into `vec![..]` would then leave `mut` unused. Keeping
@@ -303,7 +419,14 @@ pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>
     extensions.push(mem_gecko::extension());
     info!(extension = "mem-gecko", "Registered substrate (forced-on)");
 
+    let mut seen = std::collections::HashSet::new();
     for name in &cfg.extensions.enabled {
+        if !seen.insert(name.as_str()) {
+            return Err(RuntimeError::config_message(
+                Some("extensions.enabled"),
+                format!("extension '{name}' is listed more than once"),
+            ));
+        }
         match name.as_str() {
             // Already forced-on; listing it explicitly is a harmless no-op.
             "mem" => {}
@@ -314,13 +437,21 @@ pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>
                 info!(extension = "cyber-gecko", "Registered from gecko.toml");
             }
             #[cfg(not(feature = "cyber"))]
-            "cyber" => anyhow::bail!(
-                "extension 'cyber' is enabled in gecko.toml but was not compiled \
-                 into this binary (this is a --no-default-features build); rebuild \
-                 with the 'cyber' feature or remove it from gecko.toml"
-            ),
+            "cyber" => {
+                return Err(RuntimeError::config_message(
+                    Some("extensions.enabled"),
+                    "extension 'cyber' is enabled in gecko.toml but was not compiled \
+                     into this binary (this is a --no-default-features build); rebuild \
+                     with the 'cyber' feature or remove it from gecko.toml",
+                ));
+            }
 
-            other => anyhow::bail!("unknown or not-compiled extension: {other}"),
+            other => {
+                return Err(RuntimeError::config_message(
+                    Some("extensions.enabled"),
+                    format!("unknown or not-compiled extension: {other}"),
+                ));
+            }
         }
     }
 
@@ -330,13 +461,12 @@ pub fn build_extensions(cfg: &GeckoConfig) -> Result<Vec<Box<dyn GeckoExtension>
 /// Builds the belief-edge registry from the core schema and every extension, refusing
 /// any extension schema or migration that modifies what core or mem introduces. Run
 /// before any extension schema reaches the database.
-pub fn check_extension_schemas(
+pub(crate) fn check_extension_schemas(
     core_schema: &str,
     extensions: &[Box<dyn GeckoExtension>],
-) -> Result<mem_gecko::BeliefEdgeRegistry> {
+) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {
     mem_gecko::BeliefEdgeRegistry::from_extensions(core_schema, extensions)
-        .map_err(anyhow::Error::new)
-        .context("extension schema check")
+        .map_err(|e| RuntimeError::schema("extension schema check", e))
 }
 
 /// An extension whose migration undefines the `belief` type, for registry-refusal tests.
@@ -383,7 +513,9 @@ mod tests {
     fn check_refuses_an_extension_that_undefines_a_mem_type() {
         let exts: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension(), Box::new(BadExt)];
         let err = check_extension_schemas(CORE_SCHEMA, &exts).unwrap_err();
-        match err.downcast_ref::<mem_gecko::RegistryError>() {
+        assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
+        let source = std::error::Error::source(&err).expect("the registry error is the source");
+        match source.downcast_ref::<mem_gecko::RegistryError>() {
             Some(mem_gecko::RegistryError::ModifiesBase {
                 extension,
                 mode: "undefine",
@@ -394,6 +526,160 @@ mod tests {
             }
             other => panic!("expected ModifiesBase, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn actor_name_validation() {
+        assert_eq!(ActorName::default().as_str(), "system");
+        for ok in ["human:eddie", "agent:ci"] {
+            assert_eq!(ActorName::try_from(ok.to_string()).unwrap().as_str(), ok);
+        }
+        assert_eq!(
+            ActorName::try_from(" human:eddie ".to_string())
+                .unwrap()
+                .as_str(),
+            "human:eddie"
+        );
+        assert_eq!(
+            ActorName::try_from(String::new()),
+            Err(ActorNameError::Empty)
+        );
+        assert_eq!(
+            ActorName::try_from("   ".to_string()),
+            Err(ActorNameError::Empty)
+        );
+        assert_eq!(
+            ActorName::try_from("bad\nactor".to_string()),
+            Err(ActorNameError::ControlCharacter)
+        );
+        assert_eq!(
+            ActorName::try_from("bad\x00actor".to_string()),
+            Err(ActorNameError::ControlCharacter)
+        );
+        assert_eq!(
+            ActorName::try_from("a".repeat(129)),
+            Err(ActorNameError::TooLong { len: 129 })
+        );
+        assert!(ActorName::try_from("a".repeat(128)).is_ok());
+        assert_eq!(ActorName::default().to_string(), "system");
+        assert_eq!(ActorName::default().as_ref(), "system");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(&path, "[identity]\nactor = \"   \"\n").unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field.as_deref(), Some("identity.actor"));
+                assert!(message.contains("identity.actor"), "{message}");
+            }
+            other => panic!("expected a Config error on identity.actor, got {other:?}"),
+        }
+
+        std::fs::write(&path, "[identity]\nactor = \" human:eddie \"\n").unwrap();
+        let cfg = GeckoConfig::load(&path).unwrap();
+        assert_eq!(cfg.identity.actor.as_str(), "human:eddie");
+    }
+
+    #[test]
+    fn a_non_string_actor_names_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(&path, "[identity]\nactor = 123\n").unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field.as_deref(), Some("identity.actor"));
+                assert!(
+                    message.contains("must be a string, not integer"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a Config error on identity.actor, got {other:?}"),
+        }
+    }
+
+    /// Whichever key the parser reports first, the actor's error is about the
+    /// actor only.
+    #[test]
+    fn a_non_string_actor_error_does_not_carry_another_keys_parse_error() {
+        use std::error::Error;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[typedb]\nmode = \"nonsense\"\n[identity]\nactor = 123\n",
+        )
+        .unwrap();
+        let err = GeckoConfig::load(&path).unwrap_err();
+        match &err {
+            RuntimeError::Config { field, message, .. } => {
+                assert_eq!(field.as_deref(), Some("identity.actor"));
+                assert!(
+                    message.ends_with("must be a string, not integer"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a Config error on identity.actor, got {other:?}"),
+        }
+        assert!(err.source().is_none(), "{:?}", err.source());
+        assert!(!err.to_string().contains("nonsense"), "{err}");
+    }
+
+    #[test]
+    fn an_unrelated_parse_error_names_no_field_beside_a_valid_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[identity]\nactor = \"human:eddie\"\n[typedb]\nmode = \"nonsense\"\n",
+        )
+        .unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field, None);
+                assert!(message.contains("mode"), "{message}");
+            }
+            other => panic!("expected a Config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_duplicate_extension_name_is_a_config_error() {
+        let cases: &[[&str; 2]] = &[
+            ["mem", "mem"],
+            #[cfg(feature = "cyber")]
+            ["cyber", "cyber"],
+        ];
+        for names in cases {
+            let cfg = GeckoConfig {
+                extensions: ExtSel {
+                    enabled: names.iter().map(|n| n.to_string()).collect(),
+                },
+                ..GeckoConfig::default()
+            };
+            match build_extensions(&cfg) {
+                Err(RuntimeError::Config { field, message, .. }) => {
+                    assert_eq!(field.as_deref(), Some("extensions.enabled"));
+                    assert!(message.contains(names[0]), "{message}");
+                    assert!(message.contains("more than once"), "{message}");
+                }
+                other => panic!("expected a Config error, got {:?}", other.err()),
+            }
+        }
+    }
+
+    #[test]
+    fn load_reports_unparseable_and_unreadable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(&path, "[extensions\n").unwrap();
+        match GeckoConfig::load(&path) {
+            Err(RuntimeError::Config { field: None, .. }) => {}
+            other => panic!("expected an unscoped Config error, got {other:?}"),
+        }
+        let err = GeckoConfig::load(&path.join("nested")).unwrap_err();
+        assert!(matches!(err, RuntimeError::Io { .. }), "{err}");
+        assert!(err.to_string().starts_with("Failed to read "), "{err}");
+        assert!(GeckoConfig::load(&dir.path().join("absent.toml")).is_ok());
     }
 
     #[test]

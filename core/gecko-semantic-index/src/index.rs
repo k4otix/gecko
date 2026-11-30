@@ -125,6 +125,8 @@ pub struct HnswIndex {
     /// [`reset`](SemanticIndex::reset)) since a freshly built `Hnsw` starts with
     /// searching mode unset again.
     searching_mode_set: AtomicBool,
+    /// Set by [`detach`](Self::detach); a detached index never writes its file.
+    detached: AtomicBool,
 }
 
 impl HnswIndex {
@@ -159,13 +161,29 @@ impl HnswIndex {
             model_id: model_id.to_string(),
             path,
             searching_mode_set: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
         })
+    }
+
+    /// Stops this handle from writing its file: every later change stays in memory
+    /// only. A persist already under way finishes before this returns, so once it
+    /// does, removing the file removes it for good. For a handle whose file another
+    /// handle owns or that is being deleted, such as an index evicted while runs
+    /// still hold it.
+    pub fn detach(&self) {
+        let _quiesced = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        self.detached.store(true, Ordering::Release);
     }
 
     /// Serializes the current live state to the configured path (atomic rename via a
     /// sibling temp file). A persist failure surfaces as [`EpistemicError::Index`]; the
     /// in-memory index stays correct, and the next startup reconciliation rewrites it.
+    /// A [detached](Self::detach) index writes nothing. Every caller holds the
+    /// write lock, which orders this check after a `detach`.
     fn persist(&self, inner: &Inner) -> Result<()> {
+        if self.detached.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut entries: Vec<SnapEntry> = inner
             .entries
             .values()
@@ -716,6 +734,40 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0, "no temp file is left behind");
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A detached handle keeps serving from memory but never writes its file
+    /// again, so a removed index file stays removed.
+    #[test]
+    fn a_detached_index_never_persists() {
+        let path = tmp_path("detached");
+        let idx = HnswIndex::open(&path, "m@4", 4).unwrap();
+        idx.upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        assert!(path.exists());
+        idx.detach();
+        std::fs::remove_file(&path).unwrap();
+
+        idx.upsert(cid(1), &v_i(1), meta("u", Visibility::Private))
+            .unwrap();
+        idx.upsert_many(vec![(cid(2), v_i(2), meta("u", Visibility::Private))])
+            .unwrap();
+        idx.remove(cid(0)).unwrap();
+        idx.remove_many(vec![cid(1)]).unwrap();
+        idx.reset();
+        idx.upsert(cid(3), &v_i(3), meta("u", Visibility::Private))
+            .unwrap();
+        assert!(!path.exists(), "a detached index wrote its file");
+        assert_eq!(idx.ids(), Some(HashSet::from([cid(3)])));
+        let dir = path.parent().unwrap();
+        let stem = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(&stem) && n.ends_with(".tmp")
+            }),
+            "a detached index wrote a temp file"
+        );
     }
 
     #[test]

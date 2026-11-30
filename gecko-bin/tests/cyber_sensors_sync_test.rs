@@ -115,7 +115,8 @@ async fn refuses_a_database_without_attack() {
     let file = parse(WITHOUT_COMPONENT).expect("parses");
     let err = check_against_graph(&graph(&test_db), &file)
         .await
-        .expect_err("no ATT&CK in the database");
+        .expect_err("no ATT&CK in the database")
+        .to_string();
     assert!(
         err.contains("sync the ATT&CK bundle into this database first"),
         "{err}"
@@ -136,7 +137,8 @@ async fn refuses_a_database_without_a_schema() {
     let graph = graph(&test_db);
     let err = check_attack(&graph)
         .await
-        .expect_err("no ATT&CK in the database");
+        .expect_err("no ATT&CK in the database")
+        .to_string();
     assert!(
         err.contains("sync the ATT&CK bundle into this database first"),
         "{err}"
@@ -144,7 +146,8 @@ async fn refuses_a_database_without_a_schema() {
     let file = parse(WITHOUT_COMPONENT).expect("parses");
     let err = check_against_graph(&graph, &file)
         .await
-        .expect_err("no ATT&CK in the database");
+        .expect_err("no ATT&CK in the database")
+        .to_string();
     assert!(
         err.contains("sync the ATT&CK bundle into this database first"),
         "{err}"
@@ -181,7 +184,8 @@ async fn refuses_every_unmatched_or_ambiguous_component_at_once() {
     let graph = graph(&test_db);
     let err = check_against_graph(&graph, &file)
         .await
-        .expect_err("two components do not resolve");
+        .expect_err("two components do not resolve")
+        .to_string();
     assert!(err.contains("No Such Component"), "{err}");
     assert!(err.contains(attack::COMMAND_EXECUTION), "{err}");
     assert!(!err.contains(attack::PROCESS_CREATION), "{err}");
@@ -204,7 +208,8 @@ async fn refuses_a_platform_in_the_wrong_case() {
     let graph = graph(&test_db);
     let err = check_against_graph(&graph, &file)
         .await
-        .expect_err("two platforms are in the wrong case");
+        .expect_err("two platforms are in the wrong case")
+        .to_string();
     for needle in [
         "platform 'windows' should be spelled 'Windows'",
         "sensor 'edr': platform 'MACOS' should be spelled 'macOS'",
@@ -233,7 +238,8 @@ async fn refuses_a_bundle_name_that_holds_other_records() {
 
     let err = check_bundle_name(&graph, "stix-sync")
         .await
-        .expect_err("stix-sync holds the ATT&CK import");
+        .expect_err("stix-sync holds the ATT&CK import")
+        .to_string();
     assert!(err.contains("'stix-sync'"), "{err}");
     assert!(err.contains("not sensors"), "{err}");
 

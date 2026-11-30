@@ -1,4 +1,4 @@
-//! Runtime-asset path resolution — extracted from `config.rs`.
+//! Runtime-asset path resolution for the `config` module.
 //!
 //! GECKO ships three artifacts with three lifecycles: the `gecko` binary (build
 //! tree), the TypeDB server (its own process), and the ~1.3GB embedding model (a
@@ -12,7 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use gecko_semantic_index::fetch;
+
+use crate::error::RuntimeError;
 
 use super::{GeckoConfig, SemanticIndexConfig};
 
@@ -35,7 +37,7 @@ fn resolve_cache_dir(
     cfg_cache: Option<&str>,
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
-) -> Result<PathBuf> {
+) -> Result<PathBuf, RuntimeError> {
     if let Some(v) = non_empty(env_override) {
         return Ok(PathBuf::from(v));
     }
@@ -48,10 +50,11 @@ fn resolve_cache_dir(
     if let Some(v) = non_empty(home) {
         return Ok(PathBuf::from(v).join(".cache").join("gecko"));
     }
-    anyhow::bail!(
+    Err(RuntimeError::config_message(
+        Some("cache_dir"),
         "cannot resolve GECKO cache dir: set GECKO_CACHE_DIR, or `cache_dir` in \
-         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set"
-    )
+         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set",
+    ))
 }
 
 /// Resolves the GECKO cache root and ensures it exists and is writable.
@@ -59,15 +62,15 @@ fn resolve_cache_dir(
 /// Precedence: `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` >
 /// `XDG_CACHE_HOME/gecko` > `~/.cache/gecko`. All runtime assets (models, index,
 /// and a downloaded TypeDB) live under the returned directory.
-pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf> {
+pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let dir = cache_root(cfg)?;
     std::fs::create_dir_all(&dir)
-        .with_context(|| format!("cache dir not creatable: {}", dir.display()))?;
+        .map_err(|e| RuntimeError::io(&format!("cache dir not creatable: {}", dir.display()), e))?;
     Ok(dir)
 }
 
 /// Resolves the cache root by the [`cache_dir`] precedence without creating it.
-fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf> {
+fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let env_override = std::env::var("GECKO_CACHE_DIR").ok();
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -79,28 +82,63 @@ fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf> {
     )
 }
 
-/// Derives the model directory under a resolved cache root, honoring an explicit
-/// `model_path` override. Pure (no I/O); [`model_path`] wraps it with cache-root
-/// resolution.
-#[cfg_attr(not(test), allow(dead_code))] // consumed by model fetch/load + doctor
-fn derive_model_path(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
-    if let Some(explicit) = non_empty(sic.model_path.as_deref()) {
-        return PathBuf::from(explicit);
+/// Checks that `model_id` is `<model>@<revision>` and safe to use both as a
+/// directory strictly below the models directory and as segments of a download
+/// URL. The model is one or more `/`-separated names and the revision is one
+/// name; a name is non-empty, is not `.` or `..`, and holds no `\`, `:` or
+/// control character. The text is checked as written, not through
+/// [`Path::components`], which drops a `.` segment and a doubled `/`.
+pub(crate) fn validate_model_id(model_id: &str) -> Result<(), String> {
+    let (model, revision) = fetch::parse_model_id(model_id).map_err(|e| format!("{e:#}"))?;
+    let refuse = |why: &str| Err(format!("model_id '{}' {why}", model_id.escape_debug()));
+    if model_id
+        .chars()
+        .any(|c| c == '\\' || c == ':' || c.is_control())
+    {
+        return refuse("may not contain '\\', ':' or a control character");
     }
-    cache_root.join("models").join(&sic.model_id)
+    let plain = |name: &str| !matches!(name, "" | "." | "..");
+    if !model.split('/').all(plain) {
+        return refuse(
+            "must name a directory under the cache root: its model may not be absolute or \
+             contain an empty, '.' or '..' segment",
+        );
+    }
+    if revision.contains('/') || !plain(revision) {
+        return refuse("must have a revision that is one name: not '.', '..' or a path");
+    }
+    Ok(())
+}
+
+/// The error for a `model_id` that [`validate_model_id`] refuses.
+fn invalid_model_id(message: String) -> RuntimeError {
+    RuntimeError::config_message(Some("semantic_index.model_id"), message)
+}
+
+/// Resolves the directory `model_id` is staged in, content-addressed as
+/// `cache_root/models/<model_id>/`. Pure (no I/O); refuses an id
+/// [`validate_model_id`] refuses.
+fn derive_model_path(cache_root: &Path, model_id: &str) -> Result<PathBuf, RuntimeError> {
+    validate_model_id(model_id).map_err(invalid_model_id)?;
+    Ok(cache_root.join("models").join(model_id))
+}
+
+/// Resolves the directory `model_id` is staged in for `cfg`: `[semantic_index]
+/// model_path` when set, else the directory derived under the cache root. Creates
+/// nothing.
+pub(crate) fn model_dir_for(cfg: &GeckoConfig, model_id: &str) -> Result<PathBuf, RuntimeError> {
+    if let Some(explicit) = non_empty(cfg.semantic_index.model_path.as_deref()) {
+        return Ok(PathBuf::from(explicit));
+    }
+    derive_model_path(&cache_root(cfg)?, model_id)
 }
 
 /// Resolves the embedding model directory. Content-addressed as
 /// `cache_dir/models/<model_id>/` unless `[semantic_index] model_path` is set,
 /// which overrides (air-gapped / pre-provisioned dirs). Load-bearing rule #1:
-/// this path is always OUTSIDE the build tree.
-#[cfg_attr(not(test), allow(dead_code))] // consumed by model fetch/load + doctor
-pub fn model_path(cfg: &GeckoConfig) -> Result<PathBuf> {
-    // The explicit override needs no cache root.
-    if let Some(explicit) = non_empty(cfg.semantic_index.model_path.as_deref()) {
-        return Ok(PathBuf::from(explicit));
-    }
-    Ok(derive_model_path(&cache_dir(cfg)?, &cfg.semantic_index))
+/// this path is always OUTSIDE the build tree. Creates nothing.
+pub fn model_path(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
+    model_dir_for(cfg, &cfg.semantic_index.model_id)
 }
 
 /// Derives the index directory under a resolved cache root: an explicit
@@ -115,31 +153,35 @@ fn derive_index_dir(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
 /// Resolves the directory that holds one index file per database, creating
 /// nothing. Refuses a config that still sets `[semantic_index] path`, and a `dir`
 /// that exists but is not a directory.
-pub fn index_dir(cfg: &GeckoConfig) -> Result<PathBuf> {
+pub fn index_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let sic = &cfg.semantic_index;
     if sic.path.is_some() {
-        anyhow::bail!(
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.path"),
             "`[semantic_index] path` is no longer read: the index is one file per database. \
              Set `[semantic_index] dir` to a directory instead, or remove `path` to use the \
-             cache directory."
-        );
+             cache directory.",
+        ));
     }
     let dir = match non_empty(sic.dir.as_deref()) {
         Some(explicit) => PathBuf::from(explicit),
         None => derive_index_dir(&cache_root(cfg)?, sic),
     };
     if dir.exists() && !dir.is_dir() {
-        anyhow::bail!(
-            "`[semantic_index] dir` is {}, which is not a directory; point `dir` at a directory",
-            dir.display()
-        );
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.dir"),
+            format!(
+                "`[semantic_index] dir` is {}, which is not a directory; point `dir` at a directory",
+                dir.display()
+            ),
+        ));
     }
     Ok(dir)
 }
 
 /// Resolves `database`'s index file, `<index dir>/<encoded name>.hnsw`, creating
 /// nothing.
-pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf> {
+pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeError> {
     Ok(index_dir(cfg)?.join(format!("{}.hnsw", encode_database_name(database)?)))
 }
 
@@ -152,9 +194,12 @@ const MAX_INDEX_STEM: usize = 200;
 /// escapes the index directory. A stem over [`MAX_INDEX_STEM`] bytes keeps its first
 /// part and ends in `~` plus a SHA-256 prefix of the full name (`~` never appears in
 /// an uncut stem). An empty name is refused.
-fn encode_database_name(name: &str) -> Result<String> {
+fn encode_database_name(name: &str) -> Result<String, RuntimeError> {
     if name.is_empty() {
-        anyhow::bail!("cannot name an index file for an empty database name");
+        return Err(RuntimeError::InvalidInput {
+            field: "database".to_string(),
+            message: "cannot name an index file for an empty database name".to_string(),
+        });
     }
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
@@ -234,14 +279,70 @@ mod tests {
 
     #[test]
     fn model_path_derives_from_cache_and_model_id() {
-        let sic = SemanticIndexConfig {
-            model_id: "bge-large-en-v1.5@abc123".to_string(),
-            ..Default::default()
-        };
         assert_eq!(
-            derive_model_path(Path::new("/cache/gecko"), &sic),
+            derive_model_path(Path::new("/cache/gecko"), "bge-large-en-v1.5@abc123").unwrap(),
             PathBuf::from("/cache/gecko/models/bge-large-en-v1.5@abc123")
         );
+        assert_eq!(
+            derive_model_path(Path::new("/cache/gecko"), "BAAI/bge-large-en-v1.5@abc123").unwrap(),
+            PathBuf::from("/cache/gecko/models/BAAI/bge-large-en-v1.5@abc123")
+        );
+    }
+
+    #[test]
+    fn model_ids_that_escape_the_models_dir_or_lack_a_revision_are_refused() {
+        for bad in [
+            "/tmp/evil@rev",
+            "../../../etc@rev",
+            "a/../../b@rev",
+            "./a@rev",
+            "no-revision",
+            "@rev",
+            "model@",
+            // A revision is one name: it is a URL segment and a directory name.
+            "BAAI/bge@..",
+            "BAAI/bge@.",
+            "BAAI/bge@rev/sub",
+            "BAAI/bge@rev/.",
+            "BAAI/@rev",
+            // Segments `Path::components` would drop.
+            "a/./b@rev",
+            "a//b@rev",
+            "a/b/@rev",
+            // Separators and bytes of other platforms and layers.
+            "..\\..\\evil@rev",
+            "a\\b@rev",
+            "C:evil@rev",
+            "a\0b@rev",
+            "a\nb@rev",
+        ] {
+            assert!(validate_model_id(bad).is_err(), "{bad} must be refused");
+            let err = derive_model_path(Path::new("/cache/gecko"), bad).unwrap_err();
+            assert!(
+                matches!(&err, RuntimeError::Config { field: Some(f), .. } if f == "semantic_index.model_id"),
+                "{bad}: {err:?}"
+            );
+        }
+        validate_model_id("BAAI/bge-large-en-v1.5@d4aa6901").unwrap();
+        validate_model_id("bge-large-en-v1.5@<revision>").unwrap();
+        validate_model_id(&super::super::default_model_id()).unwrap();
+    }
+
+    #[test]
+    fn resolving_the_model_path_creates_nothing() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let prev = std::env::var("GECKO_CACHE_DIR").ok();
+        // SAFETY: serialized by ENV_LOCK; restored below.
+        unsafe { std::env::set_var("GECKO_CACHE_DIR", &cache) };
+        let resolved = model_path(&GeckoConfig::default());
+        match prev {
+            Some(v) => unsafe { std::env::set_var("GECKO_CACHE_DIR", v) },
+            None => unsafe { std::env::remove_var("GECKO_CACHE_DIR") },
+        }
+        assert!(resolved.unwrap().starts_with(cache.join("models")));
+        assert!(!cache.exists(), "resolving creates nothing");
     }
 
     #[test]
@@ -251,11 +352,7 @@ mod tests {
             model_path: Some("/opt/preprovisioned/model".to_string()),
             ..Default::default()
         };
-        assert_eq!(
-            derive_model_path(Path::new("/cache/gecko"), &sic),
-            PathBuf::from("/opt/preprovisioned/model")
-        );
-        // The public resolver also honors the override without touching the cache root.
+        // The resolver honors the override without touching the cache root.
         let cfg = GeckoConfig {
             semantic_index: sic,
             ..Default::default()
@@ -397,7 +494,7 @@ mod tests {
             "cache root must be outside the repo"
         );
         let sic = SemanticIndexConfig::default();
-        let model = derive_model_path(&cache_root, &sic);
+        let model = derive_model_path(&cache_root, &sic.model_id).unwrap();
         let index = derive_index_dir(&cache_root, &sic);
         for p in [&model, &index] {
             assert!(

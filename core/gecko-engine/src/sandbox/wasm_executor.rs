@@ -25,9 +25,7 @@ use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, Store
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
-use crate::okf::types::ScriptEngine;
-
-use super::engine::{ExecutionResult, ExtensionCallback, HostImports};
+use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 
 // Embed the pre-compiled QuickJS (Boa) JavaScript WebAssembly binary.
 const QUICKJS_WASM: &[u8] = include_bytes!("quickjs.wasm");
@@ -136,22 +134,27 @@ const MAX_OUTPUT_LEN: usize = 10 * 1024 * 1024;
 /// The longest piece of non-JSON guest output an error quotes.
 const MAX_QUOTED_OUTPUT_LEN: usize = 1024;
 
-/// What a run's stdout says: the output, and the failure when there is one.
+/// What a run's stdout says: the output, and the failure's kind and message when
+/// there is one.
 #[derive(Debug, PartialEq)]
 struct GuestOutput {
     output: serde_json::Value,
-    error: Option<String>,
+    failure: Option<(FailureKind, String)>,
 }
 
-/// Reads the one JSON line the guest writes to stdout. Empty or non-JSON output is a
-/// failure, and so is a top-level `"success": false`, which always carries a message:
-/// its `error` string, or one saying the guest gave none.
+/// Reads the one JSON line the guest writes to stdout. Empty or non-JSON output is an
+/// [`FailureKind::InvalidOutput`] failure, and a top-level `"success": false` is a
+/// [`FailureKind::Script`] failure, which always carries a message: its `error`
+/// string, or one saying the guest gave none.
 fn read_guest_output(stdout: &str) -> GuestOutput {
     let text = stdout.trim();
     if text.is_empty() {
         return GuestOutput {
             output: serde_json::Value::Null,
-            error: Some("guest wrote no output".to_string()),
+            failure: Some((
+                FailureKind::InvalidOutput,
+                "guest wrote no output".to_string(),
+            )),
         };
     }
     let output: serde_json::Value = match serde_json::from_str(text) {
@@ -164,22 +167,23 @@ fn read_guest_output(stdout: &str) -> GuestOutput {
             let marker = if cut < text.len() { "…" } else { "" };
             return GuestOutput {
                 output: serde_json::Value::Null,
-                error: Some(format!(
-                    "guest output is not JSON: {}{marker}",
-                    &text[..cut]
+                failure: Some((
+                    FailureKind::InvalidOutput,
+                    format!("guest output is not JSON: {}{marker}", &text[..cut]),
                 )),
             };
         }
     };
-    let error = (output.get("success") == Some(&serde_json::Value::Bool(false))).then(|| {
-        output
+    let failure = (output.get("success") == Some(&serde_json::Value::Bool(false))).then(|| {
+        let message = output
             .get("error")
             .and_then(serde_json::Value::as_str)
             .filter(|e| !e.trim().is_empty())
             .unwrap_or("guest reported failure without an error message")
-            .to_string()
+            .to_string();
+        (FailureKind::Script, message)
     });
-    GuestOutput { output, error }
+    GuestOutput { output, failure }
 }
 
 /// Turns a host-call outcome into the bytes the guest will read and the length it
@@ -271,7 +275,13 @@ pub struct WasmExecutor {
 }
 
 impl WasmExecutor {
+    /// An executor running the embedded JavaScript guest.
     pub fn new() -> Result<Self> {
+        Self::with_module(QUICKJS_WASM)
+    }
+
+    /// An executor running the guest module `wasm`, which exports `_start`.
+    fn with_module(wasm: &[u8]) -> Result<Self> {
         // A compute-only execution environment. Host capabilities (MCP/API/DB) are
         // I/O-bound, so the host bridge and guest calls run on the async path
         // (`instantiate_async`/`call_async`/`func_wrap_async`). Async support is
@@ -290,6 +300,10 @@ impl WasmExecutor {
 
         let engine = Engine::new(&config)?;
 
+        // Compile the module once; reused across executions. Compiled before the
+        // ticker starts so a compile failure leaves no thread behind.
+        let module = Module::from_binary(&engine, wasm)?;
+
         // Background thread advances the epoch every tick; exits on Drop.
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_shutdown = Arc::clone(&shutdown);
@@ -300,9 +314,6 @@ impl WasmExecutor {
                 ticker_engine.increment_epoch();
             }
         });
-
-        // Compile the embedded module once; reused across executions.
-        let module = Module::from_binary(&engine, QUICKJS_WASM)?;
 
         Ok(Self {
             engine,
@@ -331,20 +342,18 @@ impl WasmExecutor {
             args,
         } = run;
         let start_time = std::time::Instant::now();
-        let fail = |msg: String| ExecutionResult {
-            output: serde_json::Value::Null,
-            duration_ms: u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0),
-            engine: ScriptEngine::QuickJs,
-            success: false,
-            error: Some(msg),
+        let elapsed_ms = || u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0);
+        let fail = |kind: FailureKind, msg: String| {
+            ExecutionResult::failed(kind, msg, serde_json::Value::Null, elapsed_ms())
         };
 
         if let Some(t) = timeout_ms
             && !(1..=MAX_TIMEOUT_MS).contains(&t)
         {
-            return fail(format!(
-                "timeout-ms {t} is out of range; it must be from 1 to {MAX_TIMEOUT_MS}"
-            ));
+            return fail(
+                FailureKind::Setup,
+                format!("timeout-ms {t} is out of range; it must be from 1 to {MAX_TIMEOUT_MS}"),
+            );
         }
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
@@ -352,15 +361,23 @@ impl WasmExecutor {
         let args_json = match args {
             Some(map) => match serde_json::to_string(map) {
                 Ok(json) => json,
-                Err(e) => return fail(format!("Failed to serialize run args: {e}")),
+                Err(e) => {
+                    return fail(
+                        FailureKind::Setup,
+                        format!("Failed to serialize run args: {e}"),
+                    );
+                }
             },
             None => "{}".to_string(),
         };
         if args_json.len() > MAX_RUN_ARGS_LEN {
-            return fail(format!(
-                "run args (GECKO_ARGS) are {} bytes; the limit is {MAX_RUN_ARGS_LEN}",
-                args_json.len()
-            ));
+            return fail(
+                FailureKind::Setup,
+                format!(
+                    "run args (GECKO_ARGS) are {} bytes; the limit is {MAX_RUN_ARGS_LEN}",
+                    args_json.len()
+                ),
+            );
         }
 
         // 1. Virtual stdin (program) / stdout (JSON result). No fs or network.
@@ -397,7 +414,7 @@ impl WasmExecutor {
         // 3. Link WASI Preview 1 (async) imports.
         let mut linker: Linker<ExecutorCtx> = Linker::new(&self.engine);
         if let Err(e) = wasmtime_wasi::p1::add_to_linker_async(&mut linker, |ctx| &mut ctx.wasi) {
-            return fail(format!("Failed to link WASI: {e}"));
+            return fail(FailureKind::Setup, format!("Failed to link WASI: {e}"));
         }
 
         // 4. Link the host-call bridge (S5: propagate link errors). A call runs the
@@ -468,7 +485,10 @@ impl WasmExecutor {
                 })
             },
         ) {
-            return fail(format!("Failed to link host_call_extension: {e}"));
+            return fail(
+                FailureKind::Setup,
+                format!("Failed to link host_call_extension: {e}"),
+            );
         }
 
         // The guest reads the stashed outcome into a buffer it sized from the
@@ -486,40 +506,50 @@ impl WasmExecutor {
                 Ok(copy_reply(&mut ctx.pending_reply, mem, out_ptr, out_cap))
             },
         ) {
-            return fail(format!("Failed to link host_read_reply: {e}"));
+            return fail(
+                FailureKind::Setup,
+                format!("Failed to link host_read_reply: {e}"),
+            );
         }
 
         // 5. Instantiate and run `_start` on the async path.
         let instance = match linker.instantiate_async(&mut store, &self.module).await {
             Ok(i) => i,
-            Err(e) => return fail(format!("Failed to instantiate Wasm module: {e}")),
+            Err(e) => {
+                return fail(
+                    FailureKind::Setup,
+                    format!("Failed to instantiate Wasm module: {e}"),
+                );
+            }
         };
         let start_func = match instance.get_typed_func::<(), ()>(&mut store, "_start") {
             Ok(f) => f,
-            Err(e) => return fail(format!("Failed to find _start: {e}")),
+            Err(e) => return fail(FailureKind::Setup, format!("Failed to find _start: {e}")),
         };
         if let Err(e) = start_func.call_async(&mut store, ()).await {
             if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-                return fail(format!("execution timed out after {timeout_ms} ms"));
+                return fail(
+                    FailureKind::Timeout,
+                    format!("execution timed out after {timeout_ms} ms"),
+                );
             }
             // A full pipe refuses the guest's write, and the guest aborts on it.
             if stdout.contents().len() >= MAX_OUTPUT_LEN {
-                return fail("guest output exceeded the 10 MiB limit".to_string());
+                return fail(
+                    FailureKind::OutputLimit,
+                    "guest output exceeded the 10 MiB limit".to_string(),
+                );
             }
-            return fail(format!("JS Execution trap: {e}"));
+            return fail(FailureKind::Trap, format!("JS Execution trap: {e}"));
         }
 
         // 6. Parse the JSON the guest wrote to stdout.
         let output_bytes = stdout.contents();
         let output_str = String::from_utf8_lossy(&output_bytes);
-        let GuestOutput { output, error } = read_guest_output(&output_str);
-
-        ExecutionResult {
-            output,
-            duration_ms: u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0),
-            engine: ScriptEngine::QuickJs,
-            success: error.is_none(),
-            error,
+        let GuestOutput { output, failure } = read_guest_output(&output_str);
+        match failure {
+            None => ExecutionResult::succeeded(output, elapsed_ms()),
+            Some((kind, message)) => ExecutionResult::failed(kind, message, output, elapsed_ms()),
         }
     }
 }
@@ -551,22 +581,74 @@ mod tests {
 
     use super::*;
 
-    fn failed(output: serde_json::Value, error: &str) -> GuestOutput {
+    fn failed(kind: FailureKind, output: serde_json::Value, error: &str) -> GuestOutput {
         GuestOutput {
             output,
-            error: Some(error.to_string()),
+            failure: Some((kind, error.to_string())),
         }
     }
 
     fn succeeded(output: serde_json::Value) -> GuestOutput {
         GuestOutput {
             output,
-            error: None,
+            failure: None,
         }
     }
 
+    /// A module whose `_start` returns without writing to stdout.
+    const SILENT_MODULE: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func 0 has type 0
+        0x07, 0x0a, 0x01, 0x06, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x00, // export
+        0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // body: end
+    ];
+
+    async fn evaluate_with(
+        executor: &WasmExecutor,
+        code: &str,
+        timeout_ms: Option<u64>,
+    ) -> ExecutionResult {
+        executor
+            .evaluate(
+                SandboxRun {
+                    code,
+                    scopes: &[],
+                    timeout_ms,
+                    args: None,
+                },
+                Uuid::new_v4(),
+                &HostImports::default(),
+                None,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn failure_kind_distinguishes_script_invalid_output_and_timeout() {
+        let guest = WasmExecutor::new().unwrap();
+
+        let ok = evaluate_with(&guest, "({ result: 1 })", None).await;
+        assert!(ok.success(), "{:?}", ok.error());
+        assert_eq!(ok.failure_kind(), None);
+
+        let script = evaluate_with(&guest, "({ success: false, error: 'boom' })", None).await;
+        assert_eq!(script.failure_kind(), Some(FailureKind::Script));
+        assert_eq!(script.error(), Some("boom"));
+
+        let timeout = evaluate_with(&guest, "while (true) {}", Some(30)).await;
+        assert_eq!(timeout.failure_kind(), Some(FailureKind::Timeout));
+        assert!(!timeout.success());
+
+        let silent = WasmExecutor::with_module(SILENT_MODULE).unwrap();
+        let invalid = evaluate_with(&silent, "", None).await;
+        assert_eq!(invalid.failure_kind(), Some(FailureKind::InvalidOutput));
+        assert_eq!(invalid.error(), Some("guest wrote no output"));
+    }
+
     fn quote_of(stdout: &str) -> String {
-        let err = read_guest_output(stdout).error.expect("a failure");
+        let (kind, err) = read_guest_output(stdout).failure.expect("a failure");
+        assert_eq!(kind, FailureKind::InvalidOutput);
         err.strip_prefix("guest output is not JSON: ")
             .expect("a non-JSON error")
             .to_string()
@@ -577,7 +659,11 @@ mod tests {
         for stdout in ["", "  \n"] {
             assert_eq!(
                 read_guest_output(stdout),
-                failed(serde_json::Value::Null, "guest wrote no output"),
+                failed(
+                    FailureKind::InvalidOutput,
+                    serde_json::Value::Null,
+                    "guest wrote no output"
+                ),
                 "{stdout:?}"
             );
         }
@@ -587,7 +673,11 @@ mod tests {
     fn non_json_stdout_fails_with_a_quote() {
         assert_eq!(
             read_guest_output("hello\n"),
-            failed(serde_json::Value::Null, "guest output is not JSON: hello")
+            failed(
+                FailureKind::InvalidOutput,
+                serde_json::Value::Null,
+                "guest output is not JSON: hello"
+            )
         );
         assert_eq!(quote_of("{\"a\":1}x"), "{\"a\":1}x");
     }
@@ -613,6 +703,7 @@ mod tests {
             assert_eq!(
                 read_guest_output(&output.to_string()),
                 failed(
+                    FailureKind::Script,
                     output.clone(),
                     "guest reported failure without an error message"
                 )
@@ -625,7 +716,7 @@ mod tests {
         let output = serde_json::json!({ "success": false, "error": "boom" });
         assert_eq!(
             read_guest_output(&output.to_string()),
-            failed(output, "boom")
+            failed(FailureKind::Script, output, "boom")
         );
     }
 
