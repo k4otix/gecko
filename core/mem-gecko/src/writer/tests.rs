@@ -267,6 +267,22 @@ async fn assert_belief_survives_failing_embed() {
         0,
         "embed failed ⇒ no upsert attempt"
     );
+    assert!(w.index_drifted(), "the unindexed belief is flagged");
+}
+
+#[tokio::test]
+async fn a_post_commit_index_update_that_succeeds_raises_no_drift() {
+    let drift = Arc::new(crate::IndexDrift::default());
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore::default()),
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(OkIndex::default())),
+    )
+    .with_index_drift(drift.clone());
+    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
+        .await
+        .unwrap();
+    assert!(!drift.is_raised());
 }
 
 #[tokio::test]
@@ -1189,6 +1205,35 @@ async fn reconcile_fills_an_empty_self_managed_index() {
     let report = w.reconcile_index().await.unwrap();
     assert_eq!(idx.len(), 1, "the graph's item was embedded");
     assert_eq!((report.added, report.removed), (1, 0));
+}
+
+/// A reconciliation that could not embed an item reports it and raises the drift
+/// flag, so a host knows to reconcile again; one that leaves the index in step
+/// raises nothing.
+#[tokio::test]
+async fn reconcile_reports_what_it_could_not_index_and_raises_drift() {
+    let drift = Arc::new(crate::IndexDrift::default());
+    let idx = Arc::new(ScriptedIndex::new("failing-embedder", false, &[]));
+    let w = MemWriter::new(
+        graph_with_one_item(),
+        Some(Arc::new(FailingEmbedder)),
+        Some(idx.clone()),
+    )
+    .with_index_drift(drift.clone());
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.failures), (0, 1));
+    assert!(drift.take(), "the missing item is flagged");
+
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let w = MemWriter::new(
+        graph_with_one_item(),
+        Some(Arc::new(OkEmbedder)),
+        Some(idx.clone()),
+    )
+    .with_index_drift(drift.clone());
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.failures), (1, 0));
+    assert!(!drift.is_raised());
 }
 
 /// A graph whose every read first lets a concurrent run index a belief it commits

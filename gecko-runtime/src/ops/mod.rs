@@ -154,8 +154,9 @@ pub(crate) async fn apply_all_schemas(
 ///   path; no drag).
 /// - **Enabled** ⇒ `database`'s own `HnswIndex` and the configured `Embedder`, both
 ///   shared by every run on `inner`, recording retrieval provenance per config. The
-///   index is reconciled with the graph before it serves a recall, once per opened
-///   handle (see [`OpenIndex::reconcile_once`](resources::OpenIndex::reconcile_once)).
+///   index is reconciled with the graph before it serves a recall, and again
+///   whenever an update to it has failed (see
+///   [`OpenIndex::reconcile_if_drifted`](resources::OpenIndex::reconcile_if_drifted)).
 ///   The `SemanticIndex` trait is the swap seam: a future `typedb-native` backend
 ///   drops in here.
 pub(crate) async fn build_epistemic_writer(
@@ -190,11 +191,12 @@ pub(crate) async fn build_epistemic_writer(
 
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index))
         .with_retrieval_provenance(sic.record_provenance())
-        .with_belief_edges(edges);
+        .with_belief_edges(edges)
+        .with_index_drift(Arc::clone(&open.drift));
     // Bring the accelerator in step with the graph (the source of truth) before
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
-    open.reconcile_once(|| async {
+    open.reconcile_if_drifted(|| async {
         let reconciled = writer.reconcile_index().await.map_err(storage_error)?;
         info!(
             path = %index_path.display(),
@@ -203,6 +205,7 @@ pub(crate) async fn build_epistemic_writer(
             record_provenance = sic.record_provenance(),
             added = reconciled.added,
             removed = reconciled.removed,
+            failures = reconciled.failures,
             "Semantic index enabled (hnsw); reconciled with the graph"
         );
         Ok(())
@@ -438,12 +441,13 @@ mod tests {
         crate::tests::runtime_at("127.0.0.1:1", cfg)
     }
 
-    /// The index is reconciled with the graph once per opened handle: concurrent
-    /// first runs share one reconciliation, later runs on the warm handle read no
-    /// graph, a failed reconciliation is retried by the next run, and a reopened
-    /// handle reconciles again.
+    /// The index is reconciled with the graph when it may be out of step:
+    /// concurrent first runs share one reconciliation, later runs on the warm
+    /// handle read no graph, a failed reconciliation is retried by the next run,
+    /// a run whose index update failed makes the next run reconcile, and a
+    /// reopened handle reconciles again.
     #[tokio::test]
-    async fn the_index_is_reconciled_once_per_opened_handle() {
+    async fn the_index_is_reconciled_only_while_it_may_be_out_of_step() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
         let rt = indexed_runtime(dir.path());
@@ -487,13 +491,95 @@ mod tests {
             "a warm run reads no graph"
         );
 
-        assert!(rt.evict_index("d"));
+        // What a writer does when a post-commit embed or index update fails.
+        open.drift.raise();
         writer().await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
             4,
+            "a failed index update makes the next run reconcile"
+        );
+        assert!(!open.drift.is_raised());
+        writer().await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - failed_reads, 4);
+
+        assert!(rt.evict_index("d"));
+        writer().await.unwrap();
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst) - failed_reads,
+            6,
             "a reopened handle reconciles again"
         );
+    }
+
+    /// An embedder that fails until `ready`, as the real one does before its
+    /// model is fetched.
+    struct LateEmbedder {
+        ready: std::sync::atomic::AtomicBool,
+    }
+
+    impl gecko_extension_api::Embedder for LateEmbedder {
+        fn model_id(&self) -> &str {
+            "late"
+        }
+        fn dim(&self) -> usize {
+            4
+        }
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>, gecko_extension_api::EpistemicError> {
+            self.embed_document(text)
+        }
+        fn embed_document(
+            &self,
+            _text: &str,
+        ) -> Result<Vec<f32>, gecko_extension_api::EpistemicError> {
+            if self.ready.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            } else {
+                Err(gecko_extension_api::EpistemicError::Storage(
+                    "model not fetched".into(),
+                ))
+            }
+        }
+    }
+
+    /// A reconciliation that could not embed an item leaves the handle flagged,
+    /// so the run after the model arrives indexes it.
+    #[tokio::test]
+    async fn a_reconciliation_that_could_not_embed_is_retried_by_the_next_run() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let inner = &rt.inner;
+        let late = Arc::new(LateEmbedder {
+            ready: std::sync::atomic::AtomicBool::new(false),
+        });
+        let embedder: Arc<dyn gecko_extension_api::Embedder> = late.clone();
+        let open = inner
+            .resources
+            .index(&inner.cfg, "d", &embedder)
+            .await
+            .unwrap();
+        let graph: Arc<dyn GraphStore> = Arc::new(OneBeliefGraph::default());
+        let reconcile = || async {
+            let index: Arc<dyn SemanticIndex> = open.index.clone();
+            let writer =
+                mem_gecko::MemWriter::new(graph.clone(), Some(embedder.clone()), Some(index))
+                    .with_index_drift(Arc::clone(&open.drift));
+            open.reconcile_if_drifted(|| async {
+                writer.reconcile_index().await.map_err(storage_error)?;
+                Ok(())
+            })
+            .await
+        };
+
+        reconcile().await.unwrap();
+        assert_eq!(open.index.ids().map(|ids| ids.len()), Some(0));
+        assert!(open.drift.is_raised(), "the unembedded belief is flagged");
+
+        late.ready.store(true, Ordering::SeqCst);
+        reconcile().await.unwrap();
+        assert_eq!(open.index.ids().map(|ids| ids.len()), Some(1));
+        assert!(!open.drift.is_raised());
     }
 
     /// The belief-edge registry is validated once per runtime; a refused one is

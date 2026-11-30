@@ -10,6 +10,7 @@ use gecko_engine::sandbox::wasm_pool::SandboxPool;
 use gecko_engine::state::registry::StateRegistry;
 use gecko_extension_api::Embedder;
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
+use mem_gecko::IndexDrift;
 use tokio::sync::OnceCell;
 
 use crate::config::{self, GeckoConfig};
@@ -19,12 +20,18 @@ use crate::ops::{blocking, storage_error};
 /// The embedder and the name of its kind (`"stub"` or `"candle"`).
 pub(crate) type BuiltEmbedder = (Arc<dyn Embedder>, &'static str);
 
-/// A database's open index, the file it persists to, and whether a run has
-/// reconciled it with the graph.
+/// A database's open index, the file it persists to, and whether it may be out
+/// of step with the graph.
 pub(crate) struct OpenIndex {
     pub(crate) path: PathBuf,
     pub(crate) index: Arc<HnswIndex>,
-    reconciled: OnceCell<()>,
+    /// Raised from the open until a reconciliation leaves the index in step, and
+    /// again by any run's writer whose index update fails. Every writer over this
+    /// handle shares it.
+    pub(crate) drift: Arc<IndexDrift>,
+    /// Held by the run that reconciles, so concurrent runs wait on one
+    /// reconciliation and none embeds an item twice.
+    reconciling: tokio::sync::Mutex<()>,
 }
 
 impl OpenIndex {
@@ -32,26 +39,39 @@ impl OpenIndex {
         OpenIndex {
             path,
             index: Arc::new(index),
-            reconciled: OnceCell::new(),
+            drift: Arc::new(IndexDrift::raised()),
+            reconciling: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Runs `reconcile` unless a run already reconciled this handle. Concurrent
-    /// first runs wait on one reconciliation, so none embeds an item twice; a failed
-    /// one is not kept, so the next run tries again.
+    /// Runs `reconcile` when the handle may be out of step with the graph: on its
+    /// first run, after a reconciliation that failed or could not embed or store
+    /// every item, and after a run whose post-commit index update failed. A run
+    /// that finds the handle in step reads no graph.
     ///
-    /// Once is enough within this runtime: every belief a run writes reaches the
-    /// handle through the writer's post-commit index hooks. What one handle does not
-    /// see (a write from another process, a best-effort index update that failed)
-    /// is reconciled when the handle is next opened: after an eviction
-    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)) or in a new
-    /// runtime.
-    pub(crate) async fn reconcile_once<F, Fut>(&self, reconcile: F) -> Result<(), RuntimeError>
+    /// `reconcile` raises [`drift`](Self::drift) itself when an index update fails
+    /// (the writer it drives shares the flag); an error it returns raises it here.
+    ///
+    /// One thing a handle in step does not see is a write another process makes
+    /// to the same database: that is reconciled when the handle is next opened,
+    /// after an eviction
+    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)) or in a
+    /// new runtime.
+    pub(crate) async fn reconcile_if_drifted<F, Fut>(
+        &self,
+        reconcile: F,
+    ) -> Result<(), RuntimeError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), RuntimeError>>,
     {
-        self.reconciled.get_or_try_init(reconcile).await.map(|_| ())
+        let _reconciling = self.reconciling.lock().await;
+        // Lowered before reconciling, so an update that fails meanwhile raises it
+        // for the next run.
+        if !self.drift.take() {
+            return Ok(());
+        }
+        reconcile().await.inspect_err(|_| self.drift.raise())
     }
 }
 
@@ -65,8 +85,8 @@ type IndexSlot = Arc<OnceCell<Arc<OpenIndex>>>;
 /// One handle per database serves every concurrent run on it: the index guards
 /// its state and its snapshot writes with one lock, so sharing a handle keeps
 /// every write in the one snapshot it persists. The index stays a rebuildable
-/// accelerator (invariant 8): each opened handle is reconciled with the graph
-/// before it serves a recall.
+/// accelerator (invariant 8): a handle is reconciled with the graph before it
+/// serves a recall, and again whenever an update to it has failed.
 #[derive(Default)]
 pub(crate) struct RunResources {
     /// The sandbox, whose executor compiles the guest once on the first run.
@@ -103,12 +123,37 @@ impl RunResources {
         embedder: &Arc<dyn Embedder>,
     ) -> Result<Arc<OpenIndex>, RuntimeError> {
         let slot = self.slot(database);
-        let open = slot
+        let opened = slot
             .get_or_try_init(|| self.open_index(cfg, database, embedder))
-            .await?;
-        let open = Arc::clone(open);
-        self.settle(database, &slot, &open);
-        Ok(open)
+            .await;
+        match opened {
+            Ok(open) => {
+                let open = Arc::clone(open);
+                self.settle(database, &slot, &open);
+                Ok(open)
+            }
+            Err(e) => {
+                self.forget_unopened(database, &slot);
+                Err(e)
+            }
+        }
+    }
+
+    /// Drops `slot` from the cache after a failed open, unless a handle has since
+    /// been opened in it or another run still waits on it. A database whose index
+    /// never opens therefore leaves nothing behind.
+    fn forget_unopened(&self, database: &str, slot: &IndexSlot) {
+        let mut cache = self.cache();
+        // Runs take a slot only under the cache lock, so the count is exact here:
+        // the cache's reference and this call's.
+        let unused = slot.get().is_none() && Arc::strong_count(slot) == 2;
+        if unused
+            && cache
+                .get(database)
+                .is_some_and(|cached| Arc::ptr_eq(cached, slot))
+        {
+            cache.remove(database);
+        }
     }
 
     /// Resolves `database`'s index file and replays its snapshot: file I/O plus an
@@ -377,6 +422,7 @@ mod tests {
             assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err}");
             assert!(res.cached_index("").is_none());
         }
+        assert!(res.cache().is_empty(), "a failed open leaves no slot");
         assert_eq!(res.index_opens.load(Ordering::SeqCst), 0);
         assert!(!res.evict_index(""), "no handle was opened");
     }

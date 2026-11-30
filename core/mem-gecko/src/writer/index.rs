@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefState, ConceptId, Embedder, FilterMeta, MemId, RunContext,
@@ -21,6 +22,39 @@ pub struct IndexReconciliation {
     pub added: usize,
     /// Ids the index held before that it no longer holds.
     pub removed: usize,
+    /// Embeds and index updates that failed. The index is in step with the graph
+    /// only when this is zero.
+    pub failures: usize,
+}
+
+/// Whether a semantic index may be out of step with its graph. A writer raises
+/// it when an index update it attempted failed, in a reconciliation or in a
+/// post-commit hook; whoever reconciles the index lowers it. A host that keeps
+/// one index open across runs shares one flag between their writers
+/// ([`MemWriter::with_index_drift`]) to learn when to reconcile again.
+#[derive(Debug, Default)]
+pub struct IndexDrift(AtomicBool);
+
+impl IndexDrift {
+    /// A raised flag: the state of an index nothing has reconciled yet.
+    pub fn raised() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
+    /// Marks the index as possibly out of step.
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Lowers the flag and returns whether it was raised.
+    pub fn take(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+
+    /// Whether the flag is raised.
+    pub fn is_raised(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// One embeddable graph item: its id, text and pre-filter.
@@ -65,12 +99,25 @@ impl MemWriter {
     /// rebuilds from scratch; otherwise stale ids are removed and missing ones
     /// embedded, so matching id sets embed nothing. The report counts what the index
     /// holds afterwards, in memory, whether or not saving it succeeded. Index
-    /// failures only warn: the graph read is the one error this returns. A no-op
+    /// failures only warn, are counted in the report and raise the writer's
+    /// [`IndexDrift`]: the graph read is the one error this returns. A no-op
     /// without embedder and index.
     pub async fn reconcile_index(&self) -> Result<IndexReconciliation> {
         let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
             return Ok(IndexReconciliation::default());
         };
+        let report = self.reconcile(emb, idx).await?;
+        if report.failures > 0 {
+            self.index_drift.raise();
+        }
+        Ok(report)
+    }
+
+    async fn reconcile(
+        &self,
+        emb: &Arc<dyn Embedder>,
+        idx: &Arc<dyn gecko_extension_api::SemanticIndex>,
+    ) -> Result<IndexReconciliation> {
         // The held ids are read before the graph, so an id another run commits and
         // indexes meanwhile is at worst embedded again, never removed as stale.
         let held = if idx.model_id() == emb.model_id() {
@@ -99,10 +146,11 @@ impl MemWriter {
                 // another graph's vectors behind.
                 if !stale.is_empty() {
                     let index = idx.clone();
-                    on_blocking_pool("stale-vector removal", move || index.remove_many(stale))
-                        .await;
+                    report.failures +=
+                        on_blocking_pool("stale-vector removal", move || index.remove_many(stale))
+                            .await;
                 }
-                self.add_embedded(emb, idx, missing).await;
+                report.failures += self.add_embedded(emb, idx, missing).await;
                 let after = idx.ids().unwrap_or_default();
                 report.removed = held.difference(&after).count();
                 report.added = after.difference(&held).count();
@@ -110,12 +158,12 @@ impl MemWriter {
             None if idx.model_id() != emb.model_id() || idx.is_empty() => {
                 report.removed = idx.len();
                 let index = idx.clone();
-                on_blocking_pool("index reset", move || {
+                report.failures += on_blocking_pool("index reset", move || {
                     index.reset();
                     Ok(())
                 })
                 .await;
-                self.add_embedded(emb, idx, graph).await;
+                report.failures += self.add_embedded(emb, idx, graph).await;
                 report.added = idx.len();
             }
             None => {}
@@ -124,24 +172,26 @@ impl MemWriter {
     }
 
     /// Embeds `items` and adds them in one batch, both on the blocking pool.
-    /// Failures only warn.
+    /// Failures only warn; returns how many there were.
     async fn add_embedded(
         &self,
         emb: &Arc<dyn Embedder>,
         idx: &Arc<dyn gecko_extension_api::SemanticIndex>,
         items: Vec<Embeddable>,
-    ) {
-        let embedded = embed_batch(emb.clone(), items).await;
+    ) -> usize {
+        let (embedded, mut failures) = embed_batch(emb.clone(), items).await;
         if !embedded.is_empty() {
             let index = idx.clone();
-            on_blocking_pool("batch upsert", move || index.upsert_many(embedded)).await;
+            failures += on_blocking_pool("batch upsert", move || index.upsert_many(embedded)).await;
         }
+        failures
     }
 
     // ── Best-effort index hooks (post-commit; never fail the graph write) ────
 
-    /// Embeds and upserts one committed item. A failure warns and never fails the
-    /// caller; the next startup reconciliation indexes it.
+    /// Embeds and upserts one committed item. A failure warns, raises the
+    /// writer's [`IndexDrift`] and never fails the caller; the next reconciliation
+    /// indexes it.
     pub(super) fn best_effort_index(&self, id: &MemId, text: &str, meta: FilterMeta) {
         let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
             return; // index disabled: skip embed/upsert entirely.
@@ -151,21 +201,24 @@ impl MemWriter {
             .and_then(|v| idx.upsert(ConceptId(id.0.clone()), &v, meta));
         if let Err(e) = result {
             warn!(id = %id.0, error = %e, "semantic index: upsert failed");
+            self.index_drift.raise();
         }
     }
 
     /// Best-effort vector removal via the [`SemanticIndex::remove`] hook.
     /// Gated on BOTH embedder+index present — a vector is upserted only when both are
     /// (see [`best_effort_index`](Self::best_effort_index)), so a remove is
-    /// attempted exactly when an upsert would have happened. A failure warns and
-    /// **never** fails the caller; the next startup reconciliation removes the id
-    /// (invariant 8: the graph is the source of truth; the index is rebuildable).
+    /// attempted exactly when an upsert would have happened. A failure warns,
+    /// raises the writer's [`IndexDrift`] and **never** fails the caller; the next
+    /// reconciliation removes the id (invariant 8: the graph is the source of
+    /// truth; the index is rebuildable).
     pub(super) fn best_effort_remove(&self, id: ConceptId) {
         let (true, Some(idx)) = (self.embedder.is_some(), &self.index) else {
             return;
         };
         if let Err(e) = idx.remove(id.clone()) {
             warn!(id = %id.0, error = %e, "semantic index: remove failed");
+            self.index_drift.raise();
         }
     }
 
@@ -212,11 +265,13 @@ fn row_to_embeddable(
 }
 
 /// Embeds `items` on the blocking pool (embedding is CPU-heavy). An item whose embed
-/// fails is skipped with a warning; reconciliation retries it next startup.
-async fn embed_batch(emb: Arc<dyn Embedder>, items: Vec<Embeddable>) -> Vec<Embedded> {
+/// fails is skipped with a warning; the next reconciliation retries it. Returns the
+/// embedded items and how many were skipped.
+async fn embed_batch(emb: Arc<dyn Embedder>, items: Vec<Embeddable>) -> (Vec<Embedded>, usize) {
     if items.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
+    let wanted = items.len();
     let joined = tokio::task::spawn_blocking(move || {
         items
             .into_iter()
@@ -227,21 +282,33 @@ async fn embed_batch(emb: Arc<dyn Embedder>, items: Vec<Embeddable>) -> Vec<Embe
                     None
                 }
             })
-            .collect()
+            .collect::<Vec<Embedded>>()
     })
     .await;
-    joined.unwrap_or_else(|e| {
+    let embedded = joined.unwrap_or_else(|e| {
         warn!(error = %e, "semantic index: embedding task failed");
         Vec::new()
-    })
+    });
+    let skipped = wanted - embedded.len();
+    (embedded, skipped)
 }
 
 /// Runs one index operation on the blocking pool (it may rebuild the ANN graph and
-/// write the snapshot file). A failure, or a panic in the task, warns.
-async fn on_blocking_pool(what: &'static str, op: impl FnOnce() -> Result<()> + Send + 'static) {
+/// write the snapshot file). A failure, or a panic in the task, warns. Returns the
+/// number of failures: 0 or 1.
+async fn on_blocking_pool(
+    what: &'static str,
+    op: impl FnOnce() -> Result<()> + Send + 'static,
+) -> usize {
     match tokio::task::spawn_blocking(op).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!(error = %e, "semantic index: {what} failed"),
-        Err(e) => warn!(error = %e, "semantic index: {what} task failed"),
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            warn!(error = %e, "semantic index: {what} failed");
+            1
+        }
+        Err(e) => {
+            warn!(error = %e, "semantic index: {what} task failed");
+            1
+        }
     }
 }

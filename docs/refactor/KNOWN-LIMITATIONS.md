@@ -301,6 +301,14 @@ startup reconciles the index with the graph, but each alternation re-embeds the
 difference. A `gecko.toml` that still sets `[semantic_index] path` is refused by
 `gecko run` with a pointer to `dir`.
 
+A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
+database's index once and reconciles it on the first run, then again only after an
+update to it failed: a reconciliation that could not embed or store an item (for
+example before the model is fetched), or a run's post-commit index update. Until that
+next run, recall misses the affected beliefs. A write another process makes to the
+same database is not seen at all by an open index; it is picked up when the index is
+next opened, after `GeckoRuntime::evict_index` or in a new runtime.
+
 ## As-of recall, supersede and retract
 
 As-of recall returns only beliefs visible to the caller (an actor with no agent node gets an
