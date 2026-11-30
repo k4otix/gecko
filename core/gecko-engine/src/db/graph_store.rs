@@ -97,13 +97,13 @@ fn store_err<E: std::fmt::Display>(e: E) -> EpistemicError {
 /// Why a graph op failed: the driver's own error, kept typed so the caller can
 /// tell a lost server from a refused query, or a refusal of the op itself.
 pub(crate) enum GraphOpError {
-    Driver(typedb_driver::Error),
+    Driver(Box<typedb_driver::Error>),
     Refused(EpistemicError),
 }
 
 impl From<typedb_driver::Error> for GraphOpError {
     fn from(e: typedb_driver::Error) -> Self {
-        Self::Driver(e)
+        Self::Driver(Box::new(e))
     }
 }
 
@@ -132,7 +132,7 @@ impl GraphOpError {
     /// The error of an op on a sync's transaction, `what` leading the message.
     pub(crate) fn into_db_error(self, what: &str) -> DbError {
         match self {
-            Self::Driver(e) => query_failed(what)(e),
+            Self::Driver(e) => query_failed(what)(*e),
             Self::Refused(e) => DbError::Query(format!("{what}: {e}")),
         }
     }
