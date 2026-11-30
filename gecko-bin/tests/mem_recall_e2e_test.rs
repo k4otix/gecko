@@ -546,3 +546,63 @@ async fn a_playbook_declares_an_assumption_and_learns_what_rested_on_it() {
     std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
+
+// ── A playbook sets a world-time window, corrects a belief, and reads on two axes ──
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
+    let fx = Fixture::new().await;
+    let path = tmp_index_path();
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
+    let writer: Arc<dyn EpistemicWriter> =
+        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let run_ctx = RunContext::new(
+        ActorId::new("agent-1"),
+        ProvenanceSource::ExecutableDoc {
+            concept_id: ConceptId::new("playbooks/mem-bitemporal-demo"),
+        },
+        dt("2026-01-02T00:00:00Z"),
+    );
+    let cb = run_callback(run_ctx, writer);
+    // The runtime stamps recorded time from the system clock, so the read bounds are
+    // far past (before anything was recorded) and far future (after everything was).
+    let program = r#"
+        const x = mem.derive("x", [], { validFrom: "2000-01-01T00:00:00+02:00" });
+        const y = mem.supersede(x.id, "y", "r", { mode: "correction" });
+        const seen = mem.recall("x", { asOf: "2001-01-01T00:00:00Z", knownAt: "2999-01-01T00:00:00Z" });
+        const early = mem.recall("x", { asOf: "2001-01-01T00:00:00Z", knownAt: "1999-01-01T00:00:00Z" });
+        ({ x: x.id, y, seen: seen.map(c => c.id), early: early.length })
+    "#;
+    let scopes = vec![
+        "mem:derive".to_string(),
+        "mem:supersede".to_string(),
+        "mem:recall".to_string(),
+    ];
+    let result = WasmExecutor::new()
+        .unwrap()
+        .evaluate(
+            SandboxRun {
+                code: program,
+                scopes: &scopes,
+                timeout_ms: Some(30_000),
+                args: None,
+            },
+            Uuid::new_v4(),
+            &HostImports::default(),
+            Some(cb),
+        )
+        .await;
+    assert!(result.success(), "guest run failed: {:?}", result.error());
+    let out = &result.output;
+    assert_eq!(out["y"]["mode"], "correction", "{out}");
+    assert_ne!(out["y"]["id"], out["x"], "{out}");
+    let seen = out["seen"].as_array().expect("recall ids");
+    assert!(
+        seen.contains(&out["x"]) || seen.contains(&out["y"]["id"]),
+        "{out}"
+    );
+    assert_eq!(out["early"], 0, "nothing was known in 1999: {out}");
+
+    std::fs::remove_file(&path).ok();
+    fx.drop_db().await;
+}
