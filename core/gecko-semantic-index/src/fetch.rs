@@ -22,7 +22,7 @@
 //! [`FetchEvent`].
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -241,12 +241,14 @@ pub fn fetch_model(
             filename,
             url: &url,
         });
-        download_file(&url, &dest, filename, on_event)
+        let want = expected
+            .iter()
+            .find(|(f, _)| *f == filename)
+            .map(|(_, want)| *want);
+        download_file(&url, &dest, filename, want, on_event)
             .with_context(|| format!("failed to download {filename} from {url}"))?;
 
-        if let Some((_, want)) = expected.iter().find(|(f, _)| *f == filename) {
-            verify_file_sha256(&dest, want)
-                .with_context(|| format!("checksum verification failed for {filename}"))?;
+        if want.is_some() {
             on_event(FetchEvent::FileVerified { filename });
         } else {
             let got = sha256_file(&dest)?;
@@ -262,10 +264,14 @@ pub fn fetch_model(
 }
 
 /// Downloads `url` to `dest` atomically (temp file + rename), reporting progress.
+/// With `expected_sha256`, the temp file is verified before the rename, so `dest`
+/// never holds bytes that failed verification: a file there is what
+/// [`is_cached`] later trusts.
 fn download_file(
     url: &str,
     dest: &Path,
     filename: &str,
+    expected_sha256: Option<&str>,
     on_event: &mut dyn FnMut(FetchEvent<'_>),
 ) -> Result<()> {
     let resp = ureq::get(url)
@@ -285,8 +291,8 @@ fn download_file(
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_extension(format!("part.{}.{unique}", std::process::id()));
-    // Download into the unique temp; on ANY failure remove it so a retry never
-    // trips over (or resumes from) a truncated partial file.
+    // Download into the unique temp and verify it there; on ANY failure remove it
+    // so a retry never trips over (or resumes from) a truncated or refused file.
     let download = (|| -> Result<()> {
         let file = std::fs::File::create(&tmp)
             .with_context(|| format!("cannot create {}", tmp.display()))?;
@@ -323,6 +329,10 @@ fn download_file(
             received,
             total,
         });
+        if let Some(want) = expected_sha256 {
+            verify_file_sha256(&tmp, want)
+                .with_context(|| format!("checksum verification failed for {filename}"))?;
+        }
         Ok(())
     })();
 
@@ -337,17 +347,6 @@ fn download_file(
         })
         .with_context(|| format!("cannot finalize {} → {}", tmp.display(), dest.display()))?;
     Ok(())
-}
-
-/// Resolves the model directory for `model_id` under a cache root, honoring an
-/// explicit override. Kept here (candle-free) so the embedder's auto_fetch path
-/// and the fetch subcommand agree on where bytes live without depending on
-/// gecko-bin's config module.
-pub fn model_dir(cache_root: &Path, model_id: &str, override_dir: Option<&str>) -> PathBuf {
-    match override_dir.filter(|s| !s.is_empty()) {
-        Some(explicit) => PathBuf::from(explicit),
-        None => cache_root.join("models").join(model_id),
-    }
 }
 
 #[cfg(test)]
@@ -390,24 +389,6 @@ mod tests {
                 "config.json"
             ),
             "https://mirror.example/models/bge-large-en-v1.5@abc123/config.json"
-        );
-    }
-
-    #[test]
-    fn model_dir_derives_and_overrides() {
-        let root = Path::new("/cache/gecko");
-        assert_eq!(
-            model_dir(root, "bge-large-en-v1.5@abc", None),
-            PathBuf::from("/cache/gecko/models/bge-large-en-v1.5@abc")
-        );
-        assert_eq!(
-            model_dir(root, "bge-large-en-v1.5@abc", Some("/opt/staged")),
-            PathBuf::from("/opt/staged")
-        );
-        // Empty override is treated as unset.
-        assert_eq!(
-            model_dir(root, "bge-large-en-v1.5@abc", Some("")),
-            PathBuf::from("/cache/gecko/models/bge-large-en-v1.5@abc")
         );
     }
 
@@ -481,5 +462,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, FetchOutcome::CacheHit);
+    }
+
+    /// Serves `body` to the next `requests` connections, each answered `200` and
+    /// closed. Returns the base URL.
+    fn serve(body: &'static [u8], requests: usize) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        base
+    }
+
+    /// A download that fails its pinned checksum never reaches its final name, so
+    /// the directory is not a cache hit for the next fetch or embedder load.
+    #[test]
+    fn a_file_that_fails_its_checksum_is_never_cached() {
+        const BODY: &[u8] = b"tampered weights";
+        let tmp = tempfile::tempdir().unwrap();
+        let source = serve(BODY, REQUIRED_FILES.len());
+        let weights = "model.safetensors";
+        let wrong = "0".repeat(64);
+
+        let err = fetch_model(
+            "bge-large-en-v1.5@abc",
+            tmp.path(),
+            Some(&source),
+            false,
+            &[(weights, &wrong)],
+            &mut |_| {},
+        )
+        .expect_err("a checksum mismatch aborts the fetch");
+        assert!(format!("{err:#}").contains("checksum mismatch"), "{err:#}");
+
+        assert!(
+            !tmp.path().join(weights).exists(),
+            "the refused file is not kept"
+        );
+        assert!(!is_cached(tmp.path()));
+        let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["config.json", "tokenizer.json"],
+            "no temp file is left"
+        );
+    }
+
+    #[test]
+    fn a_file_that_matches_its_checksum_is_cached() {
+        const BODY: &[u8] = b"weights";
+        let tmp = tempfile::tempdir().unwrap();
+        let source = serve(BODY, REQUIRED_FILES.len());
+        let digest = hex(&Sha256::digest(BODY));
+        let mut verified = Vec::new();
+
+        let out = fetch_model(
+            "bge-large-en-v1.5@abc",
+            tmp.path(),
+            Some(&source),
+            false,
+            &[("model.safetensors", &digest)],
+            &mut |event| {
+                if let FetchEvent::FileVerified { filename } = event {
+                    verified.push(filename.to_string());
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(out, FetchOutcome::Downloaded { .. }));
+        assert_eq!(verified, ["model.safetensors"]);
+        assert!(is_cached(tmp.path()));
     }
 }
