@@ -682,9 +682,13 @@ async fn the_valid_from_migration_applies_once_to_an_existing_database() {
     for m in mem.schema_migrations() {
         assert!(!after.contains(m.applies_when), "{} left old text", m.id);
     }
-    assert_eq!(
-        after.matches("owns valid-from @card(1..1)").count(),
-        1,
+    let belief_statement = after
+        .split("entity belief,\n")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("belief's statement");
+    assert!(
+        belief_statement.contains("owns valid-from @card(1..1)"),
         "belief's valid-from is required:\n{after}"
     );
     assert_eq!(

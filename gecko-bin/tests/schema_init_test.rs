@@ -448,6 +448,22 @@ const NEW_CYBER_RELATIONS: &str = r#"define
       plays revoked-by:replacement;
 "#;
 
+/// The mem types today's writer writes that the pre-tightening release never
+/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals
+/// and a contradiction's `created-at`.
+const NEW_MEM_INTERVAL_TYPES: &str = r#"define
+  attribute recorded-from value datetime;
+  attribute recorded-to value datetime;
+  belief plays belief-validity:subject;
+  relation belief-validity @doc("One interval of a belief's bitemporal history: the belief held over world time [valid-from, valid-to) according to what the system recorded over [recorded-from, recorded-to); a committed interval is never changed except to close recorded-to."),
+      relates subject @card(1) @doc("The belief this interval belongs to."),
+      owns valid-from @card(1),
+      owns valid-to @card(0..1),
+      owns recorded-from @card(1),
+      owns recorded-to @card(0..1);
+  contradiction owns created-at @card(0..1);
+"#;
+
 /// The mem types and functions as one `define`, composed as mem-gecko composes them.
 fn pre_mem_schema() -> String {
     let functions = PRE_MEM_FUNCTIONS
@@ -1141,6 +1157,11 @@ async fn tightened_schema_applies_to_a_populated_database() {
     db.apply_schema(NEW_CYBER_RELATIONS)
         .await
         .expect("the relations declared with required roles");
+    // Today's writer stands in for the earlier release's, so the types it writes
+    // are defined as shipped too.
+    db.apply_schema(NEW_MEM_INTERVAL_TYPES)
+        .await
+        .expect("the interval types");
 
     // An OKF bundle with a concept link, a citation and a hierarchy.
     let okf = tempfile::TempDir::new().expect("temp dir");
@@ -1555,6 +1576,10 @@ async fn an_unstamped_rests_on_fails_the_upgrade() {
     db.apply_schema(&pre_mem_schema())
         .await
         .expect("pre-tightening mem");
+    // Today's writer writes the interval types, defined as shipped.
+    db.apply_schema(NEW_MEM_INTERVAL_TYPES)
+        .await
+        .expect("the interval types");
 
     let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(
         tokio::sync::Mutex::new(test_db.router()),

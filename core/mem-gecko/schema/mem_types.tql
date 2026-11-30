@@ -15,6 +15,8 @@ define
   attribute ingest-time value datetime;
   attribute valid-from value datetime;
   attribute valid-to value datetime;
+  attribute recorded-from value datetime;
+  attribute recorded-to value datetime;
   attribute salience value double;
   attribute base-activation value double;
   attribute access-count value integer;
@@ -85,6 +87,14 @@ define
   belief owns salience @card(1);
   belief owns base-activation @card(1);
   belief owns last-access @card(1);
+  belief plays belief-validity:subject;
+
+  relation belief-validity @doc("One interval of a belief's bitemporal history: the belief held over world time [valid-from, valid-to) according to what the system recorded over [recorded-from, recorded-to); a committed interval is never changed except to close recorded-to."),
+      relates subject @card(1) @doc("The belief this interval belongs to."),
+      owns valid-from @card(1),
+      owns valid-to @card(0..1),
+      owns recorded-from @card(1),
+      owns recorded-to @card(0..1);
 
   # episode domain subtype used by retrieval provenance
   entity execution-episode sub episode @doc("An episode representing a step of an execution run; the episodic tier from which retrievals inform belief synthesis."),
@@ -106,7 +116,8 @@ define
 
   relation contradiction @doc("Groups two or more mutually inconsistent claims under an anomaly hub."),
       relates hub @card(1) @doc("The anomaly node collecting the conflicting claims."),
-      relates claim @card(2..) @doc("A memory item that conflicts with the other claims.");
+      relates claim @card(2..) @doc("A memory item that conflicts with the other claims."),
+      owns created-at @card(0..1);
 
   # deprecation / supersession
   relation supersession @doc("Records that one memory item supersedes (deprecates) another, with a reason and the time it happened."),

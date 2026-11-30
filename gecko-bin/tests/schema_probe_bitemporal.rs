@@ -1,6 +1,7 @@
 //! Live-TypeDB probes for the bitemporal `belief` redesign
 //! (`docs/superpowers/specs/2026-11-30-belief-bitemporal-design.md`, §6), against a
-//! throwaway database holding the core and mem schemas.
+//! throwaway database holding the core schema and the mem schema as shipped before
+//! `belief-validity`.
 //!
 //! Each test asserts the behavior observed on TypeDB 3.15.0 and is named for it; the
 //! verdicts are logged in `docs/refactor/TYPEDB-NOTES.md`. The probes hand-author raw
@@ -10,8 +11,6 @@
 
 use futures_util::StreamExt;
 use gecko_engine::db::run_graph_writes;
-use gecko_engine::extension::GeckoExtension;
-use mem_gecko::MemGecko;
 use typedb_driver::Transaction;
 use typedb_driver::answer::QueryAnswer;
 use typedb_driver::concept::Value;
@@ -26,6 +25,9 @@ const CORE_SCHEMA: &str = include_str!("../../core/gecko-engine/schema/core_sche
 const PRE_CORE: &str = include_str!("fixtures/schemas_pre_tightening/core_schema.tql");
 const PRE_MEM_TYPES: &str = include_str!("fixtures/schemas_pre_tightening/mem_types.tql");
 const PRE_MEM_FUNCTIONS: &str = include_str!("fixtures/schemas_pre_tightening/mem_functions.tql");
+const PRE_BT_MEM_TYPES: &str = include_str!("fixtures/schemas_pre_bitemporal/mem_types.tql");
+const PRE_BT_MEM_FUNCTIONS: &str =
+    include_str!("fixtures/schemas_pre_bitemporal/mem_functions.tql");
 
 /// Spec §2.3: the interval relation, with `belief`'s `plays` at `@card(1..)`.
 const VALIDITY_TYPES: &str = r#"define
@@ -114,17 +116,22 @@ const PRE_REDEFINED_CANONICAL_ENTITY_AT: &str = r#"redefine
       return { $other };
 "#;
 
-/// Applies the shipped core and mem schemas.
-async fn shipped_schema(db: &TestDb) {
+/// Applies the shipped core schema and the frozen mem schema from before
+/// `belief-validity` (`belief owns valid-from @card(1)`, no intervals).
+async fn pre_bitemporal_schema(db: &TestDb) {
     let mut router = db.router();
     router
         .apply_schema(CORE_SCHEMA)
         .await
         .expect("core schema applies");
+    let functions = PRE_BT_MEM_FUNCTIONS
+        .trim_start()
+        .strip_prefix("define")
+        .expect("the functions fragment starts with define");
     router
-        .apply_schema(MemGecko::new().schema())
+        .apply_schema(&format!("{}\n{functions}", PRE_BT_MEM_TYPES.trim_end()))
         .await
-        .expect("mem schema applies");
+        .expect("pre-bitemporal mem schema applies");
 }
 
 /// Applies the frozen pre-tightening core and mem schemas (`belief owns valid-from
@@ -223,7 +230,7 @@ fn statement<'a>(export: &'a str, head: &str) -> &'a str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn belief_validity_plays_card_is_checked_at_commit() {
     let db = TestDb::new("probe_bt_card");
-    shipped_schema(&db).await;
+    pre_bitemporal_schema(&db).await;
     let mut router = db.router();
 
     // Define and a row-less belief in one schema transaction.
@@ -256,7 +263,7 @@ async fn belief_validity_plays_card_is_checked_at_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn belief_validity_plays_card_accepts_a_belief_with_a_row() {
     let db = TestDb::new("probe_bt_card_ok");
-    shipped_schema(&db).await;
+    pre_bitemporal_schema(&db).await;
     let mut router = db.router();
 
     let tx = router.begin_schema().await.expect("schema tx");
@@ -289,7 +296,7 @@ async fn belief_validity_plays_card_accepts_a_belief_with_a_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn define_then_backfill_commits_in_one_schema_transaction() {
     let db = TestDb::new("probe_bt_backfill");
-    shipped_schema(&db).await;
+    pre_bitemporal_schema(&db).await;
     seed_legacy_belief(&db, "legacy", "2026-01-01T00:00:00", None).await;
     let mut router = db.router();
 
@@ -379,11 +386,11 @@ async fn assert_ownership_moved(db: &TestDb, other_owners: usize) {
 }
 
 /// `define`, a backfill, the three function redefines and the two `undefine owns`
-/// share one schema transaction, over today's shipped schema.
+/// share one schema transaction, over the pre-bitemporal schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership_removal_after_define_commits_in_one_schema_transaction() {
     let db = TestDb::new("probe_bt_undefine");
-    shipped_schema(&db).await;
+    pre_bitemporal_schema(&db).await;
     seed_legacy_belief(&db, "open", "2026-01-01T00:00:00", None).await;
     seed_legacy_belief(
         &db,
@@ -447,7 +454,7 @@ async fn read_ids(db: &TestDb) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership_removal_before_the_deletes_is_refused() {
     let db = TestDb::new("probe_bt_undefine_early");
-    shipped_schema(&db).await;
+    pre_bitemporal_schema(&db).await;
     seed_legacy_belief(
         &db,
         "open",
@@ -520,9 +527,9 @@ fn given_row(pairs: Vec<(&str, Value)>) -> GivenRows {
     given
 }
 
-/// Today's shipped schema upgraded in place to the §2.3 shape, with no data.
+/// The pre-bitemporal schema upgraded in place to the §2.3 shape, with no data.
 async fn bitemporal_schema(db: &TestDb) {
-    shipped_schema(db).await;
+    pre_bitemporal_schema(db).await;
     let mut router = db.router();
     let tx = router.begin_schema().await.expect("schema tx");
     tx.query(&format!("{VALIDITY_TYPES}{VALIDITY_PREDICATES}"))
@@ -1293,7 +1300,7 @@ async fn gate_calls(db: &TestDb) -> std::time::Duration {
 #[ignore = "seeds 10,000 beliefs twice; run on demand in release"]
 async fn bitemporal_reads_over_10k_beliefs_exceed_twice_the_baseline_for_believed_at_only() {
     let baseline_db = TestDb::new("probe_bt_cost_old");
-    shipped_schema(&baseline_db).await;
+    pre_bitemporal_schema(&baseline_db).await;
     seed_many(&baseline_db, false).await;
     let new_db = TestDb::new("probe_bt_cost_new");
     bitemporal_schema(&new_db).await;

@@ -185,6 +185,11 @@ impl Params {
         self.add(name, "datetime", GraphValue::Datetime(v));
     }
 
+    /// A datetime the graph store resolves to the batch's write stamp.
+    pub(crate) fn stamp(&mut self, name: &str) {
+        self.add(name, "datetime", GraphValue::WriteStamp);
+    }
+
     pub(crate) fn f(&mut self, name: &str, v: f64) {
         self.add(name, "double", GraphValue::Double(v));
     }
@@ -286,7 +291,7 @@ pub(crate) fn observe_ops(ctx: &RunContext, ep: &EpisodeDraft, id: &MemId) -> Ve
 /// The belief-insert ops shared by `assert_belief` and `supersede`'s new belief.
 /// Sets belief-state "asserted", valid-from, the ACT-R decay attrs (salience,
 /// base-activation, last-access) so recall's `retrieval-score` has inputs, plus the
-/// run + actor stamps.
+/// run + actor stamps, and the belief's one open interval from `ctx.occurred_at`.
 pub(crate) fn insert_belief_ops(
     ctx: &RunContext,
     b: &BeliefDraft,
@@ -322,7 +327,93 @@ pub(crate) fn insert_belief_ops(
            source-link (memory: $b, origin: $run), has origin-kind == $kind;
            ownership (owned: $b, owner: $ag), has visibility == $vis;"
     );
-    vec![ensure_run(ctx), ensure_agent(ctx), p.write(&body)]
+    vec![
+        ensure_run(ctx),
+        ensure_agent(ctx),
+        p.write(&body),
+        belief_validity_insert_op(id, ctx.occurred_at, None),
+    ]
+}
+
+/// One `belief-validity` row on belief `id`: world time `[vf, vt)`, open when `vt` is
+/// `None`, recorded from the write stamp. It must match exactly one belief.
+pub(crate) fn belief_validity_insert_op(
+    id: &MemId,
+    vf: DateTime,
+    vt: Option<DateTime>,
+) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.dt("vf", vf);
+    p.stamp("now");
+    let vto_frag = if let Some(vt) = vt {
+        p.dt("vto", vt);
+        ", has valid-to == $vto"
+    } else {
+        ""
+    };
+    p.write(&format!(
+        "match $b isa belief, has concept-id $bc; $bc == $bid;
+         insert belief-validity (subject: $b), has valid-from == $vf, has recorded-from == $now{vto_frag};"
+    ))
+    .expecting(1)
+}
+
+/// Truncates belief `old`'s currently believed row that contains `eff` and starts
+/// before it: closes the row's `recorded-to` at the write stamp and appends a row with
+/// the same `valid-from`, ending at `eff`, recorded from the stamp. It matches at most
+/// one row and carries no row expectation, so it must follow a `visible-to`-gated
+/// `expecting(1)` op on `old` in the same batch.
+pub(crate) fn truncate_validity_op(old: &MemId, eff: DateTime) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("oid", old.0.clone());
+    p.dt("eff", eff);
+    p.stamp("now");
+    p.write(
+        "match
+           $o isa belief, has concept-id $oc; $oc == $oid;
+           $v isa belief-validity, links (subject: $o), has valid-from $vf;
+           not { $v has recorded-to $rt; };
+           $vf < $eff;
+           not { $v has valid-to $vto; $vto <= $eff; };
+         update $v has recorded-to == $now;
+         insert belief-validity (subject: $o), has $vf, has valid-to == $eff,
+                has recorded-from == $now;",
+    )
+}
+
+/// Closes, at the write stamp, every currently believed row of belief `old` that
+/// starts at or after `eff`. It carries no row expectation, so it must follow a
+/// `visible-to`-gated `expecting(1)` op on `old` in the same batch.
+pub(crate) fn close_validity_from_op(old: &MemId, eff: DateTime) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("oid", old.0.clone());
+    p.dt("eff", eff);
+    p.stamp("now");
+    p.write(
+        "match
+           $o isa belief, has concept-id $oc; $oc == $oid;
+           $v isa belief-validity, links (subject: $o), has valid-from $vf;
+           not { $v has recorded-to $rt; };
+           $vf >= $eff;
+         update $v has recorded-to == $now;",
+    )
+}
+
+/// Closes, at the write stamp, every currently believed row of belief `id`. It
+/// carries no row expectation, so it must follow a `visible-to`-gated `expecting(1)`
+/// op on `id` in the same batch.
+pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.stamp("now");
+    p.write(
+        "match
+           $b isa belief, has concept-id $bc; $bc == $id;
+           $v isa belief-validity, links (subject: $b);
+           not { $v has recorded-to $rt; };
+         update $v has recorded-to == $now;",
+    )
 }
 
 /// The `derivation` for a belief: its evidence MemIds ARE its `source`s (so
@@ -378,23 +469,23 @@ pub(crate) fn derivation_op(
     Some(p.write(&body).expecting(1))
 }
 
-/// `supersede`: link old → new, flip old's belief-state to "superseded" and close
-/// old's validity window at `created_at`, the instant the successor's opens. The
-/// link matches only a currently asserted `old` that is `visible-to` `actor`, so
-/// superseding a superseded, retracted or out-of-scope belief matches no row and
-/// rolls the whole batch back.
+/// `supersede`: link old → new with the supersession stamped at the write stamp,
+/// flip old's belief-state to "superseded" and close old's `valid-to` at `closed_at`,
+/// the instant the successor's opens. The link matches only a currently asserted
+/// `old` that is `visible-to` `actor`, so superseding a superseded, retracted or
+/// out-of-scope belief matches no row and rolls the whole batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
     old: &MemId,
     new_id: &MemId,
     reason: &str,
-    created_at: DateTime,
+    closed_at: DateTime,
 ) -> Vec<GraphWrite> {
     let mut link = Params::new();
     link.s("oid", old.0.clone());
     link.s("nid", new_id.0.clone());
     link.s("reason", reason);
-    link.dt("ca", created_at);
+    link.stamp("ca");
     link.s("aid", actor.0.clone());
     let link_op = link
         .write(
@@ -417,7 +508,7 @@ pub(crate) fn supersession_ops(
         )
         .expecting(1);
 
-    vec![link_op, flip_op, close_valid_to_op(old, created_at)]
+    vec![link_op, flip_op, close_valid_to_op(old, closed_at)]
 }
 
 /// Closes belief `id`'s validity window at `at`: sets `valid-to` to `at` unless the
@@ -440,8 +531,9 @@ pub(crate) fn close_valid_to_op(id: &MemId, at: DateTime) -> GraphWrite {
 /// refused retract fails on.
 pub(crate) const RETRACTION_LINK_OP: usize = 2;
 
-/// `retract`: records who withdrew belief `id`, in which run and why, flips its
-/// belief-state to "retracted" and closes its validity window at `ctx.occurred_at`.
+/// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
+/// write stamp, flips its belief-state to "retracted" and closes its `valid-to` at
+/// `ctx.occurred_at`.
 /// The link matches only a currently asserted `id` that is `visible-to` the actor,
 /// so retracting a superseded, retracted, missing or out-of-scope belief matches no
 /// row and rolls the whole batch back. An absent `reason` writes no
@@ -455,7 +547,7 @@ pub(crate) fn retraction_ops(
     link.s("id", id.0.clone());
     link.s("aid", ctx.actor.0.clone());
     link.s("rid", ctx.run_id.to_string());
-    link.dt("ca", ctx.occurred_at);
+    link.stamp("ca");
     let reason_frag = match reason {
         Some(r) => {
             link.s("reason", r);
@@ -494,13 +586,15 @@ pub(crate) fn retraction_ops(
 }
 
 /// `contest`: a `contradiction` → `anomaly` hub over `claims` (2..), run + actor
-/// stamped. Every claim must be `visible-to` the actor.
+/// stamped, with the contradiction's `created-at` at the write stamp. Every claim
+/// must be `visible-to` the actor.
 pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -> Vec<GraphWrite> {
     let mut p = Params::new();
     p.s("anid", anomaly.0.clone());
     p.s("rid", ctx.run_id.to_string());
     p.s("aid", ctx.actor.0.clone());
     p.s("kind", origin_kind(&ctx.source));
+    p.stamp("ca");
     let mut match_lines = String::from(
         "$run isa doc-run, has run-id $rr; $rr == $rid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
     );
@@ -522,7 +616,7 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
     let body = format!(
         "match\n           {match_lines}         insert
            $an isa anomaly, has concept-id == $anid;
-           contradiction (hub: $an, {claim_roles});
+           contradiction (hub: $an, {claim_roles}), has created-at == $ca;
            source-link (memory: $an, origin: $run), has origin-kind == $kind;
            ownership (owned: $an, owner: $ag);"
     );
@@ -551,7 +645,7 @@ fn visible_item_clause(var: &str, tag: &str) -> String {
 }
 
 /// `rests_on`: a `rests-on` edge (resting depends on assumptions 1..), stamped with
-/// the declaring agent, the run and `occurred_at`. The link op matches only when the
+/// the declaring agent, the run and the write stamp. The link op matches only when the
 /// resting item and every assumption are visible to the actor, so it is
 /// `expecting(1)` and follows the run and agent ensures.
 pub(crate) fn rests_on_ops(
@@ -563,7 +657,7 @@ pub(crate) fn rests_on_ops(
     p.s("res", resting.0.clone());
     p.s("rid", ctx.run_id.to_string());
     p.s("aid", ctx.actor.0.clone());
-    p.dt("ca", ctx.occurred_at);
+    p.stamp("ca");
     let mut match_lines = String::from(
         "$run isa doc-run, has run-id $rr; $rr == $rid;
            $ag isa agent, has agent-id $aa; $aa == $aid;

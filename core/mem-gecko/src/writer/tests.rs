@@ -1344,8 +1344,8 @@ fn retraction_ops_expectations() {
         link.rows
     );
     assert!(
-        link.rows[0].contains(&gecko_extension_api::GraphValue::Datetime(at)),
-        "{:?}",
+        link.rows[0].contains(&gecko_extension_api::GraphValue::WriteStamp),
+        "the retraction is stamped at the write stamp: {:?}",
         link.rows
     );
     let bare = crate::tql::retraction_ops(&ctx, &id, None);

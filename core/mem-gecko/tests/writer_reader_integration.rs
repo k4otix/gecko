@@ -897,7 +897,10 @@ async fn a_legacy_superseded_belief_without_valid_to_ends_at_its_supersession() 
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "legacy view").await;
-    let new = w
+    // A legacy supersession's created-at is the instant of the supersede.
+    let new = fx
+        .writer_stamping_at(dt("2026-03-01T00:00:00Z"))
+        .await
         .supersede(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
             old.clone(),
@@ -2897,7 +2900,10 @@ async fn retract_flips_state_closes_the_window_and_records_who_and_why() {
     )
     .await;
     let ctx = ctx_at("agent-1", dt("2026-03-01T00:00:00Z"));
-    let radius = w
+    // The retraction's created-at is its write stamp.
+    let radius = fx
+        .writer_stamping_at(dt("2026-03-01T00:00:00Z"))
+        .await
         .retract(&ctx, b.clone(), Some("wrong host"))
         .await
         .unwrap();
@@ -3264,7 +3270,10 @@ async fn rests_on_stamps_the_declarer_the_run_and_the_time() {
 
     // A second run, at a later time, declares the dependency: its run node is new.
     let ctx2 = ctx_at("agent-1", dt("2026-02-01T00:00:00Z"));
-    w.rests_on(&ctx2, b.clone(), std::slice::from_ref(&a))
+    // The edge's created-at is its write stamp.
+    fx.writer_stamping_at(dt("2026-02-01T00:00:00Z"))
+        .await
+        .rests_on(&ctx2, b.clone(), std::slice::from_ref(&a))
         .await
         .expect("rests_on");
 
@@ -3667,5 +3676,488 @@ async fn stamps_strictly_increase_per_database_in_commit_order() {
         .and_utc();
         assert_eq!(parsed, returned[i], "the stored stamp is the returned one");
     }
+    fx.drop_db().await;
+}
+
+// ── Bitemporal intervals: `belief-validity` rows ─────────────────────────────
+
+/// A `belief-validity` row: (valid-from, valid-to, recorded-from, recorded-to).
+type ValidityRow = (DateTime, Option<DateTime>, DateTime, Option<DateTime>);
+
+/// A fetched graph datetime as a UTC instant.
+fn graph_dt(v: &serde_json::Value) -> DateTime {
+    let text = v.as_str().unwrap_or_else(|| panic!("a datetime: {v}"));
+    chrono::NaiveDateTime::parse_from_str(text.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
+        .unwrap_or_else(|e| panic!("a datetime `{text}`: {e}"))
+        .and_utc()
+}
+
+/// A fetched optional graph datetime: `None` when the attribute is absent.
+fn graph_dt_opt(v: &serde_json::Value) -> Option<DateTime> {
+    (!v.is_null()).then(|| graph_dt(v))
+}
+
+/// A fetched `belief-validity` row.
+fn validity_row(d: &serde_json::Value) -> ValidityRow {
+    (
+        graph_dt(&d["vf"]),
+        graph_dt_opt(&d["vt"]),
+        graph_dt(&d["rf"]),
+        graph_dt_opt(&d["rt"]),
+    )
+}
+
+/// Every `belief-validity` row of belief `id`, sorted.
+async fn validity_rows(fx: &Fixture, id: &MemId) -> Vec<ValidityRow> {
+    let docs = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 $v isa belief-validity, links (subject: $b);
+               fetch {{ "vf": $v.valid-from, "vt": $v.valid-to,
+                        "rf": $v.recorded-from, "rt": $v.recorded-to }};"#,
+            id.0
+        ))
+        .await;
+    let mut rows: Vec<ValidityRow> = docs.iter().map(validity_row).collect();
+    rows.sort();
+    rows
+}
+
+/// Every `belief-validity` row in the database with its belief's concept-id, sorted.
+async fn all_validity_rows(fx: &Fixture) -> Vec<(String, ValidityRow)> {
+    let docs = fx
+        .raw_fetch(
+            r#"match $v isa belief-validity, links (subject: $b); $b has concept-id $id;
+               fetch { "id": $id, "vf": $v.valid-from, "vt": $v.valid-to,
+                       "rf": $v.recorded-from, "rt": $v.recorded-to };"#,
+        )
+        .await;
+    let mut rows: Vec<(String, ValidityRow)> = docs
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap().to_string(), validity_row(d)))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// A TypeQL datetime literal for `t`.
+fn tql_dt(t: DateTime) -> String {
+    t.naive_utc().format("%Y-%m-%dT%H:%M:%S%.f").to_string()
+}
+
+/// The concept-ids of the beliefs a query binding `$b` returns, sorted.
+async fn belief_ids(fx: &Fixture, query: &str) -> Vec<String> {
+    let mut ids: Vec<String> = fx
+        .raw_fetch(&format!(
+            r#"{query} $b has concept-id $id; fetch {{ "id": $id }};"#
+        ))
+        .await
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The concept-ids `believed-as-of(vt, tt)` returns, sorted.
+async fn believed_as_of_ids(fx: &Fixture, vt: DateTime, tt: DateTime) -> Vec<String> {
+    belief_ids(
+        fx,
+        &format!(
+            "match let $b in believed-as-of({}, {});",
+            tql_dt(vt),
+            tql_dt(tt)
+        ),
+    )
+    .await
+}
+
+/// The concept-ids of the beliefs for which `held-as-of(b, vt, tt)` is true, sorted.
+async fn held_as_of_ids(fx: &Fixture, vt: DateTime, tt: DateTime) -> Vec<String> {
+    belief_ids(
+        fx,
+        &format!(
+            "match $b isa belief; true == held-as-of($b, {}, {});",
+            tql_dt(vt),
+            tql_dt(tt)
+        ),
+    )
+    .await
+}
+
+/// Whether `holds-at(id, vt)` is true.
+async fn holds_at(fx: &Fixture, id: &MemId, vt: DateTime) -> bool {
+    belief_ids(
+        fx,
+        &format!(
+            r#"match $b isa belief, has concept-id "{}"; true == holds-at($b, {});"#,
+            id.0,
+            tql_dt(vt)
+        ),
+    )
+    .await
+    .contains(&id.0)
+}
+
+impl Fixture {
+    /// A writer whose writes are stamped by a fresh stamper over a clock fixed at
+    /// `at`, so its first write is stamped exactly `at`.
+    async fn writer_stamping_at(&self, at: DateTime) -> MemWriter {
+        let handle = self
+            .shared
+            .lock()
+            .await
+            .graph_handle()
+            .await
+            .expect("graph handle")
+            .with_clock(Arc::new(gecko_engine::db::write_stamp::FixedClock(at)));
+        MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
+    }
+}
+
+/// An episode observed at `at`, for evidence.
+async fn observe_at(w: &MemWriter, owner: &str, at: DateTime, text: &str) -> MemId {
+    w.observe(
+        &ctx_at(owner, at),
+        EpisodeDraft {
+            text: text.to_string(),
+            event_time: at,
+            ingest_time: at,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn assert_writes_one_open_interval_from_occurred_at_recorded_at_the_stamp() {
+    let fx = Fixture::new().await;
+    let stamp = dt("2026-03-08T07:30:00Z");
+    let w = fx.writer_stamping_at(stamp).await;
+    let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "host x is internal").await;
+    assert_eq!(
+        validity_rows(&fx, &b).await,
+        vec![(dt("2026-01-01T00:00:00Z"), None, stamp, None)],
+        "one open interval from occurred_at, recorded from the stamp"
+    );
+    fx.drop_db().await;
+}
+
+/// The late world change of design §1.2: B1 is asserted on Jan 1 with evidence, and
+/// on Mar 15 the world is learned to have changed on Feb 15. Returns B1, B2 and
+/// B1's evidence.
+async fn late_world_change(fx: &Fixture) -> (MemId, MemId, MemId) {
+    let jan1 = dt("2026-01-01T00:00:00Z");
+    let w = fx.writer_stamping_at(jan1).await;
+    let ep = observe_at(&w, "agent-1", jan1, "scan shows host x internal").await;
+    let b1 = w
+        .assert_belief(
+            &ctx_at("agent-1", jan1),
+            belief("host x is internal", "agent-1", 0.8),
+            std::slice::from_ref(&ep),
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let b2 = fx
+        .writer_stamping_at(dt("2026-03-15T00:00:00Z"))
+        .await
+        .supersede(
+            &ctx_at("agent-1", dt("2026-02-15T00:00:00Z")),
+            b1.clone(),
+            belief("host x is internet-facing", "agent-1", 0.8),
+            "exposed since feb 15",
+        )
+        .await
+        .unwrap();
+    (b1, b2, ep)
+}
+
+#[tokio::test]
+async fn a_late_world_change_keeps_the_as_of_record() {
+    let fx = Fixture::new().await;
+    let (b1, b2, ep) = late_world_change(&fx).await;
+    let (jan1, feb15, mar15) = (
+        dt("2026-01-01T00:00:00Z"),
+        dt("2026-02-15T00:00:00Z"),
+        dt("2026-03-15T00:00:00Z"),
+    );
+
+    assert_eq!(
+        validity_rows(&fx, &b1).await,
+        vec![
+            (jan1, None, jan1, Some(mar15)),
+            (jan1, Some(feb15), mar15, None),
+        ],
+        "B1: r1 closed on system time at the stamp, r2 ending at the effective time"
+    );
+    assert_eq!(
+        validity_rows(&fx, &b2).await,
+        vec![(feb15, None, mar15, None)],
+        "B2: r3 from the effective time, recorded from the stamp"
+    );
+
+    let (feb10, feb25) = (dt("2026-02-10T00:00:00Z"), dt("2026-02-25T00:00:00Z"));
+    assert_eq!(
+        believed_as_of_ids(&fx, feb25, feb25).await,
+        vec![b1.0.clone()],
+        "as recorded on Feb 25, B1 held on Feb 25"
+    );
+    assert_eq!(
+        believed_as_of_ids(&fx, feb25, dt("2026-03-16T00:00:00Z")).await,
+        vec![b2.0.clone()],
+        "as recorded after Mar 15, B2 held on Feb 25"
+    );
+    assert!(holds_at(&fx, &b1, feb10).await, "B1 holds on Feb 10 (r2)");
+    assert!(
+        !holds_at(&fx, &b1, feb25).await,
+        "B1 no longer holds on Feb 25"
+    );
+    assert!(holds_at(&fx, &b2, feb25).await, "B2 holds on Feb 25 (r3)");
+    assert!(
+        !holds_at(&fx, &b2, feb10).await,
+        "B2 does not hold on Feb 10"
+    );
+
+    let sources = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 derivation (derived: $b, source: $s); $s has concept-id $sid;
+               fetch {{ "s": $sid }};"#,
+            b1.0
+        ))
+        .await;
+    assert_eq!(
+        sources.len(),
+        1,
+        "B1's derivation still links B1: {sources:?}"
+    );
+    assert_eq!(sources[0]["s"], ep.0.as_str());
+    let owners = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 ownership (owned: $b, owner: $ag); $ag has agent-id $aid;
+               fetch {{ "aid": $aid }};"#,
+            b1.0
+        ))
+        .await;
+    assert_eq!(owners.len(), 1, "B1's ownership still links B1: {owners:?}");
+    assert_eq!(owners[0]["aid"], "agent-1");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn believed_as_of_agrees_with_held_as_of() {
+    let fx = Fixture::new().await;
+    late_world_change(&fx).await;
+    let worlds = [
+        "2025-12-31T23:59:59Z",
+        "2026-01-01T00:00:00Z",
+        "2026-02-14T23:59:59Z",
+        "2026-02-15T00:00:00Z",
+        "2026-02-25T00:00:00Z",
+        "2026-03-15T00:00:00Z",
+    ];
+    let systems = [
+        "2025-12-31T23:59:59Z",
+        "2026-01-01T00:00:00Z",
+        "2026-02-25T00:00:00Z",
+        "2026-03-14T23:59:59Z",
+        "2026-03-15T00:00:00Z",
+        "2026-03-16T00:00:00Z",
+    ];
+    let mut nonempty = 0;
+    for vt in worlds {
+        for tt in systems {
+            let (vt, tt) = (dt(vt), dt(tt));
+            let scan = believed_as_of_ids(&fx, vt, tt).await;
+            assert_eq!(
+                scan,
+                held_as_of_ids(&fx, vt, tt).await,
+                "believed-as-of({vt}, {tt}) is the beliefs held-as-of then"
+            );
+            nonempty += usize::from(!scan.is_empty());
+        }
+    }
+    assert!(nonempty > 0, "some points hold a belief");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_world_change_never_rewrites_a_committed_valid_to() {
+    let fx = Fixture::new().await;
+    let (_, b2, _) = late_world_change(&fx).await;
+    let windows = |rows: &[(String, ValidityRow)]| {
+        rows.iter()
+            .map(|(id, (vf, vt, rf, _))| (id.clone(), *vf, *vt, *rf))
+            .collect::<Vec<_>>()
+    };
+    let before = all_validity_rows(&fx).await;
+    assert!(
+        before.iter().any(|(_, (_, vt, _, _))| vt.is_some()),
+        "a committed valid-to exists before the second change: {before:?}"
+    );
+    fx.writer_stamping_at(dt("2026-05-01T00:00:00Z"))
+        .await
+        .supersede(
+            &ctx_at("agent-1", dt("2026-04-01T00:00:00Z")),
+            b2,
+            belief("host x is decommissioned", "agent-1", 0.8),
+            "retired apr 1",
+        )
+        .await
+        .unwrap();
+    let after = all_validity_rows(&fx).await;
+    let after_windows = windows(&after);
+    for row in windows(&before) {
+        assert!(
+            after_windows.contains(&row),
+            "the committed row {row:?} keeps its window; after: {after:?}"
+        );
+    }
+    assert!(after.len() > before.len(), "the change appended rows");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_same_instant_world_change_closes_the_old_interval_without_a_truncated_row() {
+    let fx = Fixture::new().await;
+    let t = dt("2026-01-01T00:00:00Z");
+    let w = fx.writer_stamping_at(dt("2026-01-01T00:00:05Z")).await;
+    let b1 = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first take").await;
+    let b2 = w
+        .supersede(
+            &ctx_at("agent-1", t),
+            b1.clone(),
+            belief("second take", "agent-1", 0.8),
+            "same run",
+        )
+        .await
+        .unwrap();
+    let rows = validity_rows(&fx, &b1).await;
+    assert_eq!(rows.len(), 1, "no truncated row: {rows:?}");
+    let (vf, vt, rf, rt) = rows[0];
+    assert_eq!((vf, vt), (t, None), "the committed window is untouched");
+    let closed = rt.expect("the old interval is closed on system time");
+    assert!(closed > rf, "{rows:?}");
+    assert_eq!(
+        validity_rows(&fx, &b2).await,
+        vec![(t, None, closed, None)],
+        "the successor's interval is recorded from the closing stamp"
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_retract_closes_every_open_interval() {
+    let fx = Fixture::new().await;
+    let w = fx.writer_stamping_at(dt("2026-01-01T00:00:00Z")).await;
+    let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "flaky claim").await;
+    // A second current interval, later in world time.
+    fx.raw_write(&format!(
+        r#"match $b isa belief, has concept-id "{}";
+           insert belief-validity (subject: $b), has valid-from 2026-06-01T00:00:00,
+                  has recorded-from 2026-01-02T00:00:00;"#,
+        b.0
+    ))
+    .await;
+    let stamp = dt("2026-03-01T00:00:00Z");
+    fx.writer_stamping_at(stamp)
+        .await
+        .retract(&ctx_at("agent-1", stamp), b.clone(), Some("never true"))
+        .await
+        .unwrap();
+    let rows = validity_rows(&fx, &b).await;
+    assert_eq!(rows.len(), 2, "no row is added: {rows:?}");
+    for (_, _, _, rt) in &rows {
+        assert_eq!(*rt, Some(stamp), "every open interval is closed: {rows:?}");
+    }
+    fx.drop_db().await;
+}
+
+/// The `recorded-to` values on belief `id`'s closed rows.
+async fn closed_at(fx: &Fixture, id: &MemId) -> Vec<DateTime> {
+    validity_rows(fx, id)
+        .await
+        .iter()
+        .filter_map(|r| r.3)
+        .collect()
+}
+
+#[tokio::test]
+async fn edges_and_intervals_share_the_write_stamp() {
+    let fx = Fixture::new().await;
+    let w = fx.writer_stamping_at(dt("2026-01-01T00:00:00Z")).await;
+    let b1 = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "b1").await;
+    let c1 = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "c1").await;
+    let c2 = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "c2").await;
+
+    let mar15 = dt("2026-03-15T00:00:00Z");
+    let b2 = fx
+        .writer_stamping_at(mar15)
+        .await
+        .supersede(
+            &ctx_at("agent-1", dt("2026-02-15T00:00:00Z")),
+            b1.clone(),
+            belief("b2", "agent-1", 0.8),
+            "changed",
+        )
+        .await
+        .unwrap();
+    let superseded = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 $s isa supersession, links (superseded: $b), has created-at $ca;
+               fetch {{ "ca": $ca }};"#,
+            b1.0
+        ))
+        .await;
+    assert_eq!(superseded.len(), 1, "{superseded:?}");
+    assert_eq!(closed_at(&fx, &b1).await, vec![mar15]);
+    assert_eq!(graph_dt(&superseded[0]["ca"]), mar15, "supersession");
+
+    let apr1 = dt("2026-04-01T00:00:00Z");
+    fx.writer_stamping_at(apr1)
+        .await
+        .retract(
+            &ctx_at("agent-1", dt("2026-03-20T00:00:00Z")),
+            c1.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let retracted = retractions_of(&fx, &c1).await;
+    assert_eq!(retracted.len(), 1, "{retracted:?}");
+    assert_eq!(closed_at(&fx, &c1).await, vec![apr1]);
+    assert_eq!(graph_dt(&retracted[0]["ca"]), apr1, "retraction");
+
+    let may1 = dt("2026-05-01T00:00:00Z");
+    fx.writer_stamping_at(may1)
+        .await
+        .contest(
+            &ctx_at("agent-1", dt("2026-04-20T00:00:00Z")),
+            &[b2.clone(), c2.clone()],
+        )
+        .await
+        .unwrap();
+    let contested = fx
+        .raw_fetch(r#"match $c isa contradiction, has created-at $ca; fetch { "ca": $ca };"#)
+        .await;
+    assert_eq!(contested.len(), 1, "{contested:?}");
+    assert_eq!(graph_dt(&contested[0]["ca"]), may1, "contradiction");
+
+    let jun1 = dt("2026-06-01T00:00:00Z");
+    fx.writer_stamping_at(jun1)
+        .await
+        .rests_on(
+            &ctx_at("agent-1", dt("2026-05-20T00:00:00Z")),
+            c2.clone(),
+            std::slice::from_ref(&b2),
+        )
+        .await
+        .unwrap();
+    let rests = rests_on_edges(&fx, &c2).await;
+    assert_eq!(rests.len(), 1, "{rests:?}");
+    assert_eq!(graph_dt(&rests[0]["ca"]), jun1, "rests-on");
     fx.drop_db().await;
 }

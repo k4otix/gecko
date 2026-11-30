@@ -247,16 +247,16 @@ impl EpistemicWriter for MemWriter {
         }
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded, with old's
-        // window closed, commit first.
+        // window closed, commit first. The world changed at `eff`: old's interval that
+        // contains it is truncated there, and its intervals from `eff` on are closed.
+        let eff = ctx.occurred_at;
         let mut ops = tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(
-            &ctx.actor,
-            &old,
-            &new_id,
-            reason,
-            ctx.occurred_at,
+            &ctx.actor, &old, &new_id, reason, eff,
         ));
+        ops.push(tql::truncate_validity_op(&old, eff));
+        ops.push(tql::close_validity_from_op(&old, eff));
         self.graph
             .write(&ops)
             .await
@@ -282,7 +282,8 @@ impl EpistemicWriter for MemWriter {
         id: MemId,
         reason: Option<&str>,
     ) -> Result<Vec<MemId>> {
-        let ops = tql::retraction_ops(ctx, &id, reason);
+        let mut ops = tql::retraction_ops(ctx, &id, reason);
+        ops.push(tql::close_open_validity_op(&id));
         self.graph
             .write(&ops)
             .await

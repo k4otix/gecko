@@ -632,6 +632,43 @@ async fn an_unstamped_rests_on_is_refused_at_commit() {
     drop_db(router, &name).await;
 }
 
+#[tokio::test]
+async fn contradiction_created_at_is_optional() {
+    let (mut router, name) = fresh_db().await;
+    write_seed(&mut router, ROLE_PLAYERS)
+        .await
+        .expect("insert the role players");
+    write_seed(&mut router, &CONTRADICTION.insert(None))
+        .await
+        .expect("a contradiction with no created-at commits");
+    write_seed(
+        &mut router,
+        &format!(
+            "{MATCH_PLAYERS} insert contradiction (hub: $an, claim: $b1, claim: $b2), \
+             has created-at 2026-01-02T00:00:00;"
+        ),
+    )
+    .await
+    .expect("a contradiction with a created-at commits");
+    let stamped = fetch(
+        &mut router,
+        r#"match $c isa contradiction, has created-at $ca; fetch { "ca": $ca };"#,
+    )
+    .await;
+    assert_eq!(stamped.len(), 1, "{stamped:?}");
+    let err = write_seed(
+        &mut router,
+        &format!(
+            "{MATCH_PLAYERS} insert contradiction (hub: $an, claim: $b1, claim: $b2), \
+             has created-at 2026-01-02T00:00:00, has created-at 2026-01-03T00:00:00;"
+        ),
+    )
+    .await
+    .expect_err("a contradiction with two created-at values commits");
+    assert!(err.contains("created-at"), "{err}");
+    drop_db(router, &name).await;
+}
+
 missing_role_refused! {
     a_derivation_missing_its_derived_is_refused_at_commit: DERIVATION, "derived";
     a_contradiction_missing_its_hub_is_refused_at_commit: CONTRADICTION, "hub";
