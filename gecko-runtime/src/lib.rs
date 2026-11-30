@@ -215,7 +215,8 @@ impl GeckoRuntime {
     /// returns whether a handle was open. Runs still holding the handle finish with
     /// it but no longer write the file. The runtime keeps one handle per database a
     /// run has touched, with no other bound: a host serving many databases calls
-    /// this to release the ones it is done with. `drop_database` evicts too.
+    /// this to release the ones it is done with. `drop_database` evicts too. It may
+    /// wait for an index save already under way.
     pub fn evict_index(&self, database: &str) -> bool {
         self.inner.resources.evict_index(database)
     }

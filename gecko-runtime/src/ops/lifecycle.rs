@@ -413,9 +413,15 @@ impl GeckoRuntime {
         drop(router);
         // A database recreated under this name must not see the old index handle;
         // evicting detaches it, so a run still holding it cannot rewrite the file
-        // removed below.
-        if inner.cfg.semantic_index.enabled && may_have_reached {
-            inner.resources.evict_index(database);
+        // removed below. The detach waits out a persist under way, on the blocking
+        // pool; if it fails, the file is left in place.
+        let mut detach_failed = None;
+        if inner.cfg.semantic_index.enabled
+            && may_have_reached
+            && let Some(open) = inner.resources.take_index(database)
+            && let Err(e) = blocking("index detach", move || open.index.detach()).await
+        {
+            detach_failed = Some(e);
         }
         deleted.map_err(|e| {
             inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
@@ -430,6 +436,15 @@ impl GeckoRuntime {
             warnings: Vec::new(),
         };
         if !inner.cfg.semantic_index.enabled {
+            return Ok(outcome);
+        }
+        if let Some(e) = detach_failed {
+            let message = format!(
+                "the index file of '{database}' was kept: its open handle could not be \
+                 detached ({e})"
+            );
+            outcome.warnings.push(message.clone());
+            self.observer.event(RuntimeEvent::IndexWarning { message });
             return Ok(outcome);
         }
         let cleanup = {

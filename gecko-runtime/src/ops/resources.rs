@@ -129,7 +129,7 @@ impl RunResources {
         match opened {
             Ok(open) => {
                 let open = Arc::clone(open);
-                self.settle(database, &slot, &open);
+                self.settle(database, &slot, &open).await;
                 Ok(open)
             }
             Err(e) => {
@@ -185,14 +185,18 @@ impl RunResources {
 
     /// Detaches `open`, the handle `slot` holds, when `slot` was evicted while it
     /// opened. An eviction after this check finds the handle in the slot and
-    /// detaches it itself.
-    fn settle(&self, database: &str, slot: &IndexSlot, open: &OpenIndex) {
+    /// detaches it itself. The detach waits out a persist under way, so it runs on
+    /// the blocking pool; a failure warns.
+    async fn settle(&self, database: &str, slot: &IndexSlot, open: &Arc<OpenIndex>) {
         let evicted = !self
             .cache()
             .get(database)
             .is_some_and(|cached| Arc::ptr_eq(cached, slot));
         if evicted {
-            open.index.detach();
+            let open = Arc::clone(open);
+            if let Err(e) = blocking("index detach", move || open.index.detach()).await {
+                tracing::warn!(database, error = %e, "semantic index: detach failed");
+            }
         }
     }
 
@@ -207,16 +211,24 @@ impl RunResources {
     /// Forgets `database`'s index handle and detaches it, so runs still holding it
     /// stop writing its file and the next run opens the file afresh. An open in
     /// flight completes on the forgotten slot and detaches its own handle. Returns
-    /// whether an opened handle was evicted.
+    /// whether an opened handle was evicted. The detach waits out a persist under
+    /// way.
     pub(crate) fn evict_index(&self, database: &str) -> bool {
-        let slot = self.cache().remove(database);
-        match slot.and_then(|slot| slot.get().cloned()) {
+        match self.take_index(database) {
             Some(open) => {
                 open.index.detach();
                 true
             }
             None => false,
         }
+    }
+
+    /// Forgets `database`'s index handle and returns it when it had opened, for the
+    /// caller to detach. An open in flight completes on the forgotten slot and
+    /// detaches its own handle.
+    pub(crate) fn take_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
+        let slot = self.cache().remove(database);
+        slot.and_then(|slot| slot.get().cloned())
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IndexSlot>> {
@@ -477,7 +489,7 @@ mod tests {
         slot.set(Arc::clone(&stale))
             .ok()
             .expect("the open completes");
-        res.settle("d", &slot, &stale);
+        res.settle("d", &slot, &stale).await;
         assert!(
             res.cached_index("d").is_none(),
             "the stale handle is not cached"
