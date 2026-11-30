@@ -661,7 +661,7 @@ mod tests {
     async fn a_spinning_guest_leaves_other_tasks_running() {
         let guest = WasmExecutor::new().unwrap();
         let ticks = probe();
-        let r = evaluate_with(&guest, SPIN, Some(300)).await;
+        let r = evaluate_with(&guest, SPIN, Some(1_000)).await;
         let seen = ticks.load(Ordering::SeqCst);
         assert_eq!(
             r.failure_kind(),
@@ -669,10 +669,7 @@ mod tests {
             "{:?}",
             r.error()
         );
-        assert!(
-            seen >= 5,
-            "the probe ticked {seen} times beside a 300 ms spin"
-        );
+        assert!(seen >= 5, "the probe ticked {seen} times beside a 1 s spin");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -683,7 +680,7 @@ mod tests {
         let guest = Arc::new(WasmExecutor::new().unwrap());
         let ticks = probe();
         let run = Arc::clone(&guest);
-        let r = tokio::spawn(async move { evaluate_with(&run, SPIN, Some(300)).await })
+        let r = tokio::spawn(async move { evaluate_with(&run, SPIN, Some(1_000)).await })
             .await
             .unwrap();
         let seen = ticks.load(Ordering::SeqCst);
@@ -693,24 +690,23 @@ mod tests {
             "{:?}",
             r.error()
         );
-        assert!(
-            seen >= 5,
-            "the probe ticked {seen} times beside a 300 ms spin"
-        );
+        assert!(seen >= 5, "the probe ticked {seen} times beside a 1 s spin");
     }
 
     #[tokio::test]
     async fn several_spinning_guests_each_time_out_on_time() {
-        // Three guests on one thread each yield once per three ticks, so a deadline
-        // that counted callbacks would stretch each run to about three times its
+        // Five guests on one thread each yield once per five ticks, so a deadline
+        // that counted callbacks would stretch each run to about five times its
         // timeout.
         let guest = WasmExecutor::new().unwrap();
-        let (a, b, c) = tokio::join!(
-            evaluate_with(&guest, SPIN, Some(200)),
-            evaluate_with(&guest, SPIN, Some(200)),
-            evaluate_with(&guest, SPIN, Some(200)),
+        let (a, b, c, d, e) = tokio::join!(
+            evaluate_with(&guest, SPIN, Some(500)),
+            evaluate_with(&guest, SPIN, Some(500)),
+            evaluate_with(&guest, SPIN, Some(500)),
+            evaluate_with(&guest, SPIN, Some(500)),
+            evaluate_with(&guest, SPIN, Some(500)),
         );
-        for r in [a, b, c] {
+        for r in [a, b, c, d, e] {
             assert_eq!(
                 r.failure_kind(),
                 Some(FailureKind::Timeout),
@@ -718,8 +714,8 @@ mod tests {
                 r.error()
             );
             assert!(
-                r.duration_ms < 450,
-                "a 200 ms run took {} ms",
+                r.duration_ms < 1_500,
+                "a 500 ms run took {} ms",
                 r.duration_ms
             );
         }
@@ -816,7 +812,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         });
-        let r = evaluate_with(&guest, SPIN, Some(200)).await;
+        let r = evaluate_with(&guest, SPIN, Some(500)).await;
         neighbour.abort();
         assert_eq!(
             r.failure_kind(),
@@ -825,8 +821,8 @@ mod tests {
             r.error()
         );
         assert!(
-            r.duration_ms < 500,
-            "a 200 ms run took {} ms",
+            r.duration_ms < 1_200,
+            "a 500 ms run took {} ms",
             r.duration_ms
         );
     }

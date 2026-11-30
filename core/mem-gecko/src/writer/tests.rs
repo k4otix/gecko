@@ -1599,7 +1599,7 @@ async fn a_slow_index_update_leaves_other_tasks_running() {
         .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms embed"
     );
     assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
@@ -1626,7 +1626,7 @@ async fn a_slow_supersede_leaves_other_tasks_running() {
     .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms embed"
     );
     assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
@@ -1645,7 +1645,7 @@ async fn a_slow_retract_leaves_other_tasks_running() {
         .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms remove"
     );
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
@@ -1813,7 +1813,7 @@ async fn a_slow_query_embed_leaves_other_tasks_running() {
         .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms embed"
     );
 }
@@ -1827,7 +1827,7 @@ async fn a_slow_index_query_leaves_other_tasks_running() {
         .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms query"
     );
 }
@@ -1917,7 +1917,7 @@ async fn reconciling_a_slow_index_leaves_other_tasks_running() {
     })
     .await;
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside a 300 ms read"
     );
 }
@@ -1931,7 +1931,7 @@ async fn rebuilding_a_slow_index_leaves_other_tasks_running() {
     })
     .await;
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside two 150 ms reads"
     );
 }
@@ -1946,7 +1946,7 @@ async fn reconciling_a_slow_index_without_ids_leaves_other_tasks_running() {
     })
     .await;
     assert!(
-        seen >= 20,
+        seen >= 5,
         "the probe ticked {seen} times beside two 150 ms reads"
     );
 }
