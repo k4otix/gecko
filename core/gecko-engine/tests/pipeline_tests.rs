@@ -36,6 +36,7 @@ async fn test_pipeline_executes_program() {
         scopes: &[],
         timeout_ms: None,
         args: None,
+        stop: None,
     };
 
     let result = execute_playbook(
@@ -76,6 +77,7 @@ async fn test_pipeline_enforces_scopes() {
         scopes: &[],
         timeout_ms: None,
         args: None,
+        stop: None,
     };
 
     let result = execute_playbook(

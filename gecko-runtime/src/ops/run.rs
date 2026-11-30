@@ -507,6 +507,7 @@ impl Database {
             scopes: &playbook.scopes,
             timeout_ms: playbook.timeout_ms,
             args,
+            stop: None,
         };
         let result = pipeline::execute_playbook(
             &run,

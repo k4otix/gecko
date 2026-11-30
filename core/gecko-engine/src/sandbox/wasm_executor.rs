@@ -87,7 +87,14 @@ pub struct SandboxRun<'a> {
     pub timeout_ms: Option<u64>,
     /// The run arguments the guest reads as `gecko.args`; `None` gives it `{}`.
     pub args: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    /// When raised after a host call returns, the guest stops there with a trap.
+    pub stop: Option<&'a Arc<AtomicBool>>,
 }
+
+/// The trap a host call raises when the run's stop flag is up after it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RunStopped(String);
 
 /// Why a guest-supplied string could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +267,8 @@ struct ExecutorCtx {
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
+    /// The run's stop flag, checked after every host call.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 pub struct WasmExecutor {
@@ -335,6 +344,7 @@ impl WasmExecutor {
             scopes,
             timeout_ms,
             args,
+            stop,
         } = run;
         let start_time = std::time::Instant::now();
         let elapsed_ms = || u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0);
@@ -399,6 +409,7 @@ impl WasmExecutor {
             allowed_scopes: scopes.to_vec(),
             extension_callback,
             pending_reply: None,
+            stop: stop.cloned(),
         };
         let mut store = Store::new(&self.engine, ctx);
         store.limiter(|ctx| &mut ctx.limits);
@@ -449,6 +460,7 @@ impl WasmExecutor {
                     caller.data_mut().pending_reply = None;
                     let memory = guest_memory(&mut caller)?;
 
+                    let mut called = None;
                     let res: Result<String, String> = (|| {
                         let mem = memory.data(&caller);
                         let ext_name =
@@ -486,9 +498,18 @@ impl WasmExecutor {
                             .extension_callback
                             .clone()
                             .ok_or_else(|| "No extensions loaded".to_string())?;
+                        called = Some(format!("{ext_name}.{func_name}"));
                         callback(&ext_name, &func_name, args).map(|v| v.to_string())
                     })();
 
+                    // A raised stop flag ends the run at the call that raised it.
+                    if let (Some(call), Some(stop)) = (&called, &caller.data().stop)
+                        && stop.load(Ordering::SeqCst)
+                    {
+                        return Err(wasmtime::Error::new(RunStopped(format!(
+                            "{call}: the graph server was lost; the run stops"
+                        ))));
+                    }
                     let (bytes, ret) = stash_outcome(res);
                     caller.data_mut().pending_reply = Some(bytes);
                     Ok(ret)
@@ -550,6 +571,9 @@ impl WasmExecutor {
                     "guest output exceeded the 10 MiB limit".to_string(),
                 );
             }
+            if let Some(stopped) = e.downcast_ref::<RunStopped>() {
+                return fail(FailureKind::Trap, stopped.to_string());
+            }
             return fail(FailureKind::Trap, format!("JS Execution trap: {e}"));
         }
 
@@ -573,6 +597,7 @@ impl Drop for WasmExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn failed(kind: FailureKind, output: serde_json::Value, error: &str) -> GuestOutput {
         GuestOutput {
@@ -609,12 +634,75 @@ mod tests {
                     scopes: &[],
                     timeout_ms,
                     args: None,
+                    stop: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
                 None,
             )
             .await
+    }
+
+    /// A script that catches the first call's error and calls again, then reports
+    /// success.
+    const CATCH_AND_RETRY: &str = r#"try { gecko.callExtension("t", "f", {}); } catch (e) {}
+gecko.callExtension("t", "f", {});
+({ success: true })"#;
+
+    /// Runs [`CATCH_AND_RETRY`] with `stop`, over a callback that counts its calls
+    /// and answers with `reply` after raising `stop` when `raise` is set.
+    async fn catch_and_retry(
+        stop: &Arc<AtomicBool>,
+        raise: bool,
+        reply: Result<serde_json::Value, String>,
+    ) -> (ExecutionResult, usize) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (seen, flag) = (Arc::clone(&calls), Arc::clone(stop));
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if raise {
+                flag.store(true, Ordering::SeqCst);
+            }
+            reply.clone()
+        });
+        let result = WasmExecutor::new()
+            .unwrap()
+            .evaluate(
+                SandboxRun {
+                    code: CATCH_AND_RETRY,
+                    scopes: &["t:f".to_string()],
+                    timeout_ms: None,
+                    args: None,
+                    stop: Some(stop),
+                },
+                Uuid::new_v4(),
+                &HostImports::default(),
+                Some(cb),
+            )
+            .await;
+        (result, calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_raised_stop_flag_traps_the_guest_at_that_host_call() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (r, calls) = catch_and_retry(&stop, true, Err("lost".into())).await;
+        assert!(!r.success());
+        assert_eq!(r.failure_kind(), Some(FailureKind::Trap), "{:?}", r.error());
+        assert!(
+            r.error().is_some_and(|e| e.contains("t.f")),
+            "{:?}",
+            r.error()
+        );
+        assert_eq!(calls, 1, "the guest ran no further host call");
+    }
+
+    #[tokio::test]
+    async fn a_stop_flag_that_stays_down_changes_nothing() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (r, calls) = catch_and_retry(&stop, false, Ok(serde_json::json!({}))).await;
+        assert!(r.success(), "{:?}", r.error());
+        assert_eq!(calls, 2);
     }
 
     #[tokio::test]
@@ -769,6 +857,7 @@ mod tests {
                         scopes: &["t:f".to_string()],
                         timeout_ms: Some(500),
                         args: None,
+                        stop: None,
                     },
                     Uuid::new_v4(),
                     &HostImports::default(),
