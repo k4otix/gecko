@@ -129,10 +129,12 @@ async fn canonical_entity_at_recursive_asof_closure() {
              $c2 isa concept, has concept-id "ce1/c2";
              $c3 isa concept, has concept-id "ce1/c3";
              $src isa belief, has concept-id "ce1/src", has belief-state "asserted";
-             $res1 isa resolution, has concept-id "ce1/RES1", has belief-state "asserted",
-                 has valid-from 2026-01-01T00:00:00;
-             $res2 isa resolution, has concept-id "ce1/RES2", has belief-state "asserted",
-                 has valid-from 2026-06-01T00:00:00;
+             $res1 isa resolution, has concept-id "ce1/RES1", has belief-state "asserted";
+             belief-validity (subject: $res1), has valid-from 2026-01-01T00:00:00,
+                 has recorded-from 2026-01-01T00:00:00;
+             $res2 isa resolution, has concept-id "ce1/RES2", has belief-state "asserted";
+             belief-validity (subject: $res2), has valid-from 2026-06-01T00:00:00,
+                 has recorded-from 2026-06-01T00:00:00;
              resolves (resolution-belief: $res1, record-a: $c1, record-b: $c2);
              resolves (resolution-belief: $res2, record-a: $c2, record-b: $c3);
              derivation (derived: $res1, source: $src), has derivation-method "type-join";

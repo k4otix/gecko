@@ -255,9 +255,10 @@ pub trait EpistemicReader: Send + Sync {
     /// Walks the derivation chain backing belief `b`.
     async fn derivation_chain(&self, b: MemId) -> Result<Vec<MemId>>;
 
-    /// The beliefs visible to `ctx.actor` that held at `at` (their validity window
-    /// contains it, across supersessions), newest `valid-from` first — routes through
-    /// TypeDB's temporal path, never the index (invariant 8).
+    /// The beliefs visible to `ctx.actor` that are currently believed to hold at
+    /// world time `at` (a currently believed interval contains it), newest start of
+    /// that interval first — routes through TypeDB's temporal path, never the index
+    /// (invariant 8).
     async fn believed_at(&self, ctx: &RunContext, at: DateTime) -> Result<Vec<MemId>>;
 
     /// The memory items undermined by retracting memory item `retracted`: everything

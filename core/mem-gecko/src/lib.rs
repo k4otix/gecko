@@ -32,7 +32,7 @@ static MEM_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     format!("{}\n{}", MEM_TYPES.trim_end(), functions_body)
 });
 
-pub use tql::MEM_MIGRATIONS;
+pub use tql::{LEGACY_BELIEF_WINDOW_TRIGGER, MEM_MIGRATIONS};
 
 /// The root type of the belief tier mem's writer owns.
 pub const BELIEF_TIER_ROOT: &str = "memory-item";
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn migrations_lead_to_the_shipped_schema() {
+    fn mem_migrations_pass_check_migrations() {
         // Each cleanup deletes only rows missing a role the shipped schema requires,
         // each update clamps a ranged attribute, each `undefine @doc` clears text the
         // shipped `define` replaces, and each `redefine` installs shipped text.
@@ -335,6 +335,22 @@ mod tests {
         // episode carries both event-time and ingest-time mandatorily.
         assert!(schema.contains("owns event-time @card(1)"));
         assert!(schema.contains("owns ingest-time @card(1)"));
+        // A belief's windows live only in its belief-validity intervals, and every
+        // belief has at least one.
+        assert!(schema.contains("attribute recorded-from value datetime;"));
+        assert!(schema.contains("attribute recorded-to value datetime;"));
+        assert!(schema.contains("relation belief-validity @doc("));
+        assert!(schema.contains("belief plays belief-validity:subject @card(1..);"));
+        assert_eq!(
+            schema.matches("owns valid-from").count(),
+            1,
+            "only belief-validity owns valid-from"
+        );
+        assert_eq!(
+            schema.matches("owns valid-to").count(),
+            1,
+            "only belief-validity owns valid-to"
+        );
         // Invariant 8: NO vector/embedding storage in the schema.
         assert!(!schema.contains("embedding"));
         assert!(!schema.contains("vector"));

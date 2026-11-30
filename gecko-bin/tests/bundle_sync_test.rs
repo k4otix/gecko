@@ -274,7 +274,13 @@ async fn extension_write_into_the_belief_tier_is_refused() {
     let labels: HashSet<&str> = changes.iter().map(|c| c.label.as_str()).collect();
     assert_eq!(
         labels,
-        HashSet::from(["memory-item", "belief", "ownership", "source-link"])
+        HashSet::from([
+            "memory-item",
+            "belief",
+            "belief-validity",
+            "ownership",
+            "source-link"
+        ])
     );
 
     assert_eq!(
@@ -612,6 +618,9 @@ async fn a_retired_concept_no_longer_referenced_is_deleted() {
         r#"match $b isa belief, has concept-id "mem/bel/ref";
                  $o isa ownership, links (owned: $b);
            delete $o;"#,
+        r#"match $b isa belief, has concept-id "mem/bel/ref";
+                 $v isa belief-validity, links (subject: $b);
+           delete $v;"#,
         r#"match $b isa belief, has concept-id "mem/bel/ref"; delete $b;"#,
     ] {
         tx.query(q).await.expect("raw delete");

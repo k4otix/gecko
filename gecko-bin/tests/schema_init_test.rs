@@ -14,6 +14,14 @@ use mem_gecko::MemGecko;
 mod attack;
 mod common;
 #[cfg(feature = "cyber")]
+#[path = "common/legacy_beliefs.rs"]
+mod legacy_beliefs;
+// Only the legacy seed is used here; the shipped-schema seed is not.
+#[cfg(feature = "cyber")]
+#[allow(dead_code)]
+#[path = "common/provenance.rs"]
+mod provenance;
+#[cfg(feature = "cyber")]
 #[path = "common/stix_objects.rs"]
 mod stix_objects;
 use common::TestDb;
@@ -464,6 +472,22 @@ const NEW_MEM_INTERVAL_TYPES: &str = r#"define
   contradiction owns created-at @card(0..1);
 "#;
 
+/// The shipped `holds-at` and `gate`, as one `define`: today's writer and recall read
+/// intervals through them, so where they stand in for an earlier release's, the
+/// database reads as shipped.
+#[cfg(feature = "cyber")]
+fn shipped_interval_reads() -> String {
+    let schema = MemGecko::new().schema().to_string();
+    let function = |name: &str| {
+        let start = schema
+            .find(&format!("  fun {name}("))
+            .unwrap_or_else(|| panic!("the shipped schema declares {name}"));
+        let end = schema[start..].find("\n\n").expect("a blank line ends it") + start;
+        schema[start..end].to_string()
+    };
+    format!("define\n{}\n\n{}\n", function("holds-at"), function("gate"))
+}
+
 /// The mem types and functions as one `define`, composed as mem-gecko composes them.
 fn pre_mem_schema() -> String {
     let functions = PRE_MEM_FUNCTIONS
@@ -557,21 +581,25 @@ fn tightened_mem() -> String {
 
 /// mem's migrations ahead of the tightened fragment: a one-player cleanup, then the
 /// `redefine` of `belief`'s explicit valid-from card. The shipped belief-field
-/// migrations are left out: this probe carries its own valid-from `redefine`, and
-/// its fragment keeps belief's old `@doc` and an unranged similarity score.
+/// migrations are left out: this probe carries its own valid-from `redefine`, its
+/// fragment keeps belief's and contradiction's old `@doc`s and an unranged
+/// similarity score, and its belief keeps its window, so no interval migration
+/// applies.
 fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
     let mut migrations: Vec<_> = mem_gecko::MEM_MIGRATIONS
         .iter()
         .copied()
         .filter(|m| {
-            !matches!(
-                m.id,
-                "mem/belief-required-window-doc"
-                    | "mem/memory-item-doc"
-                    | "mem/belief-valid-from-required"
-                    | "mem/similarity-score-clamp-high"
-                    | "mem/similarity-score-clamp-low"
-            )
+            m.phase == gecko_extension_api::MigrationPhase::BeforeDefine
+                && !matches!(
+                    m.id,
+                    "mem/belief-required-window-doc"
+                        | "mem/memory-item-doc"
+                        | "mem/similarity-score-clamp-high"
+                        | "mem/similarity-score-clamp-low"
+                        | "mem/belief-interval-doc"
+                        | "mem/contradiction-created-at-doc"
+                )
         })
         .collect();
     migrations.extend([
@@ -902,16 +930,19 @@ async fn a_database_holding_a_one_player_core_relation_upgrades() {
     }
 }
 
-/// Whether a shipped migration is one the schema tightening adds: a one-player
-/// cleanup ahead of a required role, belief's required fields, or the similarity
-/// clamp ahead of its range.
+/// Whether a shipped migration is one added since the pre-tightening release: a
+/// one-player cleanup ahead of a required role, belief's required fields, the
+/// similarity clamp ahead of its range, the move of a belief's window into
+/// intervals, or the contradiction `@doc` that names its `created-at`.
 #[cfg(feature = "cyber")]
 fn added_by_the_tightening(id: &str) -> bool {
     id.ends_with("-required-roles")
+        || id.starts_with("mem/belief-window-")
+        || id.starts_with("mem/belief-valid-")
         || matches!(
             id,
             "mem/belief-required-window-doc"
-                | "mem/belief-valid-from-required"
+                | "mem/contradiction-created-at-doc"
                 | "mem/similarity-score-clamp-high"
                 | "mem/similarity-score-clamp-low"
         )
@@ -1162,6 +1193,12 @@ async fn tightened_schema_applies_to_a_populated_database() {
     db.apply_schema(NEW_MEM_INTERVAL_TYPES)
         .await
         .expect("the interval types");
+    db.apply_schema(&shipped_interval_reads())
+        .await
+        .expect("the interval reads");
+    // Beliefs as that release's writer stored them, and what its believed-at read.
+    legacy_beliefs::seed(&mut db).await;
+    let legacy = legacy_beliefs::legacy_believed_at(&mut db).await;
 
     // An OKF bundle with a concept link, a citation and a hierarchy.
     let okf = tempfile::TempDir::new().expect("temp dir");
@@ -1427,7 +1464,7 @@ async fn tightened_schema_applies_to_a_populated_database() {
     }
     assert_eq!(
         added,
-        BTreeMap::from([("core", 4), ("mem", 13), ("cyber", 9)]),
+        BTreeMap::from([("core", 4), ("mem", 22), ("cyber", 9)]),
         "the triggers checked"
     );
 
@@ -1525,9 +1562,21 @@ async fn tightened_schema_applies_to_a_populated_database() {
     .await;
     assert!(err.contains("uses"), "{err}");
 
+    // The legacy beliefs map to their intervals.
+    legacy_beliefs::check_upgraded(&mut db, &legacy).await;
+
     // belief's required fields and the score range hold on every written row.
     assert!(count_rows(&mut db, "match $b isa belief;").await >= 5);
-    for attr in ["valid-from", "salience", "base-activation", "last-access"] {
+    assert_eq!(
+        count_rows(
+            &mut db,
+            "match $b isa belief; not { belief-validity (subject: $b); };"
+        )
+        .await,
+        0,
+        "a belief lacks an interval"
+    );
+    for attr in ["salience", "base-activation", "last-access"] {
         assert_eq!(
             count_rows(
                 &mut db,
@@ -1543,15 +1592,16 @@ async fn tightened_schema_applies_to_a_populated_database() {
         &mut db,
         &[GraphWrite::single(
             "given $id: string; \
-             match $b isa belief, has concept-id $cid, has valid-from $v; $cid == $id; \
-             delete has $v of $b;",
+             match $b isa belief, has concept-id $cid; $cid == $id; \
+                   $v isa belief-validity, links (subject: $b); \
+             delete $v;",
             vec!["id".into()],
             vec![GraphValue::from(asserted.0.as_str())],
         )
         .expecting(1)],
     )
     .await;
-    assert!(err.contains("valid-from"), "{err}");
+    assert!(err.contains("belief-validity"), "{err}");
 }
 
 /// A `rests-on` written before the edge was stamped has no declarer, run or

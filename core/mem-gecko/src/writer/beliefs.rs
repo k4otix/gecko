@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DerivationMethod, EpisodeDraft,
-    EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GraphWrite, MemId, Outcome,
-    RowCountMismatch, RunContext, Visibility,
+    ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DateTime, DerivationMethod,
+    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GraphWrite, MemId,
+    Outcome, RowCountMismatch, RunContext, Visibility,
 };
 
 use super::{MemWriter, Result, dedup_ids, mint, str_field};
@@ -246,29 +246,26 @@ impl EpistemicWriter for MemWriter {
             )));
         }
         let new_id = mint("mem/bel");
-        // AUTHORITATIVE: new belief + supersession lineage + old→superseded, with old's
-        // window closed, commit first. The world changed at `eff`: old's interval that
-        // contains it is truncated there, and its intervals from `eff` on are closed.
+        // AUTHORITATIVE: new belief + supersession lineage + old→superseded commit
+        // first. The world changed at `eff`: old's interval that contains it is
+        // truncated there, and its intervals from `eff` on are closed.
         let eff = ctx.occurred_at;
         let mut ops = tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(
             &ctx.actor, &old, &new_id, reason, eff,
         ));
-        ops.push(tql::truncate_validity_op(&old, eff));
-        ops.push(tql::close_validity_from_op(&old, eff));
-        self.graph
-            .write(&ops)
-            .await
-            .map_err(|e| match (&e, RowCountMismatch::from_error(&e)) {
-                (EpistemicError::Storage(msg), Some(m)) if m.op >= first_supersession => {
-                    EpistemicError::Storage(format!(
-                        "supersede of {}: not a current belief visible to the caller; nothing was committed: {msg}",
-                        old.0
-                    ))
-                }
-                _ => e,
-            })?;
+        let refused = match self.graph.write(&ops).await {
+            Ok(_) => None,
+            Err(e) => match RowCountMismatch::from_error(&e) {
+                Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => Some(e),
+                _ => return Err(e),
+            },
+        };
+        if let Some(e) = refused {
+            let why = self.refusal_reason(&old, &ctx.actor, Some(eff)).await?;
+            return Err(refusal(&e, "supersede", &old, why));
+        }
         // Best-effort: drop the old vector and index the new one in one hook.
         let meta = self.belief_meta(&new, ctx, BeliefState::Asserted);
         self.best_effort_replace(ConceptId(old.0.clone()), &new_id, &new.text, meta)
@@ -282,22 +279,18 @@ impl EpistemicWriter for MemWriter {
         id: MemId,
         reason: Option<&str>,
     ) -> Result<Vec<MemId>> {
-        let mut ops = tql::retraction_ops(ctx, &id, reason);
-        ops.push(tql::close_open_validity_op(&id));
-        self.graph
-            .write(&ops)
-            .await
-            .map_err(|e| match (&e, RowCountMismatch::from_error(&e)) {
-                (EpistemicError::Storage(msg), Some(m)) if m.op >= tql::RETRACTION_LINK_OP => {
-                    EpistemicError::Storage(format!(
-                        "retract of {}: not a current belief visible to the caller; nothing was committed: {msg}",
-                        id.0
-                    ))
+        let ops = tql::retraction_ops(ctx, &id, reason);
+        if let Err(e) = self.graph.write(&ops).await {
+            return match RowCountMismatch::from_error(&e) {
+                Some(m) if m.op >= tql::RETRACTION_LINK_OP => {
+                    let why = self.refusal_reason(&id, &ctx.actor, None).await?;
+                    Err(refusal(&e, "retract", &id, why))
                 }
-                _ => e,
-            })?;
+                _ => Err(e),
+            };
+        }
         self.best_effort_remove(ConceptId(id.0.clone())).await;
-        let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor);
+        let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor, ctx.occurred_at);
         let docs = self.graph.read(&q, &v, &r).await.map_err(|e| {
             EpistemicError::Storage(format!(
                 "retract of {} committed; reading its blast radius failed: {e}",
@@ -437,6 +430,66 @@ impl EpistemicWriter for MemWriter {
     fn as_epistemic_reader(self: Arc<Self>) -> Option<Arc<dyn EpistemicReader>> {
         Some(self)
     }
+}
+
+/// Why a supersede or retract of a belief was refused at its link op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// The belief is missing, not asserted, or not visible to the caller.
+    NotCurrent,
+    /// A currently believed row of the belief was recorded after the write's stamp.
+    ClockSkew,
+    /// A world change's effective time lies outside every current row of the belief.
+    Window(DateTime),
+}
+
+impl MemWriter {
+    /// Re-reads belief `id` after its link op
+    /// matched no row and words the refusal, in this order: not a current belief
+    /// visible to `actor`; then, when `eff` is given, a world change at `eff` that the
+    /// belief does not hold at; otherwise clock skew, the one condition left.
+    async fn refusal_reason(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+        eff: Option<DateTime>,
+    ) -> Result<Refusal> {
+        let (q, v, r) = tql::current_visible_belief_read(id, actor);
+        if self.graph.read(&q, &v, &r).await?.is_empty() {
+            return Ok(Refusal::NotCurrent);
+        }
+        if let Some(eff) = eff {
+            let (q, v, r) = tql::holds_at_read(id, eff);
+            if self.graph.read(&q, &v, &r).await?.is_empty() {
+                return Ok(Refusal::Window(eff));
+            }
+        }
+        Ok(Refusal::ClockSkew)
+    }
+}
+
+/// The error for a `verb` of belief `id` refused at its link op, worded by `why`.
+fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> EpistemicError {
+    let msg = match err {
+        EpistemicError::Storage(msg) => msg.as_str(),
+        _ => "",
+    };
+    let reason = match why {
+        Refusal::NotCurrent => "not a current belief visible to the caller".to_string(),
+        Refusal::ClockSkew => format!(
+            "a currently believed interval of {} was recorded after this write's clock (clock skew)",
+            id.0
+        ),
+        Refusal::Window(eff) => format!(
+            "{} does not hold at the effective time {}; use mode correction",
+            id.0,
+            eff.to_rfc3339()
+        ),
+    };
+    EpistemicError::Storage(format!(
+        "{verb} of {}: {reason}; nothing was committed: {msg}",
+        id.0
+    ))
 }
 
 /// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of

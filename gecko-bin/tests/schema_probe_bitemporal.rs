@@ -187,7 +187,7 @@ async fn seed_legacy_belief(db: &TestDb, id: &str, valid_from: &str, valid_to: O
     ))
     .await
     .expect("insert belief");
-    run_graph_writes(&tx, &provenance::seed_provenance())
+    run_graph_writes(&tx, &provenance::seed_legacy_provenance())
         .await
         .expect("seed provenance");
     tx.commit().await.expect("commit seed");
@@ -245,7 +245,7 @@ async fn belief_validity_plays_card_is_checked_at_commit() {
         )
         .await;
     insert.expect("the insert itself is not refused by the schema transaction");
-    run_graph_writes(&tx, &provenance::seed_provenance())
+    run_graph_writes(&tx, &provenance::seed_legacy_provenance())
         .await
         .expect("seed provenance");
     let err = tx
@@ -558,11 +558,7 @@ async fn seed_belief(db: &TestDb, id: &str, vf: &str, vt: Option<&str>, rf: &str
     .await
     .expect("insert belief");
     rows_of(&tx, &validity_row(id, vf, vt, rf)).await;
-    // The seed's `valid-from` default is for beliefs that own the attribute.
-    let seed: Vec<_> = provenance::seed_provenance()
-        .into_iter()
-        .filter(|w| !w.query.contains("valid-from"))
-        .collect();
+    let seed = provenance::seed_legacy_provenance();
     run_graph_writes(&tx, &seed).await.expect("seed provenance");
     tx.commit().await.expect("commit seed");
 }
@@ -1227,10 +1223,16 @@ async fn seed_many(db: &TestDb, bitemporal: bool) {
                 run_given(&tx, query, &["id", "f", "t", "rt"], &rows).await;
             }
         }
-        ops.extend(provenance::seed_provenance().into_iter().filter(|w| {
-            // `valid-from` is not belief-level under the bitemporal schema.
-            !bitemporal || !w.query.contains("valid-from")
-        }));
+        // Each belief has its rows already under the bitemporal schema.
+        if bitemporal {
+            ops.extend(
+                provenance::seed_provenance()
+                    .into_iter()
+                    .filter(|w| !w.query.contains("belief-validity")),
+            );
+        } else {
+            ops.extend(provenance::seed_legacy_provenance());
+        }
         run_graph_writes(&tx, &ops).await.expect("seed provenance");
         tx.commit().await.expect("commit seed chunk");
     }

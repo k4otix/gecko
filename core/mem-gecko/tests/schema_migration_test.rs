@@ -12,6 +12,8 @@ use gecko_extension_api::{GeckoExtension, SchemaMigration, before};
 use ulid::Ulid;
 
 mod common;
+#[path = "../../../gecko-bin/tests/common/legacy_beliefs.rs"]
+mod legacy_beliefs;
 #[path = "common/provenance.rs"]
 mod provenance;
 
@@ -100,13 +102,16 @@ async fn previous_release_upgrades_to_the_shipped_schema() {
         .apply_schema(PREVIOUS_MEM_SCHEMA)
         .await
         .expect("previous mem schema");
+    legacy_beliefs::seed(&mut router).await;
+    let legacy = legacy_beliefs::legacy_believed_at(&mut router).await;
 
     // A changed annotation is refused by a plain re-define…
     let err = router
         .apply_schema(mem.schema())
         .await
         .expect_err("a changed @doc cannot be re-defined");
-    assert!(format!("{err}").contains("DEX16"), "{err}");
+    let err = format!("{err}");
+    assert!(err.contains("DEX15") || err.contains("DEX16"), "{err}");
 
     // …and lands through the migrations, together with the new functions, in one
     // transaction. A second apply skips the migrations.
@@ -129,14 +134,16 @@ async fn previous_release_upgrades_to_the_shipped_schema() {
     ] {
         assert!(schema.contains(shipped), "upgrade lacks `{shipped}`");
     }
-    // `believed-at` reads validity windows and supersessions, not belief-state.
+    // `believed-at` reads intervals, neither supersessions nor belief-state.
     let stored = schema_apply::stored_functions(&schema).expect("stored functions");
     let believed_at = &stored["believed-at"].text;
     assert!(
-        believed_at.contains("supersession (superseded: $b), has created-at $ca"),
+        believed_at.contains("belief-validity, links (subject: $b)"),
         "{believed_at}"
     );
+    assert!(!believed_at.contains("supersession"), "{believed_at}");
     assert!(!believed_at.contains("has belief-state"), "{believed_at}");
+    legacy_beliefs::check_upgraded(&mut router, &legacy).await;
     for leftover in ["fun population-members(", "relation population-member"] {
         assert!(schema.contains(leftover), "upgrade dropped `{leftover}`");
     }
@@ -582,12 +589,11 @@ impl GeckoExtension for ProbeMem {
 
 #[test]
 fn the_registry_accepts_the_tightening_migrations() {
-    // Form 5: a `redefine` of a mem type's owns card and a one-player cleanup, as
-    // mem migrations, pass the belief-edge registry.
+    // Form 5: a one-player cleanup, as a mem migration, passes the belief-edge
+    // registry.
     let mut migrations = mem_gecko::MEM_MIGRATIONS.to_vec();
     migrations.extend([
         before("probe/resolves-one-player", "relates record-b @card(1) @doc(\"The other record being resolved together.\")", "match $r isa resolves; { not { $r links (record-a: $a); }; } or { not { $r links (record-b: $b); }; }; delete $r;"),
-        before("probe/belief-valid-from-required", "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ", "redefine belief owns valid-from @card(1);"),
     ]);
     let exts: Vec<Box<dyn GeckoExtension>> = vec![Box::new(ProbeMem {
         mem: mem_gecko::MemGecko::new(),
@@ -595,6 +601,71 @@ fn the_registry_accepts_the_tightening_migrations() {
     })];
     mem_gecko::BeliefEdgeRegistry::from_extensions(CORE_SCHEMA, &exts)
         .expect("the registry accepts the tightening migrations");
+}
+
+/// The mem schema released before beliefs carried `belief-validity` intervals.
+const PRE_BT_MEM_TYPES: &str =
+    include_str!("../../../gecko-bin/tests/fixtures/schemas_pre_bitemporal/mem_types.tql");
+const PRE_BT_MEM_FUNCTIONS: &str =
+    include_str!("../../../gecko-bin/tests/fixtures/schemas_pre_bitemporal/mem_functions.tql");
+
+/// A mem types fragment and its functions fragment as one `define`.
+fn one_define(types: &str, functions: &str) -> String {
+    let functions = functions
+        .trim_start()
+        .strip_prefix("define")
+        .expect("the functions fragment starts with define");
+    format!("{}\n{functions}", types.trim_end())
+}
+
+/// The schema export of a fresh database holding `core` and then `mem`.
+async fn export_of(core: &str, mem: &str) -> String {
+    let (mut router, name) = router();
+    router.apply_schema(core).await.expect("core schema");
+    router.apply_schema(mem).await.expect("mem schema");
+    let export = router.database_schema().await.expect("schema");
+    common::drop_db_with_retry(&mut router, &name).await;
+    export
+}
+
+#[tokio::test]
+async fn the_legacy_belief_window_trigger_matches_once_in_every_legacy_export_and_never_in_the_shipped_one()
+ {
+    let trigger = mem_gecko::LEGACY_BELIEF_WINDOW_TRIGGER;
+    let legacy = [
+        ("95ebac1", export_of(CORE_SCHEMA, PREVIOUS_MEM_SCHEMA).await),
+        (
+            "pre-tightening",
+            export_of(PRE_CORE, &pre_mem_schema()).await,
+        ),
+        (
+            "pre-bitemporal",
+            export_of(
+                CORE_SCHEMA,
+                &one_define(PRE_BT_MEM_TYPES, PRE_BT_MEM_FUNCTIONS),
+            )
+            .await,
+        ),
+    ];
+    for (vintage, export) in &legacy {
+        assert_eq!(
+            export.matches(trigger).count(),
+            1,
+            "the trigger is not in the {vintage} export once:\n{export}"
+        );
+    }
+    let shipped = export_of(CORE_SCHEMA, mem_gecko::MemGecko::new().schema()).await;
+    assert_eq!(
+        shipped.matches(trigger).count(),
+        0,
+        "the trigger is in the shipped export:\n{shipped}"
+    );
+    for m in mem_gecko::MEM_MIGRATIONS
+        .iter()
+        .filter(|m| m.phase == gecko_extension_api::MigrationPhase::AfterDefine)
+    {
+        assert_eq!(m.applies_when, trigger, "{} has another trigger", m.id);
+    }
 }
 
 /// The core and mem schemas as released before belief fields were required.
@@ -615,27 +686,33 @@ fn pre_mem_schema() -> String {
     format!("{}\n{functions}", PRE_MEM_TYPES.trim_end())
 }
 
-/// The migration that makes `belief owns valid-from` required.
-fn valid_from_migration() -> &'static SchemaMigration {
-    mem_gecko::MEM_MIGRATIONS
-        .iter()
-        .find(|m| m.tql == "redefine belief owns valid-from @card(1);")
-        .expect("a migration makes belief's valid-from required")
+/// Runs a write transaction whose raw memory items get their ownership, source-link,
+/// belief fields and intervals from [`provenance::seed_provenance`] before the commit.
+async fn write_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
+    write_with(router, tql, provenance::seed_provenance()).await
 }
 
-/// Runs a write transaction whose raw memory items get their ownership, source-link
-/// and belief fields from [`provenance::seed_provenance`] before the commit.
-async fn write_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
+/// [`write_seed`] for a schema without intervals, through
+/// [`provenance::seed_legacy_provenance`].
+async fn write_legacy_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
+    write_with(router, tql, provenance::seed_legacy_provenance()).await
+}
+
+async fn write_with(
+    router: &mut TypeDbRouter,
+    tql: &str,
+    seed: Vec<gecko_extension_api::GraphWrite>,
+) -> Result<(), String> {
     let tx = router.begin_write().await.map_err(|e| e.to_string())?;
     tx.query(tql).await.map_err(|e| e.to_string())?;
-    gecko_engine::db::run_graph_writes(&tx, &provenance::seed_provenance())
+    gecko_engine::db::run_graph_writes(&tx, &seed)
         .await
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())
 }
 
 #[tokio::test]
-async fn the_valid_from_migration_applies_once_to_an_existing_database() {
+async fn a_pre_tightening_belief_without_valid_from_fails_the_upgrade_naming_belief_validity() {
     let (mut router, name) = router();
     router
         .apply_schema(PRE_CORE)
@@ -645,14 +722,14 @@ async fn the_valid_from_migration_applies_once_to_an_existing_database() {
         .apply_schema(&pre_mem_schema())
         .await
         .expect("pre-change mem");
-    // A belief as the writer stores it, and a similarity score just above 1 from an
-    // f32 cosine.
-    write_seed(
+    // A belief with a window, one without, and a similarity score just above 1
+    // from an f32 cosine.
+    write_legacy_seed(
         &mut router,
         r#"insert
           $b isa belief, has concept-id "mem/bel/vf", has belief-state "asserted",
-              has valid-from 2026-01-01T00:00:00, has salience 0.5,
-              has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+              has valid-from 2026-01-01T00:00:00;
+          $n isa belief, has concept-id "mem/bel/no-vf", has belief-state "asserted";
           $re isa retrieval-event, has concept-id "mem/re/vf",
               has event-time 2026-01-01T00:00:00, has ingest-time 2026-01-01T00:00:00;
           surfaced (surfacer: $re, item: $b), has similarity-score 1.0000001192092896;"#,
@@ -660,19 +737,28 @@ async fn the_valid_from_migration_applies_once_to_an_existing_database() {
     .await
     .expect("seed the pre-change database");
 
-    let migration = valid_from_migration();
-    let before = router.database_schema().await.expect("schema");
-    assert_eq!(
-        before.matches(migration.applies_when).count(),
-        1,
-        "the valid-from trigger is not unique to belief:\n{before}"
-    );
     let mem = mem_gecko::MemGecko::new();
+    router
+        .apply_schema_with_migrations(CORE_SCHEMA, gecko_engine::db::CORE_MIGRATIONS)
+        .await
+        .expect("core upgrades");
+    let err = router
+        .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect_err("a belief with no window gets no interval and fails the upgrade");
+    let err = err.to_string();
+    assert!(err.contains("belief-validity"), "{err}");
+
+    // Removed by hand, the rest of the database upgrades, once.
+    write(
+        &mut router,
+        r#"match $b isa belief, has concept-id "mem/bel/no-vf";
+                 $l isa source-link, links (memory: $b); $o isa ownership, links (owned: $b);
+           delete $l; $o; $b;"#,
+    )
+    .await
+    .expect("remove the belief without a window");
     for _ in 0..2 {
-        router
-            .apply_schema_with_migrations(CORE_SCHEMA, gecko_engine::db::CORE_MIGRATIONS)
-            .await
-            .expect("core upgrades");
         router
             .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
             .await
@@ -682,40 +768,17 @@ async fn the_valid_from_migration_applies_once_to_an_existing_database() {
     for m in mem.schema_migrations() {
         assert!(!after.contains(m.applies_when), "{} left old text", m.id);
     }
-    let belief_statement = after
-        .split("entity belief,\n")
-        .nth(1)
-        .and_then(|rest| rest.split(';').next())
-        .expect("belief's statement");
-    assert!(
-        belief_statement.contains("owns valid-from @card(1..1)"),
-        "belief's valid-from is required:\n{after}"
-    );
     assert_eq!(
-        after.matches("owns valid-from @card(0..1)").count(),
+        count(
+            &mut router,
+            r#"match $b isa belief, has concept-id "mem/bel/vf";
+                     $v isa belief-validity, links (subject: $b), has valid-from $vf;
+                     $vf == 2026-01-01T00:00:00;"#
+        )
+        .await,
         1,
-        "the fixture's other owner of valid-from keeps it optional:\n{after}"
+        "the belief with a window has its interval"
     );
-    assert!(
-        after.contains("validity window that opens at valid-from"),
-        "belief's @doc describes the required valid-from:\n{after}"
-    );
-
-    // The upgraded database refuses a belief without valid-from…
-    let err = write(
-        &mut router,
-        r#"insert
-          $ag isa agent, has agent-id "agent-vf";
-          $run isa doc-run, has run-id "run-vf";
-          $b isa belief, has concept-id "mem/bel/no-vf", has belief-state "asserted",
-              has salience 0.5, has base-activation 1.0, has last-access 2026-01-01T00:00:00;
-          source-link (memory: $b, origin: $run), has origin-kind "test";
-          ownership (owned: $b, owner: $ag), has visibility "private";"#,
-    )
-    .await
-    .expect_err("a belief without valid-from commits after the upgrade");
-    assert!(err.contains("type 'valid-from'"), "{err}");
-    // …and holds the out-of-range similarity score clamped to 1.
     assert_eq!(
         count(
             &mut router,
@@ -725,5 +788,58 @@ async fn the_valid_from_migration_applies_once_to_an_existing_database() {
         1,
         "the similarity score above 1 is clamped"
     );
+    common::drop_db_with_retry(&mut router, &name).await;
+}
+
+#[tokio::test]
+async fn the_bitemporal_upgrade_is_idempotent() {
+    let (mut router, name) = router();
+    let mem = mem_gecko::MemGecko::new();
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    router
+        .apply_schema(&one_define(PRE_BT_MEM_TYPES, PRE_BT_MEM_FUNCTIONS))
+        .await
+        .expect("the mem schema before intervals");
+    legacy_beliefs::seed(&mut router).await;
+    let legacy = legacy_beliefs::legacy_believed_at(&mut router).await;
+    router
+        .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect("the upgrade");
+    legacy_beliefs::check_upgraded(&mut router, &legacy).await;
+
+    let rows = "match $v isa belief-validity;";
+    let (export, interval_count) = (
+        router.database_schema().await.expect("schema"),
+        count(&mut router, rows).await,
+    );
+    let stored = schema_apply::stored_functions(&export).expect("stored functions");
+    let plan = schema_apply::plan_queries(mem.schema(), &stored).expect("plan");
+    assert!(
+        plan.iter().all(|q| !q.contains("fun ")),
+        "a second schema-init would rewrite functions: {plan:?}"
+    );
+    for m in mem.schema_migrations() {
+        assert!(
+            !export.contains(m.applies_when),
+            "{} is still pending",
+            m.id
+        );
+    }
+    router
+        .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect("a second schema-init");
+    assert_eq!(
+        router.database_schema().await.expect("schema"),
+        export,
+        "a second schema-init changes no schema"
+    );
+    assert_eq!(
+        count(&mut router, rows).await,
+        interval_count,
+        "a second schema-init writes no interval"
+    );
+    legacy_beliefs::check_upgraded(&mut router, &legacy).await;
     common::drop_db_with_retry(&mut router, &name).await;
 }

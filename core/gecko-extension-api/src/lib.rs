@@ -99,7 +99,7 @@ pub enum MigrationPhase {
 /// `define`, then every [`AfterDefine`](MigrationPhase::AfterDefine) entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaMigration {
-    /// Stable identifier, namespaced by extension (e.g. `mem/belief-valid-from-required`).
+    /// Stable identifier, namespaced by extension (e.g. `mem/derivation-required-roles`).
     pub id: &'static str,
     /// Text present in the database's exported schema only before this migration.
     pub applies_when: &'static str,

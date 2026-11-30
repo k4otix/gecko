@@ -967,6 +967,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
         [
             "memory-item",
             "belief",
+            "belief-validity",
             "ownership",
             "source-link",
             "technique-detection",

@@ -146,9 +146,12 @@ fn insert(p: &str, g: &Graph) -> String {
     }
     for (i, r) in g.resolutions.iter().enumerate() {
         q += &format!(
-            "$r{i} isa resolution, has concept-id \"{p}/r{i}\", has belief-state \"{}\", \
-             has valid-from {}",
-            r.state, FROMS[r.from]
+            "$r{i} isa resolution, has concept-id \"{p}/r{i}\", has belief-state \"{}\";\n",
+            r.state
+        );
+        q += &format!(
+            "belief-validity (subject: $r{i}), has valid-from {}, has recorded-from {}",
+            FROMS[r.from], FROMS[r.from]
         );
         if let Some(t) = r.to {
             q += &format!(", has valid-to {}", TOS[t]);

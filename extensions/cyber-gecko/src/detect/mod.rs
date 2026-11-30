@@ -1149,7 +1149,8 @@ fn window_cutoff(
 }
 
 /// True-positive precision of a detection over a trailing time window, computed
-/// host-side from the dispositions recorded against it.
+/// host-side from the dispositions recorded against it that hold at the run's
+/// `occurred_at` and whose holding interval started inside the window.
 async fn precision(
     graph: &Arc<dyn GraphReader>,
     ctx: &RunContext,
@@ -1161,17 +1162,19 @@ async fn precision(
 
     let rows = graph
         .read(
-            "given $l: string, $cut: datetime; \
+            "given $l: string, $cut: datetime, $now: datetime; \
              match $lc isa concept, has concept-id $lcid; $lcid == $l; \
                    $d isa alert-disposition, \
                      links (dispositioned-logic: $lc, disposition-belief: $bel), \
                      has detection-verdict $v; \
-                   $bel has belief-state \"asserted\", has valid-from $t; $t >= $cut; \
+                   true == holds-at($bel, $now); \
+                   let $t in held-since($bel, $now); $t >= $cut; \
              fetch { \"verdict\": $v };",
-            &["l".into(), "cut".into()],
+            &["l".into(), "cut".into(), "now".into()],
             &[
                 GraphValue::from(logic_id.as_str()),
                 GraphValue::Datetime(cutoff),
+                GraphValue::Datetime(ctx.occurred_at),
             ],
         )
         .await

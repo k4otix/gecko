@@ -62,12 +62,26 @@ async fn write(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a write transaction whose raw memory items get their ownership and
-/// source-link from [`provenance::seed_provenance`] before the commit.
+/// Runs a write transaction whose raw memory items get their ownership, source-link
+/// and intervals from [`provenance::seed_provenance`] before the commit.
 async fn write_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
+    write_with(router, tql, provenance::seed_provenance()).await
+}
+
+/// [`write_seed`] for a schema without intervals, through
+/// [`provenance::seed_legacy_provenance`].
+async fn write_legacy_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
+    write_with(router, tql, provenance::seed_legacy_provenance()).await
+}
+
+async fn write_with(
+    router: &mut TypeDbRouter,
+    tql: &str,
+    seed: Vec<gecko_extension_api::GraphWrite>,
+) -> Result<(), String> {
     let tx = router.begin_write().await.map_err(|e| e.to_string())?;
     tx.query(tql).await.map_err(|e| e.to_string())?;
-    run_graph_writes(&tx, &provenance::seed_provenance())
+    run_graph_writes(&tx, &seed)
         .await
         .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
@@ -126,8 +140,7 @@ async fn belief_restson_supersession_roundtrip() {
         &mut router,
         r#"
         insert
-          $b1 isa belief, has concept-id "mem/bel/b1", has belief-state "asserted",
-              has valid-from 2026-01-01T00:00:00;
+          $b1 isa belief, has concept-id "mem/bel/b1", has belief-state "asserted";
           $a1 isa belief, has concept-id "mem/bel/a1", has belief-state "asserted";
           $ag isa agent, has agent-id "agent-1";
           $run isa doc-run, has run-id "run-1";
@@ -338,8 +351,9 @@ async fn a_belief_with_two_retractions_is_refused_at_commit() {
           $ag isa agent, has agent-id "agent-1";
           $run isa doc-run, has run-id "run-1";
           $b isa belief, has concept-id "mem/bel/twice", has belief-state "retracted",
-              has valid-from 2026-01-01T00:00:00, has salience 0.5,
-              has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+              has salience 0.5, has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+          belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00,
+              has recorded-from 2026-01-01T00:00:00;
           source-link (memory: $b, origin: $run), has origin-kind "test";
           ownership (owned: $b, owner: $ag), has visibility "private";
           retraction (retracted: $b, retractor: $ag, run: $run),
@@ -380,8 +394,9 @@ async fn a_memory_item_with_two_ownerships_is_refused_at_commit() {
           $ag isa agent, has agent-id "agent-1";
           $run isa doc-run, has run-id "run-1";
           $b isa belief, has concept-id "mem/bel/two-owners", has belief-state "asserted",
-              has valid-from 2026-01-01T00:00:00, has salience 0.5,
-              has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+              has salience 0.5, has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+          belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00,
+              has recorded-from 2026-01-01T00:00:00;
           source-link (memory: $b, origin: $run), has origin-kind "test";
           ownership (owned: $b, owner: $ag), has visibility "private";
           ownership (owned: $b, owner: $ag), has visibility "team";
@@ -407,8 +422,9 @@ async fn a_memory_item_with_no_source_link_is_refused_at_commit() {
         insert
           $ag isa agent, has agent-id "agent-1";
           $b isa belief, has concept-id "mem/bel/unsourced", has belief-state "asserted",
-              has valid-from 2026-01-01T00:00:00, has salience 0.5,
-              has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+              has salience 0.5, has base-activation 1.0, has last-access 2026-01-01T00:00:00;
+          belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00,
+              has recorded-from 2026-01-01T00:00:00;
           ownership (owned: $b, owner: $ag), has visibility "private";
         "#,
     )
@@ -733,11 +749,12 @@ async fn a_database_holding_a_one_player_row_upgrades() {
         .apply_schema(&pre_mem_schema())
         .await
         .expect("pre-change mem");
-    write_seed(
+    write_legacy_seed(
         &mut router,
         r#"
         insert
-          $b isa belief, has concept-id "mem/bel/up", has belief-state "asserted";
+          $b isa belief, has concept-id "mem/bel/up", has belief-state "asserted",
+              has valid-from 2026-01-01T00:00:00;
           $ep isa episode, has concept-id "mem/ep/up",
               has event-time 2026-01-01T00:00:00, has ingest-time 2026-01-01T00:00:00;
           derivation (derived: $b, source: $ep), has derivation-method "type-join";
@@ -780,28 +797,37 @@ async fn a_database_holding_a_one_player_row_upgrades() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The fields recall reads on every belief, with a conforming value each.
-const BELIEF_FIELDS: [(&str, &str); 4] = [
-    ("valid-from", "2026-01-01T00:00:00"),
+const BELIEF_FIELDS: [(&str, &str); 3] = [
     ("salience", "0.5"),
     ("base-activation", "1.0"),
     ("last-access", "2026-01-01T00:00:00"),
 ];
 
-/// A raw belief `id` with its ownership and source-link, every field of
-/// [`BELIEF_FIELDS`] except `omit`, and the extra `has` clauses in `extra`.
+/// The relation that holds a belief's intervals, which [`belief_insert`] omits when
+/// `omit` names it.
+const INTERVAL: &str = "belief-validity";
+
+/// A raw belief `id` with its ownership, source-link and one open interval, every
+/// field of [`BELIEF_FIELDS`] except `omit` (or no interval, when `omit` is
+/// [`INTERVAL`]), and the extra `has` clauses in `extra`.
 fn belief_insert(id: &str, omit: Option<&str>, extra: &str) -> String {
     let fields: String = BELIEF_FIELDS
         .iter()
         .filter(|(attr, _)| Some(*attr) != omit)
         .map(|(attr, value)| format!(", has {attr} {value}"))
         .collect();
+    let interval = if omit == Some(INTERVAL) {
+        ""
+    } else {
+        "\n          belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00,\n              has recorded-from 2026-01-01T00:00:00;"
+    };
     format!(
         r#"insert
           $ag isa agent, has agent-id "agent-{id}";
           $run isa doc-run, has run-id "run-{id}";
           $b isa belief, has concept-id "mem/bel/{id}", has belief-state "asserted"{fields}{extra};
           source-link (memory: $b, origin: $run), has origin-kind "test";
-          ownership (owned: $b, owner: $ag), has visibility "private";"#
+          ownership (owned: $b, owner: $ag), has visibility "private";{interval}"#
     )
 }
 
@@ -823,8 +849,19 @@ async fn assert_belief_without_refused(attr: &str) {
 }
 
 #[tokio::test]
-async fn a_belief_without_valid_from_is_refused() {
-    assert_belief_without_refused("valid-from").await;
+async fn a_belief_without_an_interval_is_refused_at_commit() {
+    let (mut router, name) = fresh_db().await;
+    write(&mut router, &belief_insert("full", None, ""))
+        .await
+        .expect("a belief with an interval commits");
+    let err = write(&mut router, &belief_insert("partial", Some(INTERVAL), ""))
+        .await
+        .expect_err("a belief without an interval commits");
+    assert!(
+        err.contains("@card") && err.contains("belief-validity:subject"),
+        "the refusal does not name belief-validity:subject's card: {err}"
+    );
+    drop_db(router, &name).await;
 }
 
 #[tokio::test]

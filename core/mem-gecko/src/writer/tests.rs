@@ -1290,8 +1290,8 @@ async fn reconcile_keeps_a_belief_indexed_during_the_graph_read() {
 }
 
 #[test]
-fn supersession_ops_closes_the_old_window_in_the_same_batch() {
-    let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
+fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch() {
+    let eff = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
     let ops = crate::tql::supersession_ops(
@@ -1299,17 +1299,42 @@ fn supersession_ops_closes_the_old_window_in_the_same_batch() {
         &MemId::new("mem/bel/old"),
         &MemId::new("mem/bel/new"),
         "revised",
-        at,
+        eff,
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
-    assert_eq!(expectations, vec![Some(1), Some(1), None]);
-    let close = &ops[2];
-    assert!(close.query.contains("valid-to"), "{}", close.query);
-    assert!(!close.query.contains("2026-03-01"), "{}", close.query);
+    assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
+    let link = &ops[crate::tql::SUPERSESSION_LINK_OP];
+    assert!(link.query.contains("insert supersession"), "{}", link.query);
     assert!(
-        close.rows[0].contains(&gecko_extension_api::GraphValue::Datetime(at)),
-        "the close time travels as a parameter: {:?}",
-        close.rows
+        link.query.contains("$rf0 > $now"),
+        "the link carries the skew guard: {}",
+        link.query
+    );
+    assert!(
+        link.query.contains("true == holds-at($o, $eff)"),
+        "the link carries the window guard: {}",
+        link.query
+    );
+    assert!(
+        link.rows[0].contains(&gecko_extension_api::GraphValue::WriteStamp),
+        "the skew guard and the edge read the write stamp: {:?}",
+        link.rows
+    );
+    for op in &ops {
+        assert!(!op.query.contains("2026-03-01"), "{}", op.query);
+        assert!(
+            !op.query.contains("$o has valid-to") && !op.query.contains("$b has valid-to"),
+            "no op writes a belief-level window: {}",
+            op.query
+        );
+    }
+    assert_eq!(
+        ops[2],
+        crate::tql::truncate_validity_op(&MemId::new("mem/bel/old"), eff)
+    );
+    assert_eq!(
+        ops[3],
+        crate::tql::close_validity_from_op(&MemId::new("mem/bel/old"), eff)
     );
 }
 
@@ -1329,6 +1354,13 @@ fn retraction_ops_expectations() {
             .contains("insert retraction"),
         "RETRACTION_LINK_OP indexes the link op"
     );
+    assert!(
+        ops[crate::tql::RETRACTION_LINK_OP]
+            .query
+            .contains("$rf0 > $now"),
+        "the link carries the skew guard"
+    );
+    assert_eq!(ops[4], crate::tql::close_open_validity_op(&id));
     for op in &ops {
         for literal in ["wrong host", "2026-03-01", "mem/bel/target"] {
             assert!(!op.query.contains(literal), "{literal} in {}", op.query);
@@ -1410,7 +1442,7 @@ async fn a_failed_blast_radius_read_says_the_retraction_committed() {
 }
 
 #[tokio::test]
-async fn a_refused_retract_names_the_id_and_reads_nothing() {
+async fn a_refused_retract_names_the_id_and_reads_no_dependents() {
     let store = Arc::new(RecordingGraphStore {
         mismatch_at: Some(|_| 2),
         ..Default::default()
@@ -1428,8 +1460,8 @@ async fn a_refused_retract_names_the_id_and_reads_nothing() {
     );
     assert_eq!(
         *store.reads.lock().unwrap(),
-        0,
-        "a refusal reveals no dependents"
+        1,
+        "a refusal reads only the belief it words the error by, never its dependents"
     );
 }
 

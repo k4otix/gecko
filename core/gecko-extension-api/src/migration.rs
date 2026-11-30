@@ -27,7 +27,8 @@
 //! entry in none of them:
 //!
 //! - a **backfill**, `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the
-//!   shipped schema declares relation `R` with that role;
+//!   shipped schema declares relation `R` with that role; its `insert` may write several
+//!   rows, each a row of `R (role: $x)`;
 //! - a **value deletion**, `match $x isa T, has A $a; delete has $a of $x;`, where the
 //!   shipped schema has no `T owns A`;
 //! - an `undefine owns A from T;`, where the shipped schema has no `T owns A`.
@@ -241,7 +242,8 @@ fn after_form_of(words: &str) -> Option<AfterForm> {
 }
 
 /// `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the shipped schema
-/// declares relation `R` with `role`; the `not` guard makes it idempotent.
+/// declares relation `R` with `role` and every inserted row is an `R (role: $x)`; the
+/// `not` guard makes it idempotent.
 fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
     const FORM: &str = "a backfill is `match …; not { R (role: $x); }; insert R (role: $x)…;`, \
                         guarded by a `not` on the row it inserts";
@@ -257,10 +259,18 @@ fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
     }
     let inserted = format!("{relation} ({role}: {var})");
     let (_, insert) = words.split_once(" insert ").ok_or(FORM)?;
-    let follows = insert
-        .strip_prefix(&inserted)
-        .is_some_and(|rest| rest.starts_with([',', ';']));
-    if !follows || insert.matches(';').count() != 1 || !insert.ends_with(';') {
+    // Every inserted statement is a row of the guarded relation on the guarded player.
+    let rows: Vec<&str> = insert
+        .strip_suffix(';')
+        .ok_or(FORM)?
+        .split(';')
+        .map(str::trim)
+        .collect();
+    let follows = rows.iter().all(|row| {
+        row.strip_prefix(&inserted)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
+    });
+    if !follows {
         return Err(FORM.to_string());
     }
     let declared = statements_of(statements, relation)
@@ -1006,6 +1016,21 @@ mod tests {
     fn a_backfill_whose_insert_differs_from_its_guard_is_refused() {
         let err = check_after(
             "match $t isa thing; not { link (source: $t); }; insert link (target: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_inserting_several_rows_of_its_guarded_relation_is_accepted() {
+        check_after(
+            "match $t isa thing; not { link (source: $t); }; \
+             insert link (source: $t), has score 0.5; link (source: $t), has score 0.7;",
+        )
+        .expect("every inserted row is a row of the guarded relation and player");
+        let err = check_after(
+            "match $t isa thing; not { link (source: $t); }; \
+             insert link (source: $t); link (target: $t);",
         )
         .unwrap_err();
         assert!(err.contains("guarded by"), "{err}");

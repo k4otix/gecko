@@ -63,17 +63,15 @@ type Embeddable = (ConceptId, String, FilterMeta);
 type Embedded = (ConceptId, Vec<f32>, FilterMeta);
 
 impl MemWriter {
-    /// Enumerates the graph's current-state embeddables — asserted beliefs and
-    /// episodes other than retrieval-events — as `(id, text, FilterMeta)`,
-    /// sorted and de-duplicated by concept-id. The graph is the source of truth; the
-    /// index is reconstructible from this (invariant 8).
+    /// Enumerates the graph's current-state embeddables — beliefs with a currently
+    /// believed interval that has not ended now, and episodes other than
+    /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
+    /// concept-id. The graph is the source of truth; the index is reconstructible
+    /// from this (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
-        for d in self
-            .graph
-            .read(tql::enumerate_beliefs_read(), &[], &[])
-            .await?
-        {
+        let (q, v, r) = tql::enumerate_beliefs_read(chrono::Utc::now());
+        for d in self.graph.read(&q, &v, &r).await? {
             if let Some(e) = row_to_embeddable(&d, Visibility::Private) {
                 out.push(e);
             }
@@ -384,8 +382,8 @@ fn remove_one(idx: &dyn SemanticIndex, drift: &IndexDrift, id: ConceptId) {
 }
 
 /// Parses an enumerate row into `(ConceptId, text, FilterMeta)`. The
-/// `belief-state` is treated as asserted (the enumerate queries already restrict to
-/// current-state), and `visibility` falls back to `default_vis` when absent (e.g.
+/// `belief-state` is treated as asserted (the enumerate queries return only what the
+/// index holds), and `visibility` falls back to `default_vis` when absent (e.g.
 /// episodes). Returns `None` when the mandatory id/text are missing.
 fn row_to_embeddable(
     d: &Value,

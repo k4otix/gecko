@@ -11,8 +11,14 @@
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, ConceptId, DateTime, DerivationMethod,
     Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource, RunContext,
-    SchemaMigration, before,
+    SchemaMigration, after, before,
 };
+
+/// The exported text that closes `belief`'s ownership block in every schema whose
+/// `belief` owns `valid-to`; the shipped schema, where only `belief-validity` owns it,
+/// never prints it. Every migration that moves a belief's window into intervals
+/// runs while it is present.
+pub const LEGACY_BELIEF_WINDOW_TRIGGER: &str = "owns valid-to @card(0..1),\n  plays ";
 
 /// Schema migrations for databases initialized with an earlier mem schema, oldest
 /// first. Each runs only while the database still holds the text it replaces.
@@ -78,14 +84,6 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
         "@doc(\"Abstract root of the four-layer epistemic memory substrate; every memory node carries activation and salience for recall and can participate in derivation, evidence, support/attack, supersession, and assumption dependencies.\")",
         "undefine @doc from memory-item sub okf-concept;",
     ),
-    // An upgraded database can hold another relation that prints the same
-    // `owns valid-from` line, so the trigger takes belief's next line and the start
-    // of its plays too.
-    before(
-        "mem/belief-valid-from-required",
-        "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
-        "redefine belief owns valid-from @card(1);",
-    ),
     // The index reports similarity as an unclamped f32, so a recorded score can sit
     // just outside the cosine range; each runs while the score has no range.
     before(
@@ -97,6 +95,73 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
         "mem/similarity-score-clamp-low",
         "owns similarity-score @card(0..1),",
         "match $r isa surfaced, has similarity-score $s; $s < -1.0; update $r has similarity-score -1.0;",
+    ),
+    // Belief's validity moved into its intervals, and a contradiction gained the
+    // time it was recorded; both `@doc`s sit where `redefine` cannot reach them.
+    before(
+        "mem/belief-interval-doc",
+        "@doc(\"A bitemporal proposition the system holds, with a lifecycle state, a validity window that opens at valid-from and may close at valid-to, optional confidence and entrenchment, and the salience, activation and last access recall ranks it by.\")",
+        "undefine @doc from belief sub memory-item;",
+    ),
+    before(
+        "mem/contradiction-created-at-doc",
+        "@doc(\"Groups two or more mutually inconsistent claims under an anomaly hub.\")",
+        "undefine @doc from contradiction;",
+    ),
+    // A belief's legacy window becomes `belief-validity` rows, recovered from the
+    // ending edges' `created-at` (legacy writers stamped `valid-from` at recording
+    // time). Each class runs while the belief has no row yet, superseded first, so
+    // the earlier of a belief's ending edges decides its class.
+    after(
+        "mem/belief-window-superseded",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; supersession (superseded: $b), has created-at $ca; not { retraction (retracted: $b), has created-at $rca; $rca < $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca; belief-validity (subject: $b), has $vf, has valid-to == $ca, has recorded-from == $ca;",
+    ),
+    after(
+        "mem/belief-window-retracted",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; retraction (retracted: $b), has created-at $ca; not { supersession (superseded: $b), has created-at $sca; $sca <= $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca;",
+    ),
+    // An ended state with no ending edge records no end, so it holds for no
+    // system time.
+    after(
+        "mem/belief-window-ended-without-edge",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf, has belief-state $st; not { belief-validity (subject: $b); }; { $st == \"superseded\"; } or { $st == \"retracted\"; }; not { supersession (superseded: $b); }; not { retraction (retracted: $b); }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $vf;",
+    ),
+    // A contradiction withdraws none of its claims, so a contested belief maps as an
+    // asserted one.
+    after(
+        "mem/belief-window-open",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf, has belief-state $st; not { belief-validity (subject: $b); }; { $st == \"asserted\"; } or { $st == \"contested\"; }; not { $b has valid-to $vt; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf;",
+    ),
+    after(
+        "mem/belief-window-closed",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf, has valid-to $vt, has belief-state $st; not { belief-validity (subject: $b); }; { $st == \"asserted\"; } or { $st == \"contested\"; }; insert belief-validity (subject: $b), has $vf, has $vt, has recorded-from == $vf;",
+    ),
+    // `undefine owns` is refused while a belief still holds the attribute, so each
+    // value deletion precedes its ownership removal.
+    after(
+        "mem/belief-valid-to-values",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $x isa belief, has valid-to $a; delete has $a of $x;",
+    ),
+    after(
+        "mem/belief-valid-to-ownership",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "undefine owns valid-to from belief;",
+    ),
+    after(
+        "mem/belief-valid-from-values",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $x isa belief, has valid-from $a; delete has $a of $x;",
+    ),
+    after(
+        "mem/belief-valid-from-ownership",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "undefine owns valid-from from belief;",
     ),
 ];
 
@@ -289,7 +354,7 @@ pub(crate) fn observe_ops(ctx: &RunContext, ep: &EpisodeDraft, id: &MemId) -> Ve
 }
 
 /// The belief-insert ops shared by `assert_belief` and `supersede`'s new belief.
-/// Sets belief-state "asserted", valid-from, the ACT-R decay attrs (salience,
+/// Sets belief-state "asserted", the ACT-R decay attrs (salience,
 /// base-activation, last-access) so recall's `retrieval-score` has inputs, plus the
 /// run + actor stamps, and the belief's one open interval from `ctx.occurred_at`.
 pub(crate) fn insert_belief_ops(
@@ -301,7 +366,6 @@ pub(crate) fn insert_belief_ops(
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("ttl", b.text.clone());
-    p.dt("vf", ctx.occurred_at);
     p.dt("la", ctx.occurred_at);
     p.s("rid", ctx.run_id.to_string());
     p.s("aid", ctx.actor.0.clone());
@@ -322,7 +386,7 @@ pub(crate) fn insert_belief_ops(
            $ag isa agent, has agent-id $aa; $aa == $aid;
          insert
            $b isa belief, has concept-id == $bid, has title == $ttl, has belief-state \"asserted\",
-               has valid-from == $vf, has last-access == $la, has salience == $sal,
+               has last-access == $la, has salience == $sal,
                has base-activation == $ba, has entrenchment == $ent{conf_frag};
            source-link (memory: $b, origin: $run), has origin-kind == $kind;
            ownership (owned: $b, owner: $ag), has visibility == $vis;"
@@ -469,34 +533,52 @@ pub(crate) fn derivation_op(
     Some(p.write(&body).expecting(1))
 }
 
-/// `supersede`: link old → new with the supersession stamped at the write stamp,
-/// flip old's belief-state to "superseded" and close old's `valid-to` at `closed_at`,
-/// the instant the successor's opens. The link matches only a currently asserted
-/// `old` that is `visible-to` `actor`, so superseding a superseded, retracted or
-/// out-of-scope belief matches no row and rolls the whole batch back.
+/// The `not` clause refusing a write stamped `$now` while a currently believed row of
+/// belief `var` was recorded after it: a close at `$now` would invert that row's
+/// system window. Equal stamps pass.
+fn skew_guard(var: &str) -> String {
+    format!(
+        "not {{ $v0 isa belief-validity, links (subject: {var}), has recorded-from $rf0;
+                 not {{ $v0 has recorded-to $rt0; }}; $rf0 > $now; }};"
+    )
+}
+
+/// The index of [`supersession_ops`]' link op, the op a refused supersede fails on.
+pub(crate) const SUPERSESSION_LINK_OP: usize = 0;
+
+/// `supersede` as a world change at `eff`: links old → new with the supersession
+/// stamped at the write stamp, flips old's belief-state to "superseded", truncates
+/// old's currently believed row that contains `eff` there and closes its rows from
+/// `eff` on. The link matches only a currently asserted `old` that is `visible-to`
+/// `actor`, whose open rows were all recorded at or before the write stamp and one of
+/// which contains `eff`; any other `old` matches no row and rolls the whole batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
     old: &MemId,
     new_id: &MemId,
     reason: &str,
-    closed_at: DateTime,
+    eff: DateTime,
 ) -> Vec<GraphWrite> {
     let mut link = Params::new();
     link.s("oid", old.0.clone());
     link.s("nid", new_id.0.clone());
     link.s("reason", reason);
-    link.stamp("ca");
+    link.stamp("now");
     link.s("aid", actor.0.clone());
+    link.dt("eff", eff);
     let link_op = link
-        .write(
+        .write(&format!(
             "match
            $o isa belief, has concept-id $oc, has belief-state \"asserted\"; $oc == $oid;
            $ag isa agent, has agent-id $aa; $aa == $aid;
            true == visible-to($o, $ag);
+           {skew}
+           true == holds-at($o, $eff);
            $n isa belief, has concept-id $nc; $nc == $nid;
          insert supersession (superseded: $o, superseding: $n),
-             has supersession-reason == $reason, has created-at == $ca;",
-        )
+             has supersession-reason == $reason, has created-at == $now;",
+            skew = skew_guard("$o")
+        ))
         .expecting(1);
 
     let mut flip = Params::new();
@@ -508,23 +590,12 @@ pub(crate) fn supersession_ops(
         )
         .expecting(1);
 
-    vec![link_op, flip_op, close_valid_to_op(old, closed_at)]
-}
-
-/// Closes belief `id`'s validity window at `at`: sets `valid-to` to `at` unless the
-/// window already ended at or before `at`, so it never extends one. It carries no
-/// row expectation, because an already-ended window matches nothing, and no
-/// visibility gate: it must follow a `visible-to`-gated `expecting(1)` op on the same
-/// belief in the same batch, so a refused write rolls it back.
-pub(crate) fn close_valid_to_op(id: &MemId, at: DateTime) -> GraphWrite {
-    let mut p = Params::new();
-    p.s("id", id.0.clone());
-    p.dt("t", at);
-    p.write(
-        "match $b isa belief, has concept-id $bc; $bc == $id;
-           not { $b has valid-to $vt; $vt <= $t; };
-         update $b has valid-to == $t;",
-    )
+    vec![
+        link_op,
+        flip_op,
+        truncate_validity_op(old, eff),
+        close_validity_from_op(old, eff),
+    ]
 }
 
 /// The index of [`retraction_ops`]' `visible-to`-gated link op, the first op a
@@ -532,11 +603,12 @@ pub(crate) fn close_valid_to_op(id: &MemId, at: DateTime) -> GraphWrite {
 pub(crate) const RETRACTION_LINK_OP: usize = 2;
 
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
-/// write stamp, flips its belief-state to "retracted" and closes its `valid-to` at
-/// `ctx.occurred_at`.
-/// The link matches only a currently asserted `id` that is `visible-to` the actor,
-/// so retracting a superseded, retracted, missing or out-of-scope belief matches no
-/// row and rolls the whole batch back. An absent `reason` writes no
+/// write stamp, flips its belief-state to "retracted" and closes every currently
+/// believed row of it at the stamp.
+/// The link matches only a currently asserted `id` that is `visible-to` the actor and
+/// whose open rows were all recorded at or before the write stamp, so retracting a
+/// superseded, retracted, missing or out-of-scope belief, or one recorded after the
+/// stamp, matches no row and rolls the whole batch back. An absent `reason` writes no
 /// `retraction-reason`.
 pub(crate) fn retraction_ops(
     ctx: &RunContext,
@@ -547,7 +619,7 @@ pub(crate) fn retraction_ops(
     link.s("id", id.0.clone());
     link.s("aid", ctx.actor.0.clone());
     link.s("rid", ctx.run_id.to_string());
-    link.stamp("ca");
+    link.stamp("now");
     let reason_frag = match reason {
         Some(r) => {
             link.s("reason", r);
@@ -562,8 +634,10 @@ pub(crate) fn retraction_ops(
            $ag isa agent, has agent-id $aa; $aa == $aid;
            $run isa doc-run, has run-id $rr; $rr == $rid;
            true == visible-to($b, $ag);
+           {skew}
          insert retraction (retracted: $b, retractor: $ag, run: $run),
-             has created-at == $ca{reason_frag};"
+             has created-at == $now{reason_frag};",
+            skew = skew_guard("$b")
         ))
         .expecting(1);
 
@@ -581,7 +655,7 @@ pub(crate) fn retraction_ops(
         ensure_agent(ctx),
         link_op,
         flip_op,
-        close_valid_to_op(id, ctx.occurred_at),
+        close_open_validity_op(id),
     ]
 }
 
@@ -707,20 +781,26 @@ pub(crate) fn record_prediction_op(b: &MemId, p_prob: f64) -> GraphWrite {
 
 // ── Index reconciliation reads ────────────────────────────────────────────────
 
-/// Enumerates current-state **beliefs** (asserted, not superseded/retracted) with
-/// their embeddable title text and denormalized FilterMeta (owner/visibility). The
-/// index is fully rebuildable from these (invariant 8). Deterministic ordering is
-/// imposed host-side (sorted by concept-id) so any reconstruction yields an
-/// identical ANN graph.
-pub(crate) fn enumerate_beliefs_read() -> &'static str {
-    "match
-       $b isa belief, has concept-id $bid, has title $ttl, has belief-state $st;
-       $st == \"asserted\";
-       $b has valid-from $vf;
+/// Enumerates the **beliefs** the index holds at `now`: those with a currently
+/// believed row that has not ended by `now` (no `valid-to`, or one after `now`),
+/// whatever their belief-state, with their embeddable title text, denormalized
+/// FilterMeta (owner/visibility) and that row's `valid-from`. The index is fully
+/// rebuildable from these (invariant 8). Deterministic ordering is imposed host-side
+/// (sorted by concept-id) so any reconstruction yields an identical ANN graph.
+pub(crate) fn enumerate_beliefs_read(now: DateTime) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.read(
+        "match
+       $b isa belief, has concept-id $bid, has title $ttl;
+       $v isa belief-validity, links (subject: $b), has valid-from $vf;
+       not { $v has recorded-to $rt; };
+       not { $v has valid-to $vto; $vto <= $now; };
        $own isa ownership, links (owned: $b, owner: $ag);
        $own has visibility $vis;
        $ag has agent-id $aid;
-     fetch { \"id\": $bid, \"text\": $ttl, \"owner\": $aid, \"vis\": $vis, \"vf\": $vf };"
+     fetch { \"id\": $bid, \"text\": $ttl, \"owner\": $aid, \"vis\": $vis, \"vf\": $vf };",
+    )
 }
 
 /// Enumerates current-state **episodes** (excluding retrieval-events, which are
@@ -965,12 +1045,13 @@ pub(crate) fn blast_radius_read(retracted: &MemId) -> Read {
 }
 
 /// The beliefs in `blast-radius($r)` of memory item `retracted` that are
-/// `visible-to` `actor` and still current. `retracted` is excluded explicitly,
-/// though after a retraction commits `is-superseded` already excludes it.
-pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId) -> Read {
+/// `visible-to` `actor` and still hold at `now`, as `gate` reads them. `retracted` is
+/// excluded explicitly, though after a retraction commits it no longer holds.
+pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("rid", retracted.0.clone());
     p.s("aid", actor.0.clone());
+    p.dt("now", now);
     p.read(
         "match $r isa memory-item, has concept-id $rc; $rc == $rid;
                $ag isa agent, has agent-id $aa; $aa == $aid;
@@ -978,7 +1059,7 @@ pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId) -> R
                $m isa belief, has concept-id $mid;
                not { $m is $r; };
                true == visible-to($m, $ag);
-               not { true == is-superseded($m); };
+               true == holds-at($m, $now);
          fetch { \"id\": $mid };",
     )
 }
@@ -1020,10 +1101,9 @@ pub(crate) fn derivation_chain_read(b: &MemId) -> Read {
 }
 
 /// `believed-at($t)` restricted to beliefs `visible-to` `actor`: each belief's id and
-/// title for as-of recall, newest `valid-from` first, ties broken by concept id.
-/// A belief superseded after `at` is returned; its successor is not. An actor with
-/// no `agent` node matches nothing, so its as-of recall is empty, as with
-/// `gated_candidate_read`.
+/// title for as-of recall, newest start of the interval that answered first, ties
+/// broken by concept id. An actor with no `agent` node matches nothing, so its as-of
+/// recall is empty, as with `gated_candidate_read`.
 pub(crate) fn believed_at_chunks_read(at: DateTime, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.dt("t", at);
@@ -1032,9 +1112,55 @@ pub(crate) fn believed_at_chunks_read(at: DateTime, actor: &ActorId) -> Read {
         "match $ag isa agent, has agent-id $aa; $aa == $aid;
                let $b in believed-at($t);
                true == visible-to($b, $ag);
-               $b has concept-id $bid, has valid-from $vf;
+               $b has concept-id $bid;
+               let $vf in held-since($b, $t);
          sort $vf desc, $bid asc;
          fetch { \"id\": $bid, \"title\": $b.title };",
+    )
+}
+
+/// `believed-as-of($vt, $tt)` restricted to beliefs `visible-to` `actor`, read and
+/// ordered as [`believed_at_chunks_read`] reads `believed-at`.
+pub(crate) fn believed_as_of_chunks_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
+    let mut p = Params::new();
+    p.dt("vt", vt);
+    p.dt("tt", tt);
+    p.s("aid", actor.0.clone());
+    p.read(
+        "match $ag isa agent, has agent-id $aa; $aa == $aid;
+               let $b in believed-as-of($vt, $tt);
+               true == visible-to($b, $ag);
+               $b has concept-id $bid;
+               let $vf in held-since-as-of($b, $vt, $tt);
+         sort $vf desc, $bid asc;
+         fetch { \"id\": $bid, \"title\": $b.title };",
+    )
+}
+
+/// Matches belief `id` when it is asserted and `visible-to` `actor`: the first
+/// condition a refused supersede or retract is worded by.
+pub(crate) fn current_visible_belief_read(id: &MemId, actor: &ActorId) -> Read {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.s("aid", actor.0.clone());
+    p.read(
+        "match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $bid;
+               $ag isa agent, has agent-id $aa; $aa == $aid;
+               true == visible-to($b, $ag);
+         fetch { \"ok\": $bc };",
+    )
+}
+
+/// Matches belief `id` when `holds-at($b, $t)`: a world change at `t` passes the
+/// supersede's window guard.
+pub(crate) fn holds_at_read(id: &MemId, t: DateTime) -> Read {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.dt("t", t);
+    p.read(
+        "match $b isa belief, has concept-id $bc; $bc == $bid;
+               true == holds-at($b, $t);
+         fetch { \"ok\": $bc };",
     )
 }
 

@@ -40,7 +40,7 @@ impl MemWriter {
         Ok(!self.graph.read(&q, &v, &r).await?.is_empty())
     }
 
-    /// `gate($n,$agent,$now)` — supersession · validity · scope, all at once. Every
+    /// `gate($n,$agent,$now)` — `$n` holds at `$now` and is in `$agent`'s scope. Every
     /// retrieved candidate passes through this.
     pub async fn gate(&self, n: &MemId, agent: &ActorId, now: DateTime) -> Result<bool> {
         let (q, v, r) = tql::gate_read(n, agent, now);
@@ -96,6 +96,20 @@ impl MemWriter {
     /// `derivation-chain` (invariant 8 — two ledgers, never crossed).
     pub async fn retrieval_provenance_of(&self, b: &MemId) -> Result<Vec<MemId>> {
         let (q, v, r) = tql::retrieval_provenance_of_read(b);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        Ok(dedup_mapped(&docs, MemId))
+    }
+
+    /// `believed-as-of($vt, $tt)`: the beliefs visible to the run's actor that, as
+    /// recorded at system time `tt`, held at world time `vt`, newest start of the
+    /// answering interval first. The index is never consulted (invariant 8).
+    pub async fn believed_as_of(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<MemId>> {
+        let (q, v, r) = tql::believed_as_of_chunks_read(vt, tt, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
     }

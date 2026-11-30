@@ -17,12 +17,14 @@ define
       return check;
 
   # believed-at($t) -> {belief}  (temporal; index NOT involved)
-  fun believed-at($t: datetime) -> { belief } @doc("Returns the beliefs that held at time $t: those whose half-open validity window [valid-from, valid-to) contains $t and that no supersession at or before $t replaced; belief-state is not read."):
+  # Inlines holds-at's window: a per-belief call costs the planner ~3× (TYPEDB-NOTES.md, "A check-function call in a full scan costs about 3× the inlined window").
+  fun believed-at($t: datetime) -> { belief } @doc("The beliefs currently believed to hold at world time $t; belief-state is not read."):
       match
-          $b isa belief, has valid-from $vf;
+          $b isa belief;
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
           $vf <= $t;
-          not { $b has valid-to $vt; $vt <= $t; };
-          not { supersession (superseded: $b), has created-at $ca; $ca <= $t; };
+          not { $v has valid-to $vto; $vto <= $t; };
+          not { $v has recorded-to $rt; };
       return { $b };
 
   # derivation-chain($b) -> {memory-item}  (recursive transitive closure)
@@ -99,15 +101,14 @@ define
           };
       return check;
 
-  # gate($n,$agent,$now) -> bool  (composes is-superseded + validity + visible-to)
-  #   A belief passes gate iff it is (a) NOT superseded, (b) within its validity window
-  #   (valid-from <= now, and valid-to absent or > now), AND (c) visible-to $agent.
-  fun gate($n: belief, $agent: agent, $now: datetime) -> boolean @doc("Access predicate for a belief: true iff it is asserted, not superseded, within its validity window at $now, and visible to $agent (team/shared, or private and owned by $agent)."):
+  # gate($n,$agent,$now) -> bool  (composes holds-at + visible-to)
+  #   A belief passes gate iff a currently believed interval of it contains $now and it
+  #   is visible-to $agent; belief-state is not read, so a belief superseded by a
+  #   future-effective world change passes until the change takes effect.
+  fun gate($n: belief, $agent: agent, $now: datetime) -> boolean @doc("Access predicate for present-state recall: true iff belief $n is currently believed to hold at $now and is visible to $agent."):
       match
-          $n isa belief, has belief-state "asserted", has valid-from $vf;
-          $vf <= $now;
-          not { true == is-superseded($n); };
-          not { $n has valid-to $vt; $vt <= $now; };
+          $n isa belief;
+          true == holds-at($n, $now);
           true == visible-to($n, $agent);
       return check;
 
@@ -152,24 +153,23 @@ define
           { $dm == "type-join"; } or { $dm == "cardinality"; } or { $dm == "functional-dependency"; };
       return check;
 
-  # ── As-of-t identity variants (read off validity windows) ─────────────────────
+  # ── As-of-t identity variants (read off belief-validity intervals) ───────────
   #   The present-state canonical-entity above stays as the fast path; these $t-taking
-  #   variants answer as-of-t by gating on the resolution validity WINDOW
-  #   (valid-from/valid-to), never on belief-state — which mutates on supersession.
-  fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs whose validity window contains $t."):
+  #   variants answer as-of-t by gating on the resolution's currently believed
+  #   intervals, never on belief-state — which mutates on supersession.
+  fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs currently believed to hold at world time $t."):
       match
           { let $other in canonical-step-at($rec, $t); }
           or { let $mid in canonical-step-at($rec, $t); let $other in canonical-entity-at($mid, $t); };
       return { $other };
 
-  fun canonical-step-at($rec: concept, $t: datetime) -> { concept } @doc("The source records a provable resolution belief whose validity window contains $t resolves $rec directly to, in either record role."):
+  fun canonical-step-at($rec: concept, $t: datetime) -> { concept } @doc("The source records a provable resolution belief currently believed to hold at world time $t resolves $rec directly to, in either record role."):
       match
-          $res isa resolution, has valid-from $vf; $vf <= $t;
-          not { $res has valid-to $vt; $vt <= $t; };
+          $res isa resolution;
+          true == holds-at($res, $t);
           true == provably-derived($res);
           { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
-          or
-          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+          or { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
       return { $other };
 
   fun canonical-step-as-of($rec: concept, $vt: datetime, $tt: datetime) -> { concept } @doc("The source records a provable resolution belief that, as recorded at system time $tt, held at world time $vt resolves $rec directly to, in either record role."):
