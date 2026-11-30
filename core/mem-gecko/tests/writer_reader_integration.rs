@@ -4833,3 +4833,49 @@ async fn a_racing_supersede_and_retract_commit_one() {
     assert_eq!(ending_edges.len(), 1, "exactly one ending edge");
     fx.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_second_supersession_of_one_belief_is_refused_at_commit() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "old").await;
+    let first = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first").await;
+    let second = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "second").await;
+    let supersede_by = |by: &MemId| {
+        format!(
+            "match $o isa belief, has concept-id \"{}\"; $n isa belief, has concept-id \"{}\"; \
+             insert supersession (superseded: $o, superseding: $n), \
+                    has created-at 2026-03-01T00:00:00;",
+            old.0, by.0
+        )
+    };
+    let commit = |tql: String| {
+        let shared = fx.shared.clone();
+        async move {
+            let mut router = shared.lock().await;
+            let tx = router.begin_write().await.expect("write tx");
+            tx.query(&tql).await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())
+        }
+    };
+    commit(supersede_by(&first))
+        .await
+        .expect("the first supersession commits");
+    let err = commit(supersede_by(&second))
+        .await
+        .expect_err("a second supersession of the same belief is refused");
+    assert!(
+        err.contains("superseded") || err.contains("supersession"),
+        "the refusal names the superseded role: {err}"
+    );
+    let rows = fx
+        .raw_fetch(&format!(
+            "match $o isa belief, has concept-id \"{}\", has concept-id $oid; \
+             $s isa supersession, links (superseded: $o); \
+             fetch {{ \"id\": $oid }};",
+            old.0
+        ))
+        .await;
+    assert_eq!(rows.len(), 1, "exactly one supersession of the belief");
+    fx.drop_db().await;
+}
