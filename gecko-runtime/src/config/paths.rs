@@ -10,7 +10,7 @@
 //! the parent [`config`](super) module re-exports the public ones
 //! ([`cache_dir`], [`model_path`], [`index_dir`], [`index_file`]).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use gecko_semantic_index::fetch;
 
@@ -82,19 +82,30 @@ fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     )
 }
 
-/// Checks that `model_id` is `<model>@<revision>` and that it names a directory
-/// strictly below the models directory: every path component must be a plain
-/// name, so an absolute id or one with `..` cannot leave the cache root.
+/// Checks that `model_id` is `<model>@<revision>` and safe to use both as a
+/// directory strictly below the models directory and as segments of a download
+/// URL. The model is one or more `/`-separated names and the revision is one
+/// name; a name is non-empty, is not `.` or `..`, and holds no `\`, `:` or
+/// control character. The text is checked as written, not through
+/// [`Path::components`], which drops a `.` segment and a doubled `/`.
 pub(crate) fn validate_model_id(model_id: &str) -> Result<(), String> {
-    fetch::parse_model_id(model_id).map_err(|e| format!("{e:#}"))?;
-    let plain = Path::new(model_id)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)));
-    if !plain {
-        return Err(format!(
-            "model_id '{model_id}' must name a directory under the cache root: it may not be \
-             absolute or contain '.' or '..' components"
-        ));
+    let (model, revision) = fetch::parse_model_id(model_id).map_err(|e| format!("{e:#}"))?;
+    let refuse = |why: &str| Err(format!("model_id '{}' {why}", model_id.escape_debug()));
+    if model_id
+        .chars()
+        .any(|c| c == '\\' || c == ':' || c.is_control())
+    {
+        return refuse("may not contain '\\', ':' or a control character");
+    }
+    let plain = |name: &str| !matches!(name, "" | "." | "..");
+    if !model.split('/').all(plain) {
+        return refuse(
+            "must name a directory under the cache root: its model may not be absolute or \
+             contain an empty, '.' or '..' segment",
+        );
+    }
+    if revision.contains('/') || !plain(revision) {
+        return refuse("must have a revision that is one name: not '.', '..' or a path");
     }
     Ok(())
 }
@@ -288,6 +299,22 @@ mod tests {
             "no-revision",
             "@rev",
             "model@",
+            // A revision is one name: it is a URL segment and a directory name.
+            "BAAI/bge@..",
+            "BAAI/bge@.",
+            "BAAI/bge@rev/sub",
+            "BAAI/bge@rev/.",
+            "BAAI/@rev",
+            // Segments `Path::components` would drop.
+            "a/./b@rev",
+            "a//b@rev",
+            "a/b/@rev",
+            // Separators and bytes of other platforms and layers.
+            "..\\..\\evil@rev",
+            "a\\b@rev",
+            "C:evil@rev",
+            "a\0b@rev",
+            "a\nb@rev",
         ] {
             assert!(validate_model_id(bad).is_err(), "{bad} must be refused");
             let err = derive_model_path(Path::new("/cache/gecko"), bad).unwrap_err();
@@ -297,6 +324,8 @@ mod tests {
             );
         }
         validate_model_id("BAAI/bge-large-en-v1.5@d4aa6901").unwrap();
+        validate_model_id("bge-large-en-v1.5@<revision>").unwrap();
+        validate_model_id(&super::super::default_model_id()).unwrap();
     }
 
     #[test]
