@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use gecko_extension_api::{
-    EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite, RowCountMismatch,
+    DateTime, EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite, RowCountMismatch,
     validate_read_rows,
 };
 use tokio::sync::{Mutex, OnceCell};
@@ -23,6 +23,7 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::db::router::{DbError, GraphHandle, TypeDbRouter, query_failed};
+use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
@@ -80,14 +81,19 @@ impl RouterGraphStore {
 }
 
 /// Maps a neutral [`GraphValue`] onto the driver's `given`-row value.
-fn entry(v: &GraphValue) -> GivenRowEntry {
-    GivenRowEntry::Value(match v {
+fn entry(v: &GraphValue) -> Result<GivenRowEntry, EpistemicError> {
+    Ok(GivenRowEntry::Value(match v {
         GraphValue::String(s) => Value::String(s.clone()),
-        GraphValue::Datetime(dt) => Value::Datetime(dt.naive_utc()),
+        GraphValue::Datetime(dt) => Value::Datetime(graph_datetime(*dt)),
         GraphValue::Double(d) => Value::Double(*d),
         GraphValue::Long(i) => Value::Integer(*i),
         GraphValue::Boolean(b) => Value::Boolean(*b),
-    })
+        GraphValue::WriteStamp => return Err(unresolved_stamp()),
+    }))
+}
+
+fn entries(row: &[GraphValue]) -> Result<Vec<GivenRowEntry>, EpistemicError> {
+    row.iter().map(entry).collect()
 }
 
 fn store_err<E: std::fmt::Display>(e: E) -> EpistemicError {
@@ -193,8 +199,7 @@ pub(crate) async fn run_writes(
         } else {
             let mut given = GivenRows::new(op.vars.clone(), op.rows.len());
             for row in &op.rows {
-                let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-                given.push_row(entries)?;
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
             }
             tx.query_with_rows(&op.query, given).await?
         };
@@ -207,14 +212,16 @@ pub(crate) async fn run_writes(
 
 #[async_trait]
 impl GraphStore for RouterGraphStore {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<(), EpistemicError> {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError> {
         let handle = self.handle().await?;
         let wtx = handle.begin_write().await.map_err(store_err)?;
-        run_writes(wtx.transaction(), ops)
+        // Stamped under the writer gate, so stamps follow commit order.
+        let (ops, stamp) = resolve_write_stamp(ops, Some(handle.stamper()))?;
+        run_writes(wtx.transaction(), &ops)
             .await
             .map_err(|e| e.into_error_on(handle))?;
         wtx.commit().await.map_err(store_err)?;
-        Ok(())
+        Ok(stamp)
     }
 }
 
@@ -233,8 +240,7 @@ impl GraphReader for RouterGraphStore {
                 tx.query(query).await?
             } else {
                 let mut given = GivenRows::new(vars.to_vec(), 1);
-                let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-                given.push_row(entries)?;
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
                 tx.query_with_rows(query, given).await?
             };
             collect_documents(answer).await
@@ -257,8 +263,7 @@ impl GraphReader for RouterGraphStore {
         let read = async {
             let mut given = GivenRows::new(vars.to_vec(), rows.len());
             for row in rows {
-                let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-                given.push_row(entries)?;
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
             }
             let answer = tx.query_with_rows(query, given).await?;
             collect_documents(answer).await
@@ -291,6 +296,15 @@ async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>
 mod tests {
     use super::*;
     use crate::db::router::DbConfig;
+
+    #[test]
+    fn a_placeholder_reaching_the_driver_unresolved_is_refused() {
+        let err = entry(&GraphValue::WriteStamp).expect_err("refused");
+        assert!(
+            matches!(&err, EpistemicError::Storage(m) if m == "write stamp placeholder with no stamper"),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn the_graph_store_from_a_handle_never_locks_a_router() {

@@ -70,6 +70,15 @@ build the extension only inside the CLI arms that use it — a typo in
 - **Changing your own functions.** Edit them in your `define` fragment; the engine
   redefines changed functions itself. An explicit `redefine fun` whose body names a core
   or mem type is refused.
+- **A domain function never reads `belief-state` or interval attributes to decide whether
+  a claim counts.** It calls mem's `holds-at($b, $now)` (present state) or
+  `held-as-of($b, $vt, $tt)` (as of a recorded time), and takes `$now` as a parameter
+  that the host-bridge handler binds to the run's `occurred_at`. Changing a function's
+  parameters is an ordinary edit to your `define` fragment: the engine redefines it,
+  callees first.
+- **Every graph `datetime` is UTC.** A bound passed to a function, a window written
+  through a draft, and a value read back are all UTC instants; the host normalizes an
+  offset spelling to the same instant.
 - **Retiring a belief edge** cannot be done from an extension fragment. It is a reviewed
   change to the fragments, applied to a fresh database or by a migration that mem reviews.
 - **`@meta("key","value")` (client-readable schema metadata) is deliberately unused.**

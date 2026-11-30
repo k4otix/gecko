@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefState, ConceptId, Embedder, FilterMeta, MemId, RunContext,
+    ActorId, BeliefDraft, BeliefState, ConceptId, DateTime, Embedder, FilterMeta, MemId,
     SemanticIndex, Visibility,
 };
 use serde_json::Value;
@@ -63,17 +63,16 @@ type Embeddable = (ConceptId, String, FilterMeta);
 type Embedded = (ConceptId, Vec<f32>, FilterMeta);
 
 impl MemWriter {
-    /// Enumerates the graph's current-state embeddables — asserted beliefs and
-    /// episodes other than retrieval-events — as `(id, text, FilterMeta)`,
-    /// sorted and de-duplicated by concept-id. The graph is the source of truth; the
-    /// index is reconstructible from this (invariant 8).
+    /// Enumerates the graph's current-state embeddables — beliefs with a currently
+    /// believed interval that has not ended now, and episodes other than
+    /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
+    /// concept-id, a belief with several such intervals keeping the earliest start.
+    /// The graph is the source of truth; the index is reconstructible from this
+    /// (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
-        for d in self
-            .graph
-            .read(tql::enumerate_beliefs_read(), &[], &[])
-            .await?
-        {
+        let (q, v, r) = tql::enumerate_beliefs_read(chrono::Utc::now());
+        for d in self.graph.read(&q, &v, &r).await? {
             if let Some(e) = row_to_embeddable(&d, Visibility::Private) {
                 out.push(e);
             }
@@ -89,7 +88,8 @@ impl MemWriter {
                 out.push(e);
             }
         }
-        out.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        // A belief with several current rows keeps its earliest row's start.
+        out.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.2.valid_from.cmp(&b.2.valid_from)));
         out.dedup_by(|a, b| a.0 == b.0);
         Ok(out)
     }
@@ -298,19 +298,36 @@ impl MemWriter {
         }
     }
 
-    pub(super) fn belief_meta(
-        &self,
-        b: &BeliefDraft,
-        ctx: &RunContext,
-        state: BeliefState,
-    ) -> FilterMeta {
+    /// The pre-filter of a newly asserted belief drafted as `b` whose interval starts
+    /// at `valid_from`.
+    pub(super) fn belief_meta(&self, b: &BeliefDraft, valid_from: DateTime) -> FilterMeta {
         FilterMeta {
             owner: b.owner.clone(),
             visibility: b.visibility,
-            belief_state: state,
-            valid_from: ctx.occurred_at,
+            belief_state: BeliefState::Asserted,
+            valid_from,
         }
     }
+
+    /// Indexes newly committed belief `id` drafted as `b`, with its interval
+    /// `[valid_from, b.valid_to)`, unless that interval had already ended at `now`.
+    pub(super) async fn index_new_belief(
+        &self,
+        id: &MemId,
+        b: &BeliefDraft,
+        valid_from: DateTime,
+        now: DateTime,
+    ) {
+        if not_ended(b.valid_to, now) {
+            let meta = self.belief_meta(b, valid_from);
+            self.best_effort_index(id, &b.text, meta).await;
+        }
+    }
+}
+
+/// Whether an interval ending at `valid_to` (open when `None`) has not ended at `now`.
+pub(super) fn not_ended(valid_to: Option<DateTime>, now: DateTime) -> bool {
+    valid_to.is_none_or(|vt| vt > now)
 }
 
 /// Raises its drift flag when dropped, unless disarmed: an index hook that panics,
@@ -384,8 +401,8 @@ fn remove_one(idx: &dyn SemanticIndex, drift: &IndexDrift, id: ConceptId) {
 }
 
 /// Parses an enumerate row into `(ConceptId, text, FilterMeta)`. The
-/// `belief-state` is treated as asserted (the enumerate queries already restrict to
-/// current-state), and `visibility` falls back to `default_vis` when absent (e.g.
+/// `belief-state` is treated as asserted (the enumerate queries return only what the
+/// index holds), and `visibility` falls back to `default_vis` when absent (e.g.
 /// episodes). Returns `None` when the mandatory id/text are missing.
 fn row_to_embeddable(
     d: &Value,

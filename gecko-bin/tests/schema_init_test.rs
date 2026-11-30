@@ -14,6 +14,14 @@ use mem_gecko::MemGecko;
 mod attack;
 mod common;
 #[cfg(feature = "cyber")]
+#[path = "common/legacy_beliefs.rs"]
+mod legacy_beliefs;
+// Only the legacy seed is used here; the shipped-schema seed is not.
+#[cfg(feature = "cyber")]
+#[allow(dead_code)]
+#[path = "common/provenance.rs"]
+mod provenance;
+#[cfg(feature = "cyber")]
 #[path = "common/stix_objects.rs"]
 mod stix_objects;
 use common::TestDb;
@@ -342,11 +350,10 @@ async fn old_cyber_detection_types_migrate_away() {
 
 /// The shipped `@doc` of `undetected-techniques()`, and the one it replaced.
 #[cfg(feature = "cyber")]
-const LIVE_GAPS_DOC: &str =
-    "The coverage-gap list: live ATT&CK techniques with no asserted detection claim against them.";
+const LIVE_GAPS_DOC: &str = "The coverage-gap list: live ATT&CK techniques with no detection claim holding at world time $now against them.";
 #[cfg(feature = "cyber")]
 const OLD_GAPS_DOC: &str =
-    "The coverage-gap list: ATT&CK techniques with no asserted detection claim against them.";
+    "The coverage-gap list: live ATT&CK techniques with no asserted detection claim against them.";
 
 #[cfg(feature = "cyber")]
 #[tokio::test]
@@ -391,6 +398,54 @@ async fn a_changed_function_doc_reaches_an_existing_database() {
         "the new @doc is not installed"
     );
     assert!(!after.contains(OLD_GAPS_DOC), "the old @doc survived");
+}
+
+/// A database holding the argument-free `undetected-techniques()` and
+/// `claim-platforms()` takes their `$now` signatures from the shipped schema.
+#[cfg(feature = "cyber")]
+#[tokio::test]
+async fn a_changed_function_signature_reaches_an_existing_database() {
+    use gecko_engine::db::{CORE_MIGRATIONS, CORE_SCHEMA};
+
+    let shipped = CyberGecko::new();
+    let previous = shipped
+        .schema()
+        .replace(
+            "fun undetected-techniques($now: datetime)",
+            "fun undetected-techniques()",
+        )
+        .replace(
+            "fun claim-platforms($now: datetime)",
+            "fun claim-platforms()",
+        )
+        .replace(
+            "true == holds-at($b, $now);",
+            "$b has belief-state \"asserted\";",
+        );
+    assert_ne!(previous, shipped.schema());
+
+    let test_db = TestDb::new("gecko_test_function_signature_redefine");
+    let mut db = test_db.router();
+    db.apply_schema_with_migrations(CORE_SCHEMA, CORE_MIGRATIONS)
+        .await
+        .expect("core schema");
+    let mem = MemGecko::new();
+    db.apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect("mem schema");
+    db.apply_schema(&previous)
+        .await
+        .expect("the previous cyber schema applies");
+    let before = db.database_schema().await.expect("schema");
+    assert!(before.contains("fun undetected-techniques()"));
+
+    db.apply_schema_with_migrations(shipped.schema(), shipped.schema_migrations())
+        .await
+        .expect("the shipped cyber schema redefines the signatures");
+    let after = db.database_schema().await.expect("schema");
+    assert!(after.contains("fun undetected-techniques($now: datetime)"));
+    assert!(after.contains("fun claim-platforms($now: datetime)"));
+    assert!(!after.contains("fun undetected-techniques()"));
 }
 
 /// The schemas as released before the schema tightening.
@@ -447,6 +502,65 @@ const NEW_CYBER_RELATIONS: &str = r#"define
   tool plays revoked-by:revoked @card(0..1),
       plays revoked-by:replacement;
 "#;
+
+/// The mem types today's writer writes that the pre-tightening release never
+/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals
+/// and a contradiction's `created-at`.
+const NEW_MEM_INTERVAL_TYPES: &str = r#"define
+  attribute recorded-from value datetime;
+  attribute recorded-to value datetime;
+  belief plays belief-validity:subject;
+  relation belief-validity @doc("One interval of a belief's bitemporal history: the belief held over world time [valid-from, valid-to) according to what the system recorded over [recorded-from, recorded-to); a committed interval is never changed except to close recorded-to."),
+      relates subject @card(1) @doc("The belief this interval belongs to."),
+      owns valid-from @card(1),
+      owns valid-to @card(0..1),
+      owns recorded-from @card(1),
+      owns recorded-to @card(0..1);
+  contradiction owns created-at @card(0..1);
+"#;
+
+/// [`NEW_MEM_INTERVAL_TYPES`] spells its attributes and its `belief-validity` relation as
+/// the shipped mem schema does.
+#[test]
+fn the_interval_types_match_the_shipped_mem_schema() {
+    let shipped = MemGecko::new().schema().to_string();
+    let relation_start = NEW_MEM_INTERVAL_TYPES
+        .find("  relation belief-validity")
+        .expect("the relation");
+    let relation_end = NEW_MEM_INTERVAL_TYPES[relation_start..]
+        .find(";\n")
+        .expect("a terminated relation")
+        + relation_start;
+    let relation = &NEW_MEM_INTERVAL_TYPES[relation_start..=relation_end];
+    for text in [
+        "  attribute recorded-from value datetime;",
+        "  attribute recorded-to value datetime;",
+        relation,
+    ] {
+        assert!(shipped.contains(text), "not shipped as spelled:\n{text}");
+    }
+}
+
+/// The shipped `holds-at`, `held-since` and `gate`, as one `define`: today's writer and
+/// recall read intervals through them, so where they stand in for an earlier release's, the
+/// database reads as shipped.
+#[cfg(feature = "cyber")]
+fn shipped_interval_reads() -> String {
+    let schema = MemGecko::new().schema().to_string();
+    let function = |name: &str| {
+        let start = schema
+            .find(&format!("  fun {name}("))
+            .unwrap_or_else(|| panic!("the shipped schema declares {name}"));
+        let end = schema[start..].find("\n\n").expect("a blank line ends it") + start;
+        schema[start..end].to_string()
+    };
+    format!(
+        "define\n{}\n\n{}\n\n{}\n",
+        function("holds-at"),
+        function("held-since"),
+        function("gate")
+    )
+}
 
 /// The mem types and functions as one `define`, composed as mem-gecko composes them.
 fn pre_mem_schema() -> String {
@@ -541,34 +655,39 @@ fn tightened_mem() -> String {
 
 /// mem's migrations ahead of the tightened fragment: a one-player cleanup, then the
 /// `redefine` of `belief`'s explicit valid-from card. The shipped belief-field
-/// migrations are left out: this probe carries its own valid-from `redefine`, and
-/// its fragment keeps belief's old `@doc` and an unranged similarity score.
+/// migrations are left out: this probe carries its own valid-from `redefine`, its
+/// fragment keeps belief's and contradiction's old `@doc`s and an unranged
+/// similarity score, and its belief keeps its window, so no interval migration
+/// applies.
 fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
     let mut migrations: Vec<_> = mem_gecko::MEM_MIGRATIONS
         .iter()
         .copied()
         .filter(|m| {
-            !matches!(
-                m.id,
-                "mem/belief-required-window-doc"
-                    | "mem/memory-item-doc"
-                    | "mem/belief-valid-from-required"
-                    | "mem/similarity-score-clamp-high"
-                    | "mem/similarity-score-clamp-low"
-            )
+            m.phase == gecko_extension_api::MigrationPhase::BeforeDefine
+                && !matches!(
+                    m.id,
+                    "mem/belief-required-window-doc"
+                        | "mem/memory-item-doc"
+                        | "mem/similarity-score-clamp-high"
+                        | "mem/similarity-score-clamp-low"
+                        | "mem/belief-interval-doc"
+                        | "mem/contradiction-created-at-doc"
+                )
         })
         .collect();
     migrations.extend([
-        gecko_extension_api::SchemaMigration {
-            id: "probe/population-member-one-player",
-            applies_when: "relates member @doc(\"A concept the population's spec currently matches.\")",
-            tql: "match $r isa population-member; { not { $r links (owning-population: $p); }; } or { not { $r links (member: $m); }; }; delete $r;",
-        },
-        gecko_extension_api::SchemaMigration {
-            id: "probe/belief-valid-from-required",
-            applies_when: "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
-            tql: "redefine belief owns valid-from @card(1);",
-        },
+        gecko_extension_api::before(
+            "probe/population-member-one-player",
+            "relates member @doc(\"A concept the population's spec currently matches.\")",
+            "match $r isa population-member; { not { $r links (owning-population: $p); }; } or \
+             { not { $r links (member: $m); }; }; delete $r;",
+        ),
+        gecko_extension_api::before(
+            "probe/belief-valid-from-required",
+            "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
+            "redefine belief owns valid-from @card(1);",
+        ),
     ]);
     migrations
 }
@@ -598,11 +717,12 @@ async fn tightening_forms_apply_to_the_pre_tightening_core_and_mem() {
         .copied()
         .filter(|m| m.tql.starts_with("match ") || !core.contains(m.applies_when))
         .collect();
-    core_migrations.push(gecko_extension_api::SchemaMigration {
-        id: "probe/containment-one-player",
-        applies_when: "relates container @doc(\"The bundle that contains the members.\")",
-        tql: "match $r isa containment; { not { $r links (container: $c); }; } or { not { $r links (member: $m); }; }; delete $r;",
-    });
+    core_migrations.push(gecko_extension_api::before(
+        "probe/containment-one-player",
+        "relates container @doc(\"The bundle that contains the members.\")",
+        "match $r isa containment; { not { $r links (container: $c); }; } or \
+         { not { $r links (member: $m); }; }; delete $r;",
+    ));
     let mem = tightened_mem();
     let mem_migrations = tightened_mem_migrations();
 
@@ -748,16 +868,19 @@ async fn tightening_forms_apply_to_the_pre_tightening_cyber() {
         .collect();
     let mut cyber_migrations = shipped.clone();
     cyber_migrations.extend([
-        gecko_extension_api::SchemaMigration {
-            id: "probe/uses-one-player",
-            applies_when: "relates used @doc(\"The technique, malware, or tool being used.\")",
-            tql: "match $r isa uses; { not { $r links (user: $u); }; } or { not { $r links (used: $d); }; }; delete $r;",
-        },
-        gecko_extension_api::SchemaMigration {
-            id: "probe/technique-detection-one-player",
-            applies_when: "relates detecting-logic @doc(\"The concept holding the detection logic.\")",
-            tql: "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or { not { $r links (detected-technique: $t); }; } or { not { $r links (detection-claim: $c); }; }; delete $r;",
-        },
+        gecko_extension_api::before(
+            "probe/uses-one-player",
+            "relates used @doc(\"The technique, malware, or tool being used.\")",
+            "match $r isa uses; { not { $r links (user: $u); }; } or \
+             { not { $r links (used: $d); }; }; delete $r;",
+        ),
+        gecko_extension_api::before(
+            "probe/technique-detection-one-player",
+            "relates detecting-logic @doc(\"The concept holding the detection logic.\")",
+            "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or \
+             { not { $r links (detected-technique: $t); }; } or \
+             { not { $r links (detection-claim: $c); }; }; delete $r;",
+        ),
     ]);
 
     // The registry accepts the cleanups through cyber's migrations, one of them on a
@@ -906,16 +1029,19 @@ async fn a_database_holding_a_one_player_core_relation_upgrades() {
     }
 }
 
-/// Whether a shipped migration is one the schema tightening adds: a one-player
-/// cleanup ahead of a required role, belief's required fields, or the similarity
-/// clamp ahead of its range.
+/// Whether a shipped migration is one added since the pre-tightening release: a
+/// one-player cleanup ahead of a required role, belief's required fields, the
+/// similarity clamp ahead of its range, the move of a belief's window into
+/// intervals, or the contradiction `@doc` that names its `created-at`.
 #[cfg(feature = "cyber")]
 fn added_by_the_tightening(id: &str) -> bool {
     id.ends_with("-required-roles")
+        || id.starts_with("mem/belief-window-")
+        || id.starts_with("mem/belief-valid-")
         || matches!(
             id,
             "mem/belief-required-window-doc"
-                | "mem/belief-valid-from-required"
+                | "mem/contradiction-created-at-doc"
                 | "mem/similarity-score-clamp-high"
                 | "mem/similarity-score-clamp-low"
         )
@@ -1161,6 +1287,17 @@ async fn tightened_schema_applies_to_a_populated_database() {
     db.apply_schema(NEW_CYBER_RELATIONS)
         .await
         .expect("the relations declared with required roles");
+    // Today's writer stands in for the earlier release's, so the types it writes
+    // are defined as shipped too.
+    db.apply_schema(NEW_MEM_INTERVAL_TYPES)
+        .await
+        .expect("the interval types");
+    db.apply_schema(&shipped_interval_reads())
+        .await
+        .expect("the interval reads");
+    // Beliefs as that release's writer stored them, and what its believed-at read.
+    legacy_beliefs::seed(&mut db).await;
+    let legacy = legacy_beliefs::legacy_believed_at(&mut db).await;
 
     // An OKF bundle with a concept link, a citation and a hierarchy.
     let okf = tempfile::TempDir::new().expect("temp dir");
@@ -1282,6 +1419,8 @@ async fn tightened_schema_applies_to_a_populated_database() {
         visibility: Visibility::Private,
         confidence,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     let episode = || EpisodeDraft {
         text: "smb lateral movement observed".to_string(),
@@ -1307,6 +1446,7 @@ async fn tightened_schema_applies_to_a_populated_database() {
             RecallQuery {
                 text: "host is not compromised".to_string(),
                 as_of: None,
+                known_at: None,
             },
             ContextBudget { max_chunks: 5 },
         )
@@ -1329,8 +1469,10 @@ async fn tightened_schema_applies_to_a_populated_database() {
             derived,
             draft("host is compromised via smb and rdp", None),
             "revised",
+            gecko_extension_api::SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("supersede");
     writer
         .contest(&ctx, &[superseding.clone(), asserted.clone()])
@@ -1426,7 +1568,7 @@ async fn tightened_schema_applies_to_a_populated_database() {
     }
     assert_eq!(
         added,
-        BTreeMap::from([("core", 4), ("mem", 13), ("cyber", 9)]),
+        BTreeMap::from([("core", 4), ("mem", 26), ("cyber", 9)]),
         "the triggers checked"
     );
 
@@ -1524,9 +1666,21 @@ async fn tightened_schema_applies_to_a_populated_database() {
     .await;
     assert!(err.contains("uses"), "{err}");
 
+    // The legacy beliefs map to their intervals.
+    legacy_beliefs::check_upgraded(&mut db, &legacy).await;
+
     // belief's required fields and the score range hold on every written row.
     assert!(count_rows(&mut db, "match $b isa belief;").await >= 5);
-    for attr in ["valid-from", "salience", "base-activation", "last-access"] {
+    assert_eq!(
+        count_rows(
+            &mut db,
+            "match $b isa belief; not { belief-validity (subject: $b); };"
+        )
+        .await,
+        0,
+        "a belief lacks an interval"
+    );
+    for attr in ["salience", "base-activation", "last-access"] {
         assert_eq!(
             count_rows(
                 &mut db,
@@ -1542,15 +1696,16 @@ async fn tightened_schema_applies_to_a_populated_database() {
         &mut db,
         &[GraphWrite::single(
             "given $id: string; \
-             match $b isa belief, has concept-id $cid, has valid-from $v; $cid == $id; \
-             delete has $v of $b;",
+             match $b isa belief, has concept-id $cid; $cid == $id; \
+                   $v isa belief-validity, links (subject: $b); \
+             delete $v;",
             vec!["id".into()],
             vec![GraphValue::from(asserted.0.as_str())],
         )
         .expecting(1)],
     )
     .await;
-    assert!(err.contains("valid-from"), "{err}");
+    assert!(err.contains("belief-validity"), "{err}");
 }
 
 /// A `rests-on` written before the edge was stamped has no declarer, run or
@@ -1575,6 +1730,10 @@ async fn an_unstamped_rests_on_fails_the_upgrade() {
     db.apply_schema(&pre_mem_schema())
         .await
         .expect("pre-tightening mem");
+    // Today's writer writes the interval types, defined as shipped.
+    db.apply_schema(NEW_MEM_INTERVAL_TYPES)
+        .await
+        .expect("the interval types");
 
     let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(
         tokio::sync::Mutex::new(test_db.router()),
@@ -1592,6 +1751,8 @@ async fn an_unstamped_rests_on_fails_the_upgrade() {
             visibility: Visibility::Private,
             confidence: None,
             entrenchment: None,
+            valid_from: None,
+            valid_to: None,
         };
         ids.push(
             writer
@@ -1839,4 +2000,50 @@ async fn body_link_citations_sync_against_an_older_schema() {
         .collect::<Vec<_>>()
         .await;
     assert_eq!(rows.len(), 1);
+}
+
+/// A fragment before and after it adds a relation that tags every item.
+const ITEM_V1: &str = "define attribute probe-name value string; \
+                       entity probe-item owns probe-name;";
+const ITEM_V2: &str = "define attribute probe-name value string; \
+                       relation probe-tag relates tagged; \
+                       entity probe-item owns probe-name, plays probe-tag:tagged;";
+
+#[tokio::test]
+async fn after_define_migrations_run_after_the_define_in_one_schema_transaction() {
+    // The relation the backfill inserts exists only once the define has run, so the
+    // backfill succeeding at all shows the order; the `not` guard keeps it idempotent.
+    const BACKFILL: &[gecko_extension_api::SchemaMigration] = &[gecko_extension_api::after(
+        "probe/tag-every-item",
+        "entity probe-item,\n  owns probe-name;",
+        "match $i isa probe-item; not { probe-tag (tagged: $i); }; \
+         insert probe-tag (tagged: $i);",
+    )];
+
+    let test_db = TestDb::new("gecko_test_after_define_migration");
+    let mut db = test_db.router();
+    db.apply_schema(ITEM_V1).await.expect("first schema");
+    let exported = db.database_schema().await.expect("schema");
+    assert!(
+        exported.contains(BACKFILL[0].applies_when),
+        "the trigger reads the first schema's export: {exported}"
+    );
+    write_rows(&mut db, "insert $i isa probe-item, has probe-name 'a';").await;
+
+    db.apply_schema_with_migrations(ITEM_V2, BACKFILL)
+        .await
+        .expect("the define and the backfill commit together");
+    let tagged = "match $i isa probe-item; probe-tag (tagged: $i);";
+    assert_eq!(count_rows(&mut db, tagged).await, 1, "the item is tagged");
+
+    // A later item is left untagged, so a second backfill would show as a second row.
+    write_rows(&mut db, "insert $i isa probe-item, has probe-name 'b';").await;
+    db.apply_schema_with_migrations(ITEM_V2, BACKFILL)
+        .await
+        .expect("a second apply");
+    assert_eq!(
+        count_rows(&mut db, tagged).await,
+        1,
+        "the second apply ran no migration"
+    );
 }

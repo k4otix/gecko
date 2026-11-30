@@ -51,6 +51,7 @@ use crate::db::required::{defines_attribute, defines_relation, required_attribut
 use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
+use crate::db::write_stamp::graph_datetime;
 use crate::okf::types::{
     CitationOrigin, CitationTarget, OkfBundle, OkfCitation, OkfConcept, OkfSourceSignals,
     TypedAttrValue,
@@ -463,7 +464,7 @@ fn str_entry(s: &str) -> GivenRowEntry {
 }
 
 fn dt_entry(dt: &DateTime<Utc>) -> GivenRowEntry {
-    GivenRowEntry::Value(Value::Datetime(dt.naive_utc()))
+    GivenRowEntry::Value(Value::Datetime(graph_datetime(*dt)))
 }
 
 fn bool_entry(b: bool) -> GivenRowEntry {

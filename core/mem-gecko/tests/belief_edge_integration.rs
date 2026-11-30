@@ -274,6 +274,8 @@ async fn expect_rows_counts_an_update() {
                 visibility: Visibility::Private,
                 confidence: Some(0.8),
                 entrenchment: None,
+                valid_from: None,
+                valid_to: None,
             },
             &[],
             DerivationMethod::LlmSynthesis,
@@ -414,6 +416,8 @@ fn draft(text: &str) -> BeliefDraft {
         visibility: Visibility::Private,
         confidence: Some(0.8),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 

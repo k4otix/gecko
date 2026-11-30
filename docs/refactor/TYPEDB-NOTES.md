@@ -64,3 +64,65 @@ owed-work ledger on 2026-11-24.
   variable needs `$v?`; the bare form still works but logs a deprecation warning that says
   it will fail in the next version. `try` in a write stage is deprecated in favor of
   `if { isset $v; } then { … }`.
+- **`plays … @card(1..)` is checked at commit, not at `insert`.** With `belief plays
+  belief-validity:subject @card(1..)` defined, a belief inserted with no row is accepted by the
+  query; the transaction's commit then fails with `[CNT5]` ("found 0 instances", naming
+  `belief-validity:subject`). The same `define` and a belief with a row commit. Observed on
+  3.15.0, 2026-11-30 (`schema_probe_bitemporal.rs`).
+- **A schema transaction takes data writes after a `define`.** `define`, a `match … insert`
+  backfill (`insert belief-validity (subject: $b), has $vf, has recorded-from <literal>;`),
+  stored-function `redefine`s, `delete has … of $b`, and `undefine owns` all run and commit in
+  one schema transaction, over both the shipped schema (`@card(1)`) and the pre-tightening
+  fixture (`@card(0..1)`). Observed on 3.15.0, 2026-11-30.
+- **`undefine owns <attr> from belief;` is refused while a belief holds the attribute,** at the
+  `undefine` query itself, with `[SVL51]` ("when it has existing matching instances"), not at
+  commit. The deletes must run first. Observed on 3.15.0, 2026-11-30.
+- **A schema commit re-checks stored functions, so the ones reading the attribute are
+  redefined before the `undefine`.** The upgrade redefines `believed-at` and `gate` (shipped)
+  and `canonical-step-at` (shipped) or `canonical-entity-at` (pre-tightening, which has no
+  `canonical-step-at`) over `holds-at` before `undefine owns`, and the transaction commits.
+  Observed on 3.15.0, 2026-11-30.
+- **In an `insert`, a matched attribute instance attaches as `has $vf`, not `has valid-from
+  $vf`.** The typed form is refused with `[WCP1]` ("Illegal 'isa' provided for variable 'vf'
+  that is input from a previous stage"); `insert … has $vf` and `insert $v has $vt` commit,
+  including after `update` in the `match … update … insert` pipeline. Observed on 3.15.0,
+  2026-11-30.
+- **A matched attribute instance of one type cannot be written as another type.**
+  `insert … has recorded-from $vf` with `$vf` a `valid-from` instance is refused with `[INF11]`
+  (no compatible types). Observed on 3.15.0, 2026-11-30.
+- **A `match … update … insert` pipeline commits as one countable query.** Under
+  `query_with_rows`, the truncate pipeline (spec §3.2 op 4) returns one answer row for one
+  match. `update $v has recorded-to == $now;` closes the old row, and the `insert` after it
+  still sees `$o`, `$vf`, `$eff` and `$now` and writes the new row (`has $vf`, `has valid-to ==
+  $eff`, `has recorded-from == $now`, no `recorded-to`). Both rows own the one `valid-from`
+  attribute instance. Observed on 3.15.0, 2026-11-30.
+- **A `-> datetime` function returning `first $start` after `let $start = $vf;` is sortable.**
+  `let $vf in held-since($b, $t); sort $vf desc;` orders two beliefs by interval start, and
+  `asc` reverses it. Observed on 3.15.0, 2026-11-30.
+- **A value copies across attribute types in pure TQL through the value form.**
+  `has recorded-from == $vf` with `$vf` a matched `valid-from` instance commits, as does
+  `let $x = $vf; … has recorded-from == $x`, and the same for a `supersession`'s `created-at`
+  into `valid-to` (`has valid-to == $ca`, or via `let`). Only the instance form
+  (`has recorded-from $vf`, `has valid-to $ca`) is refused, with `[INF11]`. So `[REP1]` does not
+  apply to a matched attribute instance on 3.15.0. Observed on 3.15.0, 2026-11-30.
+- **Overlapping writes to a checked-cardinality `has` or `plays` conflict at commit.** Two
+  write transactions from separate connections, both doing their work before either commits,
+  conflict as predicted: the second commit fails with `[STC2]` ("isolation conflict:
+  Transaction uses a lock held by a concurrent commit") for (a) two `update $v has recorded-to`
+  on one `belief-validity` row (`recorded-to @card(0..1)`), (b) two `update $o has belief-state`
+  on one belief (`@card(1)`), and (c) two `supersession` inserts on one belief with
+  `belief plays supersession:superseded @card(0..1)` defined. The first commit succeeds. With
+  the card absent, (c) lets both commit, so the card is what takes the lock. Updates on two
+  different beliefs both commit. So a supersede racing a supersede or a retract commits
+  exactly one, as KNOWN-LIMITATIONS' "Bitemporal recall" records. Observed on 3.15.0,
+  2026-11-30.
+- **A `{ belief }` function return is a set.** A belief with two overlapping currently
+  believed `belief-validity` rows is returned once by `believed-at`, whether its body calls
+  `holds-at` (a `check`) or inlines the window. Observed on 3.15.0, 2026-11-30.
+- **A check-function call in a full scan costs about 3× the inlined window.** Over 10,000
+  beliefs (one to three `belief-validity` rows each, one current), best of three, release
+  build, 2026-11-30: `believed-at` over `holds-at` took 300 ms against 77 ms for today's body
+  (3.9×), and 117 ms (1.5×) with the window inlined; `gate` × 100 took 21 ms against 24 ms
+  (0.9×); `select-for-context` took 1.02 s against 1.05 s (1.0×). A predicate called with `$b`
+  already bound is cheap; called as the scan's only filter it is not, so `believed-at` and
+  `believed-as-of` inline their windows. Observed on 3.15.0.

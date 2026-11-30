@@ -21,9 +21,21 @@
 //!   form, so one written with its `as` is refused;
 //! - a `redefine X;`, where the shipped schema contains `X`.
 //!
+//! An [`AfterDefine`](crate::MigrationPhase::AfterDefine) entry is accepted only in
+//! one of these forms, and a [`BeforeDefine`](crate::MigrationPhase::BeforeDefine)
+//! entry in none of them:
+//!
+//! - a **backfill**, `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the
+//!   shipped schema declares relation `R` with that role; its `insert` may write several
+//!   rows, each a row of `R (role: $x)`. The guard is a top-level `not` whose body is
+//!   exactly `R (role: $x);`; other top-level `not` filters may sit beside it;
+//! - a **value deletion**, `match $x isa T, has A $a; delete has $a of $x;`, where the
+//!   shipped schema has no `T owns A`;
+//! - an `undefine owns A from T;`, where the shipped schema has no `T owns A`.
+//!
 //! Every entry's `applies_when` text must also be absent from the shipped schema.
 
-use crate::SchemaMigration;
+use crate::{MigrationPhase, SchemaMigration};
 
 /// Checks every entry of `migrations` against `schema`, the shipped schema text.
 /// The error names the first offending migration's id and the rule it breaks.
@@ -85,6 +97,28 @@ fn check_one(
 ) -> Result<(), String> {
     let tql = m.tql;
     let words = normalize(tql);
+    match (m.phase, after_form_of(&words)) {
+        (MigrationPhase::BeforeDefine, Some(form)) => {
+            return Err(format!("{form} is legal only after the define"));
+        }
+        (MigrationPhase::AfterDefine, None) => {
+            return Err(
+                "an after-define migration is a guarded backfill, a value deletion or \
+                 an `undefine owns A from T;`"
+                    .to_string(),
+            );
+        }
+        (MigrationPhase::AfterDefine, Some(AfterForm::Backfill)) => {
+            return check_backfill(&words, statements);
+        }
+        (MigrationPhase::AfterDefine, Some(AfterForm::ValueDeletion)) => {
+            return check_value_deletion(&words, statements);
+        }
+        (MigrationPhase::AfterDefine, Some(AfterForm::OwnershipUndefine)) => {
+            return check_ownership_undefine(tql, statements);
+        }
+        (MigrationPhase::BeforeDefine, None) => {}
+    }
     if words.starts_with("match ") {
         if words.contains(" update ") {
             return check_update(tql, statements);
@@ -174,6 +208,191 @@ fn check_one(
          `undefine @doc from X;`, an `undefine T;`, an `undefine fun F;` or a `redefine X;`"
             .to_string(),
     )
+}
+
+/// The forms legal only after the `define`.
+#[derive(Debug, Clone, Copy)]
+enum AfterForm {
+    Backfill,
+    ValueDeletion,
+    OwnershipUndefine,
+}
+
+impl std::fmt::Display for AfterForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Backfill => "a backfill",
+            Self::ValueDeletion => "a value deletion",
+            Self::OwnershipUndefine => "an `undefine owns A from T;`",
+        })
+    }
+}
+
+/// Which after-define form `words` (normalized) is, by its keywords alone.
+fn after_form_of(words: &str) -> Option<AfterForm> {
+    if words.starts_with("undefine owns ") {
+        Some(AfterForm::OwnershipUndefine)
+    } else if words.starts_with("match ") && words.contains(" insert ") {
+        Some(AfterForm::Backfill)
+    } else if words.starts_with("match ") && words.contains(" delete has ") {
+        Some(AfterForm::ValueDeletion)
+    } else {
+        None
+    }
+}
+
+/// `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the shipped schema
+/// declares relation `R` with `role` and every inserted row is an `R (role: $x)`; the
+/// `not` guard makes it idempotent. The guard is a `not` at the top level of the match
+/// stage whose body is exactly that one statement; other top-level `not` filters may
+/// sit beside it.
+fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
+    const FORM: &str = "a backfill is `match …; not { R (role: $x); }; insert R (role: $x)…;`, \
+                        guarded by a `not` on the row it inserts";
+    let (stage, insert) = words.split_once(" insert ").ok_or(FORM)?;
+    let rows: Vec<&str> = insert
+        .strip_suffix(';')
+        .ok_or(FORM)?
+        .split(';')
+        .map(str::trim)
+        .collect();
+    // Every inserted statement is a row of the guarded relation on the guarded player.
+    let (relation, role) = top_level_negations(stage)
+        .into_iter()
+        .filter_map(single_row_guard)
+        .find(|&(relation, role, var)| {
+            let inserted = format!("{relation} ({role}: {var})");
+            rows.iter().all(|row| {
+                row.strip_prefix(&inserted)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
+            })
+        })
+        .map(|(relation, role, _)| (relation, role))
+        .ok_or(FORM)?;
+    let declared = statements_of(statements, relation)
+        .iter()
+        .any(|s| s.starts_with("relation "));
+    if !declared {
+        return Err(format!(
+            "the shipped schema declares no relation {relation}"
+        ));
+    }
+    find_clause(statements, relation, &format!("relates {role}"))
+        .ok_or_else(|| format!("the shipped {relation} declares no role {role}"))?;
+    Ok(())
+}
+
+/// The bodies of the `not { … }` clauses at brace depth 0 of the normalized match
+/// stage `stage`, trimmed. Braces inside a quoted string are not counted.
+fn top_level_negations(stage: &str) -> Vec<&str> {
+    let bytes = stage.as_bytes();
+    let mut bodies = Vec::new();
+    let mut depth = 0usize;
+    let mut open: Option<usize> = None;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => {
+                    // `ends_with` holds only for `i >= 4`, so `i - 5` is reached only
+                    // past the stage's first word.
+                    if depth == 0
+                        && stage[..i].ends_with("not ")
+                        && (i == 4 || bytes[i - 5] == b' ')
+                    {
+                        open = Some(i + 1);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0
+                        && let Some(start) = open.take()
+                    {
+                        bodies.push(stage[start..i].trim());
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    bodies
+}
+
+/// `(R, role, $x)` when the `not` body `body` is exactly `R (role: $x);`.
+fn single_row_guard(body: &str) -> Option<(&str, &str, &str)> {
+    let (relation, player) = body.strip_suffix(");")?.split_once(" (")?;
+    let (role, var) = player.split_once(": ")?;
+    let single_player = var.strip_prefix('$').is_some_and(is_label);
+    (is_label(relation) && is_label(role) && single_player).then_some((relation, role, var))
+}
+
+/// `match $x isa T, has A $a; delete has $a of $x;`, legal only where the shipped
+/// schema has no `T owns A`.
+fn check_value_deletion(words: &str, statements: &[String]) -> Result<(), String> {
+    const FORM: &str =
+        "a value deletion is exactly `match $x isa T, has A $a; delete has $a of $x;`";
+    let parts: Vec<&str> = words
+        .split([' ', ',', ';'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let [
+        "match",
+        "$x",
+        "isa",
+        type_name,
+        "has",
+        attribute,
+        "$a",
+        "delete",
+        "has",
+        "$a",
+        "of",
+        "$x",
+    ] = parts.as_slice()
+    else {
+        return Err(FORM.to_string());
+    };
+    if !is_label(type_name) || !is_label(attribute) {
+        return Err(FORM.to_string());
+    }
+    require_dropped_ownership(statements, type_name, attribute)
+}
+
+/// `undefine owns A from T;`, legal only where the shipped schema has no `T owns A`.
+fn check_ownership_undefine(tql: &str, statements: &[String]) -> Result<(), String> {
+    const FORM: &str = "an ownership removal is exactly `undefine owns A from T;`";
+    let rest = tql.strip_prefix("undefine owns ").ok_or(FORM)?;
+    let body = single_statement(rest, FORM)?;
+    let (attribute, type_name) = body.split_once(" from ").ok_or(FORM)?;
+    let (attribute, type_name) = (attribute.trim(), type_name.trim());
+    if !is_label(type_name) || !is_label(attribute) {
+        return Err(FORM.to_string());
+    }
+    require_dropped_ownership(statements, type_name, attribute)
+}
+
+fn require_dropped_ownership(
+    statements: &[String],
+    type_name: &str,
+    attribute: &str,
+) -> Result<(), String> {
+    if find_clause(statements, type_name, &format!("owns {attribute}")).is_some() {
+        return Err(format!(
+            "the shipped schema still declares {type_name} owns {attribute}"
+        ));
+    }
+    Ok(())
 }
 
 /// `rest` with its one trailing `;` removed, refusing any other `;` outside a
@@ -526,6 +745,7 @@ fn is_label(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{after, before};
 
     const SCHEMA: &str = r#"define
   attribute score value double;
@@ -545,11 +765,7 @@ mod tests {
 "#;
 
     fn entry(tql: &'static str) -> SchemaMigration {
-        SchemaMigration {
-            id: "test/entry",
-            applies_when: "text no schema holds",
-            tql,
-        }
+        before("test/entry", "text no schema holds", tql)
     }
 
     fn check(tql: &'static str) -> Result<(), String> {
@@ -808,13 +1024,139 @@ mod tests {
         assert!(err.contains("does not define"), "{err}");
     }
 
+    const BACKFILL: &str = "match $t isa thing; not { link (source: $t); }; \
+                            insert link (source: $t), has score 0.5;";
+
+    fn check_after(tql: &'static str) -> Result<(), String> {
+        check_migrations(&[after("test/after", "text no schema holds", tql)], SCHEMA)
+    }
+
+    #[test]
+    fn a_backfill_guarded_by_not_is_accepted_after_define() {
+        check_after(BACKFILL).expect("a guarded backfill is legal after the define");
+    }
+
+    #[test]
+    fn a_backfill_without_a_not_guard_is_refused() {
+        let err = check_after("match $t isa thing; insert link (source: $t);").unwrap_err();
+        assert!(err.starts_with("test/after:"), "{err}");
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_before_define_is_refused() {
+        let err = check(BACKFILL).unwrap_err();
+        assert!(err.starts_with("test/entry:"), "{err}");
+        assert!(err.contains("only after the define"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_into_an_undeclared_relation_or_role_is_refused() {
+        let err = check_after(
+            "match $t isa thing; not { ghost (source: $t); }; insert ghost (source: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("declares no relation ghost"), "{err}");
+        let err =
+            check_after("match $t isa thing; not { link (ghost: $t); }; insert link (ghost: $t);")
+                .unwrap_err();
+        assert!(err.contains("declares no role ghost"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_whose_insert_differs_from_its_guard_is_refused() {
+        let err = check_after(
+            "match $t isa thing; not { link (source: $t); }; insert link (target: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_guarded_on_several_players_is_refused() {
+        let err = check_after(
+            "match $t isa thing; $u isa thing; not { link (source: $t, target: $u); }; \
+             insert link (source: $t, target: $u);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_guarded_by_a_compound_negation_is_refused() {
+        let err = check_after(
+            "match $t isa thing; not { link (source: $t); $t has score 0.5; }; \
+             insert link (source: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_whose_guard_is_nested_in_a_disjunction_is_refused() {
+        let err = check_after(
+            "match $t isa thing; { not { link (source: $t); }; } or { $t has count 1; }; \
+             insert link (source: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_with_another_negation_before_its_guard_is_accepted() {
+        check_after(
+            "match $t isa thing; not { $t has count 0; }; not { link (source: $t); }; \
+             insert link (source: $t);",
+        )
+        .expect("a top-level filter may precede the guard");
+    }
+
+    #[test]
+    fn a_backfill_inserting_several_rows_of_its_guarded_relation_is_accepted() {
+        check_after(
+            "match $t isa thing; not { link (source: $t); }; \
+             insert link (source: $t), has score 0.5; link (source: $t), has score 0.7;",
+        )
+        .expect("every inserted row is a row of the guarded relation and player");
+        let err = check_after(
+            "match $t isa thing; not { link (source: $t); }; \
+             insert link (source: $t); link (target: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn removing_an_ownership_the_shipped_schema_declares_is_refused() {
+        let err = check_after("match $x isa link, has score $a; delete has $a of $x;").unwrap_err();
+        assert!(err.contains("still declares link owns score"), "{err}");
+        let err = check_after("undefine owns count from link;").unwrap_err();
+        assert!(err.contains("still declares link owns count"), "{err}");
+    }
+
+    #[test]
+    fn removing_an_undeclared_ownership_is_accepted() {
+        check_after("match $x isa thing, has count $a; delete has $a of $x;")
+            .expect("a value deletion of an ownership the schema dropped");
+        check_after("undefine owns count from thing;")
+            .expect("an undefine of an ownership the schema dropped");
+    }
+
+    #[test]
+    fn an_ownership_removal_before_define_is_refused() {
+        let err = check("undefine owns count from thing;").unwrap_err();
+        assert!(err.contains("only after the define"), "{err}");
+    }
+
+    #[test]
+    fn an_after_define_entry_of_another_form_is_refused() {
+        let err = check_after("undefine fun gone;").unwrap_err();
+        assert!(err.contains("an after-define migration is"), "{err}");
+    }
+
     #[test]
     fn a_replaced_text_still_shipped_is_rejected() {
-        let m = SchemaMigration {
-            id: "test/stale",
-            applies_when: "relation link",
-            tql: "undefine fun gone;",
-        };
+        let m = before("test/stale", "relation link", "undefine fun gone;");
         let err = check_migrations(&[m], SCHEMA).unwrap_err();
         assert!(err.contains("still contains the replaced text"), "{err}");
     }

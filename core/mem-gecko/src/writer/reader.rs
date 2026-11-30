@@ -9,12 +9,12 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gecko_extension_api::{
     ActorId, BeliefState, Chunk, ConceptId, ContextBudget, DateTime, Embedder, EpistemicError,
-    EpistemicReader, FilterMeta, MemId, RecallQuery, RowCountMismatch, RunContext, SemanticIndex,
-    Visibility,
+    EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery, RowCountMismatch, RunContext,
+    SemanticIndex, Visibility,
 };
 use serde_json::Value;
 
-use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, str_field};
+use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, required_str, str_field};
 use crate::tql;
 
 /// Belief half-life for the recency-decay layer (one week). The decay layer applies
@@ -40,7 +40,7 @@ impl MemWriter {
         Ok(!self.graph.read(&q, &v, &r).await?.is_empty())
     }
 
-    /// `gate($n,$agent,$now)` — supersession · validity · scope, all at once. Every
+    /// `gate($n,$agent,$now)` — `$n` holds at `$now` and is in `$agent`'s scope. Every
     /// retrieved candidate passes through this.
     pub async fn gate(&self, n: &MemId, agent: &ActorId, now: DateTime) -> Result<bool> {
         let (q, v, r) = tql::gate_read(n, agent, now);
@@ -74,13 +74,12 @@ impl MemWriter {
     ) -> Result<Vec<(MemId, f64)>> {
         let (q, v, r) = tql::select_for_context_read(agent, now);
         let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs
-            .iter()
+        docs.iter()
             .map(|d| {
                 let base = f64_field(d, "score").unwrap_or(0.0);
-                (MemId::new(str_field(d, "id")), base * decay_of(d, now))
+                Ok((MemId::new(required_str(d, "id")?), base * decay_of(d, now)))
             })
-            .collect())
+            .collect()
     }
 
     /// `canonical-entity($rec)` — the transitive closure over **provable**
@@ -98,6 +97,20 @@ impl MemWriter {
         let (q, v, r) = tql::retrieval_provenance_of_read(b);
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
+    }
+
+    /// `canonical-entity-as-of($rec, $vt, $tt)` — the transitive closure over
+    /// **provable** resolutions that, as recorded at system time `tt`, held at world
+    /// time `vt`.
+    pub async fn canonical_entity_as_of(
+        &self,
+        rec: &ConceptId,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<ConceptId>> {
+        let (q, v, r) = tql::canonical_entity_as_of_read(rec, vt, tt);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        Ok(dedup_mapped(&docs, ConceptId))
     }
 
     // ── Retrieval-provenance write path ──────────────────────────────────────
@@ -135,26 +148,22 @@ impl MemWriter {
 
     // ── Recall paths (invariant 8) ───────────────────────────────────────────
 
-    /// As-of-time-T recall: the beliefs `believed-at` `at` that are `visible-to` the
-    /// run's actor, newest first and truncated to budget. It **never touches the
-    /// index** (present-state only).
-    async fn recall_as_of(
-        &self,
-        ctx: &RunContext,
-        at: DateTime,
-        budget: ContextBudget,
-    ) -> Result<Vec<Chunk>> {
-        let (q, v, r) = tql::believed_at_chunks_read(at, &ctx.actor);
+    /// As-of recall: the beliefs `visible-to` the run's actor that `read` returns,
+    /// newest start of the answering interval first and truncated to budget. It
+    /// **never touches the index** (present-state only).
+    async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
+        let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs
-            .iter()
+        docs.iter()
             .take(budget.max_chunks)
-            .map(|d| Chunk {
-                id: MemId::new(str_field(d, "id")),
-                text: str_field(d, "title"),
-                score: 0.0,
+            .map(|d| {
+                Ok(Chunk {
+                    id: MemId::new(required_str(d, "id")?),
+                    text: str_field(d, "title"),
+                    score: 0.0,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Fetches a single gated candidate authoritatively. Returns `None` when the
@@ -270,9 +279,20 @@ impl EpistemicReader for MemWriter {
         q: RecallQuery,
         budget: ContextBudget,
     ) -> Result<Vec<Chunk>> {
-        // As-of-T ⇒ temporal path; SKIP the index entirely (invariant 8).
-        if let Some(t) = q.as_of {
-            return self.recall_as_of(ctx, t, budget).await;
+        // Either time set ⇒ temporal path; SKIP the index entirely (invariant 8).
+        // `as_of` alone is current knowledge about it, `known_at` alone is as known
+        // then about then, and both read world time `as_of` as recorded at `known_at`.
+        let as_of_read = match (q.as_of, q.known_at) {
+            (None, None) => None,
+            (Some(vt), None) => Some(tql::believed_at_chunks_read(vt, &ctx.actor)),
+            (vt, Some(tt)) => Some(tql::believed_as_of_chunks_read(
+                vt.unwrap_or(tt),
+                tt,
+                &ctx.actor,
+            )),
+        };
+        if let Some(read) = as_of_read {
+            return self.recall_as_of(read, budget).await;
         }
         // Present-state: index-seeded when configured, else non-vector fallback.
         match (&self.embedder, &self.index) {
@@ -293,6 +313,46 @@ impl EpistemicReader for MemWriter {
         let (q, v, r) = tql::believed_at_chunks_read(at, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
+    }
+
+    async fn believed_as_of(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<MemId>> {
+        // Temporal path; the index is NEVER consulted (invariant 8).
+        let (q, v, r) = tql::believed_as_of_chunks_read(vt, tt, &ctx.actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        Ok(dedup_mapped(&docs, MemId))
+    }
+
+    async fn knowledge_diff(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<(MemId, KnowledgeChange)>> {
+        let (q, v, r) = tql::knowledge_diff_read(vt, tt, &ctx.actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        let mut diff = docs
+            .iter()
+            .map(|d| {
+                let change = match required_str(d, "change")?.as_str() {
+                    "dropped" => KnowledgeChange::Dropped,
+                    "added" => KnowledgeChange::Added,
+                    other => {
+                        return Err(EpistemicError::Storage(format!(
+                            "knowledge-diff returned an unknown change `{other}`"
+                        )));
+                    }
+                };
+                Ok((MemId::new(required_str(d, "id")?), change))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        diff.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        diff.dedup();
+        Ok(diff)
     }
 
     async fn blast_radius(&self, retracted: MemId) -> Result<Vec<MemId>> {

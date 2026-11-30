@@ -111,6 +111,8 @@ const BELIEF_ATTRS: &[&str] = &[
     "derivation-method",
     "valid-from",
     "valid-to",
+    "recorded-from",
+    "recorded-to",
     "supersession-reason",
     "retraction-reason",
 ];
@@ -129,6 +131,7 @@ const BEARER_ROLES: &[&str] = &[
     "retraction:retracted",
     "rests-on:resting",
     "rests-on:assumption",
+    "belief-validity:subject",
 ];
 
 /// Extracts the `plays`/`owns` clauses attached to `type_name` — every additive

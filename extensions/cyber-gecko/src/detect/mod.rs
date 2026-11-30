@@ -14,16 +14,16 @@
 //!   live end of its `revoked-by` chain when it has one.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
-//! - `coverage_gaps` runs the persisted `undetected-techniques()` TypeDB function,
+//! - `coverage_gaps` runs the persisted `undetected-techniques($now)` TypeDB function,
 //!   which skips retired, revoked and deprecated techniques. Each listed technique
 //!   carries its live `tactics`, and one with live sub-techniques carries
 //!   `sub_techniques`: how many are claimed, of how many. `by_tactic` gives each
 //!   live tactic's live technique count, its gap count and its gaps.
-//! - `blinded` checks each asserted claim against ATT&CK's detection model and the
+//! - `blinded` checks each claim holding now against ATT&CK's detection model and the
 //!   synced sensor files. A claim's technique has detection strategies, each carried
 //!   out by one analytic per platform, and an analytic reads log sources for the data
 //!   components its requirements name. On each platform a sensor file declares,
-//!   `claim-platforms()` marks the claim *covered* when the technique's live
+//!   `claim-platforms($now)` marks the claim *covered* when the technique's live
 //!   analytic there can run (it has a requirement, and a live sensor on that
 //!   platform collects each requirement's log source or covers its component as a
 //!   fallback), *blind* when it cannot, and *unassessed* when ATT&CK gives no live
@@ -111,9 +111,9 @@ async fn dispatch(
     match func {
         "claim" => claim(graph, edges, ctx, &args).await,
         "disposition" => disposition(graph, edges, ctx, &args).await,
-        "coverage_gaps" => coverage_gaps(graph).await,
-        "blinded" => blinded(graph).await,
-        "recommend_sources" => recommend_sources(graph).await,
+        "coverage_gaps" => coverage_gaps(graph, ctx.occurred_at).await,
+        "blinded" => blinded(graph, ctx.occurred_at).await,
+        "recommend_sources" => recommend_sources(graph, ctx.occurred_at).await,
         "precision" => precision(graph, ctx, &args).await,
         other => Err(format!("unknown detect function {other:?}")),
     }
@@ -150,6 +150,8 @@ async fn claim(
         visibility: Visibility::Private,
         confidence: Some(confidence),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     // The belief plays detection-claim; logic and technique are matched by key.
     let edge = BeliefEdge {
@@ -203,6 +205,8 @@ async fn disposition(
         visibility: Visibility::Private,
         confidence: None,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     // The belief plays disposition-belief; the logic is matched by key.
     let edge = BeliefEdge {
@@ -230,18 +234,22 @@ async fn disposition(
     Ok(json!({ "belief_id": belief_id.0, "logic_id": logic_id, "verdict": verdict }))
 }
 
-/// Live techniques with no asserted detection claim (the
-/// `undetected-techniques()` TypeDB function), each with the ATT&CK ids of its
+/// Live techniques with no detection claim holding now (the
+/// `undetected-techniques($now)` TypeDB function), each with the ATT&CK ids of its
 /// live tactics. A technique with live sub-techniques also carries how many of
-/// them have an asserted claim. `by_tactic` gives each live tactic's count of live
+/// them have a claim holding now. `by_tactic` gives each live tactic's count of live
 /// techniques, how many of them are gaps, and those gaps.
-async fn coverage_gaps(graph: &Arc<dyn GraphReader>) -> Result<Value, String> {
+async fn coverage_gaps(
+    graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value, String> {
     let mut rows = graph
         .read(
-            "match let $t in undetected-techniques(); \
+            "given $now: datetime; \
+             match let $t in undetected-techniques($now); \
              fetch { \"concept_id\": $t.concept-id, \"attack_id\": $t.attack-id };",
-            &[],
-            &[],
+            &["now".into()],
+            &[GraphValue::Datetime(now)],
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -442,7 +450,7 @@ struct ClaimKey {
     technique_concept_id: String,
 }
 
-/// What `claim-platforms()` says of one claim: the technique's attack-id, if it
+/// What `claim-platforms($now)` says of one claim: the technique's attack-id, if it
 /// still has one, its retired attack-id, if it is retired, and every status per
 /// declared platform.
 #[derive(Debug, Default)]
@@ -452,7 +460,7 @@ struct ClaimStatuses {
     platforms: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// A (technique concept id, platform) pair `claim-platforms()` called blind.
+/// A (technique concept id, platform) pair `claim-platforms($now)` called blind.
 type Pair = (String, String);
 
 /// Every (technique, platform) pair some claim is blind on and not covered on.
@@ -487,13 +495,16 @@ fn readings_for<'a>(
         })
 }
 
-/// For each asserted detection claim with a declared platform it is blind on or
+/// For each detection claim holding now with a declared platform it is blind on or
 /// cannot assess: the blind platforms with what each lacks, and the unassessed
 /// platforms. Errors on a graph it cannot judge: one with no sensor file, or with
 /// no current ATT&CK detection data.
-async fn blinded(graph: &Arc<dyn GraphReader>) -> Result<Value, String> {
+async fn blinded(
+    graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value, String> {
     require_judgeable(graph).await?;
-    let claims = claim_statuses(graph).await?;
+    let claims = claim_statuses(graph, now).await?;
     let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
     let retired: BTreeSet<String> = claims
         .iter()
@@ -587,21 +598,24 @@ async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
     Ok(())
 }
 
-/// Every asserted claim's `claim-platforms()` statuses, grouped by claim and by
-/// declared platform.
+/// The `claim-platforms($now)` statuses of every claim holding now, grouped by claim
+/// and by declared platform.
 async fn claim_statuses(
     graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<BTreeMap<ClaimKey, ClaimStatuses>, String> {
-    let rows = read(
-        graph,
-        "match let $d, $t, $p, $s in claim-platforms(); \
-         fetch { \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
-                 \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
-                 \"platform\": $p, \"status\": $s };",
-        &[],
-        &[],
-    )
-    .await?;
+    let rows = graph
+        .read(
+            "given $now: datetime; \
+             match let $d, $t, $p, $s in claim-platforms($now); \
+             fetch { \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
+                     \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
+                     \"platform\": $p, \"status\": $s };",
+            &["now".into()],
+            &[GraphValue::Datetime(now)],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let mut claims: BTreeMap<ClaimKey, ClaimStatuses> = BTreeMap::new();
     for row in &rows {
         let key = ClaimKey {
@@ -637,7 +651,7 @@ struct GapRow {
     component: Option<String>,
 }
 
-/// One live analytic of a technique on a platform `claim-platforms()` called blind.
+/// One live analytic of a technique on a platform `claim-platforms($now)` called blind.
 #[derive(Debug, Clone)]
 struct Reading {
     /// The analytic's attack-id, or null when it has none.
@@ -849,7 +863,7 @@ fn blind_analytics(platform: &str, readings: &[Reading]) -> Result<Vec<Value>, S
     blind_platform_entries(platform, analytics)
 }
 
-/// The error for a platform `claim-platforms()` called blind whose analytics no
+/// The error for a platform `claim-platforms($now)` called blind whose analytics no
 /// longer read as blind: a sync landed between the reads.
 fn graph_changed(platform: &str) -> String {
     format!(
@@ -858,7 +872,7 @@ fn graph_changed(platform: &str) -> String {
     )
 }
 
-/// What the reads after `claim-platforms()` found for one live analytic on a
+/// What the reads after `claim-platforms($now)` found for one live analytic on a
 /// platform it called blind.
 #[derive(Debug, Clone)]
 struct AnalyticReading {
@@ -870,7 +884,7 @@ struct AnalyticReading {
     missing: Vec<Value>,
 }
 
-/// The `blind_platforms` entries for `platform`, which `claim-platforms()` called
+/// The `blind_platforms` entries for `platform`, which `claim-platforms($now)` called
 /// blind and not covered, so every live analytic there cannot run. Each read is its
 /// own snapshot: finding no analytic, or one that can run, means a sync landed
 /// between them, and is an error rather than a dropped platform.
@@ -898,11 +912,14 @@ fn blind_platform_entries(
 }
 
 /// The greedy list of log sources to add, per declared platform, that lets the most
-/// asserted claims' analytics run, and the blind or unassessed claims no log source
-/// can fix. Errors on a graph `blinded` cannot judge.
-async fn recommend_sources(graph: &Arc<dyn GraphReader>) -> Result<Value, String> {
+/// claims holding now run their analytics, and the blind or unassessed claims no log
+/// source can fix. Errors on a graph `blinded` cannot judge.
+async fn recommend_sources(
+    graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Value, String> {
     require_judgeable(graph).await?;
-    let claims = claim_statuses(graph).await?;
+    let claims = claim_statuses(graph, now).await?;
     let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
 
     // (platform, log-source key) → (smallest spelling, every channel).
@@ -975,7 +992,7 @@ async fn recommend_sources(graph: &Arc<dyn GraphReader>) -> Result<Value, String
 
 /// The missing log-source keys on `platform` of each analytic in `readings` that has
 /// a requirement, recording each key's spelling and channels in `sources`. Errors
-/// when `claim-platforms()` called the platform blind but the analytics no longer
+/// when `claim-platforms($now)` called the platform blind but the analytics no longer
 /// read as blind.
 fn blind_gap_sets(
     platform: &str,
@@ -1003,7 +1020,7 @@ fn blind_gap_sets(
     gap_sets(platform, gap_readings)
 }
 
-/// What the reads after `claim-platforms()` found for one live analytic on a
+/// What the reads after `claim-platforms($now)` found for one live analytic on a
 /// platform it called blind, for `recommend_sources`.
 #[derive(Debug, Clone)]
 struct GapReading {
@@ -1149,7 +1166,8 @@ fn window_cutoff(
 }
 
 /// True-positive precision of a detection over a trailing time window, computed
-/// host-side from the dispositions recorded against it.
+/// host-side from the dispositions recorded against it that hold at the run's
+/// `occurred_at` and whose holding interval started inside the window.
 async fn precision(
     graph: &Arc<dyn GraphReader>,
     ctx: &RunContext,
@@ -1161,17 +1179,19 @@ async fn precision(
 
     let rows = graph
         .read(
-            "given $l: string, $cut: datetime; \
+            "given $l: string, $cut: datetime, $now: datetime; \
              match $lc isa concept, has concept-id $lcid; $lcid == $l; \
                    $d isa alert-disposition, \
                      links (dispositioned-logic: $lc, disposition-belief: $bel), \
                      has detection-verdict $v; \
-                   $bel has belief-state \"asserted\", has valid-from $t; $t >= $cut; \
+                   true == holds-at($bel, $now); \
+                   let $t in held-since($bel, $now); $t >= $cut; \
              fetch { \"verdict\": $v };",
-            &["l".into(), "cut".into()],
+            &["l".into(), "cut".into(), "now".into()],
             &[
                 GraphValue::from(logic_id.as_str()),
                 GraphValue::Datetime(cutoff),
+                GraphValue::Datetime(ctx.occurred_at),
             ],
         )
         .await

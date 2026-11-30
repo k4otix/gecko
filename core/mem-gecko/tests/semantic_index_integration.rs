@@ -20,7 +20,7 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
     EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GeckoExtension,
-    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, Visibility,
+    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode, Visibility,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use mem_gecko::MemWriter;
@@ -102,6 +102,8 @@ fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -162,8 +164,10 @@ async fn belief_write_upserts_and_supersede_swaps_the_vector() {
             old.clone(),
             belief("new view", "agent-1", 0.9),
             "revised",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     assert_eq!(
         index.len(),
@@ -421,8 +425,10 @@ async fn recall_through_real_index_gates_superseded() {
         obsolete.clone(),
         belief("replacement", "agent-1", 0.9),
         "obsoleted",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
 
     let chunks = w

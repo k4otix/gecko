@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, Visibility, shown,
-    whole_number,
+    EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, SupersedeMode,
+    Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -109,6 +109,10 @@ impl MemHostFn {
 /// these, so any occurrence in sandbox args is stripped before dispatch.
 const RESERVED_PROVENANCE_KEYS: [&str; 4] = ["run_id", "actor", "source", "occurred_at"];
 
+/// Recorded-time fields the sandbox may never supply: the host stamps them from the
+/// write clock, so a payload carrying one is refused rather than stripped.
+const HOST_STAMPED_TIME_KEYS: [&str; 2] = ["recorded_from", "recorded_to"];
+
 /// A host-stamped mem call, ready to dispatch to the injected writer/reader.
 ///
 /// The `run_id`/`actor` are taken from the host-minted [`RunContext`], **never**
@@ -160,12 +164,27 @@ pub fn bind_mem_call(ctx: &RunContext, func: MemHostFn, mut args: Value) -> Stam
 fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
     match func {
         MemHostFn::Remember => &["text", "event_time"],
-        MemHostFn::Derive => &["text", "evidence", "method", "confidence"],
-        MemHostFn::Supersede => &["old", "text", "reason", "confidence"],
+        MemHostFn::Derive => &[
+            "text",
+            "evidence",
+            "method",
+            "confidence",
+            "valid_from",
+            "valid_to",
+        ],
+        MemHostFn::Supersede => &[
+            "old",
+            "text",
+            "reason",
+            "confidence",
+            "valid_from",
+            "valid_to",
+            "mode",
+        ],
         MemHostFn::Contest => &["claims"],
         MemHostFn::Retract => &["id", "reason"],
         MemHostFn::RestsOn => &["resting", "assumptions"],
-        MemHostFn::Recall => &["text", "max_chunks", "as_of"],
+        MemHostFn::Recall => &["text", "max_chunks", "as_of", "known_at"],
     }
 }
 
@@ -175,6 +194,14 @@ fn check_payload(func: MemHostFn, p: &Value) -> Result<(), String> {
     let obj = p
         .as_object()
         .ok_or_else(|| format!("mem.{name} payload must be a JSON object, got {}", shown(p)))?;
+    if let Some(k) = HOST_STAMPED_TIME_KEYS
+        .iter()
+        .find(|k| obj.contains_key(**k))
+    {
+        return Err(format!(
+            "mem.{name} does not accept the field '{k}'; the host stamps recorded time"
+        ));
+    }
     let allowed = allowed_keys(func);
     match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         Some(k) => Err(format!(
@@ -323,7 +350,22 @@ fn belief_draft_from_payload(ctx: &RunContext, p: &Value) -> Result<BeliefDraft,
         visibility: Visibility::Private,
         confidence: opt_number(p, "confidence")?,
         entrenchment: None,
+        valid_from: opt_rfc3339(p, "valid_from")?,
+        valid_to: opt_rfc3339(p, "valid_to")?,
     })
+}
+
+/// Parses the optional supersede `mode`; absent is [`SupersedeMode::WorldChange`].
+fn supersede_mode(p: &Value) -> Result<SupersedeMode, String> {
+    match present(p, "mode") {
+        None => Ok(SupersedeMode::WorldChange),
+        Some(v) => v.as_str().and_then(SupersedeMode::from_str).ok_or_else(|| {
+            format!(
+                "mem call field 'mode' must be \"world-change\" or \"correction\", got {}",
+                shown(v)
+            )
+        }),
+    }
 }
 
 /// Dispatches a host-stamped mem call to the injected [`EpistemicWriter`].
@@ -372,11 +414,12 @@ pub async fn dispatch_mem_call(
             let old = MemId::new(req_str(p, "old")?);
             let belief = belief_draft_from_payload(ctx, p)?;
             let reason = opt_str(p, "reason")?.unwrap_or("");
-            let id = writer
-                .supersede(ctx, old, belief, reason)
+            let mode = supersede_mode(p)?;
+            let superseded = writer
+                .supersede(ctx, old, belief, reason, mode)
                 .await
                 .map_err(err)?;
-            Ok(json!({ "id": id.0 }))
+            Ok(json!({ "id": superseded.id.0, "mode": superseded.mode.as_str() }))
         }
         MemHostFn::Contest => {
             let claims = required_mem_ids(p, "claims")?;
@@ -439,11 +482,16 @@ pub async fn dispatch_mem_recall(
     let text = req_str(p, "text")?;
     // A malformed `as_of` is an error, never a silent fall-through to present-state recall.
     let as_of = opt_rfc3339(p, "as_of")?;
+    let known_at = opt_rfc3339(p, "known_at")?;
     let budget = ContextBudget {
         max_chunks: opt_positive_int(p, "max_chunks")?.unwrap_or(DEFAULT_RECALL_MAX_CHUNKS),
     };
 
-    let query = RecallQuery { text, as_of };
+    let query = RecallQuery {
+        text,
+        as_of,
+        known_at,
+    };
     let chunks = reader
         .recall(ctx, query, budget)
         .await
@@ -632,6 +680,23 @@ mod tests {
         ) -> std::result::Result<Vec<MemId>, EpistemicError> {
             Ok(vec![])
         }
+        async fn believed_as_of(
+            &self,
+            _ctx: &RunContext,
+            _vt: DateTime,
+            _tt: DateTime,
+        ) -> std::result::Result<Vec<MemId>, EpistemicError> {
+            Ok(vec![])
+        }
+        async fn knowledge_diff(
+            &self,
+            _ctx: &RunContext,
+            _vt: DateTime,
+            _tt: DateTime,
+        ) -> std::result::Result<Vec<(MemId, gecko_extension_api::KnowledgeChange)>, EpistemicError>
+        {
+            Ok(vec![])
+        }
         async fn blast_radius(
             &self,
             _retracted: MemId,
@@ -752,6 +817,221 @@ mod tests {
         assert!(q.as_of.is_some(), "valid RFC3339 as_of must route as-of-T");
     }
 
+    #[test]
+    fn a_valid_from_with_an_offset_is_stored_as_the_same_utc_instant() {
+        let parsed = opt_rfc3339(
+            &json!({ "valid_from": "2026-03-08T02:30:00-05:00" }),
+            "valid_from",
+        )
+        .unwrap()
+        .expect("a bound");
+        let stored = crate::db::write_stamp::graph_datetime(parsed);
+        assert_eq!(stored.to_string(), "2026-03-08 07:30:00");
+    }
+
+    fn dt_far_past() -> DateTime {
+        chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[tokio::test]
+    async fn a_guest_recorded_from_or_recorded_to_is_refused_naming_the_field() {
+        for key in ["recorded_from", "recorded_to"] {
+            let stamped = "the host stamps recorded time";
+            assert_refused(
+                MemHostFn::Derive,
+                json!({"text": "t", key: "2026-01-01T00:00:00Z"}),
+                key,
+            )
+            .await;
+            assert_refused(
+                MemHostFn::Supersede,
+                json!({"old": "mem/bel/1", "text": "t", key: "2026-01-01T00:00:00Z"}),
+                key,
+            )
+            .await;
+            for func in [MemHostFn::Derive, MemHostFn::Supersede] {
+                let (out, _) = write_call(
+                    func,
+                    json!({"old": "mem/bel/1", "text": "t", key: "2026-01-01T00:00:00Z"}),
+                )
+                .await;
+                let e = out.unwrap_err();
+                assert!(e.contains(stamped), "{key}: {e}");
+            }
+            let mock = reader_with(vec![]);
+            let e = run_recall(
+                &mock,
+                &host_ctx(),
+                json!({"text": "q", key: "2026-01-01T00:00:00Z"}),
+            )
+            .await
+            .unwrap_err();
+            assert!(e.contains(key) && e.contains(stamped), "{key}: {e}");
+            assert!(mock.last.lock().unwrap().is_none(), "the reader never ran");
+        }
+    }
+
+    #[tokio::test]
+    async fn supersede_mode_must_be_world_change_or_correction() {
+        for bad in [json!("rewrite"), json!("World-Change"), json!(3)] {
+            assert_refused(
+                MemHostFn::Supersede,
+                json!({"old": "mem/bel/1", "text": "t", "mode": bad}),
+                "mode",
+            )
+            .await;
+        }
+        for (args, want) in [
+            (
+                json!({"old": "mem/bel/1", "text": "t"}),
+                SupersedeMode::WorldChange,
+            ),
+            (
+                json!({"old": "mem/bel/1", "text": "t", "mode": "world-change"}),
+                SupersedeMode::WorldChange,
+            ),
+            (
+                json!({"old": "mem/bel/1", "text": "t", "mode": "correction"}),
+                SupersedeMode::Correction,
+            ),
+        ] {
+            let (out, probe) = write_call(MemHostFn::Supersede, args.clone()).await;
+            out.unwrap();
+            assert_eq!(*probe.mode.lock().unwrap(), Some(want), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supersede_replies_with_the_applied_mode() {
+        let (out, _) = write_call(
+            MemHostFn::Supersede,
+            json!({"old": "mem/bel/1", "text": "t", "mode": "correction"}),
+        )
+        .await;
+        assert_eq!(
+            out.unwrap(),
+            json!({"id": "mem/bel/probe", "mode": "correction"})
+        );
+        // The writer reports the mode it applied, which can differ from the request.
+        let (out, _) = write_call(
+            MemHostFn::Supersede,
+            json!({
+                "old": "mem/bel/1",
+                "text": "t",
+                "valid_from": "1970-01-01T00:00:00Z"
+            }),
+        )
+        .await;
+        assert_eq!(
+            out.unwrap(),
+            json!({"id": "mem/bel/probe", "mode": "correction"})
+        );
+    }
+
+    #[tokio::test]
+    async fn derive_accepts_valid_from_and_valid_to_as_rfc3339() {
+        let (out, probe) = write_call(
+            MemHostFn::Derive,
+            json!({
+                "text": "t",
+                "valid_from": "2026-03-08T02:30:00-05:00",
+                "valid_to": "2027-01-01T00:00:00Z"
+            }),
+        )
+        .await;
+        out.unwrap();
+        let draft = probe.draft.lock().unwrap().clone().expect("a draft");
+        assert_eq!(
+            draft.valid_from.map(|t| t.to_rfc3339()),
+            Some("2026-03-08T07:30:00+00:00".to_string())
+        );
+        assert_eq!(
+            draft.valid_to.map(|t| t.to_rfc3339()),
+            Some("2027-01-01T00:00:00+00:00".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn derive_refuses_a_non_rfc3339_valid_to() {
+        for bad in [json!("next week"), json!(42)] {
+            assert_refused(
+                MemHostFn::Derive,
+                json!({"text": "t", "valid_to": bad}),
+                "valid_to",
+            )
+            .await;
+        }
+        assert_refused(
+            MemHostFn::Derive,
+            json!({"text": "t", "valid_from": "soon"}),
+            "valid_from",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn recall_known_at_routes_to_believed_as_of() {
+        let mock = reader_with(vec![]);
+        run_recall(
+            &mock,
+            &host_ctx(),
+            json!({
+                "text": "q",
+                "as_of": "2026-01-02T03:04:05Z",
+                "known_at": "2026-02-03T04:05:06Z"
+            }),
+        )
+        .await
+        .unwrap();
+        let (q, _) = captured(&mock);
+        assert!(q.as_of.is_some());
+        assert_eq!(
+            q.known_at.map(|t| t.to_rfc3339()),
+            Some("2026-02-03T04:05:06+00:00".to_string())
+        );
+        run_recall(
+            &mock,
+            &host_ctx(),
+            json!({"text": "q", "known_at": "2026-02-03T04:05:06Z"}),
+        )
+        .await
+        .unwrap();
+        let (q, _) = captured(&mock);
+        assert_eq!(q.as_of, None, "known_at alone passes no as_of");
+        assert_eq!(
+            q.known_at.map(|t| t.to_rfc3339()),
+            Some("2026-02-03T04:05:06+00:00".to_string())
+        );
+        let e = run_recall(&mock, &host_ctx(), json!({"text": "q", "known_at": "nope"}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("known_at"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn derive_with_an_offset_valid_from_reaches_the_writer_as_the_same_utc_instant() {
+        let (out, probe) = write_call(
+            MemHostFn::Derive,
+            json!({"text": "t", "valid_from": "2026-03-08T02:30:00-05:00"}),
+        )
+        .await;
+        out.unwrap();
+        let from = probe
+            .draft
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .valid_from
+            .unwrap();
+        assert_eq!(
+            crate::db::write_stamp::graph_datetime(from).to_string(),
+            "2026-03-08 07:30:00"
+        );
+    }
+
     // ── Writer bridge: id lists ─────────────────────────────────────────────
 
     #[test]
@@ -808,6 +1088,8 @@ mod tests {
     struct ProbeWriter {
         evidence: std::sync::Mutex<Option<Vec<MemId>>>,
         probed: std::sync::Mutex<Option<Probed>>,
+        draft: std::sync::Mutex<Option<BeliefDraft>>,
+        mode: std::sync::Mutex<Option<SupersedeMode>>,
     }
 
     impl ProbeWriter {
@@ -832,6 +1114,7 @@ mod tests {
             method: DerivationMethod,
         ) -> Result<MemId, EpistemicError> {
             *self.evidence.lock().unwrap() = Some(evidence.to_vec());
+            *self.draft.lock().unwrap() = Some(belief.clone());
             *self.probed.lock().unwrap() = Some(Probed::Derive {
                 method,
                 confidence: belief.confidence,
@@ -844,12 +1127,24 @@ mod tests {
             _: MemId,
             belief: BeliefDraft,
             reason: &str,
-        ) -> Result<MemId, EpistemicError> {
+            mode: SupersedeMode,
+        ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
+            *self.draft.lock().unwrap() = Some(belief.clone());
+            *self.mode.lock().unwrap() = Some(mode);
             *self.probed.lock().unwrap() = Some(Probed::Supersede {
                 reason: reason.to_string(),
                 confidence: belief.confidence,
             });
-            Ok(MemId::new("mem/bel/probe"))
+            // A same-instant world change is applied as a correction.
+            let applied = if belief.valid_from == Some(dt_far_past()) {
+                SupersedeMode::Correction
+            } else {
+                mode
+            };
+            Ok(gecko_extension_api::Superseded {
+                id: MemId::new("mem/bel/probe"),
+                mode: applied,
+            })
         }
         async fn contest(
             &self,

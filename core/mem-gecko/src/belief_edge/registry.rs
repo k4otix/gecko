@@ -524,7 +524,7 @@ fn check_players(
 mod tests {
     use super::*;
     use crate::MemGecko;
-    use gecko_extension_api::{AttrDecl, AttrValueType, HostImportDef, RoleDecl};
+    use gecko_extension_api::{AttrDecl, AttrValueType, HostImportDef, RoleDecl, before};
 
     const CORE: &str = include_str!("../../../gecko-engine/schema/core_schema.tql");
 
@@ -642,11 +642,7 @@ mod tests {
             ),
         ];
         for (text, mode, label) in rows {
-            let migration = [SchemaMigration {
-                id: "probe/modify",
-                applies_when: "",
-                tql: text,
-            }];
+            let migration = [before("probe/modify", "", text)];
             let fragment = if text.contains("probe-link") {
                 ExtensionFragment {
                     name: "probe-ext",
@@ -676,16 +672,16 @@ mod tests {
     fn accepts_an_extension_that_modifies_only_its_own_types() {
         let decls = [decl("probe-link")];
         let migrations = [
-            SchemaMigration {
-                id: "probe/undefine",
-                applies_when: "",
-                tql: "undefine owns probe-note from probe-link;",
-            },
-            SchemaMigration {
-                id: "probe/redefine",
-                applies_when: "",
-                tql: "redefine relation probe-link @abstract;",
-            },
+            before(
+                "probe/undefine",
+                "",
+                "undefine owns probe-note from probe-link;",
+            ),
+            before(
+                "probe/redefine",
+                "",
+                "redefine relation probe-link @abstract;",
+            ),
         ];
         let fragment = ExtensionFragment {
             name: "probe-ext",
@@ -1109,11 +1105,7 @@ mod tests {
     ) -> Result<BeliefEdgeRegistry, RegistryError> {
         let migrations: Vec<SchemaMigration> = migration
             .into_iter()
-            .map(|tql| SchemaMigration {
-                id: "probe/m",
-                applies_when: "never",
-                tql,
-            })
+            .map(|tql| before("probe/m", "never", tql))
             .collect();
         build(&[ExtensionFragment {
             name,
@@ -1337,11 +1329,11 @@ mod tests {
 
     #[test]
     fn migration_text_counts_as_the_extensions_fragment() {
-        let migrations = [SchemaMigration {
-            id: "probe/add-link",
-            applies_when: "never",
-            tql: "define relation late-link, relates claim, relates subject;",
-        }];
+        let migrations = [before(
+            "probe/add-link",
+            "never",
+            "define relation late-link, relates claim, relates subject;",
+        )];
         let decls = [decl("late-link")];
         let fragment = ExtensionFragment {
             name: "probe-ext",

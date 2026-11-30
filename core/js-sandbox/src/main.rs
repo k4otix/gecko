@@ -179,7 +179,7 @@ fn read_bag(
 // host strips and stamps provenance (`run_id`/`actor`/`source`/`occurred_at`)
 // itself, so the guest never sends those.
 
-/// `mem.recall(query, budget?)` → `{ text, max_chunks?, as_of? }`.
+/// `mem.recall(query, budget?)` → `{ text, max_chunks?, as_of?, known_at? }`.
 /// Unwraps the host's `{ chunks }` envelope, returning the array directly.
 fn mem_recall(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let query = require_str_arg(args, 0, "query")?;
@@ -189,7 +189,11 @@ fn mem_recall(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         args,
         1,
         "budget",
-        &[("maxChunks", "max_chunks"), ("asOf", "as_of")],
+        &[
+            ("maxChunks", "max_chunks"),
+            ("asOf", "as_of"),
+            ("knownAt", "known_at"),
+        ],
         &mut payload,
         context,
     )?;
@@ -221,7 +225,8 @@ fn mem_remember(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
     JsValue::from_json(&reply, context)
 }
 
-/// `mem.derive(text, evidence?, opts?)` → `{ text, evidence?, method?, confidence? }`.
+/// `mem.derive(text, evidence?, opts?)` →
+/// `{ text, evidence?, method?, confidence?, valid_from?, valid_to? }`.
 fn mem_derive(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let text = require_str_arg(args, 0, "text")?;
     let mut payload = serde_json::Map::new();
@@ -233,7 +238,12 @@ fn mem_derive(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         args,
         2,
         "opts",
-        &[("method", "method"), ("confidence", "confidence")],
+        &[
+            ("method", "method"),
+            ("confidence", "confidence"),
+            ("validFrom", "valid_from"),
+            ("validTo", "valid_to"),
+        ],
         &mut payload,
         context,
     )?;
@@ -242,7 +252,9 @@ fn mem_derive(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     JsValue::from_json(&reply, context)
 }
 
-/// `mem.supersede(old, text, reason?, opts?)` → `{ old, text, reason?, confidence? }`.
+/// `mem.supersede(old, text, reason?, opts?)` →
+/// `{ old, text, reason?, confidence?, valid_from?, valid_to?, mode? }`. The reply is
+/// `{ id, mode }`, where `mode` is the supersede mode the host applied.
 fn mem_supersede(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let old = require_str_arg(args, 0, "old")?;
     let text = require_str_arg(args, 1, "text")?;
@@ -256,7 +268,12 @@ fn mem_supersede(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         args,
         3,
         "opts",
-        &[("confidence", "confidence")],
+        &[
+            ("confidence", "confidence"),
+            ("validFrom", "valid_from"),
+            ("validTo", "valid_to"),
+            ("mode", "mode"),
+        ],
         &mut payload,
         context,
     )?;

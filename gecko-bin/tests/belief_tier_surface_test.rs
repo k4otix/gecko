@@ -74,6 +74,7 @@ async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
         "surfaced",
         "informs-synthesis",
         "resolves",
+        "belief-validity",
     ]);
     assert!(
         surface.relations.is_superset(&relations),
@@ -248,9 +249,12 @@ async fn fingerprint_counts_instances_attributes_and_links() {
     let got: BTreeSet<String> = f0.changes_to(&f1).iter().map(|c| c.to_string()).collect();
     let want: BTreeSet<String> = [
         change("belief", BeliefTierMeasure::Instances, 0, 2),
-        change("belief", BeliefTierMeasure::Attributes, 0, 12),
+        change("belief", BeliefTierMeasure::Attributes, 0, 10),
+        change("belief-validity", BeliefTierMeasure::Instances, 0, 2),
+        change("belief-validity", BeliefTierMeasure::Attributes, 0, 4),
+        change("belief-validity", BeliefTierMeasure::Links, 0, 2),
         change("memory-item", BeliefTierMeasure::Instances, 0, 2),
-        change("memory-item", BeliefTierMeasure::Attributes, 0, 12),
+        change("memory-item", BeliefTierMeasure::Attributes, 0, 10),
         change("ownership", BeliefTierMeasure::Instances, 0, 2),
         change("ownership", BeliefTierMeasure::Attributes, 0, 2),
         change("ownership", BeliefTierMeasure::Links, 0, 4),
