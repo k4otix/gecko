@@ -382,6 +382,13 @@ spinning guest keeps its share of the workers until its `timeout-ms`: with 50 sp
 guests on 4 workers, another task waits about 125 ms to be scheduled. A host that needs
 a bound adds one, for example a semaphore around `run_playbook`.
 
+A server lost inside a run's graph operation ends the run at that host call, even when
+the script catches the error, and the run is `TYPEDB_UNREACHABLE` with the concept and
+run id in its message. What the run committed before the loss stays, as after a
+timeout. A run cannot recover, because its graph handle keeps the lost driver, so the
+client retries the run. A credential or configuration failure inside a graph operation
+is still a storage error.
+
 The first embeds after startup wait, on blocking-pool threads, while the model loads,
 or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
 each waiting run retries it in turn.
