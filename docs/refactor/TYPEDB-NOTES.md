@@ -106,3 +106,15 @@ owed-work ledger on 2026-11-24.
   into `valid-to` (`has valid-to == $ca`, or via `let`). Only the instance form
   (`has recorded-from $vf`, `has valid-to $ca`) is refused, with `[INF11]`. So `[REP1]` does not
   apply to a matched attribute instance on 3.15.0. Observed on 3.15.0, 2026-11-30.
+- **Overlapping writes to a checked-cardinality `has` or `plays` conflict at commit.** Two
+  write transactions from separate connections, both doing their work before either commits,
+  conflict as predicted: the second commit fails with `[STC2]` ("isolation conflict:
+  Transaction uses a lock held by a concurrent commit") for (a) two `update $v has recorded-to`
+  on one `belief-validity` row (`recorded-to @card(0..1)`), (b) two `update $o has belief-state`
+  on one belief (`@card(1)`), and (c) two `supersession` inserts on one belief with
+  `belief plays supersession:superseded @card(0..1)` defined. The first commit succeeds. With
+  the card absent, (c) lets both commit, so the card is what takes the lock. Updates on two
+  different beliefs both commit. This contradicts KNOWN-LIMITATIONS' "can still both commit"
+  for a supersede racing a supersede or a retract once those writes touch checked cardinalities
+  (`belief-state`, `recorded-to`), and confirms it only for a supersede/supersede pair with no
+  card. Observed on 3.15.0, 2026-11-30.

@@ -889,3 +889,169 @@ async fn typed_attribute_reuse_in_the_truncate_insert_is_refused() {
         .expect_err("the typed form is refused");
     assert!(err.to_string().contains("[WCP1]"), "refused: {err}");
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Overlapping write transactions
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Runs `first` and `second` in two separate write transactions, each from its own
+/// router, doing both transactions' work before either commits, then commits `first`
+/// and `second` in that order. Returns each commit's outcome.
+async fn race(db: &TestDb, first: &str, second: &str) -> (Result<(), String>, Result<(), String>) {
+    let mut router_a = db.router();
+    let mut router_b = db.router();
+    let tx_a = router_a.begin_write().await.expect("first write tx");
+    let tx_b = router_b.begin_write().await.expect("second write tx");
+    let n_a = rows_of(&tx_a, first).await;
+    let n_b = rows_of(&tx_b, second).await;
+    assert_eq!(
+        (n_a, n_b),
+        (1, 1),
+        "each transaction's write matched one row"
+    );
+    let a = tx_a.commit().await.map_err(|e| e.to_string());
+    let b = tx_b.commit().await.map_err(|e| e.to_string());
+    (a, b)
+}
+
+/// Asserts the first commit succeeded and the second failed with a lock conflict.
+fn assert_isolation_conflict(first: Result<(), String>, second: Result<(), String>) {
+    first.expect("the first commit succeeds");
+    let err = second.expect_err("the second commit conflicts");
+    assert!(
+        err.contains("[STC2]") && err.contains("isolation conflict"),
+        "an isolation conflict at commit: {err}"
+    );
+}
+
+/// Both transactions close the one open interval of `b1` with a different `recorded-to`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_recorded_to_updates_on_one_row_conflict_at_commit() {
+    let db = TestDb::new("probe_bt_race_rt");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "b1",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    let close = |at: &str| {
+        format!(
+            "match $o isa belief, has concept-id \"b1\"; \
+             $v isa belief-validity, links (subject: $o); \
+             not {{ $v has recorded-to $rt; }}; \
+             update $v has recorded-to == {at};"
+        )
+    };
+    let (a, b) = race(
+        &db,
+        &close("2026-03-01T00:00:00"),
+        &close("2026-03-02T00:00:00"),
+    )
+    .await;
+    assert_isolation_conflict(a, b);
+}
+
+/// Both transactions set `belief-state` on `b1`, to different values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_belief_state_updates_on_one_belief_conflict_at_commit() {
+    let db = TestDb::new("probe_bt_race_state");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "b1",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    let set = |state: &str| {
+        format!(
+            "match $o isa belief, has concept-id \"b1\"; \
+             update $o has belief-state == \"{state}\";"
+        )
+    };
+    let (a, b) = race(&db, &set("superseded"), &set("retracted")).await;
+    assert_isolation_conflict(a, b);
+}
+
+/// Both transactions insert a supersession of `b1`, with `belief plays
+/// supersession:superseded @card(0..1)` defined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_second_supersession_of_one_belief_conflict_at_commit() {
+    let (a, b) = race_two_supersessions("probe_bt_race_supersede", true).await;
+    assert_isolation_conflict(a, b);
+}
+
+/// Without the `@card(0..1)`, two overlapping supersessions of one belief both commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_second_supersession_without_the_card_both_commit() {
+    let (a, b) = race_two_supersessions("probe_bt_race_supersede_open", false).await;
+    a.expect("the first commit succeeds");
+    b.expect("the second commit succeeds");
+}
+
+/// Two overlapping transactions each supersede `b1`, by `b2` and `b3`.
+async fn race_two_supersessions(
+    name: &str,
+    with_card: bool,
+) -> (Result<(), String>, Result<(), String>) {
+    let db = TestDb::new(name);
+    bitemporal_schema(&db).await;
+    for id in ["b1", "b2", "b3"] {
+        seed_belief(&db, id, "2026-01-01T00:00:00", None, "2026-01-01T00:00:00").await;
+    }
+    if with_card {
+        let mut router = db.router();
+        let tx = router.begin_schema().await.expect("schema tx");
+        tx.query("define belief plays supersession:superseded @card(0..1);")
+            .await
+            .expect("the card defines");
+        tx.commit().await.expect("the card commits");
+    }
+    let supersede = |by: &str| {
+        format!(
+            "match $a isa belief, has concept-id \"b1\"; $b isa belief, has concept-id \"{by}\"; \
+             insert supersession (superseded: $a, superseding: $b), \
+                    has created-at 2026-03-01T00:00:00;"
+        )
+    };
+    race(&db, &supersede("b2"), &supersede("b3")).await
+}
+
+/// Overlapping updates on two different beliefs do not conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_updates_on_different_beliefs_both_commit() {
+    let db = TestDb::new("probe_bt_race_distinct");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "b1",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    seed_belief(
+        &db,
+        "b2",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    let close = |id: &str| {
+        format!(
+            "match $o isa belief, has concept-id \"{id}\"; \
+             $v isa belief-validity, links (subject: $o); \
+             not {{ $v has recorded-to $rt; }}; \
+             update $v has recorded-to == 2026-03-01T00:00:00; \
+             update $o has belief-state == \"superseded\";"
+        )
+    };
+    let (a, b) = race(&db, &close("b1"), &close("b2")).await;
+    a.expect("the first commit succeeds");
+    b.expect("the second commit succeeds");
+}
