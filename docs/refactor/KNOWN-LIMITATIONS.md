@@ -316,11 +316,14 @@ them. No run holds an async worker for long:
 
 - A playbook guest yields its worker at every 10 ms epoch tick, through
   `tokio::task::yield_now`, and is stopped once the wall clock passes its `timeout-ms`.
-  Time the run spends queued behind other tasks or inside host calls counts toward
-  the timeout.
+  The timeout is measured from the start of the run, so the guest's setup (linking
+  and instantiation), time spent queued behind other tasks and time inside host calls
+  all count toward it.
 - Every embed, index update, index query and index read runs on the blocking pool. An
-  index update a write starts still finishes, or raises the index's drift flag, when
-  the caller's future is dropped.
+  index update a write starts still finishes when the caller's future is dropped, and
+  raises the index's drift flag: another write to the same id may land before it,
+  leaving a vector the graph no longer backs, so the next reconciliation checks.
+  Recall's authoritative gate never returns such a vector meanwhile.
 
 Nothing caps the number of concurrent runs or the CPU the sandbox uses in total. A
 spinning guest keeps its share of the workers until its `timeout-ms`: with 50 spinning
@@ -332,8 +335,9 @@ or downloads when `auto_fetch` is on. If that download fails while runs are wait
 each waiting run retries it in turn.
 
 `GeckoRuntime::evict_index` is synchronous and may wait for an index save already under
-way. `drop_database` waits for it on the blocking pool; if it cannot, the index file is
-kept and the outcome carries a warning.
+way. `drop_database` waits for it on the blocking pool; if it cannot, it warns at once,
+and when the delete succeeded the index file is kept and the outcome carries the
+warning.
 
 ## As-of recall, supersede and retract
 
