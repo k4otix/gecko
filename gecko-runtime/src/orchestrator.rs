@@ -39,6 +39,7 @@ pub use host::{DownOutcome, UpOutcome, down, up};
 #[cfg(feature = "orchestrate")]
 mod host {
     use std::fs;
+    use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
@@ -276,8 +277,7 @@ mod host {
                 e,
             )
         })?;
-        // Per-process names, so two concurrent `gecko up`s never write one file.
-        let archive = vdir.join(format!("typedb-all.{}.{ext}", std::process::id()));
+        let archive = vdir.join(format!("typedb-all.{}.{ext}", scratch_tag()));
 
         observer.event(RuntimeEvent::DownloadingTypeDb {
             version: version.to_string(),
@@ -290,6 +290,19 @@ mod host {
         // The archive is not needed once installed, and is untrusted otherwise.
         let _ = fs::remove_file(&archive);
         installed
+    }
+
+    /// A name fragment unique to this call (process id plus a per-process
+    /// sequence number), so concurrent installs, in one process or several, never
+    /// share a download, staging or set-aside path.
+    fn scratch_tag() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
     }
 
     /// Installs a downloaded dist `archive` as `dist`: verifies its SHA-256
@@ -306,9 +319,7 @@ mod host {
     ) -> Result<PathBuf> {
         gecko_semantic_index::fetch::verify_file_sha256(archive, expected_sha256)
             .map_err(|e| caused("refusing to install the downloaded TypeDB dist", e))?;
-        let staging = dist.with_file_name(format!("dist.tmp.{}", std::process::id()));
-        // A staging dir of this pid is the remains of an earlier failed attempt.
-        let _ = fs::remove_dir_all(&staging);
+        let staging = dist.with_file_name(format!("dist.tmp.{}", scratch_tag()));
         let installed = stage(archive, ext, &staging).and_then(|()| publish(&staging, dist));
         if installed.is_err() {
             let _ = fs::remove_dir_all(&staging);
@@ -342,19 +353,17 @@ mod host {
         Ok(())
     }
 
-    /// Renames a complete `staging` dir to `dist`. A `dist` without the server
-    /// binary is the remains of an interrupted install and is replaced; one that
-    /// another process installed meanwhile is kept, and `staging` discarded.
+    /// Renames a complete `staging` dir to `dist`. A `dist` another install put
+    /// there meanwhile is kept, and `staging` discarded. A `dist` without the
+    /// server binary is the remains of an interrupted install: it is set aside
+    /// and the rename tried once more.
     fn publish(staging: &Path, dist: &Path) -> Result<PathBuf> {
-        if dist.exists() && find_server_bin(dist).is_none() {
-            fs::remove_dir_all(dist).map_err(|e| {
-                caused(
-                    format!("cannot remove the incomplete dist {}", dist.display()),
-                    e,
-                )
-            })?;
+        let mut renamed = fs::rename(staging, dist);
+        if renamed.is_err() && find_server_bin(dist).is_none() {
+            set_aside_incomplete(dist)?;
+            renamed = fs::rename(staging, dist);
         }
-        if let Err(e) = fs::rename(staging, dist) {
+        if let Err(e) = renamed {
             if find_server_bin(dist).is_none() {
                 return Err(caused(
                     format!("cannot move {} to {}", staging.display(), dist.display()),
@@ -369,6 +378,28 @@ mod host {
                 dist.display()
             ))
         })
+    }
+
+    /// Moves an incomplete `dist` out of the way and deletes it. The move is one
+    /// rename, so a concurrent install never has a half-deleted `dist` under it;
+    /// if a peer completed `dist` just before the move, its install is put back.
+    fn set_aside_incomplete(dist: &Path) -> Result<()> {
+        let aside = dist.with_file_name(format!("dist.stale.{}", scratch_tag()));
+        match fs::rename(dist, &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(caused(
+                    format!("cannot set aside the incomplete dist {}", dist.display()),
+                    e,
+                ));
+            }
+        }
+        if find_server_bin(&aside).is_some() && fs::rename(&aside, dist).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(&aside);
+        Ok(())
     }
 
     /// Streams a URL to a file with a blocking HTTP client (matches the model
@@ -523,8 +554,32 @@ mod host {
         classify_probe(router.list_databases().await, endpoint)
     }
 
+    /// What one poll of the spawned server settles: `Break` with the outcome of
+    /// the wait, or `Continue` with the probe's error to poll again. `exited` is
+    /// the spawned server's exit status, if it has exited.
+    fn readiness(
+        probe: Probe,
+        exited: Option<std::process::ExitStatus>,
+        endpoint: &str,
+    ) -> ControlFlow<Result<()>, DbError> {
+        match (probe, exited) {
+            (Probe::Fatal(e), _) => ControlFlow::Break(Err(e)),
+            (Probe::Ready, None) => ControlFlow::Break(Ok(())),
+            (Probe::Ready, Some(status)) => ControlFlow::Break(Err(fail(format!(
+                "the spawned TypeDB exited ({status}) although {endpoint} answers: another \
+                 server is serving that endpoint"
+            )))),
+            (Probe::NotReady(_), Some(status)) => ControlFlow::Break(Err(fail(format!(
+                "TypeDB exited before becoming ready at {endpoint} ({status})"
+            )))),
+            (Probe::NotReady(e), None) => ControlFlow::Continue(e),
+        }
+    }
+
     /// Retries the readiness probe until it succeeds or `timeout` elapses. Fails
-    /// at once on a [`Probe::Fatal`] answer or when `child` exits.
+    /// at once on a [`Probe::Fatal`] answer or when `child` exits, including when
+    /// the endpoint answers but `child` has exited: the answer is then another
+    /// server's, typically one that took the port first.
     async fn wait_ready(
         endpoint: &str,
         username: &str,
@@ -535,20 +590,15 @@ mod host {
     ) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let last = match probe_once(endpoint, username, password, tls).await {
-                Probe::Ready => return Ok(()),
-                Probe::Fatal(e) => return Err(e),
-                Probe::NotReady(e) => e,
-            };
+            let probe = probe_once(endpoint, username, password, tls).await;
             // `try_wait` is a non-blocking `waitpid(WNOHANG)`.
-            if let Some(status) = child
+            let exited = child
                 .try_wait()
-                .map_err(|e| caused("cannot poll the spawned TypeDB process", e))?
-            {
-                return Err(fail(format!(
-                    "TypeDB exited before becoming ready at {endpoint} ({status})"
-                )));
-            }
+                .map_err(|e| caused("cannot poll the spawned TypeDB process", e))?;
+            let last = match readiness(probe, exited, endpoint) {
+                ControlFlow::Break(settled) => return settled,
+                ControlFlow::Continue(last) => last,
+            };
             if Instant::now() >= deadline {
                 return Err(fail(format!(
                     "TypeDB did not become ready at {endpoint} within {}s (last probe: {last})",
@@ -559,12 +609,12 @@ mod host {
         }
     }
 
-    /// `pid` as a `pid_t` naming exactly one process, or `None` for a value
+    /// `pid` as a positive `i32` naming exactly one process, or `None` for a value
     /// `kill(2)` reads as a process group: `0` (the caller's own group) and anything
     /// above `i32::MAX`, which wraps to `-1` (every process the user may signal)
     /// or to some `-pgid`.
-    fn single_process_pid(pid: u32) -> Option<libc::pid_t> {
-        libc::pid_t::try_from(pid).ok().filter(|&raw| raw > 0)
+    fn single_process_pid(pid: u32) -> Option<i32> {
+        i32::try_from(pid).ok().filter(|&raw| raw > 0)
     }
 
     /// Sends `sig` to the single process `pid`; `false` when it was not sent,
@@ -1010,6 +1060,75 @@ mod host {
             assert!(!dist.join("typedb-all-test/console/partial").exists());
         }
 
+        /// A `dist`-shaped dir at `dir` whose server binary holds `body`.
+        fn fake_dist(dir: &Path, body: &[u8]) -> PathBuf {
+            let bin = dir.join(SERVER_ENTRY);
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(&bin, body).unwrap();
+            bin
+        }
+
+        /// The names in `dir` other than `dist`.
+        fn leftovers(dir: &Path) -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "dist")
+                .collect()
+        }
+
+        #[test]
+        fn publish_keeps_a_dist_another_install_completed_first() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dist = tmp.path().join("dist");
+            let peer_bin = fake_dist(&dist, b"peer");
+            let staging = tmp.path().join("dist.tmp.late");
+            fake_dist(&staging, b"late");
+
+            let bin = publish(&staging, &dist).unwrap();
+            assert_eq!(bin, peer_bin);
+            assert_eq!(fs::read(&bin).unwrap(), b"peer");
+            assert!(
+                leftovers(tmp.path()).is_empty(),
+                "the late staging dir is discarded"
+            );
+        }
+
+        #[test]
+        fn publish_replaces_an_incomplete_dist_and_leaves_nothing_behind() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dist = tmp.path().join("dist");
+            fs::create_dir_all(dist.join("typedb-all-test/console")).unwrap();
+            fs::write(dist.join("typedb-all-test/console/partial"), b"p").unwrap();
+            let staging = tmp.path().join("dist.tmp.new");
+            fake_dist(&staging, b"new");
+
+            let bin = publish(&staging, &dist).unwrap();
+            assert_eq!(fs::read(&bin).unwrap(), b"new");
+            assert!(!dist.join("typedb-all-test/console/partial").exists());
+            assert!(leftovers(tmp.path()).is_empty());
+        }
+
+        /// A peer that completes `dist` between the check and the move has its
+        /// install put back, not deleted.
+        #[test]
+        fn setting_aside_a_complete_dist_puts_it_back() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dist = tmp.path().join("dist");
+            let bin = fake_dist(&dist, b"peer");
+            set_aside_incomplete(&dist).unwrap();
+            assert_eq!(fs::read(&bin).unwrap(), b"peer");
+            assert!(leftovers(tmp.path()).is_empty());
+            // An absent dist is nothing to set aside.
+            set_aside_incomplete(&tmp.path().join("absent")).unwrap();
+        }
+
+        #[test]
+        fn scratch_tags_differ_between_calls_in_one_process() {
+            assert_ne!(scratch_tag(), scratch_tag());
+        }
+
         #[test]
         fn pinned_version_is_3_15_0() {
             // The pin is a hard discriminator — this test guards against an
@@ -1274,6 +1393,36 @@ mod host {
             let msg = err.to_string();
             assert!(msg.contains("exited before becoming ready"), "{msg}");
             assert!(msg.contains('3'), "the exit status is reported: {msg}");
+        }
+
+        /// The endpoint answering proves nothing once the spawned server has
+        /// exited: another server holds the port.
+        #[test]
+        #[cfg(unix)]
+        fn an_answering_endpoint_is_not_ready_when_the_spawned_server_exited() {
+            let endpoint = "127.0.0.1:1729";
+            let exited = Command::new("sh").args(["-c", "exit 3"]).status().unwrap();
+
+            let ControlFlow::Break(Err(err)) = readiness(Probe::Ready, Some(exited), endpoint)
+            else {
+                panic!("an exited server is never ready");
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("another server"), "{msg}");
+            assert!(msg.contains('3'), "the exit status is reported: {msg}");
+
+            assert!(matches!(
+                readiness(Probe::Ready, None, endpoint),
+                ControlFlow::Break(Ok(()))
+            ));
+            assert!(matches!(
+                readiness(
+                    Probe::NotReady(DbError::Unreachable("refused".into())),
+                    None,
+                    endpoint
+                ),
+                ControlFlow::Continue(DbError::Unreachable(_))
+            ));
         }
 
         #[test]
