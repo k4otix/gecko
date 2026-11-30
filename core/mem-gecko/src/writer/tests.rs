@@ -1687,7 +1687,9 @@ async fn a_dropped_write_is_still_indexed() {
         _ = tokio::time::sleep(ms(50)) => {}
     }
     assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    assert!(!drift.is_raised());
+    // Another run may change this id while the abandoned update is still on its
+    // way, so the index is flagged for the next reconciliation.
+    assert!(drift.is_raised(), "an abandoned update raised no drift");
 }
 
 #[tokio::test]
@@ -1708,7 +1710,9 @@ async fn a_dropped_supersede_still_indexes_the_new_belief() {
     }
     assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-    assert!(!drift.is_raised());
+    // Another run may change this id while the abandoned update is still on its
+    // way, so the index is flagged for the next reconciliation.
+    assert!(drift.is_raised(), "an abandoned update raised no drift");
 }
 
 #[tokio::test]

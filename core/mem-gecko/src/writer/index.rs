@@ -211,7 +211,7 @@ impl MemWriter {
     /// Embeds and upserts one committed item on the blocking pool. A failure, or a
     /// panic, warns, raises the writer's [`IndexDrift`] and never fails the caller;
     /// the next reconciliation indexes it. A caller dropped while the update runs
-    /// still gets the update, or the raised drift.
+    /// still gets the update, and the drift is raised.
     pub(super) async fn best_effort_index(&self, id: &MemId, text: &str, meta: FilterMeta) {
         let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
             return; // index disabled: skip embed/upsert entirely.
@@ -267,15 +267,21 @@ impl MemWriter {
     /// Runs one index hook on the blocking pool. The task is spawned before the first
     /// await, so it starts in the poll that reached the hook and runs to completion
     /// even if the caller is dropped; `work` reports its own failures to the drift
-    /// flag. A guard raises the flag if the task panics or never runs.
+    /// flag. A guard raises the flag if the task panics or never runs, and another
+    /// raises it if the caller is dropped before the task finishes: a later write
+    /// to the same id may then land before this one, so the next reconciliation
+    /// must check.
     async fn spawn_hook(&self, id: String, work: impl FnOnce(&IndexDrift) + Send + 'static) {
         let drift = Arc::clone(&self.index_drift);
-        let guard = RaiseOnDrop::new(Arc::clone(&drift));
+        let task_guard = RaiseOnDrop::new(Arc::clone(&drift));
+        let caller_guard = RaiseOnDrop::new(Arc::clone(&drift));
         let task = tokio::task::spawn_blocking(move || {
             work(&drift);
-            guard.disarm();
+            task_guard.disarm();
         });
-        if let Err(e) = task.await {
+        let joined = task.await;
+        caller_guard.disarm();
+        if let Err(e) = joined {
             warn!(id = %id, error = %e, "semantic index: index update task failed");
         }
     }
@@ -296,7 +302,8 @@ impl MemWriter {
 }
 
 /// Raises its drift flag when dropped, unless disarmed: an index hook that panics,
-/// or whose task never runs, still flags the index.
+/// whose task never runs, or whose caller leaves before it finishes still flags the
+/// index.
 struct RaiseOnDrop(Option<Arc<IndexDrift>>);
 
 impl RaiseOnDrop {
