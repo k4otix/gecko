@@ -187,7 +187,6 @@ impl MemWriter {
         budget: ContextBudget,
     ) -> Result<Vec<Chunk>> {
         let now = ctx.occurred_at;
-        let qv = emb.embed_query(&q.text)?; // BGE query-prefix path
         let pre = FilterMeta {
             owner: ctx.actor.clone(),
             visibility: Visibility::Private,
@@ -196,7 +195,17 @@ impl MemWriter {
         };
         // Over-fetch (k*4) so gating has candidates to survive on.
         let k = budget.max_chunks.max(1).saturating_mul(4);
-        let cand = idx.query(&qv, k, &pre)?; // ids + similarity scores
+        // Embedding the query (BGE query-prefix path) and the ANN search are CPU work
+        // under the index's lock: one blocking task runs both.
+        let (emb, idx, text) = (Arc::clone(emb), Arc::clone(idx), q.text.clone());
+        let cand = tokio::task::spawn_blocking(move || {
+            let qv = emb.embed_query(&text)?;
+            idx.query(&qv, k, &pre) // ids + similarity scores
+        })
+        .await
+        .map_err(|e| {
+            EpistemicError::Index(format!("recall's embed and index query failed: {e}"))
+        })??;
 
         // AUTHORITATIVE fetch + gate per candidate, run concurrently. An ANN-surfaced
         // but gateable id yields no row and is dropped. A fetch error aborts recall,

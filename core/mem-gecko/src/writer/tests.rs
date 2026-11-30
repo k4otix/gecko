@@ -1770,3 +1770,77 @@ async fn supersede_indexes_the_new_belief_when_the_remove_fails() {
     assert_eq!(idx.upserts.lock().unwrap().len(), 1);
     assert!(drift.is_raised());
 }
+
+/// An index whose `query` blocks its thread for `delay` and finds nothing.
+struct SlowQueryIndex {
+    delay: std::time::Duration,
+}
+impl SemanticIndex for SlowQueryIndex {
+    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: ConceptId) -> Result<()> {
+        Ok(())
+    }
+    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        std::thread::sleep(self.delay);
+        Ok(vec![])
+    }
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+}
+
+fn recall_query() -> RecallQuery {
+    RecallQuery {
+        text: "q".into(),
+        as_of: None,
+    }
+}
+
+#[tokio::test]
+async fn a_slow_query_embed_leaves_other_tasks_running() {
+    let (w, _) = writer_over(
+        SlowEmbedder {
+            delay: ms(300),
+            fail: false,
+        },
+        Arc::new(OkIndex::default()),
+    );
+    let ticks = probe();
+    w.recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
+        .await
+        .unwrap();
+    let seen = ticks.load(Ordering::SeqCst);
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms embed"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_index_query_leaves_other_tasks_running() {
+    let (w, _) = writer_over(OkEmbedder, Arc::new(SlowQueryIndex { delay: ms(300) }));
+    let ticks = probe();
+    w.recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
+        .await
+        .unwrap();
+    let seen = ticks.load(Ordering::SeqCst);
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms query"
+    );
+}
+
+#[tokio::test]
+async fn a_recall_whose_embed_panics_is_an_index_error() {
+    let (w, _) = writer_over(
+        PanickingEmbedder { delay: ms(0) },
+        Arc::new(OkIndex::default()),
+    );
+    let err = w
+        .recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
+        .await
+        .expect_err("a panicking embed fails recall");
+    assert!(matches!(err, EpistemicError::Index(_)), "{err:?}");
+}
