@@ -245,7 +245,7 @@ impl RunResources {
     /// Forgets `database`'s index handle and returns it when it had opened, for the
     /// caller to detach. An open in flight completes on the forgotten slot and
     /// detaches its own handle.
-    pub(crate) fn take_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
+    fn take_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
         let slot = self.cache().remove(database);
         slot.and_then(|slot| slot.get().cloned())
     }
@@ -341,7 +341,6 @@ mod tests {
         ))))
     }
 
-    /// Upserts one 4-D vector for `id` into `index`.
     /// Spawns a thread that holds `index`'s persist lock for `hold`, returning once
     /// it holds it.
     fn persist_under_way(index: &Arc<HnswIndex>, hold: std::time::Duration) {
@@ -423,6 +422,7 @@ mod tests {
         assert!(!open.path.exists(), "the evicted handle is detached");
     }
 
+    /// Upserts one 4-D vector for `id` into `index`.
     fn upsert(index: &HnswIndex, id: &str) {
         let meta = FilterMeta {
             owner: ActorId::new("u"),

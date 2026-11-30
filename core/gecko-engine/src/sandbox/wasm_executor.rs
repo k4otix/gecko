@@ -750,9 +750,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_guest_spinning_after_a_host_call_still_yields_and_times_out() {
-        // Regression: the bridge's block_in_place and the yield coexist.
+    async fn a_guest_spinning_after_a_host_call_leaves_the_worker_free_and_times_out() {
+        // Regression: the bridge's block_in_place and the yield coexist. The
+        // block_in_place hands the worker's core to another thread, so the spin
+        // that follows runs off the worker whether or not it yields; the yield
+        // itself is pinned by a_spinning_guest_leaves_the_one_worker_to_other_tasks.
         let guest = Arc::new(WasmExecutor::new().unwrap());
+        let ticks = probe();
         let cb: ExtensionCallback = Arc::new(|_, _, _| {
             tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(20)));
             Ok(serde_json::json!({}))
@@ -763,7 +767,7 @@ mod tests {
                     SandboxRun {
                         code: r#"gecko.callExtension("t", "f", {}); while (true) {}"#,
                         scopes: &["t:f".to_string()],
-                        timeout_ms: Some(300),
+                        timeout_ms: Some(500),
                         args: None,
                     },
                     Uuid::new_v4(),
@@ -774,11 +778,16 @@ mod tests {
         })
         .await
         .unwrap();
+        let seen = ticks.load(Ordering::SeqCst);
         assert_eq!(
             r.failure_kind(),
             Some(FailureKind::Timeout),
             "{:?}",
             r.error()
+        );
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 500 ms spin"
         );
     }
 

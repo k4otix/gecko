@@ -1920,6 +1920,19 @@ impl SemanticIndex for SlowReadIndex {
 }
 
 #[tokio::test]
+async fn an_index_without_ids_is_asked_its_length_once_per_read() {
+    let idx = Arc::new(SlowReadIndex {
+        model: "test-embedder",
+        ids: None,
+        ..Default::default()
+    });
+    let (w, _) = writer_over(OkEmbedder, idx.clone());
+    w.reconcile_index().await.unwrap();
+    // Once in the first read, once after the rebuild.
+    assert_eq!(idx.len_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn an_index_that_tracks_its_ids_is_not_asked_its_length() {
     let idx = Arc::new(SlowReadIndex {
         model: "test-embedder",
@@ -1956,21 +1969,21 @@ async fn reconciling_a_slow_index_leaves_other_tasks_running() {
 #[tokio::test]
 async fn rebuilding_a_slow_index_leaves_other_tasks_running() {
     let seen = reconcile_beside_a_probe(SlowReadIndex {
-        delay: ms(150),
+        delay: ms(300),
         model: "another-model",
         ..Default::default()
     })
     .await;
     assert!(
         seen >= 5,
-        "the probe ticked {seen} times beside two 150 ms reads"
+        "the probe ticked {seen} times beside a 300 ms read"
     );
 }
 
 #[tokio::test]
 async fn reconciling_a_slow_index_without_ids_leaves_other_tasks_running() {
     let seen = reconcile_beside_a_probe(SlowReadIndex {
-        delay: ms(150),
+        delay: ms(300),
         model: "test-embedder",
         ids: None,
         ..Default::default()
@@ -1978,7 +1991,7 @@ async fn reconciling_a_slow_index_without_ids_leaves_other_tasks_running() {
     .await;
     assert!(
         seen >= 5,
-        "the probe ticked {seen} times beside two 150 ms reads"
+        "the probe ticked {seen} times beside a 300 ms read"
     );
 }
 

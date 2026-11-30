@@ -178,6 +178,7 @@ impl HnswIndex {
     /// Holds the lock a persist holds, until the returned guard drops, so a test can
     /// keep a persist under way.
     #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
     pub fn hold_as_persist(&self) -> impl Sized + '_ {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }

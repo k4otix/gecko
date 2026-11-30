@@ -129,7 +129,10 @@ impl MemWriter {
             // Emptiness and length matter only on the rebuild path.
             let (empty, len) = match held {
                 Some(_) => (false, 0),
-                None => (index.is_empty(), index.len()),
+                None => {
+                    let len = index.len();
+                    (len == 0, len)
+                }
             };
             (held, empty, len)
         })
