@@ -13,6 +13,10 @@ pub enum EpistemicError {
     #[error("storage error: {0}")]
     Storage(String),
 
+    /// The graph server could not be reached.
+    #[error("graph server unreachable: {0}")]
+    Unreachable(String),
+
     /// The embedder failed to produce a vector.
     #[error("embedding error: {0}")]
     Embedding(String),
