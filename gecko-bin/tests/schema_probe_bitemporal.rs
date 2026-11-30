@@ -1055,3 +1055,301 @@ async fn overlapping_updates_on_different_beliefs_both_commit() {
     a.expect("the first commit succeeds");
     b.expect("the second commit succeeds");
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Read cost
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// A check-based `believed-at` returns one row for a belief with two overlapping
+/// currently believed rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn believed_at_does_not_repeat_a_belief_with_two_matching_rows() {
+    let db = TestDb::new("probe_bt_no_repeat");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "twice",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    try_write(
+        &db,
+        &validity_row("twice", "2026-01-15T00:00:00", None, "2026-01-15T00:00:00"),
+    )
+    .await
+    .expect("a second overlapping row");
+    assert_eq!(
+        count_read(
+            &db,
+            "match let $b in believed-at(2026-06-01T00:00:00); select $b;"
+        )
+        .await,
+        1,
+        "the belief is returned once"
+    );
+}
+
+const BELIEFS: usize = 10_000;
+const SEED_CHUNK: usize = 2_000;
+const GATE_CALLS: usize = 100;
+const READ_AT: &str = "2026-06-01T00:00:00";
+
+/// `believed-at` with `holds-at` inlined into its body (the spec §6 P6 fallback).
+const INLINE_BELIEVED_AT: &str = r#"redefine
+  fun believed-at($vt: datetime) -> { belief } @doc("The beliefs currently believed to hold at world time $vt; belief-state is not read."):
+      match
+          $b isa belief;
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          not { $v has recorded-to $rt; };
+      return { $b };
+"#;
+
+/// Redefines `believed-at` with `holds-at` inlined.
+async fn inline_believed_at(db: &TestDb) {
+    let mut router = db.router();
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(INLINE_BELIEVED_AT)
+        .await
+        .expect("inline believed-at redefines");
+    tx.commit().await.expect("inline believed-at commits");
+}
+
+/// With `holds-at` inlined, a belief with two overlapping currently believed rows is
+/// still returned once: a `{ belief }` return is a set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_believed_at_does_not_repeat_a_belief_with_two_matching_rows() {
+    let db = TestDb::new("probe_bt_repeat");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "twice",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    try_write(
+        &db,
+        &validity_row("twice", "2026-01-15T00:00:00", None, "2026-01-15T00:00:00"),
+    )
+    .await
+    .expect("a second overlapping row");
+    inline_believed_at(&db).await;
+    assert_eq!(
+        count_read(
+            &db,
+            "match let $b in believed-at(2026-06-01T00:00:00); select $b;"
+        )
+        .await,
+        1,
+        "the inlined body returns the belief once"
+    );
+}
+
+/// Seeds `BELIEFS` beliefs through parameterized writes. Under the bitemporal schema
+/// each gets one current row and, for two thirds of them, one or two closed rows;
+/// under today's schema each gets its current `valid-from` only.
+async fn seed_many(db: &TestDb, bitemporal: bool) {
+    let current = |i: usize| {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("date")
+            + chrono::Duration::days((i % 100) as i64);
+        day.and_hms_opt(0, 0, 0).expect("time")
+    };
+    let closed_valid_from = dt("2025-01-01T00:00:00");
+    let closed_valid_to = dt("2025-06-01T00:00:00");
+    let closed_recorded_to = dt("2026-01-01T00:00:00");
+    let mut router = db.router();
+    for start in (0..BELIEFS).step_by(SEED_CHUNK) {
+        let ids = start..(start + SEED_CHUNK).min(BELIEFS);
+        let id = |i: usize| Value::String(format!("b{i}"));
+        let tx = router.begin_write().await.expect("write tx");
+        let mut ops = Vec::new();
+        let mut belief_rows = Vec::new();
+        let mut closed_one = Vec::new();
+        let mut closed_two = Vec::new();
+        for i in ids {
+            let vf = Value::Datetime(current(i));
+            belief_rows.push(vec![id(i), vf]);
+            if i % 3 >= 1 {
+                closed_one.push(vec![id(i)]);
+            }
+            if i % 3 == 2 {
+                closed_two.push(vec![id(i)]);
+            }
+        }
+        let insert_beliefs = if bitemporal {
+            "given $id: string, $vf: datetime; \
+             insert $b isa belief, has concept-id == $id, has belief-state == \"asserted\";"
+        } else {
+            "given $id: string, $vf: datetime; \
+             insert $b isa belief, has concept-id == $id, has belief-state == \"asserted\", \
+                    has valid-from == $vf;"
+        };
+        run_given(&tx, insert_beliefs, &["id", "vf"], &belief_rows).await;
+        if bitemporal {
+            run_given(
+                &tx,
+                "given $id: string, $vf: datetime; \
+                 match $b isa belief, has concept-id $c; $c == $id; \
+                 insert belief-validity (subject: $b), has valid-from == $vf, \
+                        has recorded-from == $vf;",
+                &["id", "vf"],
+                &belief_rows,
+            )
+            .await;
+            for rows in [&closed_one, &closed_two] {
+                let query = "given $id: string, $f: datetime, $t: datetime, $rt: datetime; \
+                     match $b isa belief, has concept-id $c; $c == $id; \
+                     insert belief-validity (subject: $b), has valid-from == $f, \
+                            has valid-to == $t, has recorded-from == $f, has recorded-to == $rt;";
+                let rows: Vec<Vec<Value>> = rows
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r[0].clone(),
+                            closed_valid_from.clone(),
+                            closed_valid_to.clone(),
+                            closed_recorded_to.clone(),
+                        ]
+                    })
+                    .collect();
+                run_given(&tx, query, &["id", "f", "t", "rt"], &rows).await;
+            }
+        }
+        ops.extend(provenance::seed_provenance().into_iter().filter(|w| {
+            // `valid-from` is not belief-level under the bitemporal schema.
+            !bitemporal || !w.query.contains("valid-from")
+        }));
+        run_graph_writes(&tx, &ops).await.expect("seed provenance");
+        tx.commit().await.expect("commit seed chunk");
+    }
+}
+
+/// Runs a parameterized write over `rows` in `tx`.
+async fn run_given(tx: &Transaction, query: &str, vars: &[&str], rows: &[Vec<Value>]) {
+    let mut given = GivenRows::new(vars.iter().map(|v| v.to_string()).collect(), rows.len());
+    for row in rows {
+        given
+            .push_row(row.iter().cloned().map(GivenRowEntry::Value).collect())
+            .expect("given row");
+    }
+    let answer = tx
+        .query_with_rows(query, given)
+        .await
+        .unwrap_or_else(|e| panic!("seed query failed: {e}\n{query}"));
+    assert_eq!(count_rows(answer).await, rows.len(), "one answer per row");
+}
+
+/// The wall time of the best of three runs of `read`, and its row count.
+async fn best_of_three(db: &TestDb, read: &str) -> (std::time::Duration, usize) {
+    let mut router = db.router();
+    let mut best = None;
+    let mut count = 0;
+    for _ in 0..3 {
+        let tx = router.begin_read().await.expect("read tx");
+        let started = std::time::Instant::now();
+        count = rows_of(&tx, read).await;
+        let took = started.elapsed();
+        best = Some(best.map_or(took, |b: std::time::Duration| b.min(took)));
+    }
+    (best.expect("three runs"), count)
+}
+
+/// The wall time of `GATE_CALLS` `gate` calls in one read transaction, best of three.
+async fn gate_calls(db: &TestDb) -> std::time::Duration {
+    let mut router = db.router();
+    let mut best = None;
+    for _ in 0..3 {
+        let tx = router.begin_read().await.expect("read tx");
+        let started = std::time::Instant::now();
+        for i in 0..GATE_CALLS {
+            let n = rows_of(
+                &tx,
+                &format!(
+                    "match $n isa belief, has concept-id \"b{i}\"; \
+                     $ag isa agent, has agent-id \"{}\"; \
+                     true == gate($n, $ag, {READ_AT}); select $n;",
+                    provenance::SEED_AGENT
+                ),
+            )
+            .await;
+            assert_eq!(n, 1, "b{i} passes the gate");
+        }
+        let took = started.elapsed();
+        best = Some(best.map_or(took, |b: std::time::Duration| b.min(took)));
+    }
+    best.expect("three runs")
+}
+
+/// Today's `believed-at`, `gate` and `select-for-context` against the bitemporal bodies
+/// over the same 10,000 beliefs. Run in release:
+/// `cargo test --release -p gecko-bin --test schema_probe_bitemporal bitemporal_reads
+/// --no-default-features -- --ignored --test-threads=1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "seeds 10,000 beliefs twice; run on demand in release"]
+async fn bitemporal_reads_over_10k_beliefs_exceed_twice_the_baseline_for_believed_at_only() {
+    let baseline_db = TestDb::new("probe_bt_cost_old");
+    shipped_schema(&baseline_db).await;
+    seed_many(&baseline_db, false).await;
+    let new_db = TestDb::new("probe_bt_cost_new");
+    bitemporal_schema(&new_db).await;
+    seed_many(&new_db, true).await;
+
+    let believed_at = format!("match let $b in believed-at({READ_AT}); select $b;");
+    let select_for_context = format!(
+        "match $ag isa agent, has agent-id \"{}\"; \
+         let $b, $score in select-for-context($ag, {READ_AT}); select $b, $score;",
+        provenance::SEED_AGENT
+    );
+
+    let mut report = Vec::new();
+    for (name, read) in [
+        ("believed-at", &believed_at),
+        ("select-for-context", &select_for_context),
+    ] {
+        let (old, old_rows) = best_of_three(&baseline_db, read).await;
+        let (new, new_rows) = best_of_three(&new_db, read).await;
+        assert_eq!(old_rows, BELIEFS, "{name}: baseline returns every belief");
+        assert_eq!(new_rows, BELIEFS, "{name}: bitemporal returns every belief");
+        report.push((name.to_string(), old, new));
+    }
+    let old = gate_calls(&baseline_db).await;
+    let new = gate_calls(&new_db).await;
+    report.push((format!("gate x{GATE_CALLS}"), old, new));
+
+    inline_believed_at(&new_db).await;
+    let (old, _) = best_of_three(&baseline_db, &believed_at).await;
+    let (inline, inline_rows) = best_of_three(&new_db, &believed_at).await;
+    assert_eq!(
+        inline_rows, BELIEFS,
+        "inline believed-at returns every belief"
+    );
+    report.push(("believed-at, holds-at inlined".to_string(), old, inline));
+
+    for (name, old, new) in &report {
+        eprintln!(
+            "{name}: baseline {old:?}, bitemporal {new:?}, ratio {:.2}",
+            new.as_secs_f64() / old.as_secs_f64()
+        );
+    }
+    let ratio = |(_, old, new): &(String, std::time::Duration, std::time::Duration)| {
+        new.as_secs_f64() / old.as_secs_f64()
+    };
+    assert!(
+        ratio(&report[0]) > 2.0,
+        "believed-at over holds-at is more than twice the baseline"
+    );
+    for row in &report[1..] {
+        assert!(
+            ratio(row) <= 2.0,
+            "{}: bitemporal {:?} exceeds twice the baseline {:?}",
+            row.0,
+            row.2,
+            row.1
+        );
+    }
+}

@@ -105,7 +105,7 @@ variants:
 | Identity seen by guests | Stable. A guest that holds B1 can still name it. | The id the guest holds now refers to a closed row. The next `supersede(B1)` would have to resolve "the current clone of B1". |
 | Semantic index (OP-4) | Index membership depends on whether the belief has a current interval (§5.4), with one embedding per belief. | Embeddings would move from B1 to B1′ to B2, and reconciliation would need to know about clones. |
 | Read ergonomics | Every temporal read goes through one relation, `belief-validity (subject: $b)`. The logic lives in two predicates, `holds-at` and `held-as-of` (§4.1), so no caller writes window logic. | Reads stay on `belief`, but "the belief" becomes a set of clones. Every edge-walking function would have to union over clones. |
-| Read cost on 3.15 | One more relation hop and two more attribute reads per temporal check. TypeDB 3 indexes role players, so the hop is cheap. Probe P6 measures it. | No hop, but a clone union on every edge walk. |
+| Read cost on 3.15 | One more relation hop and two more attribute reads per temporal check. TypeDB 3 indexes role players, so the hop is cheap. Probe P6 measured it: `believed-at` over `holds-at` costs 3.9× today's; `gate` and `select-for-context` stay at or under 1× (§6). | No hop, but a clone union on every edge walk. |
 | Belief-tier guard | `belief-validity` is played only by `belief`, so it joins the introspected surface automatically (`gecko_engine::db::surface`). The monopoly scan covers it with no code change. | No new type, but many more writes. |
 | Migrating existing databases | A one-time backfill of rows from the legacy attributes (§7), followed by removing `belief owns valid-from`/`valid-to`. | Adds attributes to `belief`; existing beliefs would need backfilled recorded times anyway. |
 
@@ -148,8 +148,9 @@ define
 
 **Invariant kept by the writer (proposed OP-7; OP-6 is the Build/CI row):** a belief's currently believed rows,
 those with no `recorded-to`, never overlap in valid time. Every write in §3 preserves
-this. Probe P6 confirms whether `return { $b }` can then repeat a belief; if it can, the
-functions in §4.1 already avoid it by being `check`-based.
+this. Probe P6 found that `return { $b }` does not repeat a belief that has two
+overlapping currently believed rows, with the predicates called or inlined: a `{ belief }`
+return is a set.
 
 ---
 
@@ -223,10 +224,11 @@ The world changed at `eff = new.valid_from.unwrap_or(occurred_at)`. B1 was right
      $vf < $eff;
      not { $v has valid-to $vto; $vto <= $eff; };
    update $v has recorded-to == $now;
-   insert belief-validity (subject: $o), has valid-from $vf, has valid-to == $eff,
+   insert belief-validity (subject: $o), has $vf, has valid-to == $eff,
           has recorded-from == $now;
    ```
-   - The pipeline reuses B1's `valid-from` attribute instance (`has valid-from $vf`), and
+   - The pipeline reuses B1's `valid-from` attribute instance (`has $vf`; the typed form
+     `has valid-from $vf` is refused with `[WCP1]` on 3.15), and
      the new row always has `valid-to == $eff`. So no optional value is copied and no
      `try` is needed.
    - `match` binds before `update`, so the `insert` can't see the row it just closed.
@@ -288,7 +290,7 @@ B1 was wrong for its whole window, and B2 replaces it.
    - If the draft gives neither bound, B2 **inherits B1's currently believed rows**, as
      two copy ops that run before the close:
    - one matches B1's open rows that have `valid-to` and inserts `belief-validity
-     (subject: $n), has valid-from $vf, has valid-to $vto, has recorded-from == $now`;
+     (subject: $n), has $vf, has $vto, has recorded-from == $now`;
    - one matches open rows with `not { $v has valid-to $x; }` and inserts without
      `valid-to`.
 
@@ -391,13 +393,32 @@ This mirrors the post's split between `salary-at` and `salary-as-of`.
 
 ```typeql
 fun believed-at($vt: datetime) -> { belief } @doc("The beliefs currently believed to hold at world time $vt; belief-state is not read."):
-    match $b isa belief; true == holds-at($b, $vt);
+    match
+        $b isa belief;
+        $v isa belief-validity, links (subject: $b), has valid-from $vf;
+        $vf <= $vt;
+        not { $v has valid-to $vto; $vto <= $vt; };
+        not { $v has recorded-to $rt; };
     return { $b };
 
 fun believed-as-of($vt: datetime, $tt: datetime) -> { belief } @doc("The beliefs that, as recorded at system time $tt, held at world time $vt; belief-state is not read."):
-    match $b isa belief; true == held-as-of($b, $vt, $tt);
+    match
+        $b isa belief;
+        $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+        $vf <= $vt;
+        not { $v has valid-to $vto; $vto <= $vt; };
+        $rf <= $tt;
+        not { $v has recorded-to $rt; $rt <= $tt; };
     return { $b };
 ```
+
+These two scans **inline** `holds-at` and `held-as-of` instead of calling them. Probe P6 fired
+its fallback: over 10,000 beliefs, `believed-at` calling `holds-at` took 3.9× today's
+latency (300 ms against 77 ms), and the inlined body took 1.5× (117 ms). `believed-as-of`
+has the same shape and is inlined on that evidence; it was not measured separately. A
+`{ belief }` return is a set, so a belief with two matching rows is still returned once.
+`gate`, `select-for-context` and every other caller that already holds `$b` keep calling
+the predicates: `gate` and `select-for-context` measured at 0.9× and 1.0× today's.
 
 - `believed-at` keeps its signature, so only its body changes. The supersession clause
   goes, because the rows now carry that history; see §7 for legacy databases.
@@ -434,7 +455,7 @@ $p;` idiom.
 
 Their rows are unique: OP-7 holds for current knowledge, and for an as-of read because
 OP-7 held at every system time. So `first` is exact, not an arbitrary pick. Probe P2
-confirms that `let $vf in held-since(...)` binds a sortable value (TYPEDB-NOTES:
+confirmed that `let $vf in held-since(...)` binds a sortable value (TYPEDB-NOTES:
 "`let $x in <single-valued fn>` yields one row").
 
 **The as-of recall reads** (`tql.rs`):
@@ -881,8 +902,9 @@ Constraints observed in `docs/refactor/TYPEDB-NOTES.md`:
   post's `try { $after has $vto; };` inside an `insert` is deprecated on 3.15 and isn't
   used.
 - **`update` uses the `== $param` form** (`[REP35]`). Reusing a matched attribute
-  instance in an `insert` (`has valid-from $vf`) is the instance form, not the value
-  form, so `[REP1]` doesn't apply. Probe P2 checks this.
+  instance in an `insert` is the instance form, not the value form, so `[REP1]` doesn't
+  apply. It is written `has $vf`: the typed `has valid-from $vf` is refused with `[WCP1]`.
+  Probe P2 confirmed the pipeline on 3.15.
 - **Signature changes need callee-first `redefine`** (`[REP3]`/`[REX38]`):
   - `holds-at`, `held-as-of` and `held-since` are new, so `define` them first;
   - then redefine `believed-at`, `gate` and `canonical-step-at`;
@@ -902,6 +924,20 @@ Constraints observed in `docs/refactor/TYPEDB-NOTES.md`:
 | P5 | Does `plays supersession:superseded @card(0..1)` refuse a second supersession committed by a racing transaction? | Fall back to a guard in the write's `match`, which is race-prone. |
 | P6 | Cost of `believed-at`, `gate` and `select-for-context` over 10k beliefs (1–3 rows each) against today's baseline. Can `return { $b }` repeat a belief? | Inline the predicates in the hot paths. Budget: ≤ 2× today's latency. |
 | P7 | Can a backfill copy a value across attribute types (`valid-from` → `recorded-from`, and `created-at` → `valid-to`/`recorded-*` for L3/L4) in pure TQL, for example `let $x = $vf; … has recorded-from == $x`? | The backfill is host-driven: read the legacy rows and write parameterized inserts in the schema transaction. |
+
+**Probe verdicts** (TypeDB 3.15.0, 2026-11-30; `gecko-bin/tests/schema_probe_bitemporal.rs`,
+observations in `TYPEDB-NOTES.md`):
+
+| Probe | Verdict | Fallback fired? |
+|---|---|---|
+| P1 | `@card(1..)` defines and is checked at commit (`[CNT5]`). `define` and a backfill share one schema transaction. | No |
+| P2 | The truncate pipeline commits as one query with one answer row. The instance is reused as `has $vf`; the typed `has valid-from $vf` is refused (`[WCP1]`), so §3.2 and §3.3 are corrected to `has $vf`. `held-since` returns a sortable value. | No (text corrected) |
+| P3 | Data writes follow a `define` in a schema transaction. `undefine owns` is refused (`[SVL51]`) until the deletes run, then commits in the same transaction, over the shipped and the pre-tightening schema. The three stored functions are redefined first. One schema transaction is enough. | No |
+| P4 | Overlapping updates of `recorded-to` or `belief-state` on one row conflict at commit (`[STC2]` isolation conflict). | No |
+| P5 | With `belief plays supersession:superseded @card(0..1)`, the second of two overlapping supersessions conflicts at commit. Without the card both commit. | No |
+| P6 | `gate` 0.9× and `select-for-context` 1.0× today's. `believed-at` over `holds-at` **3.9×**; inlined **1.5×**. A `{ belief }` return does not repeat a belief. | **Yes**: `believed-at` and `believed-as-of` inline the predicate (§4.2). |
+| P7 | A value copies across attribute types in pure TQL: `has recorded-from == $vf`, and the `let` form. Only the instance form is refused (`[INF11]`). The backfill is pure TQL. | No |
+
 
 ---
 

@@ -118,3 +118,13 @@ owed-work ledger on 2026-11-24.
   for a supersede racing a supersede or a retract once those writes touch checked cardinalities
   (`belief-state`, `recorded-to`), and confirms it only for a supersede/supersede pair with no
   card. Observed on 3.15.0, 2026-11-30.
+- **A `{ belief }` function return is a set.** A belief with two overlapping currently
+  believed `belief-validity` rows is returned once by `believed-at`, whether its body calls
+  `holds-at` (a `check`) or inlines the window. Observed on 3.15.0, 2026-11-30.
+- **A check-function call in a full scan costs about 3× the inlined window.** Over 10,000
+  beliefs (one to three `belief-validity` rows each, one current), best of three, release
+  build, 2026-11-30: `believed-at` over `holds-at` took 300 ms against 77 ms for today's body
+  (3.9×), and 117 ms (1.5×) with the window inlined; `gate` × 100 took 21 ms against 24 ms
+  (0.9×); `select-for-context` took 1.02 s against 1.05 s (1.0×). A predicate called with `$b`
+  already bound is cheap; called as the scan's only filter it is not, so `believed-at` and
+  `believed-as-of` inline their windows. Observed on 3.15.0.
