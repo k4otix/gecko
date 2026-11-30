@@ -104,6 +104,36 @@ impl RuntimeInner {
     pub(crate) fn db_error(&self, err: DbError, context: Option<&str>) -> RuntimeError {
         self.with_mode(RuntimeError::from_db(err, &self.address, context))
     }
+
+    /// The error of a failed request on a transaction `db` began (a query or its
+    /// answer stream): a connection failure is classified as one, and a lost
+    /// server makes `db` discard the shared connection; anything else is
+    /// `otherwise`.
+    pub(crate) fn request_error(
+        &self,
+        db: &TypeDbRouter,
+        context: Option<&str>,
+        err: typedb_driver::Error,
+        otherwise: impl FnOnce(typedb_driver::Error) -> RuntimeError,
+    ) -> RuntimeError {
+        match db.connection_failure(&err) {
+            Some(failure) => self.db_error(failure, context),
+            None => otherwise(err),
+        }
+    }
+
+    /// [`request_error`](Self::request_error) for an answer stream: anything but
+    /// a connection failure is a query error worded `context: cause`.
+    pub(crate) fn stream_error(
+        &self,
+        db: &TypeDbRouter,
+        context: &str,
+        err: typedb_driver::Error,
+    ) -> RuntimeError {
+        self.request_error(db, Some(context), err, |e| {
+            ops::query::stream_error(context, e)
+        })
+    }
 }
 
 /// A handle onto one GECKO configuration and TypeDB server. Cloning it is cheap.

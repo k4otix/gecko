@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
 
-use crate::db::router::DbError;
+use crate::db::router::{DbError, query_failed};
 use crate::db::validate_schema_label;
 
 /// The belief-tier types of a schema: the root's subtype closure and the
@@ -126,7 +126,7 @@ fn closure_error(root: &str, e: typedb_driver::Error) -> DbError {
             "belief-tier root type `{root}` is not in the schema: {e}"
         ))
     } else {
-        DbError::Query(format!("belief-tier closure of `{root}`: {e}"))
+        query_failed(format!("belief-tier closure of `{root}`"))(e)
     }
 }
 
@@ -180,7 +180,7 @@ pub async fn belief_tier_surface(
              select $tl, $rl, $reln;",
         )
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
@@ -190,7 +190,7 @@ pub async fn belief_tier_surface(
     // label, so one role can have several relating relations.
     let mut roles: HashMap<String, (HashSet<String>, HashSet<String>)> = HashMap::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         let player = string_col(&row, "tl", what)?;
         let role = string_col(&row, "rl", what)?;
         let relation = string_col(&row, "reln", what)?;
@@ -252,17 +252,14 @@ async fn count_grouped<'a>(
         "match {}; $x isa $s{pattern}; reduce $n = count groupby $s;",
         branches.join(" or ")
     );
-    let answer = tx
-        .query(query)
-        .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+    let answer = tx.query(query).await.map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut seen = HashSet::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         let label = row
             .get("s")
             .map_err(|e| DbError::Query(format!("{what}: column `s`: {e}")))?
@@ -297,14 +294,14 @@ async fn attribute_owners(tx: &Transaction) -> Result<HashSet<String>, DbError> 
     let answer = tx
         .query("match $s sub $t; $s owns $at; let $tl = label($t); select $tl; distinct;")
         .await
-        .map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        .map_err(query_failed(&what))?;
     if !answer.is_row_stream() {
         return Err(DbError::Query(format!("{what}: expected a row stream")));
     }
     let mut rows = answer.into_rows();
     let mut owners = HashSet::new();
     while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| DbError::Query(format!("{what}: {e}")))?;
+        let row = item.map_err(query_failed(&what))?;
         owners.insert(string_col(&row, "tl", what)?);
     }
     Ok(owners)

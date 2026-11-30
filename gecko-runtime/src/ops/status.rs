@@ -5,7 +5,7 @@ use serde_json::Value as Json;
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::query::{OpenQuery, document_json, drain_limited, stream_error};
+use crate::ops::query::{document_json, drain_limited};
 
 /// The bundles synced into the database.
 const STATUS_QUERY: &str =
@@ -49,13 +49,16 @@ fn bundle_status(doc: Json) -> Result<BundleStatus, RuntimeError> {
 impl Database {
     /// The bundles synced into this database.
     pub async fn status(&self) -> Result<StatusOutcome, RuntimeError> {
-        let OpenQuery { _db, _tx, answer } = self.open_query(STATUS_QUERY).await?;
+        let open = self.open_query(STATUS_QUERY).await?;
         let mut bundles = Vec::new();
-        if answer.is_document_stream() {
+        if open.answer.is_document_stream() {
             drain_limited(
-                answer.into_documents(),
+                open.answer.into_documents(),
                 None,
-                |e| stream_error("error reading bundle document stream", e),
+                |e| {
+                    self.inner
+                        .stream_error(&open.db, "error reading bundle document stream", e)
+                },
                 |doc| {
                     bundles.push(bundle_status(document_json(doc)?)?);
                     Ok(())

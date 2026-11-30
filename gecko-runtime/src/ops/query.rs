@@ -359,11 +359,13 @@ fn bound_columns<'r>(
 /// A query's answer, with the connection and transaction it streams from.
 ///
 /// The fields drop in declaration order, so the answer goes before the
-/// transaction it streams from, and the transaction before the connection.
+/// transaction it streams from, and the transaction before the connection. That
+/// holds for a value kept whole or with `answer` moved out of it; a destructuring
+/// `let` would drop its bindings in the reverse order.
 pub(crate) struct OpenQuery {
     pub(crate) answer: QueryAnswer,
-    pub(crate) _tx: Transaction,
-    pub(crate) _db: TypeDbRouter,
+    _tx: Transaction,
+    pub(crate) db: TypeDbRouter,
 }
 
 impl Database {
@@ -374,18 +376,23 @@ impl Database {
             self.inner
                 .db_error(e, Some("Failed to begin read transaction"))
         })?;
-        let answer = tx.query(tql).await.map_err(query_error)?;
+        let answer = tx
+            .query(tql)
+            .await
+            .map_err(|e| self.inner.request_error(&db, None, e, query_error))?;
         Ok(OpenQuery {
             answer,
             _tx: tx,
-            _db: db,
+            db,
         })
     }
 
     /// Runs the read query `tql` and returns its answer, at most `opts.cap()` rows
     /// or documents of it.
     pub async fn query(&self, tql: &str, opts: QueryOpts) -> Result<QueryOutcome, RuntimeError> {
-        let OpenQuery { answer, _tx, _db } = self.open_query(tql).await?;
+        let open = self.open_query(tql).await?;
+        let stream_error = |context, e| self.inner.stream_error(&open.db, context, e);
+        let answer = open.answer;
         let (payload, truncated) = if answer.is_row_stream() {
             let mut rows = Vec::new();
             let summary = drain_limited(
@@ -439,7 +446,9 @@ impl Database {
     where
         F: FnMut(QueryStreamItem) -> Result<(), RuntimeError>,
     {
-        let OpenQuery { answer, _tx, _db } = self.open_query(tql).await?;
+        let open = self.open_query(tql).await?;
+        let stream_error = |context, e| self.inner.stream_error(&open.db, context, e);
+        let answer = open.answer;
         if answer.is_row_stream() {
             drain_limited(
                 answer.into_rows(),

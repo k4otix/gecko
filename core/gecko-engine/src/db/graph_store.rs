@@ -22,7 +22,7 @@ use typedb_driver::answer::QueryAnswer;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use crate::db::router::{GraphHandle, TypeDbRouter};
+use crate::db::router::{DbError, GraphHandle, TypeDbRouter, query_failed};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
@@ -94,6 +94,50 @@ fn store_err<E: std::fmt::Display>(e: E) -> EpistemicError {
     EpistemicError::Storage(e.to_string())
 }
 
+/// Why a graph op failed: the driver's own error, kept typed so the caller can
+/// tell a lost server from a refused query, or a refusal of the op itself.
+pub(crate) enum GraphOpError {
+    Driver(typedb_driver::Error),
+    Refused(EpistemicError),
+}
+
+impl From<typedb_driver::Error> for GraphOpError {
+    fn from(e: typedb_driver::Error) -> Self {
+        Self::Driver(e)
+    }
+}
+
+impl GraphOpError {
+    /// The storage error of an op on a transaction no [`GraphHandle`] began.
+    fn into_error(self) -> EpistemicError {
+        match self {
+            Self::Driver(e) => store_err(e),
+            Self::Refused(e) => e,
+        }
+    }
+
+    /// The storage error of an op on one of `handle`'s transactions. A connection
+    /// failure is worded as one, and a lost server discards the connection the
+    /// handle came from.
+    fn into_error_on(self, handle: &GraphHandle) -> EpistemicError {
+        match self {
+            Self::Driver(e) => match handle.connection_failure(&e) {
+                Some(failure) => store_err(failure),
+                None => store_err(e),
+            },
+            Self::Refused(e) => e,
+        }
+    }
+
+    /// The error of an op on a sync's transaction, `what` leading the message.
+    pub(crate) fn into_db_error(self, what: &str) -> DbError {
+        match self {
+            Self::Driver(e) => query_failed(what)(e),
+            Self::Refused(e) => DbError::Query(format!("{what}: {e}")),
+        }
+    }
+}
+
 /// Drains the answer of write op `op` and fails unless it produced exactly
 /// `expected` rows.
 async fn check_row_count(
@@ -101,21 +145,23 @@ async fn check_row_count(
     op: usize,
     expected: usize,
     query: &str,
-) -> Result<(), EpistemicError> {
+) -> Result<(), GraphOpError> {
     let head: String = query.chars().take(80).collect();
     if !answer.is_row_stream() {
-        return Err(EpistemicError::Storage(format!(
+        return Err(GraphOpError::Refused(EpistemicError::Storage(format!(
             "write op {op} answer is not a row stream: {head}"
-        )));
+        ))));
     }
     let mut stream = answer.into_rows();
     let mut got = 0usize;
     while let Some(item) = stream.next().await {
-        item.map_err(store_err)?;
+        item?;
         got += 1;
     }
     if got != expected {
-        return Err(RowCountMismatch { op, expected, got }.into_error(&head));
+        return Err(GraphOpError::Refused(
+            RowCountMismatch { op, expected, got }.into_error(&head),
+        ));
     }
     Ok(())
 }
@@ -129,22 +175,28 @@ pub async fn run_graph_writes(
     tx: &typedb_driver::Transaction,
     ops: &[GraphWrite],
 ) -> Result<(), EpistemicError> {
+    run_writes(tx, ops).await.map_err(GraphOpError::into_error)
+}
+
+/// [`run_graph_writes`], with a driver error kept typed.
+pub(crate) async fn run_writes(
+    tx: &typedb_driver::Transaction,
+    ops: &[GraphWrite],
+) -> Result<(), GraphOpError> {
     for (index, op) in ops.iter().enumerate() {
         if op.rows.is_empty() {
             continue; // no-op, matching the syncer's `run_rows` convention.
         }
         let answer = if op.vars.is_empty() {
             // Parameterless write: run the query text as-is.
-            tx.query(&op.query).await.map_err(store_err)?
+            tx.query(&op.query).await?
         } else {
             let mut given = GivenRows::new(op.vars.clone(), op.rows.len());
             for row in &op.rows {
                 let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-                given.push_row(entries).map_err(store_err)?;
+                given.push_row(entries)?;
             }
-            tx.query_with_rows(&op.query, given)
-                .await
-                .map_err(store_err)?
+            tx.query_with_rows(&op.query, given).await?
         };
         if let Some(per_row) = op.expect_rows {
             check_row_count(answer, index, per_row * op.rows.len(), &op.query).await?;
@@ -156,14 +208,11 @@ pub async fn run_graph_writes(
 #[async_trait]
 impl GraphStore for RouterGraphStore {
     async fn write(&self, ops: &[GraphWrite]) -> Result<(), EpistemicError> {
-        let wtx = self
-            .handle()
-            .await?
-            .begin_write()
+        let handle = self.handle().await?;
+        let wtx = handle.begin_write().await.map_err(store_err)?;
+        run_writes(wtx.transaction(), ops)
             .await
-            .map_err(store_err)?;
-        let tx = wtx.transaction();
-        run_graph_writes(tx, ops).await?;
+            .map_err(|e| e.into_error_on(handle))?;
         wtx.commit().await.map_err(store_err)?;
         Ok(())
     }
@@ -177,16 +226,20 @@ impl GraphReader for RouterGraphStore {
         vars: &[String],
         row: &[GraphValue],
     ) -> Result<Vec<serde_json::Value>, EpistemicError> {
-        let tx = self.handle().await?.begin_read().await.map_err(store_err)?;
-        let answer = if vars.is_empty() {
-            tx.query(query).await.map_err(store_err)?
-        } else {
-            let mut given = GivenRows::new(vars.to_vec(), 1);
-            let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-            given.push_row(entries).map_err(store_err)?;
-            tx.query_with_rows(query, given).await.map_err(store_err)?
+        let handle = self.handle().await?;
+        let tx = handle.begin_read().await.map_err(store_err)?;
+        let read = async {
+            let answer = if vars.is_empty() {
+                tx.query(query).await?
+            } else {
+                let mut given = GivenRows::new(vars.to_vec(), 1);
+                let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
+                given.push_row(entries)?;
+                tx.query_with_rows(query, given).await?
+            };
+            collect_documents(answer).await
         };
-        collect_documents(answer).await
+        read.await.map_err(|e| e.into_error_on(handle))
     }
 
     async fn read_rows(
@@ -199,32 +252,36 @@ impl GraphReader for RouterGraphStore {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.handle().await?.begin_read().await.map_err(store_err)?;
-        let mut given = GivenRows::new(vars.to_vec(), rows.len());
-        for row in rows {
-            let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
-            given.push_row(entries).map_err(store_err)?;
-        }
-        let answer = tx.query_with_rows(query, given).await.map_err(store_err)?;
-        collect_documents(answer).await
+        let handle = self.handle().await?;
+        let tx = handle.begin_read().await.map_err(store_err)?;
+        let read = async {
+            let mut given = GivenRows::new(vars.to_vec(), rows.len());
+            for row in rows {
+                let entries: Vec<GivenRowEntry> = row.iter().map(entry).collect();
+                given.push_row(entries)?;
+            }
+            let answer = tx.query_with_rows(query, given).await?;
+            collect_documents(answer).await
+        };
+        read.await.map_err(|e| e.into_error_on(handle))
     }
 }
 
 /// Drains a document-stream answer into JSON values. A read that ends in anything
 /// but `fetch` is refused, and a stream error is returned, never treated as the end
 /// of the results.
-async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>, EpistemicError> {
+async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>, GraphOpError> {
     if !answer.is_document_stream() {
-        return Err(EpistemicError::InvalidInput(
+        return Err(GraphOpError::Refused(EpistemicError::InvalidInput(
             "a graph read must end in `fetch { … };`; this query returns no documents".into(),
-        ));
+        )));
     }
     let mut out = Vec::new();
     let mut stream = answer.into_documents();
     while let Some(item) = stream.next().await {
-        let doc = item.map_err(store_err)?;
-        let json: serde_json::Value =
-            serde_json::from_str(&doc.into_json().to_string()).map_err(store_err)?;
+        let doc = item?;
+        let json: serde_json::Value = serde_json::from_str(&doc.into_json().to_string())
+            .map_err(|e| GraphOpError::Refused(store_err(e)))?;
         out.push(json);
     }
     Ok(out)

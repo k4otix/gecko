@@ -260,16 +260,42 @@ fn is_connection_config(e: &ConnectionError) -> bool {
 /// pins it against the driver.
 const SCHEME_TLS_MISMATCH_CODE: &str = "[CXN38]";
 
-/// The class of the credential or configuration cause a
-/// [`ConnectionError::ServerConnectionFailed`] carries in its `details`, if any.
-/// The driver collapses every per-address connection error of a connect into
+/// The connection failure a driver error reports.
+#[derive(Clone, Copy)]
+enum ConnectionFailure {
+    Unreachable,
+    Auth,
+    Config,
+}
+
+impl ConnectionFailure {
+    fn into_error(self, message: String) -> DbError {
+        match self {
+            Self::Unreachable => DbError::Unreachable(message),
+            Self::Auth => DbError::Auth(message),
+            Self::Config => DbError::ConnectionConfig(message),
+        }
+    }
+}
+
+/// What the `details` of a [`ConnectionError::ServerConnectionFailed`] say caused
+/// it. The driver collapses every per-address connection error of a connect into
 /// that one variant, keeping only their rendered text, so a wrong password and a
 /// refused port both arrive as `ServerConnectionFailed`; the stable error code
 /// each cause renders (`[CXN16]`, …) is what tells them apart.
-fn wrapped_cause(details: &str) -> Option<fn(String) -> DbError> {
+enum WrappedCause {
+    /// A credential or configuration cause.
+    Failure(ConnectionFailure),
+    /// The endpoint answered, but not as a TypeDB server this driver can talk to.
+    Incompatible,
+    /// No recognised cause: the server could not be reached.
+    Unrecognised,
+}
+
+fn wrapped_cause(details: &str) -> WrappedCause {
     let carries = |cause: ConnectionError| details.contains(&cause.format_code());
     if carries(ConnectionError::TokenCredentialInvalid) {
-        return Some(DbError::Auth);
+        return WrappedCause::Failure(ConnectionFailure::Auth);
     }
     let config = [
         ConnectionError::EncryptionSettingsMismatch,
@@ -280,35 +306,63 @@ fn wrapped_cause(details: &str) -> Option<fn(String) -> DbError> {
         },
     ];
     if config.into_iter().any(carries) || details.contains(SCHEME_TLS_MISMATCH_CODE) {
-        return Some(DbError::ConnectionConfig);
+        return WrappedCause::Failure(ConnectionFailure::Config);
     }
-    None
+    if carries(ConnectionError::RPCMethodUnavailable {
+        message: String::new(),
+    }) {
+        return WrappedCause::Incompatible;
+    }
+    WrappedCause::Unrecognised
 }
 
-/// Classifies a driver error by its variant: a connection error that is a
-/// credential, configuration or reachability failure takes that class (a
-/// `ServerConnectionFailed` whose details carry the code of a credential or
-/// configuration cause takes that cause's class), and anything else is
-/// `otherwise`. Connecting and every later request classify alike, so a server
-/// lost mid-session is [`DbError::Unreachable`] whatever the request was.
-fn classify(e: typedb_driver::Error, otherwise: fn(String) -> DbError) -> DbError {
-    let message = e.to_string();
-    let typedb_driver::Error::Connection(conn) = &e else {
-        return otherwise(message);
+/// The connection failure `e` reports, if it is one: a credential, configuration
+/// or reachability failure. A `ServerConnectionFailed` takes the class of the
+/// cause its details carry, and is no connection failure when that cause is an
+/// endpoint that is not a compatible TypeDB server.
+fn connection_failure(e: &typedb_driver::Error) -> Option<ConnectionFailure> {
+    let typedb_driver::Error::Connection(conn) = e else {
+        return None;
     };
-    if let ConnectionError::ServerConnectionFailed { details, .. } = conn
-        && let Some(ctor) = wrapped_cause(details)
-    {
-        return ctor(message);
+    if let ConnectionError::ServerConnectionFailed { details, .. } = conn {
+        match wrapped_cause(details) {
+            WrappedCause::Failure(failure) => return Some(failure),
+            WrappedCause::Incompatible => return None,
+            WrappedCause::Unrecognised => {}
+        }
     }
     if matches!(conn, ConnectionError::TokenCredentialInvalid) {
-        DbError::Auth(message)
+        Some(ConnectionFailure::Auth)
     } else if is_connection_config(conn) {
-        DbError::ConnectionConfig(message)
+        Some(ConnectionFailure::Config)
     } else if is_unreachable(conn) {
-        DbError::Unreachable(message)
+        Some(ConnectionFailure::Unreachable)
     } else {
-        otherwise(message)
+        None
+    }
+}
+
+/// Classifies a driver error: a [`connection_failure`] takes that class and
+/// anything else is `otherwise`. Connecting and every later request classify
+/// alike, so a server lost mid-session is [`DbError::Unreachable`] whatever the
+/// request was.
+pub(crate) fn classify(e: typedb_driver::Error, otherwise: fn(String) -> DbError) -> DbError {
+    let message = e.to_string();
+    match connection_failure(&e) {
+        Some(failure) => failure.into_error(message),
+        None => otherwise(message),
+    }
+}
+
+/// Builds a `map_err` closure that [`classify`]s the driver error of a query,
+/// falling back to [`DbError::Query`], with `what` leading the message.
+pub(crate) fn query_failed<W: fmt::Display>(what: W) -> impl Fn(typedb_driver::Error) -> DbError {
+    move |e| {
+        let message = format!("{what}: {e}");
+        match connection_failure(&e) {
+            Some(failure) => failure.into_error(message),
+            None => DbError::Query(message),
+        }
     }
 }
 
@@ -368,13 +422,23 @@ impl Lease {
         otherwise: fn(String) -> DbError,
     ) -> impl Fn(typedb_driver::Error) -> DbError + use<> {
         let lease = self.clone();
-        move |e| {
-            let err = classify(e, otherwise);
-            if let (DbError::Unreachable(_), Some(source)) = (&err, &lease.source) {
-                source.invalidate(&lease.driver);
-            }
-            err
+        move |e| lease.observe(classify(e, otherwise))
+    }
+
+    /// Passes `err` through, discarding the source's cached driver when it is
+    /// [`DbError::Unreachable`].
+    fn observe(&self, err: DbError) -> DbError {
+        if let (DbError::Unreachable(_), Some(source)) = (&err, &self.source) {
+            source.invalidate(&self.driver);
         }
+        err
+    }
+
+    /// The connection failure `e` reports, classified and
+    /// [`observe`](Self::observe)d; `None` when `e` is any other error.
+    fn connection_failure(&self, e: &typedb_driver::Error) -> Option<DbError> {
+        let failure = connection_failure(e)?;
+        Some(self.observe(failure.into_error(e.to_string())))
     }
 }
 
@@ -462,9 +526,14 @@ impl SharedConnection {
     /// A router, handle or transaction already holding the driver keeps it until
     /// dropped.
     pub fn disconnect(&self) {
-        let mut slot = self.lock_slot();
-        slot.driver = None;
-        slot.epoch += 1;
+        let discarded = {
+            let mut slot = self.lock_slot();
+            slot.epoch += 1;
+            slot.driver.take()
+        };
+        // Releasing the last hold on a driver closes it and joins its background
+        // thread, so that happens with the slot unlocked.
+        drop(discarded);
     }
 
     /// The cached open driver, else a newly opened one, cached unless a
@@ -488,22 +557,28 @@ impl SharedConnection {
 
     /// The cached driver if it is still open; a closed one is discarded.
     fn cached(&self) -> Option<Arc<OwnedDriver>> {
-        let mut slot = self.lock_slot();
-        match &slot.driver {
-            Some(driver) if driver.0.is_open() => Some(Arc::clone(driver)),
-            Some(_) => {
-                slot.driver = None;
-                None
+        let closed = {
+            let mut slot = self.lock_slot();
+            match &slot.driver {
+                Some(driver) if driver.0.is_open() => return Some(Arc::clone(driver)),
+                _ => slot.driver.take(),
             }
-            None => None,
-        }
+        };
+        drop(closed);
+        None
     }
 
     /// Discards the cached driver if it is `stale`; a driver cached since is kept.
     fn invalidate(&self, stale: &Arc<OwnedDriver>) {
-        let mut slot = self.lock_slot();
-        if slot.driver.as_ref().is_some_and(|d| Arc::ptr_eq(d, stale)) {
-            slot.driver = None;
+        let discarded = {
+            let mut slot = self.lock_slot();
+            if slot.driver.as_ref().is_some_and(|d| Arc::ptr_eq(d, stale)) {
+                slot.driver.take()
+            } else {
+                None
+            }
+        };
+        if discarded.is_some() {
             info!(address = %self.config.address, "Discarded the TypeDB connection: the server was lost");
         }
     }
@@ -533,8 +608,9 @@ impl SharedConnection {
 /// shared read/write hot path, [`Self::graph_handle`] hands out a cheap, cloneable
 /// [`GraphHandle`] that opens transactions without going through this router again.
 ///
-/// A router from [`TypeDbRouter::new`] opens its own driver and write gate and
-/// closes the driver when dropped. One from [`SharedConnection::router`] takes the
+/// A router from [`TypeDbRouter::new`] opens its own driver and write gate; the
+/// driver closes once the router and every [`GraphHandle`] taken from it are
+/// dropped. One from [`SharedConnection::router`] takes the
 /// connection's driver on its first request and holds it until dropped, so a
 /// transaction it returned outlives a [`SharedConnection::disconnect`]; it shares
 /// its database's write gate and leaves the driver open for the connection's other
@@ -566,8 +642,9 @@ impl TypeDbRouter {
         self.driver().await.map(|_| ())
     }
 
-    /// Closes this router's own driver. A router over a [`SharedConnection`]
-    /// releases its hold on the shared driver instead, leaving it open.
+    /// Closes this router's own driver at once, whoever else still holds it. A
+    /// router over a [`SharedConnection`] releases its hold on the shared driver
+    /// instead, leaving it open.
     pub fn close(&mut self) {
         if let Some(driver) = self.driver.take()
             && self.shared.is_none()
@@ -581,6 +658,27 @@ impl TypeDbRouter {
     /// failure after it may have reached the server.
     pub fn has_connected(&self) -> bool {
         self.connected
+    }
+
+    /// The connection failure `e` reports, classified, or `None` when `e` is any
+    /// other error. It is for the driver errors of requests on a [`Transaction`]
+    /// this router began (a query, an answer stream, a commit), which do not pass
+    /// through the router: a server lost there discards the
+    /// [`SharedConnection`]'s cached driver, so the next request reconnects.
+    pub fn connection_failure(&self, e: &typedb_driver::Error) -> Option<DbError> {
+        let failure = connection_failure(e)?;
+        Some(self.observe(failure.into_error(e.to_string())))
+    }
+
+    /// Passes `err` through, discarding the [`SharedConnection`]'s cached driver
+    /// when `err` is [`DbError::Unreachable`] and that driver is this router's.
+    pub(crate) fn observe(&self, err: DbError) -> DbError {
+        if let (DbError::Unreachable(_), Some(shared), Some(driver)) =
+            (&err, &self.shared, &self.driver)
+        {
+            shared.invalidate(driver);
+        }
+        err
     }
 
     /// Returns a lease on the active driver, connecting if necessary. The clone is
@@ -739,9 +837,11 @@ impl TypeDbRouter {
             .map_err(driver.failed(DbError::Schema))?;
 
         for m in &pending {
-            tx.query(m.tql)
-                .await
-                .map_err(|e| DbError::Schema(format!("schema migration '{}' failed: {e}", m.id)))?;
+            tx.query(m.tql).await.map_err(|e| {
+                driver.connection_failure(&e).unwrap_or_else(|| {
+                    DbError::Schema(format!("schema migration '{}' failed: {e}", m.id))
+                })
+            })?;
         }
         for query in &queries {
             tx.query(query.as_str())
@@ -817,12 +917,6 @@ impl TypeDbRouter {
     }
 }
 
-impl Drop for TypeDbRouter {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
 /// A cheap, cloneable handle to an established TypeDB connection.
 ///
 /// Opens read transactions lock-free — the driver multiplexes concurrent
@@ -838,6 +932,12 @@ pub struct GraphHandle {
 }
 
 impl GraphHandle {
+    /// [`TypeDbRouter::connection_failure`], for the driver errors of requests on
+    /// a transaction this handle began.
+    pub fn connection_failure(&self, e: &typedb_driver::Error) -> Option<DbError> {
+        self.lease.connection_failure(e)
+    }
+
     /// Opens a read transaction. Independent of any other reader or writer.
     pub async fn begin_read(&self) -> Result<Transaction, DbError> {
         self.lease
@@ -1012,6 +1112,54 @@ mod tests {
             classify_connect_error(ConnectionError::QueryStreamNoResponse.into()),
             DbError::Admin(_)
         ));
+    }
+
+    /// An endpoint that answers gRPC but is not a compatible TypeDB server was
+    /// reached, so it is not `Unreachable`.
+    #[test]
+    fn an_incompatible_endpoint_is_not_unreachable() {
+        let incompatible = || {
+            connect_failed(ConnectionError::RPCMethodUnavailable {
+                message: "unknown service typedb.protocol.TypeDB".to_string(),
+            })
+        };
+        assert!(matches!(
+            classify_connect_error(incompatible()),
+            DbError::Admin(_)
+        ));
+        assert!(
+            TypeDbRouter::new(unreachable_config())
+                .connection_failure(&incompatible())
+                .is_none()
+        );
+    }
+
+    /// A driver error from a transaction's own request is a connection failure
+    /// only when the driver says the connection failed; a query failure keeps its
+    /// context either way.
+    #[test]
+    fn transaction_request_errors_are_classified_by_connection_failure() {
+        let router = TypeDbRouter::new(unreachable_config());
+        let lost: typedb_driver::Error = ConnectionError::ServerConnectionIsClosed.into();
+        assert!(matches!(
+            router.connection_failure(&lost),
+            Some(DbError::Unreachable(_))
+        ));
+        let refused = typedb_driver::Error::Other("no such type".to_string());
+        assert!(router.connection_failure(&refused).is_none());
+
+        match query_failed("stored-concept read")(lost) {
+            DbError::Unreachable(message) => {
+                assert!(message.starts_with("stored-concept read: "), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        match query_failed("stored-concept read")(refused) {
+            DbError::Query(message) => {
+                assert_eq!(message, "stored-concept read: no such type")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A request after connecting keeps a lost connection's class instead of the

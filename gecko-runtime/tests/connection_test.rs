@@ -152,6 +152,39 @@ async fn losing_the_server_discards_the_driver_and_the_next_request_reconnects()
     assert!(conn.is_connected());
     relay.cut().await;
 }
+
+/// A query on an open transaction does not pass through the router, so the
+/// router is asked what its error means: a lost server is unreachable and
+/// discards the driver without waiting for a later request to fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_server_mid_transaction_discards_the_driver() {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_midtx");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.ensure_database().await.expect("create the database");
+    let tx = router.begin_read().await.expect("read transaction");
+    tx.query("match entity $t;")
+        .await
+        .expect("the transaction works while the server is there");
+    assert!(conn.is_connected());
+
+    relay.cut().await;
+    let answer = tokio::time::timeout(Duration::from_secs(60), tx.query("match entity $t;"))
+        .await
+        .expect("a lost server fails the query in time");
+    let Err(err) = answer else {
+        panic!("the server is gone");
+    };
+    let failure = router.connection_failure(&err);
+    assert!(
+        matches!(failure, Some(DbError::Unreachable(_))),
+        "{err:?} classified as {failure:?}"
+    );
+    assert!(!conn.is_connected(), "the lost driver is discarded");
+}
+
 /// Deletes the database `0` when dropped, so a failing test leaves none behind.
 struct Cleanup(String);
 
