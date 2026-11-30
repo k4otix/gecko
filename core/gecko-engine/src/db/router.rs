@@ -17,6 +17,7 @@ use gecko_extension_api::SchemaMigration;
 
 use super::schema_apply;
 use super::surface::BeliefTierChange;
+use super::write_stamp::{WriteClock, WriteStamper};
 use typedb_driver::{
     Addresses, Credentials, DriverOptions, DriverTlsConfig, Transaction, TransactionType,
     TypeDBDriver, error::ConnectionError,
@@ -459,8 +460,15 @@ struct DriverSlot {
     epoch: u64,
 }
 
+/// The write gate and stamper of one database, held weakly so a lane no router or
+/// handle uses is pruned.
+struct WriteLane {
+    gate: Weak<Semaphore>,
+    stamper: Weak<WriteStamper>,
+}
+
 /// One TypeDB server connection that many [`TypeDbRouter`]s share, with one
-/// write gate per database.
+/// write gate and stamper per database.
 ///
 /// The driver is opened on the first request any of its routers makes and reused
 /// by every later one; concurrent first requests open it once. A failed connect is
@@ -480,7 +488,7 @@ pub struct SharedConnection {
     /// Held while a driver is opened, so concurrent first requests open one.
     connecting: tokio::sync::Mutex<()>,
     /// The write gate of each database a live router or handle holds.
-    write_gates: Mutex<HashMap<String, Weak<Semaphore>>>,
+    write_gates: Mutex<HashMap<String, WriteLane>>,
 }
 
 impl SharedConnection {
@@ -497,6 +505,7 @@ impl SharedConnection {
 
     /// A router onto `database` over this connection.
     pub fn router(self: &Arc<Self>, database: &str) -> TypeDbRouter {
+        let (write_gate, stamper) = self.write_lane(database);
         TypeDbRouter {
             config: DbConfig {
                 database: database.to_string(),
@@ -504,7 +513,8 @@ impl SharedConnection {
             },
             shared: Some(Arc::clone(self)),
             driver: None,
-            write_gate: self.write_gate(database),
+            write_gate,
+            stamper,
             connected: false,
         }
     }
@@ -583,17 +593,26 @@ impl SharedConnection {
         }
     }
 
-    /// `database`'s write gate: the one a live router or handle holds, else a new
-    /// one. Gates no one holds are pruned.
-    fn write_gate(&self, database: &str) -> Arc<Semaphore> {
-        let mut gates = self.write_gates.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(gate) = gates.get(database).and_then(Weak::upgrade) {
-            return gate;
+    /// `database`'s write gate and write stamper: the ones a live router or handle
+    /// holds, else new ones. A lane no one holds is pruned.
+    fn write_lane(&self, database: &str) -> (Arc<Semaphore>, Arc<WriteStamper>) {
+        let mut lanes = self.write_gates.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lane) = lanes.get(database)
+            && let (Some(gate), Some(stamper)) = (lane.gate.upgrade(), lane.stamper.upgrade())
+        {
+            return (gate, stamper);
         }
-        gates.retain(|_, gate| gate.strong_count() > 0);
+        lanes.retain(|_, lane| lane.gate.strong_count() > 0);
         let gate = Arc::new(Semaphore::new(1));
-        gates.insert(database.to_string(), Arc::downgrade(&gate));
-        gate
+        let stamper = Arc::new(WriteStamper::default());
+        lanes.insert(
+            database.to_string(),
+            WriteLane {
+                gate: Arc::downgrade(&gate),
+                stamper: Arc::downgrade(&stamper),
+            },
+        );
+        (gate, stamper)
     }
 
     fn lock_slot(&self) -> std::sync::MutexGuard<'_, DriverSlot> {
@@ -622,6 +641,8 @@ pub struct TypeDbRouter {
     /// The driver this router's requests use, taken on the first one.
     driver: Option<Arc<OwnedDriver>>,
     write_gate: Arc<Semaphore>,
+    /// Stamps the writes made under `write_gate`.
+    stamper: Arc<WriteStamper>,
     /// Whether a request of this router has obtained a driver.
     connected: bool,
 }
@@ -633,6 +654,7 @@ impl TypeDbRouter {
             shared: None,
             driver: None,
             write_gate: Arc::new(Semaphore::new(1)),
+            stamper: Arc::new(WriteStamper::default()),
             connected: false,
         }
     }
@@ -712,6 +734,7 @@ impl TypeDbRouter {
             lease,
             database: self.config.database.clone(),
             write_gate: self.write_gate.clone(),
+            stamper: self.stamper.clone(),
         })
     }
 
@@ -929,9 +952,25 @@ pub struct GraphHandle {
     lease: Lease,
     database: String,
     write_gate: Arc<Semaphore>,
+    stamper: Arc<WriteStamper>,
 }
 
 impl GraphHandle {
+    /// This handle over a fresh stamper reading `clock`, for tests. The write gate
+    /// stays shared.
+    pub fn with_clock(self, clock: Arc<dyn WriteClock>) -> Self {
+        Self {
+            stamper: Arc::new(WriteStamper::new(clock)),
+            ..self
+        }
+    }
+
+    /// The stamper of this database's writes. Read it only while holding a
+    /// [`WriteTransaction`], so stamps follow commit order.
+    pub fn stamper(&self) -> &WriteStamper {
+        &self.stamper
+    }
+
     /// [`TypeDbRouter::connection_failure`], for the driver errors of requests on
     /// a transaction this handle began.
     pub fn connection_failure(&self, e: &typedb_driver::Error) -> Option<DbError> {
@@ -1257,6 +1296,15 @@ mod tests {
         let gates = conn.write_gates.lock().unwrap();
         assert!(!gates.contains_key("a"), "the unheld gate of `a` is pruned");
         assert!(gates.contains_key("b") && gates.contains_key("c"));
+    }
+
+    /// Routers onto one database share its stamper; another database has its own.
+    #[test]
+    fn shared_routers_share_one_stamper_per_database() {
+        let conn = Arc::new(SharedConnection::new(unreachable_config()));
+        let (a1, a2, b) = (conn.router("a"), conn.router("a"), conn.router("b"));
+        assert!(Arc::ptr_eq(&a1.stamper, &a2.stamper));
+        assert!(!Arc::ptr_eq(&a1.stamper, &b.stamper));
     }
 
     /// Two routers from `new` each own their gate.

@@ -38,6 +38,10 @@ pub enum GraphValue {
     Long(i64),
     /// A boolean value.
     Boolean(bool),
+    /// A placeholder for the instant the store stamps the batch with. The store
+    /// resolves every occurrence in one write to one datetime under its writer gate;
+    /// a store with no stamper refuses it.
+    WriteStamp,
 }
 
 impl From<&str> for GraphValue {
@@ -231,7 +235,10 @@ pub trait GraphStore: GraphReader {
     /// is committed). Ops with empty `rows` are skipped. An op whose answer row
     /// count differs from its [`GraphWrite::expect_rows`] total is an error built by
     /// [`RowCountMismatch::into_error`].
-    async fn write(&self, ops: &[GraphWrite]) -> Result<(), EpistemicError>;
+    ///
+    /// Returns the instant every [`GraphValue::WriteStamp`] in the batch resolved
+    /// to, or `None` when the batch held none.
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError>;
 }
 
 #[cfg(test)]

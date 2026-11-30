@@ -372,7 +372,8 @@ impl EpistemicWriter for MemWriter {
                 "memory item visible to the caller",
                 &ids,
             )
-        })
+        })?;
+        Ok(())
     }
 
     async fn record_prediction(&self, _ctx: &RunContext, b: MemId, p: f64) -> Result<()> {
@@ -392,7 +393,8 @@ impl EpistemicWriter for MemWriter {
                     ))
                 }
                 _ => e,
-            })
+            })?;
+        Ok(())
     }
 
     async fn resolve_prediction(&self, ctx: &RunContext, b: MemId, outcome: Outcome) -> Result<()> {

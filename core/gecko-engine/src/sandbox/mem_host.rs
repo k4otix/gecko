@@ -752,6 +752,18 @@ mod tests {
         assert!(q.as_of.is_some(), "valid RFC3339 as_of must route as-of-T");
     }
 
+    #[test]
+    fn a_valid_from_with_an_offset_is_stored_as_the_same_utc_instant() {
+        let parsed = opt_rfc3339(
+            &json!({ "valid_from": "2026-03-08T02:30:00-05:00" }),
+            "valid_from",
+        )
+        .unwrap()
+        .expect("a bound");
+        let stored = crate::db::write_stamp::graph_datetime(parsed);
+        assert_eq!(stored.to_string(), "2026-03-08 07:30:00");
+    }
+
     // ── Writer bridge: id lists ─────────────────────────────────────────────
 
     #[test]

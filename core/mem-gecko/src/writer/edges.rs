@@ -162,6 +162,7 @@ fn shown(v: &GraphValue) -> String {
         GraphValue::Double(d) => d.to_string(),
         GraphValue::Long(i) => i.to_string(),
         GraphValue::Boolean(b) => b.to_string(),
+        GraphValue::WriteStamp => "the write stamp".to_string(),
     }
 }
 

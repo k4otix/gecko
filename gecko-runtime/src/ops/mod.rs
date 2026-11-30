@@ -428,8 +428,9 @@ mod tests {
         async fn write(
             &self,
             _ops: &[GraphWrite],
-        ) -> Result<(), gecko_extension_api::EpistemicError> {
-            Ok(())
+        ) -> Result<Option<gecko_extension_api::DateTime>, gecko_extension_api::EpistemicError>
+        {
+            Ok(None)
         }
     }
 

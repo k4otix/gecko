@@ -3587,3 +3587,85 @@ async fn rests_on_another_agents_episode_is_refused_like_a_missing_one() {
     assert!(all_rests_on(&fx).await.is_empty());
     fx.drop_db().await;
 }
+
+/// One `bundle` row whose `synced-at` is the write stamp.
+fn stamped_bundle(name: &str) -> gecko_extension_api::GraphWrite {
+    gecko_extension_api::GraphWrite::single(
+        "given $n: string, $t: datetime; insert $b isa bundle, has bundle-name == $n, has synced-at == $t;",
+        vec!["n".to_string(), "t".to_string()],
+        vec![
+            gecko_extension_api::GraphValue::from(name),
+            gecko_extension_api::GraphValue::WriteStamp,
+        ],
+    )
+}
+
+#[tokio::test]
+async fn stamps_strictly_increase_per_database_in_commit_order() {
+    use gecko_engine::db::write_stamp::StepClock;
+    use gecko_extension_api::GraphStore;
+
+    let fx = Fixture::new().await;
+    // A clock that runs backwards after its first reading.
+    let t = dt("2026-03-08T07:30:00Z");
+    let clock = Arc::new(StepClock::new(vec![
+        t + chrono::Duration::seconds(10),
+        t,
+        t + chrono::Duration::seconds(5),
+    ]));
+    let handle = fx
+        .shared
+        .lock()
+        .await
+        .graph_handle()
+        .await
+        .expect("graph handle")
+        .with_clock(clock);
+    let (a, b) = (
+        RouterGraphStore::from_handle(handle.clone()),
+        RouterGraphStore::from_handle(handle),
+    );
+
+    let mut returned = Vec::new();
+    for (store, name) in [(&a, "b0"), (&b, "b1"), (&a, "b2"), (&b, "b3")] {
+        let stamp = store
+            .write(&[stamped_bundle(name)])
+            .await
+            .expect("stamped write")
+            .expect("a stamp was used");
+        returned.push(stamp);
+    }
+    assert!(
+        returned.windows(2).all(|w| w[0] < w[1]),
+        "stamps follow commit order: {returned:?}"
+    );
+
+    let rows = fx
+        .raw_fetch(
+            "match $b isa bundle, has bundle-name $n, has synced-at $t; \
+             fetch { \"n\": $n, \"t\": $t };",
+        )
+        .await;
+    let mut stored: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["n"].as_str().unwrap().to_string(),
+                r["t"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    stored.sort();
+    assert_eq!(stored.len(), 4);
+    for (i, (name, text)) in stored.iter().enumerate() {
+        assert_eq!(name, &format!("b{i}"));
+        let parsed = chrono::NaiveDateTime::parse_from_str(
+            text.trim_end_matches('Z'),
+            "%Y-%m-%dT%H:%M:%S%.f",
+        )
+        .expect("a stored datetime")
+        .and_utc();
+        assert_eq!(parsed, returned[i], "the stored stamp is the returned one");
+    }
+    fx.drop_db().await;
+}

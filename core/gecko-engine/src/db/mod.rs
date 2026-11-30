@@ -6,6 +6,7 @@ pub mod required;
 pub mod router;
 pub mod schema_apply;
 pub mod surface;
+pub mod write_stamp;
 
 use gecko_extension_api::SchemaMigration;
 

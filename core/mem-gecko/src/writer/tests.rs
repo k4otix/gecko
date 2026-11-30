@@ -83,7 +83,7 @@ impl RecordingGraphStore {
 }
 #[async_trait]
 impl GraphStore for RecordingGraphStore {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<()> {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
         if self.fail_write {
             return Err(EpistemicError::Storage("db down".into()));
         }
@@ -97,7 +97,7 @@ impl GraphStore for RecordingGraphStore {
         }
         self.writes.lock().unwrap().extend_from_slice(ops);
         self.write_calls.lock().unwrap().push(ops.to_vec());
-        Ok(())
+        Ok(None)
     }
 }
 #[async_trait]
@@ -1244,7 +1244,7 @@ struct RacingGraph {
 }
 #[async_trait]
 impl GraphStore for RacingGraph {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<()> {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
         self.inner.write(ops).await
     }
 }

@@ -971,7 +971,7 @@ pub(crate) fn gated_candidate_read(cid: &ConceptId, actor: &ActorId, now: DateTi
 fn graph_value_type(v: &GraphValue) -> &'static str {
     match v {
         GraphValue::String(_) => "string",
-        GraphValue::Datetime(_) => "datetime",
+        GraphValue::Datetime(_) | GraphValue::WriteStamp => "datetime",
         GraphValue::Double(_) => "double",
         GraphValue::Long(_) => "integer",
         GraphValue::Boolean(_) => "boolean",
