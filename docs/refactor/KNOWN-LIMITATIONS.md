@@ -343,6 +343,9 @@ vector, so the old belief stays a stale extra, taking an over-fetch slot in each
 until the next reconciliation after `eff`
 (`a_future_effective_world_change_keeps_the_old_vector_until_reconcile`); a belief whose
 window ends is dropped at the next reconciliation (`reconcile_drops_a_belief_whose_window_ended`).
+A correction that inherits the old belief's rows indexes the new belief without reading
+them, so when every inherited row has already ended the new belief is a stale extra too,
+until the next reconciliation.
 Recall never returns a stale extra, because the authoritative `gate` filters it. In a
 long-lived host that reconciliation is the next startup or the next run after an index
 failure.
@@ -414,9 +417,12 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   `correction` says the old belief was never true: it leaves current knowledge and stays in
   `knownAt` reads (`a_correction_removes_the_old_belief_from_current_knowledge_only`). A
   world change outside every current row is refused and commits nothing
-  (`a_world_change_outside_the_old_window_is_refused_and_commits_nothing`). A world change
-  at the containing row's own start, including a same-run assert-then-supersede, is
-  applied as a correction and reported as `mode: "correction"`
+  (`a_world_change_outside_the_old_window_is_refused_and_commits_nothing`). That includes a
+  default world change from a long-running run whose `occurred_at` is before the old
+  belief's row starts, as when another run asserted it later: it is refused with "use mode
+  correction", and the caller passes `mode: "correction"` or an explicit `validFrom`. A
+  world change at the containing row's own start, including a same-run
+  assert-then-supersede, is applied as a correction and reported as `mode: "correction"`
   (`a_same_instant_world_change_is_applied_as_a_correction`,
   `supersede_reports_correction_for_a_same_instant_world_change`). An empty or inverted
   draft window, and a `validTo` alone at or before the default start, are refused
@@ -468,7 +474,7 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   `a_second_supersession_of_one_belief_is_refused_at_commit` (and
   `a_belief_with_two_retractions_is_refused_at_commit` for retract).
 - **`belief-state` is a label, not read.** No read function consults it, so a belief
-  raw-written as `retracted` or `superseded` with no interval rows is in no read. The
+  raw-written as `retracted` or `superseded` with only closed rows (L5) is in no read. The
   writer keeps the label in step with the intervals
   (`belief_state_tracks_intervals`).
 - **A contradiction made before the upgrade has no `created-at`.** `contest` always

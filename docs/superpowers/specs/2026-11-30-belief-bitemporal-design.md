@@ -1228,7 +1228,6 @@ Its legacy-database reasoning is replaced by §7.2's L3 mapping.
   - future-effective beliefs and `gate`;
   - the write clock and the clock-skew refusal (D-BT9);
   - `knownAt = occurred_at` doesn't see the run's own writes;
-  - same-run assert-then-supersede is refused;
   - a future-effective world change blocks `retract`/`supersede` of B1 (use the head).
 - **"One retraction per belief"** becomes "One ending per belief": supersede is guarded by
   `@card(0..1)`; the race with retract is per P4.

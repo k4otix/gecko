@@ -66,8 +66,9 @@ impl MemWriter {
     /// Enumerates the graph's current-state embeddables — beliefs with a currently
     /// believed interval that has not ended now, and episodes other than
     /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
-    /// concept-id, a belief with several such intervals keeping the earliest start. The graph is the source of truth; the index is reconstructible
-    /// from this (invariant 8).
+    /// concept-id, a belief with several such intervals keeping the earliest start.
+    /// The graph is the source of truth; the index is reconstructible from this
+    /// (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
         let (q, v, r) = tql::enumerate_beliefs_read(chrono::Utc::now());

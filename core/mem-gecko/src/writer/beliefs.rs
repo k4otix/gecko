@@ -121,10 +121,17 @@ pub(crate) fn validate_window(vf: DateTime, vt: Option<DateTime>) -> Result<()> 
     }
 }
 
-/// The instant a batch was committed at: the stamp the store used, or, for a store
-/// that stamps nothing, the wall clock.
+/// The instant a stamped batch was committed at: the stamp the store used. A store
+/// that returns no stamp for it stamps nothing, so this warns and falls back to the
+/// wall clock, which only the best-effort index hooks read.
 pub(super) fn committed_at(stamp: Option<DateTime>) -> DateTime {
-    stamp.unwrap_or_else(chrono::Utc::now)
+    stamp.unwrap_or_else(|| {
+        tracing::warn!(
+            "the graph store returned no write stamp for a stamped batch; \
+             the index hooks use the wall clock"
+        );
+        chrono::Utc::now()
+    })
 }
 
 /// Rewrites a row-count mismatch on a retrieval-provenance op of belief `id` into an
