@@ -17,7 +17,7 @@ use gecko_extension_api::{MigrationPhase, SchemaMigration};
 
 use super::schema_apply;
 use super::surface::BeliefTierChange;
-use super::write_stamp::{WriteClock, WriteStamper};
+use super::write_stamp::{SystemClock, WriteClock, WriteStamper};
 use typedb_driver::{
     Addresses, Credentials, DriverOptions, DriverTlsConfig, Transaction, TransactionType,
     TypeDBDriver, error::ConnectionError,
@@ -460,11 +460,12 @@ struct DriverSlot {
     epoch: u64,
 }
 
-/// The write gate and stamper of one database, held weakly so a lane no router or
-/// handle uses is pruned.
+/// The write gate and stamper of one database. The gate is held weakly and
+/// replaced once no router or handle holds it; the stamper is held for the
+/// connection's life, so a later router's writes continue from the last stamp.
 struct WriteLane {
     gate: Weak<Semaphore>,
-    stamper: Weak<WriteStamper>,
+    stamper: Arc<WriteStamper>,
 }
 
 /// One TypeDB server connection that many [`TypeDbRouter`]s share, with one
@@ -480,15 +481,18 @@ struct WriteLane {
 ///
 /// Routers onto one database share one single-permit write gate, so
 /// [`GraphHandle::begin_write`] serializes that database's writers across every
-/// operation on the connection.
+/// operation on the connection, and one write stamper that outlives them, so the
+/// database's stamps strictly increase for the connection's life.
 pub struct SharedConnection {
     /// The server to reach; each router names its own database.
     config: DbConfig,
     slot: Mutex<DriverSlot>,
     /// Held while a driver is opened, so concurrent first requests open one.
     connecting: tokio::sync::Mutex<()>,
-    /// The write gate of each database a live router or handle holds.
-    write_gates: Mutex<HashMap<String, WriteLane>>,
+    /// The write gate and stamper of each database a router was taken onto.
+    lanes: Mutex<HashMap<String, WriteLane>>,
+    /// The clock each database's stamper reads.
+    clock: Arc<dyn WriteClock>,
 }
 
 impl SharedConnection {
@@ -499,8 +503,15 @@ impl SharedConnection {
             config,
             slot: Mutex::new(DriverSlot::default()),
             connecting: tokio::sync::Mutex::new(()),
-            write_gates: Mutex::new(HashMap::new()),
+            lanes: Mutex::new(HashMap::new()),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// This connection with every database's stamper reading `clock`, for tests.
+    /// Call it before taking any router.
+    pub fn with_clock(self, clock: Arc<dyn WriteClock>) -> Self {
+        Self { clock, ..self }
     }
 
     /// A router onto `database` over this connection.
@@ -593,26 +604,23 @@ impl SharedConnection {
         }
     }
 
-    /// `database`'s write gate and write stamper: the ones a live router or handle
-    /// holds, else new ones. A lane no one holds is pruned.
+    /// `database`'s write gate and write stamper. The gate is the one a live router
+    /// or handle holds, else a new one; the stamper is the database's one for the
+    /// connection's life, created on first use.
     fn write_lane(&self, database: &str) -> (Arc<Semaphore>, Arc<WriteStamper>) {
-        let mut lanes = self.write_gates.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(lane) = lanes.get(database)
-            && let (Some(gate), Some(stamper)) = (lane.gate.upgrade(), lane.stamper.upgrade())
-        {
-            return (gate, stamper);
-        }
-        lanes.retain(|_, lane| lane.gate.strong_count() > 0 && lane.stamper.strong_count() > 0);
-        let gate = Arc::new(Semaphore::new(1));
-        let stamper = Arc::new(WriteStamper::default());
-        lanes.insert(
-            database.to_string(),
-            WriteLane {
-                gate: Arc::downgrade(&gate),
-                stamper: Arc::downgrade(&stamper),
-            },
-        );
-        (gate, stamper)
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let lane = lanes
+            .entry(database.to_string())
+            .or_insert_with(|| WriteLane {
+                gate: Weak::new(),
+                stamper: Arc::new(WriteStamper::new(Arc::clone(&self.clock))),
+            });
+        let gate = lane.gate.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(Semaphore::new(1));
+            lane.gate = Arc::downgrade(&gate);
+            gate
+        });
+        (gate, Arc::clone(&lane.stamper))
     }
 
     fn lock_slot(&self) -> std::sync::MutexGuard<'_, DriverSlot> {
@@ -965,8 +973,11 @@ pub struct GraphHandle {
 }
 
 impl GraphHandle {
-    /// This handle over a fresh stamper reading `clock`, for tests. The write gate
-    /// stays shared; clones of the original handle keep the original stamper.
+    /// This handle over a stamper of its own reading `clock`, for tests. That
+    /// stamper starts with no previous stamp, so its first write is stamped exactly
+    /// the clock's reading, and it does not continue or advance the database's
+    /// stamper. The write gate stays shared; clones of the original handle keep the
+    /// original stamper.
     pub fn with_clock(self, clock: Arc<dyn WriteClock>) -> Self {
         Self {
             stamper: Arc::new(WriteStamper::new(clock)),
@@ -1290,7 +1301,7 @@ mod tests {
     }
 
     /// Routers onto one database share its write gate; another database has its
-    /// own, and a gate no router holds is pruned.
+    /// own, and a gate no router holds is replaced.
     #[test]
     fn shared_routers_share_one_write_gate_per_database() {
         let conn = Arc::new(SharedConnection::new(unreachable_config()));
@@ -1300,20 +1311,40 @@ mod tests {
         assert_eq!(a1.database(), "a");
         assert_eq!(b.database(), "b");
 
+        let dropped = Arc::downgrade(&a1.write_gate);
         drop((a1, a2));
-        let _c = conn.router("c");
-        let gates = conn.write_gates.lock().unwrap();
-        assert!(!gates.contains_key("a"), "the unheld gate of `a` is pruned");
-        assert!(gates.contains_key("b") && gates.contains_key("c"));
+        assert!(dropped.upgrade().is_none(), "an unheld gate is released");
+        let a3 = conn.router("a");
+        assert_eq!(a3.write_gate.available_permits(), 1);
     }
 
-    /// Routers onto one database share its stamper; another database has its own.
+    /// Routers onto one database share its stamper, which outlives every router
+    /// onto it; another database has its own.
     #[test]
-    fn shared_routers_share_one_stamper_per_database() {
+    fn shared_routers_share_one_stamper_per_database_that_outlives_them() {
         let conn = Arc::new(SharedConnection::new(unreachable_config()));
         let (a1, a2, b) = (conn.router("a"), conn.router("a"), conn.router("b"));
         assert!(Arc::ptr_eq(&a1.stamper, &a2.stamper));
         assert!(!Arc::ptr_eq(&a1.stamper, &b.stamper));
+
+        let held = Arc::clone(&a1.stamper);
+        drop((a1, a2));
+        assert!(Arc::ptr_eq(&conn.router("a").stamper, &held));
+    }
+
+    /// A stamp taken through a later router continues from the last stamp of an
+    /// earlier, dropped one, even when the clock went backwards.
+    #[test]
+    fn a_later_routers_stamp_continues_after_a_dropped_routers() {
+        let t = chrono::Utc::now();
+        let clock = Arc::new(super::super::write_stamp::StepClock::new(vec![
+            t + chrono::Duration::seconds(10),
+            t,
+        ]));
+        let conn = Arc::new(SharedConnection::new(unreachable_config()).with_clock(clock));
+        let first = conn.router("a").stamper.stamp();
+        let second = conn.router("a").stamper.stamp();
+        assert!(second > first, "{first} then {second}");
     }
 
     /// Two routers from `new` each own their gate.

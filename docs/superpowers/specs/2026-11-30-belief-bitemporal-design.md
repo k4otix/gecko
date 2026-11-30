@@ -840,13 +840,13 @@ guest-surface tests.
   - `RouterGraphStore::write` resolves every placeholder in the batch to **one** stamp,
     *after* `handle.begin_write()` has acquired the writer gate (`graph_store.rs:209-218`).
     So the stamps follow commit order.
-  - The stamp comes from a `WriteStamper` that sits next to the gate in the per-database
-    `GraphHandle`. The handle is shared by every run on that database in the process. A
-    `MemWriter` built per run (`build_epistemic_writer`, `gecko-runtime/src/ops/mod.rs:162`)
-    therefore can't reset it.
-  - Task 5 confirms the handle really is shared across runs. If it isn't, the stamper
-    moves into `RuntimeInner.resources` keyed by database, like the index drift flag, and
-    is handed to the store.
+  - The stamp comes from a `WriteStamper` that sits next to the gate in the database's
+    lane of the runtime's `SharedConnection`. Every router and `GraphHandle` onto that
+    database shares it. The connection holds it strongly for its life, while the gate is
+    held weakly and replaced once no router or handle holds it. A `MemWriter` built per
+    run (`build_epistemic_writer`, `gecko-runtime/src/ops/mod.rs:162`) therefore can't
+    reset it, and a run that starts after every earlier run has ended continues from the
+    last stamp.
 - **Stamps strictly increase per database:** `stamp = max(clock.now(), last + 1µs)`.
   - Two batches therefore never share a stamp, so an assert followed by a retract in the
     same process always leaves a non-empty system window and an audit trail.
@@ -858,8 +858,9 @@ guest-surface tests.
   nothing, rather than writing an inverted window. `==` is allowed.
 - **What the clock is:**
   - the default `SystemClock` is `Utc::now()`;
-  - tests inject a `FixedClock` or `StepClock` through `GraphHandle::with_clock` (or the
-    resources seam), so stamps are deterministic. A `FixedClock` yields `t, t+1µs,
+  - tests inject a `FixedClock` or `StepClock` through `SharedConnection::with_clock`
+    (every database's stamper reads it) or `GraphHandle::with_clock` (a stamper of the
+    handle's own, starting with no previous stamp), so stamps are deterministic. A `FixedClock` yields `t, t+1µs,
     t+2µs, …`.
   - Two handles or processes with their own clocks reproduce cross-process skew in tests.
   - A poisoned `last` lock recovers with `.unwrap_or_else(|e| e.into_inner())`, per

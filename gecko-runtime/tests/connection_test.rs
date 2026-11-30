@@ -1,13 +1,17 @@
 //! The runtime's shared TypeDB connection against live TypeDB (`localhost:1729`):
 //! one driver serves every operation and outlives each router, losing the server
 //! discards it so the next request reconnects, and a dropped database's index
-//! handle is evicted when the delete reached the server. Each test uses throwaway
+//! handle is evicted when the delete reached the server, and a database's write
+//! stamps keep increasing across routers that never overlap. Each test uses throwaway
 //! databases; the real `gecko` database is never reached.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
+use gecko_engine::db::write_stamp::StepClock;
+use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore};
+use gecko_extension_api::{GraphStore, GraphValue, GraphWrite};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
 use tokio::net::{TcpListener, TcpStream};
@@ -183,6 +187,52 @@ async fn losing_the_server_mid_transaction_discards_the_driver() {
         "{err:?} classified as {failure:?}"
     );
     assert!(!conn.is_connected(), "the lost driver is discarded");
+}
+
+/// One `bundle` row whose `synced-at` is the write stamp.
+fn stamped_bundle(name: &str) -> GraphWrite {
+    GraphWrite::single(
+        "given $n: string, $t: datetime; insert $b isa bundle, has bundle-name == $n, has synced-at == $t;",
+        vec!["n".to_string(), "t".to_string()],
+        vec![GraphValue::from(name), GraphValue::WriteStamp],
+    )
+}
+
+/// A database's stamper outlives every router and handle onto it: a write made
+/// after all of them are dropped is stamped after the one before, even when the
+/// clock went backwards in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn stamps_keep_increasing_after_every_router_onto_the_database_is_dropped() {
+    let t = chrono::DateTime::parse_from_rfc3339("2026-03-08T07:30:00Z")
+        .unwrap()
+        .to_utc();
+    let clock = Arc::new(StepClock::new(vec![t + chrono::Duration::seconds(10), t]));
+    let conn = Arc::new(SharedConnection::new(server(LIVE)).with_clock(clock));
+    let db = unique("gecko_conn_stamps");
+    let _cleanup = Cleanup(db.clone());
+    {
+        let mut router = conn.router(&db);
+        router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    }
+
+    let mut stamps = Vec::new();
+    for name in ["first", "second"] {
+        let mut router = conn.router(&db);
+        let handle = router.graph_handle().await.expect("graph handle");
+        let store = RouterGraphStore::from_handle(handle);
+        drop(router);
+        let stamp = store
+            .write(&[stamped_bundle(name)])
+            .await
+            .expect("stamped write")
+            .expect("a stamp was used");
+        stamps.push(stamp);
+        drop(store);
+    }
+    assert!(
+        stamps[1] > stamps[0],
+        "the second write is stamped after the first: {stamps:?}"
+    );
 }
 
 /// Deletes the database `0` when dropped, so a failing test leaves none behind.
