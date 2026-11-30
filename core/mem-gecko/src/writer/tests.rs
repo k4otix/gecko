@@ -1665,9 +1665,12 @@ async fn a_dropped_write_still_raises_drift_when_its_update_fails() {
         _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
         _ = tokio::time::sleep(ms(50)) => {}
     }
+    // The caller's guard flags the index at once; a reconciliation starting now
+    // takes the flag while the update is still on its way.
+    assert!(drift.take(), "the abandoned caller raised no drift");
     assert!(
         eventually(|| drift.is_raised()).await,
-        "no drift was raised"
+        "the failed update raised no drift"
     );
 }
 
@@ -1686,10 +1689,15 @@ async fn a_dropped_write_is_still_indexed() {
         _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
         _ = tokio::time::sleep(ms(50)) => {}
     }
+    // The caller's guard flags the index at once; a reconciliation starting now
+    // takes the flag while the update is still on its way.
+    assert!(drift.take(), "the abandoned caller raised no drift");
     assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    // Another run may change this id while the abandoned update is still on its
-    // way, so the index is flagged for the next reconciliation.
-    assert!(drift.is_raised(), "an abandoned update raised no drift");
+    // The update landed after that reconciliation, so it flags the index again.
+    assert!(
+        eventually(|| drift.is_raised()).await,
+        "the late update raised no drift"
+    );
 }
 
 #[tokio::test]
@@ -1708,11 +1716,13 @@ async fn a_dropped_supersede_still_indexes_the_new_belief() {
         }
         _ = tokio::time::sleep(ms(50)) => {}
     }
+    assert!(drift.take(), "the abandoned caller raised no drift");
     assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-    // Another run may change this id while the abandoned update is still on its
-    // way, so the index is flagged for the next reconciliation.
-    assert!(drift.is_raised(), "an abandoned update raised no drift");
+    assert!(
+        eventually(|| drift.is_raised()).await,
+        "the late update raised no drift"
+    );
 }
 
 #[tokio::test]
@@ -1741,9 +1751,12 @@ async fn a_hook_that_panics_after_its_caller_left_raises_drift() {
         _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
         _ = tokio::time::sleep(ms(50)) => {}
     }
+    // The caller's guard flags the index at once; a reconciliation starting now
+    // takes the flag while the update is still on its way.
+    assert!(drift.take(), "the abandoned caller raised no drift");
     assert!(
         eventually(|| drift.is_raised()).await,
-        "no drift was raised"
+        "the panicking update raised no drift"
     );
 }
 

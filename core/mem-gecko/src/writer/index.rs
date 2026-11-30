@@ -267,16 +267,25 @@ impl MemWriter {
     /// Runs one index hook on the blocking pool. The task is spawned before the first
     /// await, so it starts in the poll that reached the hook and runs to completion
     /// even if the caller is dropped; `work` reports its own failures to the drift
-    /// flag. A guard raises the flag if the task panics or never runs, and another
-    /// raises it if the caller is dropped before the task finishes: a later write
-    /// to the same id may then land before this one, so the next reconciliation
-    /// must check.
+    /// flag, and a guard raises it if the task panics or never runs.
+    ///
+    /// A caller dropped before the task finishes raises the flag at once, and the
+    /// task raises it again once its write has landed: a reconciliation that took
+    /// the first flag may have run before that late write, and a later write to the
+    /// same id may have landed before it, so the next reconciliation must check.
     async fn spawn_hook(&self, id: String, work: impl FnOnce(&IndexDrift) + Send + 'static) {
         let drift = Arc::clone(&self.index_drift);
+        let abandoned = Arc::new(AtomicBool::new(false));
         let task_guard = RaiseOnDrop::new(Arc::clone(&drift));
-        let caller_guard = RaiseOnDrop::new(Arc::clone(&drift));
+        let caller_guard = AbandonGuard {
+            abandoned: Some(Arc::clone(&abandoned)),
+            drift: Arc::clone(&drift),
+        };
         let task = tokio::task::spawn_blocking(move || {
             work(&drift);
+            if abandoned.load(Ordering::Acquire) {
+                drift.raise();
+            }
             task_guard.disarm();
         });
         let joined = task.await;
@@ -302,8 +311,7 @@ impl MemWriter {
 }
 
 /// Raises its drift flag when dropped, unless disarmed: an index hook that panics,
-/// whose task never runs, or whose caller leaves before it finishes still flags the
-/// index.
+/// or whose task never runs, still flags the index.
 struct RaiseOnDrop(Option<Arc<IndexDrift>>);
 
 impl RaiseOnDrop {
@@ -320,6 +328,28 @@ impl Drop for RaiseOnDrop {
     fn drop(&mut self) {
         if let Some(drift) = &self.0 {
             drift.raise();
+        }
+    }
+}
+
+/// Marks an index hook's caller as gone, and raises its drift flag, when dropped
+/// before the hook's task finished.
+struct AbandonGuard {
+    abandoned: Option<Arc<AtomicBool>>,
+    drift: Arc<IndexDrift>,
+}
+
+impl AbandonGuard {
+    fn disarm(mut self) {
+        self.abandoned = None;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if let Some(abandoned) = &self.abandoned {
+            abandoned.store(true, Ordering::Release);
+            self.drift.raise();
         }
     }
 }
