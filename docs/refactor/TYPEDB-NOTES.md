@@ -84,8 +84,9 @@ owed-work ledger on 2026-11-24.
   Observed on 3.15.0, 2026-11-30.
 - **In an `insert`, a matched attribute instance attaches as `has $vf`, not `has valid-from
   $vf`.** The typed form is refused with `[WCP1]` ("Illegal 'isa' provided for variable 'vf'
-  that is input from a previous stage"); `insert … has $vf` and `insert $v has $vt` commit.
-  Observed on 3.15.0, 2026-11-30.
+  that is input from a previous stage"); `insert … has $vf` and `insert $v has $vt` commit,
+  including after `update` in the `match … update … insert` pipeline. Observed on 3.15.0,
+  2026-11-30.
 - **A matched attribute instance of one type cannot be written as another type.**
   `insert … has recorded-from $vf` with `$vf` a `valid-from` instance is refused with `[INF11]`
   (no compatible types). Observed on 3.15.0, 2026-11-30.
@@ -95,8 +96,6 @@ owed-work ledger on 2026-11-24.
   still sees `$o`, `$vf`, `$eff` and `$now` and writes the new row (`has $vf`, `has valid-to ==
   $eff`, `has recorded-from == $now`, no `recorded-to`). Both rows own the one `valid-from`
   attribute instance. Observed on 3.15.0, 2026-11-30.
-- **The matched-instance form in an `insert` is `has $vf`.** The spec's `has valid-from $vf`
-  is refused with `[WCP1]` in the truncate pipeline too. Observed on 3.15.0, 2026-11-30.
 - **A `-> datetime` function returning `first $start` after `let $start = $vf;` is sortable.**
   `let $vf in held-since($b, $t); sort $vf desc;` orders two beliefs by interval start, and
   `asc` reverses it. Observed on 3.15.0, 2026-11-30.
@@ -114,10 +113,9 @@ owed-work ledger on 2026-11-24.
   on one belief (`@card(1)`), and (c) two `supersession` inserts on one belief with
   `belief plays supersession:superseded @card(0..1)` defined. The first commit succeeds. With
   the card absent, (c) lets both commit, so the card is what takes the lock. Updates on two
-  different beliefs both commit. This contradicts KNOWN-LIMITATIONS' "can still both commit"
-  for a supersede racing a supersede or a retract once those writes touch checked cardinalities
-  (`belief-state`, `recorded-to`), and confirms it only for a supersede/supersede pair with no
-  card. Observed on 3.15.0, 2026-11-30.
+  different beliefs both commit. So a supersede racing a supersede or a retract commits
+  exactly one, as KNOWN-LIMITATIONS' "Bitemporal recall" records. Observed on 3.15.0,
+  2026-11-30.
 - **A `{ belief }` function return is a set.** A belief with two overlapping currently
   believed `belief-validity` rows is returned once by `believed-at`, whether its body calls
   `holds-at` (a `check`) or inlines the window. Observed on 3.15.0, 2026-11-30.

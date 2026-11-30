@@ -76,7 +76,7 @@ proven through the real sandbox against live TypeDB.
 - **The schema enforces required roles, ownership and recall fields.** Every relation
   role the design lists is required (the bare roles of `pivot` and
   `prediction-resolution` stay optional), a memory item needs one ownership and a
-  source-link, a belief needs `valid-from`, `salience`, `base-activation` and
+  source-link, a belief needs a `belief-validity` row, `salience`, `base-activation` and
   `last-access`, and confidence, predicted probability and similarity scores are ranged.
   `schema-init` (and `sync` / `sync-sensors`, which apply the schema first) deletes each
   one-player row of a relation that gained a required role and clamps stored similarity
@@ -94,6 +94,33 @@ proven through the real sandbox against live TypeDB.
   `rests-on` written before the edge was stamped: it has no declarer, run or
   `created-at`, no migration invents them, and the shipped mem schema refuses it
   (`an_unstamped_rests_on_fails_the_upgrade`).
+- **A database from before `belief-validity` is backfilled by `schema-init`.** The
+  upgrade writes interval rows for each legacy belief and then removes `belief`'s own
+  `valid-from`/`valid-to`. Legacy beliefs map by class, from their state and ending edges
+  (`previous_release_upgrades_to_the_shipped_schema` and
+  `tightened_schema_applies_to_a_populated_database` check each class's rows):
+  - L1 asserted and open, and a raw `"contested"` belief (mapped as asserted): world
+    `[vf, ∞)`, recorded `[vf, ∞)`.
+  - L2 asserted and closed: world `[vf, vt)`, recorded `[vf, ∞)`.
+  - L3 superseded, at its supersession's `created-at` `ca`: world `[vf, ∞)` recorded
+    `[vf, ca)`, plus world `[vf, ca)` recorded `[ca, ∞)`, so legacy `asOf` answers hold.
+  - L4 retracted: world `[vf, ∞)`, recorded `[vf, ca)`.
+  - L5 labelled superseded or retracted with no ending edge (a raw write): world `[vf, ∞)`,
+    recorded `[vf, vf)`, an empty system window.
+
+  For L1-L4, `believed-as-of(t, t)` after the upgrade returns what the legacy `believed-at(t)`
+  returned before it. **L5 is no longer returned:** the legacy read returned it for every
+  `t >= vf`, and nothing records when it ended. **L4 under the new `asOf`:** `believed-at(t)`
+  no longer returns a retracted belief for times before its retraction, where the legacy
+  read did; `believed-as-of(t, t)` still does.
+  The upgrade is idempotent (`the_bitemporal_upgrade_is_idempotent`).
+- **The upgrade fails on a forked lineage and on a belief with no `valid-from`.** A belief
+  with two supersessions fails the upgrade naming the type
+  (`a_forked_supersession_lineage_fails_the_upgrade_naming_the_type`), and a pre-tightening
+  belief without `valid-from` fails it naming `belief-validity`
+  (`a_pre_tightening_belief_without_valid_from_fails_the_upgrade_naming_belief_validity`).
+  Both need a manual cleanup, then a re-run of `schema-init`. A legacy contradiction keeps
+  no `created-at`.
 - **A database that predates the populations cut takes the shipped schema and keeps
   inert leftovers.** The shipped schema applies over each earlier vintage and the
   population types and functions it declared stay stored and unused. A database from
@@ -309,6 +336,17 @@ next run, recall misses the affected beliefs. A write another process makes to t
 same database is not seen at all by an open index; it is picked up when the index is
 next opened, after `GeckoRuntime::evict_index` or in a new runtime.
 
+A belief is indexed while it has a currently believed row that has not ended
+(`index_membership_follows_current_intervals_not_state`). Time passing only removes
+members. A world change effective in the future indexes the new belief and keeps the old
+vector, so the old belief stays a stale extra, taking an over-fetch slot in each recall,
+until the next reconciliation after `eff`
+(`a_future_effective_world_change_keeps_the_old_vector_until_reconcile`); a belief whose
+window ends is dropped at the next reconciliation (`reconcile_drops_a_belief_whose_window_ended`).
+Recall never returns a stale extra, because the authoritative `gate` filters it. In a
+long-lived host that reconciliation is the next startup or the next run after an index
+failure.
+
 ## A long-lived host's async workers
 
 A process that keeps a `GeckoRuntime` across runs shares one Tokio runtime between
@@ -339,47 +377,109 @@ way. `drop_database` waits for it on the blocking pool; if it cannot, it warns a
 and when the delete succeeded the index file is kept and the outcome carries the
 warning.
 
-## As-of recall, supersede and retract
+## Bitemporal recall
 
-As-of recall returns only beliefs visible to the caller (an actor with no agent node gets an
-empty result).
+Recall returns only beliefs visible to the caller (an actor with no agent node gets an
+empty result). A belief's validity is a set of `belief-validity` rows on two axes: world
+time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A committed
+`valid-from`/`valid-to` is never rewritten; an ending only closes `recorded-to`
+(`a_world_change_never_rewrites_a_committed_valid_to`).
 
-- **Supersessions.** As-of recall at T returns the beliefs that held at T: those whose
-  half-open validity window `[valid-from, valid-to)` contains T and that no supersession at
-  or before T replaced. A supersede closes the old belief's `valid-to` at the instant the
-  successor's `valid-from` opens, so a read before it sees the old belief and a read from it
-  on sees only the successor (`believed_at_reads_across_a_supersede`).
-- **Older databases.** A database written before supersede closed `valid-to` answers the
-  same way, through its supersession edges
-  (`a_legacy_superseded_belief_without_valid_to_ends_at_its_supersession`). The new
-  `believed-at` reaches a database when `gecko schema-init` or `sync` next applies the
-  schema.
-- **Empty and inverted windows.** A belief asserted and superseded at one `occurred_at`
-  (within one run) gets the empty window `[t, t)`, and a supersede dated before the old
-  belief's `valid-from` gives it an inverted one. Either way no as-of read ever returns it;
-  its successor holds from the supersede on
-  (`a_same_instant_supersede_leaves_the_old_belief_an_empty_window`,
-  `a_backdated_supersede_is_returned_by_no_as_of_read`).
-- **Retractions.** A retract closes the belief's `valid-to` at the run's `occurred_at`, by
-  the same rule as supersede: it never extends an earlier end and shortens a later one. As-of
-  recall returns the belief before the retraction and not from it on
-  (`as_of_recall_ends_a_retracted_belief_at_its_retraction`). A belief asserted and retracted
-  in one run gets the empty window `[t, t)` (`a_same_instant_retract_leaves_an_empty_window`).
-  `occurred_at` is fixed when a run starts, so a long run that retracts a belief asserted
-  by a run that started after it records a `valid-to` before that belief's `valid-from`. The
-  inverted window matches no as-of read, as for a backdated supersede.
-- **One retraction per belief.** `belief plays retraction:retracted @card(0..1)`, so a
-  second retraction of one belief, from two processes racing past the state check, is
-  refused at commit (`a_belief_with_two_retractions_is_refused_at_commit`). Supersede has no
-  such guard: two processes racing a supersede, or a supersede and a retract, can still both
-  commit.
-- **`belief-state` is not read.** `supersede` and `retract` both close `valid-to`, so only a
-  belief raw-written as `retracted` or `superseded` with no `valid-to` (and, for a
-  supersede, no supersession edge) stays in as-of reads.
+- **Four questions, four reads.**
+
+  | # | Question | Read |
+  |---|---|---|
+  | Q1 | What do we now believe held at world time T? | `believed-at(T)` (`mem.recall` `asOf`) |
+  | Q2 | What did we believe at system time S about world time T? | `believed-as-of(T, S)` (`asOf` with `knownAt`) |
+  | Q3 | What did we believe at T about T? | `believed-as-of(T, T)` (`knownAt` alone) |
+  | Q4 | What has our knowledge about T changed since S? | `knowledge-diff(T, S)` |
+
+  They are pinned by `payroll_q1_believed_at_reads_current_knowledge`,
+  `payroll_q2_believed_as_of_reads_a_past_recording`, `payroll_q3_as_known_then_audit`
+  and `payroll_q4_knowledge_diff_reports_dropped_and_added`. `believed-at` and
+  `believed-as-of` inline the window rather than call `holds-at`/`held-as-of` (a check
+  call in a scan costs more, see TYPEDB-NOTES); they agree with them
+  (`believed_at_agrees_with_holds_at`, `believed_as_of_agrees_with_held_as_of`).
+  `knowledge-diff` is scoped to the caller's visibility
+  (`knowledge_diff_is_scoped_to_the_callers_visibility`). A read at a time before any
+  record is empty, not an error (`an_as_of_read_before_any_record_is_empty_not_an_error`).
+- **`asOf` changed for retracted beliefs.** `asOf` is current knowledge about world time,
+  so a retracted belief is no longer returned for times before its retraction; it used to
+  be. `knownAt` still returns it, as recorded
+  (`a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of`).
+- **World change versus correction.** `supersede` defaults to `world-change`: the old
+  belief held until the effective time `eff`, and its row is truncated there while its
+  recorded history is kept (`a_late_world_change_keeps_the_as_of_record`,
+  `a_world_change_on_a_multi_interval_belief_truncates_only_the_containing_row`). A
+  `correction` says the old belief was never true: it leaves current knowledge and stays in
+  `knownAt` reads (`a_correction_removes_the_old_belief_from_current_knowledge_only`). A
+  world change outside every current row is refused and commits nothing
+  (`a_world_change_outside_the_old_window_is_refused_and_commits_nothing`). A world change
+  at the containing row's own start, including a same-run assert-then-supersede, is
+  applied as a correction and reported as `mode: "correction"`
+  (`a_same_instant_world_change_is_applied_as_a_correction`,
+  `supersede_reports_correction_for_a_same_instant_world_change`). An empty or inverted
+  draft window, and a `validTo` alone at or before the default start, are refused
+  (`an_inverted_or_empty_draft_window_is_refused`,
+  `a_valid_to_at_or_before_the_default_start_is_refused`).
+- **Future-effective beliefs and `gate`.** `gate` reads intervals, never `belief-state`. A
+  belief whose window starts later is not returned until it holds
+  (`a_future_effective_belief_is_excluded_from_gate_until_it_holds`), a world change
+  effective later keeps the old belief gated in until `eff`
+  (`a_future_effective_world_change_keeps_the_old_belief_gated_in_until_eff`), and a
+  belief leaves `gate` at its `valid-to` (`an_expiring_belief_leaves_gate_at_its_valid_to`).
+  A run whose `occurred_at` is before `eff` therefore still recalls, and may derive from,
+  the old belief.
+- **A future-effective world change blocks `retract` and `supersede` of the old belief.**
+  The old belief is already superseded, so the write is refused and names the lineage's
+  head; act on the head
+  (`a_future_effective_world_change_refuses_retract_of_the_old_belief`).
+- **The write clock.** Every recorded time and every `created-at` on `supersession`,
+  `retraction`, `contradiction` and `rests-on` is one stamp per batch from the host's
+  per-database clock, taken under the writer gate: `max(clock.now(), last + 1µs)`, so
+  stamps strictly increase in commit order
+  (`stamps_strictly_increase_per_database_in_commit_order`,
+  `edges_and_intervals_share_the_write_stamp`). A guest cannot supply them
+  (`a_guest_recorded_from_or_recorded_to_is_refused_naming_the_field`).
+  - **The last stamp is in memory only.** Monotonicity holds per process per database. After
+    a restart, or across two processes on one database, a wall clock that went backwards can
+    produce a stamp earlier than a stored one. The skew guard on `supersede` and `retract`
+    then refuses the write and commits nothing, rather than writing an inverted window
+    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
+    process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
+  - **A refusal for both skew and the world-change window reports the window.** The reason
+    is inferred in the order not visible, then window, then skew, so a write that fails both
+    guards is worded as a window refusal. The wording never reveals a belief the caller
+    cannot see (`the_skew_refusal_does_not_reveal_an_invisible_belief`).
+- **`knownAt = occurred_at` does not see the run's own writes.** A run's writes are stamped
+  after `occurred_at`, so a recall in the same run with `knownAt` equal to it misses them
+  (`known_at_occurred_at_does_not_see_the_runs_own_writes`).
+- **One ending per belief.** `belief plays supersession:superseded @card(0..1)`, and
+  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.15 conflicts overlapping
+  writes to a checked cardinality at commit (`[STC2]`), so two processes racing a supersede,
+  or a supersede and a retract, commit exactly one; the loser fails with an isolation
+  conflict and nothing is written (`two_racing_supersedes_commit_one`,
+  `a_racing_supersede_and_retract_commit_one`). The structural backstop is
+  `a_second_supersession_of_one_belief_is_refused_at_commit` (and
+  `a_belief_with_two_retractions_is_refused_at_commit` for retract).
+- **`belief-state` is a label, not read.** No read function consults it, so a belief
+  raw-written as `retracted` or `superseded` with no interval rows is in no read. The
+  writer keeps the label in step with the intervals
+  (`belief_state_tracks_intervals`).
+- **A contradiction made before the upgrade has no `created-at`.** `contest` always
+  stamps one now (`contest_stamps_created_at_and_contested_as_of_reads_it`); a
+  contradiction without one is excluded from an as-of read of contested state.
 
 A supersede or a retract requires a currently asserted belief; superseding or retracting a
 retracted or already superseded belief is refused (`superseding_a_retracted_belief_is_refused`,
 `retracting_a_superseded_belief_is_refused`, `retracting_twice_is_refused`).
+
+## Graph datetimes are UTC
+
+Every graph `datetime` is a UTC instant. A bound a guest passes with an offset
+(`2026-03-01T01:00:00+01:00`) is stored as the same instant, and a value read back is UTC;
+a source's offset is not kept
+(`a_valid_from_with_an_offset_is_stored_as_the_same_utc_instant`).
 
 ## Writes act only on what the caller can see
 
@@ -451,6 +551,11 @@ unaffected. Keep the actor stable for a database whose private beliefs still mat
   platforms as spelled; `gecko sync-sensors` refuses one that matches only ignoring case
   (`windows` for `Windows`), and reports one that no live analytic runs on in any case as
   a notice.
+- **Claims count only while they hold at the run's `occurred_at`.** A future-effective
+  claim is not coverage, an expired one reopens its gap, and a corrected disposition leaves
+  `precision` (`a_future_effective_claim_is_not_coverage`, `an_expired_claim_reopens_the_gap`,
+  `a_corrected_disposition_leaves_precision`,
+  `claim_platforms_ignores_a_claim_that_does_not_hold_now`).
 - **No population-scoped coverage.** A platform is blind or covered for the whole
   database; coverage is not narrowed to a population of hosts.
 - **A platform with several analytics counts as covered if any can run.** ATT&CK ships
