@@ -1568,7 +1568,7 @@ async fn tightened_schema_applies_to_a_populated_database() {
     }
     assert_eq!(
         added,
-        BTreeMap::from([("core", 4), ("mem", 22), ("cyber", 9)]),
+        BTreeMap::from([("core", 4), ("mem", 26), ("cyber", 9)]),
         "the triggers checked"
     );
 

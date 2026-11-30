@@ -10,6 +10,13 @@
 //! - L2 `legacy/l2`, asserted and closed on Mar 1;
 //! - L3 `legacy/l3`, superseded on Mar 1 with `valid-to` Mar 1, and `legacy/l3-open`,
 //!   superseded on Feb 1 with no `valid-to`, as before supersede closed it;
+//! - L3 `legacy/l3-ended-early`, `valid-to` Feb 1 and superseded on Mar 1, and L4
+//!   `legacy/l4-ended-early`, `valid-to` Feb 1 and retracted on Mar 1, which held only
+//!   until their `valid-to`;
+//! - L3 `legacy/l3-at-start`, valid from Feb 1 and superseded on Feb 1, and
+//!   `legacy/l3-before-start`, valid from Mar 1 and superseded on Feb 1, which ended at
+//!   or before they started (the latter is valid from Mar 1, so its window is the
+//!   exception to "valid from Jan 1");
 //! - L4 `legacy/l4`, retracted on Apr 1;
 //! - L5 `legacy/l5`, labelled superseded with no ending edge;
 //! - `legacy/both`, retracted on Feb 1 and superseded on Mar 1, which the earlier
@@ -67,6 +74,18 @@ const SEED: &str = r#"insert
       has valid-from 2026-01-01T00:00:00, has valid-to 2026-02-01T00:00:00;
   retraction (retracted: $both, retractor: $ag, run: $run), has created-at 2026-02-01T00:00:00;
   supersession (superseded: $both, superseding: $l1), has created-at 2026-03-01T00:00:00;
+  $l3e isa belief, has concept-id "legacy/l3-ended-early", has belief-state "superseded",
+      has valid-from 2026-01-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  supersession (superseded: $l3e, superseding: $l1), has created-at 2026-03-01T00:00:00;
+  $l4e isa belief, has concept-id "legacy/l4-ended-early", has belief-state "retracted",
+      has valid-from 2026-01-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  retraction (retracted: $l4e, retractor: $ag, run: $run), has created-at 2026-03-01T00:00:00;
+  $l3s isa belief, has concept-id "legacy/l3-at-start", has belief-state "superseded",
+      has valid-from 2026-02-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  supersession (superseded: $l3s, superseding: $l1), has created-at 2026-02-01T00:00:00;
+  $l3b isa belief, has concept-id "legacy/l3-before-start", has belief-state "superseded",
+      has valid-from 2026-03-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  supersession (superseded: $l3b, superseding: $l1), has created-at 2026-02-01T00:00:00;
   $an isa anomaly, has concept-id "legacy/anomaly";
   contradiction (hub: $an, claim: $l1, claim: $con);"#;
 
@@ -221,6 +240,22 @@ fn mapped_rows() -> BTreeMap<String, Vec<Row>> {
                 row(jan1, None, jan1, Some(feb1)),
                 row(jan1, Some(feb1), feb1, None),
             ],
+        ),
+        (
+            "legacy/l3-ended-early".into(),
+            vec![row(jan1, Some(feb1), jan1, None)],
+        ),
+        (
+            "legacy/l4-ended-early".into(),
+            vec![row(jan1, Some(feb1), jan1, Some(mar1))],
+        ),
+        (
+            "legacy/l3-at-start".into(),
+            vec![row(feb1, None, feb1, Some(feb1))],
+        ),
+        (
+            "legacy/l3-before-start".into(),
+            vec![row(mar1, None, mar1, Some(mar1))],
         ),
         ("legacy/l4".into(), vec![row(jan1, None, jan1, Some(apr1))]),
         ("legacy/l5".into(), vec![row(jan1, None, jan1, Some(jan1))]),

@@ -105,11 +105,18 @@ proven through the real sandbox against live TypeDB.
   - L3 superseded, at its supersession's `created-at` `ca`: world `[vf, ∞)` recorded
     `[vf, ca)`, plus world `[vf, ca)` recorded `[ca, ∞)`, so legacy `asOf` answers hold.
   - L4 retracted: world `[vf, ∞)`, recorded `[vf, ca)`.
+  - L3 or L4 whose legacy `valid-to` `vt` is before `ca` (a belief derived with an end,
+    which the legacy supersede and retract never extended): the belief held only until
+    `vt`, so it keeps `vt`: L3 maps to world `[vf, vt)` recorded `[vf, ∞)`, and
+    L4 to world `[vf, vt)` recorded `[vf, ca)`.
+  - L3 or L4 that ended at or before it started (`ca <= vf`, or `vt <= vf`): the legacy
+    read never returned it, so it maps like L5.
   - L5 labelled superseded or retracted with no ending edge (a raw write): world `[vf, ∞)`,
     recorded `[vf, vf)`, an empty system window.
 
   For L1-L4, `believed-as-of(t, t)` after the upgrade returns what the legacy `believed-at(t)`
-  returned before it. **L5 is no longer returned:** the legacy read returned it for every
+  returned before it, including the early-ended and ended-before-start cases. No legacy
+  belief maps to an empty or inverted currently believed row. **L5 is no longer returned:** the legacy read returned it for every
   `t >= vf`, and nothing records when it ended. **L4 under the new `asOf`:** `believed-at(t)`
   no longer returns a retracted belief for times before its retraction, where the legacy
   read did; `believed-as-of(t, t)` still does.

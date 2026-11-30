@@ -111,16 +111,40 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
     // A belief's legacy window becomes `belief-validity` rows, recovered from the
     // ending edges' `created-at` (legacy writers stamped `valid-from` at recording
     // time). Each class runs while the belief has no row yet, superseded first, so
-    // the earlier of a belief's ending edges decides its class.
+    // the earlier of a belief's ending edges decides its class. Within a class, the
+    // entries split on where the edge's `created-at` `ca` falls: after `valid-from`
+    // with no earlier `valid-to`, the edge ends the window; after a `valid-to` that is
+    // itself after `valid-from`, the window had already ended there; at or before the
+    // start, the belief held for no time and maps to an empty system window.
     after(
         "mem/belief-window-superseded",
         LEGACY_BELIEF_WINDOW_TRIGGER,
-        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; supersession (superseded: $b), has created-at $ca; not { retraction (retracted: $b), has created-at $rca; $rca < $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca; belief-validity (subject: $b), has $vf, has valid-to == $ca, has recorded-from == $ca;",
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; supersession (superseded: $b), has created-at $ca; not { retraction (retracted: $b), has created-at $rca; $rca < $ca; }; $vf < $ca; not { $b has valid-to $vt; $vt < $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca; belief-validity (subject: $b), has $vf, has valid-to == $ca, has recorded-from == $ca;",
+    ),
+    after(
+        "mem/belief-window-superseded-after-it-ended",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf, has valid-to $vt; not { belief-validity (subject: $b); }; supersession (superseded: $b), has created-at $ca; not { retraction (retracted: $b), has created-at $rca; $rca < $ca; }; $vt < $ca; $vf < $vt; insert belief-validity (subject: $b), has $vf, has $vt, has recorded-from == $vf;",
+    ),
+    after(
+        "mem/belief-window-superseded-before-it-started",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; supersession (superseded: $b), has created-at $ca; not { retraction (retracted: $b), has created-at $rca; $rca < $ca; }; { $ca <= $vf; } or { $vf < $ca; $b has valid-to $vt; $vt <= $vf; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $vf;",
     ),
     after(
         "mem/belief-window-retracted",
         LEGACY_BELIEF_WINDOW_TRIGGER,
-        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; retraction (retracted: $b), has created-at $ca; not { supersession (superseded: $b), has created-at $sca; $sca <= $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca;",
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; retraction (retracted: $b), has created-at $ca; not { supersession (superseded: $b), has created-at $sca; $sca <= $ca; }; $vf < $ca; not { $b has valid-to $vt; $vt < $ca; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $ca;",
+    ),
+    after(
+        "mem/belief-window-retracted-after-it-ended",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf, has valid-to $vt; not { belief-validity (subject: $b); }; retraction (retracted: $b), has created-at $ca; not { supersession (superseded: $b), has created-at $sca; $sca <= $ca; }; $vt < $ca; $vf < $vt; insert belief-validity (subject: $b), has $vf, has $vt, has recorded-from == $vf, has recorded-to == $ca;",
+    ),
+    after(
+        "mem/belief-window-retracted-before-it-started",
+        LEGACY_BELIEF_WINDOW_TRIGGER,
+        "match $b isa belief, has valid-from $vf; not { belief-validity (subject: $b); }; retraction (retracted: $b), has created-at $ca; not { supersession (superseded: $b), has created-at $sca; $sca <= $ca; }; { $ca <= $vf; } or { $vf < $ca; $b has valid-to $vt; $vt <= $vf; }; insert belief-validity (subject: $b), has $vf, has recorded-from == $vf, has recorded-to == $vf;",
     ),
     // An ended state with no ending edge records no end, so it holds for no
     // system time.

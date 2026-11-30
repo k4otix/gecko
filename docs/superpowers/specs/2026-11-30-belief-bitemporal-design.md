@@ -1062,27 +1062,39 @@ legacy data can be recovered exactly:
 | L2 asserted, closed (raw-written only) | `"asserted"`, has `valid-to` | valid `[vf, vt)`, recorded `[vf, ∞)` |
 | L3 superseded | a `supersession (superseded: $b)` with `created-at` `ca` | world-change mapping: valid `[vf, ∞)` recorded `[vf, ca)`, **plus** valid `[vf, ca)` recorded `[ca, ∞)`. This is exactly what today's behavior means, so legacy `asOf` answers are kept. |
 | L4 retracted | `retraction (retracted: $b)` with `created-at` `ca` | valid `[vf, ∞)`, recorded `[vf, ca)` |
+| L3 ended early | L3's edge, with `vf < vt < ca` | valid `[vf, vt)`, recorded `[vf, ∞)`: what a world change at `ca` leaves on a row that already ended at `vt`. |
+| L4 ended early | L4's edge, with `vf < vt < ca` | valid `[vf, vt)`, recorded `[vf, ca)` |
+| L3 or L4 ended before it started | L3's or L4's edge, with `ca <= vf`, or `vt <= vf` | as L5: valid `[vf, ∞)`, recorded `[vf, vf)` |
 | L5 state is `superseded`/`retracted` but has no edge (raw-written, fixtures only) | the state, with no edge | valid `[vf, ∞)`, recorded `[vf, vf)`: an empty system window, excluded everywhere |
 
-- **L3 and L4 legitimately read `valid-to`** only to confirm `ca`. The edge's `created-at`
-  is the authority, so databases from before B1 (no `valid-to`) map correctly.
-- **The inverted windows of a backdated supersede** carry over as empty system windows,
-  with the same outcome as today: no read returns them.
+- **L3 and L4 read `valid-to`** only to tell whether the window ended before `ca`. The
+  edge's `created-at` is the authority otherwise, so databases from before B1 (no
+  `valid-to`) map correctly. Each split is a separate `AfterDefine` entry with a disjoint
+  match, each guarded by "no `belief-validity` yet": L3 is `vf < ca` with no `vt < ca`;
+  L3 ended early is `vt < ca` with `vf < vt`; ended before it started is `ca <= vf`, or
+  `vf < ca` with `vt <= vf`. L4 splits the same way.
+- **The inverted windows of a backdated supersede** (`ca <= vf`) map to empty system
+  windows, with the same outcome as today: no read returns them, and no currently
+  believed row is empty or inverted.
 - **Edge cases:**
   - **Both a supersession and a retraction**: possible only through a raw write or the
     race of §3.6. The **earlier** ending edge decides the class, so L4 applies if the
     retraction's `created-at` is earlier, and L3 otherwise. The L3 statement excludes a
     belief with an earlier retraction and the L4 statement excludes one with an earlier
     supersession, so exactly one matches.
-  - **A legacy `valid-to` earlier than the ending edge's `created-at`**: possible only
-    through a raw write. L3 and L4 take the edge's `created-at` as the end and ignore the
-    earlier `valid-to`, so such a belief maps as if it held until the edge was recorded.
+  - **A legacy `valid-to` earlier than the ending edge's `created-at`**: a belief
+    derived with an end and superseded or retracted later; the legacy writers never
+    extended an earlier `valid-to` (`a_supersede_keeps_an_earlier_valid_to` in the
+    2026-11-25 design). The belief held only until `valid-to`, so it keeps that end
+    (the "ended early" rows above), and `believed-as-of(t, t)` matches the legacy
+    `believed-at(t)` over `[vt, ca)` too.
   - **A raw `"contested"` belief**: `contest` never wrote that state, so such a belief can
     only come from a raw write. It is mapped like L1/L2 (asserted), because a
     contradiction never withdraws its claims (§3.5).
 - **What the upgrade preserves, exactly:**
-  - For L1–L4, `believed-as-of(t, t)` after the upgrade equals the legacy `believed-at(t)`
-    before it, at every `t`.
+  - For L1–L4, including their ended-early and ended-before-start splits,
+    `believed-as-of(t, t)` after the upgrade equals the legacy `believed-at(t)` before it,
+    at every `t`.
   - **L5 is excluded.** Legacy `believed-at` returned a state-only ended belief for every
     `t >= vf` (KNOWN-LIMITATIONS, "`belief-state` is not read"). The mapping deliberately
     stops returning it, because nothing records when it ended.
@@ -1090,7 +1102,7 @@ legacy data can be recovered exactly:
     longer returns a retracted belief for times before its retraction, whereas the legacy
     read did. `believed-as-of(t, t)` (Q3) still does. This is the intended D-BT3 change,
     and KNOWN-LIMITATIONS states it.
-- **Order:** L3, L4, L5, then L1 and L2. Each is guarded by "no `belief-validity` yet", so
+- **Order:** L3 (with its splits), L4 (with its splits), L5, then L1 and L2. Each is guarded by "no `belief-validity` yet", so
   the classes never write twice.
 - **After the backfill:** remove `belief`'s `valid-from` and `valid-to` ownerships (the
   ownership-removal form).
