@@ -18,7 +18,6 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::RuntimeEvent;
 use crate::ops::build_host_bridge;
-use crate::ops::query::stream_error;
 use crate::{Database, RuntimeInner};
 
 /// Why a sandboxed run failed.
@@ -288,15 +287,15 @@ async fn fetch_playbook(
     let answer = tx
         .query_with_rows(&query, given)
         .await
-        .map_err(|e| stream_error("Query failed", e))?;
+        .map_err(|e| inner.stream_error(db, "Query failed", e))?;
 
     let mut doc_json: Option<Json> = None;
     if answer.is_document_stream() {
         let mut stream = answer.into_documents();
         // Surface a stream error rather than masking it as "not found".
         if let Some(item) = stream.next().await {
-            let doc =
-                item.map_err(|e| stream_error("error reading playbook document stream", e))?;
+            let doc = item
+                .map_err(|e| inner.stream_error(db, "error reading playbook document stream", e))?;
             doc_json = Some(serde_json::to_value(doc.into_json()).map_err(|e| {
                 RuntimeError::internal("failed to serialize the playbook document", e)
             })?);
@@ -416,6 +415,25 @@ fn stored_timeout(concept_id: &str, projected: Option<&Json>) -> Result<Option<u
     }
 }
 
+/// Refuses a caller that is not on a multi-thread Tokio runtime: another flavour,
+/// or an executor that is not Tokio's at all.
+fn require_multi_thread_runtime() -> Result<(), RuntimeError> {
+    let found = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => return Ok(()),
+            flavor => format!("a {flavor:?} Tokio runtime"),
+        },
+        Err(_) => "no Tokio runtime".to_string(),
+    };
+    Err(RuntimeError::Internal {
+        message: format!(
+            "run_playbook needs a multi-thread Tokio runtime, not {found}: the sandbox's \
+             host bridge blocks its worker thread on graph writes"
+        ),
+        source: None,
+    })
+}
+
 impl Database {
     /// Runs the playbook `concept_id` in the sandbox, with `args` as its
     /// `gecko.args`. A playbook that runs and fails is an `Ok` outcome whose
@@ -426,7 +444,8 @@ impl Database {
     /// The host bridge drives graph work from the sandbox's blocking call with
     /// `block_in_place`, so the call must run on a multi-thread Tokio runtime
     /// (`#[tokio::main]`, or `#[tokio::test(flavor = "multi_thread")]`); any other
-    /// flavour is refused as [`RuntimeError::Internal`] before anything runs.
+    /// flavour, and an executor that is not Tokio's, is refused as
+    /// [`RuntimeError::Internal`] before anything runs.
     ///
     /// One connection serves the whole run: the playbook fetch, the pipeline, and
     /// (through a graph handle onto the same driver) the host bridge.
@@ -446,16 +465,7 @@ impl Database {
                 ),
             });
         }
-        let flavor = tokio::runtime::Handle::current().runtime_flavor();
-        if flavor != tokio::runtime::RuntimeFlavor::MultiThread {
-            return Err(RuntimeError::Internal {
-                message: format!(
-                    "run_playbook needs a multi-thread Tokio runtime, not {flavor:?}: the \
-                     sandbox's host bridge blocks its worker thread on graph writes"
-                ),
-                source: None,
-            });
-        }
+        require_multi_thread_runtime()?;
         let extensions = self.inner.extensions()?;
         self.observer.event(RuntimeEvent::ExecutingPlaybook {
             concept_id: concept_id.to_string(),
@@ -828,6 +838,23 @@ mod tests {
         assert!(matches!(err, RuntimeError::Internal { .. }), "{err}");
         assert!(err.to_string().contains("multi-thread"), "{err}");
         assert!(recording.events().is_empty());
+    }
+
+    /// Polled by an executor that is not Tokio's, the call is refused on its
+    /// first poll instead of panicking for want of a runtime.
+    #[test]
+    fn run_playbook_refuses_an_executor_that_is_not_tokio() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let mut run = std::pin::pin!(db.run_playbook("playbooks/p", None));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(result) = run.as_mut().poll(&mut cx) else {
+            panic!("the refusal needs no I/O");
+        };
+        let err = result.unwrap_err();
+        assert!(matches!(err, RuntimeError::Internal { .. }), "{err}");
+        assert!(err.to_string().contains("no Tokio runtime"), "{err}");
     }
 
     #[test]
