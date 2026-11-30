@@ -860,8 +860,8 @@ guest-surface tests.
   - the default `SystemClock` is `Utc::now()`;
   - tests inject a `FixedClock` or `StepClock` through `SharedConnection::with_clock`
     (every database's stamper reads it) or `GraphHandle::with_clock` (a stamper of the
-    handle's own, starting with no previous stamp), so stamps are deterministic. A `FixedClock` yields `t, t+1µs,
-    t+2µs, …`.
+    handle's own, starting with no previous stamp), so stamps are deterministic. A
+    `FixedClock` yields `t, t+1µs, t+2µs, …`.
   - Two handles or processes with their own clocks reproduce cross-process skew in tests.
   - A poisoned `last` lock recovers with `.unwrap_or_else(|e| e.into_inner())`, per
     CLAUDE.md.

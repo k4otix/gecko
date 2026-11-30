@@ -159,7 +159,7 @@ impl MemWriter {
             .map(|d| {
                 Ok(Chunk {
                     id: MemId::new(required_str(d, "id")?),
-                    text: required_str(d, "title")?,
+                    text: str_field(d, "title"),
                     score: 0.0,
                 })
             })
