@@ -86,6 +86,7 @@ define
   belief owns base-activation @card(1);
   belief owns last-access @card(1);
   belief plays belief-validity:subject @card(1..);
+  belief plays supersession:superseded @card(0..1);
 
   relation belief-validity @doc("One interval of a belief's bitemporal history: the belief held over world time [valid-from, valid-to) according to what the system recorded over [recorded-from, recorded-to); a committed interval is never changed except to close recorded-to."),
       relates subject @card(1) @doc("The belief this interval belongs to."),

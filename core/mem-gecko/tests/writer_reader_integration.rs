@@ -4707,3 +4707,129 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     );
     fx.drop_db().await;
 }
+
+/// A write clock whose first reading waits until every racer has opened its write
+/// transaction. The stamp is read after a store opens its transaction and before it
+/// writes, so each racer's transaction is open before any racer writes or commits.
+struct RendezvousClock {
+    barrier: Arc<std::sync::Barrier>,
+    waited: AtomicBool,
+}
+
+impl gecko_engine::db::write_stamp::WriteClock for RendezvousClock {
+    fn now(&self) -> DateTime {
+        if !self.waited.swap(true, Ordering::SeqCst) {
+            self.barrier.wait();
+        }
+        chrono::Utc::now()
+    }
+}
+
+/// Two writers over the database of `fx`, each on its own router, so they share no
+/// write gate, and whose write transactions overlap.
+async fn racing_writers(fx: &Fixture) -> (MemWriter, MemWriter) {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut writers = Vec::new();
+    for _ in 0..2 {
+        let mut router = TypeDbRouter::new(DbConfig {
+            address: "localhost:1729".to_string(),
+            database: fx.name.clone(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        });
+        let handle = router
+            .graph_handle()
+            .await
+            .expect("graph handle")
+            .with_clock(Arc::new(RendezvousClock {
+                barrier: barrier.clone(),
+                waited: AtomicBool::new(false),
+            }));
+        writers.push(MemWriter::new(
+            Arc::new(RouterGraphStore::from_handle(handle)),
+            None,
+            None,
+        ));
+    }
+    let second = writers.pop().expect("second writer");
+    (writers.pop().expect("first writer"), second)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_racing_supersedes_commit_one() {
+    let fx = Fixture::new().await;
+    let setup = fx.writer(None, None);
+    let old = assert_at(&setup, "agent-1", "2026-01-01T00:00:00Z", "contested").await;
+    let (a, b) = racing_writers(&fx).await;
+    let supersede = |w: MemWriter, text: &'static str, old: MemId| {
+        tokio::spawn(async move {
+            w.supersede(
+                &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
+                old,
+                belief(text, "agent-1", 0.8),
+                "revised",
+            )
+            .await
+        })
+    };
+    let (ra, rb) = tokio::join!(
+        supersede(a, "left", old.clone()),
+        supersede(b, "right", old.clone())
+    );
+    let outcomes = [ra.expect("task"), rb.expect("task")];
+    assert_eq!(
+        outcomes.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "exactly one racing supersede commits: {outcomes:?}"
+    );
+    let rows = fx
+        .raw_fetch(&format!(
+            "match $o isa belief, has concept-id \"{}\", has concept-id $oid; \
+             $s isa supersession, links (superseded: $o); \
+             fetch {{ \"id\": $oid }};",
+            old.0
+        ))
+        .await;
+    assert_eq!(rows.len(), 1, "exactly one supersession of the belief");
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_racing_supersede_and_retract_commit_one() {
+    let fx = Fixture::new().await;
+    let setup = fx.writer(None, None);
+    let old = assert_at(&setup, "agent-1", "2026-01-01T00:00:00Z", "contested").await;
+    let (a, b) = racing_writers(&fx).await;
+    let ctx = ctx_at("agent-1", dt("2026-03-01T00:00:00Z"));
+    let supersede = {
+        let (ctx, old) = (ctx.clone(), old.clone());
+        tokio::spawn(async move {
+            a.supersede(&ctx, old, belief("revised", "agent-1", 0.8), "revised")
+                .await
+                .map(|_| ())
+        })
+    };
+    let retract = {
+        let old = old.clone();
+        tokio::spawn(async move { b.retract(&ctx, old, Some("withdrawn")).await.map(|_| ()) })
+    };
+    let (rs, rr) = tokio::join!(supersede, retract);
+    let outcomes = [rs.expect("task"), rr.expect("task")];
+    assert_eq!(
+        outcomes.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "exactly one of a racing supersede and retract commits: {outcomes:?}"
+    );
+    let ending_edges = fx
+        .raw_fetch(&format!(
+            "match $o isa belief, has concept-id \"{}\", has concept-id $oid; \
+             {{ $e isa supersession, links (superseded: $o); }} or \
+             {{ $e isa retraction, links (retracted: $o); }}; \
+             fetch {{ \"id\": $oid }};",
+            old.0
+        ))
+        .await;
+    assert_eq!(ending_edges.len(), 1, "exactly one ending edge");
+    fx.drop_db().await;
+}

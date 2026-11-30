@@ -843,3 +843,36 @@ async fn the_bitemporal_upgrade_is_idempotent() {
     legacy_beliefs::check_upgraded(&mut router, &legacy).await;
     common::drop_db_with_retry(&mut router, &name).await;
 }
+
+#[tokio::test]
+async fn a_forked_supersession_lineage_fails_the_upgrade_naming_the_type() {
+    let (mut router, name) = router();
+    let mem = mem_gecko::MemGecko::new();
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    router
+        .apply_schema(&one_define(PRE_BT_MEM_TYPES, PRE_BT_MEM_FUNCTIONS))
+        .await
+        .expect("the mem schema before intervals");
+    legacy_beliefs::seed(&mut router).await;
+    // `legacy/l3` was superseded by `legacy/l3-next`; a second supersession forks it.
+    write(
+        &mut router,
+        r#"match $old isa belief, has concept-id "legacy/l3";
+                 $new isa belief, has concept-id "legacy/l1";
+           insert supersession (superseded: $old, superseding: $new),
+                  has created-at 2026-03-02T00:00:00;"#,
+    )
+    .await
+    .expect("seed a forked lineage");
+
+    let err = router
+        .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect_err("a belief superseded twice fails the upgrade");
+    let err = err.to_string();
+    assert!(
+        err.contains("supersession") && err.contains("superseded"),
+        "the error names the supersession type: {err}"
+    );
+    common::drop_db_with_retry(&mut router, &name).await;
+}
