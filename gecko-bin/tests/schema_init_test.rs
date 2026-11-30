@@ -472,8 +472,8 @@ const NEW_MEM_INTERVAL_TYPES: &str = r#"define
   contradiction owns created-at @card(0..1);
 "#;
 
-/// The shipped `holds-at` and `gate`, as one `define`: today's writer and recall read
-/// intervals through them, so where they stand in for an earlier release's, the
+/// The shipped `holds-at`, `held-since` and `gate`, as one `define`: today's writer and
+/// recall read intervals through them, so where they stand in for an earlier release's, the
 /// database reads as shipped.
 #[cfg(feature = "cyber")]
 fn shipped_interval_reads() -> String {
@@ -485,7 +485,12 @@ fn shipped_interval_reads() -> String {
         let end = schema[start..].find("\n\n").expect("a blank line ends it") + start;
         schema[start..end].to_string()
     };
-    format!("define\n{}\n\n{}\n", function("holds-at"), function("gate"))
+    format!(
+        "define\n{}\n\n{}\n\n{}\n",
+        function("holds-at"),
+        function("held-since"),
+        function("gate")
+    )
 }
 
 /// The mem types and functions as one `define`, composed as mem-gecko composes them.
@@ -1320,6 +1325,8 @@ async fn tightened_schema_applies_to_a_populated_database() {
         visibility: Visibility::Private,
         confidence,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     let episode = || EpisodeDraft {
         text: "smb lateral movement observed".to_string(),
@@ -1345,6 +1352,7 @@ async fn tightened_schema_applies_to_a_populated_database() {
             RecallQuery {
                 text: "host is not compromised".to_string(),
                 as_of: None,
+                known_at: None,
             },
             ContextBudget { max_chunks: 5 },
         )
@@ -1367,8 +1375,10 @@ async fn tightened_schema_applies_to_a_populated_database() {
             derived,
             draft("host is compromised via smb and rdp", None),
             "revised",
+            gecko_extension_api::SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("supersede");
     writer
         .contest(&ctx, &[superseding.clone(), asserted.clone()])
@@ -1647,6 +1657,8 @@ async fn an_unstamped_rests_on_fails_the_upgrade() {
             visibility: Visibility::Private,
             confidence: None,
             entrenchment: None,
+            valid_from: None,
+            valid_to: None,
         };
         ids.push(
             writer

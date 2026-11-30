@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, BeliefState, DerivationMethod,
-    EpistemicError, GraphValue, MemId, RowCountMismatch, RunContext,
+    BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, DerivationMethod, EpistemicError,
+    GraphValue, MemId, RowCountMismatch, RunContext,
 };
 
 use super::beliefs::{
-    BeliefOps, name_missing_evidence, name_missing_provenance, validate_confidence,
+    BeliefOps, committed_at, draft_valid_from, name_missing_evidence, name_missing_provenance,
+    validate_confidence, validate_window,
 };
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
@@ -82,6 +83,8 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .map(|e| validate_edge(&self.writer.belief_edges, &self.extension, e))
             .collect::<Result<Vec<_>>>()?;
         validate_confidence(draft.confidence, Some(method))?;
+        let vf = draft_valid_from(ctx, &draft);
+        validate_window(vf, draft.valid_to)?;
 
         let mut seen = HashSet::new();
         for decl in &decls {
@@ -104,14 +107,15 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
                 .map(|(decl, edge)| tql::belief_edge_op(decl, &id, edge)),
         );
         // AUTHORITATIVE: the belief and every edge commit together or not at all.
-        self.writer.graph.write(&ops).await.map_err(|e| {
+        let stamp = self.writer.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             let e = name_missing_provenance(e, &provenance, &id);
             name_failing_edge(e, first_edge, &decls, edges)
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
-        let meta = self.writer.belief_meta(&draft, ctx, BeliefState::Asserted);
-        self.writer.best_effort_index(&id, &draft.text, meta).await;
+        self.writer
+            .index_new_belief(&id, &draft, vf, committed_at(stamp))
+            .await;
         Ok(id)
     }
 }

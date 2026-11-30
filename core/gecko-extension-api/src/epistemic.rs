@@ -122,6 +122,62 @@ pub struct BeliefDraft {
     /// [`DerivationMethod`].
     #[serde(default)]
     pub entrenchment: Option<Entrenchment>,
+    /// Start of the world-time window; `None` is the run's `occurred_at`.
+    #[serde(default)]
+    pub valid_from: Option<DateTime>,
+    /// End of the world-time window (exclusive); `None` is open-ended.
+    #[serde(default)]
+    pub valid_to: Option<DateTime>,
+}
+
+/// How a supersede relates the new belief to the old one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SupersedeMode {
+    /// The world changed at the new belief's `valid_from` (default `occurred_at`):
+    /// the old belief keeps holding up to that instant.
+    #[default]
+    WorldChange,
+    /// The old belief was wrong for its whole window; the new belief replaces it.
+    Correction,
+}
+
+impl SupersedeMode {
+    /// The canonical kebab-case string: `"world-change"` or `"correction"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WorldChange => "world-change",
+            Self::Correction => "correction",
+        }
+    }
+
+    /// Parses the canonical kebab-case string. `None` on an unknown value.
+    // An inherent method, like `DerivationMethod::from_str`: an unknown value is
+    // just `None`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        [Self::WorldChange, Self::Correction]
+            .into_iter()
+            .find(|m| m.as_str() == s)
+    }
+}
+
+/// The outcome of a supersede: the new belief and the mode applied. A world change
+/// effective at the old belief's own start is applied as a correction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Superseded {
+    /// The new belief.
+    pub id: MemId,
+    /// The mode the supersede was applied as.
+    pub mode: SupersedeMode,
+}
+
+/// How a belief's holding at one world time changed between two system times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KnowledgeChange {
+    /// Believed then, not believed now (retracted or corrected).
+    Dropped,
+    /// Believed now, not believed then (learned late).
+    Added,
 }
 
 /// The resolved outcome of a recorded prediction (calibration flywheel).
@@ -140,12 +196,17 @@ pub enum Outcome {
 pub struct RecallQuery {
     /// The natural-language query text (embedded for the present-state path).
     pub text: String,
-    /// When set, recall is an **as-of-time-T** query: it routes through the
-    /// temporal path ([`believed_at`](EpistemicReader::believed_at)) and **skips
-    /// the semantic index entirely** (invariant 8 — the index is present-state
-    /// only). `None` is the ordinary present-state recall.
+    /// World time to recall at; with no `known_at`, current knowledge about it
+    /// ([`believed_at`](EpistemicReader::believed_at)). Setting either time makes
+    /// recall an as-of read that **skips the semantic index entirely** (invariant 8 —
+    /// the index is present-state only); both `None` is present-state recall.
     #[serde(default)]
     pub as_of: Option<DateTime>,
+    /// System time to recall as recorded at
+    /// ([`believed_as_of`](EpistemicReader::believed_as_of)); alone, it is also the
+    /// world time. `None` is current knowledge.
+    #[serde(default)]
+    pub known_at: Option<DateTime>,
 }
 
 impl RecallQuery {
@@ -154,6 +215,7 @@ impl RecallQuery {
         Self {
             text: text.into(),
             as_of: None,
+            known_at: None,
         }
     }
 }
@@ -194,18 +256,22 @@ pub trait EpistemicWriter: Send + Sync {
         method: DerivationMethod,
     ) -> Result<MemId>;
 
-    /// Supersedes `old` with a new belief, recording the lineage + `reason` and closing
-    /// `old`'s validity window at the instant the new belief's opens.
+    /// Supersedes `old` with a new belief, recording the lineage and `reason`. A
+    /// [`WorldChange`](SupersedeMode::WorldChange) ends `old` at the new belief's
+    /// `valid_from`; a [`Correction`](SupersedeMode::Correction) withdraws `old`'s
+    /// whole window, and a draft giving neither bound inherits it. Returns the new
+    /// belief and the mode applied.
     async fn supersede(
         &self,
         ctx: &RunContext,
         old: MemId,
         new: BeliefDraft,
         reason: &str,
-    ) -> Result<MemId>;
+        mode: SupersedeMode,
+    ) -> Result<Superseded>;
 
     /// Withdraws belief `id` with no replacement, recording the caller, the run and
-    /// `reason`, and closing its validity window at the run's `occurred_at`. Returns
+    /// `reason`, and ending every interval it is currently believed over. Returns
     /// the beliefs that rested on it (its blast radius) that the caller can see and
     /// that are still current, sorted by id.
     async fn retract(
@@ -261,6 +327,26 @@ pub trait EpistemicReader: Send + Sync {
     /// (invariant 8).
     async fn believed_at(&self, ctx: &RunContext, at: DateTime) -> Result<Vec<MemId>>;
 
+    /// The beliefs visible to `ctx.actor` that, as recorded at system time `tt`, held
+    /// at world time `vt`, newest start of the answering interval first; never the
+    /// index (invariant 8).
+    async fn believed_as_of(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<MemId>>;
+
+    /// The beliefs visible to `ctx.actor` whose holding at world time `vt` differs
+    /// between what was recorded at system time `tt` and what is believed now, sorted
+    /// by id.
+    async fn knowledge_diff(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<(MemId, KnowledgeChange)>>;
+
     /// The memory items undermined by retracting memory item `retracted`: everything
     /// reachable from it through `rests-on` (assumption to resting) and derivation
     /// (source to derived) edges.
@@ -301,6 +387,16 @@ mod tests {
             "type-db-function"
         );
         assert_eq!(DerivationMethod::LlmSynthesis.as_str(), "llm-synthesis");
+    }
+
+    #[test]
+    fn supersede_mode_roundtrips_and_defaults_to_world_change() {
+        for m in [SupersedeMode::WorldChange, SupersedeMode::Correction] {
+            assert_eq!(SupersedeMode::from_str(m.as_str()), Some(m));
+        }
+        assert_eq!(SupersedeMode::default(), SupersedeMode::WorldChange);
+        assert_eq!(SupersedeMode::WorldChange.as_str(), "world-change");
+        assert_eq!(SupersedeMode::from_str("World-Change"), None);
     }
 
     #[test]

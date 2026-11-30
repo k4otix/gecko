@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefState, ConceptId, Embedder, FilterMeta, MemId, RunContext,
+    ActorId, BeliefDraft, BeliefState, ConceptId, DateTime, Embedder, FilterMeta, MemId,
     SemanticIndex, Visibility,
 };
 use serde_json::Value;
@@ -296,19 +296,36 @@ impl MemWriter {
         }
     }
 
-    pub(super) fn belief_meta(
-        &self,
-        b: &BeliefDraft,
-        ctx: &RunContext,
-        state: BeliefState,
-    ) -> FilterMeta {
+    /// The pre-filter of a newly asserted belief drafted as `b` whose interval starts
+    /// at `valid_from`.
+    pub(super) fn belief_meta(&self, b: &BeliefDraft, valid_from: DateTime) -> FilterMeta {
         FilterMeta {
             owner: b.owner.clone(),
             visibility: b.visibility,
-            belief_state: state,
-            valid_from: ctx.occurred_at,
+            belief_state: BeliefState::Asserted,
+            valid_from,
         }
     }
+
+    /// Indexes newly committed belief `id` drafted as `b`, with its interval
+    /// `[valid_from, b.valid_to)`, unless that interval had already ended at `now`.
+    pub(super) async fn index_new_belief(
+        &self,
+        id: &MemId,
+        b: &BeliefDraft,
+        valid_from: DateTime,
+        now: DateTime,
+    ) {
+        if not_ended(b.valid_to, now) {
+            let meta = self.belief_meta(b, valid_from);
+            self.best_effort_index(id, &b.text, meta).await;
+        }
+    }
+}
+
+/// Whether an interval ending at `valid_to` (open when `None`) has not ended at `now`.
+pub(super) fn not_ended(valid_to: Option<DateTime>, now: DateTime) -> bool {
+    valid_to.is_none_or(|vt| vt > now)
 }
 
 /// Raises its drift flag when dropped, unless disarmed: an index hook that panics,

@@ -157,6 +157,8 @@ fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 

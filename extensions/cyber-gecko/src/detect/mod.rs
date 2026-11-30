@@ -150,6 +150,8 @@ async fn claim(
         visibility: Visibility::Private,
         confidence: Some(confidence),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     // The belief plays detection-claim; logic and technique are matched by key.
     let edge = BeliefEdge {
@@ -203,6 +205,8 @@ async fn disposition(
         visibility: Visibility::Private,
         confidence: None,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     // The belief plays disposition-belief; the logic is matched by key.
     let edge = BeliefEdge {

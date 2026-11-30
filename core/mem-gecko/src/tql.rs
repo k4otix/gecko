@@ -356,12 +356,15 @@ pub(crate) fn observe_ops(ctx: &RunContext, ep: &EpisodeDraft, id: &MemId) -> Ve
 /// The belief-insert ops shared by `assert_belief` and `supersede`'s new belief.
 /// Sets belief-state "asserted", the ACT-R decay attrs (salience,
 /// base-activation, last-access) so recall's `retrieval-score` has inputs, plus the
-/// run + actor stamps, and the belief's one open interval from `ctx.occurred_at`.
+/// run + actor stamps, and, when `window` is given, the belief's one interval over
+/// world time `[valid-from, valid-to)`. With no `window` the batch must write the
+/// belief's intervals itself.
 pub(crate) fn insert_belief_ops(
     ctx: &RunContext,
     b: &BeliefDraft,
     id: &MemId,
     entrenchment: &str,
+    window: Option<(DateTime, Option<DateTime>)>,
 ) -> Vec<GraphWrite> {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
@@ -391,12 +394,11 @@ pub(crate) fn insert_belief_ops(
            source-link (memory: $b, origin: $run), has origin-kind == $kind;
            ownership (owned: $b, owner: $ag), has visibility == $vis;"
     );
-    vec![
-        ensure_run(ctx),
-        ensure_agent(ctx),
-        p.write(&body),
-        belief_validity_insert_op(id, ctx.occurred_at, None),
-    ]
+    let mut ops = vec![ensure_run(ctx), ensure_agent(ctx), p.write(&body)];
+    if let Some((vf, vt)) = window {
+        ops.push(belief_validity_insert_op(id, vf, vt));
+    }
+    ops
 }
 
 /// One `belief-validity` row on belief `id`: world time `[vf, vt)`, open when `vt` is
@@ -480,6 +482,33 @@ pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
     )
 }
 
+/// Copies every currently believed row of belief `old` onto belief `new_id`, keeping
+/// each row's world-time window and recording the copy from the write stamp. Rows with
+/// a `valid-to` and rows without one are copied by separate ops, so no `try` is
+/// needed. Neither carries a row expectation, so they must follow a
+/// `visible-to`-gated `expecting(1)` op on `old` in the same batch, and precede the
+/// close of `old`'s rows.
+pub(crate) fn inherit_validity_ops(old: &MemId, new_id: &MemId) -> Vec<GraphWrite> {
+    let op = |row: &str, vto: &str| {
+        let mut p = Params::new();
+        p.s("oid", old.0.clone());
+        p.s("nid", new_id.0.clone());
+        p.stamp("now");
+        p.write(&format!(
+            "match
+           $o isa belief, has concept-id $oc; $oc == $oid;
+           $n isa belief, has concept-id $nc; $nc == $nid;
+           $v isa belief-validity, links (subject: $o), has valid-from $vf{row};
+           not {{ $v has recorded-to $rt; }};
+         insert belief-validity (subject: $n), has $vf{vto}, has recorded-from == $now;"
+        ))
+    };
+    vec![
+        op(", has valid-to $vto", ", has $vto"),
+        op(";\n           not { $v has valid-to $x; }", ""),
+    ]
+}
+
 /// The `derivation` for a belief: its evidence MemIds ARE its `source`s (so
 /// `derivation-chain` / `blast-radius` traverse them). Returns `None` for an
 /// evidence-less belief — `derivation relates source @card(1..)` forbids a
@@ -546,18 +575,31 @@ fn skew_guard(var: &str) -> String {
 /// The index of [`supersession_ops`]' link op, the op a refused supersede fails on.
 pub(crate) const SUPERSESSION_LINK_OP: usize = 0;
 
-/// `supersede` as a world change at `eff`: links old → new with the supersession
-/// stamped at the write stamp, flips old's belief-state to "superseded", truncates
-/// old's currently believed row that contains `eff` there and closes its rows from
-/// `eff` on. The link matches only a currently asserted `old` that is `visible-to`
-/// `actor`, whose open rows were all recorded at or before the write stamp and one of
-/// which contains `eff`; any other `old` matches no row and rolls the whole batch back.
+/// What a supersede does to the old belief's intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupersessionWindow {
+    /// The world changed at `eff`: the old belief must hold there, and its intervals
+    /// end at `eff`.
+    WorldChange(DateTime),
+    /// The old belief was wrong all along: its currently believed intervals close,
+    /// first copied onto the new belief when `inherit` is set.
+    Correction { inherit: bool },
+}
+
+/// `supersede`: links old → new with the supersession stamped at the write stamp and
+/// flips old's belief-state to "superseded". As a world change at `eff`, it then
+/// truncates old's currently believed row that contains `eff` there and closes its
+/// rows from `eff` on; as a correction, it copies old's currently believed rows onto
+/// new when `inherit` is set, then closes them all. The link matches only a currently
+/// asserted `old` that is `visible-to` `actor` and whose open rows were all recorded
+/// at or before the write stamp, and, for a world change, one of which contains
+/// `eff`; any other `old` matches no row and rolls the whole batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
     old: &MemId,
     new_id: &MemId,
     reason: &str,
-    eff: DateTime,
+    window: SupersessionWindow,
 ) -> Vec<GraphWrite> {
     let mut link = Params::new();
     link.s("oid", old.0.clone());
@@ -565,15 +607,20 @@ pub(crate) fn supersession_ops(
     link.s("reason", reason);
     link.stamp("now");
     link.s("aid", actor.0.clone());
-    link.dt("eff", eff);
+    let window_guard = match window {
+        SupersessionWindow::WorldChange(eff) => {
+            link.dt("eff", eff);
+            "\n           true == holds-at($o, $eff);"
+        }
+        SupersessionWindow::Correction { .. } => "",
+    };
     let link_op = link
         .write(&format!(
             "match
            $o isa belief, has concept-id $oc, has belief-state \"asserted\"; $oc == $oid;
            $ag isa agent, has agent-id $aa; $aa == $aid;
            true == visible-to($o, $ag);
-           {skew}
-           true == holds-at($o, $eff);
+           {skew}{window_guard}
            $n isa belief, has concept-id $nc; $nc == $nid;
          insert supersession (superseded: $o, superseding: $n),
              has supersession-reason == $reason, has created-at == $now;",
@@ -590,12 +637,20 @@ pub(crate) fn supersession_ops(
         )
         .expecting(1);
 
-    vec![
-        link_op,
-        flip_op,
-        truncate_validity_op(old, eff),
-        close_validity_from_op(old, eff),
-    ]
+    let mut ops = vec![link_op, flip_op];
+    match window {
+        SupersessionWindow::WorldChange(eff) => {
+            ops.push(truncate_validity_op(old, eff));
+            ops.push(close_validity_from_op(old, eff));
+        }
+        SupersessionWindow::Correction { inherit } => {
+            if inherit {
+                ops.extend(inherit_validity_ops(old, new_id));
+            }
+            ops.push(close_open_validity_op(old));
+        }
+    }
+    ops
 }
 
 /// The index of [`retraction_ops`]' `visible-to`-gated link op, the first op a
@@ -1137,17 +1192,17 @@ pub(crate) fn believed_as_of_chunks_read(vt: DateTime, tt: DateTime, actor: &Act
     )
 }
 
-/// Matches belief `id` when it is asserted and `visible-to` `actor`: the first
+/// The belief-state of belief `id` when it is `visible-to` `actor`: the first
 /// condition a refused supersede or retract is worded by.
-pub(crate) fn current_visible_belief_read(id: &MemId, actor: &ActorId) -> Read {
+pub(crate) fn visible_belief_state_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
     p.read(
-        "match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $bid;
+        "match $b isa belief, has concept-id $bc, has belief-state $s; $bc == $bid;
                $ag isa agent, has agent-id $aa; $aa == $aid;
                true == visible-to($b, $ag);
-         fetch { \"ok\": $bc };",
+         fetch { \"state\": $s };",
     )
 }
 
@@ -1161,6 +1216,69 @@ pub(crate) fn holds_at_read(id: &MemId, t: DateTime) -> Read {
         "match $b isa belief, has concept-id $bc; $bc == $bid;
                true == holds-at($b, $t);
          fetch { \"ok\": $bc };",
+    )
+}
+
+/// The `valid-from` of belief `id`'s currently believed row that contains world time
+/// `t`, as `held-since` reads it, when `id` is `visible-to` `actor`.
+pub(crate) fn held_since_read(id: &MemId, actor: &ActorId, t: DateTime) -> Read {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.s("aid", actor.0.clone());
+    p.dt("t", t);
+    p.read(
+        "match $b isa belief, has concept-id $bc; $bc == $bid;
+               $ag isa agent, has agent-id $aa; $aa == $aid;
+               true == visible-to($b, $ag);
+               let $vf in held-since($b, $t);
+         fetch { \"vf\": $vf };",
+    )
+}
+
+/// The belief that supersedes belief `id`, when both are `visible-to` `actor`.
+pub(crate) fn visible_successor_read(id: &MemId, actor: &ActorId) -> Read {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.s("aid", actor.0.clone());
+    p.read(
+        "match $o isa belief, has concept-id $oc; $oc == $bid;
+               $ag isa agent, has agent-id $aa; $aa == $aid;
+               supersession (superseded: $o, superseding: $n);
+               $n isa belief, has concept-id $nc;
+               true == visible-to($o, $ag);
+               true == visible-to($n, $ag);
+         fetch { \"id\": $nc };",
+    )
+}
+
+/// `knowledge-diff($vt, $tt)` restricted to beliefs `visible-to` `actor`: each
+/// belief's id and its change, sorted by id.
+pub(crate) fn knowledge_diff_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
+    let mut p = Params::new();
+    p.dt("vt", vt);
+    p.dt("tt", tt);
+    p.s("aid", actor.0.clone());
+    p.read(
+        "match $ag isa agent, has agent-id $aa; $aa == $aid;
+               let $b, $change in knowledge-diff($vt, $tt);
+               true == visible-to($b, $ag);
+               $b has concept-id $bid;
+         sort $bid asc;
+         fetch { \"id\": $bid, \"change\": $change };",
+    )
+}
+
+/// `canonical-entity-as-of($rec, $vt, $tt)` of record `rec`.
+pub(crate) fn canonical_entity_as_of_read(rec: &ConceptId, vt: DateTime, tt: DateTime) -> Read {
+    let mut p = Params::new();
+    p.s("rid", rec.0.clone());
+    p.dt("vt", vt);
+    p.dt("tt", tt);
+    p.read(
+        "match $r isa concept, has concept-id $rc; $rc == $rid;
+               let $o in canonical-entity-as-of($r, $vt, $tt);
+               $o has concept-id $oid;
+         fetch { \"id\": $oid };",
     )
 }
 

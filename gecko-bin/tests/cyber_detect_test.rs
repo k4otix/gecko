@@ -26,7 +26,7 @@ use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, ConceptId, DerivationMethod, GraphReader,
     ProvenanceSource, RunContext, Visibility,
 };
-use gecko_extension_api::{EpistemicWriter, MemId};
+use gecko_extension_api::{EpistemicWriter, MemId, SupersedeMode};
 use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -209,10 +209,14 @@ async fn precision_ignores_a_superseded_disposition() {
                 visibility: Visibility::Private,
                 confidence: Some(0.5),
                 entrenchment: None,
+                valid_from: None,
+                valid_to: None,
             },
             "corrected",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("supersede the false-positive disposition");
 
     let prec = call(
@@ -256,10 +260,14 @@ async fn precision_with_no_asserted_dispositions_is_null() {
                 visibility: Visibility::Private,
                 confidence: Some(0.5),
                 entrenchment: None,
+                valid_from: None,
+                valid_to: None,
             },
             "corrected",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("supersede the false-positive disposition");
 
     let prec = call(
@@ -340,6 +348,8 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
         visibility: Visibility::Private,
         confidence: Some(0.9),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     };
     let method = DerivationMethod::ExternalTool;
 

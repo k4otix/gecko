@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gecko_extension_api::{
     ActorId, BeliefState, Chunk, ConceptId, ContextBudget, DateTime, Embedder, EpistemicError,
-    EpistemicReader, FilterMeta, MemId, RecallQuery, RowCountMismatch, RunContext, SemanticIndex,
-    Visibility,
+    EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery, RowCountMismatch, RunContext,
+    SemanticIndex, Visibility,
 };
 use serde_json::Value;
 
@@ -100,18 +100,18 @@ impl MemWriter {
         Ok(dedup_mapped(&docs, MemId))
     }
 
-    /// `believed-as-of($vt, $tt)`: the beliefs visible to the run's actor that, as
-    /// recorded at system time `tt`, held at world time `vt`, newest start of the
-    /// answering interval first. The index is never consulted (invariant 8).
-    pub async fn believed_as_of(
+    /// `canonical-entity-as-of($rec, $vt, $tt)` — the transitive closure over
+    /// **provable** resolutions that, as recorded at system time `tt`, held at world
+    /// time `vt`.
+    pub async fn canonical_entity_as_of(
         &self,
-        ctx: &RunContext,
+        rec: &ConceptId,
         vt: DateTime,
         tt: DateTime,
-    ) -> Result<Vec<MemId>> {
-        let (q, v, r) = tql::believed_as_of_chunks_read(vt, tt, &ctx.actor);
+    ) -> Result<Vec<ConceptId>> {
+        let (q, v, r) = tql::canonical_entity_as_of_read(rec, vt, tt);
         let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(dedup_mapped(&docs, MemId))
+        Ok(dedup_mapped(&docs, ConceptId))
     }
 
     // ── Retrieval-provenance write path ──────────────────────────────────────
@@ -149,16 +149,11 @@ impl MemWriter {
 
     // ── Recall paths (invariant 8) ───────────────────────────────────────────
 
-    /// As-of-time-T recall: the beliefs `believed-at` `at` that are `visible-to` the
-    /// run's actor, newest first and truncated to budget. It **never touches the
-    /// index** (present-state only).
-    async fn recall_as_of(
-        &self,
-        ctx: &RunContext,
-        at: DateTime,
-        budget: ContextBudget,
-    ) -> Result<Vec<Chunk>> {
-        let (q, v, r) = tql::believed_at_chunks_read(at, &ctx.actor);
+    /// As-of recall: the beliefs `visible-to` the run's actor that `read` returns,
+    /// newest start of the answering interval first and truncated to budget. It
+    /// **never touches the index** (present-state only).
+    async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
+        let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(docs
             .iter()
@@ -284,9 +279,20 @@ impl EpistemicReader for MemWriter {
         q: RecallQuery,
         budget: ContextBudget,
     ) -> Result<Vec<Chunk>> {
-        // As-of-T ⇒ temporal path; SKIP the index entirely (invariant 8).
-        if let Some(t) = q.as_of {
-            return self.recall_as_of(ctx, t, budget).await;
+        // Either time set ⇒ temporal path; SKIP the index entirely (invariant 8).
+        // `as_of` alone is current knowledge about it, `known_at` alone is as known
+        // then about then, and both read world time `as_of` as recorded at `known_at`.
+        let as_of_read = match (q.as_of, q.known_at) {
+            (None, None) => None,
+            (Some(vt), None) => Some(tql::believed_at_chunks_read(vt, &ctx.actor)),
+            (vt, Some(tt)) => Some(tql::believed_as_of_chunks_read(
+                vt.unwrap_or(tt),
+                tt,
+                &ctx.actor,
+            )),
+        };
+        if let Some(read) = as_of_read {
+            return self.recall_as_of(read, budget).await;
         }
         // Present-state: index-seeded when configured, else non-vector fallback.
         match (&self.embedder, &self.index) {
@@ -307,6 +313,46 @@ impl EpistemicReader for MemWriter {
         let (q, v, r) = tql::believed_at_chunks_read(at, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
+    }
+
+    async fn believed_as_of(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<MemId>> {
+        // Temporal path; the index is NEVER consulted (invariant 8).
+        let (q, v, r) = tql::believed_as_of_chunks_read(vt, tt, &ctx.actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        Ok(dedup_mapped(&docs, MemId))
+    }
+
+    async fn knowledge_diff(
+        &self,
+        ctx: &RunContext,
+        vt: DateTime,
+        tt: DateTime,
+    ) -> Result<Vec<(MemId, KnowledgeChange)>> {
+        let (q, v, r) = tql::knowledge_diff_read(vt, tt, &ctx.actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        let mut diff = docs
+            .iter()
+            .map(|d| {
+                let change = match str_field(d, "change").as_str() {
+                    "dropped" => KnowledgeChange::Dropped,
+                    "added" => KnowledgeChange::Added,
+                    other => {
+                        return Err(EpistemicError::Storage(format!(
+                            "knowledge-diff returned an unknown change `{other}`"
+                        )));
+                    }
+                };
+                Ok((MemId::new(str_field(d, "id")), change))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        diff.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        diff.dedup();
+        Ok(diff)
     }
 
     async fn blast_radius(&self, retracted: MemId) -> Result<Vec<MemId>> {

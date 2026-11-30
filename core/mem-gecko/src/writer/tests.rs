@@ -7,7 +7,7 @@ use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, ContextBudget, DerivationMethod, EpistemicReader,
     EpistemicWriter, FilterMeta, ProvenanceSource, RecallQuery, RunContext, Visibility,
 };
-use gecko_extension_api::{GraphReader, GraphWrite};
+use gecko_extension_api::{GraphReader, GraphWrite, SupersedeMode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
@@ -52,6 +52,8 @@ fn belief() -> BeliefDraft {
         visibility: Visibility::Private,
         confidence: Some(0.7),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -226,6 +228,7 @@ async fn a_retrieval_event_mismatch_names_the_event() {
             RecallQuery {
                 text: "q".into(),
                 as_of: None,
+                known_at: None,
             },
             ContextBudget { max_chunks: 1 },
         )
@@ -340,8 +343,10 @@ async fn supersede_survives_a_failing_remove() {
         old.clone(),
         belief(),
         "found contradicting evidence",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .expect("supersede must succeed even when the index errors");
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
 }
@@ -355,9 +360,16 @@ async fn supersede_without_embedder_never_removes() {
         None, // no embedder
         Some(idx.clone()),
     );
-    w.supersede(&ctx(), MemId::new("mem/bel/OLD"), belief(), "reason")
-        .await
-        .unwrap();
+    w.supersede(
+        &ctx(),
+        MemId::new("mem/bel/OLD"),
+        belief(),
+        "reason",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .map(|s| s.id)
+    .unwrap();
     assert_eq!(
         idx.removes.load(Ordering::SeqCst),
         0,
@@ -1299,7 +1311,7 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         &MemId::new("mem/bel/old"),
         &MemId::new("mem/bel/new"),
         "revised",
-        eff,
+        crate::tql::SupersessionWindow::WorldChange(eff),
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
     assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
@@ -1653,8 +1665,10 @@ async fn a_slow_supersede_leaves_other_tasks_running() {
         MemId::new("mem/bel/OLD"),
         belief(),
         "newer evidence",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     let seen = ticks.load(Ordering::SeqCst);
     assert!(
@@ -1743,7 +1757,13 @@ async fn a_dropped_supersede_still_indexes_the_new_belief() {
     let (w, drift) = writer_over(OkEmbedder, idx.clone());
     let c = ctx();
     tokio::select! {
-        _ = w.supersede(&c, MemId::new("mem/bel/OLD"), belief(), "newer") => {
+        _ = w.supersede(
+            &c,
+            MemId::new("mem/bel/OLD"),
+            belief(),
+            "newer",
+            SupersedeMode::WorldChange,
+        ) => {
             panic!("finished")
         }
         _ = tokio::time::sleep(ms(50)) => {}
@@ -1812,9 +1832,16 @@ async fn supersede_indexes_the_new_belief_when_the_remove_fails() {
         ..Default::default()
     });
     let (w, drift) = writer_over(OkEmbedder, idx.clone());
-    w.supersede(&ctx(), MemId::new("mem/bel/OLD"), belief(), "newer")
-        .await
-        .unwrap();
+    w.supersede(
+        &ctx(),
+        MemId::new("mem/bel/OLD"),
+        belief(),
+        "newer",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .map(|s| s.id)
+    .unwrap();
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
     assert_eq!(idx.upserts.lock().unwrap().len(), 1);
     assert!(drift.is_raised());
@@ -1844,6 +1871,7 @@ fn recall_query() -> RecallQuery {
     RecallQuery {
         text: "q".into(),
         as_of: None,
+        known_at: None,
     }
 }
 
@@ -2077,12 +2105,227 @@ async fn writes_without_an_index_succeed_and_raise_no_drift() {
         w.assert_belief(&c, belief(), &[], LlmSynthesis)
             .await
             .unwrap();
-        w.supersede(&c, MemId::new("mem/bel/OLD"), belief(), "newer")
-            .await
-            .unwrap();
+        w.supersede(
+            &c,
+            MemId::new("mem/bel/OLD"),
+            belief(),
+            "newer",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .map(|s| s.id)
+        .unwrap();
         w.retract(&c, MemId::new("mem/bel/OLD"), None)
             .await
             .unwrap();
         assert!(!drift.is_raised());
+    }
+}
+
+// ── Index membership follows world-time windows ──────────────────────────────
+
+/// A graph that stamps every write at a fixed instant and answers each read by its
+/// query text: `held-since` with `held_since`, the belief enumeration with those of
+/// `beliefs` whose window has not ended at the read's `$now`, and every other read
+/// with nothing.
+struct WindowedGraph {
+    stamp: gecko_extension_api::DateTime,
+    held_since: gecko_extension_api::DateTime,
+    /// `(id, valid-to)` of each belief with a currently believed row.
+    beliefs: Mutex<Vec<(String, Option<gecko_extension_api::DateTime>)>>,
+}
+#[async_trait]
+impl GraphStore for WindowedGraph {
+    async fn write(&self, _ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
+        Ok(Some(self.stamp))
+    }
+}
+#[async_trait]
+impl GraphReader for WindowedGraph {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[gecko_extension_api::GraphValue],
+    ) -> Result<Vec<Value>> {
+        if query.contains("held-since(") {
+            return Ok(vec![
+                serde_json::json!({ "vf": self.held_since.to_rfc3339() }),
+            ]);
+        }
+        if !query.contains("belief-validity") {
+            return Ok(vec![]);
+        }
+        let now = vars
+            .iter()
+            .position(|v| v == "now")
+            .and_then(|i| match &row[i] {
+                gecko_extension_api::GraphValue::Datetime(t) => Some(*t),
+                _ => None,
+            })
+            .expect("the enumeration binds $now");
+        Ok(self
+            .beliefs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, vt)| vt.is_none_or(|vt| vt > now))
+            .map(|(id, _)| {
+                serde_json::json!({ "id": id, "text": "a claim", "owner": "agent-1", "vis": "private" })
+            })
+            .collect())
+    }
+}
+
+fn utc(s: &str) -> gecko_extension_api::DateTime {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+}
+
+#[tokio::test]
+async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() {
+    let stamp = chrono::Utc::now();
+    let graph = Arc::new(WindowedGraph {
+        stamp,
+        held_since: stamp - chrono::Duration::days(30),
+        beliefs: Mutex::new(vec![]),
+    });
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
+    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let eff = stamp + chrono::Duration::days(10);
+    let new = w
+        .supersede(
+            &ctx(),
+            MemId::new("mem/bel/OLD"),
+            BeliefDraft {
+                valid_from: Some(eff),
+                ..belief()
+            },
+            "changes in ten days",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.mode, SupersedeMode::WorldChange);
+    let held = idx.ids().unwrap();
+    assert!(
+        held.contains(&ConceptId("mem/bel/OLD".into())),
+        "the old belief holds until eff, so it keeps its vector: {held:?}"
+    );
+    assert!(
+        held.contains(&ConceptId(new.id.0.clone())),
+        "the successor is indexed when written: {held:?}"
+    );
+
+    // After eff, the graph's old row has ended; the next reconcile drops the vector.
+    *graph.beliefs.lock().unwrap() = vec![(new.id.0.clone(), None)];
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.removed), (0, 1));
+    assert_eq!(
+        idx.ids().unwrap(),
+        [ConceptId(new.id.0.clone())].into_iter().collect()
+    );
+
+    // A world change effective by the write stamp replaces the vector at once.
+    let run = RunContext::new(
+        ActorId::new("agent-1"),
+        ProvenanceSource::Manual,
+        stamp - chrono::Duration::seconds(1),
+    );
+    let now = w
+        .supersede(
+            &run,
+            new.id.clone(),
+            belief(),
+            "changed already",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        idx.ids().unwrap(),
+        [ConceptId(now.id.0)].into_iter().collect()
+    );
+}
+
+#[tokio::test]
+async fn reconcile_drops_a_belief_whose_window_ended() {
+    let ended = utc("2026-01-01T00:00:00Z");
+    let graph = Arc::new(WindowedGraph {
+        stamp: chrono::Utc::now(),
+        held_since: ended,
+        beliefs: Mutex::new(vec![
+            ("mem/bel/ended".into(), Some(ended)),
+            (
+                "mem/bel/ends-later".into(),
+                Some(utc("2999-01-01T00:00:00Z")),
+            ),
+            ("mem/bel/open".into(), None),
+        ]),
+    });
+    let idx = Arc::new(ScriptedIndex::new(
+        "test-embedder",
+        false,
+        &["mem/bel/ended", "mem/bel/ends-later", "mem/bel/open"],
+    ));
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.removed), (0, 1));
+    assert_eq!(
+        idx.ids().unwrap(),
+        ["mem/bel/ends-later", "mem/bel/open"]
+            .into_iter()
+            .map(|id| ConceptId(id.into()))
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn an_assert_whose_window_already_ended_is_not_indexed() {
+    let stamp = chrono::Utc::now();
+    let graph = Arc::new(WindowedGraph {
+        stamp,
+        held_since: stamp,
+        beliefs: Mutex::new(vec![]),
+    });
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let past = BeliefDraft {
+        valid_from: Some(stamp - chrono::Duration::days(60)),
+        valid_to: Some(stamp - chrono::Duration::days(30)),
+        ..belief()
+    };
+    w.assert_belief(&ctx(), past, &[], LlmSynthesis)
+        .await
+        .unwrap();
+    assert_eq!(idx.len(), 0, "a historical fact is never indexed");
+    let expiring = BeliefDraft {
+        valid_to: Some(stamp + chrono::Duration::days(30)),
+        ..belief()
+    };
+    let id = w
+        .assert_belief(&ctx(), expiring, &[], LlmSynthesis)
+        .await
+        .unwrap();
+    assert_eq!(
+        idx.ids().unwrap(),
+        [ConceptId(id.0)].into_iter().collect(),
+        "a belief whose window has not ended is indexed"
+    );
+}
+
+#[test]
+fn a_window_must_end_after_it_starts() {
+    let t = utc("2026-03-01T00:00:00Z");
+    assert!(super::beliefs::validate_window(t, None).is_ok());
+    assert!(
+        super::beliefs::validate_window(t, Some(t + chrono::Duration::microseconds(1))).is_ok()
+    );
+    for vt in [t, t - chrono::Duration::days(1)] {
+        assert!(matches!(
+            super::beliefs::validate_window(t, Some(vt)),
+            Err(EpistemicError::InvalidInput(_))
+        ));
     }
 }

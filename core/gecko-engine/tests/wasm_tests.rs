@@ -619,7 +619,8 @@ impl gecko_extension_api::EpistemicWriter for UnreachableWriter {
         _: gecko_extension_api::MemId,
         _: gecko_extension_api::BeliefDraft,
         _: &str,
-    ) -> Result<gecko_extension_api::MemId, gecko_extension_api::EpistemicError> {
+        _: gecko_extension_api::SupersedeMode,
+    ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
         unreachable!("supersede")
     }
     async fn contest(

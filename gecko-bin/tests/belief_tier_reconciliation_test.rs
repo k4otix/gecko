@@ -29,7 +29,7 @@ use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, ConceptId, ContextBudget, DerivationMethod, Embedder,
     EpisodeDraft, EpistemicWriter, GraphValue, GraphWrite, MemId, Outcome, ProvenanceSource,
-    RecallQuery, RunContext, Visibility,
+    RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use mem_gecko::{BELIEF_TIER_ROOT, BeliefEdgeRegistry, MemWriter};
@@ -531,6 +531,8 @@ fn guest_draft(ctx: &RunContext, text: &str, confidence: Option<f64>) -> BeliefD
         visibility: Visibility::Private,
         confidence,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -703,6 +705,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
             RecallQuery {
                 text: T_Q.to_string(),
                 as_of: None,
+                known_at: None,
             },
             ContextBudget { max_chunks: 5 },
         )
@@ -724,8 +727,15 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
         .await
         .expect("ref derive b1");
     let s = ref_writer
-        .supersede(&ctx, b1, guest_draft(&ctx, T_S, None), "revised")
+        .supersede(
+            &ctx,
+            b1,
+            guest_draft(&ctx, T_S, None),
+            "revised",
+            SupersedeMode::WorldChange,
+        )
         .await
+        .map(|s| s.id)
         .expect("ref supersede");
     ref_writer
         .contest(&ctx, &[s.clone(), b2.clone()])
@@ -770,6 +780,8 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
                 visibility: Visibility::Private,
                 confidence: Some(confidence),
                 entrenchment: None,
+                valid_from: None,
+                valid_to: None,
             },
             &[],
             DerivationMethod::ExternalTool,
@@ -793,6 +805,8 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
                 visibility: Visibility::Private,
                 confidence: None,
                 entrenchment: None,
+                valid_from: None,
+                valid_to: None,
             },
             &[],
             DerivationMethod::HumanAssertion,

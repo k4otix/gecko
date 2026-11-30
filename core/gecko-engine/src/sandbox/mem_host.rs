@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, Visibility, shown,
-    whole_number,
+    EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, SupersedeMode,
+    Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -323,6 +323,8 @@ fn belief_draft_from_payload(ctx: &RunContext, p: &Value) -> Result<BeliefDraft,
         visibility: Visibility::Private,
         confidence: opt_number(p, "confidence")?,
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     })
 }
 
@@ -372,11 +374,11 @@ pub async fn dispatch_mem_call(
             let old = MemId::new(req_str(p, "old")?);
             let belief = belief_draft_from_payload(ctx, p)?;
             let reason = opt_str(p, "reason")?.unwrap_or("");
-            let id = writer
-                .supersede(ctx, old, belief, reason)
+            let superseded = writer
+                .supersede(ctx, old, belief, reason, SupersedeMode::WorldChange)
                 .await
                 .map_err(err)?;
-            Ok(json!({ "id": id.0 }))
+            Ok(json!({ "id": superseded.id.0 }))
         }
         MemHostFn::Contest => {
             let claims = required_mem_ids(p, "claims")?;
@@ -443,7 +445,11 @@ pub async fn dispatch_mem_recall(
         max_chunks: opt_positive_int(p, "max_chunks")?.unwrap_or(DEFAULT_RECALL_MAX_CHUNKS),
     };
 
-    let query = RecallQuery { text, as_of };
+    let query = RecallQuery {
+        text,
+        as_of,
+        known_at: None,
+    };
     let chunks = reader
         .recall(ctx, query, budget)
         .await
@@ -630,6 +636,23 @@ mod tests {
             _ctx: &RunContext,
             _at: DateTime,
         ) -> std::result::Result<Vec<MemId>, EpistemicError> {
+            Ok(vec![])
+        }
+        async fn believed_as_of(
+            &self,
+            _ctx: &RunContext,
+            _vt: DateTime,
+            _tt: DateTime,
+        ) -> std::result::Result<Vec<MemId>, EpistemicError> {
+            Ok(vec![])
+        }
+        async fn knowledge_diff(
+            &self,
+            _ctx: &RunContext,
+            _vt: DateTime,
+            _tt: DateTime,
+        ) -> std::result::Result<Vec<(MemId, gecko_extension_api::KnowledgeChange)>, EpistemicError>
+        {
             Ok(vec![])
         }
         async fn blast_radius(
@@ -856,12 +879,16 @@ mod tests {
             _: MemId,
             belief: BeliefDraft,
             reason: &str,
-        ) -> Result<MemId, EpistemicError> {
+            mode: SupersedeMode,
+        ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             *self.probed.lock().unwrap() = Some(Probed::Supersede {
                 reason: reason.to_string(),
                 confidence: belief.confidence,
             });
-            Ok(MemId::new("mem/bel/probe"))
+            Ok(gecko_extension_api::Superseded {
+                id: MemId::new("mem/bel/probe"),
+                mode,
+            })
         }
         async fn contest(
             &self,

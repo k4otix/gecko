@@ -24,7 +24,7 @@ use gecko_extension_api::GeckoExtension;
 use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
     Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
-    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, Visibility,
+    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
 use ulid::Ulid;
@@ -133,6 +133,8 @@ fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -595,8 +597,10 @@ async fn believed_at_reads_across_a_supersede() {
             old.clone(),
             belief("revised view", "agent-1", 0.8),
             "revised",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
 
     let ctx = ctx_at("agent-1", dt("2026-06-01T00:00:00Z"));
@@ -665,8 +669,10 @@ async fn a_world_change_inside_a_closed_window_truncates_it_at_eff() {
             old.clone(),
             belief("sooner", "agent-1", 0.8),
             "revised",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let (jan1, jan2, dec1) = (
         dt("2026-01-01T00:00:00Z"),
@@ -697,8 +703,10 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
         theirs.clone(),
         belief("mine", "agent-1", 0.8),
         "takeover",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .expect_err("another agent's private belief cannot be superseded");
     assert_eq!(validity_rows(&fx, &theirs).await, before);
     assert!(before.iter().all(|r| r.3.is_none()), "{before:?}");
@@ -710,8 +718,10 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
         old.clone(),
         belief("second", "agent-1", 0.8),
         "revised",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     let before = validity_rows(&fx, &old).await;
     w.supersede(
@@ -719,8 +729,10 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
         old.clone(),
         belief("third", "agent-1", 0.8),
         "again",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .expect_err("a superseded belief cannot be superseded again");
     assert_eq!(validity_rows(&fx, &old).await, before);
 
@@ -738,8 +750,10 @@ async fn a_supersede_chain_gives_the_middle_belief_its_window() {
             a.clone(),
             belief("b", "agent-1", 0.8),
             "to b",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let c = w
         .supersede(
@@ -747,8 +761,10 @@ async fn a_supersede_chain_gives_the_middle_belief_its_window() {
             b.clone(),
             belief("c", "agent-1", 0.8),
             "to c",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let ctx = ctx_at("agent-1", dt("2026-12-01T00:00:00Z"));
     for (at, want) in [
@@ -775,8 +791,10 @@ async fn as_of_recall_reads_across_a_supersede() {
             old.clone(),
             belief("revised view", "agent-1", 0.8),
             "revised",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let run = dt("2026-06-01T00:00:00Z");
     assert_eq!(
@@ -947,8 +965,10 @@ async fn gate_and_is_superseded_exclude_superseded_beliefs() {
             old.clone(),
             belief("revised view", "agent-1", 0.9),
             "new evidence",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
 
     assert!(w.is_superseded(&old).await.unwrap(), "old is superseded");
@@ -1070,8 +1090,10 @@ async fn gate_excludes_superseded_and_expired_beliefs() {
         old.clone(),
         belief("new view", "agent-1", 0.9),
         "moved on",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     assert!(
         !w.gate(&old, &agent, now).await.unwrap(),
@@ -1131,8 +1153,10 @@ async fn supersede_rejects_lower_entrenchment_and_leaves_graph_unchanged() {
             held.clone(),
             belief_ent("cheap guess", "agent-1", 0.3, Entrenchment::Llm),
             "llm wants to overwrite",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect_err("a lower-entrenchment belief cannot supersede a higher one");
     assert!(matches!(err, EpistemicError::EntrenchmentViolation(_)));
 
@@ -1171,8 +1195,10 @@ async fn supersede_of_a_missing_belief_errors_and_commits_nothing() {
             MemId::new("mem/bel/does-not-exist"),
             belief("orphan replacement", "agent-1", 0.5),
             "r",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect_err("superseding a missing belief must fail");
     let EpistemicError::Storage(msg) = &err else {
         panic!("expected Storage, got {err:?}");
@@ -1226,14 +1252,28 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
         )
         .await
         .unwrap();
-    w.supersede(&ctx, a.clone(), belief("belief b", "agent-1", 0.6), "r")
-        .await
-        .expect("the first supersede succeeds");
+    w.supersede(
+        &ctx,
+        a.clone(),
+        belief("belief b", "agent-1", 0.6),
+        "r",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .map(|s| s.id)
+    .expect("the first supersede succeeds");
 
     let msg = storage_msg(
-        w.supersede(&ctx, a.clone(), belief("belief c", "agent-1", 0.7), "r")
-            .await
-            .expect_err("a superseded belief cannot be superseded again"),
+        w.supersede(
+            &ctx,
+            a.clone(),
+            belief("belief c", "agent-1", 0.7),
+            "r",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .map(|s| s.id)
+        .expect_err("a superseded belief cannot be superseded again"),
     );
     for want in [
         a.0.as_str(),
@@ -1273,9 +1313,16 @@ async fn superseding_a_retracted_belief_is_refused() {
     .await;
 
     let msg = storage_msg(
-        w.supersede(&ctx, a.clone(), belief("replacement", "agent-1", 0.6), "r")
-            .await
-            .expect_err("a retracted belief cannot be superseded"),
+        w.supersede(
+            &ctx,
+            a.clone(),
+            belief("replacement", "agent-1", 0.6),
+            "r",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .map(|s| s.id)
+        .expect_err("a retracted belief cannot be superseded"),
     );
     assert!(msg.contains(&a.0), "{msg}");
     assert!(msg.contains("nothing was committed"), "{msg}");
@@ -1330,8 +1377,10 @@ async fn superseding_another_agents_private_belief_is_refused_and_commits_nothin
             private.clone(),
             belief("b's replacement", "agent-b", 0.6),
             "r",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect_err("another agent's private belief cannot be superseded"),
     );
     for want in [
@@ -1374,8 +1423,10 @@ async fn superseding_another_agents_private_user_stated_belief_reports_not_visib
             private.clone(),
             belief_ent("b's cheap guess", "agent-b", 0.3, Entrenchment::Llm),
             "r",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect_err("another agent's private belief cannot be superseded");
     let msg = storage_msg(err);
     for want in [
@@ -1411,8 +1462,10 @@ async fn superseding_a_team_belief_of_another_agent_is_allowed() {
         team.clone(),
         belief("b's revision", "agent-b", 0.6),
         "r",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .expect("a team belief is visible to another agent and may be superseded");
     assert_eq!(belief_state(&fx, &team).await, "superseded");
     assert_eq!(supersessions_of(&fx, &team).await, 1);
@@ -1857,8 +1910,10 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
             v1.clone(),
             belief_ent("v2", "agent-1", 0.9, Entrenchment::UserStated),
             "revised by the same authority",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("equal-entrenchment supersede succeeds");
     assert!(w.is_superseded(&v1).await.unwrap(), "v1 is superseded");
     assert!(!w.is_superseded(&v2).await.unwrap(), "v2 is current");
@@ -1884,8 +1939,10 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
                 Entrenchment::Inferred,
             ),
             "upgraded",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("higher-entrenchment supersede succeeds");
     assert!(
         w.is_superseded(&weak).await.unwrap(),
@@ -1981,8 +2038,10 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
             to_supersede.clone(),
             belief("replacement", "agent-1", 0.9),
             "obsoleted",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
 
     // The index deliberately surfaces the SUPERSEDED id first, then the kept id.
@@ -2034,6 +2093,7 @@ async fn recall_as_of_t_skips_the_index_entirely() {
     let q = RecallQuery {
         text: "historical".into(),
         as_of: Some(dt("2026-02-01T00:00:00Z")),
+        known_at: None,
     };
     let chunks = w
         .recall(
@@ -2083,6 +2143,7 @@ async fn recall_as_of(
         RecallQuery {
             text: String::new(),
             as_of: Some(as_of),
+            known_at: None,
         },
         ContextBudget { max_chunks },
     )
@@ -2743,6 +2804,7 @@ async fn recall_now(w: &MemWriter, actor: &str, at: DateTime) -> Vec<MemId> {
         RecallQuery {
             text: String::new(),
             as_of: None,
+            known_at: None,
         },
         ContextBudget { max_chunks: 20 },
     )
@@ -2993,8 +3055,10 @@ async fn retracting_a_superseded_belief_is_refused() {
         old.clone(),
         belief("second view", "agent-1", 0.8),
         "revised",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     let msg = storage_msg(
         w.retract(
@@ -3093,9 +3157,16 @@ async fn retract_reports_the_visible_current_beliefs_that_rested_on_it() {
         .unwrap();
     let p = derive("p", root.clone(), ctx_at("agent-2", at), "agent-2").await;
     let s = derive("s", root.clone(), me.clone(), "agent-1").await;
-    w.supersede(&me, s.clone(), belief("s2", "agent-1", 0.6), "revised")
-        .await
-        .unwrap();
+    w.supersede(
+        &me,
+        s.clone(),
+        belief("s2", "agent-1", 0.6),
+        "revised",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .map(|s| s.id)
+    .unwrap();
     let x = derive("x", root.clone(), me.clone(), "agent-1").await;
     w.retract(&me, x.clone(), None).await.unwrap();
     w.rests_on(&me, root.clone(), std::slice::from_ref(&d1))
@@ -3389,8 +3460,10 @@ async fn rests_on_accepts_a_superseded_assumption() {
         old.clone(),
         belief("second view", "agent-1", 0.8),
         "revised",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     let dependent = assert_at(&w, "agent-1", "2026-02-02T00:00:00Z", "built on the first").await;
     w.rests_on(
@@ -3747,8 +3820,10 @@ async fn late_world_change(fx: &Fixture) -> (MemId, MemId, MemId) {
             b1.clone(),
             belief("host x is internet-facing", "agent-1", 0.8),
             "exposed since feb 15",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     (b1, b2, ep)
 }
@@ -3884,8 +3959,10 @@ async fn a_world_change_never_rewrites_a_committed_valid_to() {
             b2,
             belief("host x is decommissioned", "agent-1", 0.8),
             "retired apr 1",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let after = all_validity_rows(&fx).await;
     let after_windows = windows(&after);
@@ -3926,8 +4003,10 @@ async fn a_same_instant_world_change_is_applied_as_a_correction() {
             b1.clone(),
             belief("second take", "agent-1", 0.8),
             "same run",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let after = fingerprint(&fx).await;
 
@@ -4047,8 +4126,10 @@ async fn edges_and_intervals_share_the_write_stamp() {
             b1.clone(),
             belief("b2", "agent-1", 0.8),
             "changed",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
     let superseded = fx
         .raw_fetch(&format!(
@@ -4240,8 +4321,10 @@ async fn a_world_change_outside_the_old_window_is_refused_and_commits_nothing() 
                 old.clone(),
                 belief("successor", "agent-1", 0.8),
                 "changed",
+                SupersedeMode::WorldChange,
             )
             .await
+            .map(|s| s.id)
             .expect_err("a world change outside the old window is refused"),
         );
         for want in [
@@ -4289,8 +4372,10 @@ async fn a_close_stamped_before_an_open_row_is_refused_and_commits_nothing() {
                 b.clone(),
                 belief("successor", "agent-1", 0.8),
                 "changed",
+                SupersedeMode::WorldChange,
             )
             .await
+            .map(|s| s.id)
             .expect_err("a supersede stamped before the open row is refused"),
     ];
     for err in refused {
@@ -4353,8 +4438,10 @@ async fn two_runs_in_one_process_never_trip_the_skew_guard() {
             b1.clone(),
             belief("second run's view", "agent-1", 0.8),
             "revised",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .expect("a later run supersedes on the shared stamper");
     second
         .retract(
@@ -4404,8 +4491,15 @@ async fn the_skew_refusal_does_not_reveal_an_invisible_belief() {
         async move {
             storage_msg(
                 early
-                    .supersede(ctx, id, belief("takeover", "agent-b", 0.5), "takeover")
+                    .supersede(
+                        ctx,
+                        id,
+                        belief("takeover", "agent-b", 0.5),
+                        "takeover",
+                        SupersedeMode::WorldChange,
+                    )
                     .await
+                    .map(|s| s.id)
                     .expect_err("refused"),
             )
         }
@@ -4547,8 +4641,10 @@ async fn belief_state_tracks_intervals() {
         ids[0].clone(),
         belief("changed", "agent-1", 0.8),
         "world change",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     changes.insert(ids[0].0.clone(), mar1);
     check_belief_states(&fx, &changes).await;
@@ -4557,8 +4653,10 @@ async fn belief_state_tracks_intervals() {
         ids[1].clone(),
         belief("correct", "agent-1", 0.8),
         "same instant",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     check_belief_states(&fx, &changes).await;
     w.retract(&ctx_at("agent-1", mar1), ids[2].clone(), None)
@@ -4639,8 +4737,10 @@ async fn index_membership_follows_current_intervals_not_state() {
             changed,
             belief("successor", "agent-1", 0.8),
             "world change",
+            SupersedeMode::WorldChange,
         )
         .await
+        .map(|s| s.id)
         .unwrap();
 
     let members: BTreeSet<MemId> = w
@@ -4685,16 +4785,20 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
         changes_later.clone(),
         belief("changed in march", "agent-1", 0.6),
         "changes on mar 1",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     w.supersede(
         &jan1,
         corrected.clone(),
         belief("correct", "agent-1", 0.6),
         "wrong all along",
+        SupersedeMode::WorldChange,
     )
     .await
+    .map(|s| s.id)
     .unwrap();
     let radius = w
         .retract(&ctx_at("agent-1", dt("2026-02-01T00:00:00Z")), root, None)
@@ -4769,8 +4873,10 @@ async fn two_racing_supersedes_commit_one() {
                 old,
                 belief(text, "agent-1", 0.8),
                 "revised",
+                SupersedeMode::WorldChange,
             )
             .await
+            .map(|s| s.id)
         })
     };
     let (ra, rb) = tokio::join!(
@@ -4805,9 +4911,16 @@ async fn a_racing_supersede_and_retract_commit_one() {
     let supersede = {
         let (ctx, old) = (ctx.clone(), old.clone());
         tokio::spawn(async move {
-            a.supersede(&ctx, old, belief("revised", "agent-1", 0.8), "revised")
-                .await
-                .map(|_| ())
+            a.supersede(
+                &ctx,
+                old,
+                belief("revised", "agent-1", 0.8),
+                "revised",
+                SupersedeMode::WorldChange,
+            )
+            .await
+            .map(|s| s.id)
+            .map(|_| ())
         })
     };
     let retract = {

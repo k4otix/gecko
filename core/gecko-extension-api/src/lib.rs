@@ -45,7 +45,7 @@ pub use belief_edge::{
 };
 pub use epistemic::{
     BeliefDraft, Chunk, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, Outcome, RecallQuery,
+    EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, Superseded,
 };
 pub use error::EpistemicError;
 pub use graph::{
