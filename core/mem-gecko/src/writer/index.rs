@@ -119,14 +119,21 @@ impl MemWriter {
         idx: &Arc<dyn gecko_extension_api::SemanticIndex>,
     ) -> Result<IndexReconciliation> {
         // The held ids are read before the graph, so an id another run commits and
-        // indexes meanwhile is at worst embedded again, never removed as stale.
-        let held = if idx.model_id() == emb.model_id() {
-            idx.ids()
-        } else {
-            None
+        // indexes meanwhile is at worst embedded again, never removed as stale. Every
+        // read of the index waits on its lock, which a persist holds, so each runs on
+        // the blocking pool.
+        let model_matches = idx.model_id() == emb.model_id();
+        let mut report = IndexReconciliation::default();
+        let Some((held, empty, len)) = read_index("held-id read", idx, move |index| {
+            let held = if model_matches { index.ids() } else { None };
+            (held, index.is_empty(), index.len())
+        })
+        .await
+        else {
+            report.failures = 1;
+            return Ok(report);
         };
         let graph = self.enumerate_current_state_embeddables().await?;
-        let mut report = IndexReconciliation::default();
         match held {
             Some(held) => {
                 let current: HashSet<&ConceptId> = graph.iter().map(|(id, _, _)| id).collect();
@@ -151,12 +158,16 @@ impl MemWriter {
                             .await;
                 }
                 report.failures += self.add_embedded(emb, idx, missing).await;
-                let after = idx.ids().unwrap_or_default();
-                report.removed = held.difference(&after).count();
-                report.added = after.difference(&held).count();
+                match read_index("id read", idx, |index| index.ids().unwrap_or_default()).await {
+                    Some(after) => {
+                        report.removed = held.difference(&after).count();
+                        report.added = after.difference(&held).count();
+                    }
+                    None => report.failures += 1,
+                }
             }
-            None if idx.model_id() != emb.model_id() || idx.is_empty() => {
-                report.removed = idx.len();
+            None if !model_matches || empty => {
+                report.removed = len;
                 let index = idx.clone();
                 report.failures += on_blocking_pool("index reset", move || {
                     index.reset();
@@ -164,7 +175,10 @@ impl MemWriter {
                 })
                 .await;
                 report.failures += self.add_embedded(emb, idx, graph).await;
-                report.added = idx.len();
+                match read_index("length read", idx, |index| index.len()).await {
+                    Some(len) => report.added = len,
+                    None => report.failures += 1,
+                }
             }
             None => {}
         }
@@ -378,6 +392,23 @@ async fn embed_batch(emb: Arc<dyn Embedder>, items: Vec<Embeddable>) -> (Vec<Emb
     });
     let skipped = wanted - embedded.len();
     (embedded, skipped)
+}
+
+/// Runs one read of the index on the blocking pool. A panic in it warns and is
+/// `None`.
+async fn read_index<T: Send + 'static>(
+    what: &'static str,
+    idx: &Arc<dyn SemanticIndex>,
+    read: impl FnOnce(&dyn SemanticIndex) -> T + Send + 'static,
+) -> Option<T> {
+    let index = Arc::clone(idx);
+    match tokio::task::spawn_blocking(move || read(&*index)).await {
+        Ok(value) => Some(value),
+        Err(e) => {
+            warn!(error = %e, "semantic index: {what} task failed");
+            None
+        }
+    }
 }
 
 /// Runs one index operation on the blocking pool (it may rebuild the ANN graph and

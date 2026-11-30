@@ -1844,3 +1844,132 @@ async fn a_recall_whose_embed_panics_is_an_index_error() {
         .expect_err("a panicking embed fails recall");
     assert!(matches!(err, EpistemicError::Index(_)), "{err:?}");
 }
+
+/// An index whose id and length reads block their thread for `delay` (or panic),
+/// and that counts every change made to it.
+#[derive(Default)]
+struct SlowReadIndex {
+    delay: std::time::Duration,
+    model: &'static str,
+    /// What `ids` returns; `None` is an index that does not track its ids.
+    ids: Option<HashSet<ConceptId>>,
+    panic: bool,
+    changes: AtomicUsize,
+}
+impl SlowReadIndex {
+    fn read(&self) {
+        std::thread::sleep(self.delay);
+        if self.panic {
+            panic!("the index panicked")
+        }
+    }
+}
+impl SemanticIndex for SlowReadIndex {
+    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn upsert_many(&self, _items: Vec<(ConceptId, Vec<f32>, FilterMeta)>) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn remove(&self, _id: ConceptId) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn remove_many(&self, _ids: Vec<ConceptId>) -> Result<()> {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn ids(&self) -> Option<HashSet<ConceptId>> {
+        self.read();
+        self.ids.clone()
+    }
+    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        Ok(vec![])
+    }
+    fn model_id(&self) -> &str {
+        self.model
+    }
+    fn len(&self) -> usize {
+        self.read();
+        0
+    }
+    fn reset(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn reconcile_beside_a_probe(idx: SlowReadIndex) -> usize {
+    let (w, _) = writer_over(OkEmbedder, Arc::new(idx));
+    let ticks = probe();
+    w.reconcile_index().await.unwrap();
+    ticks.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn reconciling_a_slow_index_leaves_other_tasks_running() {
+    let seen = reconcile_beside_a_probe(SlowReadIndex {
+        delay: ms(300),
+        model: "test-embedder",
+        ids: Some(HashSet::new()),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms read"
+    );
+}
+
+#[tokio::test]
+async fn rebuilding_a_slow_index_leaves_other_tasks_running() {
+    let seen = reconcile_beside_a_probe(SlowReadIndex {
+        delay: ms(150),
+        model: "another-model",
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside two 150 ms reads"
+    );
+}
+
+#[tokio::test]
+async fn reconciling_a_slow_index_without_ids_leaves_other_tasks_running() {
+    let seen = reconcile_beside_a_probe(SlowReadIndex {
+        delay: ms(150),
+        model: "test-embedder",
+        ids: None,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside two 150 ms reads"
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_first_read_leaves_the_index_alone() {
+    let idx = Arc::new(SlowReadIndex {
+        model: "test-embedder",
+        ids: Some(HashSet::new()),
+        panic: true,
+        ..Default::default()
+    });
+    let (w, drift) = writer_over(OkEmbedder, idx.clone());
+    drift.take();
+    let report = w
+        .reconcile_index()
+        .await
+        .expect("an index failure is reported, not returned");
+    assert_eq!(report.failures, 1, "{report:?}");
+    assert_eq!(
+        idx.changes.load(Ordering::SeqCst),
+        0,
+        "the index was changed"
+    );
+    assert!(drift.is_raised());
+}
