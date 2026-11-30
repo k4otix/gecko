@@ -602,7 +602,7 @@ impl SharedConnection {
         {
             return (gate, stamper);
         }
-        lanes.retain(|_, lane| lane.gate.strong_count() > 0);
+        lanes.retain(|_, lane| lane.gate.strong_count() > 0 && lane.stamper.strong_count() > 0);
         let gate = Arc::new(Semaphore::new(1));
         let stamper = Arc::new(WriteStamper::default());
         lanes.insert(
@@ -966,7 +966,7 @@ pub struct GraphHandle {
 
 impl GraphHandle {
     /// This handle over a fresh stamper reading `clock`, for tests. The write gate
-    /// stays shared.
+    /// stays shared; clones of the original handle keep the original stamper.
     pub fn with_clock(self, clock: Arc<dyn WriteClock>) -> Self {
         Self {
             stamper: Arc::new(WriteStamper::new(clock)),

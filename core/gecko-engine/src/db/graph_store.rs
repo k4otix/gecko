@@ -23,7 +23,7 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::db::router::{DbError, GraphHandle, TypeDbRouter, query_failed};
-use crate::db::write_stamp::{graph_datetime, resolve_write_stamp};
+use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
@@ -90,11 +90,6 @@ fn entry(v: &GraphValue) -> Result<GivenRowEntry, EpistemicError> {
         GraphValue::Boolean(b) => Value::Boolean(*b),
         GraphValue::WriteStamp => return Err(unresolved_stamp()),
     }))
-}
-
-/// The refusal of a [`GraphValue::WriteStamp`] that reached a driver call unresolved.
-fn unresolved_stamp() -> EpistemicError {
-    EpistemicError::Storage("write stamp placeholder with no stamper".to_string())
 }
 
 fn entries(row: &[GraphValue]) -> Result<Vec<GivenRowEntry>, EpistemicError> {

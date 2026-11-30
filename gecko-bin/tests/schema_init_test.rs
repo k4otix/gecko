@@ -519,6 +519,28 @@ const NEW_MEM_INTERVAL_TYPES: &str = r#"define
   contradiction owns created-at @card(0..1);
 "#;
 
+/// [`NEW_MEM_INTERVAL_TYPES`] spells its attributes and its `belief-validity` relation as
+/// the shipped mem schema does.
+#[test]
+fn the_interval_types_match_the_shipped_mem_schema() {
+    let shipped = MemGecko::new().schema().to_string();
+    let relation_start = NEW_MEM_INTERVAL_TYPES
+        .find("  relation belief-validity")
+        .expect("the relation");
+    let relation_end = NEW_MEM_INTERVAL_TYPES[relation_start..]
+        .find(";\n")
+        .expect("a terminated relation")
+        + relation_start;
+    let relation = &NEW_MEM_INTERVAL_TYPES[relation_start..=relation_end];
+    for text in [
+        "  attribute recorded-from value datetime;",
+        "  attribute recorded-to value datetime;",
+        relation,
+    ] {
+        assert!(shipped.contains(text), "not shipped as spelled:\n{text}");
+    }
+}
+
 /// The shipped `holds-at`, `held-since` and `gate`, as one `define`: today's writer and
 /// recall read intervals through them, so where they stand in for an earlier release's, the
 /// database reads as shipped.
@@ -655,8 +677,17 @@ fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
         })
         .collect();
     migrations.extend([
-        gecko_extension_api::before("probe/population-member-one-player", "relates member @doc(\"A concept the population's spec currently matches.\")", "match $r isa population-member; { not { $r links (owning-population: $p); }; } or { not { $r links (member: $m); }; }; delete $r;"),
-        gecko_extension_api::before("probe/belief-valid-from-required", "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ", "redefine belief owns valid-from @card(1);"),
+        gecko_extension_api::before(
+            "probe/population-member-one-player",
+            "relates member @doc(\"A concept the population's spec currently matches.\")",
+            "match $r isa population-member; { not { $r links (owning-population: $p); }; } or \
+             { not { $r links (member: $m); }; }; delete $r;",
+        ),
+        gecko_extension_api::before(
+            "probe/belief-valid-from-required",
+            "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
+            "redefine belief owns valid-from @card(1);",
+        ),
     ]);
     migrations
 }
@@ -686,7 +717,12 @@ async fn tightening_forms_apply_to_the_pre_tightening_core_and_mem() {
         .copied()
         .filter(|m| m.tql.starts_with("match ") || !core.contains(m.applies_when))
         .collect();
-    core_migrations.push(gecko_extension_api::before("probe/containment-one-player", "relates container @doc(\"The bundle that contains the members.\")", "match $r isa containment; { not { $r links (container: $c); }; } or { not { $r links (member: $m); }; }; delete $r;"));
+    core_migrations.push(gecko_extension_api::before(
+        "probe/containment-one-player",
+        "relates container @doc(\"The bundle that contains the members.\")",
+        "match $r isa containment; { not { $r links (container: $c); }; } or \
+         { not { $r links (member: $m); }; }; delete $r;",
+    ));
     let mem = tightened_mem();
     let mem_migrations = tightened_mem_migrations();
 
@@ -832,8 +868,19 @@ async fn tightening_forms_apply_to_the_pre_tightening_cyber() {
         .collect();
     let mut cyber_migrations = shipped.clone();
     cyber_migrations.extend([
-        gecko_extension_api::before("probe/uses-one-player", "relates used @doc(\"The technique, malware, or tool being used.\")", "match $r isa uses; { not { $r links (user: $u); }; } or { not { $r links (used: $d); }; }; delete $r;"),
-        gecko_extension_api::before("probe/technique-detection-one-player", "relates detecting-logic @doc(\"The concept holding the detection logic.\")", "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or { not { $r links (detected-technique: $t); }; } or { not { $r links (detection-claim: $c); }; }; delete $r;"),
+        gecko_extension_api::before(
+            "probe/uses-one-player",
+            "relates used @doc(\"The technique, malware, or tool being used.\")",
+            "match $r isa uses; { not { $r links (user: $u); }; } or \
+             { not { $r links (used: $d); }; }; delete $r;",
+        ),
+        gecko_extension_api::before(
+            "probe/technique-detection-one-player",
+            "relates detecting-logic @doc(\"The concept holding the detection logic.\")",
+            "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or \
+             { not { $r links (detected-technique: $t); }; } or \
+             { not { $r links (detection-claim: $c); }; }; delete $r;",
+        ),
     ]);
 
     // The registry accepts the cleanups through cyber's migrations, one of them on a

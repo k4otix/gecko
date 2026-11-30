@@ -21,7 +21,6 @@
 //!   form, so one written with its `as` is refused;
 //! - a `redefine X;`, where the shipped schema contains `X`.
 //!
-//!
 //! An [`AfterDefine`](crate::MigrationPhase::AfterDefine) entry is accepted only in
 //! one of these forms, and a [`BeforeDefine`](crate::MigrationPhase::BeforeDefine)
 //! entry in none of them:
@@ -254,7 +253,8 @@ fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
         .ok_or(FORM)?;
     let (relation, player) = guard.split_once(" (").ok_or(FORM)?;
     let (role, var) = player.split_once(": ").ok_or(FORM)?;
-    if !is_label(relation) || !is_label(role) || !var.starts_with('$') {
+    let single_player = var.strip_prefix('$').is_some_and(is_label);
+    if !is_label(relation) || !is_label(role) || !single_player {
         return Err(FORM.to_string());
     }
     let inserted = format!("{relation} ({role}: {var})");
@@ -1016,6 +1016,16 @@ mod tests {
     fn a_backfill_whose_insert_differs_from_its_guard_is_refused() {
         let err = check_after(
             "match $t isa thing; not { link (source: $t); }; insert link (target: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_guarded_on_several_players_is_refused() {
+        let err = check_after(
+            "match $t isa thing; $u isa thing; not { link (source: $t, target: $u); }; \
+             insert link (source: $t, target: $u);",
         )
         .unwrap_err();
         assert!(err.contains("guarded by"), "{err}");

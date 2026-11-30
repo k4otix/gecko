@@ -5,6 +5,7 @@
 //! strictly increase in commit order. A batch carries [`GraphValue::WriteStamp`]
 //! placeholders and the store resolves them all to one stamp.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, NaiveDateTime, Utc};
@@ -106,23 +107,26 @@ pub fn graph_datetime(dt: DateTime) -> NaiveDateTime {
     dt.naive_utc()
 }
 
+/// The refusal of a [`GraphValue::WriteStamp`] that has no stamper to resolve it.
+pub(crate) fn unresolved_stamp() -> EpistemicError {
+    EpistemicError::Storage("write stamp placeholder with no stamper".to_string())
+}
+
 /// `ops` with every [`GraphValue::WriteStamp`] replaced by one stamp from
-/// `stamper`, and that stamp; `None` when the batch holds no placeholder. A
-/// placeholder with no stamper is refused.
-pub fn resolve_write_stamp(
-    ops: &[GraphWrite],
+/// `stamper`, and that stamp; `ops` itself, borrowed, and `None` when the batch holds
+/// no placeholder. A placeholder with no stamper is refused.
+pub fn resolve_write_stamp<'a>(
+    ops: &'a [GraphWrite],
     stamper: Option<&WriteStamper>,
-) -> Result<(Vec<GraphWrite>, Option<DateTime>), EpistemicError> {
+) -> Result<(Cow<'a, [GraphWrite]>, Option<DateTime>), EpistemicError> {
     let has_placeholder = ops
         .iter()
         .flat_map(|op| op.rows.iter().flatten())
         .any(|v| matches!(v, GraphValue::WriteStamp));
     if !has_placeholder {
-        return Ok((ops.to_vec(), None));
+        return Ok((Cow::Borrowed(ops), None));
     }
-    let stamper = stamper.ok_or_else(|| {
-        EpistemicError::Storage("write stamp placeholder with no stamper".to_string())
-    })?;
+    let stamper = stamper.ok_or_else(unresolved_stamp)?;
     let stamp = stamper.stamp();
     let resolved = ops
         .iter()
@@ -142,7 +146,7 @@ pub fn resolve_write_stamp(
             ..op.clone()
         })
         .collect();
-    Ok((resolved, Some(stamp)))
+    Ok((Cow::Owned(resolved), Some(stamp)))
 }
 
 #[cfg(test)]
@@ -205,7 +209,11 @@ mod tests {
         let op = GraphWrite::single("q", vec!["a".into()], vec![GraphValue::from("x")]);
         let (resolved, stamp) =
             resolve_write_stamp(std::slice::from_ref(&op), Some(&stamper)).unwrap();
-        assert_eq!(resolved, vec![op]);
+        assert!(
+            matches!(resolved, Cow::Borrowed(_)),
+            "no copy without a placeholder"
+        );
+        assert_eq!(&*resolved, std::slice::from_ref(&op));
         assert_eq!(stamp, None);
     }
 
