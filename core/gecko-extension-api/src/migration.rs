@@ -27,7 +27,8 @@
 //!
 //! - a **backfill**, `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the
 //!   shipped schema declares relation `R` with that role; its `insert` may write several
-//!   rows, each a row of `R (role: $x)`;
+//!   rows, each a row of `R (role: $x)`. The guard is a top-level `not` whose body is
+//!   exactly `R (role: $x);`; other top-level `not` filters may sit beside it;
 //! - a **value deletion**, `match $x isa T, has A $a; delete has $a of $x;`, where the
 //!   shipped schema has no `T owns A`;
 //! - an `undefine owns A from T;`, where the shipped schema has no `T owns A`.
@@ -242,37 +243,32 @@ fn after_form_of(words: &str) -> Option<AfterForm> {
 
 /// `match …; not { R (role: $x); }; insert R (role: $x)…;`, where the shipped schema
 /// declares relation `R` with `role` and every inserted row is an `R (role: $x)`; the
-/// `not` guard makes it idempotent.
+/// `not` guard makes it idempotent. The guard is a `not` at the top level of the match
+/// stage whose body is exactly that one statement; other top-level `not` filters may
+/// sit beside it.
 fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
     const FORM: &str = "a backfill is `match …; not { R (role: $x); }; insert R (role: $x)…;`, \
                         guarded by a `not` on the row it inserts";
-    let guard = words
-        .split_once(" not { ")
-        .and_then(|(_, rest)| rest.split_once(");"))
-        .map(|(inner, _)| inner)
-        .ok_or(FORM)?;
-    let (relation, player) = guard.split_once(" (").ok_or(FORM)?;
-    let (role, var) = player.split_once(": ").ok_or(FORM)?;
-    let single_player = var.strip_prefix('$').is_some_and(is_label);
-    if !is_label(relation) || !is_label(role) || !single_player {
-        return Err(FORM.to_string());
-    }
-    let inserted = format!("{relation} ({role}: {var})");
-    let (_, insert) = words.split_once(" insert ").ok_or(FORM)?;
-    // Every inserted statement is a row of the guarded relation on the guarded player.
+    let (stage, insert) = words.split_once(" insert ").ok_or(FORM)?;
     let rows: Vec<&str> = insert
         .strip_suffix(';')
         .ok_or(FORM)?
         .split(';')
         .map(str::trim)
         .collect();
-    let follows = rows.iter().all(|row| {
-        row.strip_prefix(&inserted)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
-    });
-    if !follows {
-        return Err(FORM.to_string());
-    }
+    // Every inserted statement is a row of the guarded relation on the guarded player.
+    let (relation, role) = top_level_negations(stage)
+        .into_iter()
+        .filter_map(single_row_guard)
+        .find(|&(relation, role, var)| {
+            let inserted = format!("{relation} ({role}: {var})");
+            rows.iter().all(|row| {
+                row.strip_prefix(&inserted)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(','))
+            })
+        })
+        .map(|(relation, role, _)| (relation, role))
+        .ok_or(FORM)?;
     let declared = statements_of(statements, relation)
         .iter()
         .any(|s| s.starts_with("relation "));
@@ -284,6 +280,61 @@ fn check_backfill(words: &str, statements: &[String]) -> Result<(), String> {
     find_clause(statements, relation, &format!("relates {role}"))
         .ok_or_else(|| format!("the shipped {relation} declares no role {role}"))?;
     Ok(())
+}
+
+/// The bodies of the `not { … }` clauses at brace depth 0 of the normalized match
+/// stage `stage`, trimmed. Braces inside a quoted string are not counted.
+fn top_level_negations(stage: &str) -> Vec<&str> {
+    let bytes = stage.as_bytes();
+    let mut bodies = Vec::new();
+    let mut depth = 0usize;
+    let mut open: Option<usize> = None;
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => {
+                    // `ends_with` holds only for `i >= 4`, so `i - 5` is reached only
+                    // past the stage's first word.
+                    if depth == 0
+                        && stage[..i].ends_with("not ")
+                        && (i == 4 || bytes[i - 5] == b' ')
+                    {
+                        open = Some(i + 1);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0
+                        && let Some(start) = open.take()
+                    {
+                        bodies.push(stage[start..i].trim());
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    bodies
+}
+
+/// `(R, role, $x)` when the `not` body `body` is exactly `R (role: $x);`.
+fn single_row_guard(body: &str) -> Option<(&str, &str, &str)> {
+    let (relation, player) = body.strip_suffix(");")?.split_once(" (")?;
+    let (role, var) = player.split_once(": ")?;
+    let single_player = var.strip_prefix('$').is_some_and(is_label);
+    (is_label(relation) && is_label(role) && single_player).then_some((relation, role, var))
 }
 
 /// `match $x isa T, has A $a; delete has $a of $x;`, legal only where the shipped
@@ -1029,6 +1080,35 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_guarded_by_a_compound_negation_is_refused() {
+        let err = check_after(
+            "match $t isa thing; not { link (source: $t); $t has score 0.5; }; \
+             insert link (source: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_whose_guard_is_nested_in_a_disjunction_is_refused() {
+        let err = check_after(
+            "match $t isa thing; { not { link (source: $t); }; } or { $t has count 1; }; \
+             insert link (source: $t);",
+        )
+        .unwrap_err();
+        assert!(err.contains("guarded by"), "{err}");
+    }
+
+    #[test]
+    fn a_backfill_with_another_negation_before_its_guard_is_accepted() {
+        check_after(
+            "match $t isa thing; not { $t has count 0; }; not { link (source: $t); }; \
+             insert link (source: $t);",
+        )
+        .expect("a top-level filter may precede the guard");
     }
 
     #[test]

@@ -977,7 +977,10 @@ Backfilling intervals needs two new things:
    All of this happens in the same schema transaction (or two, if P3 fails).
 2. **Two new checked forms:**
    - **backfill:** `match …; not { R (role: $x); }; insert R (role: $x), …;`, where `R`
-     is declared in the shipped schema. The `not { … }` guard makes it idempotent.
+     is declared in the shipped schema. The `not { … }` guard makes it idempotent. The
+     guard sits at the top level of the match stage, never inside an `or` or another
+     `not`, and its body is exactly `R (role: $x);`; other top-level `not` filters may
+     sit beside it.
    - **ownership removal:** `match $x isa T, has A $a; delete has $a of $x;` followed by
      `undefine owns A from T;`. It is legal only when the shipped schema has no
      `T owns A`.
