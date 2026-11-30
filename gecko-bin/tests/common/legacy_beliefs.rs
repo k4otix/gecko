@@ -4,7 +4,7 @@
 //! `#[path = "…/legacy_beliefs.rs"] mod legacy_beliefs;` beside
 //! `#[path = "…/provenance.rs"] mod provenance;`.
 //!
-//! The classes, all valid from Jan 1:
+//! The classes, valid from Jan 1 unless a date is given:
 //! - L1 `legacy/l1`, asserted and open, and `legacy/contested`, raw-written
 //!   `"contested"`, which maps as asserted;
 //! - L2 `legacy/l2`, asserted and closed on Mar 1;
@@ -15,8 +15,7 @@
 //!   until their `valid-to`;
 //! - L3 `legacy/l3-at-start` and L4 `legacy/l4-at-start`, valid from Feb 1 and
 //!   ended on Feb 1, and `legacy/l3-before-start` and `legacy/l4-before-start`, valid
-//!   from Mar 1 and ended on Feb 1, which ended at or before they started (the
-//!   before-start pair is valid from Mar 1, an exception to "valid from Jan 1");
+//!   from Mar 1 and ended on Feb 1, which ended at or before they started;
 //! - L3 `legacy/l3-empty-window` and L4 `legacy/l4-empty-window`, valid from Feb 1
 //!   with `valid-to` Feb 1 and ended on Mar 1, whose window was empty before the
 //!   edge;
@@ -352,7 +351,7 @@ pub async fn check_upgraded(router: &mut TypeDbRouter, legacy: &Answers) {
             "the legacy read returned {id} at its retraction: {legacy:?}"
         );
     }
-    for (t, ids) in expected.iter_mut() {
+    for (t, ids) in &mut expected {
         if *t >= UNCLOSED_RETRACTED_AT {
             for id in UNCLOSED_RETRACTIONS {
                 ids.remove(id);

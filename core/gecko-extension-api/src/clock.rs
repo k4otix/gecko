@@ -40,6 +40,7 @@ struct StepState {
 
 impl StepClock {
     /// A clock reading `steps` in order. An empty list reads the epoch.
+    #[must_use]
     pub fn new(steps: Vec<DateTime>) -> Self {
         Self {
             state: Mutex::new(StepState {
@@ -57,5 +58,40 @@ impl WriteClock for StepClock {
             state.last = Some(next);
         }
         state.last.unwrap_or(DateTime::UNIX_EPOCH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> DateTime {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn an_empty_step_clock_reads_the_epoch() {
+        let clock = StepClock::new(vec![]);
+        assert_eq!(clock.now(), DateTime::UNIX_EPOCH);
+        assert_eq!(clock.now(), DateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn a_step_clock_reads_its_steps_then_repeats_the_last() {
+        let (t1, t2) = (at("2026-03-08T07:30:00Z"), at("2026-01-01T00:00:00Z"));
+        let clock = StepClock::new(vec![t1, t2]);
+        assert_eq!(
+            [clock.now(), clock.now(), clock.now(), clock.now()],
+            [t1, t2, t2, t2]
+        );
+    }
+
+    #[test]
+    fn a_fixed_clock_always_reads_its_instant() {
+        let t = at("2026-03-08T07:30:00Z");
+        let clock = FixedClock(t);
+        assert_eq!((clock.now(), clock.now()), (t, t));
     }
 }

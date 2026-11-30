@@ -92,7 +92,8 @@ impl MemWriter {
         }
     }
 
-    /// This writer with `clock` as its "now" for index reconciliation, for tests.
+    /// This writer with `clock` as its "now" for index reconciliation and for a batch
+    /// the store returned no stamp for, for tests.
     pub fn with_clock(mut self, clock: Arc<dyn WriteClock>) -> Self {
         self.clock = clock;
         self
