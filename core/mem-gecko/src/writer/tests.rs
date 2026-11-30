@@ -1991,3 +1991,40 @@ async fn a_panicking_first_read_leaves_the_index_alone() {
     );
     assert!(drift.is_raised());
 }
+
+#[tokio::test]
+async fn writes_without_an_index_succeed_and_raise_no_drift() {
+    // Regression: with either half of the index stack missing, no hook runs.
+    type IndexStack = (Option<Arc<dyn Embedder>>, Option<Arc<dyn SemanticIndex>>);
+    let stacks: [IndexStack; 2] = [
+        (Some(Arc::new(PanickingEmbedder { delay: ms(0) })), None),
+        (None, Some(Arc::new(SlowRemoveIndex::default()))),
+    ];
+    for (emb, idx) in stacks {
+        let drift = Arc::new(IndexDrift::default());
+        let w = MemWriter::new(Arc::new(RecordingGraphStore::default()), emb, idx)
+            .with_index_drift(Arc::clone(&drift));
+        let c = ctx();
+        let now = chrono::Utc::now();
+        w.observe(
+            &c,
+            gecko_extension_api::EpisodeDraft {
+                text: "seen".into(),
+                event_time: now,
+                ingest_time: now,
+            },
+        )
+        .await
+        .unwrap();
+        w.assert_belief(&c, belief(), &[], LlmSynthesis)
+            .await
+            .unwrap();
+        w.supersede(&c, MemId::new("mem/bel/OLD"), belief(), "newer")
+            .await
+            .unwrap();
+        w.retract(&c, MemId::new("mem/bel/OLD"), None)
+            .await
+            .unwrap();
+        assert!(!drift.is_raised());
+    }
+}

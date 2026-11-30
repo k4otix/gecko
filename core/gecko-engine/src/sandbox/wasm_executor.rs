@@ -733,6 +733,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn dropping_a_spinning_run_on_a_worker_leaves_the_executor_usable() {
+        // Regression: a run aborted at a yield on a multi-thread runtime, as a host
+        // that times out a request would, leaves the executor serving the next run.
+        let guest = Arc::new(WasmExecutor::new().unwrap());
+        let run = Arc::clone(&guest);
+        let spinning = tokio::spawn(async move { evaluate_with(&run, SPIN, Some(2_000)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        spinning.abort();
+        assert!(spinning.await.unwrap_err().is_cancelled());
+        let next = Arc::clone(&guest);
+        let ok = tokio::spawn(async move { evaluate_with(&next, "({ result: 1 })", None).await })
+            .await
+            .unwrap();
+        assert!(ok.success(), "{:?}", ok.error());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_guest_spinning_after_a_host_call_still_yields_and_times_out() {
         // Regression: the bridge's block_in_place and the yield coexist.
         let guest = Arc::new(WasmExecutor::new().unwrap());
