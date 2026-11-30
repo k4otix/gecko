@@ -121,19 +121,6 @@ pub(crate) fn validate_window(vf: DateTime, vt: Option<DateTime>) -> Result<()> 
     }
 }
 
-/// The instant a stamped batch was committed at: the stamp the store used. A store
-/// that returns no stamp for it stamps nothing, so this warns and falls back to the
-/// wall clock, which only the best-effort index hooks read.
-pub(super) fn committed_at(stamp: Option<DateTime>) -> DateTime {
-    stamp.unwrap_or_else(|| {
-        tracing::warn!(
-            "the graph store returned no write stamp for a stamped batch; \
-             the index hooks use the wall clock"
-        );
-        chrono::Utc::now()
-    })
-}
-
 /// Rewrites a row-count mismatch on a retrieval-provenance op of belief `id` into an
 /// error naming that op's retrieval-event and the belief or item it links; any other
 /// error is returned unchanged.
@@ -249,7 +236,7 @@ impl EpistemicWriter for MemWriter {
             name_missing_provenance(e, &provenance, &id)
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
-        self.index_new_belief(&id, &b, vf, committed_at(stamp))
+        self.index_new_belief(&id, &b, vf, self.committed_at(stamp))
             .await;
         Ok(id)
     }
@@ -325,7 +312,7 @@ impl EpistemicWriter for MemWriter {
             &ctx.actor, &old, &new_id, reason, window,
         ));
         let now = match self.graph.write(&ops).await {
-            Ok(stamp) => committed_at(stamp),
+            Ok(stamp) => self.committed_at(stamp),
             Err(e) => {
                 return match RowCountMismatch::from_error(&e) {
                     Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {

@@ -63,6 +63,19 @@ type Embeddable = (ConceptId, String, FilterMeta);
 type Embedded = (ConceptId, Vec<f32>, FilterMeta);
 
 impl MemWriter {
+    /// The instant a stamped batch was committed at: the stamp the store used. A
+    /// store that returns no stamp for it stamps nothing, so this warns and falls
+    /// back to the writer's clock, which only the best-effort index hooks read.
+    pub(super) fn committed_at(&self, stamp: Option<DateTime>) -> DateTime {
+        stamp.unwrap_or_else(|| {
+            tracing::warn!(
+                "the graph store returned no write stamp for a stamped batch; \
+                 the index hooks use the writer's clock"
+            );
+            self.clock.now()
+        })
+    }
+
     /// Enumerates the graph's current-state embeddables — beliefs with a currently
     /// believed interval that has not ended now, and episodes other than
     /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
@@ -71,7 +84,7 @@ impl MemWriter {
     /// (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
-        let (q, v, r) = tql::enumerate_beliefs_read(chrono::Utc::now());
+        let (q, v, r) = tql::enumerate_beliefs_read(self.clock.now());
         for d in self.graph.read(&q, &v, &r).await? {
             if let Some(e) = row_to_embeddable(&d, Visibility::Private) {
                 out.push(e);

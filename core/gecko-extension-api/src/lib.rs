@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 // alongside `GeckoExtension`/`HostImportDef` in this same crate. mem-gecko
 // implements them; `gecko-engine` re-exports them for the sandbox host bridge.
 pub mod belief_edge;
+pub mod clock;
 pub mod epistemic;
 pub mod error;
 pub mod graph;
@@ -43,6 +44,7 @@ pub mod semantic;
 pub use belief_edge::{
     AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, RoleDecl,
 };
+pub use clock::{FixedClock, StepClock, SystemClock, WriteClock};
 pub use epistemic::{
     BeliefDraft, Chunk, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
     EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, Superseded,
