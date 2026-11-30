@@ -64,3 +64,28 @@ owed-work ledger on 2026-11-24.
   variable needs `$v?`; the bare form still works but logs a deprecation warning that says
   it will fail in the next version. `try` in a write stage is deprecated in favor of
   `if { isset $v; } then { … }`.
+- **`plays … @card(1..)` is checked at commit, not at `insert`.** With `belief plays
+  belief-validity:subject @card(1..)` defined, a belief inserted with no row is accepted by the
+  query; the transaction's commit then fails with `[CNT5]` ("found 0 instances", naming
+  `belief-validity:subject`). The same `define` and a belief with a row commit. Observed on
+  3.15.0, 2026-11-30 (`schema_probe_bitemporal.rs`).
+- **A schema transaction takes data writes after a `define`.** `define`, a `match … insert`
+  backfill (`insert belief-validity (subject: $b), has $vf, has recorded-from <literal>;`),
+  stored-function `redefine`s, `delete has … of $b`, and `undefine owns` all run and commit in
+  one schema transaction, over both the shipped schema (`@card(1)`) and the pre-tightening
+  fixture (`@card(0..1)`). Observed on 3.15.0, 2026-11-30.
+- **`undefine owns <attr> from belief;` is refused while a belief holds the attribute,** at the
+  `undefine` query itself, with `[SVL51]` ("when it has existing matching instances"), not at
+  commit. The deletes must run first. Observed on 3.15.0, 2026-11-30.
+- **A schema commit re-checks stored functions, so the ones reading the attribute are
+  redefined before the `undefine`.** The upgrade redefines `believed-at` and `gate` (shipped)
+  and `canonical-step-at` (shipped) or `canonical-entity-at` (pre-tightening, which has no
+  `canonical-step-at`) over `holds-at` before `undefine owns`, and the transaction commits.
+  Observed on 3.15.0, 2026-11-30.
+- **In an `insert`, a matched attribute instance attaches as `has $vf`, not `has valid-from
+  $vf`.** The typed form is refused with `[WCP1]` ("Illegal 'isa' provided for variable 'vf'
+  that is input from a previous stage"); `insert … has $vf` and `insert $v has $vt` commit.
+  Observed on 3.15.0, 2026-11-30.
+- **A matched attribute instance of one type cannot be written as another type.**
+  `insert … has recorded-from $vf` with `$vf` a `valid-from` instance is refused with `[INF11]`
+  (no compatible types). Observed on 3.15.0, 2026-11-30.
