@@ -597,9 +597,10 @@ async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
     assert_eq!(out["y"]["mode"], "correction", "{out}");
     assert_ne!(out["y"]["id"], out["x"], "{out}");
     let seen = out["seen"].as_array().expect("recall ids");
-    assert!(
-        seen.contains(&out["x"]) || seen.contains(&out["y"]["id"]),
-        "{out}"
+    assert_eq!(
+        seen,
+        &vec![out["y"]["id"].clone()],
+        "only the correcting belief is believed: {out}"
     );
     assert_eq!(out["early"], 0, "nothing was known in 1999: {out}");
 

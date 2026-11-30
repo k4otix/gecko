@@ -838,6 +838,7 @@ mod tests {
     #[tokio::test]
     async fn a_guest_recorded_from_or_recorded_to_is_refused_naming_the_field() {
         for key in ["recorded_from", "recorded_to"] {
+            let stamped = "the host stamps recorded time";
             assert_refused(
                 MemHostFn::Derive,
                 json!({"text": "t", key: "2026-01-01T00:00:00Z"}),
@@ -850,6 +851,15 @@ mod tests {
                 key,
             )
             .await;
+            for func in [MemHostFn::Derive, MemHostFn::Supersede] {
+                let (out, _) = write_call(
+                    func,
+                    json!({"old": "mem/bel/1", "text": "t", key: "2026-01-01T00:00:00Z"}),
+                )
+                .await;
+                let e = out.unwrap_err();
+                assert!(e.contains(stamped), "{key}: {e}");
+            }
             let mock = reader_with(vec![]);
             let e = run_recall(
                 &mock,
@@ -858,7 +868,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(e.contains(key), "{key}: {e}");
+            assert!(e.contains(key) && e.contains(stamped), "{key}: {e}");
             assert!(mock.last.lock().unwrap().is_none(), "the reader never ran");
         }
     }
