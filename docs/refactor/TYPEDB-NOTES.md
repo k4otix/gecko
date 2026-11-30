@@ -89,3 +89,20 @@ owed-work ledger on 2026-11-24.
 - **A matched attribute instance of one type cannot be written as another type.**
   `insert … has recorded-from $vf` with `$vf` a `valid-from` instance is refused with `[INF11]`
   (no compatible types). Observed on 3.15.0, 2026-11-30.
+- **A `match … update … insert` pipeline commits as one countable query.** Under
+  `query_with_rows`, the truncate pipeline (spec §3.2 op 4) returns one answer row for one
+  match. `update $v has recorded-to == $now;` closes the old row, and the `insert` after it
+  still sees `$o`, `$vf`, `$eff` and `$now` and writes the new row (`has $vf`, `has valid-to ==
+  $eff`, `has recorded-from == $now`, no `recorded-to`). Both rows own the one `valid-from`
+  attribute instance. Observed on 3.15.0, 2026-11-30.
+- **The matched-instance form in an `insert` is `has $vf`.** The spec's `has valid-from $vf`
+  is refused with `[WCP1]` in the truncate pipeline too. Observed on 3.15.0, 2026-11-30.
+- **A `-> datetime` function returning `first $start` after `let $start = $vf;` is sortable.**
+  `let $vf in held-since($b, $t); sort $vf desc;` orders two beliefs by interval start, and
+  `asc` reverses it. Observed on 3.15.0, 2026-11-30.
+- **A value copies across attribute types in pure TQL through the value form.**
+  `has recorded-from == $vf` with `$vf` a matched `valid-from` instance commits, as does
+  `let $x = $vf; … has recorded-from == $x`, and the same for a `supersession`'s `created-at`
+  into `valid-to` (`has valid-to == $ca`, or via `let`). Only the instance form
+  (`has recorded-from $vf`, `has valid-to $ca`) is refused, with `[INF11]`. So `[REP1]` does not
+  apply to a matched attribute instance on 3.15.0. Observed on 3.15.0, 2026-11-30.

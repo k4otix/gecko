@@ -14,6 +14,8 @@ use gecko_engine::extension::GeckoExtension;
 use mem_gecko::MemGecko;
 use typedb_driver::Transaction;
 use typedb_driver::answer::QueryAnswer;
+use typedb_driver::concept::Value;
+use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 mod common;
 #[path = "common/provenance.rs"]
@@ -471,4 +473,419 @@ async fn ownership_removal_before_the_deletes_is_refused() {
         err.to_string().contains("[SVL51]"),
         "refused with SVL51 while instances hold the attribute: {err}"
     );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Write pipeline and cross-attribute copy
+// ══════════════════════════════════════════════════════════════════════════════
+
+/// Spec §4.2: `held-since`, returning a datetime through `let $start = $vf;`.
+const HELD_SINCE: &str = r#"define
+  fun held-since($b: belief, $vt: datetime) -> datetime @doc("The valid-from of belief $b's currently believed interval that contains world time $vt."):
+      match
+          $v isa belief-validity, links (subject: $b), has valid-from $vf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          not { $v has recorded-to $rt; };
+          let $start = $vf;
+      return first $start;
+"#;
+
+/// Spec §3.2 op 4.
+const TRUNCATE: &str = r#"given $oid: string, $eff: datetime, $now: datetime;
+match
+  $o isa belief, has concept-id $oc; $oc == $oid;
+  $v isa belief-validity, links (subject: $o), has valid-from $vf;
+  not { $v has recorded-to $rt; };
+  $vf < $eff;
+  not { $v has valid-to $vto; $vto <= $eff; };
+update $v has recorded-to == $now;
+insert belief-validity (subject: $o), has $vf, has valid-to == $eff,
+       has recorded-from == $now;"#;
+
+/// A datetime parameter from `YYYY-MM-DDTHH:MM:SS`.
+fn dt(text: &str) -> Value {
+    Value::Datetime(
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S").expect("a datetime"),
+    )
+}
+
+/// A one-row `given` over `(name, value)` pairs.
+fn given_row(pairs: Vec<(&str, Value)>) -> GivenRows {
+    let (names, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let mut given = GivenRows::new(names.into_iter().map(String::from).collect(), 1);
+    given
+        .push_row(values.into_iter().map(GivenRowEntry::Value).collect())
+        .expect("given row");
+    given
+}
+
+/// Today's shipped schema upgraded in place to the §2.3 shape, with no data.
+async fn bitemporal_schema(db: &TestDb) {
+    shipped_schema(db).await;
+    let mut router = db.router();
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(&format!("{VALIDITY_TYPES}{VALIDITY_PREDICATES}"))
+        .await
+        .expect("§2.3 defines");
+    tx.query(REDEFINED_READS).await.expect("reads redefine");
+    tx.query(REDEFINED_CANONICAL_STEP_AT)
+        .await
+        .expect("canonical-step-at redefines");
+    tx.query("undefine owns valid-to from belief;")
+        .await
+        .expect("undefine valid-to");
+    tx.query("undefine owns valid-from from belief;")
+        .await
+        .expect("undefine valid-from");
+    tx.commit().await.expect("schema commits");
+}
+
+/// Commits a belief with one interval row, its ownership and its source-link.
+async fn seed_belief(db: &TestDb, id: &str, vf: &str, vt: Option<&str>, rf: &str) {
+    let mut router = db.router();
+    let tx = router.begin_write().await.expect("write tx");
+    tx.query(&format!(
+        "insert $b isa belief, has concept-id \"{id}\", has belief-state \"asserted\";"
+    ))
+    .await
+    .expect("insert belief");
+    rows_of(&tx, &validity_row(id, vf, vt, rf)).await;
+    // The seed's `valid-from` default is for beliefs that own the attribute.
+    let seed: Vec<_> = provenance::seed_provenance()
+        .into_iter()
+        .filter(|w| !w.query.contains("valid-from"))
+        .collect();
+    run_graph_writes(&tx, &seed).await.expect("seed provenance");
+    tx.commit().await.expect("commit seed");
+}
+
+/// The number of rows a read-only query returns.
+async fn count_read(db: &TestDb, query: &str) -> usize {
+    let mut router = db.router();
+    let tx = router.begin_read().await.expect("read tx");
+    rows_of(&tx, query).await
+}
+
+/// Runs a write in its own transaction and commits; returns the answer row count, or
+/// the first error from the query or the commit.
+async fn try_write(db: &TestDb, query: &str) -> Result<usize, String> {
+    let mut router = db.router();
+    let tx = router.begin_write().await.map_err(|e| e.to_string())?;
+    let answer = tx.query(query).await.map_err(|e| e.to_string())?;
+    let n = count_rows(answer).await;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// The `id` of each document a `fetch` returns, in order.
+async fn fetch_ids(db: &TestDb, query: &str) -> Vec<String> {
+    let mut router = db.router();
+    let tx = router.begin_read().await.expect("read tx");
+    let answer = tx.query(query).await.expect("fetch query");
+    assert!(answer.is_document_stream(), "fetch returns documents");
+    let mut docs = answer.into_documents();
+    let mut out = Vec::new();
+    while let Some(item) = docs.next().await {
+        let json: serde_json::Value =
+            serde_json::from_str(&item.expect("document").into_json().to_string())
+                .expect("document json");
+        out.push(json["id"].as_str().expect("an id").to_string());
+    }
+    out
+}
+
+/// Spec §3.2 op 4 runs as one query: one answer row, the old row closed at `$now`, and
+/// a new row ending at `$eff` that shares the old row's `valid-from`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncate_pipeline_commits_as_one_countable_query() {
+    let db = TestDb::new("probe_bt_truncate");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "b1",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+
+    let mut router = db.router();
+    let tx = router.begin_write().await.expect("write tx");
+    let given = given_row(vec![
+        ("oid", Value::String("b1".into())),
+        ("eff", dt("2026-02-15T00:00:00")),
+        ("now", dt("2026-03-15T00:00:00")),
+    ]);
+    let answer = tx
+        .query_with_rows(TRUNCATE, given)
+        .await
+        .expect("the truncate pipeline runs");
+    assert_eq!(count_rows(answer).await, 1, "one answer row for one match");
+    tx.commit().await.expect("the pipeline commits");
+
+    let rows = "match $o isa belief, has concept-id \"b1\"; \
+                $v isa belief-validity, links (subject: $o), has valid-from $vf; \
+                $vf == 2026-01-01T00:00:00;";
+    assert_eq!(
+        count_read(&db, &format!("{rows} select $v;")).await,
+        2,
+        "the belief now has the old row and the truncated row"
+    );
+    assert_eq!(
+        count_read(
+            &db,
+            &format!(
+                "{rows} not {{ $v has valid-to $x; }}; \
+                 $v has recorded-to $rt; $rt == 2026-03-15T00:00:00; select $v;"
+            )
+        )
+        .await,
+        1,
+        "the old row has recorded-to == $now and still no valid-to"
+    );
+    assert_eq!(
+        count_read(
+            &db,
+            &format!(
+                "{rows} $v has valid-to $x; $x == 2026-02-15T00:00:00; \
+                 $v has recorded-from $rf; $rf == 2026-03-15T00:00:00; \
+                 not {{ $v has recorded-to $rt; }}; select $v;"
+            )
+        )
+        .await,
+        1,
+        "the new row keeps valid-from, ends at $eff, starts recording at $now, and is open"
+    );
+    assert_eq!(
+        count_read(
+            &db,
+            "match $o isa belief, has concept-id \"b1\"; \
+             $v1 isa belief-validity, links (subject: $o), has valid-from $vf; \
+             $v2 isa belief-validity, links (subject: $o), has valid-from $vf; \
+             not { $v1 is $v2; }; select $vf;"
+        )
+        .await,
+        2,
+        "both rows own the one valid-from attribute instance"
+    );
+}
+
+/// `let $vf in held-since(…)` binds a datetime that sorts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_since_returns_a_sortable_value() {
+    let db = TestDb::new("probe_bt_held_since");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "older",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    seed_belief(
+        &db,
+        "newer",
+        "2026-02-01T00:00:00",
+        None,
+        "2026-02-01T00:00:00",
+    )
+    .await;
+    let mut router = db.router();
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(HELD_SINCE).await.expect("held-since defines");
+    tx.commit().await.expect("held-since commits");
+
+    let read = |order: &str| {
+        format!(
+            "match let $b in believed-at(2026-03-01T00:00:00); \
+                   $b has concept-id $bid; \
+                   let $vf in held-since($b, 2026-03-01T00:00:00); \
+             sort $vf {order}; \
+             fetch {{ \"id\": $bid }};"
+        )
+    };
+    assert_eq!(
+        fetch_ids(&db, &read("desc")).await,
+        vec!["newer", "older"],
+        "newest start first"
+    );
+    assert_eq!(
+        fetch_ids(&db, &read("asc")).await,
+        vec!["older", "newer"],
+        "oldest start first"
+    );
+}
+
+/// The copy forms a backfill could use, tried in the order the plan lists them. The
+/// `sink` belief takes each attempt's row; `$vf` and `$ca` are matched attribute
+/// instances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_copies_across_attribute_types_in_a_backfill() {
+    let db = TestDb::new("probe_bt_copy");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "src",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+    seed_belief(
+        &db,
+        "sink",
+        "2026-02-01T00:00:00",
+        None,
+        "2026-02-01T00:00:00",
+    )
+    .await;
+    try_write(
+        &db,
+        "match $a isa belief, has concept-id \"src\"; $b isa belief, has concept-id \"sink\"; \
+         insert $s isa supersession (superseded: $a, superseding: $b), \
+                has created-at 2026-03-01T00:00:00;",
+    )
+    .await
+    .expect("seed a supersession");
+
+    let on_valid_from = "match $a isa belief, has concept-id \"src\"; \
+         $v isa belief-validity, links (subject: $a), has valid-from $vf; \
+         $k isa belief, has concept-id \"sink\"; ";
+    let on_created_at = "match $a isa belief, has concept-id \"src\"; \
+         $s isa supersession, links (superseded: $a), has created-at $ca; \
+         $k isa belief, has concept-id \"sink\"; ";
+
+    // 1. A matched `valid-from` instance written as `recorded-from` through `==`.
+    let by_instance_value_form = try_write(
+        &db,
+        &format!(
+            "{on_valid_from} insert belief-validity (subject: $k), has $vf, \
+             has recorded-from == $vf;"
+        ),
+    )
+    .await;
+    // 1b. The same, as an instance.
+    let by_instance_form = try_write(
+        &db,
+        &format!(
+            "{on_valid_from} insert belief-validity (subject: $k), has $vf, has recorded-from $vf;"
+        ),
+    )
+    .await;
+    // 2. Through a `let` value binding.
+    let by_let = try_write(
+        &db,
+        &format!(
+            "{on_valid_from} let $x = $vf; insert belief-validity (subject: $k), has $vf, \
+             has recorded-from == $x;"
+        ),
+    )
+    .await;
+    // 3. A supersession's `created-at` into `valid-to`, by each form.
+    let created_at_instance_value_form = try_write(
+        &db,
+        &format!(
+            "{on_created_at} insert belief-validity (subject: $k), \
+             has valid-from 2026-01-01T00:00:00, has valid-to == $ca, \
+             has recorded-from 2026-01-01T00:00:00;"
+        ),
+    )
+    .await;
+    let created_at_instance_form = try_write(
+        &db,
+        &format!(
+            "{on_created_at} insert belief-validity (subject: $k), \
+             has valid-from 2026-01-01T00:00:00, has valid-to $ca, \
+             has recorded-from 2026-01-01T00:00:00;"
+        ),
+    )
+    .await;
+    let created_at_by_let = try_write(
+        &db,
+        &format!(
+            "{on_created_at} let $x = $ca; insert belief-validity (subject: $k), \
+             has valid-from 2026-01-01T00:00:00, has valid-to == $x, \
+             has recorded-from 2026-01-01T00:00:00;"
+        ),
+    )
+    .await;
+    assert_eq!(
+        by_instance_value_form,
+        Ok(1),
+        "`has recorded-from == $vf` copies"
+    );
+    assert_eq!(
+        by_let,
+        Ok(1),
+        "`let $x = $vf; has recorded-from == $x` copies"
+    );
+    assert_eq!(
+        created_at_instance_value_form,
+        Ok(1),
+        "`has valid-to == $ca` copies a created-at"
+    );
+    assert_eq!(
+        created_at_by_let,
+        Ok(1),
+        "`let $x = $ca; has valid-to == $x` copies a created-at"
+    );
+    for refused in [&by_instance_form, &created_at_instance_form] {
+        let err = refused.as_ref().expect_err("the instance form is refused");
+        assert!(err.contains("[INF11]"), "refused at type inference: {err}");
+    }
+
+    let sink = "match $k isa belief, has concept-id \"sink\"; \
+         $v isa belief-validity, links (subject: $k), ";
+    assert_eq!(
+        count_read(
+            &db,
+            &format!(
+                "{sink} has recorded-from $rf; $rf == 2026-01-01T00:00:00; \
+                 not {{ $v has valid-to $y; }}; select $v;"
+            )
+        )
+        .await,
+        2,
+        "both valid-from copies landed as recorded-from 2026-01-01"
+    );
+    assert_eq!(
+        count_read(
+            &db,
+            &format!("{sink} has valid-to $x; $x == 2026-03-01T00:00:00; select $v;")
+        )
+        .await,
+        2,
+        "both created-at copies landed as valid-to 2026-03-01"
+    );
+}
+
+/// The spec's typed form, `has valid-from $vf`, is refused in the truncate insert; only
+/// the untyped `has $vf` reuses the matched instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_attribute_reuse_in_the_truncate_insert_is_refused() {
+    let db = TestDb::new("probe_bt_typed_reuse");
+    bitemporal_schema(&db).await;
+    seed_belief(
+        &db,
+        "b1",
+        "2026-01-01T00:00:00",
+        None,
+        "2026-01-01T00:00:00",
+    )
+    .await;
+
+    let mut router = db.router();
+    let tx = router.begin_write().await.expect("write tx");
+    let given = given_row(vec![
+        ("oid", Value::String("b1".into())),
+        ("eff", dt("2026-02-15T00:00:00")),
+        ("now", dt("2026-03-15T00:00:00")),
+    ]);
+    let err = tx
+        .query_with_rows(&TRUNCATE.replace("has $vf,", "has valid-from $vf,"), given)
+        .await
+        .expect_err("the typed form is refused");
+    assert!(err.to_string().contains("[WCP1]"), "refused: {err}");
 }
