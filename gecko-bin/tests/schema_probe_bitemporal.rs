@@ -96,19 +96,19 @@ const PRE_REDEFINED_CANONICAL_ENTITY_AT: &str = r#"redefine
           {
               $res isa resolution;
               true == holds-at($res, $t);
-              (derived: $res, source: $src) isa derivation, has derivation-method $dm;
+              $d1 isa derivation (derived: $res, source: $src), has derivation-method $dm;
               { $dm == "type-join"; } or { $dm == "cardinality"; } or { $dm == "functional-dependency"; };
-              { (resolution-belief: $res, record-a: $rec, record-b: $other) isa resolves; }
+              { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
               or
-              { (resolution-belief: $res, record-a: $other, record-b: $rec) isa resolves; };
+              { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
           } or {
               $res2 isa resolution;
               true == holds-at($res2, $t);
-              (derived: $res2, source: $src2) isa derivation, has derivation-method $dm2;
+              $d2 isa derivation (derived: $res2, source: $src2), has derivation-method $dm2;
               { $dm2 == "type-join"; } or { $dm2 == "cardinality"; } or { $dm2 == "functional-dependency"; };
-              { (resolution-belief: $res2, record-a: $rec, record-b: $mid) isa resolves; }
+              { resolves (resolution-belief: $res2, record-a: $rec, record-b: $mid); }
               or
-              { (resolution-belief: $res2, record-a: $mid, record-b: $rec) isa resolves; };
+              { resolves (resolution-belief: $res2, record-a: $mid, record-b: $rec); };
               let $other in canonical-entity-at($mid, $t);
           };
       return { $other };
