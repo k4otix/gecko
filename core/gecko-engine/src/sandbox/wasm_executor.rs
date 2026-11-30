@@ -87,7 +87,8 @@ pub struct SandboxRun<'a> {
     pub timeout_ms: Option<u64>,
     /// The run arguments the guest reads as `gecko.args`; `None` gives it `{}`.
     pub args: Option<&'a serde_json::Map<String, serde_json::Value>>,
-    /// When raised after a host call returns, the guest stops there with a trap.
+    /// When raised after a host call reaches the extension callback, the guest
+    /// stops there with a trap.
     pub stop: Option<&'a Arc<AtomicBool>>,
 }
 
@@ -267,7 +268,8 @@ struct ExecutorCtx {
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
-    /// The run's stop flag, checked after every host call.
+    /// The run's stop flag, checked after every host call that reached the
+    /// extension callback.
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -507,7 +509,7 @@ impl WasmExecutor {
                         && stop.load(Ordering::SeqCst)
                     {
                         return Err(wasmtime::Error::new(RunStopped(format!(
-                            "{call}: the graph server was lost; the run stops"
+                            "{call}: the run was stopped by the host"
                         ))));
                     }
                     let (bytes, ret) = stash_outcome(res);
@@ -689,11 +691,7 @@ gecko.callExtension("t", "f", {});
         let (r, calls) = catch_and_retry(&stop, true, Err("lost".into())).await;
         assert!(!r.success());
         assert_eq!(r.failure_kind(), Some(FailureKind::Trap), "{:?}", r.error());
-        assert!(
-            r.error().is_some_and(|e| e.contains("t.f")),
-            "{:?}",
-            r.error()
-        );
+        assert_eq!(r.error(), Some("t.f: the run was stopped by the host"));
         assert_eq!(calls, 1, "the guest ran no further host call");
     }
 

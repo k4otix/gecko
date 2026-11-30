@@ -624,8 +624,12 @@ mod tests {
             .err()
             .expect("the reconciliation reads the unreachable graph");
             assert!(
-                matches!(err, RuntimeError::TypeDbUnreachable { .. }),
-                "{err}"
+                matches!(
+                    &err,
+                    RuntimeError::TypeDbUnreachable { context, .. }
+                        if context.as_deref() == Some("reconciling the semantic index")
+                ),
+                "{err:?}"
             );
         }
         assert_eq!(inner.resources.index_opens.load(Ordering::SeqCst), 1);

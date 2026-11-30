@@ -39,7 +39,7 @@ pub struct RouterGraphStore {
     source: ConnectionSource,
     /// The first lost-server error any operation met.
     unreachable: StdMutex<Option<DbError>>,
-    /// Raised with the first lost-server error.
+    /// Raised by every lost-server error, and never lowered.
     stop: Arc<AtomicBool>,
 }
 

@@ -200,7 +200,7 @@ pub(crate) async fn build_epistemic_writer(
         let reconciled = writer
             .reconcile_index()
             .await
-            .map_err(|e| inner.epistemic_error(e, None))?;
+            .map_err(|e| inner.epistemic_error(e, Some("reconciling the semantic index")))?;
         info!(
             path = %index_path.display(),
             embedder = embedder_kind,

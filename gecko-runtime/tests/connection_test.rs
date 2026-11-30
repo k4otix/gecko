@@ -221,7 +221,6 @@ async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
     ));
 }
 
-/// One `bundle` row whose `synced-at` is the write stamp.
 /// A sensor check and an index reconciliation over a store whose server went away
 /// both fail as unreachable.
 #[cfg(feature = "cyber")]
@@ -263,6 +262,7 @@ async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
     assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
 }
 
+/// One `bundle` row whose `synced-at` is the write stamp.
 fn stamped_bundle(name: &str) -> GraphWrite {
     GraphWrite::single(
         "given $n: string, $t: datetime; insert $b isa bundle, has bundle-name == $n, has synced-at == $t;",
