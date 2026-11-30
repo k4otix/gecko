@@ -350,11 +350,10 @@ async fn old_cyber_detection_types_migrate_away() {
 
 /// The shipped `@doc` of `undetected-techniques()`, and the one it replaced.
 #[cfg(feature = "cyber")]
-const LIVE_GAPS_DOC: &str =
-    "The coverage-gap list: live ATT&CK techniques with no asserted detection claim against them.";
+const LIVE_GAPS_DOC: &str = "The coverage-gap list: live ATT&CK techniques with no detection claim holding at world time $now against them.";
 #[cfg(feature = "cyber")]
 const OLD_GAPS_DOC: &str =
-    "The coverage-gap list: ATT&CK techniques with no asserted detection claim against them.";
+    "The coverage-gap list: live ATT&CK techniques with no asserted detection claim against them.";
 
 #[cfg(feature = "cyber")]
 #[tokio::test]
@@ -399,6 +398,54 @@ async fn a_changed_function_doc_reaches_an_existing_database() {
         "the new @doc is not installed"
     );
     assert!(!after.contains(OLD_GAPS_DOC), "the old @doc survived");
+}
+
+/// A database holding the argument-free `undetected-techniques()` and
+/// `claim-platforms()` takes their `$now` signatures from the shipped schema.
+#[cfg(feature = "cyber")]
+#[tokio::test]
+async fn a_changed_function_signature_reaches_an_existing_database() {
+    use gecko_engine::db::{CORE_MIGRATIONS, CORE_SCHEMA};
+
+    let shipped = CyberGecko::new();
+    let previous = shipped
+        .schema()
+        .replace(
+            "fun undetected-techniques($now: datetime)",
+            "fun undetected-techniques()",
+        )
+        .replace(
+            "fun claim-platforms($now: datetime)",
+            "fun claim-platforms()",
+        )
+        .replace(
+            "true == holds-at($b, $now);",
+            "$b has belief-state \"asserted\";",
+        );
+    assert_ne!(previous, shipped.schema());
+
+    let test_db = TestDb::new("gecko_test_function_signature_redefine");
+    let mut db = test_db.router();
+    db.apply_schema_with_migrations(CORE_SCHEMA, CORE_MIGRATIONS)
+        .await
+        .expect("core schema");
+    let mem = MemGecko::new();
+    db.apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+        .await
+        .expect("mem schema");
+    db.apply_schema(&previous)
+        .await
+        .expect("the previous cyber schema applies");
+    let before = db.database_schema().await.expect("schema");
+    assert!(before.contains("fun undetected-techniques()"));
+
+    db.apply_schema_with_migrations(shipped.schema(), shipped.schema_migrations())
+        .await
+        .expect("the shipped cyber schema redefines the signatures");
+    let after = db.database_schema().await.expect("schema");
+    assert!(after.contains("fun undetected-techniques($now: datetime)"));
+    assert!(after.contains("fun claim-platforms($now: datetime)"));
+    assert!(!after.contains("fun undetected-techniques()"));
 }
 
 /// The schemas as released before the schema tightening.

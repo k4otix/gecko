@@ -2042,3 +2042,194 @@ async fn precision_reads_a_whole_float_window_and_refuses_one_past_the_ceiling()
     let err = call(&cb, "precision", json!({ "window": 0 })).expect_err("no logic_id");
     assert!(err.contains("logic_id"), "{err}");
 }
+
+/// Asserts a detection claim of `LOGIC_ID` on `technique` that holds over
+/// `[valid_from, valid_to)` in world time.
+async fn claim_with_window(
+    edges: &Arc<dyn BeliefEdgeWriter>,
+    ctx: &RunContext,
+    technique: &str,
+    valid_from: chrono::DateTime<chrono::Utc>,
+    valid_to: Option<chrono::DateTime<chrono::Utc>>,
+) -> MemId {
+    let draft = BeliefDraft {
+        text: format!("detection '{LOGIC_ID}' detects technique '{technique}'"),
+        owner: ctx.actor.clone(),
+        visibility: Visibility::Private,
+        confidence: Some(0.9),
+        entrenchment: None,
+        valid_from: Some(valid_from),
+        valid_to,
+    };
+    edges
+        .assert_belief_with_edges(
+            ctx,
+            draft,
+            &[],
+            DerivationMethod::HumanAssertion,
+            &[edge(technique)],
+        )
+        .await
+        .expect("assert the windowed claim")
+}
+
+fn undetected_ids(cb: &ExtensionCallback) -> BTreeSet<String> {
+    gap_ids(&call(cb, "coverage_gaps", json!({})).expect("coverage_gaps"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_future_effective_claim_is_not_coverage() {
+    let test_db = TestDb::new("gecko_test_detect_future_claim");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+
+    let hour = chrono::Duration::hours(1);
+    claim_with_window(
+        &edges,
+        &ctx,
+        attack::TECHNIQUE_ATTACK_ID,
+        ctx.occurred_at + hour,
+        None,
+    )
+    .await;
+
+    assert!(
+        undetected_ids(&cb).contains(attack::TECHNIQUE_ATTACK_ID),
+        "a claim that takes effect later leaves the technique a gap"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_claim_reopens_the_gap() {
+    let test_db = TestDb::new("gecko_test_detect_expired_claim");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+
+    let hour = chrono::Duration::hours(1);
+    claim_with_window(
+        &edges,
+        &ctx,
+        attack::TECHNIQUE_ATTACK_ID,
+        ctx.occurred_at - hour * 2,
+        Some(ctx.occurred_at - hour),
+    )
+    .await;
+    assert!(
+        undetected_ids(&cb).contains(attack::TECHNIQUE_ATTACK_ID),
+        "a claim whose window ended leaves the technique a gap"
+    );
+
+    claim_with_window(
+        &edges,
+        &ctx,
+        attack::TECHNIQUE_ATTACK_ID,
+        ctx.occurred_at - hour,
+        Some(ctx.occurred_at + hour),
+    )
+    .await;
+    assert!(
+        !undetected_ids(&cb).contains(attack::TECHNIQUE_ATTACK_ID),
+        "a claim holding now covers the technique"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrected_disposition_leaves_precision() {
+    let test_db = TestDb::new("gecko_test_detect_corrected_disposition");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let cb = cyber_extension_callback(graph, edges, ctx.clone(), base());
+
+    let mut fp_belief = String::new();
+    for verdict in ["false-positive", "true-positive"] {
+        let disposed = call(
+            &cb,
+            "disposition",
+            json!({ "logic_id": LOGIC_ID, "verdict": verdict }),
+        )
+        .unwrap_or_else(|e| panic!("disposition {verdict}: {e}"));
+        if verdict == "false-positive" {
+            fp_belief = disposed["belief_id"].as_str().unwrap().to_string();
+        }
+    }
+    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
+        test_db.router(),
+    )))));
+    writer
+        .supersede(
+            &ctx,
+            MemId::new(fp_belief),
+            BeliefDraft {
+                text: "the alert was a true positive after all".into(),
+                owner: ctx.actor.clone(),
+                visibility: Visibility::Private,
+                confidence: None,
+                entrenchment: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            "mis-recorded",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("correct the false-positive disposition");
+
+    let prec = call(
+        &cb,
+        "precision",
+        json!({ "logic_id": LOGIC_ID, "window": 3600 }),
+    )
+    .expect("precision");
+    assert_eq!(prec["true_positives"], 1);
+    assert_eq!(prec["false_positives"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_platforms_ignores_a_claim_that_does_not_hold_now() {
+    let test_db = TestDb::new("gecko_test_detect_platforms_hold_now");
+    attack::sync_fixture(&test_db).await;
+    sync_playbooks(&test_db, &[LOGIC_ID]).await;
+    sync_sensor_file(
+        &test_db,
+        "platforms: [Windows]\nsensors: []\n",
+        sensors::DEFAULT_BUNDLE_NAME,
+    )
+    .await;
+    let (graph, edges) = detect_handles(&test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
+
+    let hour = chrono::Duration::hours(1);
+    claim_with_window(
+        &edges,
+        &ctx,
+        attack::TECHNIQUE_ATTACK_ID,
+        ctx.occurred_at + hour,
+        None,
+    )
+    .await;
+    assert_eq!(
+        call(&cb, "blinded", json!({})).expect("blinded"),
+        report(vec![]),
+        "a claim that takes effect later is not judged"
+    );
+
+    claim_with_window(
+        &edges,
+        &ctx,
+        attack::TECHNIQUE_ATTACK_ID,
+        ctx.occurred_at - hour,
+        None,
+    )
+    .await;
+    assert_ne!(
+        call(&cb, "blinded", json!({})).expect("blinded"),
+        report(vec![]),
+        "a claim holding now is judged"
+    );
+}
