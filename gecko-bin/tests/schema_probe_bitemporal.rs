@@ -1353,3 +1353,141 @@ async fn bitemporal_reads_over_10k_beliefs_exceed_twice_the_baseline_for_believe
         );
     }
 }
+
+/// Spec §4.2: `believed-as-of` with the window inlined.
+const BELIEVED_AS_OF: &str = r#"define
+  fun believed-as-of($vt: datetime, $tt: datetime) -> { belief } @doc("The beliefs that, as recorded at system time $tt, held at world time $vt; belief-state is not read."):
+      match
+          $b isa belief;
+          $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+          $vf <= $vt;
+          not { $v has valid-to $vto; $vto <= $vt; };
+          $rf <= $tt;
+          not { $v has recorded-to $rt; $rt <= $tt; };
+      return { $b };
+"#;
+
+/// The concept ids `believed-as-of(vt, tt)` returns, sorted.
+async fn believed_as_of(db: &TestDb, vt: &str, tt: &str) -> Vec<String> {
+    let mut router = db.router();
+    let tx = router.begin_read().await.expect("read tx");
+    let answer = tx
+        .query(format!(
+            "match let $b in believed-as-of({vt}, {tt}); $b has concept-id $id; \
+             select $id; sort $id;"
+        ))
+        .await
+        .expect("believed-as-of runs");
+    let mut rows = answer.into_rows();
+    let mut out = Vec::new();
+    while let Some(item) = rows.next().await {
+        let row = item.expect("row stream item");
+        out.push(
+            row.get("id")
+                .expect("column present")
+                .expect("column bound")
+                .try_get_string()
+                .expect("string")
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// The inlined `believed-as-of` answers the spec §3.2 example table, and the two spec §3.3
+/// copy ops commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "closes the extrapolated believed-as-of and copy-op text; run on demand"]
+async fn believed_as_of_answers_the_world_change_example_and_the_copy_ops_commit() {
+    let db = TestDb::new("probe_bt_as_of");
+    bitemporal_schema(&db).await;
+    let mut router = db.router();
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(BELIEVED_AS_OF)
+        .await
+        .expect("believed-as-of defines");
+    tx.commit().await.expect("believed-as-of commits");
+
+    // r2 and r3 are current; r1 is B1's original row, closed at Mar 15.
+    seed_belief(
+        &db,
+        "B1",
+        "2026-01-01T00:00:00",
+        Some("2026-02-15T00:00:00"),
+        "2026-03-15T00:00:00",
+    )
+    .await;
+    seed_belief(
+        &db,
+        "B2",
+        "2026-02-15T00:00:00",
+        None,
+        "2026-03-15T00:00:00",
+    )
+    .await;
+    try_write(
+        &db,
+        "match $b isa belief, has concept-id \"B1\"; \
+         insert belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00, \
+                has recorded-from 2026-01-01T00:00:00, has recorded-to 2026-03-15T00:00:00;",
+    )
+    .await
+    .expect("r1");
+
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        believed_as_of(&db, "2026-02-25T00:00:00", "2026-02-25T00:00:00").await,
+        ids(&["B1"])
+    );
+    assert_eq!(
+        believed_as_of(&db, "2026-02-25T00:00:00", "2026-03-20T00:00:00").await,
+        ids(&["B2"])
+    );
+    assert_eq!(
+        believed_as_of(&db, "2026-02-10T00:00:00", "2026-03-20T00:00:00").await,
+        ids(&["B1"])
+    );
+
+    // §3.3: B3 inherits B1's open row with a valid-to; B4 inherits B2's open row without one.
+    let mut router = db.router();
+    let tx = router.begin_write().await.expect("write tx");
+    for id in ["B3", "B4"] {
+        tx.query(&format!(
+            "insert $b isa belief, has concept-id \"{id}\", has belief-state \"asserted\";"
+        ))
+        .await
+        .expect("insert belief");
+    }
+    let with_to = rows_of(
+        &tx,
+        "match $o isa belief, has concept-id \"B1\"; \
+         $v isa belief-validity, links (subject: $o), has valid-from $vf, has valid-to $vto; \
+         not { $v has recorded-to $rt; }; \
+         $n isa belief, has concept-id \"B3\"; \
+         insert belief-validity (subject: $n), has $vf, has $vto, \
+                has recorded-from == 2026-03-15T00:00:00;",
+    )
+    .await;
+    let without_to = rows_of(
+        &tx,
+        "match $o isa belief, has concept-id \"B2\"; \
+         $v isa belief-validity, links (subject: $o), has valid-from $vf; \
+         not { $v has valid-to $x; }; \
+         not { $v has recorded-to $rt; }; \
+         $n isa belief, has concept-id \"B4\"; \
+         insert belief-validity (subject: $n), has $vf, \
+                has recorded-from == 2026-03-15T00:00:00;",
+    )
+    .await;
+    assert_eq!(
+        (with_to, without_to),
+        (1, 1),
+        "each copy op matched one row"
+    );
+    let seed: Vec<_> = provenance::seed_provenance()
+        .into_iter()
+        .filter(|w| !w.query.contains("valid-from"))
+        .collect();
+    run_graph_writes(&tx, &seed).await.expect("seed provenance");
+    tx.commit().await.expect("both copy ops commit");
+}
