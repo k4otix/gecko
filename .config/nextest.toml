@@ -1,0 +1,7 @@
+# The sandbox's scheduling tests measure how a spinning guest shares a Tokio worker
+# and how its wall-clock timeout holds. They need the epoch ticker thread to run on
+# time, which a machine saturated by parallel tests (several of them spinning guests
+# at full CPU) does not guarantee, so they run alone.
+[[profile.default.overrides]]
+filter = 'package(gecko-engine) & test(/^sandbox::wasm_executor::tests::(a_spinning_guest_|several_spinning_guests_|dropping_a_spinning_run_|a_guest_spinning_after_|a_spin_never_|a_one_ms_timeout_|a_neighbour_that_holds_)/)'
+threads-required = "num-cpus"

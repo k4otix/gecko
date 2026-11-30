@@ -129,7 +129,7 @@ impl RunResources {
         match opened {
             Ok(open) => {
                 let open = Arc::clone(open);
-                self.settle(database, &slot, &open);
+                self.settle(database, &slot, &open).await;
                 Ok(open)
             }
             Err(e) => {
@@ -185,14 +185,18 @@ impl RunResources {
 
     /// Detaches `open`, the handle `slot` holds, when `slot` was evicted while it
     /// opened. An eviction after this check finds the handle in the slot and
-    /// detaches it itself.
-    fn settle(&self, database: &str, slot: &IndexSlot, open: &OpenIndex) {
+    /// detaches it itself. The detach waits out a persist under way, so it runs on
+    /// the blocking pool; a failure warns.
+    async fn settle(&self, database: &str, slot: &IndexSlot, open: &Arc<OpenIndex>) {
         let evicted = !self
             .cache()
             .get(database)
             .is_some_and(|cached| Arc::ptr_eq(cached, slot));
         if evicted {
-            open.index.detach();
+            let open = Arc::clone(open);
+            if let Err(e) = blocking("index detach", move || open.index.detach()).await {
+                tracing::warn!(database, error = %e, "semantic index: detach failed");
+            }
         }
     }
 
@@ -207,16 +211,43 @@ impl RunResources {
     /// Forgets `database`'s index handle and detaches it, so runs still holding it
     /// stop writing its file and the next run opens the file afresh. An open in
     /// flight completes on the forgotten slot and detaches its own handle. Returns
-    /// whether an opened handle was evicted.
+    /// whether an opened handle was evicted. The detach waits out a persist under
+    /// way.
     pub(crate) fn evict_index(&self, database: &str) -> bool {
-        let slot = self.cache().remove(database);
-        match slot.and_then(|slot| slot.get().cloned()) {
+        match self.take_index(database) {
             Some(open) => {
                 open.index.detach();
                 true
             }
             None => false,
         }
+    }
+
+    /// Forgets `database`'s index handle and detaches it, as
+    /// [`evict_index`](Self::evict_index) does, waiting out a persist under way on
+    /// the blocking pool. A failed detach warns and is returned.
+    pub(crate) async fn evict_index_off_thread(
+        &self,
+        database: &str,
+    ) -> Result<bool, RuntimeError> {
+        let Some(open) = self.take_index(database) else {
+            return Ok(false);
+        };
+        match blocking("index detach", move || open.index.detach()).await {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                tracing::warn!(database, error = %e, "semantic index: detach failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Forgets `database`'s index handle and returns it when it had opened, for the
+    /// caller to detach. An open in flight completes on the forgotten slot and
+    /// detaches its own handle.
+    fn take_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
+        let slot = self.cache().remove(database);
+        slot.and_then(|slot| slot.get().cloned())
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IndexSlot>> {
@@ -308,6 +339,87 @@ mod tests {
                 ..DbConfig::default()
             }),
         ))))
+    }
+
+    /// Spawns a thread that holds `index`'s persist lock for `hold`, returning once
+    /// it holds it.
+    fn persist_under_way(index: &Arc<HnswIndex>, hold: std::time::Duration) {
+        let index = Arc::clone(index);
+        let (held, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _persist = index.hold_as_persist();
+            held.send(()).unwrap();
+            std::thread::sleep(hold);
+        });
+        wait.recv().unwrap();
+    }
+
+    /// Spawns a task that counts the ticks of a 5 ms interval: it can only count
+    /// while the runtime gets to run it.
+    fn probe() -> Arc<std::sync::atomic::AtomicUsize> {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        ticks
+    }
+
+    #[tokio::test]
+    async fn settling_an_evicted_handle_waits_out_a_persist_off_the_async_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+        let slot = res.slot("d");
+        res.evict_index("d");
+        let path = dir.path().join("d.hnsw");
+        let stale = Arc::new(OpenIndex::new(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
+        persist_under_way(&stale.index, std::time::Duration::from_millis(300));
+        let ticks = probe();
+        res.settle("d", &slot, &stale).await;
+        let seen = ticks.load(Ordering::SeqCst);
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms persist"
+        );
+        upsert(&stale.index, "x");
+        assert!(!path.exists(), "the stale handle is detached");
+    }
+
+    #[tokio::test]
+    async fn evicting_off_the_async_thread_waits_out_a_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        let open = res.index(&inner.cfg, "d", &embedder).await.unwrap();
+        persist_under_way(&open.index, std::time::Duration::from_millis(300));
+        let ticks = probe();
+        assert!(res.evict_index_off_thread("d").await.unwrap());
+        let seen = ticks.load(Ordering::SeqCst);
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms persist"
+        );
+        assert!(res.cached_index("d").is_none());
+        let meta = FilterMeta {
+            owner: ActorId::new("u"),
+            visibility: Visibility::Private,
+            belief_state: BeliefState::Asserted,
+            valid_from: chrono::Utc::now(),
+        };
+        let v = embedder.embed_document("x").unwrap();
+        open.index.upsert(ConceptId::new("x"), &v, meta).unwrap();
+        assert!(!open.path.exists(), "the evicted handle is detached");
     }
 
     /// Upserts one 4-D vector for `id` into `index`.
@@ -477,7 +589,7 @@ mod tests {
         slot.set(Arc::clone(&stale))
             .ok()
             .expect("the open completes");
-        res.settle("d", &slot, &stale);
+        res.settle("d", &slot, &stale).await;
         assert!(
             res.cached_index("d").is_none(),
             "the stale handle is not cached"

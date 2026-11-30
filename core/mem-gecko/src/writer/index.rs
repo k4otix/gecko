@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefState, ConceptId, Embedder, FilterMeta, MemId, RunContext,
-    Visibility,
+    SemanticIndex, Visibility,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -119,14 +119,29 @@ impl MemWriter {
         idx: &Arc<dyn gecko_extension_api::SemanticIndex>,
     ) -> Result<IndexReconciliation> {
         // The held ids are read before the graph, so an id another run commits and
-        // indexes meanwhile is at worst embedded again, never removed as stale.
-        let held = if idx.model_id() == emb.model_id() {
-            idx.ids()
-        } else {
-            None
+        // indexes meanwhile is at worst embedded again, never removed as stale. Every
+        // read of the index waits on its lock, which a persist holds, so each runs on
+        // the blocking pool.
+        let model_matches = idx.model_id() == emb.model_id();
+        let mut report = IndexReconciliation::default();
+        let Some((held, empty, len)) = read_index("held-id read", idx, move |index| {
+            let held = if model_matches { index.ids() } else { None };
+            // Emptiness and length matter only on the rebuild path.
+            let (empty, len) = match held {
+                Some(_) => (false, 0),
+                None => {
+                    let len = index.len();
+                    (len == 0, len)
+                }
+            };
+            (held, empty, len)
+        })
+        .await
+        else {
+            report.failures = 1;
+            return Ok(report);
         };
         let graph = self.enumerate_current_state_embeddables().await?;
-        let mut report = IndexReconciliation::default();
         match held {
             Some(held) => {
                 let current: HashSet<&ConceptId> = graph.iter().map(|(id, _, _)| id).collect();
@@ -151,12 +166,16 @@ impl MemWriter {
                             .await;
                 }
                 report.failures += self.add_embedded(emb, idx, missing).await;
-                let after = idx.ids().unwrap_or_default();
-                report.removed = held.difference(&after).count();
-                report.added = after.difference(&held).count();
+                match read_index("id read", idx, |index| index.ids().unwrap_or_default()).await {
+                    Some(after) => {
+                        report.removed = held.difference(&after).count();
+                        report.added = after.difference(&held).count();
+                    }
+                    None => report.failures += 1,
+                }
             }
-            None if idx.model_id() != emb.model_id() || idx.is_empty() => {
-                report.removed = idx.len();
+            None if !model_matches || empty => {
+                report.removed = len;
                 let index = idx.clone();
                 report.failures += on_blocking_pool("index reset", move || {
                     index.reset();
@@ -164,7 +183,10 @@ impl MemWriter {
                 })
                 .await;
                 report.failures += self.add_embedded(emb, idx, graph).await;
-                report.added = idx.len();
+                match read_index("length read", idx, |index| index.len()).await {
+                    Some(len) => report.added = len,
+                    None => report.failures += 1,
+                }
             }
             None => {}
         }
@@ -189,36 +211,90 @@ impl MemWriter {
 
     // ── Best-effort index hooks (post-commit; never fail the graph write) ────
 
-    /// Embeds and upserts one committed item. A failure warns, raises the
-    /// writer's [`IndexDrift`] and never fails the caller; the next reconciliation
-    /// indexes it.
-    pub(super) fn best_effort_index(&self, id: &MemId, text: &str, meta: FilterMeta) {
+    /// Embeds and upserts one committed item on the blocking pool. A failure, or a
+    /// panic, warns, raises the writer's [`IndexDrift`] and never fails the caller;
+    /// the next reconciliation indexes it. A caller dropped while the update runs
+    /// still gets the update, and the drift is raised.
+    pub(super) async fn best_effort_index(&self, id: &MemId, text: &str, meta: FilterMeta) {
         let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
             return; // index disabled: skip embed/upsert entirely.
         };
-        let result = emb
-            .embed_document(text)
-            .and_then(|v| idx.upsert(ConceptId(id.0.clone()), &v, meta));
-        if let Err(e) = result {
-            warn!(id = %id.0, error = %e, "semantic index: upsert failed");
-            self.index_drift.raise();
-        }
+        let (emb, idx) = (Arc::clone(emb), Arc::clone(idx));
+        let (key, text) = (id.0.clone(), text.to_string());
+        self.spawn_hook(id.0.clone(), move |drift| {
+            upsert_one(&*emb, &*idx, drift, key, &text, meta);
+        })
+        .await;
     }
 
-    /// Best-effort vector removal via the [`SemanticIndex::remove`] hook.
-    /// Gated on BOTH embedder+index present — a vector is upserted only when both are
-    /// (see [`best_effort_index`](Self::best_effort_index)), so a remove is
-    /// attempted exactly when an upsert would have happened. A failure warns,
+    /// Removes one vector on the blocking pool via [`SemanticIndex::remove`]. Gated
+    /// on BOTH embedder+index present — a vector is upserted only when both are (see
+    /// [`best_effort_index`](Self::best_effort_index)), so a remove is attempted
+    /// exactly when an upsert would have happened. A failure, or a panic, warns,
     /// raises the writer's [`IndexDrift`] and **never** fails the caller; the next
-    /// reconciliation removes the id (invariant 8: the graph is the source of
-    /// truth; the index is rebuildable).
-    pub(super) fn best_effort_remove(&self, id: ConceptId) {
+    /// reconciliation removes the id (invariant 8: the graph is the source of truth;
+    /// the index is rebuildable).
+    pub(super) async fn best_effort_remove(&self, id: ConceptId) {
         let (true, Some(idx)) = (self.embedder.is_some(), &self.index) else {
             return;
         };
-        if let Err(e) = idx.remove(id.clone()) {
-            warn!(id = %id.0, error = %e, "semantic index: remove failed");
-            self.index_drift.raise();
+        let idx = Arc::clone(idx);
+        self.spawn_hook(id.0.clone(), move |drift| {
+            remove_one(&*idx, drift, id);
+        })
+        .await;
+    }
+
+    /// Removes `old`'s vector and indexes `new` in one blocking task, so a caller
+    /// dropped between the two can never leave `new` unindexed without drift. A
+    /// failed remove warns and raises drift, and `new` is still indexed.
+    pub(super) async fn best_effort_replace(
+        &self,
+        old: ConceptId,
+        new: &MemId,
+        text: &str,
+        meta: FilterMeta,
+    ) {
+        let (Some(emb), Some(idx)) = (&self.embedder, &self.index) else {
+            return;
+        };
+        let (emb, idx) = (Arc::clone(emb), Arc::clone(idx));
+        let (key, text) = (new.0.clone(), text.to_string());
+        self.spawn_hook(new.0.clone(), move |drift| {
+            remove_one(&*idx, drift, old);
+            upsert_one(&*emb, &*idx, drift, key, &text, meta);
+        })
+        .await;
+    }
+
+    /// Runs one index hook on the blocking pool. The task is spawned before the first
+    /// await, so it starts in the poll that reached the hook and runs to completion
+    /// even if the caller is dropped; `work` reports its own failures to the drift
+    /// flag, and a guard raises it if the task panics or never runs.
+    ///
+    /// A caller dropped before the task finishes raises the flag at once, and the
+    /// task raises it again once its write has landed: a reconciliation that took
+    /// the first flag may have run before that late write, and a later write to the
+    /// same id may have landed before it, so the next reconciliation must check.
+    async fn spawn_hook(&self, id: String, work: impl FnOnce(&IndexDrift) + Send + 'static) {
+        let drift = Arc::clone(&self.index_drift);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let task_guard = RaiseOnDrop::new(Arc::clone(&drift));
+        let caller_guard = AbandonGuard {
+            abandoned: Some(Arc::clone(&abandoned)),
+            drift: Arc::clone(&drift),
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            work(&drift);
+            if abandoned.load(Ordering::Acquire) {
+                drift.raise();
+            }
+            task_guard.disarm();
+        });
+        let joined = task.await;
+        caller_guard.disarm();
+        if let Err(e) = joined {
+            warn!(id = %id, error = %e, "semantic index: index update task failed");
         }
     }
 
@@ -234,6 +310,76 @@ impl MemWriter {
             belief_state: state,
             valid_from: ctx.occurred_at,
         }
+    }
+}
+
+/// Raises its drift flag when dropped, unless disarmed: an index hook that panics,
+/// or whose task never runs, still flags the index.
+struct RaiseOnDrop(Option<Arc<IndexDrift>>);
+
+impl RaiseOnDrop {
+    fn new(drift: Arc<IndexDrift>) -> Self {
+        Self(Some(drift))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RaiseOnDrop {
+    fn drop(&mut self) {
+        if let Some(drift) = &self.0 {
+            drift.raise();
+        }
+    }
+}
+
+/// Marks an index hook's caller as gone, and raises its drift flag, when dropped
+/// before the hook's task finished.
+struct AbandonGuard {
+    abandoned: Option<Arc<AtomicBool>>,
+    drift: Arc<IndexDrift>,
+}
+
+impl AbandonGuard {
+    fn disarm(mut self) {
+        self.abandoned = None;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if let Some(abandoned) = &self.abandoned {
+            abandoned.store(true, Ordering::Release);
+            self.drift.raise();
+        }
+    }
+}
+
+/// Embeds `text` and upserts it as `id`; a failure warns and raises `drift`.
+fn upsert_one(
+    emb: &dyn Embedder,
+    idx: &dyn SemanticIndex,
+    drift: &IndexDrift,
+    id: String,
+    text: &str,
+    meta: FilterMeta,
+) {
+    let result = emb
+        .embed_document(text)
+        .and_then(|v| idx.upsert(ConceptId(id.clone()), &v, meta));
+    if let Err(e) = result {
+        warn!(id = %id, error = %e, "semantic index: upsert failed");
+        drift.raise();
+    }
+}
+
+/// Removes `id`'s vector; a failure warns and raises `drift`.
+fn remove_one(idx: &dyn SemanticIndex, drift: &IndexDrift, id: ConceptId) {
+    if let Err(e) = idx.remove(id.clone()) {
+        warn!(id = %id.0, error = %e, "semantic index: remove failed");
+        drift.raise();
     }
 }
 
@@ -291,6 +437,23 @@ async fn embed_batch(emb: Arc<dyn Embedder>, items: Vec<Embeddable>) -> (Vec<Emb
     });
     let skipped = wanted - embedded.len();
     (embedded, skipped)
+}
+
+/// Runs one read of the index on the blocking pool. A panic in it warns and is
+/// `None`.
+async fn read_index<T: Send + 'static>(
+    what: &'static str,
+    idx: &Arc<dyn SemanticIndex>,
+    read: impl FnOnce(&dyn SemanticIndex) -> T + Send + 'static,
+) -> Option<T> {
+    let index = Arc::clone(idx);
+    match tokio::task::spawn_blocking(move || read(&*index)).await {
+        Ok(value) => Some(value),
+        Err(e) => {
+            warn!(error = %e, "semantic index: {what} task failed");
+            None
+        }
+    }
 }
 
 /// Runs one index operation on the blocking pool (it may rebuild the ANN graph and
