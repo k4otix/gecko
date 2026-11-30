@@ -313,13 +313,13 @@ impl GeckoConfig {
                 ),
                 Ok(_) => RuntimeError::config(None, &context, parse_err),
             },
-            Some(other) => RuntimeError::config(
+            // The parse error may be about another key, so it is not attached here.
+            Some(other) => RuntimeError::config_message(
                 Some("identity.actor"),
-                &format!(
+                format!(
                     "{context}: `identity.actor` must be a string, not {}",
                     other.type_str()
                 ),
-                parse_err,
             ),
             None => RuntimeError::config(None, &context, parse_err),
         })
@@ -595,6 +595,33 @@ mod tests {
             }
             other => panic!("expected a Config error on identity.actor, got {other:?}"),
         }
+    }
+
+    /// Whichever key the parser reports first, the actor's error is about the
+    /// actor only.
+    #[test]
+    fn a_non_string_actor_error_does_not_carry_another_keys_parse_error() {
+        use std::error::Error;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[typedb]\nmode = \"nonsense\"\n[identity]\nactor = 123\n",
+        )
+        .unwrap();
+        let err = GeckoConfig::load(&path).unwrap_err();
+        match &err {
+            RuntimeError::Config { field, message, .. } => {
+                assert_eq!(field.as_deref(), Some("identity.actor"));
+                assert!(
+                    message.ends_with("must be a string, not integer"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a Config error on identity.actor, got {other:?}"),
+        }
+        assert!(err.source().is_none(), "{:?}", err.source());
+        assert!(!err.to_string().contains("nonsense"), "{err}");
     }
 
     #[test]

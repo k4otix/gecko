@@ -193,6 +193,90 @@ fn query_refuses_a_zero_limit() {
     assert!(stderr.contains("non-zero"), "{stderr}");
 }
 
+/// `up` and `down` manage no server outside orchestrated mode: each prints one
+/// document saying whose job the server is, and reaches for nothing.
+#[test]
+fn cli_json_up_and_down_outside_orchestrated_mode_report_who_manages_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    for mode in ["external", "compose"] {
+        let config = write_config(
+            dir.path(),
+            &format!("[typedb]\nmode = \"{mode}\"\nendpoint = \"{UNREACHABLE}\"\n"),
+        );
+        for command in ["up", "down"] {
+            let out = gecko(&["--json", "--config", &config, command]);
+            assert_eq!(out.status.code(), Some(0), "{mode} {command}: {out:?}");
+            let doc: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{mode} {command}: not one JSON document ({e})"));
+            assert_eq!(doc["mode"], mode, "{doc}");
+            assert_eq!(doc["address"], UNREACHABLE, "{doc}");
+            assert_eq!(doc["outcome"], "external_managed", "{doc}");
+            assert!(
+                doc["guidance"].as_str().is_some_and(|g| g.contains(mode)),
+                "{doc}"
+            );
+        }
+    }
+}
+
+/// A model that is already staged is a cache hit: one document, no download.
+#[test]
+fn cli_json_model_fetch_of_a_staged_model_is_a_cache_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+        std::fs::write(staged.join(file), b"x").unwrap();
+    }
+    // Nothing listens on port 1, so a download attempt would fail the command.
+    let config = write_config(
+        dir.path(),
+        "[semantic_index]\nmodel_id = \"tiny-model@rev1\"\nmodel_source = \"http://127.0.0.1:1\"\n",
+    );
+    let out = gecko(&[
+        "--json",
+        "--config",
+        &config,
+        "model",
+        "fetch",
+        "--path",
+        staged.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(doc["outcome"], "cache_hit", "{doc}");
+    assert_eq!(doc["model_id"], "tiny-model@rev1", "{doc}");
+    assert_eq!(doc["files"], serde_json::json!([]), "{doc}");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `sync-sensors` has no bundle to name its database, so one without `--database`
+/// is refused before the file is read or a server reached.
+#[cfg(feature = "cyber")]
+#[test]
+fn cli_json_sync_sensors_without_a_database_is_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(
+        dir.path(),
+        &format!("[typedb]\nendpoint = \"{UNREACHABLE}\"\n[extensions]\nenabled = [\"cyber\"]\n"),
+    );
+    let absent = dir.path().join("absent.json");
+    let out = gecko(&[
+        "--json",
+        "--config",
+        &config,
+        "sync-sensors",
+        absent.to_str().unwrap(),
+    ]);
+    let envelope = error_envelope(&out);
+    assert_eq!(envelope.code, ErrorCode::InvalidInput, "{envelope:?}");
+    assert_eq!(envelope.field.as_deref(), Some("database"), "{envelope:?}");
+}
+
 #[test]
 fn cli_json_blank_actor_in_config_emits_config_error() {
     let dir = tempfile::tempdir().unwrap();

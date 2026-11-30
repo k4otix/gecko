@@ -231,14 +231,14 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = std::fs::OpenOptions::new()
+    // A failed open created nothing, so there is nothing of this call's to remove.
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| file.write_all(b"ok"));
-    if written.is_ok() || probe.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&probe);
-    }
+        .open(&probe)?;
+    let written = file.write_all(b"ok");
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
     written
 }
 
