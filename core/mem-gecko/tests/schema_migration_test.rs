@@ -592,9 +592,12 @@ fn the_registry_accepts_the_tightening_migrations() {
     // Form 5: a one-player cleanup, as a mem migration, passes the belief-edge
     // registry.
     let mut migrations = mem_gecko::MEM_MIGRATIONS.to_vec();
-    migrations.extend([
-        before("probe/resolves-one-player", "relates record-b @card(1) @doc(\"The other record being resolved together.\")", "match $r isa resolves; { not { $r links (record-a: $a); }; } or { not { $r links (record-b: $b); }; }; delete $r;"),
-    ]);
+    migrations.extend([before(
+        "probe/resolves-one-player",
+        "relates record-b @card(1) @doc(\"The other record being resolved together.\")",
+        "match $r isa resolves; { not { $r links (record-a: $a); }; } or \
+             { not { $r links (record-b: $b); }; }; delete $r;",
+    )]);
     let exts: Vec<Box<dyn GeckoExtension>> = vec![Box::new(ProbeMem {
         mem: mem_gecko::MemGecko::new(),
         migrations,
@@ -871,8 +874,10 @@ async fn a_forked_supersession_lineage_fails_the_upgrade_naming_the_type() {
         .expect_err("a belief superseded twice fails the upgrade");
     let err = err.to_string();
     assert!(
-        err.contains("supersession") && err.contains("superseded"),
-        "the error names the supersession type: {err}"
+        err.contains("[CNT5]")
+            && err.contains("@card(0..1)")
+            && err.contains("'supersession:superseded'"),
+        "a [CNT5] cardinality error naming the role: {err}"
     );
     common::drop_db_with_retry(&mut router, &name).await;
 }

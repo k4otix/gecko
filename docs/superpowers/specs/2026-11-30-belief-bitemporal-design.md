@@ -252,6 +252,10 @@ Outcomes:
     No empty `[t, t)` row is ever inserted.
   - The outcome matches what today's empty window recorded, so existing derive-then-
     supersede flows keep working.
+  - **When B1 has several current rows**, the reply is `"correction"` whenever `eff` is
+    the start of the row containing it, even though op 4 truncates nothing and B1's
+    earlier rows, which end at or before `eff`, stay current. B1 then still holds over
+    those earlier rows; only the containing row and the rows after it are closed.
 - Because both defaults are `occurred_at` rather than the write stamp, two writes in one
   run can't produce a microsecond-wide "world change".
 
@@ -265,7 +269,8 @@ What happens to B1's old end, and to later writes on B1:
   follows from requiring "asserted" in §3.4.
   - The caller acts on the head instead: `retract(B2)` or `supersede(B2, …)`.
   - "B1 was wrong all along" can't be expressed against B1 until `amend_window` exists
-    (§8). Until then the error for this case names B2, the head.
+    (§8). Until then the error for this case names B2, B1's latest successor visible to
+    the caller. A successor the caller cannot see is never named.
 
 Result for the §1.2 example (B2 world-change, `eff` = Feb 15, `now` = Mar 15):
 
@@ -754,6 +759,11 @@ The two as-of rows never touch the index (invariant 8).
   2. An open row has `recorded-from > now`: the clock-skew wording.
   3. Otherwise (world-change only): "does not hold at the effective time {eff}; use mode
      correction".
+
+  **As built, 2 and 3 are inferred in the other order.** The re-read checks the window
+  (does B1 hold at `eff`) and words the refusal as skew only when the window holds, so a
+  world change that fails both guards reports the window. Order 1 is unchanged, so the
+  wording still never reveals an invisible belief (KNOWN-LIMITATIONS records this).
 - **Whether a world change truncated or corrected** is decided from the pre-read of B1's
   containing row, taken before the write: it is a correction when `eff` equals that
   row's start. The batch's ops are the same either way (§3.2), so the pre-read only
@@ -1051,6 +1061,9 @@ legacy data can be recovered exactly:
     retraction's `created-at` is earlier, and L3 otherwise. The L3 statement excludes a
     belief with an earlier retraction and the L4 statement excludes one with an earlier
     supersession, so exactly one matches.
+  - **A legacy `valid-to` earlier than the ending edge's `created-at`**: possible only
+    through a raw write. L3 and L4 take the edge's `created-at` as the end and ignore the
+    earlier `valid-to`, so such a belief maps as if it held until the edge was recorded.
   - **A raw `"contested"` belief**: `contest` never wrote that state, so such a belief can
     only come from a raw write. It is mapped like L1/L2 (asserted), because a
     contradiction never withdraws its claims (§3.5).

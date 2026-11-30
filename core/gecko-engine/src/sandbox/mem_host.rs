@@ -991,6 +991,19 @@ mod tests {
             q.known_at.map(|t| t.to_rfc3339()),
             Some("2026-02-03T04:05:06+00:00".to_string())
         );
+        run_recall(
+            &mock,
+            &host_ctx(),
+            json!({"text": "q", "known_at": "2026-02-03T04:05:06Z"}),
+        )
+        .await
+        .unwrap();
+        let (q, _) = captured(&mock);
+        assert_eq!(q.as_of, None, "known_at alone passes no as_of");
+        assert_eq!(
+            q.known_at.map(|t| t.to_rfc3339()),
+            Some("2026-02-03T04:05:06+00:00".to_string())
+        );
         let e = run_recall(&mock, &host_ctx(), json!({"text": "q", "known_at": "nope"}))
             .await
             .unwrap_err();

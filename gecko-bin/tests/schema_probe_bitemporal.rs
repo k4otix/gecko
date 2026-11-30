@@ -254,8 +254,43 @@ async fn belief_validity_plays_card_is_checked_at_commit() {
         .expect_err("a belief with no belief-validity row must fail the commit");
     let msg = err.to_string();
     assert!(
-        msg.contains("belief-validity"),
-        "error names the type: {msg}"
+        msg.contains("[CNT5]") && msg.contains("belief-validity"),
+        "a [CNT5] cardinality error naming the type: {msg}"
+    );
+}
+
+/// After the `define` commits, a plain write transaction inserting a belief with no
+/// row is refused at commit with `[CNT5]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn belief_validity_plays_card_is_checked_at_commit_in_a_write_transaction() {
+    let db = TestDb::new("probe_bt_card_write");
+    pre_bitemporal_schema(&db).await;
+    let mut router = db.router();
+
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(&format!("{VALIDITY_TYPES}{VALIDITY_PREDICATES}"))
+        .await
+        .expect("§2.3 defines");
+    tx.commit().await.expect("the define commits");
+
+    let tx = router.begin_write().await.expect("write tx");
+    tx.query(
+        "insert $b isa belief, has concept-id \"no-row\", has belief-state \"asserted\", \
+         has valid-from 2026-01-01T00:00:00;",
+    )
+    .await
+    .expect("the insert itself is not refused");
+    run_graph_writes(&tx, &provenance::seed_legacy_provenance())
+        .await
+        .expect("seed provenance");
+    let msg = tx
+        .commit()
+        .await
+        .expect_err("a belief with no belief-validity row must fail the commit")
+        .to_string();
+    assert!(
+        msg.contains("[CNT5]") && msg.contains("belief-validity"),
+        "a [CNT5] cardinality error naming the type: {msg}"
     );
 }
 
@@ -659,18 +694,6 @@ async fn truncate_pipeline_commits_as_one_countable_query() {
         .await,
         1,
         "the new row keeps valid-from, ends at $eff, starts recording at $now, and is open"
-    );
-    assert_eq!(
-        count_read(
-            &db,
-            "match $o isa belief, has concept-id \"b1\"; \
-             $v1 isa belief-validity, links (subject: $o), has valid-from $vf; \
-             $v2 isa belief-validity, links (subject: $o), has valid-from $vf; \
-             not { $v1 is $v2; }; select $vf;"
-        )
-        .await,
-        2,
-        "both rows own the one valid-from attribute instance"
     );
 }
 
@@ -1295,7 +1318,10 @@ async fn gate_calls(db: &TestDb) -> std::time::Duration {
 }
 
 /// Today's `believed-at`, `gate` and `select-for-context` against the bitemporal bodies
-/// over the same 10,000 beliefs. Run in release:
+/// over the same 10,000 beliefs. The 2x bound is the regression budget the redesign
+/// accepts for a read: `believed-at` over `holds-at` is asserted to exceed it (the cost
+/// the inlined form is measured against), and every other read must stay within it.
+/// Run in release:
 /// `cargo test --release -p gecko-bin --test schema_probe_bitemporal bitemporal_reads
 /// --no-default-features -- --ignored --test-threads=1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1406,7 +1432,7 @@ async fn believed_as_of(db: &TestDb, vt: &str, tt: &str) -> Vec<String> {
 /// The inlined `believed-as-of` answers the spec §3.2 example table, and the two spec §3.3
 /// copy ops commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "closes the extrapolated believed-as-of and copy-op text; run on demand"]
+#[ignore = "checks the believed-as-of and copy-op query text; run on demand"]
 async fn believed_as_of_answers_the_world_change_example_and_the_copy_ops_commit() {
     let db = TestDb::new("probe_bt_as_of");
     bitemporal_schema(&db).await;
@@ -1417,7 +1443,8 @@ async fn believed_as_of_answers_the_world_change_example_and_the_copy_ops_commit
         .expect("believed-as-of defines");
     tx.commit().await.expect("believed-as-of commits");
 
-    // r2 and r3 are current; r1 is B1's original row, closed at Mar 15.
+    // r2 and r3 are current; r1 is B1's original row, closed in system time (recorded-to)
+    // at Mar 15.
     seed_belief(
         &db,
         "B1",

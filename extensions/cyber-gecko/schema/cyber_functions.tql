@@ -1,6 +1,6 @@
 # TypeDB functions backing the detect host imports. This file is concatenated
 # after cyber_schema.tql under the same `define`, so it may reference every type
-# declared there (and the core mem `belief`/`belief-state`).
+# declared there (and the core mem `belief` and its `holds-at`).
 
 # live techniques with NO detection claim holding at $now — the coverage gap list
 fun undetected-techniques($now: datetime) -> { attack-pattern } @doc("The coverage-gap list: live ATT&CK techniques with no detection claim holding at world time $now against them."):

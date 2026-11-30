@@ -19,7 +19,7 @@
 //!   carries its live `tactics`, and one with live sub-techniques carries
 //!   `sub_techniques`: how many are claimed, of how many. `by_tactic` gives each
 //!   live tactic's live technique count, its gap count and its gaps.
-//! - `blinded` checks each asserted claim against ATT&CK's detection model and the
+//! - `blinded` checks each claim holding now against ATT&CK's detection model and the
 //!   synced sensor files. A claim's technique has detection strategies, each carried
 //!   out by one analytic per platform, and an analytic reads log sources for the data
 //!   components its requirements name. On each platform a sensor file declares,
@@ -234,10 +234,10 @@ async fn disposition(
     Ok(json!({ "belief_id": belief_id.0, "logic_id": logic_id, "verdict": verdict }))
 }
 
-/// Live techniques with no asserted detection claim (the
+/// Live techniques with no detection claim holding now (the
 /// `undetected-techniques($now)` TypeDB function), each with the ATT&CK ids of its
 /// live tactics. A technique with live sub-techniques also carries how many of
-/// them have an asserted claim. `by_tactic` gives each live tactic's count of live
+/// them have a claim holding now. `by_tactic` gives each live tactic's count of live
 /// techniques, how many of them are gaps, and those gaps.
 async fn coverage_gaps(
     graph: &Arc<dyn GraphReader>,
@@ -495,7 +495,7 @@ fn readings_for<'a>(
         })
 }
 
-/// For each asserted detection claim with a declared platform it is blind on or
+/// For each detection claim holding now with a declared platform it is blind on or
 /// cannot assess: the blind platforms with what each lacks, and the unassessed
 /// platforms. Errors on a graph it cannot judge: one with no sensor file, or with
 /// no current ATT&CK detection data.
@@ -598,8 +598,8 @@ async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
     Ok(())
 }
 
-/// Every asserted claim's `claim-platforms($now)` statuses, grouped by claim and by
-/// declared platform.
+/// The `claim-platforms($now)` statuses of every claim holding now, grouped by claim
+/// and by declared platform.
 async fn claim_statuses(
     graph: &Arc<dyn GraphReader>,
     now: chrono::DateTime<chrono::Utc>,
@@ -912,8 +912,8 @@ fn blind_platform_entries(
 }
 
 /// The greedy list of log sources to add, per declared platform, that lets the most
-/// asserted claims' analytics run, and the blind or unassessed claims no log source
-/// can fix. Errors on a graph `blinded` cannot judge.
+/// claims holding now run their analytics, and the blind or unassessed claims no log
+/// source can fix. Errors on a graph `blinded` cannot judge.
 async fn recommend_sources(
     graph: &Arc<dyn GraphReader>,
     now: chrono::DateTime<chrono::Utc>,

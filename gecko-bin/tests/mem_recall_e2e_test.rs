@@ -571,7 +571,12 @@ async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
         const y = mem.supersede(x.id, "y", "r", { mode: "correction" });
         const seen = mem.recall("x", { asOf: "2001-01-01T00:00:00Z", knownAt: "2999-01-01T00:00:00Z" });
         const early = mem.recall("x", { asOf: "2001-01-01T00:00:00Z", knownAt: "1999-01-01T00:00:00Z" });
-        ({ x: x.id, y, seen: seen.map(c => c.id), early: early.length })
+        const justAfterStart = mem.recall("x", { asOf: "1999-12-31T22:30:00Z", knownAt: "2999-01-01T00:00:00Z" });
+        const justBeforeStart = mem.recall("x", { asOf: "1999-12-31T21:30:00Z", knownAt: "2999-01-01T00:00:00Z" });
+        ({
+            x: x.id, y, seen: seen.map(c => c.id), early: early.length,
+            justAfterStart: justAfterStart.map(c => c.id), justBeforeStart: justBeforeStart.length,
+        })
     "#;
     let scopes = vec![
         "mem:derive".to_string(),
@@ -603,6 +608,103 @@ async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
         "only the correcting belief is believed: {out}"
     );
     assert_eq!(out["early"], 0, "nothing was known in 1999: {out}");
+    // `validFrom` 2000-01-01T00:00:00+02:00 is the instant 1999-12-31T22:00:00Z, and the
+    // correction inherits it.
+    assert_eq!(
+        out["justAfterStart"].as_array().expect("recall ids"),
+        &vec![out["y"]["id"].clone()],
+        "the window starts at the UTC instant of the offset time: {out}"
+    );
+    assert_eq!(
+        out["justBeforeStart"], 0,
+        "nothing holds before that instant: {out}"
+    );
+
+    std::fs::remove_file(&path).ok();
+    fx.drop_db().await;
+}
+
+// ── A playbook bounds beliefs in world time and supersedes with a default world change ──
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_playbook_bounds_world_time_and_supersedes_as_a_world_change_by_default() {
+    let fx = Fixture::new().await;
+    let path = tmp_index_path();
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
+    let writer: Arc<dyn EpistemicWriter> =
+        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let run_ctx = RunContext::new(
+        ActorId::new("agent-1"),
+        ProvenanceSource::ExecutableDoc {
+            concept_id: ConceptId::new("playbooks/mem-world-time-demo"),
+        },
+        dt("2026-01-02T00:00:00Z"),
+    );
+    let cb = run_callback(run_ctx, writer);
+    let program = r#"
+        const bounded = mem.derive("bounded", [], {
+            validFrom: "1990-01-01T00:00:00Z", validTo: "1995-01-01T00:00:00Z",
+        });
+        const a = mem.derive("a", [], {
+            validFrom: "2010-01-01T00:00:00Z", validTo: "2030-01-01T00:00:00Z",
+        });
+        const b = mem.supersede(a.id, "b", "changed", {
+            validFrom: "2020-01-01T00:00:00Z", validTo: "2025-01-01T00:00:00Z",
+        });
+        const at = t => mem.recall("q", { asOf: t, knownAt: "2999-01-01T00:00:00Z" }).map(c => c.id);
+        ({
+            bounded: bounded.id, a: a.id, b,
+            y1992: at("1992-01-01T00:00:00Z"), y1996: at("1996-01-01T00:00:00Z"),
+            y2015: at("2015-01-01T00:00:00Z"), y2022: at("2022-01-01T00:00:00Z"),
+            y2027: at("2027-01-01T00:00:00Z"),
+        })
+    "#;
+    let scopes = vec![
+        "mem:derive".to_string(),
+        "mem:supersede".to_string(),
+        "mem:recall".to_string(),
+    ];
+    let result = WasmExecutor::new()
+        .unwrap()
+        .evaluate(
+            SandboxRun {
+                code: program,
+                scopes: &scopes,
+                timeout_ms: Some(30_000),
+                args: None,
+            },
+            Uuid::new_v4(),
+            &HostImports::default(),
+            Some(cb),
+        )
+        .await;
+    assert!(result.success(), "guest run failed: {:?}", result.error());
+    let out = &result.output;
+    let ids = |key: &str| out[key].as_array().expect("recall ids").clone();
+    assert_eq!(
+        out["b"]["mode"], "world-change",
+        "no mode is a world change: {out}"
+    );
+    assert_eq!(
+        ids("y1992"),
+        vec![out["bounded"].clone()],
+        "validTo bounds a derive: {out}"
+    );
+    assert!(ids("y1996").is_empty(), "{out}");
+    assert_eq!(
+        ids("y2015"),
+        vec![out["a"].clone()],
+        "a holds up to the change: {out}"
+    );
+    assert_eq!(
+        ids("y2022"),
+        vec![out["b"]["id"].clone()],
+        "b holds from its validFrom: {out}"
+    );
+    assert!(
+        ids("y2027").is_empty(),
+        "b ends at its validTo and a no longer holds after the change: {out}"
+    );
 
     std::fs::remove_file(&path).ok();
     fx.drop_db().await;

@@ -1178,13 +1178,20 @@ async fn a_sync_leaves_intervals_unchanged() {
     setup(&rig, &db).await;
     run_playbook(&rig, &db, MEM_PLAYBOOK).await;
     let before = validity_rows(&db).await;
-    assert!(
-        before.len() >= 3,
-        "the real writer left too few belief-validity rows to compare: {before:?}"
+    // One row each: the retracted b2 and the superseded b1 (its world change is effective
+    // at its own start, so nothing is truncated) closed in recorded time, s open.
+    assert_eq!(
+        before.len(),
+        3,
+        "one belief-validity row per belief the playbook wrote: {before:?}"
     );
-    assert!(
-        before.iter().any(|r| r.split('|').nth(4) != Some("-")),
-        "no belief-validity row is closed in recorded time: {before:?}"
+    assert_eq!(
+        before
+            .iter()
+            .filter(|r| r.split('|').nth(4) != Some("-"))
+            .count(),
+        2,
+        "the retracted and the superseded belief's rows are closed in recorded time: {before:?}"
     );
 
     gecko(&rig, &db, &["sync", path_str(&rig.okf_dir)]).await;

@@ -606,6 +606,53 @@ async fn retracting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
+    let rig = Rig::with_sensors(
+        "gecko_test_blinded_correct",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let undetected = |cb: &ExtensionCallback| {
+        call(cb, "coverage_gaps", json!({})).expect("coverage_gaps")["undetected_techniques"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_ne!(rig.blinded(), report(vec![]), "the claim starts blind");
+    assert_eq!(undetected(&rig.cb), 0, "the claim covers T1059");
+
+    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
+        rig.test_db.router(),
+    )))));
+    let ctx = run_ctx(LOGIC_ID);
+    writer
+        .supersede(
+            &ctx,
+            rig.claims[0].clone(),
+            BeliefDraft {
+                text: "the rule never detected T1059".into(),
+                owner: ctx.actor.clone(),
+                visibility: Visibility::Private,
+                confidence: None,
+                entrenchment: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            "mis-recorded",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("correct the claim");
+
+    assert_eq!(
+        rig.blinded(),
+        report(vec![]),
+        "a corrected claim is not blind"
+    );
+    assert_eq!(undetected(&rig.cb), 1, "T1059 is uncovered again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn covered_by_log_source_including_a_whitespace_or_case_variant() {
     // ATT&CK spells `NSM:Flow ` with a trailing space and `wineventlog:security`
     // in lower case; clean, differently-cased sensor entries cover both.
