@@ -447,6 +447,48 @@ async fn retired_at_second(db: &TestDb, id: &str) -> String {
         .replace(' ', "T")
 }
 
+/// Every `belief-validity` row as `belief|valid-from|valid-to|recorded-from|recorded-to`
+/// (`-` for an absent bound), sorted.
+async fn validity_rows(db: &TestDb) -> Vec<String> {
+    let mut router = db.router();
+    let tx = router.begin_read().await.expect("read tx");
+    let answer = tx
+        .query(
+            "match $v isa belief-validity, links (subject: $b); $b has concept-id $id; \
+             try { $v has valid-from $vf; }; try { $v has valid-to $vt; }; \
+             try { $v has recorded-from $rf; }; try { $v has recorded-to $rt; }; \
+             select $id, $vf, $vt, $rf, $rt;",
+        )
+        .await
+        .expect("validity rows query");
+    let mut rows = answer.into_rows();
+    let mut out = Vec::new();
+    while let Some(item) = rows.next().await {
+        let row = item.expect("validity row");
+        let cell = |name: &str| {
+            row.get(name)
+                .unwrap_or_else(|e| panic!("column {name}: {e}"))
+                .map(|c| {
+                    c.try_get_datetime()
+                        .map(|d| d.to_string())
+                        .or_else(|| c.try_get_string().map(str::to_string))
+                        .unwrap_or_else(|| panic!("column {name} is neither datetime nor string"))
+                })
+                .unwrap_or_else(|| "-".to_string())
+        };
+        out.push(format!(
+            "{}|{}|{}|{}|{}",
+            cell("id"),
+            cell("vf"),
+            cell("vt"),
+            cell("rf"),
+            cell("rt")
+        ));
+    }
+    out.sort();
+    out
+}
+
 /// Counts the rows of a read that binds one string parameter `$v`.
 async fn count_with(db: &TestDb, query: &str, value: &str) -> i64 {
     let mut router = db.router();
@@ -1126,6 +1168,50 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
         count_with(&db, concept_count, CYBER_PLAYBOOK).await,
         1,
         "the binary's re-sync removed {CYBER_PLAYBOOK}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_leaves_intervals_unchanged() {
+    let db = TestDb::new("gecko_test_rig_intervals");
+    let rig = Rig::new();
+    setup(&rig, &db).await;
+    run_playbook(&rig, &db, MEM_PLAYBOOK).await;
+    let before = validity_rows(&db).await;
+    assert!(
+        before.len() >= 3,
+        "the real writer left too few belief-validity rows to compare: {before:?}"
+    );
+    assert!(
+        before.iter().any(|r| r.split('|').nth(4) != Some("-")),
+        "no belief-validity row is closed in recorded time: {before:?}"
+    );
+
+    gecko(&rig, &db, &["sync", path_str(&rig.okf_dir)]).await;
+    assert_eq!(
+        validity_rows(&db).await,
+        before,
+        "the binary's re-sync changed the belief-validity rows"
+    );
+
+    let bundle = parse_bundle(&rig.okf_dir).expect("parse");
+    sync_bundle(&mut db.router(), &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("in-process re-sync");
+    assert_eq!(
+        validity_rows(&db).await,
+        before,
+        "an in-process sync changed the belief-validity rows"
+    );
+
+    let without_cyber = parse_bundle(&rig.okf_dir_without_cyber).expect("parse");
+    sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("sync that drops a concept");
+    assert_eq!(
+        validity_rows(&db).await,
+        before,
+        "a sync that retires a concept changed the belief-validity rows"
     );
 }
 

@@ -74,6 +74,7 @@ async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
         "surfaced",
         "informs-synthesis",
         "resolves",
+        "belief-validity",
     ]);
     assert!(
         surface.relations.is_superset(&relations),
