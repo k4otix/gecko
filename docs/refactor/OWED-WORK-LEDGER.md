@@ -123,9 +123,10 @@ Nothing is queued. The user names the next item, from [Open work](#open-work) or
 
 ## Open work
 
-Three engine items that Runtime Stage 1 (N11) left alone. Each is harmless in the CLI,
-where one process serves one run, and each stalls other runs in a process that keeps a
-`GeckoRuntime` across runs. They are owed before the first such host ships: the MCP
+Four engine items that Runtime Stage 1 (N11) left alone. Each is harmless in the CLI,
+where one process serves one run and a person reads the error. N12–N14 stall other runs
+in a process that keeps a `GeckoRuntime` across runs, and N15 gives a programmatic
+client the wrong error code. They are owed before the first such host ships: the MCP
 server of Stage 2 in
 [`2026-11-29-gecko-runtime-and-cli-json-design.md`](../superpowers/specs/2026-11-29-gecko-runtime-and-cli-json-design.md),
 Part I. None has a design doc yet; the
@@ -137,6 +138,7 @@ index as a long-lived host sees it.
 | **N12** | A CPU-bound playbook holds an async worker. `SandboxPool::execute` awaits `WasmExecutor::evaluate`, which runs the guest call on the calling Tokio worker; a guest that spins without a host call keeps that worker until its epoch deadline (up to `MAX_TIMEOUT_MS`, 600000 ms). Enough such runs at once stall every other task on the runtime. Open: run the guest on the blocking pool, or yield at epoch ticks (wasmtime async support). The host bridge's `block_in_place` and the multi-thread requirement of `run_playbook` depend on the choice | `core/gecko-engine/src/sandbox/wasm_pool.rs:57`, `core/gecko-engine/src/sandbox/wasm_executor.rs:411`, `gecko-runtime/src/ops/run.rs` (`require_multi_thread_runtime`) | M |
 | **N13** | The post-commit index hooks embed and persist on the async thread. `MemWriter::best_effort_index` and `best_effort_remove` are synchronous: one embeds the text, and each writes the whole index snapshot, inside the async write path (and under `block_in_place` when the sandbox drives it). Reconciliation already uses the blocking pool. Open: move the hooks there while keeping them post-commit and best-effort, with a failure still raising `IndexDrift` | `core/mem-gecko/src/writer/index.rs:195`, `:215` | S |
 | **N14** | The real embedder holds its lock while the model loads. `CandleEmbedder` keeps its loaded model in a `Mutex<Option<_>>` and `load` runs under that lock (and may fetch the model when `auto_fetch` is on). A runtime shares one embedder across its runs, so the first embed blocks every other run's embed for the whole load. Open: load once without holding the lock other embeds wait on, and keep a failed load uncached. Needs the Tier-3 real-model run to verify | `core/gecko-semantic-index/src/candle_embedder.rs:56`, `:105` | S |
+| **N15** | A lost server inside a graph read reaches extensions as text. `GraphReader`/`GraphStore` return `EpistemicError::Storage(String)`, so the graph store flattens a connection failure before the caller sees its class. A `sync-sensors` check that loses the server mid-run is therefore `STORAGE_ERROR`, not `TYPEDB_UNREACHABLE`, with no `gecko up` hint, and the same holds for a `mem.*` or cyber host call. The driver is already discarded at that point; only the reported class is wrong. Harmless to a person at the CLI, but an MCP or HTTP client branches on the code. Open: a typed unreachable variant on `EpistemicError` (an extension-API change every implementer sees), mapped by the runtime wherever it turns an epistemic error into a `RuntimeError` | `core/gecko-engine/src/db/graph_store.rs:122` (`into_error_on`), `core/gecko-extension-api/src/epistemic.rs` (`EpistemicError`), `extensions/cyber-gecko/src/sensors.rs:90` (`SensorError::GraphRead`), `gecko-runtime/src/ops/sync.rs` | S |
 
 ## Landed since the review
 
