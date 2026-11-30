@@ -701,6 +701,68 @@ async fn a_world_change_on_a_multi_interval_belief_truncates_only_the_containing
 }
 
 #[tokio::test]
+async fn a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earlier_rows() {
+    let fx = Fixture::new().await;
+    let jan1 = dt("2026-01-01T00:00:00Z");
+    let old = assert_as(
+        &fx.writer_at(jan1).await,
+        "agent-1",
+        jan1,
+        plain("two spells"),
+    )
+    .await;
+    rewrite_rows(
+        &fx,
+        &old,
+        "2026-01-02T00:00:00",
+        &[
+            ("2026-01-01T00:00:00", Some("2026-02-01T00:00:00")),
+            ("2026-03-01T00:00:00", None),
+        ],
+    )
+    .await;
+    let (jan2, jan15, feb1, mar1) = (
+        dt("2026-01-02T00:00:00Z"),
+        dt("2026-01-15T00:00:00Z"),
+        dt("2026-02-01T00:00:00Z"),
+        dt("2026-03-01T00:00:00Z"),
+    );
+    let w = fx.writer_at(jan15).await;
+    let new = w
+        .supersede(
+            &ctx_at("agent-1", jan15),
+            old.clone(),
+            draft("changes in march", "agent-1", Some(mar1), None),
+            "world change",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        new.mode,
+        SupersedeMode::WorldChange,
+        "the earlier row stays current, so the write is not a correction"
+    );
+    assert_eq!(
+        validity_rows(&fx, &old).await,
+        vec![
+            (jan1, None, jan1, Some(jan2)),
+            (jan1, Some(feb1), jan2, None),
+            (mar1, None, jan2, Some(jan15)),
+        ],
+        "only the row starting at eff is closed"
+    );
+    assert_eq!(
+        w.believed_at(&june(), dt("2026-01-20T00:00:00Z"))
+            .await
+            .unwrap(),
+        vec![old.clone()],
+        "old still holds over its earlier row"
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_future_effective_belief_is_excluded_from_gate_until_it_holds() {
     let fx = Fixture::new().await;
     let (feb1, mar1) = (dt("2026-02-01T00:00:00Z"), dt("2026-03-01T00:00:00Z"));

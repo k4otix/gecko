@@ -2192,12 +2192,16 @@ async fn writes_without_an_index_succeed_and_raise_no_drift() {
 // ── Index membership follows world-time windows ──────────────────────────────
 
 /// A graph that stamps every write at a fixed instant and answers each read by its
-/// query text: `held-since` with `held_since`, the belief enumeration with those of
-/// `beliefs` whose window has not ended at the read's `$now`, and every other read
-/// with nothing.
+/// query text: the read of a belief's currently believed rows with `rows`, the belief
+/// enumeration with those of `beliefs` whose window has not ended at the read's
+/// `$now`, and every other read with nothing.
 struct WindowedGraph {
     stamp: gecko_extension_api::DateTime,
-    held_since: gecko_extension_api::DateTime,
+    /// `(valid-from, valid-to)` of each currently believed row of the superseded belief.
+    rows: Vec<(
+        gecko_extension_api::DateTime,
+        Option<gecko_extension_api::DateTime>,
+    )>,
     /// `(id, valid-to)` of each belief with a currently believed row.
     beliefs: Mutex<Vec<(String, Option<gecko_extension_api::DateTime>)>>,
 }
@@ -2215,10 +2219,14 @@ impl GraphReader for WindowedGraph {
         vars: &[String],
         row: &[gecko_extension_api::GraphValue],
     ) -> Result<Vec<Value>> {
-        if query.contains("held-since(") {
-            return Ok(vec![
-                serde_json::json!({ "vf": self.held_since.to_rfc3339() }),
-            ]);
+        if query.contains("\"vt\"") {
+            return Ok(self
+                .rows
+                .iter()
+                .map(|(vf, vt)| {
+                    serde_json::json!({ "vf": vf.to_rfc3339(), "vt": vt.map(|t| t.to_rfc3339()) })
+                })
+                .collect());
         }
         if !query.contains("belief-validity") {
             return Ok(vec![]);
@@ -2255,7 +2263,7 @@ async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() 
     let stamp = chrono::Utc::now();
     let graph = Arc::new(WindowedGraph {
         stamp,
-        held_since: stamp - chrono::Duration::days(30),
+        rows: vec![(stamp - chrono::Duration::days(30), None)],
         beliefs: Mutex::new(vec![]),
     });
     let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
@@ -2317,11 +2325,87 @@ async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() 
 }
 
 #[tokio::test]
+async fn a_world_change_at_a_later_rows_start_keeps_the_old_vector_while_an_earlier_row_holds() {
+    // Old holds over [Jan 1, Feb 1) and [Mar 1, ∞); a world change at Mar 1 closes
+    // only the later row, so old still holds on Jan 15, the write stamp.
+    let (jan1, jan15, feb1, mar1) = (
+        utc("2026-01-01T00:00:00Z"),
+        utc("2026-01-15T00:00:00Z"),
+        utc("2026-02-01T00:00:00Z"),
+        utc("2026-03-01T00:00:00Z"),
+    );
+    let graph = Arc::new(WindowedGraph {
+        stamp: jan15,
+        rows: vec![(jan1, Some(feb1)), (mar1, None)],
+        beliefs: Mutex::new(vec![]),
+    });
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, jan15);
+    let new = w
+        .supersede(
+            &run,
+            MemId::new("mem/bel/OLD"),
+            BeliefDraft {
+                valid_from: Some(mar1),
+                ..belief()
+            },
+            "changes in march",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        new.mode,
+        SupersedeMode::WorldChange,
+        "an earlier row stays current, so the write is not a correction"
+    );
+    let held = idx.ids().unwrap();
+    assert!(
+        held.contains(&ConceptId("mem/bel/OLD".into())),
+        "old still holds at the write stamp, so it keeps its vector: {held:?}"
+    );
+    assert!(held.contains(&ConceptId(new.id.0.clone())), "{held:?}");
+}
+
+#[tokio::test]
+async fn a_world_change_at_the_only_rows_start_is_a_correction_that_drops_the_old_vector() {
+    let (jan15, mar1) = (utc("2026-01-15T00:00:00Z"), utc("2026-03-01T00:00:00Z"));
+    let graph = Arc::new(WindowedGraph {
+        stamp: jan15,
+        rows: vec![(mar1, None)],
+        beliefs: Mutex::new(vec![]),
+    });
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, jan15);
+    let new = w
+        .supersede(
+            &run,
+            MemId::new("mem/bel/OLD"),
+            BeliefDraft {
+                valid_from: Some(mar1),
+                ..belief()
+            },
+            "restated from its start",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.mode, SupersedeMode::Correction);
+    assert_eq!(
+        idx.ids().unwrap(),
+        [ConceptId(new.id.0)].into_iter().collect(),
+        "every row of old is closed, so its vector is replaced"
+    );
+}
+
+#[tokio::test]
 async fn reconcile_drops_a_belief_whose_window_ended() {
     let ended = utc("2026-01-01T00:00:00Z");
     let graph = Arc::new(WindowedGraph {
         stamp: chrono::Utc::now(),
-        held_since: ended,
+        rows: vec![],
         beliefs: Mutex::new(vec![
             ("mem/bel/ended".into(), Some(ended)),
             (
@@ -2353,7 +2437,7 @@ async fn an_assert_whose_window_already_ended_is_not_indexed() {
     let stamp = chrono::Utc::now();
     let graph = Arc::new(WindowedGraph {
         stamp,
-        held_since: stamp,
+        rows: vec![],
         beliefs: Mutex::new(vec![]),
     });
     let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));

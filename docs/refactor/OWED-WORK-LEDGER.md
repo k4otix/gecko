@@ -183,7 +183,7 @@ Design: `docs/superpowers/specs/2026-11-30-belief-bitemporal-design.md` §9, lan
 | ID | Decision | Lands in |
 |---|---|---|
 | **D-BT1** | Option A: intervals live in the `belief-validity` relation, and identity stays on `belief` | BT |
-| **D-BT2** | Two supersede modes: `world-change` (the default, today's meaning) and `correction`. A world change with `eff` equal to the containing row's start, including a same-run assert-then-supersede, is applied as a correction and reported as `mode: "correction"`; a world change with `eff` outside every current row is refused. **Revised 2026-11-30 after review:** refusing the same-instant case broke every same-run derive-then-supersede flow | BT |
+| **D-BT2** | Two supersede modes: `world-change` (the default, today's meaning) and `correction`. A world change with `eff` equal to the containing row's start, including a same-run assert-then-supersede, and no earlier current row remains is applied as a correction and reported as `mode: "correction"`; a world change with `eff` outside every current row is refused. **Revised 2026-11-30 after review:** refusing the same-instant case broke every same-run derive-then-supersede flow | BT |
 | **D-BT3** | `asOf` is current knowledge about world time T (`believed-at`); `knownAt` selects system time S (`believed-as-of`), and `knownAt` alone means `(S, S)`. A retracted belief no longer answers `asOf` for times before its retraction; `knownAt` still returns it | BT |
 | **D-BT4** | Graph datetimes stay UTC-normalized `datetime`, through one conversion path, documented and tested | BT |
 | **D-BT5** | `belief-state` is a lineage label only: `gate`, `believed-*` and the domain functions don't read it, and the writer keeps it in step with the intervals | BT |

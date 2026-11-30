@@ -242,8 +242,9 @@ Outcomes:
   and the skew guard passes, the message is "B1 does not hold at the effective time {eff};
   use mode correction".
 - **`eff == B1's start` (D-BT2):** a same-run assert-then-supersede, where `eff == vf ==
-  occurred_at`, or any `eff` equal to the containing row's `valid-from`.
-  - Op 4 matches nothing, and op 5 closes the containing row, because its
+  occurred_at`, or any `eff` equal to the containing row's `valid-from` when no current
+  row of B1 starts before `eff`.
+  - Op 4 matches nothing, and op 5 closes every current row, because each has
     `valid-from >= eff`. B1 is closed with no truncated row, so it held for zero world
     time.
   - **That is a correction, and the call reports it as one:** the reply's `mode` is
@@ -252,10 +253,11 @@ Outcomes:
     No empty `[t, t)` row is ever inserted.
   - The outcome matches what today's empty window recorded, so existing derive-then-
     supersede flows keep working.
-  - **When B1 has several current rows**, the reply is `"correction"` whenever `eff` is
-    the start of the row containing it, even though op 4 truncates nothing and B1's
-    earlier rows, which end at or before `eff`, stay current. B1 then still holds over
-    those earlier rows; only the containing row and the rows after it are closed.
+  - **When B1 has several current rows**, the reply is `"correction"` only when no
+    current row of B1 starts before `eff`, so the write closes every row. When `eff` is
+    the start of a later row, op 4 truncates nothing but B1's earlier rows, which start
+    before `eff`, stay current: B1 still holds over them, so the reply is
+    `"world-change"`. Only the containing row and the rows after it are closed.
 - Because both defaults are `occurred_at` rather than the write stamp, two writes in one
   run can't produce a microsecond-wide "world change".
 
@@ -765,9 +767,10 @@ The two as-of rows never touch the index (invariant 8).
   world change that fails both guards reports the window. Order 1 is unchanged, so the
   wording still never reveals an invisible belief (KNOWN-LIMITATIONS records this).
 - **Whether a world change truncated or corrected** is decided from the pre-read of B1's
-  containing row, taken before the write: it is a correction when `eff` equals that
-  row's start. The batch's ops are the same either way (§3.2), so the pre-read only
-  decides what the reply says. If it is stale, the link op still guards the write.
+  current rows, taken before the write: it is a correction when none of them starts
+  before `eff`, so the write closes them all. The batch's ops are the same either way
+  (§3.2), so the pre-read only decides what the reply says and which index hook runs
+  (§5.4). If it is stale, the link op still guards the write.
 
 ### 5.3 Host bridge (`core/gecko-engine/src/sandbox/mem_host.rs`)
 
@@ -810,8 +813,11 @@ longer depends on `belief-state`.
 - **Post-commit hooks:**
   - `assert`: index unless the window has already ended.
   - `supersede`, `correction`: `best_effort_replace`, as today.
-  - `supersede`, `world-change`: `replace` when `eff <= now`. When `eff > now`, index B2
-    and **keep B1**; the next reconcile after `eff` drops it.
+  - `supersede`, `world-change`: B1's rows that start before `eff` stay current, each
+    ending at `eff` or earlier. When one of them has not ended at `now` (B1 still holds
+    over an earlier row, or `eff > now`), index B2 and **keep B1**; the next reconcile
+    after those rows end drops it. Otherwise `replace`. A world change applied as a
+    correction closes every row, so it always replaces.
   - `retract`: `best_effort_remove`, as today.
 - **OP-4's new wording:** "a belief owns its embedding while it is currently believed to
   hold now or later; on a supersede effective now, ownership transfers to the successor."
@@ -1137,7 +1143,7 @@ aren't rebuildable from bundles**. That is why this design backfills instead of 
 | ID | Decision |
 |---|---|
 | **D-BT1** | **Option A**: intervals live in the `belief-validity` relation, and identity stays on `belief` (§2). |
-| **D-BT2** | Two supersede modes: `world-change` (the default, which keeps today's meaning) and `correction`. A world change with `eff` equal to the containing row's start, including a same-run assert-then-supersede, **is applied as a correction** and reported as `mode: "correction"`. A world change with `eff` outside every current row is refused (§3.2). Revised 2026-11-30 after review: refusing it broke every same-run derive-then-supersede flow. |
+| **D-BT2** | Two supersede modes: `world-change` (the default, which keeps today's meaning) and `correction`. A world change with `eff` equal to the containing row's start, including a same-run assert-then-supersede, and no earlier current row remains **is applied as a correction** and reported as `mode: "correction"`; when an earlier current row remains, it is a world change. A world change with `eff` outside every current row is refused (§3.2). Revised 2026-11-30 after review: refusing it broke every same-run derive-then-supersede flow. |
 | **D-BT3** | `asOf` means current knowledge about world time T (`believed-at`). `knownAt` selects system time S (`believed-as-of`), and `knownAt` alone means `(S, S)` (§5.1). The change for retracted beliefs is documented in KNOWN-LIMITATIONS. |
 | **D-BT4** | Stay on UTC-normalized `datetime`. Unify the `naive_utc()` path, and document and test it (§5.7). |
 | **D-BT5** | `belief-state` is a lineage label only. `gate`, `believed-*` and the domain functions don't read it, and the writer keeps it in step with the table in §4.3. |
@@ -1271,6 +1277,7 @@ use throwaway databases (never `gecko`). "New" means written in this cut.
 | `a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of` | |
 | `a_world_change_outside_the_old_window_is_refused_and_commits_nothing` | |
 | `a_same_instant_world_change_is_applied_as_a_correction` | D-BT2: no truncated row; B1's row is closed on system time; the reply's mode is `"correction"`. |
+| `a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earlier_rows` | D-BT2: with an earlier current row, `eff` at a later row's start closes only that row; the reply's mode is `"world-change"` and B1 still holds over the earlier row. |
 | `a_future_effective_belief_is_excluded_from_gate_until_it_holds` | |
 | `a_future_effective_world_change_keeps_the_old_belief_gated_in_until_eff` | `gate` doesn't read state (D-BT5). |
 | `an_expiring_belief_leaves_gate_at_its_valid_to` | |

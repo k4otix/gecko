@@ -423,8 +423,12 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   correction", and the caller passes `mode: "correction"` or an explicit `validFrom`. A
   world change at the containing row's own start, including a same-run
   assert-then-supersede, is applied as a correction and reported as `mode: "correction"`
+  when no earlier current row remains
   (`a_same_instant_world_change_is_applied_as_a_correction`,
-  `supersede_reports_correction_for_a_same_instant_world_change`). An empty or inverted
+  `supersede_reports_correction_for_a_same_instant_world_change`); when an earlier row
+  stays current, it is a world change and the old belief keeps its index vector while
+  that row holds
+  (`a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earlier_rows`). An empty or inverted
   draft window, and a `validTo` alone at or before the default start, are refused
   (`an_inverted_or_empty_draft_window_is_refused`,
   `a_valid_to_at_or_before_the_default_start_is_refused`).

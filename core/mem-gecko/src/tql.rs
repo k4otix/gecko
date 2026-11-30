@@ -1220,19 +1220,19 @@ pub(crate) fn holds_at_read(id: &MemId, t: DateTime) -> Read {
     )
 }
 
-/// The `valid-from` of belief `id`'s currently believed row that contains world time
-/// `t`, as `held-since` reads it, when `id` is `visible-to` `actor`.
-pub(crate) fn held_since_read(id: &MemId, actor: &ActorId, t: DateTime) -> Read {
+/// The `valid-from` and `valid-to` (null when absent) of each currently believed row
+/// of belief `id`, when `id` is `visible-to` `actor`.
+pub(crate) fn current_rows_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.dt("t", t);
     p.read(
         "match $b isa belief, has concept-id $bc; $bc == $bid;
                $ag isa agent, has agent-id $aa; $aa == $aid;
                true == visible-to($b, $ag);
-               let $vf in held-since($b, $t);
-         fetch { \"vf\": $vf };",
+               $v isa belief-validity, links (subject: $b), has valid-from $vf;
+               not { $v has recorded-to $rt; };
+         fetch { \"vf\": $vf, \"vt\": $v.valid-to };",
     )
 }
 

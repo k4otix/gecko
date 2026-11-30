@@ -303,16 +303,18 @@ impl EpistemicWriter for MemWriter {
             tql::SupersessionWindow::WorldChange(eff) => Some(eff),
             tql::SupersessionWindow::Correction { .. } => None,
         };
-        // A world change effective at the start of old's row that contains it ends
-        // old after no world time: the batch then closes that row without truncating
-        // it, which is a correction. The pre-read only words the reply; the link op
-        // still guards the write.
-        let applied = match eff {
-            Some(eff) if self.held_since(&old, &ctx.actor, eff).await? == Some(eff) => {
-                SupersedeMode::Correction
-            }
-            Some(_) => SupersedeMode::WorldChange,
-            None => SupersedeMode::Correction,
+        // A world change at `eff` keeps old's rows that start before `eff`, truncated
+        // at `eff`; when none does, it closes every row, which is a correction. The
+        // pre-read of old's rows only words the reply and picks the index hook; the
+        // link op still guards the write.
+        let kept = match eff {
+            Some(eff) => world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff),
+            None => Vec::new(),
+        };
+        let applied = if kept.is_empty() {
+            SupersedeMode::Correction
+        } else {
+            SupersedeMode::WorldChange
         };
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
@@ -337,11 +339,11 @@ impl EpistemicWriter for MemWriter {
                 };
             }
         };
-        // Best-effort index hooks. After a world change effective later, old keeps its
-        // vector while it still holds, until a reconcile after `eff` drops it; the new
-        // belief is indexed unless its window has already ended.
+        // Best-effort index hooks. Old keeps its vector while a row it keeps has not
+        // ended at the write stamp, until a reconcile after that row ends drops it; the
+        // new belief is indexed unless its window has already ended.
         let new_vf = new_rows.map_or(ctx.occurred_at, |(vf, _)| vf);
-        let keep_old = applied == SupersedeMode::WorldChange && eff.is_some_and(|eff| eff > now);
+        let keep_old = kept.iter().any(|&(_, vt)| not_ended(vt, now));
         let index_new = new_rows.is_none_or(|(_, vt)| not_ended(vt, now));
         match (keep_old, index_new) {
             (false, true) => {
@@ -534,30 +536,44 @@ enum Refusal {
     Window(DateTime),
 }
 
+/// A belief-validity row's world window: its `valid-from` and optional `valid-to`.
+type Window = (DateTime, Option<DateTime>);
+
+/// The currently believed rows a world change at `eff` leaves on the old belief, given
+/// its currently believed `rows`: each row that starts before `eff`, ending at `eff`
+/// when it ended later or never. Every other row is closed.
+pub(super) fn world_change_kept_rows(rows: &[Window], eff: DateTime) -> Vec<Window> {
+    rows.iter()
+        .filter(|&&(vf, _)| vf < eff)
+        .map(|&(vf, vt)| (vf, Some(vt.map_or(eff, |vt| vt.min(eff)))))
+        .collect()
+}
+
 /// The longest supersession lineage a refusal walks to name a successor.
 const MAX_LINEAGE_WALK: usize = 64;
 
 impl MemWriter {
-    /// The `valid-from` of belief `id`'s currently believed row that contains world
-    /// time `t`, when `id` is visible to `actor` and holds at `t`.
-    async fn held_since(
-        &self,
-        id: &MemId,
-        actor: &ActorId,
-        t: DateTime,
-    ) -> Result<Option<DateTime>> {
-        let (q, v, r) = tql::held_since_read(id, actor, t);
+    /// The `(valid-from, valid-to)` of each currently believed row of belief `id`,
+    /// when `id` is visible to `actor`.
+    async fn current_rows(&self, id: &MemId, actor: &ActorId) -> Result<Vec<Window>> {
+        let (q, v, r) = tql::current_rows_read(id, actor);
         let docs = self.graph.read(&q, &v, &r).await?;
-        docs.first()
+        docs.iter()
             .map(|d| {
-                dt_field(d, "vf").ok_or_else(|| {
+                let bad = || {
                     EpistemicError::Storage(format!(
-                        "held-since of {} returned no datetime: {d}",
+                        "a currently believed row of {} has no valid window: {d}",
                         id.0
                     ))
-                })
+                };
+                let vf = dt_field(d, "vf").ok_or_else(bad)?;
+                let vt = match d.get("vt") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(_) => Some(dt_field(d, "vt").ok_or_else(bad)?),
+                };
+                Ok((vf, vt))
             })
-            .transpose()
+            .collect()
     }
 
     /// The latest visible successor of belief `id`: the last belief reached by
