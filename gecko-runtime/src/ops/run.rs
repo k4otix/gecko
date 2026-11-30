@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::required::defines_attribute;
 use gecko_engine::db::router::TypeDbRouter;
-use gecko_engine::pipeline::{self, PipelineError, PlaybookRun};
+use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
@@ -526,16 +526,9 @@ impl Database {
         .await;
         // A run whose graph store lost the server is that failure, whatever the
         // script made of it.
-        let run_id = run_ctx.run_id.to_string();
-        if let Some(lost) = self.inner.lost_server(&store, concept_id, &run_id) {
-            return Err(lost);
-        }
-        let result = executed.map_err(|e| match e {
-            PipelineError::Db(e) => self
-                .inner
-                .db_error(e, Some("Pipeline execution failed: Database error")),
-            other => RuntimeError::internal("Pipeline execution failed", other),
-        })?;
+        let result =
+            self.inner
+                .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())?;
 
         Ok(RunOutcome {
             database: self.name.clone(),

@@ -393,7 +393,7 @@ impl Database {
 
         let notices = sensors::notices(&graph, &parsed)
             .await
-            .map_err(|e| RuntimeError::storage("reading the post-sync notices", e))?;
+            .map_err(|e| notices_error(inner, e))?;
         for notice in &notices {
             self.observer.event(RuntimeEvent::SensorNotice {
                 message: notice.clone(),
@@ -420,6 +420,24 @@ fn require_cyber(extensions: &Extensions) -> Result<(), RuntimeError> {
         Some("extensions.enabled"),
         "this command needs the cyber extension; add \"cyber\" to [extensions] enabled in gecko.toml",
     ))
+}
+
+/// Classifies a failed read of the post-sync notices: a graph read that lost the
+/// server is unreachable, and any other failure is a storage failure.
+#[cfg(feature = "cyber")]
+fn notices_error(
+    inner: &crate::RuntimeInner,
+    err: cyber_gecko::sensors::SensorError,
+) -> RuntimeError {
+    use cyber_gecko::sensors::SensorError;
+    use gecko_extension_api::EpistemicError;
+    const READING: &str = "reading the post-sync notices";
+    match err {
+        SensorError::GraphRead(e @ EpistemicError::Unreachable(_)) => {
+            inner.epistemic_error(e, Some(READING))
+        }
+        other => RuntimeError::storage(READING, other),
+    }
 }
 
 /// Classifies a failed sensor check: a rejection is the user's input to change,
@@ -812,6 +830,28 @@ mod tests {
                 ),
                 other => panic!("expected TypeDbUnreachable, got {other:?}"),
             }
+        }
+
+        #[test]
+        fn a_lost_server_reading_the_notices_is_typedb_unreachable() {
+            use cyber_gecko::sensors::SensorError;
+            use gecko_extension_api::EpistemicError;
+            let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
+            let lost = notices_error(
+                &inner,
+                SensorError::GraphRead(EpistemicError::Unreachable("refused".into())),
+            );
+            match &lost {
+                RuntimeError::TypeDbUnreachable { context, .. } => {
+                    assert_eq!(context.as_deref(), Some("reading the post-sync notices"))
+                }
+                other => panic!("expected TypeDbUnreachable, got {other:?}"),
+            }
+            let failed = notices_error(
+                &inner,
+                SensorError::GraphRead(EpistemicError::Storage("x".into())),
+            );
+            assert!(matches!(failed, RuntimeError::Storage { .. }), "{failed:?}");
         }
 
         #[test]
