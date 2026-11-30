@@ -111,7 +111,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
         let meta = self.writer.belief_meta(&draft, ctx, BeliefState::Asserted);
-        self.writer.best_effort_index(&id, &draft.text, meta);
+        self.writer.best_effort_index(&id, &draft.text, meta).await;
         Ok(id)
     }
 }

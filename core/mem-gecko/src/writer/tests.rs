@@ -1453,3 +1453,320 @@ async fn retract_sorts_and_dedups_the_blast_radius() {
         vec![MemId::new("mem/bel/a"), MemId::new("mem/bel/b")]
     );
 }
+
+// ── The index hooks keep the async runtime unblocked ─────────────────────────
+
+/// Spawns a task that counts the ticks of a 5 ms interval: it can only count while
+/// the runtime gets to run it.
+fn probe() -> Arc<AtomicUsize> {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    ticks
+}
+
+/// Waits up to 5 s for `done`, checking every 10 ms.
+async fn eventually(done: impl Fn() -> bool) -> bool {
+    for _ in 0..500 {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    done()
+}
+
+fn ms(n: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(n)
+}
+
+/// An embedder that blocks its thread for `delay`, then succeeds or fails.
+struct SlowEmbedder {
+    delay: std::time::Duration,
+    fail: bool,
+}
+impl SlowEmbedder {
+    fn embed(&self) -> Result<Vec<f32>> {
+        std::thread::sleep(self.delay);
+        if self.fail {
+            Err(EpistemicError::Embedding("slow and broken".into()))
+        } else {
+            Ok(vec![0.1, 0.2, 0.3])
+        }
+    }
+}
+impl Embedder for SlowEmbedder {
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+    fn dim(&self) -> usize {
+        3
+    }
+    fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
+        self.embed()
+    }
+    fn embed_document(&self, _t: &str) -> Result<Vec<f32>> {
+        self.embed()
+    }
+}
+
+/// An embedder that blocks its thread for `delay`, then panics.
+struct PanickingEmbedder {
+    delay: std::time::Duration,
+}
+impl Embedder for PanickingEmbedder {
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+    fn dim(&self) -> usize {
+        3
+    }
+    fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
+        std::thread::sleep(self.delay);
+        panic!("the embedder panicked")
+    }
+    fn embed_document(&self, _t: &str) -> Result<Vec<f32>> {
+        std::thread::sleep(self.delay);
+        panic!("the embedder panicked")
+    }
+}
+
+/// An index whose `remove` blocks its thread for `delay` (and fails when `fail`),
+/// and whose `upsert` records the id.
+#[derive(Default)]
+struct SlowRemoveIndex {
+    delay: std::time::Duration,
+    fail: bool,
+    removes: AtomicUsize,
+    upserts: Mutex<Vec<ConceptId>>,
+}
+impl SemanticIndex for SlowRemoveIndex {
+    fn upsert(&self, id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
+        self.upserts.lock().unwrap().push(id);
+        Ok(())
+    }
+    fn remove(&self, _id: ConceptId) -> Result<()> {
+        std::thread::sleep(self.delay);
+        self.removes.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            Err(EpistemicError::Index("remove failed".into()))
+        } else {
+            Ok(())
+        }
+    }
+    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        Ok(vec![])
+    }
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+}
+
+fn writer_over(
+    emb: impl Embedder + 'static,
+    idx: Arc<dyn SemanticIndex>,
+) -> (MemWriter, Arc<IndexDrift>) {
+    let drift = Arc::new(IndexDrift::default());
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore::default()),
+        Some(Arc::new(emb)),
+        Some(idx),
+    )
+    .with_index_drift(Arc::clone(&drift));
+    (w, drift)
+}
+
+#[tokio::test]
+async fn a_slow_index_update_leaves_other_tasks_running() {
+    let idx = Arc::new(OkIndex::default());
+    let (w, _) = writer_over(
+        SlowEmbedder {
+            delay: ms(300),
+            fail: false,
+        },
+        idx.clone(),
+    );
+    let ticks = probe();
+    w.assert_belief(&ctx(), belief(), &[], LlmSynthesis)
+        .await
+        .unwrap();
+    let seen = ticks.load(Ordering::SeqCst);
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms embed"
+    );
+    assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
+}
+
+#[tokio::test]
+async fn a_slow_supersede_leaves_other_tasks_running() {
+    let idx = Arc::new(OkIndex::default());
+    let (w, _) = writer_over(
+        SlowEmbedder {
+            delay: ms(300),
+            fail: false,
+        },
+        idx.clone(),
+    );
+    let ticks = probe();
+    w.supersede(
+        &ctx(),
+        MemId::new("mem/bel/OLD"),
+        belief(),
+        "newer evidence",
+    )
+    .await
+    .unwrap();
+    let seen = ticks.load(Ordering::SeqCst);
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms embed"
+    );
+    assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
+}
+
+#[tokio::test]
+async fn a_slow_retract_leaves_other_tasks_running() {
+    let idx = Arc::new(SlowRemoveIndex {
+        delay: ms(300),
+        ..Default::default()
+    });
+    let (w, _) = writer_over(OkEmbedder, idx.clone());
+    let ticks = probe();
+    w.retract(&ctx(), MemId::new("mem/bel/OLD"), None)
+        .await
+        .unwrap();
+    let seen = ticks.load(Ordering::SeqCst);
+    assert!(
+        seen >= 20,
+        "the probe ticked {seen} times beside a 300 ms remove"
+    );
+    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_write_still_raises_drift_when_its_update_fails() {
+    let (w, drift) = writer_over(
+        SlowEmbedder {
+            delay: ms(200),
+            fail: true,
+        },
+        Arc::new(OkIndex::default()),
+    );
+    let c = ctx();
+    tokio::select! {
+        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
+        _ = tokio::time::sleep(ms(50)) => {}
+    }
+    assert!(
+        eventually(|| drift.is_raised()).await,
+        "no drift was raised"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_write_is_still_indexed() {
+    let idx = Arc::new(OkIndex::default());
+    let (w, drift) = writer_over(
+        SlowEmbedder {
+            delay: ms(200),
+            fail: false,
+        },
+        idx.clone(),
+    );
+    let c = ctx();
+    tokio::select! {
+        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
+        _ = tokio::time::sleep(ms(50)) => {}
+    }
+    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
+    assert!(!drift.is_raised());
+}
+
+#[tokio::test]
+async fn a_dropped_supersede_still_indexes_the_new_belief() {
+    // Dropped inside the slow remove: a supersede that removed and indexed in two
+    // separate steps would never index the new belief.
+    let idx = Arc::new(SlowRemoveIndex {
+        delay: ms(200),
+        ..Default::default()
+    });
+    let (w, drift) = writer_over(OkEmbedder, idx.clone());
+    let c = ctx();
+    tokio::select! {
+        _ = w.supersede(&c, MemId::new("mem/bel/OLD"), belief(), "newer") => {
+            panic!("finished")
+        }
+        _ = tokio::time::sleep(ms(50)) => {}
+    }
+    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
+    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
+    assert!(!drift.is_raised());
+}
+
+#[tokio::test]
+async fn a_dropped_retract_still_removes_the_vector() {
+    let idx = Arc::new(SlowRemoveIndex {
+        delay: ms(200),
+        ..Default::default()
+    });
+    let (w, _) = writer_over(OkEmbedder, idx.clone());
+    let c = ctx();
+    tokio::select! {
+        _ = w.retract(&c, MemId::new("mem/bel/OLD"), None) => panic!("finished"),
+        _ = tokio::time::sleep(ms(50)) => {}
+    }
+    assert!(eventually(|| idx.removes.load(Ordering::SeqCst) == 1).await);
+}
+
+#[tokio::test]
+async fn a_hook_that_panics_after_its_caller_left_raises_drift() {
+    let (w, drift) = writer_over(
+        PanickingEmbedder { delay: ms(200) },
+        Arc::new(OkIndex::default()),
+    );
+    let c = ctx();
+    tokio::select! {
+        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
+        _ = tokio::time::sleep(ms(50)) => {}
+    }
+    assert!(
+        eventually(|| drift.is_raised()).await,
+        "no drift was raised"
+    );
+}
+
+#[tokio::test]
+async fn a_hook_that_panics_raises_drift_and_the_write_succeeds() {
+    let (w, drift) = writer_over(
+        PanickingEmbedder { delay: ms(0) },
+        Arc::new(OkIndex::default()),
+    );
+    w.assert_belief(&ctx(), belief(), &[], LlmSynthesis)
+        .await
+        .expect("a panicking index update never fails the write");
+    assert!(drift.is_raised());
+}
+
+#[tokio::test]
+async fn supersede_indexes_the_new_belief_when_the_remove_fails() {
+    // Regression: a failed remove does not stop the new belief being indexed.
+    let idx = Arc::new(SlowRemoveIndex {
+        fail: true,
+        ..Default::default()
+    });
+    let (w, drift) = writer_over(OkEmbedder, idx.clone());
+    w.supersede(&ctx(), MemId::new("mem/bel/OLD"), belief(), "newer")
+        .await
+        .unwrap();
+    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
+    assert_eq!(idx.upserts.lock().unwrap().len(), 1);
+    assert!(drift.is_raised());
+}

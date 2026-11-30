@@ -189,7 +189,7 @@ impl EpistemicWriter for MemWriter {
             belief_state: BeliefState::Asserted,
             valid_from: ctx.occurred_at,
         };
-        self.best_effort_index(&id, &ep.text, meta);
+        self.best_effort_index(&id, &ep.text, meta).await;
         Ok(id)
     }
 
@@ -214,7 +214,7 @@ impl EpistemicWriter for MemWriter {
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
         let meta = self.belief_meta(&b, ctx, BeliefState::Asserted);
-        self.best_effort_index(&id, &b.text, meta);
+        self.best_effort_index(&id, &b.text, meta).await;
         Ok(id)
     }
 
@@ -269,12 +269,10 @@ impl EpistemicWriter for MemWriter {
                 }
                 _ => e,
             })?;
-        // Best-effort: drop the old vector via the existing remove hook (gated on
-        // BOTH embedder+index present, the same condition as upsert).
-        self.best_effort_remove(ConceptId(old.0.clone()));
-        // ...and index the new one.
+        // Best-effort: drop the old vector and index the new one in one hook.
         let meta = self.belief_meta(&new, ctx, BeliefState::Asserted);
-        self.best_effort_index(&new_id, &new.text, meta);
+        self.best_effort_replace(ConceptId(old.0.clone()), &new_id, &new.text, meta)
+            .await;
         Ok(new_id)
     }
 
@@ -297,7 +295,7 @@ impl EpistemicWriter for MemWriter {
                 }
                 _ => e,
             })?;
-        self.best_effort_remove(ConceptId(id.0.clone()));
+        self.best_effort_remove(ConceptId(id.0.clone())).await;
         let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await.map_err(|e| {
             EpistemicError::Storage(format!(
@@ -425,7 +423,8 @@ impl EpistemicWriter for MemWriter {
             belief_state: BeliefState::Asserted,
             valid_from: ctx.occurred_at,
         };
-        self.best_effort_index(&ep_id, &tql::resolution_title(oc), meta);
+        self.best_effort_index(&ep_id, &tql::resolution_title(oc), meta)
+            .await;
         Ok(())
     }
 
