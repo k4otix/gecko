@@ -1527,3 +1527,139 @@ async fn believed_as_of_answers_the_world_change_example_and_the_copy_ops_commit
     run_graph_writes(&tx, &seed).await.expect("seed provenance");
     tx.commit().await.expect("both copy ops commit");
 }
+
+/// The world time the closed rows of [`seed_many`] held at, and a system time inside
+/// their recording.
+const CLOSED_WORLD: &str = "2025-03-01T00:00:00";
+const CLOSED_KNOWN: &str = "2025-12-01T00:00:00";
+/// A system time by which 32 of each 100 current rows of [`seed_many`] were recorded.
+const EARLY_KNOWN: &str = "2026-02-01T00:00:00";
+
+/// The shipped `believed-at`, `believed-as-of` and `knowledge-diff` over the same
+/// 10,000 beliefs, each with one current row and, for two thirds of them, one or two
+/// rows closed in system time, under the shipped core and mem schemas. Each read
+/// returns its expected row count; the times, best of three, are logged in
+/// `docs/refactor/TYPEDB-NOTES.md`. Run in release:
+/// `cargo test --release -p gecko-bin --test schema_probe_bitemporal shipped_two_axis_reads
+/// --no-default-features -- --ignored --nocapture --test-threads=1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "seeds 10,000 beliefs; run on demand in release"]
+async fn shipped_two_axis_reads_over_10k_beliefs() {
+    use gecko_extension_api::GeckoExtension;
+
+    let db = TestDb::new("probe_bt_two_axis_cost");
+    let mut router = db.router();
+    router
+        .apply_schema(CORE_SCHEMA)
+        .await
+        .expect("core schema applies");
+    router
+        .apply_schema(mem_gecko::MemGecko::new().schema())
+        .await
+        .expect("shipped mem schema applies");
+    seed_many(&db, true).await;
+
+    let with_closed = (0..BELIEFS).filter(|i| i % 3 != 0).count();
+    let recorded_late = (0..BELIEFS).filter(|i| i % 100 > 31).count();
+    let reads = [
+        (
+            "believed-at(now)",
+            format!("match let $b in believed-at({READ_AT}); select $b;"),
+            BELIEFS,
+        ),
+        (
+            "believed-as-of(now, now)",
+            format!("match let $b in believed-as-of({READ_AT}, {READ_AT}); select $b;"),
+            BELIEFS,
+        ),
+        (
+            "believed-as-of(closed world, closed known)",
+            format!("match let $b in believed-as-of({CLOSED_WORLD}, {CLOSED_KNOWN}); select $b;"),
+            with_closed,
+        ),
+        (
+            "knowledge-diff(closed world, closed known), all dropped",
+            format!(
+                "match let $b, $c in knowledge-diff({CLOSED_WORLD}, {CLOSED_KNOWN}); \
+                 $c == \"dropped\"; select $b;"
+            ),
+            with_closed,
+        ),
+        (
+            "knowledge-diff(now, early known), all added",
+            format!(
+                "match let $b, $c in knowledge-diff({READ_AT}, {EARLY_KNOWN}); \
+                 $c == \"added\"; select $b;"
+            ),
+            recorded_late,
+        ),
+        (
+            "knowledge-diff(now, now), empty",
+            format!("match let $b, $c in knowledge-diff({READ_AT}, {READ_AT}); select $b;"),
+            0,
+        ),
+    ];
+    for (name, read, expected) in &reads {
+        let (took, rows) = best_of_three(&db, read).await;
+        eprintln!("{name}: {took:?}, {rows} rows");
+        assert_eq!(rows, *expected, "{name}");
+    }
+    // Each knowledge-diff above has only one change kind, so its filter drops nothing.
+    let (_, all) = best_of_three(
+        &db,
+        &format!("match let $b, $c in knowledge-diff({CLOSED_WORLD}, {CLOSED_KNOWN}); select $b;"),
+    )
+    .await;
+    assert_eq!(
+        all, with_closed,
+        "no belief was added at the closed world time"
+    );
+
+    // The same reads with the windows inlined into `knowledge-diff`.
+    let mut router = db.router();
+    let tx = router.begin_schema().await.expect("schema tx");
+    tx.query(INLINE_KNOWLEDGE_DIFF)
+        .await
+        .expect("inline knowledge-diff redefines");
+    tx.commit().await.expect("inline knowledge-diff commits");
+    for (name, read, expected) in reads.iter().filter(|r| r.0.starts_with("knowledge-diff")) {
+        let (took, rows) = best_of_three(&db, read).await;
+        eprintln!("{name}, inlined: {took:?}, {rows} rows");
+        assert_eq!(rows, *expected, "{name}, inlined");
+    }
+}
+
+/// `knowledge-diff` with `held-as-of` and `holds-at` inlined: each branch scans the
+/// rows its positive window matches and checks the other axis per belief.
+const INLINE_KNOWLEDGE_DIFF: &str = r#"redefine
+  fun knowledge-diff($vt: datetime, $tt: datetime) -> { belief, string } @doc("The beliefs whose holding at world time $vt differs between what was recorded at system time $tt and what is believed now: 'dropped' if believed then but not now (retracted or corrected), 'added' if believed now but not then (learned late)."):
+      match
+          {
+              $v isa belief-validity, links (subject: $b), has valid-from $vf, has recorded-from $rf;
+              $vf <= $vt;
+              not { $v has valid-to $vto; $vto <= $vt; };
+              $rf <= $tt;
+              not { $v has recorded-to $rt; $rt <= $tt; };
+              not {
+                  $w isa belief-validity, links (subject: $b), has valid-from $wf;
+                  $wf <= $vt;
+                  not { $w has valid-to $wto; $wto <= $vt; };
+                  not { $w has recorded-to $wrt; };
+              };
+              let $change = "dropped";
+          } or {
+              $aw isa belief-validity, links (subject: $b), has valid-from $awf;
+              $awf <= $vt;
+              not { $aw has valid-to $awto; $awto <= $vt; };
+              not { $aw has recorded-to $awrt; };
+              not {
+                  $av isa belief-validity, links (subject: $b), has valid-from $avf, has recorded-from $arf;
+                  $avf <= $vt;
+                  not { $av has valid-to $avto; $avto <= $vt; };
+                  $arf <= $tt;
+                  not { $av has recorded-to $art; $art <= $tt; };
+              };
+              let $change = "added";
+          };
+      return { $b, $change };
+"#;
