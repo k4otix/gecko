@@ -484,11 +484,12 @@ impl GeckoExtension for BadExt {
     }
 
     fn schema_migrations(&self) -> &[gecko_extension_api::SchemaMigration] {
-        &[gecko_extension_api::SchemaMigration {
-            id: "bad-ext/undefine-belief",
-            applies_when: "entity belief",
-            tql: "undefine belief;",
-        }]
+        const MIGRATIONS: &[gecko_extension_api::SchemaMigration] = &[gecko_extension_api::before(
+            "bad-ext/undefine-belief",
+            "entity belief",
+            "undefine belief;",
+        )];
+        MIGRATIONS
     }
 
     fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {

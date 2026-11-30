@@ -11,7 +11,7 @@
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, ConceptId, DateTime, DerivationMethod,
     Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource, RunContext,
-    SchemaMigration,
+    SchemaMigration, before,
 };
 
 /// Schema migrations for databases initialized with an earlier mem schema, oldest
@@ -20,84 +20,84 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
     // One cleanup per relation whose roles the shipped schema requires: each
     // deletes the rows missing a required player, so the `@card(1)` the shipped
     // `define` adds commits. Each runs while the role still prints without a card.
-    SchemaMigration {
-        id: "mem/derivation-required-roles",
-        applies_when: "relates derived @doc(\"The memory item produced by the derivation.\")",
-        tql: "match $r isa derivation; not { $r links (derived: $x); }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/contradiction-required-roles",
-        applies_when: "relates hub @doc(\"The anomaly node collecting the conflicting claims.\")",
-        tql: "match $r isa contradiction; not { $r links (hub: $x); }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/supersession-required-roles",
-        applies_when: "relates superseded @doc(\"The memory item being deprecated.\")",
-        tql: "match $r isa supersession; { not { $r links (superseded: $p0); }; } or { not { $r links (superseding: $p1); }; }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/source-link-required-roles",
-        applies_when: "relates memory @doc(\"The memory item that was produced.\")",
-        tql: "match $r isa source-link; not { $r links (memory: $x); }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/ownership-required-roles",
-        applies_when: "relates owned @doc(\"The memory item being owned.\")",
-        tql: "match $r isa ownership; not { $r links (owned: $x); }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/rests-on-required-roles",
-        applies_when: "relates resting @doc(\"The memory item that depends on the assumptions.\")",
-        tql: "match $r isa rests-on; not { $r links (resting: $x); }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/resolves-required-roles",
-        applies_when: "relates resolution-belief @doc(\"The identity belief backing the resolution.\")",
-        tql: "match $r isa resolves; { not { $r links (resolution-belief: $p0); }; } or { not { $r links (record-a: $p1); }; } or { not { $r links (record-b: $p2); }; }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/surfaced-required-roles",
-        applies_when: "relates surfacer @doc(\"The retrieval event that surfaced the item.\")",
-        tql: "match $r isa surfaced; { not { $r links (surfacer: $p0); }; } or { not { $r links (item: $p1); }; }; delete $r;",
-    },
-    SchemaMigration {
-        id: "mem/informs-synthesis-required-roles",
-        applies_when: "relates retrieval @doc(\"The retrieval event that fed the synthesis.\")",
-        tql: "match $r isa informs-synthesis; { not { $r links (retrieval: $p0); }; } or { not { $r links (synthesized: $p1); }; }; delete $r;",
-    },
+    before(
+        "mem/derivation-required-roles",
+        "relates derived @doc(\"The memory item produced by the derivation.\")",
+        "match $r isa derivation; not { $r links (derived: $x); }; delete $r;",
+    ),
+    before(
+        "mem/contradiction-required-roles",
+        "relates hub @doc(\"The anomaly node collecting the conflicting claims.\")",
+        "match $r isa contradiction; not { $r links (hub: $x); }; delete $r;",
+    ),
+    before(
+        "mem/supersession-required-roles",
+        "relates superseded @doc(\"The memory item being deprecated.\")",
+        "match $r isa supersession; { not { $r links (superseded: $p0); }; } or { not { $r links (superseding: $p1); }; }; delete $r;",
+    ),
+    before(
+        "mem/source-link-required-roles",
+        "relates memory @doc(\"The memory item that was produced.\")",
+        "match $r isa source-link; not { $r links (memory: $x); }; delete $r;",
+    ),
+    before(
+        "mem/ownership-required-roles",
+        "relates owned @doc(\"The memory item being owned.\")",
+        "match $r isa ownership; not { $r links (owned: $x); }; delete $r;",
+    ),
+    before(
+        "mem/rests-on-required-roles",
+        "relates resting @doc(\"The memory item that depends on the assumptions.\")",
+        "match $r isa rests-on; not { $r links (resting: $x); }; delete $r;",
+    ),
+    before(
+        "mem/resolves-required-roles",
+        "relates resolution-belief @doc(\"The identity belief backing the resolution.\")",
+        "match $r isa resolves; { not { $r links (resolution-belief: $p0); }; } or { not { $r links (record-a: $p1); }; } or { not { $r links (record-b: $p2); }; }; delete $r;",
+    ),
+    before(
+        "mem/surfaced-required-roles",
+        "relates surfacer @doc(\"The retrieval event that surfaced the item.\")",
+        "match $r isa surfaced; { not { $r links (surfacer: $p0); }; } or { not { $r links (item: $p1); }; }; delete $r;",
+    ),
+    before(
+        "mem/informs-synthesis-required-roles",
+        "relates retrieval @doc(\"The retrieval event that fed the synthesis.\")",
+        "match $r isa informs-synthesis; { not { $r links (retrieval: $p0); }; } or { not { $r links (synthesized: $p1); }; }; delete $r;",
+    ),
     // Belief's `@doc` sits on its `sub` declaration, which `redefine` cannot reach;
     // the shipped `define` sets the new text once the old one is gone.
-    SchemaMigration {
-        id: "mem/belief-required-window-doc",
-        applies_when: "@doc(\"A bitemporal proposition the system holds, with a lifecycle state, optional confidence and entrenchment, and an optional validity window.\")",
-        tql: "undefine @doc from belief sub memory-item;",
-    },
+    before(
+        "mem/belief-required-window-doc",
+        "@doc(\"A bitemporal proposition the system holds, with a lifecycle state, optional confidence and entrenchment, and an optional validity window.\")",
+        "undefine @doc from belief sub memory-item;",
+    ),
     // `memory-item`'s `@doc` likewise sits on its `sub` declaration.
-    SchemaMigration {
-        id: "mem/memory-item-doc",
-        applies_when: "@doc(\"Abstract root of the four-layer epistemic memory substrate; every memory node carries activation and salience for recall and can participate in derivation, evidence, support/attack, supersession, and assumption dependencies.\")",
-        tql: "undefine @doc from memory-item sub okf-concept;",
-    },
+    before(
+        "mem/memory-item-doc",
+        "@doc(\"Abstract root of the four-layer epistemic memory substrate; every memory node carries activation and salience for recall and can participate in derivation, evidence, support/attack, supersession, and assumption dependencies.\")",
+        "undefine @doc from memory-item sub okf-concept;",
+    ),
     // An upgraded database can hold another relation that prints the same
     // `owns valid-from` line, so the trigger takes belief's next line and the start
     // of its plays too.
-    SchemaMigration {
-        id: "mem/belief-valid-from-required",
-        applies_when: "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
-        tql: "redefine belief owns valid-from @card(1);",
-    },
+    before(
+        "mem/belief-valid-from-required",
+        "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
+        "redefine belief owns valid-from @card(1);",
+    ),
     // The index reports similarity as an unclamped f32, so a recorded score can sit
     // just outside the cosine range; each runs while the score has no range.
-    SchemaMigration {
-        id: "mem/similarity-score-clamp-high",
-        applies_when: "owns similarity-score @card(0..1),",
-        tql: "match $r isa surfaced, has similarity-score $s; $s > 1.0; update $r has similarity-score 1.0;",
-    },
-    SchemaMigration {
-        id: "mem/similarity-score-clamp-low",
-        applies_when: "owns similarity-score @card(0..1),",
-        tql: "match $r isa surfaced, has similarity-score $s; $s < -1.0; update $r has similarity-score -1.0;",
-    },
+    before(
+        "mem/similarity-score-clamp-high",
+        "owns similarity-score @card(0..1),",
+        "match $r isa surfaced, has similarity-score $s; $s > 1.0; update $r has similarity-score 1.0;",
+    ),
+    before(
+        "mem/similarity-score-clamp-low",
+        "owns similarity-score @card(0..1),",
+        "match $r isa surfaced, has similarity-score $s; $s < -1.0; update $r has similarity-score -1.0;",
+    ),
 ];
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:

@@ -74,25 +74,68 @@ pub type ExtensionCallback = std::sync::Arc<
     dyn Fn(&str, &str, serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync,
 >;
 
+/// Where a [`SchemaMigration`] runs relative to the extension's `define`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationPhase {
+    /// Before the `define`: brings an old schema forward so the `define` applies.
+    BeforeDefine,
+    /// After the `define`: acts on types the `define` just created or changed, such
+    /// as a backfill of rows the new schema requires or the removal of values of an
+    /// attribute the new schema no longer lets a type own.
+    AfterDefine,
+}
+
 /// A schema change TypeDB's idempotent `define` cannot apply to a database that
 /// already holds an earlier version of the schema — such as a changed annotation
-/// (`@doc`, `@card`, `@values`), which `define` refuses (`[DEX15]`).
+/// (`@doc`, `@card`, `@values`), which `define` refuses (`[DEX15]`) — or a data
+/// change that must accompany a schema change.
 ///
 /// A migration is self-detecting: it runs only while the database's current schema
 /// text still contains `applies_when`, so it is skipped on a fresh database and on one
 /// that already holds the new definition (where an identical `redefine` would be
-/// refused, `[REX25]`). Pending migrations run, in order, in the same schema
-/// transaction as the extension's `define`, before it.
+/// refused, `[REX25]`). "Current" is the schema exported before the transaction opens.
+/// Pending migrations run, in order, in the same schema transaction as the extension's
+/// `define`: every [`BeforeDefine`](MigrationPhase::BeforeDefine) entry, then the
+/// `define`, then every [`AfterDefine`](MigrationPhase::AfterDefine) entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaMigration {
     /// Stable identifier, namespaced by extension (e.g. `mem/belief-valid-from-required`).
     pub id: &'static str,
     /// Text present in the database's exported schema only before this migration.
     pub applies_when: &'static str,
-    /// The TypeQL (`redefine`/`undefine`, or a `match … delete` or `match … update` of
-    /// rows the new schema refuses) that brings the schema forward; the forms are
-    /// listed in [`migration`].
+    /// Whether the migration runs before or after the `define`.
+    pub phase: MigrationPhase,
+    /// The TypeQL that carries the change; the forms legal in each phase are listed
+    /// in [`migration`].
     pub tql: &'static str,
+}
+
+/// A migration that runs before the extension's `define`.
+pub const fn before(
+    id: &'static str,
+    applies_when: &'static str,
+    tql: &'static str,
+) -> SchemaMigration {
+    SchemaMigration {
+        id,
+        applies_when,
+        phase: MigrationPhase::BeforeDefine,
+        tql,
+    }
+}
+
+/// A migration that runs after the extension's `define`.
+pub const fn after(
+    id: &'static str,
+    applies_when: &'static str,
+    tql: &'static str,
+) -> SchemaMigration {
+    SchemaMigration {
+        id,
+        applies_when,
+        phase: MigrationPhase::AfterDefine,
+        tql,
+    }
 }
 
 /// Trait that domain-specific extensions must implement.

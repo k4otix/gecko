@@ -8,7 +8,7 @@
 use futures_util::StreamExt;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_engine::db::schema_apply;
-use gecko_extension_api::{GeckoExtension, SchemaMigration};
+use gecko_extension_api::{GeckoExtension, SchemaMigration, before};
 use ulid::Ulid;
 
 mod common;
@@ -398,16 +398,16 @@ const PROBE_MARK_TRIGGER: &str = "  owns probe-mark @card(0..1),\n  owns probe-w
 /// The probe's upgrade: drop links missing either role, then replace the mark's
 /// explicit card. Each trigger is exported text the shipped schema no longer shows.
 const PROBE_MIGRATIONS: &[SchemaMigration] = &[
-    SchemaMigration {
-        id: "probe/delete-one-player-links",
-        applies_when: "relates probe-from @doc(\"The node the link starts at.\")",
-        tql: "match $r isa probe-link; { not { $r links (probe-from: $f); }; } or { not { $r links (probe-to: $t); }; }; delete $r;",
-    },
-    SchemaMigration {
-        id: "probe/node-mark-required",
-        applies_when: PROBE_MARK_TRIGGER,
-        tql: "redefine probe-node owns probe-mark @card(1);",
-    },
+    before(
+        "probe/delete-one-player-links",
+        "relates probe-from @doc(\"The node the link starts at.\")",
+        "match $r isa probe-link; { not { $r links (probe-from: $f); }; } or { not { $r links (probe-to: $t); }; }; delete $r;",
+    ),
+    before(
+        "probe/node-mark-required",
+        PROBE_MARK_TRIGGER,
+        "redefine probe-node owns probe-mark @card(1);",
+    ),
 ];
 
 async fn write(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
@@ -586,16 +586,8 @@ fn the_registry_accepts_the_tightening_migrations() {
     // mem migrations, pass the belief-edge registry.
     let mut migrations = mem_gecko::MEM_MIGRATIONS.to_vec();
     migrations.extend([
-        SchemaMigration {
-            id: "probe/resolves-one-player",
-            applies_when: "relates record-b @card(1) @doc(\"The other record being resolved together.\")",
-            tql: "match $r isa resolves; { not { $r links (record-a: $a); }; } or { not { $r links (record-b: $b); }; }; delete $r;",
-        },
-        SchemaMigration {
-            id: "probe/belief-valid-from-required",
-            applies_when: "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
-            tql: "redefine belief owns valid-from @card(1);",
-        },
+        before("probe/resolves-one-player", "relates record-b @card(1) @doc(\"The other record being resolved together.\")", "match $r isa resolves; { not { $r links (record-a: $a); }; } or { not { $r links (record-b: $b); }; }; delete $r;"),
+        before("probe/belief-valid-from-required", "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ", "redefine belief owns valid-from @card(1);"),
     ]);
     let exts: Vec<Box<dyn GeckoExtension>> = vec![Box::new(ProbeMem {
         mem: mem_gecko::MemGecko::new(),

@@ -559,16 +559,8 @@ fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
         })
         .collect();
     migrations.extend([
-        gecko_extension_api::SchemaMigration {
-            id: "probe/population-member-one-player",
-            applies_when: "relates member @doc(\"A concept the population's spec currently matches.\")",
-            tql: "match $r isa population-member; { not { $r links (owning-population: $p); }; } or { not { $r links (member: $m); }; }; delete $r;",
-        },
-        gecko_extension_api::SchemaMigration {
-            id: "probe/belief-valid-from-required",
-            applies_when: "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ",
-            tql: "redefine belief owns valid-from @card(1);",
-        },
+        gecko_extension_api::before("probe/population-member-one-player", "relates member @doc(\"A concept the population's spec currently matches.\")", "match $r isa population-member; { not { $r links (owning-population: $p); }; } or { not { $r links (member: $m); }; }; delete $r;"),
+        gecko_extension_api::before("probe/belief-valid-from-required", "  owns valid-from @card(0..1),\n  owns valid-to @card(0..1),\n  plays ", "redefine belief owns valid-from @card(1);"),
     ]);
     migrations
 }
@@ -598,11 +590,7 @@ async fn tightening_forms_apply_to_the_pre_tightening_core_and_mem() {
         .copied()
         .filter(|m| m.tql.starts_with("match ") || !core.contains(m.applies_when))
         .collect();
-    core_migrations.push(gecko_extension_api::SchemaMigration {
-        id: "probe/containment-one-player",
-        applies_when: "relates container @doc(\"The bundle that contains the members.\")",
-        tql: "match $r isa containment; { not { $r links (container: $c); }; } or { not { $r links (member: $m); }; }; delete $r;",
-    });
+    core_migrations.push(gecko_extension_api::before("probe/containment-one-player", "relates container @doc(\"The bundle that contains the members.\")", "match $r isa containment; { not { $r links (container: $c); }; } or { not { $r links (member: $m); }; }; delete $r;"));
     let mem = tightened_mem();
     let mem_migrations = tightened_mem_migrations();
 
@@ -748,16 +736,8 @@ async fn tightening_forms_apply_to_the_pre_tightening_cyber() {
         .collect();
     let mut cyber_migrations = shipped.clone();
     cyber_migrations.extend([
-        gecko_extension_api::SchemaMigration {
-            id: "probe/uses-one-player",
-            applies_when: "relates used @doc(\"The technique, malware, or tool being used.\")",
-            tql: "match $r isa uses; { not { $r links (user: $u); }; } or { not { $r links (used: $d); }; }; delete $r;",
-        },
-        gecko_extension_api::SchemaMigration {
-            id: "probe/technique-detection-one-player",
-            applies_when: "relates detecting-logic @doc(\"The concept holding the detection logic.\")",
-            tql: "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or { not { $r links (detected-technique: $t); }; } or { not { $r links (detection-claim: $c); }; }; delete $r;",
-        },
+        gecko_extension_api::before("probe/uses-one-player", "relates used @doc(\"The technique, malware, or tool being used.\")", "match $r isa uses; { not { $r links (user: $u); }; } or { not { $r links (used: $d); }; }; delete $r;"),
+        gecko_extension_api::before("probe/technique-detection-one-player", "relates detecting-logic @doc(\"The concept holding the detection logic.\")", "match $r isa technique-detection; { not { $r links (detecting-logic: $l); }; } or { not { $r links (detected-technique: $t); }; } or { not { $r links (detection-claim: $c); }; }; delete $r;"),
     ]);
 
     // The registry accepts the cleanups through cyber's migrations, one of them on a
@@ -1839,4 +1819,50 @@ async fn body_link_citations_sync_against_an_older_schema() {
         .collect::<Vec<_>>()
         .await;
     assert_eq!(rows.len(), 1);
+}
+
+/// A fragment before and after it adds a relation that tags every item.
+const ITEM_V1: &str = "define attribute probe-name value string; \
+                       entity probe-item owns probe-name;";
+const ITEM_V2: &str = "define attribute probe-name value string; \
+                       relation probe-tag relates tagged; \
+                       entity probe-item owns probe-name, plays probe-tag:tagged;";
+
+#[tokio::test]
+async fn after_define_migrations_run_after_the_define_in_one_schema_transaction() {
+    // The relation the backfill inserts exists only once the define has run, so the
+    // backfill succeeding at all shows the order; the `not` guard keeps it idempotent.
+    const BACKFILL: &[gecko_extension_api::SchemaMigration] = &[gecko_extension_api::after(
+        "probe/tag-every-item",
+        "entity probe-item,\n  owns probe-name;",
+        "match $i isa probe-item; not { probe-tag (tagged: $i); }; \
+         insert probe-tag (tagged: $i);",
+    )];
+
+    let test_db = TestDb::new("gecko_test_after_define_migration");
+    let mut db = test_db.router();
+    db.apply_schema(ITEM_V1).await.expect("first schema");
+    let exported = db.database_schema().await.expect("schema");
+    assert!(
+        exported.contains(BACKFILL[0].applies_when),
+        "the trigger reads the first schema's export: {exported}"
+    );
+    write_rows(&mut db, "insert $i isa probe-item, has probe-name 'a';").await;
+
+    db.apply_schema_with_migrations(ITEM_V2, BACKFILL)
+        .await
+        .expect("the define and the backfill commit together");
+    let tagged = "match $i isa probe-item; probe-tag (tagged: $i);";
+    assert_eq!(count_rows(&mut db, tagged).await, 1, "the item is tagged");
+
+    // A later item is left untagged, so a second backfill would show as a second row.
+    write_rows(&mut db, "insert $i isa probe-item, has probe-name 'b';").await;
+    db.apply_schema_with_migrations(ITEM_V2, BACKFILL)
+        .await
+        .expect("a second apply");
+    assert_eq!(
+        count_rows(&mut db, tagged).await,
+        1,
+        "the second apply ran no migration"
+    );
 }

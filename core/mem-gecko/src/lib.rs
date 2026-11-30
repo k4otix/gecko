@@ -92,6 +92,7 @@ impl GeckoExtension for MemGecko {
 mod tests {
     use super::*;
 
+    use gecko_extension_api::before;
     use gecko_extension_api::migration::deleted_labels_present;
 
     #[test]
@@ -229,11 +230,7 @@ mod tests {
     }
 
     fn shape_of(tql: &'static str) -> Result<(), String> {
-        let m = SchemaMigration {
-            id: "mem/test-entry",
-            applies_when: "text no schema holds",
-            tql,
-        };
+        let m = before("mem/test-entry", "text no schema holds", tql);
         gecko_extension_api::migration::check_migrations(&[m], &MEM_SCHEMA)
     }
 

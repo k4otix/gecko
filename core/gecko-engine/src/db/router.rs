@@ -13,7 +13,7 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
-use gecko_extension_api::SchemaMigration;
+use gecko_extension_api::{MigrationPhase, SchemaMigration};
 
 use super::schema_apply;
 use super::surface::BeliefTierChange;
@@ -833,9 +833,10 @@ impl TypeDbRouter {
         self.apply_schema_with_migrations(schema_content, &[]).await
     }
 
-    /// [`apply_schema`](Self::apply_schema), preceded in the same schema transaction
-    /// by every migration whose `applies_when` text is still present in the
-    /// database's schema, in order.
+    /// [`apply_schema`](Self::apply_schema) with the migrations whose `applies_when`
+    /// text is present in the database's schema before the transaction opens. In one
+    /// schema transaction, the pending `BeforeDefine` migrations run in order, then
+    /// the schema, then the pending `AfterDefine` migrations in order.
     pub async fn apply_schema_with_migrations(
         &mut self,
         schema_content: &str,
@@ -859,7 +860,8 @@ impl TypeDbRouter {
             .await
             .map_err(driver.failed(DbError::Schema))?;
 
-        for m in &pending {
+        let in_phase = |phase| pending.iter().filter(move |m| m.phase == phase);
+        for m in in_phase(MigrationPhase::BeforeDefine) {
             tx.query(m.tql).await.map_err(|e| {
                 driver.connection_failure(&e).unwrap_or_else(|| {
                     DbError::Schema(format!("schema migration '{}' failed: {e}", m.id))
@@ -870,6 +872,13 @@ impl TypeDbRouter {
             tx.query(query.as_str())
                 .await
                 .map_err(driver.failed(DbError::Schema))?;
+        }
+        for m in in_phase(MigrationPhase::AfterDefine) {
+            tx.query(m.tql).await.map_err(|e| {
+                driver.connection_failure(&e).unwrap_or_else(|| {
+                    DbError::Schema(format!("schema migration '{}' failed: {e}", m.id))
+                })
+            })?;
         }
 
         tx.commit().await.map_err(driver.failed(DbError::Schema))?;
