@@ -418,10 +418,16 @@ impl GeckoRuntime {
         let mut detach_failed = None;
         if inner.cfg.semantic_index.enabled
             && may_have_reached
-            && let Some(open) = inner.resources.take_index(database)
-            && let Err(e) = blocking("index detach", move || open.index.detach()).await
+            && let Err(e) = inner.resources.evict_index_off_thread(database).await
         {
-            detach_failed = Some(e);
+            let message = format!(
+                "the index file of '{database}' was kept: its open handle could not be \
+                 detached ({e})"
+            );
+            self.observer.event(RuntimeEvent::IndexWarning {
+                message: message.clone(),
+            });
+            detach_failed = Some(message);
         }
         deleted.map_err(|e| {
             inner.db_error(e, Some(&format!("Failed to delete database '{database}'")))
@@ -438,13 +444,8 @@ impl GeckoRuntime {
         if !inner.cfg.semantic_index.enabled {
             return Ok(outcome);
         }
-        if let Some(e) = detach_failed {
-            let message = format!(
-                "the index file of '{database}' was kept: its open handle could not be \
-                 detached ({e})"
-            );
-            outcome.warnings.push(message.clone());
-            self.observer.event(RuntimeEvent::IndexWarning { message });
+        if let Some(message) = detach_failed {
+            outcome.warnings.push(message);
             return Ok(outcome);
         }
         let cleanup = {

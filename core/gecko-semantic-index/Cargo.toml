@@ -28,6 +28,10 @@ real-embedder = [
 # accident, not policed by review.
 integration-model = ["real-embedder"]
 
+# `test-hooks` (NON-default, enabled only by dependents' dev-dependencies) exposes
+# `HnswIndex::hold_as_persist`, which lets a test keep a persist under way.
+test-hooks = []
+
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
 serde = { workspace = true }

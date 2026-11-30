@@ -223,6 +223,25 @@ impl RunResources {
         }
     }
 
+    /// Forgets `database`'s index handle and detaches it, as
+    /// [`evict_index`](Self::evict_index) does, waiting out a persist under way on
+    /// the blocking pool. A failed detach warns and is returned.
+    pub(crate) async fn evict_index_off_thread(
+        &self,
+        database: &str,
+    ) -> Result<bool, RuntimeError> {
+        let Some(open) = self.take_index(database) else {
+            return Ok(false);
+        };
+        match blocking("index detach", move || open.index.detach()).await {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                tracing::warn!(database, error = %e, "semantic index: detach failed");
+                Err(e)
+            }
+        }
+    }
+
     /// Forgets `database`'s index handle and returns it when it had opened, for the
     /// caller to detach. An open in flight completes on the forgotten slot and
     /// detaches its own handle.
@@ -323,6 +342,87 @@ mod tests {
     }
 
     /// Upserts one 4-D vector for `id` into `index`.
+    /// Spawns a thread that holds `index`'s persist lock for `hold`, returning once
+    /// it holds it.
+    fn persist_under_way(index: &Arc<HnswIndex>, hold: std::time::Duration) {
+        let index = Arc::clone(index);
+        let (held, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _persist = index.hold_as_persist();
+            held.send(()).unwrap();
+            std::thread::sleep(hold);
+        });
+        wait.recv().unwrap();
+    }
+
+    /// Spawns a task that counts the ticks of a 5 ms interval: it can only count
+    /// while the runtime gets to run it.
+    fn probe() -> Arc<std::sync::atomic::AtomicUsize> {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        ticks
+    }
+
+    #[tokio::test]
+    async fn settling_an_evicted_handle_waits_out_a_persist_off_the_async_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+        let slot = res.slot("d");
+        res.evict_index("d");
+        let path = dir.path().join("d.hnsw");
+        let stale = Arc::new(OpenIndex::new(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
+        persist_under_way(&stale.index, std::time::Duration::from_millis(300));
+        let ticks = probe();
+        res.settle("d", &slot, &stale).await;
+        let seen = ticks.load(Ordering::SeqCst);
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms persist"
+        );
+        upsert(&stale.index, "x");
+        assert!(!path.exists(), "the stale handle is detached");
+    }
+
+    #[tokio::test]
+    async fn evicting_off_the_async_thread_waits_out_a_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        let open = res.index(&inner.cfg, "d", &embedder).await.unwrap();
+        persist_under_way(&open.index, std::time::Duration::from_millis(300));
+        let ticks = probe();
+        assert!(res.evict_index_off_thread("d").await.unwrap());
+        let seen = ticks.load(Ordering::SeqCst);
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms persist"
+        );
+        assert!(res.cached_index("d").is_none());
+        let meta = FilterMeta {
+            owner: ActorId::new("u"),
+            visibility: Visibility::Private,
+            belief_state: BeliefState::Asserted,
+            valid_from: chrono::Utc::now(),
+        };
+        let v = embedder.embed_document("x").unwrap();
+        open.index.upsert(ConceptId::new("x"), &v, meta).unwrap();
+        assert!(!open.path.exists(), "the evicted handle is detached");
+    }
+
     fn upsert(index: &HnswIndex, id: &str) {
         let meta = FilterMeta {
             owner: ActorId::new("u"),
