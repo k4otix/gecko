@@ -4760,6 +4760,33 @@ async fn index_membership_follows_current_intervals_not_state() {
 }
 
 #[tokio::test]
+async fn a_belief_with_several_current_intervals_is_enumerated_once_from_its_earliest_start() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let split = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "split").await;
+    rewrite_rows(
+        &fx,
+        &split,
+        "2026-01-02T00:00:00",
+        &[
+            ("2098-01-01T00:00:00", None),
+            ("2026-01-01T00:00:00", Some("2098-01-01T00:00:00")),
+        ],
+    )
+    .await;
+    let starts: Vec<DateTime> = w
+        .enumerate_current_state_embeddables()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _, _)| id.0 == split.0)
+        .map(|(_, _, meta)| meta.valid_from)
+        .collect();
+    assert_eq!(starts, vec![dt("2026-01-01T00:00:00Z")]);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
 async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
@@ -4812,18 +4839,54 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     fx.drop_db().await;
 }
 
+/// How long a racer waits for the other, and the racers for their outcomes, before the
+/// test fails instead of hanging.
+const RACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A rendezvous of `parties` threads that panics when they do not all arrive within
+/// [`RACE_TIMEOUT`].
+struct Rendezvous {
+    parties: usize,
+    arrived: std::sync::Mutex<usize>,
+    all_arrived: std::sync::Condvar,
+}
+
+impl Rendezvous {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            arrived: std::sync::Mutex::new(0),
+            all_arrived: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut arrived = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+        *arrived += 1;
+        self.all_arrived.notify_all();
+        let (_arrived, waited) = self
+            .all_arrived
+            .wait_timeout_while(arrived, RACE_TIMEOUT, |n| *n < self.parties)
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !waited.timed_out(),
+            "a racer never opened its write transaction"
+        );
+    }
+}
+
 /// A write clock whose first reading waits until every racer has opened its write
 /// transaction. The stamp is read after a store opens its transaction and before it
 /// writes, so each racer's transaction is open before any racer writes or commits.
 struct RendezvousClock {
-    barrier: Arc<std::sync::Barrier>,
+    rendezvous: Arc<Rendezvous>,
     waited: AtomicBool,
 }
 
 impl gecko_engine::db::write_stamp::WriteClock for RendezvousClock {
     fn now(&self) -> DateTime {
         if !self.waited.swap(true, Ordering::SeqCst) {
-            self.barrier.wait();
+            self.rendezvous.wait();
         }
         chrono::Utc::now()
     }
@@ -4832,7 +4895,7 @@ impl gecko_engine::db::write_stamp::WriteClock for RendezvousClock {
 /// Two writers over the database of `fx`, each on its own router, so they share no
 /// write gate, and whose write transactions overlap.
 async fn racing_writers(fx: &Fixture) -> (MemWriter, MemWriter) {
-    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let rendezvous = Arc::new(Rendezvous::new(2));
     let mut writers = Vec::new();
     for _ in 0..2 {
         let mut router = TypeDbRouter::new(DbConfig {
@@ -4847,7 +4910,7 @@ async fn racing_writers(fx: &Fixture) -> (MemWriter, MemWriter) {
             .await
             .expect("graph handle")
             .with_clock(Arc::new(RendezvousClock {
-                barrier: barrier.clone(),
+                rendezvous: rendezvous.clone(),
                 waited: AtomicBool::new(false),
             }));
         writers.push(MemWriter::new(
@@ -4879,10 +4942,14 @@ async fn two_racing_supersedes_commit_one() {
             .map(|s| s.id)
         })
     };
-    let (ra, rb) = tokio::join!(
-        supersede(a, "left", old.clone()),
-        supersede(b, "right", old.clone())
-    );
+    let (ra, rb) = tokio::time::timeout(RACE_TIMEOUT * 2, async {
+        tokio::join!(
+            supersede(a, "left", old.clone()),
+            supersede(b, "right", old.clone())
+        )
+    })
+    .await
+    .expect("both racers finish");
     let outcomes = [ra.expect("task"), rb.expect("task")];
     assert_eq!(
         outcomes.iter().filter(|r| r.is_ok()).count(),
@@ -4927,7 +4994,10 @@ async fn a_racing_supersede_and_retract_commit_one() {
         let old = old.clone();
         tokio::spawn(async move { b.retract(&ctx, old, Some("withdrawn")).await.map(|_| ()) })
     };
-    let (rs, rr) = tokio::join!(supersede, retract);
+    let (rs, rr) =
+        tokio::time::timeout(RACE_TIMEOUT * 2, async { tokio::join!(supersede, retract) })
+            .await
+            .expect("both racers finish");
     let outcomes = [rs.expect("task"), rr.expect("task")];
     assert_eq!(
         outcomes.iter().filter(|r| r.is_ok()).count(),

@@ -66,7 +66,7 @@ impl MemWriter {
     /// Enumerates the graph's current-state embeddables — beliefs with a currently
     /// believed interval that has not ended now, and episodes other than
     /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
-    /// concept-id. The graph is the source of truth; the index is reconstructible
+    /// concept-id, a belief with several such intervals keeping the earliest start. The graph is the source of truth; the index is reconstructible
     /// from this (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
@@ -87,7 +87,8 @@ impl MemWriter {
                 out.push(e);
             }
         }
-        out.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        // A belief with several current rows keeps its earliest row's start.
+        out.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.2.valid_from.cmp(&b.2.valid_from)));
         out.dedup_by(|a, b| a.0 == b.0);
         Ok(out)
     }

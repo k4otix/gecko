@@ -132,6 +132,7 @@ pub struct BeliefDraft {
 
 /// How a supersede relates the new belief to the old one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SupersedeMode {
     /// The world changed at the new belief's `valid_from` (default `occurred_at`):
     /// the old belief keeps holding up to that instant.
@@ -173,6 +174,7 @@ pub struct Superseded {
 
 /// How a belief's holding at one world time changed between two system times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum KnowledgeChange {
     /// Believed then, not believed now (retracted or corrected).
     Dropped,
@@ -397,6 +399,25 @@ mod tests {
         assert_eq!(SupersedeMode::default(), SupersedeMode::WorldChange);
         assert_eq!(SupersedeMode::WorldChange.as_str(), "world-change");
         assert_eq!(SupersedeMode::from_str("World-Change"), None);
+    }
+
+    #[test]
+    fn supersede_mode_and_knowledge_change_serialize_kebab_case() {
+        for m in [SupersedeMode::WorldChange, SupersedeMode::Correction] {
+            assert_eq!(serde_json::to_value(m).unwrap(), m.as_str());
+            assert_eq!(
+                serde_json::from_value::<SupersedeMode>(m.as_str().into()).unwrap(),
+                m
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(KnowledgeChange::Dropped).unwrap(),
+            "dropped"
+        );
+        assert_eq!(
+            serde_json::to_value(KnowledgeChange::Added).unwrap(),
+            "added"
+        );
     }
 
     #[test]

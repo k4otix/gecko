@@ -11,7 +11,7 @@ use gecko_extension_api::{
 };
 
 use super::index::not_ended;
-use super::{MemWriter, Result, dedup_ids, dt_field, mint, str_field};
+use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::tql;
 
 /// The ops that write one belief, with the indices of the ops that must each
@@ -320,18 +320,21 @@ impl EpistemicWriter for MemWriter {
             Err(e) => {
                 return match RowCountMismatch::from_error(&e) {
                     Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
-                        let why = self.refusal_reason(&old, &ctx.actor, eff).await?;
+                        let why = self
+                            .refusal_reason(&old, &ctx.actor, eff)
+                            .await
+                            .map_err(|re| unexplained_refusal(&e, "supersede", &old, &re))?;
                         Err(refusal(&e, "supersede", &old, why))
                     }
                     _ => Err(e),
                 };
             }
         };
-        // Best-effort index hooks. Old keeps its vector while it still holds after
-        // now, until a reconcile after `eff` drops it; the new belief is indexed
-        // unless its window has already ended.
+        // Best-effort index hooks. After a world change effective later, old keeps its
+        // vector while it still holds, until a reconcile after `eff` drops it; the new
+        // belief is indexed unless its window has already ended.
         let new_vf = new_rows.map_or(ctx.occurred_at, |(vf, _)| vf);
-        let keep_old = eff.is_some_and(|eff| eff > now);
+        let keep_old = applied == SupersedeMode::WorldChange && eff.is_some_and(|eff| eff > now);
         let index_new = new_rows.is_none_or(|(_, vt)| not_ended(vt, now));
         match (keep_old, index_new) {
             (false, true) => {
@@ -358,7 +361,10 @@ impl EpistemicWriter for MemWriter {
         if let Err(e) = self.graph.write(&ops).await {
             return match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= tql::RETRACTION_LINK_OP => {
-                    let why = self.refusal_reason(&id, &ctx.actor, None).await?;
+                    let why = self
+                        .refusal_reason(&id, &ctx.actor, None)
+                        .await
+                        .map_err(|re| unexplained_refusal(&e, "retract", &id, &re))?;
                     Err(refusal(&e, "retract", &id, why))
                 }
                 _ => Err(e),
@@ -512,16 +518,16 @@ impl EpistemicWriter for MemWriter {
 enum Refusal {
     /// The belief is missing, not asserted, or not visible to the caller.
     NotCurrent,
-    /// The belief was superseded; the caller can see its lineage's head, the belief
-    /// to act on instead.
-    Superseded { head: MemId },
+    /// The belief was superseded, and `successor` is the latest belief its lineage
+    /// reaches through successors the caller can see.
+    Superseded { successor: MemId },
     /// A currently believed row of the belief was recorded after the write's stamp.
     ClockSkew,
     /// A world change's effective time lies outside every current row of the belief.
     Window(DateTime),
 }
 
-/// The longest supersession lineage a refusal walks to name its head.
+/// The longest supersession lineage a refusal walks to name a successor.
 const MAX_LINEAGE_WALK: usize = 64;
 
 impl MemWriter {
@@ -547,28 +553,29 @@ impl MemWriter {
             .transpose()
     }
 
-    /// The head of belief `id`'s supersession lineage: the last belief reached by
-    /// following its successors while each step is visible to `actor`. `None` when
-    /// `id` has no successor visible to `actor`.
-    async fn visible_lineage_head(&self, id: &MemId, actor: &ActorId) -> Result<Option<MemId>> {
-        let mut head = None;
+    /// The latest visible successor of belief `id`: the last belief reached by
+    /// following its successors while each step is visible to `actor`. It may itself
+    /// be superseded by a belief `actor` cannot see, or retracted. `None` when `id`
+    /// has no successor visible to `actor`.
+    async fn latest_visible_successor(&self, id: &MemId, actor: &ActorId) -> Result<Option<MemId>> {
+        let mut latest = None;
         let mut at = id.clone();
         for _ in 0..MAX_LINEAGE_WALK {
             let (q, v, r) = tql::visible_successor_read(&at, actor);
             let docs = self.graph.read(&q, &v, &r).await?;
-            let Some(next) = docs.first().map(|d| str_field(d, "id")) else {
+            let Some(next) = docs.first() else {
                 break;
             };
-            at = MemId(next);
-            head = Some(at.clone());
+            at = MemId(required_str(next, "id")?);
+            latest = Some(at.clone());
         }
-        Ok(head)
+        Ok(latest)
     }
 
     /// Re-reads belief `id` after its link op
     /// matched no row and words the refusal, in this order: not a current belief
-    /// visible to `actor`, naming its lineage's head when it was superseded and
-    /// `actor` can see the head; then, when `eff` is given, a world change at `eff`
+    /// visible to `actor`, naming its latest visible successor when it was superseded
+    /// and `actor` can see a successor; then, when `eff` is given, a world change at `eff`
     /// that the belief does not hold at; otherwise clock skew, the one condition left.
     async fn refusal_reason(
         &self,
@@ -577,18 +584,18 @@ impl MemWriter {
         eff: Option<DateTime>,
     ) -> Result<Refusal> {
         let (q, v, r) = tql::visible_belief_state_read(id, actor);
-        let states: Vec<String> = self
+        let states = self
             .graph
             .read(&q, &v, &r)
             .await?
             .iter()
-            .map(|d| str_field(d, "state"))
-            .collect();
+            .map(|d| required_str(d, "state"))
+            .collect::<Result<Vec<_>>>()?;
         match states.first().map(String::as_str) {
             Some("asserted") => {}
             Some("superseded") => {
-                return Ok(match self.visible_lineage_head(id, actor).await? {
-                    Some(head) => Refusal::Superseded { head },
+                return Ok(match self.latest_visible_successor(id, actor).await? {
+                    Some(successor) => Refusal::Superseded { successor },
                     None => Refusal::NotCurrent,
                 });
             }
@@ -612,9 +619,9 @@ fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> Episte
     };
     let reason = match why {
         Refusal::NotCurrent => "not a current belief visible to the caller".to_string(),
-        Refusal::Superseded { head } => format!(
-            "not a current belief visible to the caller: it was superseded, and its lineage's head is {}; act on {} instead",
-            head.0, head.0
+        Refusal::Superseded { successor } => format!(
+            "not a current belief visible to the caller: it was superseded, and its latest visible successor is {}",
+            successor.0
         ),
         Refusal::ClockSkew => format!(
             "a currently believed interval of {} was recorded after this write's clock (clock skew)",
@@ -628,6 +635,20 @@ fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> Episte
     };
     EpistemicError::Storage(format!(
         "{verb} of {}: {reason}; nothing was committed: {msg}",
+        id.0
+    ))
+}
+
+/// The error for a `verb` of belief `id` refused at its link op when re-reading why
+/// failed with `reread`.
+fn unexplained_refusal(
+    err: &EpistemicError,
+    verb: &str,
+    id: &MemId,
+    reread: &EpistemicError,
+) -> EpistemicError {
+    EpistemicError::Storage(format!(
+        "{verb} of {}: refused, and reading why failed ({reread}); nothing was committed: {err}",
         id.0
     ))
 }

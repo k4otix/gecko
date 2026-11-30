@@ -431,9 +431,11 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   A run whose `occurred_at` is before `eff` therefore still recalls, and may derive from,
   the old belief.
 - **A future-effective world change blocks `retract` and `supersede` of the old belief.**
-  The old belief is already superseded, so the write is refused and names the lineage's
-  head; act on the head
-  (`a_future_effective_world_change_refuses_retract_of_the_old_belief`).
+  The old belief is already superseded, so the write is refused and names its latest
+  successor the caller can see; act on that belief
+  (`a_future_effective_world_change_refuses_retract_of_the_old_belief`). A successor the
+  caller cannot see is never named
+  (`a_refusal_never_names_a_successor_the_caller_cannot_see`).
 - **The write clock.** Every recorded time and every `created-at` on `supersession`,
   `retraction`, `contradiction` and `rests-on` is one stamp per batch from the host's
   per-database clock, taken under the writer gate: `max(clock.now(), last + 1µs)`, so

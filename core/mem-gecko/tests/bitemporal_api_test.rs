@@ -828,12 +828,62 @@ async fn a_future_effective_world_change_refuses_retract_of_the_old_belief() {
         .await
         .expect_err("the old belief cannot be superseded again"),
     );
-    assert!(msg.contains(&b2.0), "the error names the head: {msg}");
+    assert!(msg.contains(&b2.0), "the error names the successor: {msg}");
     assert_eq!(state_of(&fx, &b1).await, "superseded");
     assert_eq!(belief_count(&fx).await, 2, "nothing was committed");
     w.retract(&ctx_at("agent-1", feb25), b2.clone(), None)
         .await
         .expect("the head can be retracted");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
+    let fx = Fixture::new().await;
+    let (jan1, feb1) = (dt("2026-01-01T00:00:00Z"), dt("2026-02-01T00:00:00Z"));
+    let team = BeliefDraft {
+        visibility: Visibility::Team,
+        ..draft("the shared view", "agent-2", None, None)
+    };
+    let b1 = assert_as(&fx.writer_at(jan1).await, "agent-2", jan1, team).await;
+    fx.raw_write(r#"insert $a isa agent, has agent-id "agent-1";"#)
+        .await;
+    let w = fx.writer_at(feb1).await;
+    assert!(
+        w.gate(&b1, &ActorId::new("agent-1"), jan1).await.unwrap(),
+        "the team belief is visible to agent-1"
+    );
+    let b2 = w
+        .supersede(
+            &ctx_at("agent-2", feb1),
+            b1.clone(),
+            draft("a private revision", "agent-2", None, None),
+            "revised privately",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("the owner supersedes its team belief")
+        .id;
+    let msg = storage(
+        w.retract(&ctx_at("agent-1", feb1), b1.clone(), None)
+            .await
+            .expect_err("a superseded belief cannot be retracted"),
+    );
+    assert!(
+        msg.contains(&b1.0) && msg.contains("not a current belief visible to the caller"),
+        "{msg}"
+    );
+    assert!(!msg.contains(&b2.0), "names an invisible successor: {msg}");
+    assert!(!msg.contains("successor"), "{msg}");
+    let msg = storage(
+        w.retract(&ctx_at("agent-2", feb1), b1.clone(), None)
+            .await
+            .expect_err("a superseded belief cannot be retracted"),
+    );
+    assert!(
+        msg.contains(&format!("its latest visible successor is {}", b2.0)),
+        "the owner, who can see it, is told the successor: {msg}"
+    );
     fx.drop_db().await;
 }
 

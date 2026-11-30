@@ -551,6 +551,36 @@ async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
 }
 
 #[tokio::test]
+async fn a_refusal_whose_re_read_row_lacks_its_state_is_an_error_with_context() {
+    let w = MemWriter::without_index(Arc::new(RecordingGraphStore {
+        mismatch_at: Some(|_| crate::tql::RETRACTION_LINK_OP),
+        read_reply: vec![serde_json::json!({})],
+        ..Default::default()
+    }));
+    let msg = storage(
+        w.retract(&ctx(), MemId::new("mem/bel/r"), None)
+            .await
+            .unwrap_err(),
+    );
+    for want in [
+        "retract of mem/bel/r",
+        "reading why failed",
+        "lacks its `state` field",
+        "nothing was committed",
+    ] {
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+}
+
+#[test]
+fn a_required_field_missing_from_a_graph_row_is_an_error() {
+    let row = serde_json::json!({ "id": "mem/bel/x" });
+    assert_eq!(required_str(&row, "id").unwrap(), "mem/bel/x");
+    let msg = storage(required_str(&row, "change").unwrap_err());
+    assert!(msg.contains("lacks its `change` field"), "{msg}");
+}
+
+#[tokio::test]
 async fn a_resolve_prediction_mismatch_names_the_belief() {
     let b = MemId::new("mem/bel/p");
     let msg = storage(
@@ -1845,6 +1875,43 @@ async fn supersede_indexes_the_new_belief_when_the_remove_fails() {
     assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
     assert_eq!(idx.upserts.lock().unwrap().len(), 1);
     assert!(drift.is_raised());
+}
+
+#[tokio::test]
+async fn a_future_world_change_applied_as_a_correction_drops_the_old_vector() {
+    // The old belief's row starts at `eff`, so the world change is applied as a
+    // correction that closes every row: old holds at no time and loses its vector.
+    let c = ctx();
+    let eff = c.occurred_at + chrono::Duration::days(1);
+    let idx = Arc::new(SlowRemoveIndex::default());
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore {
+            read_reply: vec![serde_json::json!({ "vf": eff.to_rfc3339() })],
+            ..Default::default()
+        }),
+        Some(Arc::new(OkEmbedder)),
+        Some(idx.clone()),
+    );
+    let applied = w
+        .supersede(
+            &c,
+            MemId::new("mem/bel/OLD"),
+            BeliefDraft {
+                valid_from: Some(eff),
+                ..belief()
+            },
+            "newer",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap()
+        .mode;
+    assert_eq!(applied, SupersedeMode::Correction);
+    assert_eq!(
+        idx.removes.load(Ordering::SeqCst),
+        1,
+        "old's vector is dropped"
+    );
 }
 
 /// An index whose `query` blocks its thread for `delay` and finds nothing.

@@ -660,6 +660,7 @@ pub(crate) const RETRACTION_LINK_OP: usize = 2;
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
 /// write stamp, flips its belief-state to "retracted" and closes every currently
 /// believed row of it at the stamp.
+///
 /// The link matches only a currently asserted `id` that is `visible-to` the actor and
 /// whose open rows were all recorded at or before the write stamp, so retracting a
 /// superseded, retracted, missing or out-of-scope belief, or one recorded after the

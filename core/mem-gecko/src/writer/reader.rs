@@ -14,7 +14,7 @@ use gecko_extension_api::{
 };
 use serde_json::Value;
 
-use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, str_field};
+use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, required_str, str_field};
 use crate::tql;
 
 /// Belief half-life for the recency-decay layer (one week). The decay layer applies
@@ -74,13 +74,12 @@ impl MemWriter {
     ) -> Result<Vec<(MemId, f64)>> {
         let (q, v, r) = tql::select_for_context_read(agent, now);
         let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs
-            .iter()
+        docs.iter()
             .map(|d| {
                 let base = f64_field(d, "score").unwrap_or(0.0);
-                (MemId::new(str_field(d, "id")), base * decay_of(d, now))
+                Ok((MemId::new(required_str(d, "id")?), base * decay_of(d, now)))
             })
-            .collect())
+            .collect()
     }
 
     /// `canonical-entity($rec)` — the transitive closure over **provable**
@@ -155,15 +154,16 @@ impl MemWriter {
     async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
         let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs
-            .iter()
+        docs.iter()
             .take(budget.max_chunks)
-            .map(|d| Chunk {
-                id: MemId::new(str_field(d, "id")),
-                text: str_field(d, "title"),
-                score: 0.0,
+            .map(|d| {
+                Ok(Chunk {
+                    id: MemId::new(required_str(d, "id")?),
+                    text: str_field(d, "title"),
+                    score: 0.0,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Fetches a single gated candidate authoritatively. Returns `None` when the
@@ -338,7 +338,7 @@ impl EpistemicReader for MemWriter {
         let mut diff = docs
             .iter()
             .map(|d| {
-                let change = match str_field(d, "change").as_str() {
+                let change = match required_str(d, "change")?.as_str() {
                     "dropped" => KnowledgeChange::Dropped,
                     "added" => KnowledgeChange::Added,
                     other => {
@@ -347,7 +347,7 @@ impl EpistemicReader for MemWriter {
                         )));
                     }
                 };
-                Ok((MemId::new(str_field(d, "id")), change))
+                Ok((MemId::new(required_str(d, "id")?), change))
             })
             .collect::<Result<Vec<_>>>()?;
         diff.sort_by(|a, b| a.0.0.cmp(&b.0.0));
