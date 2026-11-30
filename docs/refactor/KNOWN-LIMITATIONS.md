@@ -454,9 +454,12 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   `edges_and_intervals_share_the_write_stamp`). A guest cannot supply them
   (`a_guest_recorded_from_or_recorded_to_is_refused_naming_the_field`).
   - **The last stamp is in memory only.** Monotonicity holds per process per database: the
-    runtime's one connection keeps each database's stamper for its life, so a run started
-    after every earlier run on that database has ended continues from the last stamp
-    (`stamps_keep_increasing_after_every_router_onto_the_database_is_dropped`). After a
+    runtime's one connection keeps each database's stamper for its life, until the
+    database is deleted, so a run started after every earlier run on that database has
+    ended continues from the last stamp
+    (`stamps_keep_increasing_after_every_router_onto_the_database_is_dropped`). A
+    database deleted and recreated under the same name starts a fresh stamper that reads
+    the clock (`a_recreated_database_starts_a_fresh_stamper`). After a
     restart, or across two processes on one database, a wall clock that went backwards can
     produce a stamp earlier than a stored one. The skew guard on `supersede` and `retract`
     then refuses the write and commits nothing, rather than writing an inverted window

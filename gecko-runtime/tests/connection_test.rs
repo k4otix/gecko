@@ -2,7 +2,8 @@
 //! one driver serves every operation and outlives each router, losing the server
 //! discards it so the next request reconnects, and a dropped database's index
 //! handle is evicted when the delete reached the server, and a database's write
-//! stamps keep increasing across routers that never overlap. Each test uses throwaway
+//! stamps keep increasing across routers that never overlap until the database is
+//! deleted, after which a recreated one starts a fresh stamper. Each test uses throwaway
 //! databases; the real `gecko` database is never reached.
 
 use std::sync::{Arc, Mutex};
@@ -232,6 +233,40 @@ async fn stamps_keep_increasing_after_every_router_onto_the_database_is_dropped(
     assert!(
         stamps[1] > stamps[0],
         "the second write is stamped after the first: {stamps:?}"
+    );
+}
+
+/// Deleting a database ends its stamper: the database recreated under the same name
+/// is stamped by a fresh one that reads the clock, not continued from the last stamp
+/// before the delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recreated_database_starts_a_fresh_stamper() {
+    let t = chrono::DateTime::parse_from_rfc3339("2026-03-08T07:30:00Z")
+        .unwrap()
+        .to_utc();
+    let clock = Arc::new(StepClock::new(vec![t + chrono::Duration::seconds(10), t]));
+    let conn = Arc::new(SharedConnection::new(server(LIVE)).with_clock(clock));
+    let db = unique("gecko_conn_recreate");
+    let _cleanup = Cleanup(db.clone());
+
+    let mut stamps = Vec::new();
+    for name in ["before", "after"] {
+        let mut router = conn.router(&db);
+        router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+        let store = RouterGraphStore::from_handle(router.graph_handle().await.expect("handle"));
+        let stamp = store
+            .write(&[stamped_bundle(name)])
+            .await
+            .expect("stamped write")
+            .expect("a stamp was used");
+        stamps.push(stamp);
+        drop(store);
+        router.delete_database(&db).await.expect("delete");
+    }
+    assert_eq!(
+        stamps,
+        vec![t + chrono::Duration::seconds(10), t],
+        "the recreated database's first stamp reads the clock"
     );
 }
 

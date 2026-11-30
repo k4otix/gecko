@@ -462,7 +462,8 @@ struct DriverSlot {
 
 /// The write gate and stamper of one database. The gate is held weakly and
 /// replaced once no router or handle holds it; the stamper is held for the
-/// connection's life, so a later router's writes continue from the last stamp.
+/// connection's life, until the database is deleted, so a later router's writes
+/// continue from the last stamp.
 struct WriteLane {
     gate: Weak<Semaphore>,
     stamper: Arc<WriteStamper>,
@@ -482,14 +483,17 @@ struct WriteLane {
 /// Routers onto one database share one single-permit write gate, so
 /// [`GraphHandle::begin_write`] serializes that database's writers across every
 /// operation on the connection, and one write stamper that outlives them, so the
-/// database's stamps strictly increase for the connection's life.
+/// database's stamps strictly increase for the connection's life, until the
+/// database is deleted through one of its routers; a database recreated under that
+/// name starts a fresh gate and stamper.
 pub struct SharedConnection {
     /// The server to reach; each router names its own database.
     config: DbConfig,
     slot: Mutex<DriverSlot>,
     /// Held while a driver is opened, so concurrent first requests open one.
     connecting: tokio::sync::Mutex<()>,
-    /// The write gate and stamper of each database a router was taken onto.
+    /// The write gate and stamper of each database a router was taken onto and no
+    /// router has deleted since.
     lanes: Mutex<HashMap<String, WriteLane>>,
     /// The clock each database's stamper reads.
     clock: Arc<dyn WriteClock>,
@@ -606,7 +610,7 @@ impl SharedConnection {
 
     /// `database`'s write gate and write stamper. The gate is the one a live router
     /// or handle holds, else a new one; the stamper is the database's one for the
-    /// connection's life, created on first use.
+    /// connection's life, until the database is deleted, created on first use.
     fn write_lane(&self, database: &str) -> (Arc<Semaphore>, Arc<WriteStamper>) {
         let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
         let lane = lanes
@@ -621,6 +625,16 @@ impl SharedConnection {
             gate
         });
         (gate, Arc::clone(&lane.stamper))
+    }
+
+    /// Drops `database`'s write gate and stamper, so a router taken onto the name
+    /// afterwards starts a fresh lane. A router or handle taken before keeps the
+    /// ones it holds.
+    fn forget_lane(&self, database: &str) {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(database);
     }
 
     fn lock_slot(&self) -> std::sync::MutexGuard<'_, DriverSlot> {
@@ -769,7 +783,9 @@ impl TypeDbRouter {
         Ok(())
     }
 
-    /// Deletes a database by name if it exists (a no-op if it does not).
+    /// Deletes a database by name if it exists (a no-op if it does not). On a
+    /// shared connection it then drops the name's write gate and stamper, so a
+    /// database recreated under the name starts fresh ones.
     ///
     /// Refuses to delete the sacrosanct `"gecko"` database — the one real,
     /// long-lived database this engine ships against. Integration tests target
@@ -798,6 +814,9 @@ impl TypeDbRouter {
                 .await
                 .map_err(driver.failed(DbError::Admin))?;
             info!(database = %name, "Deleted database");
+        }
+        if let Some(shared) = &self.shared {
+            shared.forget_lane(name);
         }
         Ok(())
     }
@@ -1330,6 +1349,24 @@ mod tests {
         let held = Arc::clone(&a1.stamper);
         drop((a1, a2));
         assert!(Arc::ptr_eq(&conn.router("a").stamper, &held));
+    }
+
+    /// A forgotten database's lane is gone: a router taken onto the name afterwards
+    /// gets a new stamper, and other databases keep theirs.
+    #[test]
+    fn a_forgotten_databases_lane_is_gone() {
+        let conn = Arc::new(SharedConnection::new(unreachable_config()));
+        let (a, b) = (conn.router("a"), conn.router("b"));
+        conn.forget_lane("a");
+        assert!(
+            !conn
+                .lanes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key("a")
+        );
+        assert!(!Arc::ptr_eq(&conn.router("a").stamper, &a.stamper));
+        assert!(Arc::ptr_eq(&conn.router("b").stamper, &b.stamper));
     }
 
     /// A stamp taken through a later router continues from the last stamp of an

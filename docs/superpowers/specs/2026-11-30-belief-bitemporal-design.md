@@ -848,8 +848,11 @@ guest-surface tests.
     So the stamps follow commit order.
   - The stamp comes from a `WriteStamper` that sits next to the gate in the database's
     lane of the runtime's `SharedConnection`. Every router and `GraphHandle` onto that
-    database shares it. The connection holds it strongly for its life, while the gate is
-    held weakly and replaced once no router or handle holds it. A `MemWriter` built per
+    database shares it. The connection holds it strongly for its life, until the database
+    is deleted through one of its routers, while the gate is held weakly and replaced
+    once no router or handle holds it. `TypeDbRouter::delete_database` drops the name's
+    lane, so lanes don't accumulate across throwaway databases and a database recreated
+    under the name starts a fresh gate and stamper. A `MemWriter` built per
     run (`build_epistemic_writer`, `gecko-runtime/src/ops/mod.rs:162`) therefore can't
     reset it, and a run that starts after every earlier run has ended continues from the
     last stamp.
