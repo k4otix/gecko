@@ -309,6 +309,32 @@ next run, recall misses the affected beliefs. A write another process makes to t
 same database is not seen at all by an open index; it is picked up when the index is
 next opened, after `GeckoRuntime::evict_index` or in a new runtime.
 
+## A long-lived host's async workers
+
+A process that keeps a `GeckoRuntime` across runs shares one Tokio runtime between
+them. No run holds an async worker for long:
+
+- A playbook guest yields its worker at every 10 ms epoch tick, through
+  `tokio::task::yield_now`, and is stopped once the wall clock passes its `timeout-ms`.
+  Time the run spends queued behind other tasks or inside host calls counts toward
+  the timeout.
+- Every embed, index update, index query and index read runs on the blocking pool. An
+  index update a write starts still finishes, or raises the index's drift flag, when
+  the caller's future is dropped.
+
+Nothing caps the number of concurrent runs or the CPU the sandbox uses in total. A
+spinning guest keeps its share of the workers until its `timeout-ms`: with 50 spinning
+guests on 4 workers, another task waits about 125 ms to be scheduled. A host that needs
+a bound adds one, for example a semaphore around `run_playbook`.
+
+The first embeds after startup wait, on blocking-pool threads, while the model loads,
+or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
+each waiting run retries it in turn.
+
+`GeckoRuntime::evict_index` is synchronous and may wait for an index save already under
+way. `drop_database` waits for it on the blocking pool; if it cannot, the index file is
+kept and the outcome carries a warning.
+
 ## As-of recall, supersede and retract
 
 As-of recall returns only beliefs visible to the caller (an actor with no agent node gets an
