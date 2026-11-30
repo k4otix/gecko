@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use uuid::Uuid;
-use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline,
+};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
@@ -44,16 +46,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// `timeout-ms` must be in `1..=MAX_TIMEOUT_MS`.
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
-/// How often the background ticker advances the epoch. One epoch == one tick.
+/// How often the background ticker advances the epoch. A running guest reaches its
+/// epoch deadline at every tick, where it yields its worker and its timeout is checked.
 const EPOCH_TICK_MS: u64 = 10;
-
-/// The epoch deadline for a `timeout_ms` run. The ticker's phase is independent of the
-/// run, so a deadline of N epochs fires after N - 1 to N ticks: rounding up and adding
-/// one tick means a run is never stopped early, and less than two ticks late (rounding
-/// adds under one tick, the ticker's phase up to one more).
-fn timeout_epochs(timeout_ms: u64) -> u64 {
-    timeout_ms.div_ceil(EPOCH_TICK_MS) + 1
-}
 
 /// Cap on a guest-supplied extension/function name length (bytes). The guest hands
 /// the host a `len`; reject an oversized one before allocating so a bogus length
@@ -408,8 +403,23 @@ impl WasmExecutor {
         let mut store = Store::new(&self.engine, ctx);
         store.limiter(|ctx| &mut ctx.limits);
 
-        // Execution timeout via epoch deadline (1 epoch == EPOCH_TICK_MS).
-        store.set_epoch_deadline(timeout_epochs(timeout_ms));
+        // At every epoch tick the guest yields its worker to the runtime, so a guest
+        // that spins without a host call never starves other tasks, and is stopped
+        // once the wall clock passes its timeout (time queued or in host calls
+        // included). Tokio's `yield_now` lets ready tasks and the I/O and timer
+        // drivers run before the guest resumes.
+        let deadline = start_time + Duration::from_millis(timeout_ms);
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(move |_| {
+            if std::time::Instant::now() >= deadline {
+                Ok(UpdateDeadline::Interrupt)
+            } else {
+                Ok(UpdateDeadline::YieldCustom(
+                    1,
+                    Box::pin(tokio::task::yield_now()),
+                ))
+            }
+        });
 
         // 3. Link WASI Preview 1 (async) imports.
         let mut linker: Linker<ExecutorCtx> = Linker::new(&self.engine);
@@ -562,23 +572,6 @@ impl Drop for WasmExecutor {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_timeout_never_fires_before_its_time() {
-        // The ticker's phase is independent of the run, so a deadline of N epochs
-        // fires after (N - 1) to N ticks; N must cover the whole timeout.
-        for ms in [1, 9, 10, 15, 500, 600_000] {
-            let epochs = timeout_epochs(ms);
-            assert!(
-                (epochs - 1) * EPOCH_TICK_MS >= ms,
-                "{ms} ms gives {epochs} epochs, which can fire early"
-            );
-            assert!(
-                (epochs - 1) * EPOCH_TICK_MS < ms + EPOCH_TICK_MS,
-                "{ms} ms gives {epochs} epochs, a deadline two or more ticks late"
-            );
-        }
-    }
-
     use super::*;
 
     fn failed(kind: FailureKind, output: serde_json::Value, error: &str) -> GuestOutput {
@@ -644,6 +637,198 @@ mod tests {
         let invalid = evaluate_with(&silent, "", None).await;
         assert_eq!(invalid.failure_kind(), Some(FailureKind::InvalidOutput));
         assert_eq!(invalid.error(), Some("guest wrote no output"));
+    }
+
+    /// Spawns a task that counts the ticks of a 5 ms interval: it can only count while
+    /// the runtime gets to run it.
+    fn probe() -> Arc<std::sync::atomic::AtomicUsize> {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        ticks
+    }
+
+    const SPIN: &str = "while (true) {}";
+
+    #[tokio::test]
+    async fn a_spinning_guest_leaves_other_tasks_running() {
+        let guest = WasmExecutor::new().unwrap();
+        let ticks = probe();
+        let r = evaluate_with(&guest, SPIN, Some(300)).await;
+        let seen = ticks.load(Ordering::SeqCst);
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms spin"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_spinning_guest_leaves_the_one_worker_to_other_tasks() {
+        // The test body runs on the test thread, not the worker, so the run is
+        // spawned onto the one worker the probe needs. The multi-thread scheduler's
+        // LIFO slot is what tells a Tokio yield from wasmtime's self-waking one.
+        let guest = Arc::new(WasmExecutor::new().unwrap());
+        let ticks = probe();
+        let run = Arc::clone(&guest);
+        let r = tokio::spawn(async move { evaluate_with(&run, SPIN, Some(300)).await })
+            .await
+            .unwrap();
+        let seen = ticks.load(Ordering::SeqCst);
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert!(
+            seen >= 5,
+            "the probe ticked {seen} times beside a 300 ms spin"
+        );
+    }
+
+    #[tokio::test]
+    async fn several_spinning_guests_each_time_out_on_time() {
+        // Three guests on one thread each yield once per three ticks, so a deadline
+        // that counted callbacks would stretch each run to about three times its
+        // timeout.
+        let guest = WasmExecutor::new().unwrap();
+        let (a, b, c) = tokio::join!(
+            evaluate_with(&guest, SPIN, Some(200)),
+            evaluate_with(&guest, SPIN, Some(200)),
+            evaluate_with(&guest, SPIN, Some(200)),
+        );
+        for r in [a, b, c] {
+            assert_eq!(
+                r.failure_kind(),
+                Some(FailureKind::Timeout),
+                "{:?}",
+                r.error()
+            );
+            assert!(
+                r.duration_ms < 450,
+                "a 200 ms run took {} ms",
+                r.duration_ms
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_spinning_run_leaves_the_executor_usable() {
+        let guest = WasmExecutor::new().unwrap();
+        tokio::select! {
+            _ = evaluate_with(&guest, SPIN, Some(2_000)) => panic!("finished"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        let ok = evaluate_with(&guest, "({ result: 1 })", None).await;
+        assert!(ok.success(), "{:?}", ok.error());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_guest_spinning_after_a_host_call_still_yields_and_times_out() {
+        // Regression: the bridge's block_in_place and the yield coexist.
+        let guest = Arc::new(WasmExecutor::new().unwrap());
+        let cb: ExtensionCallback = Arc::new(|_, _, _| {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(20)));
+            Ok(serde_json::json!({}))
+        });
+        let r = tokio::spawn(async move {
+            guest
+                .evaluate(
+                    SandboxRun {
+                        code: r#"gecko.callExtension("t", "f", {}); while (true) {}"#,
+                        scopes: &["t:f".to_string()],
+                        timeout_ms: Some(300),
+                        args: None,
+                    },
+                    Uuid::new_v4(),
+                    &HostImports::default(),
+                    Some(cb),
+                )
+                .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spin_never_times_out_before_its_timeout() {
+        // Regression: the deadline is never early.
+        let guest = WasmExecutor::new().unwrap();
+        let r = evaluate_with(&guest, SPIN, Some(100)).await;
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert!(
+            r.duration_ms >= 100,
+            "a 100 ms run stopped at {} ms",
+            r.duration_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn a_one_ms_timeout_times_out() {
+        // Regression: the smallest timeout stops promptly.
+        let guest = WasmExecutor::new().unwrap();
+        let r = evaluate_with(&guest, SPIN, Some(1)).await;
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert!(
+            r.duration_ms < 1_000,
+            "a 1 ms run took {} ms",
+            r.duration_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_that_holds_the_thread_does_not_stretch_the_timeout() {
+        // Regression: a neighbour holding the thread for 40 ms at a time lets several
+        // epochs pass per callback; the wall-clock deadline still stops the run.
+        let guest = WasmExecutor::new().unwrap();
+        let neighbour = tokio::spawn(async {
+            loop {
+                std::thread::sleep(Duration::from_millis(40));
+                tokio::task::yield_now().await;
+            }
+        });
+        let r = evaluate_with(&guest, SPIN, Some(200)).await;
+        neighbour.abort();
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert!(
+            r.duration_ms < 500,
+            "a 200 ms run took {} ms",
+            r.duration_ms
+        );
     }
 
     fn quote_of(stdout: &str) -> String {
