@@ -117,7 +117,11 @@ proven through the real sandbox against live TypeDB.
   For L1-L4, `believed-as-of(t, t)` after the upgrade returns what the legacy `believed-at(t)`
   returned before it, including the early-ended and ended-before-start cases. No legacy
   belief maps to an empty or inverted currently believed row. **L5 is no longer returned:** the legacy read returned it for every
-  `t >= vf`, and nothing records when it ended. **L4 under the new `asOf`:** `believed-at(t)`
+  `t >= vf`, and nothing records when it ended. **An L4 whose `valid-to` is absent or
+  after `ca` ends at `ca`:** the legacy read never read `retraction` and returned such a
+  belief until its `valid-to`; every release's retract closed `valid-to` at `ca`, so only a
+  raw write leaves one, and the legacy seed pins both forms (`legacy/l4-unclosed`,
+  `legacy/l4-closed-late`). **L4 under the new `asOf`:** `believed-at(t)`
   no longer returns a retracted belief for times before its retraction, where the legacy
   read did; `believed-as-of(t, t)` still does.
   The upgrade is idempotent (`the_bitemporal_upgrade_is_idempotent`).

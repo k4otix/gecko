@@ -12,7 +12,7 @@ use gecko_extension_api::{
 };
 
 use super::beliefs::{
-    BeliefOps, committed_at, draft_valid_from, name_missing_evidence, name_missing_provenance,
+    BeliefOps, draft_valid_from, name_missing_evidence, name_missing_provenance,
     validate_confidence, validate_window,
 };
 use super::{MemWriter, Result, mint};
@@ -114,7 +114,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
         self.writer
-            .index_new_belief(&id, &draft, vf, committed_at(stamp))
+            .index_new_belief(&id, &draft, vf, self.writer.committed_at(stamp))
             .await;
         Ok(id)
     }

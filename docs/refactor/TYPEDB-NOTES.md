@@ -126,3 +126,14 @@ owed-work ledger on 2026-11-24.
   (0.9×); `select-for-context` took 1.02 s against 1.05 s (1.0×). A predicate called with `$b`
   already bound is cheap; called as the scan's only filter it is not, so `believed-at` and
   `believed-as-of` inline their windows. Observed on 3.15.0.
+- **`knowledge-diff` costs about 7× `believed-at`; inlining its windows saves up to half.**
+  Over 10,000 beliefs under the shipped schema (one current row each, one or two rows closed
+  in system time for two thirds), best of three, release build, 2026-11-30: `believed-at`
+  115 ms, `believed-as-of` 157 ms at now and 75 ms at a past system time, and `knowledge-diff`
+  0.81-0.91 s whether it returns 6,666 drops, 6,800 additions or nothing. With `held-as-of`
+  and `holds-at` inlined into both branches it returns the same rows in 0.43 s (drops), 0.62 s
+  (additions) and 0.77 s (nothing): each branch scans the rows its positive window matches, so
+  a diff with few matching rows gains most, and an empty diff, where both branches match every
+  belief, gains 5-15%. Variables must not repeat across the branches of an `or` when one
+  branch binds them only inside a `not` (`[REP44]`). Observed on 3.15.0
+  (`shipped_two_axis_reads_over_10k_beliefs`).

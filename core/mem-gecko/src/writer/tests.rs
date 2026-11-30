@@ -2267,8 +2267,14 @@ async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() 
         beliefs: Mutex::new(vec![]),
     });
     let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()));
     let eff = stamp + chrono::Duration::days(10);
+    // Reconcile reads the clock: first a day before eff, then a day after.
+    let clock = gecko_extension_api::StepClock::new(vec![
+        eff - chrono::Duration::days(1),
+        eff + chrono::Duration::days(1),
+    ]);
+    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()))
+        .with_clock(Arc::new(clock));
     let new = w
         .supersede(
             &ctx(),
@@ -2293,8 +2299,12 @@ async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() 
         "the successor is indexed when written: {held:?}"
     );
 
-    // After eff, the graph's old row has ended; the next reconcile drops the vector.
-    *graph.beliefs.lock().unwrap() = vec![(new.id.0.clone(), None)];
+    // The old row now ends at eff. Before eff a reconcile keeps both vectors; after
+    // it, the next reconcile drops the old one.
+    *graph.beliefs.lock().unwrap() =
+        vec![("mem/bel/OLD".into(), Some(eff)), (new.id.0.clone(), None)];
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.removed), (0, 0));
     let report = w.reconcile_index().await.unwrap();
     assert_eq!((report.added, report.removed), (0, 1));
     assert_eq!(
@@ -2402,15 +2412,16 @@ async fn a_world_change_at_the_only_rows_start_is_a_correction_that_drops_the_ol
 
 #[tokio::test]
 async fn reconcile_drops_a_belief_whose_window_ended() {
-    let ended = utc("2026-01-01T00:00:00Z");
+    let now = utc("2026-06-01T00:00:00Z");
     let graph = Arc::new(WindowedGraph {
-        stamp: chrono::Utc::now(),
+        stamp: now,
         rows: vec![],
         beliefs: Mutex::new(vec![
-            ("mem/bel/ended".into(), Some(ended)),
+            ("mem/bel/ended".into(), Some(utc("2026-01-01T00:00:00Z"))),
+            ("mem/bel/ends-now".into(), Some(now)),
             (
                 "mem/bel/ends-later".into(),
-                Some(utc("2999-01-01T00:00:00Z")),
+                Some(utc("2026-06-02T00:00:00Z")),
             ),
             ("mem/bel/open".into(), None),
         ]),
@@ -2418,11 +2429,18 @@ async fn reconcile_drops_a_belief_whose_window_ended() {
     let idx = Arc::new(ScriptedIndex::new(
         "test-embedder",
         false,
-        &["mem/bel/ended", "mem/bel/ends-later", "mem/bel/open"],
+        &[
+            "mem/bel/ended",
+            "mem/bel/ends-now",
+            "mem/bel/ends-later",
+            "mem/bel/open",
+        ],
     ));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()))
+        .with_clock(Arc::new(gecko_extension_api::FixedClock(now)));
     let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.removed), (0, 1));
+    // A window [vf, vt) has ended at `now` when vt <= now.
+    assert_eq!((report.added, report.removed), (0, 2));
     assert_eq!(
         idx.ids().unwrap(),
         ["mem/bel/ends-later", "mem/bel/open"]

@@ -4,7 +4,7 @@
 //! `#[path = "…/legacy_beliefs.rs"] mod legacy_beliefs;` beside
 //! `#[path = "…/provenance.rs"] mod provenance;`.
 //!
-//! The classes, all valid from Jan 1:
+//! The classes, valid from Jan 1 unless a date is given:
 //! - L1 `legacy/l1`, asserted and open, and `legacy/contested`, raw-written
 //!   `"contested"`, which maps as asserted;
 //! - L2 `legacy/l2`, asserted and closed on Mar 1;
@@ -13,11 +13,17 @@
 //! - L3 `legacy/l3-ended-early`, `valid-to` Feb 1 and superseded on Mar 1, and L4
 //!   `legacy/l4-ended-early`, `valid-to` Feb 1 and retracted on Mar 1, which held only
 //!   until their `valid-to`;
-//! - L3 `legacy/l3-at-start`, valid from Feb 1 and superseded on Feb 1, and
-//!   `legacy/l3-before-start`, valid from Mar 1 and superseded on Feb 1, which ended at
-//!   or before they started (the latter is valid from Mar 1, so its window is the
-//!   exception to "valid from Jan 1");
+//! - L3 `legacy/l3-at-start` and L4 `legacy/l4-at-start`, valid from Feb 1 and
+//!   ended on Feb 1, and `legacy/l3-before-start` and `legacy/l4-before-start`, valid
+//!   from Mar 1 and ended on Feb 1, which ended at or before they started;
+//! - L3 `legacy/l3-empty-window` and L4 `legacy/l4-empty-window`, valid from Feb 1
+//!   with `valid-to` Feb 1 and ended on Mar 1, whose window was empty before the
+//!   edge;
 //! - L4 `legacy/l4`, retracted on Apr 1;
+//! - L4 `legacy/l4-unclosed`, retracted on Mar 1 with no `valid-to`, and
+//!   `legacy/l4-closed-late`, retracted on Mar 1 with `valid-to` Apr 1: no release's
+//!   retract left either (it closed `valid-to` at the retraction), and the legacy
+//!   read, which never read `retraction`, returned both after Mar 1;
 //! - L5 `legacy/l5`, labelled superseded with no ending edge;
 //! - `legacy/both`, retracted on Feb 1 and superseded on Mar 1, which the earlier
 //!   retraction classes as L4;
@@ -86,6 +92,24 @@ const SEED: &str = r#"insert
   $l3b isa belief, has concept-id "legacy/l3-before-start", has belief-state "superseded",
       has valid-from 2026-03-01T00:00:00, has valid-to 2026-02-01T00:00:00;
   supersession (superseded: $l3b, superseding: $l1), has created-at 2026-02-01T00:00:00;
+  $l4s isa belief, has concept-id "legacy/l4-at-start", has belief-state "retracted",
+      has valid-from 2026-02-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  retraction (retracted: $l4s, retractor: $ag, run: $run), has created-at 2026-02-01T00:00:00;
+  $l4b isa belief, has concept-id "legacy/l4-before-start", has belief-state "retracted",
+      has valid-from 2026-03-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  retraction (retracted: $l4b, retractor: $ag, run: $run), has created-at 2026-02-01T00:00:00;
+  $l3w isa belief, has concept-id "legacy/l3-empty-window", has belief-state "superseded",
+      has valid-from 2026-02-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  supersession (superseded: $l3w, superseding: $l1), has created-at 2026-03-01T00:00:00;
+  $l4w isa belief, has concept-id "legacy/l4-empty-window", has belief-state "retracted",
+      has valid-from 2026-02-01T00:00:00, has valid-to 2026-02-01T00:00:00;
+  retraction (retracted: $l4w, retractor: $ag, run: $run), has created-at 2026-03-01T00:00:00;
+  $l4u isa belief, has concept-id "legacy/l4-unclosed", has belief-state "retracted",
+      has valid-from 2026-01-01T00:00:00;
+  retraction (retracted: $l4u, retractor: $ag, run: $run), has created-at 2026-03-01T00:00:00;
+  $l4l isa belief, has concept-id "legacy/l4-closed-late", has belief-state "retracted",
+      has valid-from 2026-01-01T00:00:00, has valid-to 2026-04-01T00:00:00;
+  retraction (retracted: $l4l, retractor: $ag, run: $run), has created-at 2026-03-01T00:00:00;
   $an isa anomaly, has concept-id "legacy/anomaly";
   contradiction (hub: $an, claim: $l1, claim: $con);"#;
 
@@ -257,6 +281,30 @@ fn mapped_rows() -> BTreeMap<String, Vec<Row>> {
             "legacy/l3-before-start".into(),
             vec![row(mar1, None, mar1, Some(mar1))],
         ),
+        (
+            "legacy/l4-at-start".into(),
+            vec![row(feb1, None, feb1, Some(feb1))],
+        ),
+        (
+            "legacy/l4-before-start".into(),
+            vec![row(mar1, None, mar1, Some(mar1))],
+        ),
+        (
+            "legacy/l3-empty-window".into(),
+            vec![row(feb1, None, feb1, Some(feb1))],
+        ),
+        (
+            "legacy/l4-empty-window".into(),
+            vec![row(feb1, None, feb1, Some(feb1))],
+        ),
+        (
+            "legacy/l4-unclosed".into(),
+            vec![row(jan1, None, jan1, Some(mar1))],
+        ),
+        (
+            "legacy/l4-closed-late".into(),
+            vec![row(jan1, None, jan1, Some(mar1))],
+        ),
         ("legacy/l4".into(), vec![row(jan1, None, jan1, Some(apr1))]),
         ("legacy/l5".into(), vec![row(jan1, None, jan1, Some(jan1))]),
         (
@@ -275,10 +323,16 @@ fn belief_statement(export: &str) -> &str {
     &export[start..=end]
 }
 
+/// The retracted beliefs whose `valid-to` was absent or after their retraction, and
+/// the retraction time, from which the upgraded read no longer returns them.
+const UNCLOSED_RETRACTIONS: [&str; 2] = ["legacy/l4-unclosed", "legacy/l4-closed-late"];
+const UNCLOSED_RETRACTED_AT: &str = "2026-03-01T00:00:00";
+
 /// Checks the upgraded database against the legacy beliefs it held: each has the
 /// rows of design §7.2; `believed-as-of(t, t)` returns what `legacy` (the legacy
-/// `believed-at`) returned at each time, except L5, which nothing returns now;
-/// `belief` owns no window; the legacy contradiction has no `created-at`.
+/// `believed-at`) returned at each time, except L5, which nothing returns now, and
+/// a retraction that left `valid-to` absent or later, which ends the belief at the
+/// retraction; `belief` owns no window; the legacy contradiction has no `created-at`.
 pub async fn check_upgraded(router: &mut TypeDbRouter, legacy: &Answers) {
     assert_eq!(rows(router).await, mapped_rows(), "the rows of design §7.2");
 
@@ -291,9 +345,23 @@ pub async fn check_upgraded(router: &mut TypeDbRouter, legacy: &Answers) {
         legacy.values().any(|ids| ids.contains("legacy/l5")),
         "the legacy read returned L5: {legacy:?}"
     );
+    for id in UNCLOSED_RETRACTIONS {
+        assert!(
+            legacy[UNCLOSED_RETRACTED_AT].contains(id),
+            "the legacy read returned {id} at its retraction: {legacy:?}"
+        );
+    }
+    for (t, ids) in &mut expected {
+        if *t >= UNCLOSED_RETRACTED_AT {
+            for id in UNCLOSED_RETRACTIONS {
+                ids.remove(id);
+            }
+        }
+    }
     assert_eq!(
         known_then, expected,
-        "as known then, every class but L5 reads as the legacy believed-at did"
+        "as known then, every class but L5 and an unclosed retraction reads as the \
+         legacy believed-at did"
     );
 
     let export = router.database_schema().await.expect("schema");

@@ -34,6 +34,7 @@ pub use index::{IndexDrift, IndexReconciliation};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,
+    SystemClock, WriteClock,
 };
 use serde_json::Value;
 
@@ -67,6 +68,9 @@ pub struct MemWriter {
     checked_relations: Mutex<HashSet<String>>,
     /// Raised when an index update this writer attempted failed.
     index_drift: Arc<IndexDrift>,
+    /// What "now" reads for index reconciliation and for a batch the store returned
+    /// no stamp for; recorded times in the graph come from the store's stamper.
+    clock: Arc<dyn WriteClock>,
 }
 
 impl MemWriter {
@@ -84,7 +88,15 @@ impl MemWriter {
             belief_edges: BeliefEdgeRegistry::default(),
             checked_relations: Mutex::new(HashSet::new()),
             index_drift: Arc::new(IndexDrift::default()),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// This writer with `clock` as its "now" for index reconciliation and for a batch
+    /// the store returned no stamp for, for tests.
+    pub fn with_clock(mut self, clock: Arc<dyn WriteClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Shares `drift` with this writer, which raises it whenever an index update

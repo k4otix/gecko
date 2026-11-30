@@ -3,7 +3,7 @@
 //! These prove the mem-gecko substrate schema at the SCHEMA level by
 //! driving raw parameterized TQL against a live server (`localhost:1729`,
 //! admin/password) — they do NOT exercise the Rust `EpistemicWriter` (see
-//! `writer_reader_integration.rs` for those tests).
+//! the `writer_reader_integration/` test modules for those tests).
 //!
 //! Each test provisions its own throwaway database (unique name), applies the core
 //! schema then the mem substrate schema (types + functions, one `define`), inserts a

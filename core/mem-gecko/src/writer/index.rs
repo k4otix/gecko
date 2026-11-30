@@ -63,6 +63,19 @@ type Embeddable = (ConceptId, String, FilterMeta);
 type Embedded = (ConceptId, Vec<f32>, FilterMeta);
 
 impl MemWriter {
+    /// The instant a stamped batch was committed at: the stamp the store used. A
+    /// store that returns no stamp for it stamps nothing, so this warns and falls
+    /// back to the writer's clock, which only the best-effort index hooks read.
+    pub(super) fn committed_at(&self, stamp: Option<DateTime>) -> DateTime {
+        stamp.unwrap_or_else(|| {
+            tracing::warn!(
+                "the graph store returned no write stamp for a stamped batch; \
+                 the index hooks use the writer's clock"
+            );
+            self.clock.now()
+        })
+    }
+
     /// Enumerates the graph's current-state embeddables — beliefs with a currently
     /// believed interval that has not ended now, and episodes other than
     /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
@@ -71,9 +84,10 @@ impl MemWriter {
     /// (invariant 8).
     pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
         let mut out = Vec::new();
-        let (q, v, r) = tql::enumerate_beliefs_read(chrono::Utc::now());
+        let now = self.clock.now();
+        let (q, v, r) = tql::enumerate_beliefs_read(now);
         for d in self.graph.read(&q, &v, &r).await? {
-            if let Some(e) = row_to_embeddable(&d, Visibility::Private) {
+            if let Some(e) = row_to_embeddable(&d, Visibility::Private, now) {
                 out.push(e);
             }
         }
@@ -84,7 +98,7 @@ impl MemWriter {
         {
             // Episodes have no visibility of their own; `observe` indexes them as
             // private, so enumerate them the same way.
-            if let Some(e) = row_to_embeddable(&d, Visibility::Private) {
+            if let Some(e) = row_to_embeddable(&d, Visibility::Private, now) {
                 out.push(e);
             }
         }
@@ -402,11 +416,13 @@ fn remove_one(idx: &dyn SemanticIndex, drift: &IndexDrift, id: ConceptId) {
 
 /// Parses an enumerate row into `(ConceptId, text, FilterMeta)`. The
 /// `belief-state` is treated as asserted (the enumerate queries return only what the
-/// index holds), and `visibility` falls back to `default_vis` when absent (e.g.
-/// episodes). Returns `None` when the mandatory id/text are missing.
+/// index holds), `visibility` falls back to `default_vis` when absent (e.g.
+/// episodes), and `valid_from` to `now`. Returns `None` when the mandatory id/text
+/// are missing.
 fn row_to_embeddable(
     d: &Value,
     default_vis: Visibility,
+    now: DateTime,
 ) -> Option<(ConceptId, String, FilterMeta)> {
     let id = str_field(d, "id");
     if id.is_empty() {
@@ -422,7 +438,7 @@ fn row_to_embeddable(
         owner: ActorId::new(str_field(d, "owner")),
         visibility,
         belief_state: BeliefState::Asserted,
-        valid_from: dt_field(d, "vf").unwrap_or_else(chrono::Utc::now),
+        valid_from: dt_field(d, "vf").unwrap_or(now),
     };
     Some((ConceptId(id), text, meta))
 }
