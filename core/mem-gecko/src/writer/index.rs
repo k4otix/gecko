@@ -126,7 +126,12 @@ impl MemWriter {
         let mut report = IndexReconciliation::default();
         let Some((held, empty, len)) = read_index("held-id read", idx, move |index| {
             let held = if model_matches { index.ids() } else { None };
-            (held, index.is_empty(), index.len())
+            // Emptiness and length matter only on the rebuild path.
+            let (empty, len) = match held {
+                Some(_) => (false, 0),
+                None => (index.is_empty(), index.len()),
+            };
+            (held, empty, len)
         })
         .await
         else {

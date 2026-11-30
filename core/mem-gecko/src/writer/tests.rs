@@ -1855,6 +1855,7 @@ struct SlowReadIndex {
     ids: Option<HashSet<ConceptId>>,
     panic: bool,
     changes: AtomicUsize,
+    len_reads: AtomicUsize,
 }
 impl SlowReadIndex {
     fn read(&self) {
@@ -1892,12 +1893,25 @@ impl SemanticIndex for SlowReadIndex {
         self.model
     }
     fn len(&self) -> usize {
+        self.len_reads.fetch_add(1, Ordering::SeqCst);
         self.read();
         0
     }
     fn reset(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+#[tokio::test]
+async fn an_index_that_tracks_its_ids_is_not_asked_its_length() {
+    let idx = Arc::new(SlowReadIndex {
+        model: "test-embedder",
+        ids: Some(HashSet::new()),
+        ..Default::default()
+    });
+    let (w, _) = writer_over(OkEmbedder, idx.clone());
+    w.reconcile_index().await.unwrap();
+    assert_eq!(idx.len_reads.load(Ordering::SeqCst), 0);
 }
 
 async fn reconcile_beside_a_probe(idx: SlowReadIndex) -> usize {
