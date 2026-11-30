@@ -222,6 +222,47 @@ async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
 }
 
 /// One `bundle` row whose `synced-at` is the write stamp.
+/// A sensor check and an index reconciliation over a store whose server went away
+/// both fail as unreachable.
+#[cfg(feature = "cyber")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
+    use cyber_gecko::sensors::{self, SensorError};
+    use gecko_extension_api::{Embedder, SemanticIndex};
+    use gecko_semantic_index::{HnswIndex, StubEmbedder};
+
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_cut_checks");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let store = Arc::new(RouterGraphStore::from_handle(
+        router.graph_handle().await.expect("handle"),
+    ));
+    relay.cut().await;
+
+    let graph: Arc<dyn GraphReader> = store.clone();
+    let err = sensors::check_attack(&graph)
+        .await
+        .expect_err("the server is gone");
+    assert!(
+        matches!(err, SensorError::GraphRead(EpistemicError::Unreachable(_))),
+        "{err:?}"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(8));
+    let index: Arc<dyn SemanticIndex> =
+        Arc::new(HnswIndex::open(dir.path().join("index"), embedder.model_id(), 8).expect("index"));
+    let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index));
+    let err = writer
+        .reconcile_index()
+        .await
+        .expect_err("the server is gone");
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+}
+
 fn stamped_bundle(name: &str) -> GraphWrite {
     GraphWrite::single(
         "given $n: string, $t: datetime; insert $b isa bundle, has bundle-name == $n, has synced-at == $t;",

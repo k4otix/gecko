@@ -494,9 +494,15 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        let ext_cb = build_host_bridge(&run_ctx, &self.inner, store, &self.name, extensions)
-            .await
-            .map_err(|e| self.inner.with_mode(e))?;
+        let ext_cb = build_host_bridge(
+            &run_ctx,
+            &self.inner,
+            Arc::clone(&store),
+            &self.name,
+            extensions,
+        )
+        .await
+        .map_err(|e| self.inner.with_mode(e))?;
 
         // The pipeline owns the state-handle lifecycle (RAII) and the execution
         // record; the sandbox pool and state registry are the runtime's, shared by
@@ -507,9 +513,9 @@ impl Database {
             scopes: &playbook.scopes,
             timeout_ms: playbook.timeout_ms,
             args,
-            stop: None,
+            stop: Some(store.stop_flag()),
         };
-        let result = pipeline::execute_playbook(
+        let executed = pipeline::execute_playbook(
             &run,
             &mut db,
             &self.inner.resources.state,
@@ -517,8 +523,14 @@ impl Database {
             &HostImports::default(),
             Some(ext_cb),
         )
-        .await
-        .map_err(|e| match e {
+        .await;
+        // A run whose graph store lost the server is that failure, whatever the
+        // script made of it.
+        let run_id = run_ctx.run_id.to_string();
+        if let Some(lost) = self.inner.lost_server(&store, concept_id, &run_id) {
+            return Err(lost);
+        }
+        let result = executed.map_err(|e| match e {
             PipelineError::Db(e) => self
                 .inner
                 .db_error(e, Some("Pipeline execution failed: Database error")),

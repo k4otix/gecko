@@ -623,7 +623,10 @@ mod tests {
             .await
             .err()
             .expect("the reconciliation reads the unreachable graph");
-            assert!(matches!(err, RuntimeError::Storage { .. }), "{err}");
+            assert!(
+                matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+                "{err}"
+            );
         }
         assert_eq!(inner.resources.index_opens.load(Ordering::SeqCst), 1);
         let first = inner.resources.cached_index("d").expect("cached");
