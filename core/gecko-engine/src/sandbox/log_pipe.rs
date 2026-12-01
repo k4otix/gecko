@@ -81,10 +81,11 @@ fn complete_utf8_len(buf: &[u8]) -> usize {
         if byte & 0b1100_0000 == 0b1000_0000 {
             continue; // a continuation byte: keep looking for its lead
         }
+        // RFC 3629 lead bytes; any other byte (an invalid lead) decodes lossily.
         let needed = match byte {
-            b if b & 0b1110_0000 == 0b1100_0000 => 2,
-            b if b & 0b1111_0000 == 0b1110_0000 => 3,
-            b if b & 0b1111_1000 == 0b1111_0000 => 4,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
             _ => 1,
         };
         return if needed > back { len - back } else { len };
@@ -230,6 +231,17 @@ mod tests {
     #[test]
     fn a_stray_continuation_byte_at_the_cut_decodes_lossily() {
         assert_eq!(written(2, &[b"a\x80b"]), (lines(&["a\u{FFFD}"]), true));
+    }
+
+    #[test]
+    fn an_invalid_lead_byte_at_the_cut_decodes_lossily() {
+        for lead in [0xC0u8, 0xC1, 0xF5, 0xF7] {
+            assert_eq!(
+                written(2, &[&[b'a', lead, 0x80]]),
+                (lines(&["a\u{FFFD}"]), true),
+                "lead {lead:#x}"
+            );
+        }
     }
 
     #[test]

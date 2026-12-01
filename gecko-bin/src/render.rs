@@ -39,11 +39,11 @@ fn clear_model_progress() {
     }
 }
 
-/// Text an untrusted playbook wrote, made safe to print: every control character but
-/// tab and newline is shown escaped (`\u{1b}`, `\r`), so the text cannot move the
-/// cursor, restyle or retitle the terminal, or overwrite a line already printed.
+/// Text an untrusted playbook wrote, made safe to print on one line: every control
+/// character but tab is shown escaped (`\u{1b}`, `\r`, `\n`), so the text cannot move
+/// the cursor, restyle or retitle the terminal, or forge or overwrite another line.
 fn terminal_safe(text: &str) -> Cow<'_, str> {
-    let unsafe_char = |c: char| c.is_control() && c != '\t' && c != '\n';
+    let unsafe_char = |c: char| c.is_control() && c != '\t';
     if !text.chars().any(unsafe_char) {
         return Cow::Borrowed(text);
     }
@@ -67,7 +67,7 @@ fn write_log_line(out: &mut impl std::io::Write, line: &str) {
 /// The line that ends a run's logs when some were dropped at either limit.
 fn logs_truncated_notice(limit_bytes: usize, limit_lines: usize) -> String {
     const MIB: usize = 1024 * 1024;
-    let bytes = if limit_bytes.is_multiple_of(MIB) {
+    let bytes = if limit_bytes > 0 && limit_bytes.is_multiple_of(MIB) {
         format!("{} MiB", limit_bytes / MIB)
     } else {
         format!("{limit_bytes} bytes")
@@ -329,17 +329,25 @@ pub fn query_item(item: &QueryStreamItem) {
 }
 
 pub fn run(outcome: &RunOutcome) {
+    for line in run_summary(outcome) {
+        println!("{line}");
+    }
+}
+
+/// The lines that report a run. The playbook's output and error are untrusted, so
+/// both are made terminal-safe.
+fn run_summary(outcome: &RunOutcome) -> Vec<String> {
     let execution = &outcome.execution;
     match execution.failure() {
-        None => {
-            println!("Execution successful!");
-            println!("Output: {}", execution.output);
-            println!("Duration: {} ms", execution.duration_ms);
-        }
-        Some(failure) => {
-            println!("Execution failed!");
-            println!("Error: {}", terminal_safe(&failure.message));
-        }
+        None => vec![
+            "Execution successful!".to_string(),
+            format!("Output: {}", terminal_safe(&execution.output.to_string())),
+            format!("Duration: {} ms", execution.duration_ms),
+        ],
+        Some(failure) => vec![
+            "Execution failed!".to_string(),
+            format!("Error: {}", terminal_safe(&failure.message)),
+        ],
     }
 }
 
@@ -399,6 +407,49 @@ mod tests {
             logs_truncated_notice(1000, 5),
             "… (logs truncated: a run keeps at most 1000 bytes and 5 lines)"
         );
+        assert_eq!(
+            logs_truncated_notice(0, 5),
+            "… (logs truncated: a run keeps at most 0 bytes and 5 lines)"
+        );
+    }
+
+    fn outcome(execution: gecko_runtime::ExecutionOutcome) -> RunOutcome {
+        RunOutcome {
+            database: "d".into(),
+            run_id: "r".into(),
+            actor: "system".into(),
+            concept_id: "playbooks/p".into(),
+            extensions: vec![],
+            execution,
+        }
+    }
+
+    #[test]
+    fn a_run_summary_escapes_the_guests_output_and_error() {
+        let ok = outcome(gecko_runtime::ExecutionOutcome::succeeded(
+            json!({"s": "a\u{9b}31m\u{7f}"}),
+            3,
+        ));
+        assert_eq!(
+            run_summary(&ok),
+            [
+                "Execution successful!",
+                r#"Output: {"s":"a\u{9b}31m\u{7f}"}"#,
+                "Duration: 3 ms",
+            ]
+        );
+        let forged = outcome(gecko_runtime::ExecutionOutcome::failed(
+            gecko_runtime::ExecutionFailure {
+                kind: gecko_runtime::FailureKind::Script,
+                message: "x\nExecution successful!".into(),
+            },
+            Json::Null,
+            1,
+        ));
+        assert_eq!(
+            run_summary(&forged),
+            ["Execution failed!", "Error: x\\nExecution successful!"]
+        );
     }
 
     /// A writer whose every write fails, as a closed stderr does.
@@ -427,7 +478,7 @@ mod tests {
             terminal_safe("a\u{1b}[31mb\tc\u{9b}d\re\u{7f}"),
             "a\\u{1b}[31mb\tc\\u{9b}d\\re\\u{7f}"
         );
-        assert_eq!(terminal_safe("one\ntwo"), "one\ntwo");
+        assert_eq!(terminal_safe("one\ntwo"), "one\\ntwo");
         assert_eq!(terminal_safe("plain ✓ text"), "plain ✓ text");
     }
 

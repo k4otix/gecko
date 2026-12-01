@@ -111,8 +111,8 @@ must not.
 ### The CLI
 
 `CliObserver` prints each `PlaybookLog` to stderr. Every control character except tab
-and newline is shown escaped, because the playbook is untrusted and must not drive the
-terminal. It prints `PlaybookLogsTruncated` to stderr as
+is shown escaped, because the playbook is untrusted and must not drive the terminal or
+forge a line. The run summary's `Output:` and `Error:` lines are escaped the same way. It prints `PlaybookLogsTruncated` to stderr as
 `… (logs truncated: a run keeps at most 1 MiB and 10000 lines)`. A write to a closed stderr
 drops the line and never panics. Under `--json` the observer is `NoopObserver`, and the
 lines are only in the JSON, unescaped.

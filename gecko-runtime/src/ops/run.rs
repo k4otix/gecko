@@ -252,8 +252,12 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
 }
 
 /// Sends a run's logs to `observer`: one [`RuntimeEvent::PlaybookLog`] per line, in
-/// order, then [`RuntimeEvent::PlaybookLogsTruncated`] if they were cut.
+/// order, then [`RuntimeEvent::PlaybookLogsTruncated`] if they were cut. Nothing is
+/// sent to an observer that wants no events.
 fn emit_logs(observer: &dyn Observer, execution: &ExecutionOutcome) {
+    if !observer.wants_events() {
+        return;
+    }
     for line in &execution.logs {
         observer.event(RuntimeEvent::PlaybookLog { line: line.clone() });
     }
@@ -893,6 +897,21 @@ mod tests {
             "{:?}",
             recording.events()
         );
+
+        /// Records every event, but says it wants none.
+        #[derive(Default)]
+        struct Uninterested(RecordingObserver);
+        impl Observer for Uninterested {
+            fn event(&self, event: RuntimeEvent) {
+                self.0.event(event);
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+        }
+        let uninterested = Uninterested::default();
+        emit_logs(&uninterested, &failed);
+        assert!(uninterested.0.events().is_empty());
 
         let quiet = RecordingObserver::default();
         emit_logs(&quiet, &ExecutionOutcome::succeeded(json!(1), 1));

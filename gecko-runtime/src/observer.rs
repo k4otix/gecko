@@ -106,6 +106,13 @@ pub enum RuntimeEvent {
 pub trait Observer: Send + Sync {
     /// Receives one event.
     fn event(&self, event: RuntimeEvent);
+
+    /// Whether this observer uses events at all. An operation may skip building
+    /// events, such as one per playbook log line, for an observer that returns
+    /// `false`.
+    fn wants_events(&self) -> bool {
+        true
+    }
 }
 
 /// An [`Observer`] that discards every event.
@@ -114,6 +121,10 @@ pub struct NoopObserver;
 
 impl Observer for NoopObserver {
     fn event(&self, _event: RuntimeEvent) {}
+
+    fn wants_events(&self) -> bool {
+        false
+    }
 }
 
 /// An [`Observer`] that keeps every event it receives, in order.
