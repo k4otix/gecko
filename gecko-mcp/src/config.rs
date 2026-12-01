@@ -58,15 +58,63 @@ impl McpConfig {
     }
 }
 
-/// The validated settings the tools run under.
+/// The validated settings the tools run under, built only by [`ToolPolicy::new`] or
+/// [`validate_startup`].
 #[derive(Debug, Clone)]
 pub struct ToolPolicy {
+    allow_query: bool,
+    sync_roots: Vec<PathBuf>,
+    max_concurrent_runs: NonZeroUsize,
+}
+
+impl ToolPolicy {
+    /// A policy whose `sync_roots` must each be an absolute path to an existing
+    /// directory; they are kept canonicalized. Reads the filesystem, so async code
+    /// calls it off the async workers.
+    pub fn new(
+        allow_query: bool,
+        sync_roots: Vec<PathBuf>,
+        max_concurrent_runs: NonZeroUsize,
+    ) -> Result<ToolPolicy, RuntimeError> {
+        let mut canonical_roots = Vec::with_capacity(sync_roots.len());
+        for root in &sync_roots {
+            absolute_required("mcp.sync_roots", root)?;
+            let canonical = std::fs::canonicalize(root).map_err(|e| {
+                RuntimeError::config(
+                    Some("mcp.sync_roots"),
+                    &format!("sync root `{}` is unusable", root.display()),
+                    e,
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(RuntimeError::config_message(
+                    Some("mcp.sync_roots"),
+                    format!("sync root `{}` is not a directory", root.display()),
+                ));
+            }
+            canonical_roots.push(canonical);
+        }
+        Ok(ToolPolicy {
+            allow_query,
+            sync_roots: canonical_roots,
+            max_concurrent_runs,
+        })
+    }
+
     /// Whether the `query` tool is offered.
-    pub allow_query: bool,
-    /// The canonical directories `sync` may read from.
-    pub sync_roots: Vec<PathBuf>,
+    pub fn allow_query(&self) -> bool {
+        self.allow_query
+    }
+
+    /// The canonical directories `sync` may read from; empty disables `sync`.
+    pub fn sync_roots(&self) -> &[PathBuf] {
+        &self.sync_roots
+    }
+
     /// How many `run` calls may execute at once.
-    pub max_concurrent_runs: NonZeroUsize,
+    pub fn max_concurrent_runs(&self) -> NonZeroUsize {
+        self.max_concurrent_runs
+    }
 }
 
 fn absolute_required(field: &str, path: &Path) -> Result<(), RuntimeError> {
@@ -93,28 +141,11 @@ pub fn validate_startup(
     for source in path_sources(cfg, env)? {
         absolute_required(source.source, &source.path)?;
     }
-    let mut sync_roots = Vec::with_capacity(mcp.sync_roots.len());
-    for root in &mcp.sync_roots {
-        absolute_required("mcp.sync_roots", root)?;
-        let canonical = std::fs::canonicalize(root).map_err(|e| {
-            RuntimeError::config_message(
-                Some("mcp.sync_roots"),
-                format!("sync root `{}` is unusable: {e}", root.display()),
-            )
-        })?;
-        if !canonical.is_dir() {
-            return Err(RuntimeError::config_message(
-                Some("mcp.sync_roots"),
-                format!("sync root `{}` is not a directory", root.display()),
-            ));
-        }
-        sync_roots.push(canonical);
-    }
-    Ok(ToolPolicy {
-        allow_query: mcp.allow_query,
-        sync_roots,
-        max_concurrent_runs: mcp.max_concurrent_runs,
-    })
+    ToolPolicy::new(
+        mcp.allow_query,
+        mcp.sync_roots.clone(),
+        mcp.max_concurrent_runs,
+    )
 }
 
 /// Trims a database name and refuses an empty one or one with control characters.
@@ -240,6 +271,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_sync_root_keeps_its_io_error_as_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("nope");
+        let e = ToolPolicy::new(false, vec![missing], NonZeroUsize::MIN).unwrap_err();
+        let source = std::error::Error::source(&e).expect("a source");
+        assert!(
+            source.downcast_ref::<std::io::Error>().is_some(),
+            "{source:?}"
+        );
+    }
+
+    #[test]
+    fn a_policy_canonicalizes_its_roots_and_reports_its_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = tmp.path().join("r/../r");
+        std::fs::create_dir(tmp.path().join("r")).unwrap();
+        let runs = NonZeroUsize::new(2).unwrap();
+        let policy = ToolPolicy::new(true, vec![raw], runs).unwrap();
+        assert!(policy.allow_query());
+        assert_eq!(policy.max_concurrent_runs(), runs);
+        assert_eq!(
+            policy.sync_roots(),
+            [std::fs::canonicalize(tmp.path().join("r")).unwrap()]
+        );
+    }
+
+    #[test]
     fn a_file_as_sync_root_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("f");
@@ -268,7 +326,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            policy.sync_roots[0],
+            policy.sync_roots()[0],
             std::fs::canonicalize(&target).unwrap()
         );
     }

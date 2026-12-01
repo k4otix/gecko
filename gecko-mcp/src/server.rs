@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 
 use crate::config::ToolPolicy;
 use crate::result::{
-    CollectingObserver, NoteKind, err_result, ok_result, query_result, run_result,
+    CollectingObserver, NoteKind, err_result, ok_result, query_result, run_result, sync_result,
 };
 
 /// The most rows or documents one `query` call may ask for.
@@ -130,8 +130,11 @@ pub(crate) async fn check_bundle_path(
     }
 }
 
-/// Confirms, just before a sync reads it, that the `canonical` path [`check_bundle_path`]
-/// accepted is still a directory and not a symlink; a refusal carries the same message.
+/// Confirms, just before a sync reads it, that the last component of the `canonical`
+/// path [`check_bundle_path`] accepted is still a directory and not a symlink; a
+/// refusal carries the same message. It checks only that leaf: an intermediate
+/// component swapped for a symlink is not caught, and the leaf itself can still be
+/// swapped between this check and the parse `sync_okf` runs on the blocking pool.
 pub(crate) async fn recheck_bundle_dir(canonical: &Path) -> Result<(), RuntimeError> {
     match tokio::fs::symlink_metadata(canonical).await {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
@@ -139,8 +142,8 @@ pub(crate) async fn recheck_bundle_dir(canonical: &Path) -> Result<(), RuntimeEr
     }
 }
 
-/// An MCP server over one GECKO database. Every tool call reports to its own
-/// observer, and `run` calls share a pool of `max_concurrent_runs` permits.
+/// An MCP server over one GECKO database. Each `run` and `sync` call reports to its
+/// own observer, and `run` calls share a pool of `max_concurrent_runs` permits.
 ///
 /// `run` needs a multi-thread Tokio runtime: the runtime refuses a playbook run on
 /// any other flavour.
@@ -157,15 +160,15 @@ impl GeckoMcp {
     /// always, `query` when `allow_query`, `sync` when `sync_roots` is non-empty.
     pub fn new(db: Database, policy: ToolPolicy) -> GeckoMcp {
         let mut tool_router = Self::tool_router();
-        if !policy.allow_query {
+        if !policy.allow_query() {
             tool_router.remove_route("query");
         }
-        if policy.sync_roots.is_empty() {
+        if policy.sync_roots().is_empty() {
             tool_router.remove_route("sync");
         }
         GeckoMcp {
             db,
-            runs: Arc::new(Semaphore::new(policy.max_concurrent_runs.get())),
+            runs: Arc::new(Semaphore::new(policy.max_concurrent_runs().get())),
             policy: Arc::new(policy),
             tool_router,
         }
@@ -184,13 +187,13 @@ impl GeckoMcp {
              in the WebAssembly sandbox.",
             self.db.name()
         );
-        if self.policy.allow_query {
+        if self.policy.allow_query() {
             text.push_str(" `query` runs a TypeQL read query.");
         }
-        if !self.policy.sync_roots.is_empty() {
+        if !self.policy.sync_roots().is_empty() {
             let roots: Vec<String> = self
                 .policy
-                .sync_roots
+                .sync_roots()
                 .iter()
                 .map(|root| format!("`{}`", root.display()))
                 .collect();
@@ -221,9 +224,7 @@ impl GeckoMcp {
         if let Err(e) = parse_input::<StatusInput>(args) {
             return Ok(err_result(&e, vec![]));
         }
-        let obs = CollectingObserver::new();
-        let db = self.db.with_observer(obs.clone());
-        Ok(match db.status().await {
+        Ok(match self.db.status().await {
             Ok(outcome) => ok_result(&McpStatus::from(outcome)),
             Err(e) => err_result(&e, vec![]),
         })
@@ -250,15 +251,15 @@ impl GeckoMcp {
                 return Ok(err_result(&closed, vec![]));
             }
         };
-        let obs = CollectingObserver::new();
+        let obs = CollectingObserver::new(NoteKind::Run);
         let db = self.db.with_observer(obs.clone());
         Ok(
             match db
                 .run_playbook(&input.concept_id, input.args.as_ref())
                 .await
             {
-                Ok(outcome) => run_result(outcome, obs.notes(NoteKind::Run)),
-                Err(e) => err_result(&e, obs.notes(NoteKind::Run)),
+                Ok(outcome) => run_result(outcome, obs.notes()),
+                Err(e) => err_result(&e, obs.notes()),
             },
         )
     }
@@ -285,12 +286,10 @@ impl GeckoMcp {
             };
             return Ok(err_result(&over, vec![]));
         }
-        let obs = CollectingObserver::new();
-        let db = self.db.with_observer(obs.clone());
         let opts = QueryOpts {
             limit: Some(limit.get()),
         };
-        Ok(match db.query(&input.tql, opts).await {
+        Ok(match self.db.query(&input.tql, opts).await {
             Ok(outcome) => query_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
@@ -310,18 +309,19 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let canonical = match check_bundle_path(&self.policy.sync_roots, &input.bundle_path).await {
+        let canonical = match check_bundle_path(self.policy.sync_roots(), &input.bundle_path).await
+        {
             Ok(path) => path,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new();
+        let obs = CollectingObserver::new(NoteKind::Sync);
         let db = self.db.with_observer(obs.clone());
         if let Err(e) = recheck_bundle_dir(&canonical).await {
             return Ok(err_result(&e, vec![]));
         }
         Ok(match db.sync_okf(&canonical).await {
-            Ok(outcome) => ok_result(&outcome),
-            Err(e) => err_result(&e, obs.notes(NoteKind::Sync)),
+            Ok(outcome) => sync_result(outcome),
+            Err(e) => err_result(&e, obs.notes()),
         })
     }
 }

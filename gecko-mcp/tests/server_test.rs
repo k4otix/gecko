@@ -14,11 +14,16 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 
 fn policy() -> ToolPolicy {
-    ToolPolicy {
-        allow_query: false,
-        sync_roots: Vec::new(),
-        max_concurrent_runs: NonZeroUsize::new(4).unwrap(),
-    }
+    policy_with(false, Vec::new(), 4)
+}
+
+fn policy_with(allow_query: bool, sync_roots: Vec<PathBuf>, runs: usize) -> ToolPolicy {
+    ToolPolicy::new(allow_query, sync_roots, NonZeroUsize::new(runs).unwrap())
+        .expect("a valid policy")
+}
+
+fn query_policy() -> ToolPolicy {
+    policy_with(true, Vec::new(), 4)
 }
 
 fn server(policy: ToolPolicy) -> GeckoMcp {
@@ -101,21 +106,18 @@ async fn the_default_policy_lists_status_and_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn allow_query_lists_query() {
-    let client = serve(ToolPolicy {
-        allow_query: true,
-        ..policy()
-    })
-    .await;
+    let client = serve(query_policy()).await;
     assert_eq!(names(&client).await, set(&["status", "run", "query"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_roots_list_sync() {
     let dir = tempfile::tempdir().unwrap();
-    let client = serve(ToolPolicy {
-        sync_roots: vec![dir.path().canonicalize().unwrap()],
-        ..policy()
-    })
+    let client = serve(policy_with(
+        false,
+        vec![dir.path().canonicalize().unwrap()],
+        4,
+    ))
     .await;
     assert_eq!(names(&client).await, set(&["status", "run", "sync"]));
 }
@@ -154,11 +156,7 @@ async fn non_object_args_are_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_zero_limit_is_refused() {
-    let client = serve(ToolPolicy {
-        allow_query: true,
-        ..policy()
-    })
-    .await;
+    let client = serve(query_policy()).await;
     let result = call(
         &client,
         "query",
@@ -192,11 +190,7 @@ async fn the_listed_schema_is_the_typed_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_query_limit_schema_carries_its_range() {
-    let client = serve(ToolPolicy {
-        allow_query: true,
-        ..policy()
-    })
-    .await;
+    let client = serve(query_policy()).await;
     let query = tools(&client)
         .await
         .into_iter()
@@ -212,11 +206,7 @@ async fn the_query_limit_schema_carries_its_range() {
 async fn sync_names_its_roots_and_asks_for_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let client = serve(ToolPolicy {
-        sync_roots: vec![root.clone()],
-        ..policy()
-    })
-    .await;
+    let client = serve(policy_with(false, vec![root.clone()], 4)).await;
     let info = client.peer_info().expect("the server introduced itself");
     let instructions = info.instructions.as_deref().expect("instructions");
     assert!(
@@ -251,10 +241,7 @@ async fn the_instructions_name_no_roots_without_sync() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_waits_for_a_permit() {
-    let server = server(ToolPolicy {
-        max_concurrent_runs: NonZeroUsize::new(1).unwrap(),
-        ..policy()
-    });
+    let server = server(policy_with(false, Vec::new(), 1));
     let held = server
         .run_permits()
         .acquire_owned()
@@ -281,11 +268,7 @@ async fn a_run_waits_for_a_permit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_over_the_ceiling_is_a_tool_error() {
-    let client = serve(ToolPolicy {
-        allow_query: true,
-        ..policy()
-    })
-    .await;
+    let client = serve(query_policy()).await;
     let result = call(
         &client,
         "query",
@@ -313,19 +296,18 @@ async fn sync_paths_outside_the_roots_all_fail_alike() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(tmp.join("root2/b")).unwrap();
     std::fs::create_dir_all(tmp.join("outside")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(tmp.join("outside"), root.join("link")).unwrap();
 
-    let client = serve(ToolPolicy {
-        sync_roots: vec![root.clone()],
-        ..policy()
-    })
-    .await;
-    let candidates = [
+    let client = serve(policy_with(false, vec![root.clone()], 4)).await;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut candidates = vec![
         tmp.join("root2/b"),
         root.join("../outside"),
         root.join("missing"),
-        root.join("link"),
     ];
+    #[cfg(unix)]
+    candidates.push(root.join("link"));
     let mut messages = BTreeSet::new();
     let relative = [PathBuf::from("root"), PathBuf::from("./x")];
     for candidate in candidates.iter().chain(&relative) {
@@ -341,11 +323,11 @@ async fn sync_paths_outside_the_roots_all_fail_alike() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tools_carry_their_hints() {
     let dir = tempfile::tempdir().unwrap();
-    let client = serve(ToolPolicy {
-        allow_query: true,
-        sync_roots: vec![dir.path().canonicalize().unwrap()],
-        ..policy()
-    })
+    let client = serve(policy_with(
+        true,
+        vec![dir.path().canonicalize().unwrap()],
+        4,
+    ))
     .await;
     let listed = tools(&client).await;
     let hints = |name: &str| {

@@ -178,6 +178,32 @@ async fn a_relative_index_dir_exits_with_an_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_ca_cert_without_tls_exits_with_an_error() {
+    let rig = Rig::new();
+    let (ok, stdout, stderr) = exit_of(command(
+        &rig,
+        "mcp_cacert",
+        &["--ca-cert", "/abs/ca.pem"],
+        &[],
+    ))
+    .await;
+    assert!(!ok, "--ca-cert without --tls fails startup");
+    assert!(stderr.contains("--tls"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_ca_cert_exits_with_an_error() {
+    let rig = Rig::new();
+    let args = ["--tls", "--ca-cert", "certs/ca.pem"];
+    let (ok, stdout, stderr) = exit_of(command(&rig, "mcp_cacert", &args, &[])).await;
+    assert!(!ok, "a relative --ca-cert fails startup");
+    assert!(stderr.contains("--ca-cert"), "{stderr}");
+    assert!(stderr.contains("certs/ca.pem"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_password_is_read_from_the_environment() {
     let rig = Rig::new();
     let db = TestDb::new("mcp_password");

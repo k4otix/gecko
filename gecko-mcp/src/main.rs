@@ -49,8 +49,8 @@ struct Cli {
     #[arg(long)]
     tls: bool,
 
-    /// Path to CA certificate for TLS
-    #[arg(long)]
+    /// Absolute path to a CA certificate for TLS; needs `--tls`
+    #[arg(long, requires = "tls")]
     ca_cert: Option<PathBuf>,
 }
 
@@ -68,10 +68,10 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
 /// The names of the tools `policy` exposes.
 fn tool_names(policy: &ToolPolicy) -> Vec<&'static str> {
     let mut names = vec!["status", "run"];
-    if policy.allow_query {
+    if policy.allow_query() {
         names.push("query");
     }
-    if !policy.sync_roots.is_empty() {
+    if !policy.sync_roots().is_empty() {
         names.push("sync");
     }
     names
@@ -97,6 +97,18 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if let Some(ca_cert) = &cli.ca_cert
+        && !ca_cert.is_absolute()
+    {
+        return Err(RuntimeError::config_message(
+            Some("--ca-cert"),
+            format!(
+                "--ca-cert must be an absolute path, got `{}` (`~` is not expanded)",
+                ca_cert.display()
+            ),
+        )
+        .into());
+    }
     let text = tokio::fs::read_to_string(&cli.config)
         .await
         .map_err(|e| format!("cannot read config {}: {e}", cli.config.display()))?;

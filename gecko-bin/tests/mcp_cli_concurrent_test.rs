@@ -230,7 +230,7 @@ async fn a_cli_run_beside_an_mcp_session_never_overwrites_the_index() {
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_beyond_the_permit_count_wait_and_all_complete() {
     let rig = Rig::with("\n[mcp]\nmax_concurrent_runs = 1\n");
-    assert_eq!(rig.policy().max_concurrent_runs.get(), 1);
+    assert_eq!(rig.policy().max_concurrent_runs().get(), 1);
     let db = TestDb::new("mcp_permits");
     setup(&rig, &db.name).await;
     let client = serve(&rig, &db.name).await;
