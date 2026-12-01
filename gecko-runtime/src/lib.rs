@@ -302,11 +302,13 @@ impl GeckoRuntime {
         self.inner.resources.evict_index(database)
     }
 
-    /// A handle onto the database `name`, reporting to this runtime's observer.
+    /// A handle onto the database `name`, reporting to this runtime's observer and
+    /// acting as the configured `[identity] actor`.
     pub fn database(&self, name: impl Into<String>) -> Database {
         Database {
             inner: Arc::clone(&self.inner),
             name: name.into(),
+            actor: self.inner.cfg.identity.actor.clone(),
             observer: Arc::clone(&self.observer),
         }
     }
@@ -317,6 +319,8 @@ impl GeckoRuntime {
 pub struct Database {
     pub(crate) inner: Arc<RuntimeInner>,
     pub(crate) name: String,
+    /// The actor this handle's runs are stamped with.
+    pub(crate) actor: ActorName,
     pub(crate) observer: Arc<dyn Observer>,
 }
 
@@ -326,12 +330,29 @@ impl Database {
         &self.name
     }
 
+    /// The actor this handle's runs are stamped with.
+    pub fn actor(&self) -> &ActorName {
+        &self.actor
+    }
+
+    /// This handle acting as `actor` instead; the configuration is unchanged.
+    ///
+    /// The actor is never fed from unauthenticated client input, such as a raw
+    /// HTTP header. The local CLI, MCP and HTTP servers keep `[identity] actor` for
+    /// writes; a host that passes another actor authenticates the caller first, or
+    /// limits the handle to read-only inspection.
+    pub fn with_actor(&self, actor: ActorName) -> Self {
+        Database {
+            actor,
+            ..self.clone()
+        }
+    }
+
     /// This handle reporting to `observer` instead.
     pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
         Database {
-            inner: Arc::clone(&self.inner),
-            name: self.name.clone(),
             observer,
+            ..self.clone()
         }
     }
 }
@@ -375,6 +396,37 @@ pub(crate) mod tests {
     /// A runtime over `cfg` that connects to `address`.
     pub(crate) fn runtime_at(address: &str, cfg: GeckoConfig) -> GeckoRuntime {
         GeckoRuntime::new(cfg, conn_at(address))
+    }
+
+    fn actor(name: &str) -> ActorName {
+        ActorName::try_from(name.to_string()).unwrap()
+    }
+
+    #[test]
+    fn database_with_actor_overrides_handle_actor_without_mutating_config() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        assert_eq!(rt.database("d").actor().as_str(), "system");
+        let scoped = rt.database("d").with_actor(actor("human:tester"));
+        assert_eq!(scoped.actor().as_str(), "human:tester");
+        assert_eq!(scoped.name(), "d");
+        assert_eq!(rt.config().identity.actor.as_str(), "system");
+        assert_eq!(rt.database("d").actor().as_str(), "system");
+    }
+
+    #[test]
+    fn with_observer_and_with_actor_keep_each_other() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let observer: Arc<dyn Observer> = Arc::new(NoopObserver);
+        let db = rt
+            .database("d")
+            .with_actor(actor("human:tester"))
+            .with_observer(Arc::clone(&observer));
+        assert_eq!(db.actor().as_str(), "human:tester");
+        let db = rt
+            .database("d")
+            .with_observer(Arc::clone(&observer))
+            .with_actor(actor("human:tester"));
+        assert!(Arc::ptr_eq(&db.observer, &observer));
     }
 
     #[test]
