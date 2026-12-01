@@ -193,14 +193,7 @@ mod tests {
 
     #[test]
     fn the_byte_budget_keeps_the_newest_lines() {
-        let logs = lines(10, |i| {
-            format!("{i}")
-                .repeat(1)
-                .chars()
-                .cycle()
-                .take(5000)
-                .collect()
-        });
+        let logs = lines(10, |i| i.to_string().repeat(5000));
         let (kept, flag) = cap_logs(logs.clone(), false);
         assert_eq!(kept.len(), 6);
         assert_eq!(kept, logs[4..]);
@@ -270,6 +263,24 @@ mod tests {
         let body = text(&result);
         assert_eq!(result.structured_content.as_ref(), Some(&body));
         assert_eq!(body["notes"], json!(["index changes …"]));
+    }
+
+    #[test]
+    fn run_result_caps_the_logs() {
+        let execution = ExecutionOutcome::succeeded(json!(null), 1)
+            .with_logs(lines(250, |i| format!("l{i}")), false);
+        let result = run_result(outcome(execution), vec![]);
+        assert_eq!(result.is_error, Some(false));
+        let body = text(&result);
+        assert_eq!(body["execution"]["logs"].as_array().unwrap().len(), 200);
+        assert_eq!(body["execution"]["logs_truncated"], json!(true));
+    }
+
+    #[test]
+    fn ok_result_is_structured() {
+        let result = ok_result(&json!({"a": 1}));
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content.as_ref(), Some(&text(&result)));
     }
 
     #[test]
