@@ -51,8 +51,12 @@ is otherwise empty, as **`GECKO_ARGS`**:
 
 The guest writes exactly one JSON line to stdout: the value of the program's last
 expression, or `{"success": false, "error": …}` when the program throws or its result cannot be
-turned into JSON. `console.log`
-writes to stderr, so it never mixes into that line. The host reads the line as follows:
+turned into JSON. `console.log` writes to stderr, so it never mixes into that line. The host
+returns that stderr as the run's logs, one entry per line, on success and failure alike. It
+keeps the first 1 MiB (`MAX_LOG_LEN`) and at most 10,000 lines (`MAX_LOG_LINES`), drops the
+rest and sets `logs_truncated`; a write is never refused. A guest that aborts leaves the Rust runtime's panic message there too, for
+example `failed printing to stdout` on the output limit. The host reads the stdout line as
+follows:
 
 - **A top-level `"success": false`** fails the run with the value's `error` string. When
   `error` is missing, not a string or blank, the error is

@@ -91,12 +91,28 @@ pub enum RuntimeEvent {
         extensions: Vec<String>,
         engine: String,
     },
+    /// The running playbook wrote `line` to stderr. A run's lines arrive in order,
+    /// after it ends and before its outcome returns, whether it succeeded or failed.
+    PlaybookLog { line: String },
+    /// The playbook logged more than `limit_bytes` bytes or `limit_lines` lines; the
+    /// rest were dropped. Follows the run's last [`RuntimeEvent::PlaybookLog`].
+    PlaybookLogsTruncated {
+        limit_bytes: usize,
+        limit_lines: usize,
+    },
 }
 
 /// A sink for [`RuntimeEvent`]s.
 pub trait Observer: Send + Sync {
     /// Receives one event.
     fn event(&self, event: RuntimeEvent);
+
+    /// Whether this observer uses events at all. An operation may skip building
+    /// events, such as one per playbook log line, for an observer that returns
+    /// `false`.
+    fn wants_events(&self) -> bool {
+        true
+    }
 }
 
 /// An [`Observer`] that discards every event.
@@ -105,6 +121,10 @@ pub struct NoopObserver;
 
 impl Observer for NoopObserver {
     fn event(&self, _event: RuntimeEvent) {}
+
+    fn wants_events(&self) -> bool {
+        false
+    }
 }
 
 /// An [`Observer`] that keeps every event it receives, in order.

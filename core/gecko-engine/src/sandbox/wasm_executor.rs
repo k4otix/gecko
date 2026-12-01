@@ -28,6 +28,7 @@ use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
+use super::log_pipe::{CappedLogPipe, MAX_LOG_LEN, MAX_LOG_LINES};
 
 // Embed the pre-compiled QuickJS (Boa) JavaScript WebAssembly binary.
 const QUICKJS_WASM: &[u8] = include_bytes!("quickjs.wasm");
@@ -387,13 +388,16 @@ impl WasmExecutor {
             );
         }
 
-        // 1. Virtual stdin (program) / stdout (JSON result). No fs or network.
+        // 1. Virtual stdin (program), stdout (JSON result) and stderr (the run's
+        //    logs). No fs or network.
         let stdin = MemoryInputPipe::new(code.to_string());
         let stdout = MemoryOutputPipe::new(MAX_OUTPUT_LEN);
+        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES);
 
         let mut wasi_builder = WasiCtxBuilder::new();
         wasi_builder.stdin(stdin);
         wasi_builder.stdout(stdout.clone());
+        wasi_builder.stderr(stderr.clone());
         wasi_builder.env("GECKO_ARGS", &args_json);
         let wasi_ctx = wasi_builder.build_p1();
 
@@ -559,34 +563,38 @@ impl WasmExecutor {
             Ok(f) => f,
             Err(e) => return fail(FailureKind::Setup, format!("Failed to find _start: {e}")),
         };
-        if let Err(e) = start_func.call_async(&mut store, ()).await {
+        // Every outcome of a started guest carries what it logged, failures included.
+        let result = if let Err(e) = start_func.call_async(&mut store, ()).await {
             if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
-                return fail(
+                fail(
                     FailureKind::Timeout,
                     format!("execution timed out after {timeout_ms} ms"),
-                );
-            }
-            if let Some(stopped) = e.downcast_ref::<RunStopped>() {
-                return fail(FailureKind::Trap, stopped.to_string());
-            }
-            // A full pipe refuses the guest's write, and the guest aborts on it.
-            if stdout.contents().len() >= MAX_OUTPUT_LEN {
-                return fail(
+                )
+            } else if let Some(stopped) = e.downcast_ref::<RunStopped>() {
+                fail(FailureKind::Trap, stopped.to_string())
+            } else if stdout.contents().len() >= MAX_OUTPUT_LEN {
+                // A full pipe refuses the guest's write, and the guest aborts on it.
+                fail(
                     FailureKind::OutputLimit,
                     "guest output exceeded the 10 MiB limit".to_string(),
-                );
+                )
+            } else {
+                fail(FailureKind::Trap, format!("JS Execution trap: {e}"))
             }
-            return fail(FailureKind::Trap, format!("JS Execution trap: {e}"));
-        }
-
-        // 6. Parse the JSON the guest wrote to stdout.
-        let output_bytes = stdout.contents();
-        let output_str = String::from_utf8_lossy(&output_bytes);
-        let GuestOutput { output, failure } = read_guest_output(&output_str);
-        match failure {
-            None => ExecutionResult::succeeded(output, elapsed_ms()),
-            Some((kind, message)) => ExecutionResult::failed(kind, message, output, elapsed_ms()),
-        }
+        } else {
+            // 6. Parse the JSON the guest wrote to stdout.
+            let output_bytes = stdout.contents();
+            let output_str = String::from_utf8_lossy(&output_bytes);
+            let GuestOutput { output, failure } = read_guest_output(&output_str);
+            match failure {
+                None => ExecutionResult::succeeded(output, elapsed_ms()),
+                Some((kind, message)) => {
+                    ExecutionResult::failed(kind, message, output, elapsed_ms())
+                }
+            }
+        };
+        let (logs, truncated) = stderr.logs();
+        result.with_logs(logs, truncated)
     }
 }
 
@@ -643,6 +651,177 @@ mod tests {
                 None,
             )
             .await
+    }
+
+    fn owned(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn console_log_lines_reach_the_result() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log("one"); console.log("two", 2); ({ok: true})"#,
+            None,
+        )
+        .await;
+        assert!(r.success(), "{:?}", r.error());
+        assert_eq!(r.output, serde_json::json!({"ok": true}));
+        assert_eq!(r.logs, owned(&["one", "two 2"]));
+        assert!(!r.logs_truncated);
+    }
+
+    #[tokio::test]
+    async fn an_embedded_newline_splits_and_an_empty_log_is_one_empty_line() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log("a\nb"); console.log(); 1"#,
+            None,
+        )
+        .await;
+        assert_eq!(r.logs, owned(&["a", "b", ""]));
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_logs_has_none() {
+        let r = evaluate_with(&WasmExecutor::new().unwrap(), "1", None).await;
+        assert!(r.success(), "{:?}", r.error());
+        assert!(r.logs.is_empty());
+        assert!(!r.logs_truncated);
+    }
+
+    #[tokio::test]
+    async fn logs_past_the_cap_are_dropped_and_the_run_still_succeeds() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"for (let i = 0; i < 2000; i++) console.log("x".repeat(1000)); ({done: true})"#,
+            None,
+        )
+        .await;
+        assert!(r.success(), "{:?}", r.error());
+        assert_eq!(r.output, serde_json::json!({"done": true}));
+        assert!(r.logs_truncated);
+        // 1001-byte lines: the cap keeps 1047 whole lines and the head of the next.
+        let whole = MAX_LOG_LEN / 1001;
+        assert_eq!(r.logs.len(), whole + 1);
+        assert!(r.logs[..whole].iter().all(|l| l.len() == 1000));
+        assert_eq!(r.logs[whole], "x".repeat(MAX_LOG_LEN - whole * 1001));
+    }
+
+    #[tokio::test]
+    async fn logs_past_the_line_cap_are_dropped_and_the_run_still_succeeds() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"for (let i = 0; i < 20000; i++) console.log(""); ({done: true})"#,
+            None,
+        )
+        .await;
+        assert!(r.success(), "{:?}", r.error());
+        assert!(r.logs_truncated);
+        assert_eq!(r.logs.len(), MAX_LOG_LINES);
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_by_the_host_keeps_its_logs() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            flag.store(true, Ordering::SeqCst);
+            Err("lost".into())
+        });
+        let r = WasmExecutor::new()
+            .unwrap()
+            .evaluate(
+                SandboxRun {
+                    code: r#"console.log("before"); gecko.callExtension("t", "f", {})"#,
+                    scopes: &["t:f".to_string()],
+                    timeout_ms: None,
+                    args: None,
+                    stop: Some(&stop),
+                },
+                Uuid::new_v4(),
+                &HostImports::default(),
+                Some(cb),
+            )
+            .await;
+        assert_eq!(r.error(), Some("t.f: the run was stopped by the host"));
+        assert_eq!(r.logs.first().map(String::as_str), Some("before"));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_run_keeps_its_logs() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log("before"); while (true) {}"#,
+            Some(200),
+        )
+        .await;
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Timeout),
+            "{:?}",
+            r.error()
+        );
+        assert_eq!(r.logs, owned(&["before"]));
+    }
+
+    #[tokio::test]
+    async fn a_thrown_error_keeps_its_logs() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log("before"); throw new Error("boom")"#,
+            None,
+        )
+        .await;
+        assert!(!r.success());
+        assert_eq!(r.logs, owned(&["before"]));
+    }
+
+    #[tokio::test]
+    async fn an_output_limit_run_keeps_its_logs() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log("before"); "x".repeat(11 * 1024 * 1024)"#,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::OutputLimit),
+            "{:?}",
+            r.error()
+        );
+        assert_eq!(r.logs.first().map(String::as_str), Some("before"));
+        assert!(
+            r.logs.len() > 1,
+            "the guest's abort message follows: {:?}",
+            r.logs
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_never_mix_with_output() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"console.log('{"a":1}'); ({b: 2})"#,
+            None,
+        )
+        .await;
+        assert_eq!(r.output, serde_json::json!({"b": 2}));
+        assert_eq!(r.logs, owned(&[r#"{"a":1}"#]));
+    }
+
+    #[tokio::test]
+    async fn a_setup_failure_has_no_logs() {
+        let r = evaluate_with(&WasmExecutor::new().unwrap(), "1", Some(0)).await;
+        assert_eq!(
+            r.failure_kind(),
+            Some(FailureKind::Setup),
+            "{:?}",
+            r.error()
+        );
+        assert!(r.logs.is_empty());
+        assert!(!r.logs_truncated);
     }
 
     /// A script that catches the first call's error and calls again, then reports

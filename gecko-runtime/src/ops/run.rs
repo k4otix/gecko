@@ -16,9 +16,10 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::error::RuntimeError;
-use crate::observer::RuntimeEvent;
+use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::{Database, RuntimeInner};
+use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 
 /// Why a sandboxed run failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,14 +31,20 @@ pub struct ExecutionFailure {
 /// The sandbox's verdict on a run: a success, or a failure with its kind and
 /// message.
 ///
-/// It serializes as `success`, `output`, `duration_ms` and, for a failure,
-/// `failure`; deserializing refuses a value whose `success` disagrees with its
-/// `failure`.
+/// It serializes as `success`, `output`, `duration_ms`, `logs`, `logs_truncated`
+/// and, for a failure, `failure`; deserializing refuses a value whose `success`
+/// disagrees with its `failure`, and reads absent logs as none.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "ExecutionOutcomeRecord")]
 pub struct ExecutionOutcome {
     pub output: Json,
     pub duration_ms: u64,
+    /// The lines the playbook wrote to stderr, success or failure: its
+    /// `console.log` lines, and the guest runtime's abort message when it trapped.
+    pub logs: Vec<String>,
+    /// Whether the playbook logged more than `MAX_LOG_LEN` bytes or `MAX_LOG_LINES`
+    /// lines and the rest was dropped.
+    pub logs_truncated: bool,
     failure: Option<ExecutionFailure>,
 }
 
@@ -47,6 +54,8 @@ impl ExecutionOutcome {
         ExecutionOutcome {
             output,
             duration_ms,
+            logs: Vec::new(),
+            logs_truncated: false,
             failure: None,
         }
     }
@@ -56,7 +65,18 @@ impl ExecutionOutcome {
         ExecutionOutcome {
             output,
             duration_ms,
+            logs: Vec::new(),
+            logs_truncated: false,
             failure: Some(failure),
+        }
+    }
+
+    /// This outcome with the playbook's logs, and whether they were cut at the cap.
+    pub fn with_logs(self, logs: Vec<String>, truncated: bool) -> Self {
+        Self {
+            logs,
+            logs_truncated: truncated,
+            ..self
         }
     }
 
@@ -78,6 +98,10 @@ struct ExecutionOutcomeRecord {
     output: Json,
     duration_ms: u64,
     #[serde(default)]
+    logs: Vec<String>,
+    #[serde(default)]
+    logs_truncated: bool,
+    #[serde(default)]
     failure: Option<ExecutionFailure>,
 }
 
@@ -87,6 +111,8 @@ struct ExecutionOutcomeView<'a> {
     success: bool,
     output: &'a Json,
     duration_ms: u64,
+    logs: &'a [String],
+    logs_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<&'a ExecutionFailure>,
 }
@@ -97,6 +123,8 @@ impl Serialize for ExecutionOutcome {
             success: self.success(),
             output: &self.output,
             duration_ms: self.duration_ms,
+            logs: &self.logs,
+            logs_truncated: self.logs_truncated,
             failure: self.failure.as_ref(),
         }
         .serialize(serializer)
@@ -117,6 +145,8 @@ impl TryFrom<ExecutionOutcomeRecord> for ExecutionOutcome {
         Ok(ExecutionOutcome {
             output: record.output,
             duration_ms: record.duration_ms,
+            logs: record.logs,
+            logs_truncated: record.logs_truncated,
             failure: record.failure,
         })
     }
@@ -214,9 +244,28 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
             kind,
             message: message.to_string(),
         });
-    match failure {
+    let outcome = match failure {
         None => ExecutionOutcome::succeeded(result.output, result.duration_ms),
         Some(failure) => ExecutionOutcome::failed(failure, result.output, result.duration_ms),
+    };
+    outcome.with_logs(result.logs, result.logs_truncated)
+}
+
+/// Sends a run's logs to `observer`: one [`RuntimeEvent::PlaybookLog`] per line, in
+/// order, then [`RuntimeEvent::PlaybookLogsTruncated`] if they were cut. Nothing is
+/// sent to an observer that wants no events.
+fn emit_logs(observer: &dyn Observer, execution: &ExecutionOutcome) {
+    if !observer.wants_events() {
+        return;
+    }
+    for line in &execution.logs {
+        observer.event(RuntimeEvent::PlaybookLog { line: line.clone() });
+    }
+    if execution.logs_truncated {
+        observer.event(RuntimeEvent::PlaybookLogsTruncated {
+            limit_bytes: MAX_LOG_LEN,
+            limit_lines: MAX_LOG_LINES,
+        });
     }
 }
 
@@ -530,13 +579,15 @@ impl Database {
             self.inner
                 .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())?;
 
+        let execution = execution_outcome(result.execution);
+        emit_logs(&*self.observer, &execution);
         Ok(RunOutcome {
             database: self.name.clone(),
             run_id: run_ctx.run_id.to_string(),
             actor: run_ctx.actor.as_str().to_string(),
             concept_id: concept_id.to_string(),
             extensions: extension_names,
-            execution: execution_outcome(result.execution),
+            execution,
         })
     }
 }
@@ -763,7 +814,13 @@ mod tests {
                 "actor": "system",
                 "concept_id": "playbooks/p",
                 "extensions": ["mem-gecko"],
-                "execution": { "success": true, "output": { "ok": 1 }, "duration_ms": 12 },
+                "execution": {
+                    "success": true,
+                    "output": { "ok": 1 },
+                    "duration_ms": 12,
+                    "logs": [],
+                    "logs_truncated": false,
+                },
             }),
         );
         let value = serde_json::to_value(&failing).unwrap();
@@ -776,7 +833,8 @@ mod tests {
     #[test]
     fn execution_outcome_wire_format_is_pinned_and_roundtrips() {
         let ok = ExecutionOutcome::succeeded(json!({ "r": 1 }), 7);
-        let ok_text = r#"{"success":true,"output":{"r":1},"duration_ms":7}"#;
+        let ok_text =
+            r#"{"success":true,"output":{"r":1},"duration_ms":7,"logs":[],"logs_truncated":false}"#;
         assert_eq!(serde_json::to_string(&ok).unwrap(), ok_text);
         let bad = ExecutionOutcome::failed(
             ExecutionFailure {
@@ -786,12 +844,78 @@ mod tests {
             Json::Null,
             3,
         );
-        let bad_text = r#"{"success":false,"output":null,"duration_ms":3,"failure":{"kind":"script","message":"boom"}}"#;
+        let bad_text = r#"{"success":false,"output":null,"duration_ms":3,"logs":[],"logs_truncated":false,"failure":{"kind":"script","message":"boom"}}"#;
         assert_eq!(serde_json::to_string(&bad).unwrap(), bad_text);
         for (text, outcome) in [(ok_text, &ok), (bad_text, &bad)] {
             let back: ExecutionOutcome = serde_json::from_str(text).unwrap();
             assert_eq!(&back, outcome);
         }
+    }
+
+    #[test]
+    fn execution_outcome_carries_logs() {
+        let outcome = execution_outcome(
+            ExecutionResult::failed(FailureKind::Script, "boom".into(), Json::Null, 1)
+                .with_logs(vec!["a".into()], true),
+        );
+        assert_eq!(outcome.logs, vec!["a".to_string()]);
+        assert!(outcome.logs_truncated);
+        assert!(!outcome.success());
+    }
+
+    #[test]
+    fn an_outcome_without_logs_reads_as_none() {
+        let back: ExecutionOutcome =
+            serde_json::from_str(r#"{"success":true,"output":1,"duration_ms":1}"#).unwrap();
+        assert!(back.logs.is_empty());
+        assert!(!back.logs_truncated);
+    }
+
+    #[test]
+    fn emit_logs_sends_each_line_then_the_cut_for_failed_runs_too() {
+        let failed = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message: "boom".into(),
+            },
+            Json::Null,
+            1,
+        )
+        .with_logs(vec!["a".into(), "b".into()], true);
+        let recording = RecordingObserver::default();
+        emit_logs(&recording, &failed);
+        assert!(
+            matches!(
+                recording.events().as_slice(),
+                [
+                    RuntimeEvent::PlaybookLog { line: a },
+                    RuntimeEvent::PlaybookLog { line: b },
+                    RuntimeEvent::PlaybookLogsTruncated { limit_bytes, limit_lines },
+                ] if a == "a" && b == "b" && *limit_bytes == MAX_LOG_LEN
+                    && *limit_lines == MAX_LOG_LINES
+            ),
+            "{:?}",
+            recording.events()
+        );
+
+        /// Records every event, but says it wants none.
+        #[derive(Default)]
+        struct Uninterested(RecordingObserver);
+        impl Observer for Uninterested {
+            fn event(&self, event: RuntimeEvent) {
+                self.0.event(event);
+            }
+            fn wants_events(&self) -> bool {
+                false
+            }
+        }
+        let uninterested = Uninterested::default();
+        emit_logs(&uninterested, &failed);
+        assert!(uninterested.0.events().is_empty());
+
+        let quiet = RecordingObserver::default();
+        emit_logs(&quiet, &ExecutionOutcome::succeeded(json!(1), 1));
+        assert!(quiet.events().is_empty());
     }
 
     /// A serialized outcome whose `success` disagrees with its `failure` is refused.
@@ -879,7 +1003,7 @@ mod tests {
         let ok = ExecutionOutcome::succeeded(json!({"r": 1}), 7);
         assert_eq!(
             serde_json::to_string(&ok).unwrap(),
-            r#"{"success":true,"output":{"r":1},"duration_ms":7}"#
+            r#"{"success":true,"output":{"r":1},"duration_ms":7,"logs":[],"logs_truncated":false}"#
         );
         let failed = ExecutionOutcome::failed(
             ExecutionFailure {
@@ -891,7 +1015,9 @@ mod tests {
         );
         let text = serde_json::to_string(&failed).unwrap();
         assert!(
-            text.starts_with(r#"{"success":false,"output":null,"duration_ms":9,"failure":{"#),
+            text.starts_with(
+                r#"{"success":false,"output":null,"duration_ms":9,"logs":[],"logs_truncated":false,"failure":{"#
+            ),
             "{text}"
         );
         assert_eq!(
