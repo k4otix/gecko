@@ -10,4 +10,5 @@ mod result;
 mod server;
 
 pub use config::{McpConfig, ToolPolicy, validate_database_name, validate_startup};
+pub use result::MAX_RESULT_BYTES;
 pub use server::GeckoMcp;

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use gecko_runtime::{Observer, RunOutcome, RuntimeError, RuntimeEvent};
+use gecko_runtime::{Observer, QueryOutcome, RunOutcome, RuntimeError, RuntimeEvent};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 pub(crate) const MAX_RESULT_LOG_LINES: usize = 200;
 /// The most log bytes (summed line lengths) a run result carries.
 pub(crate) const MAX_RESULT_LOG_BYTES: usize = 32 * 1024;
+/// The most bytes a tool result's serialized JSON text may hold.
+pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 
 /// Which operation's notes to read back from a [`CollectingObserver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,9 @@ pub(crate) fn err_result(err: &RuntimeError, notes: Vec<String>) -> CallToolResu
 }
 
 /// The tool result of a run. A run that failed is an error result carrying its
-/// full outcome as text; only a success carries structured content.
+/// full outcome as text; only a success carries structured content. A result whose
+/// JSON text exceeds [`MAX_RESULT_BYTES`] leaves out `execution.output` and says so
+/// in a note.
 pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToolResult {
     let (logs, truncated) = cap_logs(
         std::mem::take(&mut outcome.execution.logs),
@@ -99,21 +103,79 @@ pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToo
     outcome.execution.logs = logs;
     outcome.execution.logs_truncated = truncated;
     let success = outcome.execution.success();
-    let result = McpRunResult { outcome, notes };
-    let json: Value = match serde_json::to_value(&result) {
+    let mut result = McpRunResult { outcome, notes };
+    let mut json = match serialize(&result, "serializing the run result") {
         Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES {
+        let size = json.len();
+        result.outcome.execution.output = Value::Null;
+        let committed = if success {
+            "; the run's writes are committed"
+        } else {
+            ""
+        };
+        result.notes.push(format!(
+            "run output of {size} bytes exceeds the {MAX_RESULT_BYTES}-byte result limit \
+             and was left out{committed}"
+        ));
+        json = match serialize(&result, "serializing the run result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+        if json.len() > MAX_RESULT_BYTES {
+            let over = RuntimeError::Internal {
+                message: format!(
+                    "the run result is {} bytes without its output, over the \
+                     {MAX_RESULT_BYTES}-byte result limit",
+                    json.len()
+                ),
+                source: None,
+            };
+            return err_result(&over, vec![]);
+        }
+    }
+    let value: Value = match serde_json::from_str(&json) {
+        Ok(value) => value,
         Err(e) => {
             return err_result(
-                &RuntimeError::internal("serializing the run result", e),
+                &RuntimeError::internal("reading back the run result", e),
                 vec![],
             );
         }
     };
     if success {
-        CallToolResult::structured(json)
+        CallToolResult::structured(value)
     } else {
-        CallToolResult::error(vec![ContentBlock::text(json.to_string())])
+        CallToolResult::error(vec![ContentBlock::text(json)])
     }
+}
+
+/// The tool result of a query. An answer whose JSON text exceeds
+/// [`MAX_RESULT_BYTES`] is refused as `INVALID_INPUT` on `tql`, never cut.
+pub(crate) fn query_result(outcome: &QueryOutcome) -> CallToolResult {
+    let json = match serialize(outcome, "serializing the query answer") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES {
+        let over = RuntimeError::InvalidInput {
+            field: "tql".to_string(),
+            message: format!(
+                "the answer is {} bytes, over the {MAX_RESULT_BYTES}-byte result limit; \
+                 narrow the query or lower limit",
+                json.len()
+            ),
+        };
+        return err_result(&over, vec![]);
+    }
+    ok_result(outcome)
+}
+
+/// `value` as compact JSON text, the form a tool result's text content takes.
+fn serialize<T: Serialize>(value: &T, context: &str) -> Result<String, RuntimeError> {
+    serde_json::to_string(value).map_err(|e| RuntimeError::internal(context, e))
 }
 
 /// Keeps the newest log lines within [`MAX_RESULT_LOG_LINES`] and
@@ -274,6 +336,89 @@ mod tests {
         let body = text(&result);
         assert_eq!(body["execution"]["logs"].as_array().unwrap().len(), 200);
         assert_eq!(body["execution"]["logs_truncated"], json!(true));
+    }
+
+    /// The byte length of a result's text content.
+    fn text_len(result: &CallToolResult) -> usize {
+        result.content[0]
+            .as_text()
+            .expect("text content")
+            .text
+            .len()
+    }
+
+    #[test]
+    fn an_oversized_run_output_is_left_out_with_a_note() {
+        let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });
+        let size = serde_json::to_string(&McpRunResult {
+            outcome: outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
+            notes: vec!["kept".into()],
+        })
+        .unwrap()
+        .len();
+        let result = run_result(
+            outcome(ExecutionOutcome::succeeded(output, 3)),
+            vec!["kept".into()],
+        );
+        assert_eq!(result.is_error, Some(false));
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["run_id"], "r1");
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes[0], "kept");
+        let note = notes[1].as_str().expect("a note");
+        assert!(note.contains(&size.to_string()), "{note}");
+        assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
+        assert!(note.contains("committed"), "{note}");
+    }
+
+    #[test]
+    fn a_run_within_the_budget_keeps_its_output() {
+        let output = json!("x".repeat(MAX_RESULT_BYTES / 2));
+        let result = run_result(
+            outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
+            vec![],
+        );
+        let body = text(&result);
+        assert_eq!(body["execution"]["output"], output);
+        assert!(body.get("notes").is_none(), "{body}");
+    }
+
+    fn documents(n: usize, each: usize) -> QueryOutcome {
+        QueryOutcome {
+            database: "d".into(),
+            truncated: false,
+            payload: gecko_runtime::QueryPayload::Documents {
+                documents: (0..n).map(|_| json!("y".repeat(each))).collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_oversized_query_answer_is_invalid_input_on_tql() {
+        let answer = documents(1000, 2000);
+        let size = serde_json::to_string(&answer).unwrap().len();
+        assert!(size > MAX_RESULT_BYTES);
+        let result = query_result(&answer);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let error = &text(&result)["error"];
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "tql", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains(&size.to_string()), "{message}");
+        assert!(message.contains(&MAX_RESULT_BYTES.to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_query_answer_within_the_budget_is_structured() {
+        let result = query_result(&documents(10, 100));
+        assert_eq!(result.is_error, Some(false));
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["documents"].as_array().unwrap().len(), 10);
     }
 
     #[test]

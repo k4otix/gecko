@@ -37,7 +37,12 @@ struct Cli {
     username: String,
 
     /// TypeDB password
-    #[arg(long, env = "GECKO_TYPEDB_PASSWORD", default_value = "password")]
+    #[arg(
+        long,
+        env = "GECKO_TYPEDB_PASSWORD",
+        hide_env_values = true,
+        default_value = "password"
+    )]
     password: String,
 
     /// Enable TLS for TypeDB Cloud connections

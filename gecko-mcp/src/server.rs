@@ -17,14 +17,16 @@ use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::config::ToolPolicy;
-use crate::result::{CollectingObserver, NoteKind, err_result, ok_result, run_result};
+use crate::result::{
+    CollectingObserver, NoteKind, err_result, ok_result, query_result, run_result,
+};
 
 /// The most rows or documents one `query` call may ask for.
 pub(crate) const MAX_MCP_QUERY_LIMIT: NonZeroUsize =
     NonZeroUsize::new(DEFAULT_QUERY_LIMIT).expect("the runtime's query limit is non-zero");
 
-const BUNDLE_PATH_REFUSED: &str =
-    "bundle_path must be an existing bundle directory inside one of the configured sync roots";
+const BUNDLE_PATH_REFUSED: &str = "bundle_path must be an absolute path to an existing bundle \
+     directory inside one of the configured sync roots";
 
 /// The arguments of `status`: none.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -50,6 +52,7 @@ pub(crate) struct QueryInput {
     pub(crate) tql: String,
     /// The most rows or documents to return; at most 1000, which is also the default.
     #[serde(default)]
+    #[schemars(range(min = 1, max = DEFAULT_QUERY_LIMIT))]
     pub(crate) limit: Option<NonZeroUsize>,
 }
 
@@ -57,7 +60,8 @@ pub(crate) struct QueryInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyncInput {
-    /// The bundle directory, inside one of the server's configured sync roots.
+    /// The absolute path to a bundle directory inside one of the server's configured
+    /// sync roots.
     pub(crate) bundle_path: String,
 }
 
@@ -144,7 +148,17 @@ impl GeckoMcp {
             text.push_str(" `query` runs a TypeQL read query.");
         }
         if !self.policy.sync_roots.is_empty() {
-            text.push_str(" `sync` loads an OKF bundle directory from the configured sync roots.");
+            let roots: Vec<String> = self
+                .policy
+                .sync_roots
+                .iter()
+                .map(|root| format!("`{}`", root.display()))
+                .collect();
+            text.push_str(&format!(
+                " `sync` loads an OKF bundle directory, given as an absolute path inside one \
+                 of the sync roots: {}.",
+                roots.join(", ")
+            ));
         }
         text.push_str(
             " A failed call returns isError with a JSON body whose `error` has a stable `code`.",
@@ -237,7 +251,7 @@ impl GeckoMcp {
             limit: Some(limit.get()),
         };
         Ok(match db.query(&input.tql, opts).await {
-            Ok(outcome) => ok_result(&outcome),
+            Ok(outcome) => query_result(&outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }

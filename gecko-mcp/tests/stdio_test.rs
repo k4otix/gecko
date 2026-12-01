@@ -79,6 +79,51 @@ async fn the_actor_comes_from_the_config() {
     client.cancel().await.expect("client closes");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_then_query_succeed_over_stdio() {
+    let rig = Rig::new();
+    let root = rig.okf_dir.parent().expect("the bundle has a parent");
+    let mcp = format!(
+        "\n[mcp]\nallow_query = true\nsync_roots = [{}]\n",
+        toml_str(root.to_str().expect("utf-8 temp path"))
+    );
+    let mut text = std::fs::read_to_string(&rig.config).expect("read gecko.toml");
+    text.push_str(&mcp);
+    std::fs::write(&rig.config, text).expect("write gecko.toml");
+    let db = TestDb::new("mcp_sync_query");
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let bundle = rig.okf_dir.to_str().expect("utf-8 temp path");
+    let synced = success(&call(&client, "sync", json!({"bundle_path": bundle})).await);
+    assert_eq!(synced["bundle_name"], "mcp-rig", "{synced}");
+    assert!(
+        synced["concepts_found"].as_u64().expect("a count") >= 1,
+        "{synced}"
+    );
+
+    let tql = "match $c isa concept, has concept-id $id; select $id;";
+    let answer = success(&call(&client, "query", json!({"tql": tql})).await);
+    assert_eq!(answer["kind"], "rows", "{answer}");
+    let rows = answer["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row.to_string().contains("playbooks/first")),
+        "{answer}"
+    );
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_never_shows_the_password_from_the_environment() {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko-mcp"));
+    cmd.arg("--help")
+        .env("GECKO_TYPEDB_PASSWORD", "s3cret-from-env");
+    let (ok, stdout, stderr) = exit_of(cmd).await;
+    assert!(ok, "--help exits cleanly: {stderr}");
+    assert!(stdout.contains("GECKO_TYPEDB_PASSWORD"), "{stdout}");
+    assert!(!stdout.contains("s3cret-from-env"), "{stdout}");
+}
+
 /// Runs the binary with stdin closed and returns its exit success, stdout and stderr.
 async fn exit_of(mut cmd: tokio::process::Command) -> (bool, String, String) {
     let out = tokio::time::timeout(

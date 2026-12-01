@@ -191,6 +191,65 @@ async fn the_listed_schema_is_the_typed_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_query_limit_schema_carries_its_range() {
+    let client = serve(ToolPolicy {
+        allow_query: true,
+        ..policy()
+    })
+    .await;
+    let query = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "query")
+        .expect("query is listed");
+    let schema = Value::Object((*query.input_schema).clone());
+    let limit = &schema["properties"]["limit"];
+    assert_eq!(limit["maximum"], json!(1000), "{schema}");
+    assert_eq!(limit["minimum"], json!(1), "{schema}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_names_its_roots_and_asks_for_an_absolute_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let client = serve(ToolPolicy {
+        sync_roots: vec![root.clone()],
+        ..policy()
+    })
+    .await;
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(
+        instructions.contains(root.to_str().unwrap()),
+        "{instructions}"
+    );
+    let sync = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "sync")
+        .expect("sync is listed");
+    let schema = Value::Object((*sync.input_schema).clone());
+    let described = schema["properties"]["bundle_path"]["description"]
+        .as_str()
+        .expect("bundle_path is described");
+    assert!(described.contains("absolute"), "{described}");
+    assert!(described.contains("sync roots"), "{described}");
+
+    let result = call(&client, "sync", json!({"bundle_path": "relative"})).await;
+    let message = envelope(&result)["message"].as_str().unwrap().to_string();
+    assert!(message.contains("absolute"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_name_no_roots_without_sync() {
+    let client = serve(policy()).await;
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(!instructions.contains("`sync`"), "{instructions}");
+    assert!(!instructions.contains("sync roots"), "{instructions}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_run_waits_for_a_permit() {
     let server = server(ToolPolicy {
         max_concurrent_runs: NonZeroUsize::new(1).unwrap(),
@@ -283,6 +342,7 @@ async fn sync_paths_outside_the_roots_all_fail_alike() {
 async fn the_tools_carry_their_hints() {
     let dir = tempfile::tempdir().unwrap();
     let client = serve(ToolPolicy {
+        allow_query: true,
         sync_roots: vec![dir.path().canonicalize().unwrap()],
         ..policy()
     })
@@ -300,6 +360,10 @@ async fn the_tools_carry_their_hints() {
     let run = hints("run");
     assert_eq!(run.destructive_hint, Some(true));
     assert_eq!(run.idempotent_hint, Some(false));
+    let query = hints("query");
+    assert_eq!(query.read_only_hint, Some(true));
+    assert_eq!(query.idempotent_hint, Some(true));
+    assert_eq!(query.destructive_hint, Some(false));
     let sync = hints("sync");
     assert_eq!(sync.destructive_hint, Some(true));
     assert_eq!(sync.idempotent_hint, Some(true));
