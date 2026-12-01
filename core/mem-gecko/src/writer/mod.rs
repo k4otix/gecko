@@ -30,7 +30,7 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-pub use index::{IndexDrift, IndexReconciliation};
+pub use index::{IndexChanged, IndexDrift, IndexReconciliation};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,
@@ -68,6 +68,8 @@ pub struct MemWriter {
     checked_relations: Mutex<HashSet<String>>,
     /// Raised when an index update this writer attempted failed.
     index_drift: Arc<IndexDrift>,
+    /// Set by every post-commit index update this writer starts.
+    index_changed: Arc<IndexChanged>,
     /// What "now" reads for index reconciliation and for a batch the store returned
     /// no stamp for; recorded times in the graph come from the store's stamper.
     clock: Arc<dyn WriteClock>,
@@ -88,6 +90,7 @@ impl MemWriter {
             belief_edges: BeliefEdgeRegistry::default(),
             checked_relations: Mutex::new(HashSet::new()),
             index_drift: Arc::new(IndexDrift::default()),
+            index_changed: Arc::new(IndexChanged::default()),
             clock: Arc::new(SystemClock),
         }
     }
@@ -105,6 +108,19 @@ impl MemWriter {
     pub fn with_index_drift(mut self, drift: Arc<IndexDrift>) -> Self {
         self.index_drift = drift;
         self
+    }
+
+    /// Shares `changed` with this writer, so its host can read whether the run
+    /// changed the index.
+    pub fn with_index_changed(mut self, changed: Arc<IndexChanged>) -> Self {
+        self.index_changed = changed;
+        self
+    }
+
+    /// Whether this writer (or another sharing its [`IndexChanged`]) started a
+    /// post-commit index update.
+    pub fn index_changed(&self) -> bool {
+        self.index_changed.is_marked()
     }
 
     /// Whether an index update this writer (or another sharing its

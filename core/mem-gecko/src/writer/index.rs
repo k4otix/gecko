@@ -57,6 +57,25 @@ impl IndexDrift {
     }
 }
 
+/// Whether a run's writer changed its semantic index after a commit: set by every
+/// post-commit index update the writer starts, whatever its outcome, and never by a
+/// reconciliation. A host reads it to learn whether a run's index changes needed
+/// saving.
+#[derive(Debug, Default)]
+pub struct IndexChanged(AtomicBool);
+
+impl IndexChanged {
+    /// Records that an index update was started.
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether an index update was started.
+    pub fn is_marked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// One embeddable graph item: its id, text and pre-filter.
 type Embeddable = (ConceptId, String, FilterMeta);
 /// One embedded item, ready for `upsert_many`.
@@ -291,6 +310,7 @@ impl MemWriter {
     /// the first flag may have run before that late write, and a later write to the
     /// same id may have landed before it, so the next reconciliation must check.
     async fn spawn_hook(&self, id: String, work: impl FnOnce(&IndexDrift) + Send + 'static) {
+        self.index_changed.mark();
         let drift = Arc::clone(&self.index_drift);
         let abandoned = Arc::new(AtomicBool::new(false));
         let task_guard = RaiseOnDrop::new(Arc::clone(&drift));
