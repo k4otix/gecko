@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use gecko_runtime::{Observer, QueryOutcome, RunOutcome, RuntimeError, RuntimeEvent};
+use gecko_runtime::{
+    ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RunOutcome, RuntimeError,
+    RuntimeEvent,
+};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -93,7 +96,8 @@ pub(crate) fn err_result(err: &RuntimeError, notes: Vec<String>) -> CallToolResu
 
 /// The tool result of a run. A run that failed is an error result carrying its
 /// full outcome as text; only a success carries structured content. A result whose
-/// JSON text exceeds [`MAX_RESULT_BYTES`] leaves out `execution.output` and says so
+/// JSON text exceeds [`MAX_RESULT_BYTES`] leaves out `execution.output`, and a failed
+/// run still over it has its failure message cut to the head that fits; each says so
 /// in a note.
 pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToolResult {
     let (logs, truncated) = cap_logs(
@@ -124,6 +128,37 @@ pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToo
             Ok(json) => json,
             Err(e) => return err_result(&e, vec![]),
         };
+        if json.len() > MAX_RESULT_BYTES
+            && let Some(failure) = result.outcome.execution.failure().cloned()
+        {
+            let original = failure.message.len();
+            result.notes.push(format!(
+                "failure message of {original} bytes exceeds the {MAX_RESULT_BYTES}-byte \
+                 result limit and was cut to the head that fits"
+            ));
+            let with_note = match serialize(&result, "serializing the run result") {
+                Ok(json) => json,
+                Err(e) => return err_result(&e, vec![]),
+            };
+            // Each byte cut from the message removes at least one byte of its JSON text.
+            let excess = with_note.len().saturating_sub(MAX_RESULT_BYTES);
+            let message = cut_head(failure.message, original.saturating_sub(excess));
+            let execution = &mut result.outcome.execution;
+            let logs = std::mem::take(&mut execution.logs);
+            *execution = ExecutionOutcome::failed(
+                ExecutionFailure {
+                    kind: failure.kind,
+                    message,
+                },
+                Value::Null,
+                execution.duration_ms,
+            )
+            .with_logs(logs, execution.logs_truncated);
+            json = match serialize(&result, "serializing the run result") {
+                Ok(json) => json,
+                Err(e) => return err_result(&e, vec![]),
+            };
+        }
         if json.len() > MAX_RESULT_BYTES {
             let over = RuntimeError::Internal {
                 message: format!(
@@ -173,6 +208,18 @@ pub(crate) fn query_result(outcome: &QueryOutcome) -> CallToolResult {
     ok_result(outcome)
 }
 
+/// The head of `text` within `max` bytes, cut back to a char boundary.
+fn cut_head(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
 /// `value` as compact JSON text, the form a tool result's text content takes.
 fn serialize<T: Serialize>(value: &T, context: &str) -> Result<String, RuntimeError> {
     serde_json::to_string(value).map_err(|e| RuntimeError::internal(context, e))
@@ -215,7 +262,7 @@ pub(crate) fn cap_logs(logs: Vec<String>, already_truncated: bool) -> (Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gecko_runtime::{ExecutionFailure, ExecutionOutcome, FailureKind};
+    use gecko_runtime::FailureKind;
 
     fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
         (0..n).map(f).collect()
@@ -372,6 +419,43 @@ mod tests {
         assert!(note.contains(&size.to_string()), "{note}");
         assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
         assert!(note.contains("committed"), "{note}");
+    }
+
+    #[test]
+    fn an_oversized_failure_message_is_cut_with_a_note() {
+        let message = "€".repeat(700_000);
+        let execution = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message: message.clone(),
+            },
+            json!("x".repeat(2_000_000)),
+            7,
+        )
+        .with_logs(vec!["line".into()], false);
+        let result = run_result(outcome(execution), vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(body["run_id"], "r1", "an outcome, not an INTERNAL envelope");
+        assert_eq!(body["execution"]["success"], false);
+        assert!(body["execution"]["failure"]["kind"].is_string());
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["execution"]["logs"], json!(["line"]));
+        assert_eq!(body["execution"]["duration_ms"], 7);
+        let cut = body["execution"]["failure"]["message"]
+            .as_str()
+            .expect("a message");
+        assert!(!cut.is_empty());
+        assert!(cut.len() < message.len());
+        assert_eq!(cut.len() % 3, 0, "cut on a char boundary");
+        assert!(message.starts_with(cut), "the head is kept");
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let note = notes[1].as_str().expect("a note");
+        assert!(note.contains(&message.len().to_string()), "{note}");
+        assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
     }
 
     #[test]

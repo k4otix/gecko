@@ -30,6 +30,12 @@ async fn status_and_run_work_over_stdio() {
 
     let status = success(&call(&client, "status", json!({})).await);
     assert_eq!(status["database"], db.name.as_str(), "{status}");
+    let bundles = status["bundles"].as_array().expect("bundles");
+    assert!(!bundles.is_empty(), "{status}");
+    for bundle in bundles {
+        assert!(bundle["name"].is_string(), "{status}");
+        assert!(bundle.get("path").is_none(), "no host path: {status}");
+    }
 
     let run = success(&call(&client, "run", json!({"concept_id": "playbooks/first"})).await);
     assert_eq!(run["execution"]["success"], true, "{run}");

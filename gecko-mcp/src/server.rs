@@ -4,15 +4,15 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gecko_runtime::{DEFAULT_QUERY_LIMIT, Database, QueryOpts, RuntimeError};
+use gecko_runtime::{DEFAULT_QUERY_LIMIT, Database, QueryOpts, RuntimeError, StatusOutcome};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, JsonObject, ServerCapabilities, ServerConfig};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
@@ -65,12 +65,47 @@ pub(crate) struct SyncInput {
     pub(crate) bundle_path: String,
 }
 
+/// The `status` result: the database and its bundles by name, without the host
+/// paths they were synced from.
+#[derive(Debug, Serialize)]
+pub(crate) struct McpStatus {
+    database: String,
+    bundles: Vec<McpBundle>,
+}
+
+/// One synced bundle in a `status` result.
+#[derive(Debug, Serialize)]
+pub(crate) struct McpBundle {
+    name: String,
+}
+
+impl From<StatusOutcome> for McpStatus {
+    fn from(outcome: StatusOutcome) -> Self {
+        McpStatus {
+            database: outcome.database,
+            bundles: outcome
+                .bundles
+                .into_iter()
+                .map(|bundle| McpBundle { name: bundle.name })
+                .collect(),
+        }
+    }
+}
+
 /// Deserializes tool arguments into `T`; a mismatch is `INVALID_INPUT` on `arguments`.
 pub(crate) fn parse_input<T: DeserializeOwned>(args: JsonObject) -> Result<T, RuntimeError> {
     serde_json::from_value(Value::Object(args)).map_err(|e| RuntimeError::InvalidInput {
         field: "arguments".to_string(),
         message: e.to_string(),
     })
+}
+
+/// The one refusal every `bundle_path` check returns.
+fn refused() -> RuntimeError {
+    RuntimeError::InvalidInput {
+        field: "bundle_path".to_string(),
+        message: BUNDLE_PATH_REFUSED.to_string(),
+    }
 }
 
 /// Canonicalizes an absolute `raw` and accepts it only as a directory under one of the
@@ -80,10 +115,6 @@ pub(crate) async fn check_bundle_path(
     roots: &[PathBuf],
     raw: &str,
 ) -> Result<PathBuf, RuntimeError> {
-    let refused = || RuntimeError::InvalidInput {
-        field: "bundle_path".to_string(),
-        message: BUNDLE_PATH_REFUSED.to_string(),
-    };
     if !Path::new(raw).is_absolute() {
         return Err(refused());
     }
@@ -96,6 +127,15 @@ pub(crate) async fn check_bundle_path(
         Ok(canonical)
     } else {
         Err(refused())
+    }
+}
+
+/// Confirms, just before a sync reads it, that the `canonical` path [`check_bundle_path`]
+/// accepted is still a directory and not a symlink; a refusal carries the same message.
+pub(crate) async fn recheck_bundle_dir(canonical: &Path) -> Result<(), RuntimeError> {
+    match tokio::fs::symlink_metadata(canonical).await {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
+        _ => Err(refused()),
     }
 }
 
@@ -184,7 +224,7 @@ impl GeckoMcp {
         let obs = CollectingObserver::new();
         let db = self.db.with_observer(obs.clone());
         Ok(match db.status().await {
-            Ok(outcome) => ok_result(&outcome),
+            Ok(outcome) => ok_result(&McpStatus::from(outcome)),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -276,6 +316,9 @@ impl GeckoMcp {
         };
         let obs = CollectingObserver::new();
         let db = self.db.with_observer(obs.clone());
+        if let Err(e) = recheck_bundle_dir(&canonical).await {
+            return Ok(err_result(&e, vec![]));
+        }
         Ok(match db.sync_okf(&canonical).await {
             Ok(outcome) => ok_result(&outcome),
             Err(e) => err_result(&e, obs.notes(NoteKind::Sync)),
@@ -351,6 +394,55 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_checked_directory_passes_the_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let path = check_bundle_path(
+            std::slice::from_ref(&root),
+            root.join("b").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        recheck_bundle_dir(&path).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_replaced_by_a_symlink_after_the_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let path = check_bundle_path(
+            std::slice::from_ref(&root),
+            root.join("b").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &path).unwrap();
+        let err = recheck_bundle_dir(&path).await.unwrap_err();
+        assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_removed_after_the_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let path = check_bundle_path(
+            std::slice::from_ref(&root),
+            root.join("b").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        let err = recheck_bundle_dir(&path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 }

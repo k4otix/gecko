@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use gecko_mcp::{GeckoMcp, McpConfig, ToolPolicy, validate_database_name, validate_startup};
 use gecko_runtime::config::PathEnv;
-use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
@@ -103,7 +103,15 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
     let cfg = GeckoConfig::parse(&text, &cli.config)?;
     let mcp = McpConfig::parse(&text, &cli.config)?;
     let db_name = validate_database_name(&cli.database)?;
-    let policy = validate_startup(&cfg, &mcp, &PathEnv::from_process())?;
+    // The startup checks canonicalize paths and read the filesystem, so they run off
+    // the async workers.
+    let (cfg, policy) = tokio::task::spawn_blocking(move || {
+        let policy = validate_startup(&cfg, &mcp, &PathEnv::from_process());
+        (cfg, policy)
+    })
+    .await
+    .map_err(|e| RuntimeError::internal("checking the startup configuration", e))?;
+    let policy = policy?;
 
     let actor = cfg.identity.actor.as_str().to_string();
     let tools = tool_names(&policy).join(", ");
