@@ -66,7 +66,6 @@ pub(crate) struct RuntimeInner {
     /// registration order.
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by build_host_bridge"))]
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
 }
 

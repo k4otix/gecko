@@ -26,7 +26,8 @@ pub(crate) type BridgeLayer = Arc<
 >;
 
 /// Resolves the belief-edge writer bound to one extension's declared edges.
-pub type EdgeWriterLookup = dyn Fn(&str) -> Result<Arc<dyn BeliefEdgeWriter>, RuntimeError>;
+pub type EdgeWriterLookup<'a> =
+    dyn Fn(&str) -> Result<Arc<dyn BeliefEdgeWriter>, RuntimeError> + 'a;
 
 /// What a bridge layer sees of the run it wraps.
 ///
@@ -48,7 +49,7 @@ pub struct BridgeContext<'a> {
     /// cyber's included: a layer is trusted host code compiled into the binary. It
     /// fails for an extension that declares none. The `MemWriter` itself is never
     /// handed out.
-    pub edge_writer_for: &'a EdgeWriterLookup,
+    pub edge_writer_for: &'a EdgeWriterLookup<'a>,
 }
 
 /// Builds a [`GeckoRuntime`] with extensions and host-bridge layers registered
