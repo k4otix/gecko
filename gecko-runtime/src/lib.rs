@@ -64,7 +64,6 @@ pub(crate) struct RuntimeInner {
     pub(crate) resources: ops::resources::RunResources,
     /// Extensions registered on the builder, by `[extensions] enabled` key, in
     /// registration order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by build_extensions"))]
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     #[cfg_attr(not(test), expect(dead_code, reason = "read by build_host_bridge"))]
@@ -77,7 +76,8 @@ impl RuntimeInner {
         if let Some(built) = self.extensions.get() {
             return Ok(Arc::clone(built));
         }
-        let built: Extensions = config::build_extensions(&self.cfg)?.into();
+        let built: Extensions =
+            config::build_extensions(&self.cfg, &self.custom_extensions)?.into();
         Ok(Arc::clone(self.extensions.get_or_init(|| built)))
     }
 
