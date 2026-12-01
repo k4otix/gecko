@@ -39,7 +39,7 @@ fn clear_model_progress() {
 }
 
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
-/// notices on stdout, index-cleanup warnings on stderr.
+/// notices on stdout; index-cleanup warnings and a playbook's logs on stderr.
 pub struct CliObserver;
 
 impl Observer for CliObserver {
@@ -138,6 +138,10 @@ impl Observer for CliObserver {
                 println!("Resolved to: {concept_id}");
                 println!("Extensions loaded: {extensions:?}");
                 println!("Running script using engine: {engine}...");
+            }
+            RuntimeEvent::PlaybookLog { line } => eprintln!("{line}"),
+            RuntimeEvent::PlaybookLogsTruncated { limit_bytes } => {
+                eprintln!("… (logs truncated at {} MiB)", limit_bytes / (1024 * 1024));
             }
             _ => {}
         }

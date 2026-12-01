@@ -401,3 +401,88 @@ async fn sync_prints_provenance_warnings() {
         "the warning is not printed\n{output}"
     );
 }
+
+const LOGGING_THROW_PLAYBOOK: &str = r#"---
+type: playbook
+title: Log then throw
+engine: quickjs
+---
+
+# Log then throw
+
+```javascript
+console.log("trace-line");
+throw new Error("boom");
+```
+"#;
+
+const LOGGING_PLAYBOOK: &str = r#"---
+type: playbook
+title: Log then succeed
+engine: quickjs
+---
+
+# Log then succeed
+
+```javascript
+console.log("ok-line");
+({ ok: true })
+```
+"#;
+
+#[tokio::test]
+async fn a_failed_run_prints_its_logs_on_stderr() {
+    let db = TestDb::new("run_logs_failed");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    sync_playbook(&db, tmp.path(), "logthrow", LOGGING_THROW_PLAYBOOK).await;
+
+    let out = run(&db, tmp.path(), "playbooks/logthrow").await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("trace-line"), "{}", text(&out));
+    assert!(!stdout.contains("trace-line"), "{}", text(&out));
+    assert!(stdout.contains("Execution failed!"), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn a_successful_run_prints_its_logs_on_stderr() {
+    let db = TestDb::new("run_logs_ok");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    sync_playbook(&db, tmp.path(), "say", LOGGING_PLAYBOOK).await;
+
+    let out = run(&db, tmp.path(), "playbooks/say").await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ok-line"), "{}", text(&out));
+    assert!(!stdout.contains("ok-line"), "{}", text(&out));
+    assert!(stdout.contains("Execution successful!"), "{}", text(&out));
+}
+
+#[tokio::test]
+async fn json_mode_returns_logs_and_keeps_them_off_stderr() {
+    let db = TestDb::new("run_logs_json");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    sync_playbook(&db, tmp.path(), "logthrow", LOGGING_THROW_PLAYBOOK).await;
+
+    let out = gecko(tmp.path())
+        .arg("--json")
+        .arg("--database")
+        .arg(&db.name)
+        .args(["run", "playbooks/logthrow"])
+        .output()
+        .await
+        .expect("spawn gecko run");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e})\n{}", text(&out)));
+    assert_eq!(
+        doc["execution"]["logs"],
+        serde_json::json!(["trace-line"]),
+        "{doc}"
+    );
+    assert_eq!(doc["execution"]["logs_truncated"], false, "{doc}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("trace-line"),
+        "{}",
+        text(&out)
+    );
+}
