@@ -251,6 +251,22 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
     outcome.with_logs(result.logs, result.logs_truncated)
 }
 
+/// Sends a settled run's closing events: its logs when it has an outcome, then,
+/// on every settled exit, the note that its index changes were not saved.
+fn close_run(
+    observer: &dyn Observer,
+    database: &str,
+    run_index: Option<&crate::ops::RunIndex>,
+    execution: Option<&ExecutionOutcome>,
+) {
+    if let Some(execution) = execution {
+        emit_logs(observer, execution);
+    }
+    if let Some(run_index) = run_index {
+        run_index.report(observer, database);
+    }
+}
+
 /// Sends a run's logs to `observer`: one [`RuntimeEvent::PlaybookLog`] per line, in
 /// order, then [`RuntimeEvent::PlaybookLogsTruncated`] if they were cut. Nothing is
 /// sent to an observer that wants no events.
@@ -576,15 +592,17 @@ impl Database {
         .await;
         // A run whose graph store lost the server is that failure, whatever the
         // script made of it.
-        let result =
-            self.inner
-                .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())?;
-
-        let execution = execution_outcome(result.execution);
-        emit_logs(&*self.observer, &execution);
-        if let Some(run_index) = &run_index {
-            run_index.report(&*self.observer, &self.name);
-        }
+        let settled = self
+            .inner
+            .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())
+            .map(|result| execution_outcome(result.execution));
+        close_run(
+            &*self.observer,
+            &self.name,
+            run_index.as_ref(),
+            settled.as_ref().ok(),
+        );
+        let execution = settled?;
         Ok(RunOutcome {
             database: self.name.clone(),
             run_id: run_ctx.run_id.to_string(),
@@ -873,6 +891,54 @@ mod tests {
             serde_json::from_str(r#"{"success":true,"output":1,"duration_ms":1}"#).unwrap();
         assert!(back.logs.is_empty());
         assert!(!back.logs_truncated);
+    }
+
+    /// A run index whose run changed a handle that never saves.
+    fn unsaved_change() -> crate::ops::RunIndex {
+        use crate::ops::resources::{DetachReason, OpenIndex, OpenMode};
+        let changed = Arc::new(mem_gecko::IndexChanged::default());
+        changed.mark();
+        crate::ops::RunIndex {
+            open: Arc::new(OpenIndex::new(
+                "unused.hnsw".into(),
+                gecko_semantic_index::HnswIndex::open_detached("unused.hnsw", "m", 4).unwrap(),
+                OpenMode::Detached(DetachReason::Contended),
+                Arc::new(mem_gecko::IndexDrift::default()),
+            )),
+            changed,
+        }
+    }
+
+    #[test]
+    fn a_run_closes_with_its_logs_then_its_index_note() {
+        let outcome = ExecutionOutcome::succeeded(json!(1), 1).with_logs(vec!["a".into()], false);
+        let recording = RecordingObserver::default();
+        close_run(&recording, "d", Some(&unsaved_change()), Some(&outcome));
+        assert!(
+            matches!(
+                recording.events().as_slice(),
+                [
+                    RuntimeEvent::PlaybookLog { .. },
+                    RuntimeEvent::IndexNotSaved { .. }
+                ]
+            ),
+            "{:?}",
+            recording.events()
+        );
+    }
+
+    #[test]
+    fn a_run_that_ends_in_an_error_still_sends_its_index_note() {
+        let recording = RecordingObserver::default();
+        close_run(&recording, "d", Some(&unsaved_change()), None);
+        assert!(
+            matches!(
+                recording.events().as_slice(),
+                [RuntimeEvent::IndexNotSaved { database, .. }] if database == "d"
+            ),
+            "{:?}",
+            recording.events()
+        );
     }
 
     #[test]

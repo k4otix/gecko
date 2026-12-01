@@ -128,8 +128,8 @@ long-lived process that will run next to CLI runs, and quite possibly next to a 
   temp files only if it can take the lock of an **existing** lock file
   (`try_acquire_existing`), holding it across the removal; `NotFound` removes as today;
   `Contended` or an I/O error on the existing lock file keeps the files and pushes an
-  `IndexCleanup::Warning` ("index cleanup for '<db>' was skipped: another process holds its
-  lock" / "…: <error>"), surfaced like `an_unlistable_index_dir_is_a_cleanup_warning`. A drop
+  `IndexCleanup::Warning` ("index cleanup for '<db>' was skipped: another runtime holds its
+  lock" / "…: its lock file failed: <error>"), surfaced like `an_unlistable_index_dir_is_a_cleanup_warning`. A drop
   never creates a lock file or the index directory.
 - **Promotion keeps the drift flag, and a superseded handle raises it.** The promoted
   `OpenIndex` takes the old handle's `drift: Arc<IndexDrift>` (raised, as for any open). A
@@ -148,11 +148,12 @@ long-lived process that will run next to CLI runs, and quite possibly next to a 
   no `mem:` scope, and a `mem:recall` run writes none. Every post-commit index change from a
   run goes through `MemWriter::spawn_hook`, so:
   - `MemWriter` records a per-run flag, set in `spawn_hook`, that the run changed the index;
-  - at the end of `Database::run_playbook`, beside `emit_logs`, for succeeded and failed
-    scripts alike: if the run changed the index and its handle does not save (detached at
+  - at the end of `Database::run_playbook`, after `emit_logs`, for succeeded and failed
+    scripts alike, and on a run error once the run settled: if the run changed the index and its handle does not save (detached at
     open, or evicted mid-run), send a new
     `RuntimeEvent::IndexNotSaved { database: String, reason: String }`, `reason` being
-    "another process holds its lock", "the index was evicted", or the lock's I/O error;
+    "another runtime holds its lock" (in this process or another), "the index was
+    evicted", or "its lock file failed: <error>";
   - `CliObserver` prints `note: index changes for '<db>' were kept in memory only: <reason>`
     on stderr; under `--json` the `NoopObserver` drops it;
   - a run on a locked handle that saved its changes and was then evicted before it ended

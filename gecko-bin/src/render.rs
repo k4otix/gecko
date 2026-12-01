@@ -414,8 +414,8 @@ mod tests {
     #[test]
     fn the_index_not_saved_note_names_the_database_and_reason() {
         assert_eq!(
-            index_not_saved_note("d", "another process holds its lock"),
-            "note: index changes for 'd' were kept in memory only: another process holds its lock"
+            index_not_saved_note("d", "another runtime holds its lock"),
+            "note: index changes for 'd' were kept in memory only: another runtime holds its lock"
         );
         assert_eq!(
             index_not_saved_note("d\x1b[2J", "x"),

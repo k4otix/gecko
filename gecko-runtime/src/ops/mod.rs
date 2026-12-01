@@ -421,7 +421,7 @@ mod tests {
                 matches!(
                     events.as_slice(),
                     [RuntimeEvent::IndexNotSaved { database, reason }]
-                        if database == "d" && reason == "another process holds its lock"
+                        if database == "d" && reason == "another runtime holds its lock"
                 ),
                 "{events:?}"
             );

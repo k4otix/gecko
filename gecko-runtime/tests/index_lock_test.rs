@@ -172,7 +172,7 @@ async fn only_the_lock_holder_saves_and_the_other_run_says_so() {
     assert!(events.iter().any(|e| matches!(
         e,
         RuntimeEvent::IndexNotSaved { database, reason }
-            if *database == name && reason == "another process holds its lock"
+            if *database == name && reason == "another runtime holds its lock"
     )));
 }
 

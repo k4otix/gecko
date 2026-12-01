@@ -599,13 +599,13 @@ fn remove_index_file(inner: &RuntimeInner, database: &str) -> Vec<IndexCleanup> 
         Ok(ExistingLockAttempt::NotFound) => None,
         Ok(ExistingLockAttempt::Contended) => {
             steps.push(IndexCleanup::Warning(format!(
-                "index cleanup for '{database}' was skipped: another process holds its lock"
+                "index cleanup for '{database}' was skipped: another runtime holds its lock"
             )));
             return steps;
         }
         Err(e) => {
             steps.push(IndexCleanup::Warning(format!(
-                "index cleanup for '{database}' was skipped: {e}"
+                "index cleanup for '{database}' was skipped: its lock file failed: {e}"
             )));
             return steps;
         }
@@ -861,7 +861,7 @@ pub(crate) mod tests {
         let steps = remove_index_file(&rt.inner, "d");
         assert_eq!(
             warnings(&steps),
-            vec!["index cleanup for 'd' was skipped: another process holds its lock".to_string()]
+            vec!["index cleanup for 'd' was skipped: another runtime holds its lock".to_string()]
         );
         assert_eq!(steps.len(), 1);
         assert!(file.exists() && tmp.exists());
@@ -901,7 +901,7 @@ pub(crate) mod tests {
         let warned = warnings(&steps);
         assert_eq!(steps.len(), 1);
         assert!(
-            warned[0].starts_with("index cleanup for 'd' was skipped: "),
+            warned[0].starts_with("index cleanup for 'd' was skipped: its lock file failed: "),
             "{}",
             warned[0]
         );

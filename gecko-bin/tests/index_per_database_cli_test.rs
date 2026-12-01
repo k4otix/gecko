@@ -286,7 +286,7 @@ async fn a_run_whose_index_lock_is_held_prints_the_note() {
         gecko_semantic_index::LockAttempt::Contended => panic!("contended"),
     };
     let note = format!(
-        "note: index changes for '{}' were kept in memory only: another process holds its lock",
+        "note: index changes for '{}' were kept in memory only: another runtime holds its lock",
         db.name
     );
 

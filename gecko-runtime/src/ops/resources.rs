@@ -24,7 +24,7 @@ pub(crate) type BuiltEmbedder = (Arc<dyn Embedder>, &'static str);
 /// Why a handle does not save its file.
 #[derive(Debug, Clone)]
 pub(crate) enum DetachReason {
-    /// Another handle, in this process or another, holds the file's lock.
+    /// Another runtime, in this process or another, holds the file's lock.
     Contended,
     /// The lock file could not be created or locked.
     Io(String),
@@ -93,9 +93,9 @@ impl OpenIndex {
         Some(match &self.mode {
             OpenMode::Locked => "the index was evicted".to_string(),
             OpenMode::Detached(DetachReason::Contended) => {
-                "another process holds its lock".to_string()
+                "another runtime holds its lock".to_string()
             }
-            OpenMode::Detached(DetachReason::Io(e)) => e.clone(),
+            OpenMode::Detached(DetachReason::Io(e)) => format!("its lock file failed: {e}"),
         })
     }
 
@@ -172,6 +172,8 @@ pub(crate) struct RunResources {
     indexes: Mutex<HashMap<String, IndexSlot>>,
     #[cfg(test)]
     pub(crate) index_opens: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) lock_probes: std::sync::atomic::AtomicUsize,
 }
 
 impl RunResources {
@@ -185,9 +187,12 @@ impl RunResources {
     }
 
     /// `database`'s index for `embedder`, opened from its file by the first call
-    /// for that database; concurrent first calls share that one open. A handle
-    /// whose database was evicted while it opened serves its callers but is
-    /// detached, so it never writes the file a later handle owns.
+    /// for that database; concurrent first calls share that one open. The open
+    /// takes the file's lock, or opens detached when another runtime holds it. A
+    /// later call on a cached detached handle tries the lock again and, once it is
+    /// free, serves a promoted handle in its place. A handle whose database was
+    /// evicted while it opened serves its callers but is detached, so it never
+    /// writes the file a later handle owns.
     pub(crate) async fn index(
         &self,
         cfg: &GeckoConfig,
@@ -195,14 +200,21 @@ impl RunResources {
         embedder: &Arc<dyn Embedder>,
     ) -> Result<Arc<OpenIndex>, RuntimeError> {
         let slot = self.slot(database);
+        // A call that opened the handle has just tried its lock; only a later call
+        // tries again.
+        let opened_here = AtomicBool::new(false);
         let opened = slot
-            .get_or_try_init(|| self.open_index(cfg, database, embedder))
+            .get_or_try_init(|| {
+                opened_here.store(true, Ordering::SeqCst);
+                self.open_index(cfg, database, embedder)
+            })
             .await;
         match opened {
             Ok(open) => {
                 let open = Arc::clone(open);
                 self.settle(database, &slot, &open).await;
-                if matches!(open.mode, OpenMode::Detached(_)) {
+                if matches!(open.mode, OpenMode::Detached(_)) && !opened_here.load(Ordering::SeqCst)
+                {
                     return Ok(self.promote_if_free(database, open, embedder).await);
                 }
                 Ok(open)
@@ -235,8 +247,8 @@ impl RunResources {
     /// afresh from the file, into the cache in its place; otherwise serves `open`.
     /// One run probes at a time; a run that waited finds the slot already
     /// promoted or evicted and serves what the cache holds, never probing against
-    /// the new holder's lock. The promoted handle shares `open`'s drift, raised, so
-    /// its first run reconciles with the graph.
+    /// the new holder's lock. The promoted handle shares `open`'s drift, raised
+    /// when it is installed, so its first run reconciles with the graph.
     async fn promote_if_free(
         &self,
         database: &str,
@@ -248,6 +260,8 @@ impl RunResources {
         if !self.caches(database, &open) {
             return self.cached_handle(database).unwrap_or(open);
         }
+        #[cfg(test)]
+        self.lock_probes.fetch_add(1, Ordering::SeqCst);
         let path = open.path.clone();
         let (model_id, dim) = (embedder.model_id().to_string(), embedder.dim());
         let probed = blocking("index lock probe", move || {
@@ -263,14 +277,13 @@ impl RunResources {
             Ok(Ok(Some(index))) => {
                 #[cfg(test)]
                 self.index_opens.fetch_add(1, Ordering::SeqCst);
-                open.drift.raise();
                 let fresh = OpenIndex::new(
                     open.path.clone(),
                     index,
                     OpenMode::Locked,
                     Arc::clone(&open.drift),
                 );
-                self.swap_in(database, &open, fresh).await
+                self.swap_in(database, &open, fresh, embedder).await
             }
             Ok(Ok(None)) => open,
             Ok(Err(e)) => {
@@ -284,15 +297,19 @@ impl RunResources {
         }
     }
 
-    /// Installs `fresh`, a locked handle, as `database`'s cached handle in place of
-    /// `old`, and marks `old` superseded, when the cache still holds `old`.
-    /// Otherwise (`old` was evicted, or another run promoted it first) detaches
-    /// `fresh`, releasing its lock, and serves what the cache holds, or `old`.
+    /// Installs `fresh`, a locked handle sharing `old`'s drift, as `database`'s
+    /// cached handle in place of `old`, marks `old` superseded and raises the
+    /// drift, when the cache still holds `old`. Otherwise (`old` was evicted, or
+    /// another run promoted it first) detaches `fresh`, releasing its lock, and
+    /// serves what the cache holds, or `old`. A cached handle that opened
+    /// detached against `fresh`'s lock is promoted in turn, now that the lock is
+    /// free.
     pub(crate) async fn swap_in(
         &self,
         database: &str,
         old: &Arc<OpenIndex>,
         fresh: OpenIndex,
+        embedder: &Arc<dyn Embedder>,
     ) -> Arc<OpenIndex> {
         let fresh = Arc::new(fresh);
         {
@@ -307,6 +324,7 @@ impl RunResources {
                     Arc::new(OnceCell::new_with(Some(Arc::clone(&fresh)))),
                 );
                 old.mark_superseded();
+                fresh.drift.raise();
                 return fresh;
             }
         }
@@ -314,8 +332,15 @@ impl RunResources {
         if let Err(e) = blocking("index detach", move || unused.index.detach()).await {
             tracing::warn!(database, error = %e, "semantic index: detach failed");
         }
-        self.cached_handle(database)
-            .unwrap_or_else(|| Arc::clone(old))
+        match self.cached_handle(database) {
+            Some(cached)
+                if !Arc::ptr_eq(&cached, old) && matches!(cached.mode, OpenMode::Detached(_)) =>
+            {
+                Box::pin(self.promote_if_free(database, cached, embedder)).await
+            }
+            Some(cached) => cached,
+            None => Arc::clone(old),
+        }
     }
 
     /// Whether `open` is the handle the cache holds for `database`.
@@ -357,7 +382,7 @@ impl RunResources {
                 Ok(LockAttempt::Contended) => {
                     tracing::debug!(
                         database = name,
-                        "semantic index: another process holds its lock; changes stay in memory"
+                        "semantic index: another runtime holds its lock; changes stay in memory"
                     );
                     (
                         HnswIndex::open_detached(&path, &model_id, dim),
@@ -687,7 +712,7 @@ mod tests {
         assert!(!other.saves());
         assert_eq!(
             other.not_saved_reason().as_deref(),
-            Some("another process holds its lock")
+            Some("another runtime holds its lock")
         );
         upsert(&other.index, "two");
         assert_eq!(std::fs::read(&held.path).unwrap(), saved);
@@ -826,11 +851,116 @@ mod tests {
             Arc::clone(&old.drift),
         );
         assert!(res2.evict_index("d"));
-        let served = res2.swap_in("d", &old, fresh).await;
+        old.drift.take();
+        let served = res2.swap_in("d", &old, fresh, &four_d()).await;
         assert!(Arc::ptr_eq(&served, &old));
         assert!(res2.cached_index("d").is_none());
         assert!(!old.is_superseded());
         assert!(!lock_held(dir.path()), "the fresh handle released its lock");
+        assert!(!old.drift.is_raised(), "a lost promotion raises no drift");
+    }
+
+    #[tokio::test]
+    async fn a_first_detached_open_does_not_probe_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt1, rt2) = (
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+        );
+        let _held = rt1
+            .inner
+            .resources
+            .index(&rt1.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        let res2 = &rt2.inner.resources;
+        res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        assert_eq!(
+            res2.lock_probes.load(Ordering::SeqCst),
+            0,
+            "the open tried it"
+        );
+        res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        assert_eq!(
+            res2.lock_probes.load(Ordering::SeqCst),
+            1,
+            "a later run probes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_winning_swap_raises_the_shared_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt1, rt2) = (
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+        );
+        let _first = rt1
+            .inner
+            .resources
+            .index(&rt1.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        let res2 = &rt2.inner.resources;
+        let old = res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        rt1.inner.resources.evict_index("d");
+        let fresh = OpenIndex::new(
+            dir.path().join("d.hnsw"),
+            HnswIndex::open_detached(dir.path().join("d.hnsw"), "stub", 4).unwrap(),
+            OpenMode::Locked,
+            Arc::clone(&old.drift),
+        );
+        old.drift.take();
+        let served = res2.swap_in("d", &old, fresh, &four_d()).await;
+        assert!(!Arc::ptr_eq(&served, &old));
+        assert!(served.drift.is_raised(), "the promoted handle reconciles");
+    }
+
+    /// A promotion that loses to an eviction and reopen in this runtime serves
+    /// the reopened handle promoted, not detached against the lock it just let go.
+    #[tokio::test]
+    async fn a_lost_promotion_promotes_the_handle_that_replaced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt1, rt2) = (
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+            runtime_at("127.0.0.1:1", indexed(dir.path())),
+        );
+        let _first = rt1
+            .inner
+            .resources
+            .index(&rt1.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        let res2 = &rt2.inner.resources;
+        let old = res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        rt1.inner.resources.evict_index("d");
+
+        let path = dir.path().join("d.hnsw");
+        let lock =
+            match gecko_semantic_index::IndexLock::try_acquire(&dir.path().join("d.hnsw.lock"))
+                .unwrap()
+            {
+                gecko_semantic_index::LockAttempt::Acquired(l) => l,
+                gecko_semantic_index::LockAttempt::Contended => panic!("contended"),
+            };
+        let fresh = OpenIndex::new(
+            path.clone(),
+            HnswIndex::open_locked(&path, "stub", 4, lock).unwrap(),
+            OpenMode::Locked,
+            Arc::clone(&old.drift),
+        );
+        res2.evict_index("d");
+        let reopened = res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        assert!(
+            matches!(reopened.mode, OpenMode::Detached(_)),
+            "fresh holds the lock"
+        );
+
+        let served = res2.swap_in("d", &old, fresh, &four_d()).await;
+        assert!(matches!(served.mode, OpenMode::Locked), "{:?}", served.mode);
+        assert!(served.saves());
+        let cached = res2.cached_index("d").unwrap();
+        assert!(Arc::ptr_eq(&cached, &served));
     }
 
     /// A superseded handle and its promoted successor, sharing a raised drift.
@@ -909,6 +1039,8 @@ mod tests {
             .unwrap();
         assert!(matches!(open.mode, OpenMode::Detached(DetachReason::Io(_))));
         assert!(!open.saves());
+        let reason = open.not_saved_reason().unwrap();
+        assert!(reason.starts_with("its lock file failed: "), "{reason}");
         upsert(&open.index, "x");
         assert_eq!(open.index.len(), 1);
         assert!(!open.path.exists());
