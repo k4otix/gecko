@@ -214,8 +214,12 @@ One adapter pair in `lib.rs` (cf. `gecko-bin/src/render.rs`):
 - **Playbook ran and failed** (`!execution.success()`): the full run result, with
   `isError: true`, so the agent gets both the error signal and `run_id`, `failure.kind`,
   output and logs. No `structuredContent`.
-- **Protocol errors** (unknown or disabled tool, parameters that don't match the schema):
-  JSON-RPC errors from `rmcp`.
+- **Arguments that don't match the schema** (unknown field, wrong type, missing field):
+  an `INVALID_INPUT` envelope on field `arguments`, with `isError: true`. A tool result,
+  not a JSON-RPC error, so the agent sees it and can correct the call. `rmcp`'s own
+  extractor would return plain text without the envelope, so each tool parses its
+  arguments itself, while still listing its typed schema.
+- **Protocol errors** (an unknown or disabled tool): JSON-RPC errors from `rmcp`.
 - A DTO that fails to serialize becomes an `INTERNAL` envelope, never a panic.
 
 The run result is a `gecko-mcp`-local wrapper, so `RunOutcome`'s CLI contract is
@@ -283,7 +287,7 @@ snapshot between processes, and the watermark fixes the visibility half properly
   Stage 3's slim build is exercised). The test builds a `GeckoMcp` in process over a duplex
   transport and has it run a belief-writing playbook, so it holds the lock. It then spawns
   `CARGO_BIN_EXE_gecko` running a belief-writing playbook on the same database, which must
-  print the `IndexNotSaved` note and leave the `.hnsw` file's bytes and mtime unchanged.
+  print the `IndexNotSaved` note and leave the `.hnsw` file's bytes unchanged.
   Both runs' beliefs are in TypeDB. The test does not assert that the MCP side's index
   sees the CLI's belief: an open index reconciles only on first use, after a failure, or
   on promotion, and the watermark that triggers a reconcile on another process's write is
