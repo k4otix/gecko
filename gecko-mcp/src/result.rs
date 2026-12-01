@@ -106,48 +106,72 @@ pub(crate) fn err_result(err: &RuntimeError, notes: Vec<String>) -> CallToolResu
 /// The JSON text of an error body within [`MAX_RESULT_BYTES`]. Over the cap,
 /// `error.details` is left out when the body is over it even without notes, with a
 /// first note naming the details' size; then the leading notes that fit are kept,
-/// followed by one saying how many were left out; a body still over the cap becomes
-/// an `INTERNAL` envelope naming its size.
+/// followed by one saying how many were left out. If that is still over the cap with
+/// `details` kept, it is tried once more with `details` left out. A body still over
+/// the cap becomes an `INTERNAL` envelope naming its size.
 fn error_text(envelope: ErrorEnvelope, notes: Vec<String>) -> String {
-    let mut body = ErrorBody {
+    let body = ErrorBody {
         error: envelope,
+        notes,
+    };
+    let json = match serialize(&body, "serializing the error") {
+        Ok(json) => json,
+        Err(e) => return internal_text(e.to_string()),
+    };
+    if json.len() <= MAX_RESULT_BYTES {
+        return json;
+    }
+    let ErrorBody { error, notes } = body;
+    let bare = ErrorBody {
+        error: error.clone(),
         notes: Vec::new(),
     };
-    let bare = match serialize(&body, "serializing the error") {
+    let bare = match serialize(&bare, "serializing the error") {
         Ok(json) => json.len(),
         Err(e) => return internal_text(e.to_string()),
     };
-    if bare > MAX_RESULT_BYTES
-        && let Some(details) = body.error.details.take()
-    {
+    let mut attempts = vec![bare > MAX_RESULT_BYTES];
+    if bare <= MAX_RESULT_BYTES && error.details.is_some() {
+        attempts.push(true);
+    }
+    let mut size = json.len();
+    for drop_details in attempts {
+        match fit_notes(error.clone(), notes.clone(), drop_details) {
+            Ok(json) if json.len() <= MAX_RESULT_BYTES => return json,
+            Ok(json) => size = json.len(),
+            Err(e) => return internal_text(e.to_string()),
+        }
+    }
+    over_limit("the error result", size)
+}
+
+/// The JSON text of `error` with `notes`, `details` left out when `drop_details`
+/// (with a first note naming its size), and the notes cut to the leading ones that
+/// fit. The text may still exceed [`MAX_RESULT_BYTES`].
+fn fit_notes(
+    mut error: ErrorEnvelope,
+    notes: Vec<String>,
+    drop_details: bool,
+) -> Result<String, RuntimeError> {
+    let mut all = Vec::with_capacity(notes.len() + 1);
+    if drop_details && let Some(details) = error.details.take() {
         let size = details.to_string().len();
-        body.notes.push(format!(
+        all.push(format!(
             "error.details of {size} bytes were left out to fit the {MAX_RESULT_BYTES}-byte \
              result limit"
         ));
     }
-    body.notes.extend(notes);
-    let mut json = match serialize(&body, "serializing the error") {
-        Ok(json) => json,
-        Err(e) => return internal_text(e.to_string()),
-    };
-    if json.len() > MAX_RESULT_BYTES && !body.notes.is_empty() {
-        let notes = std::mem::take(&mut body.notes);
-        body.notes = vec![left_out(notes.len(), "notes")];
-        let base = match serialize(&body, "serializing the error") {
-            Ok(json) => json.len(),
-            Err(e) => return internal_text(e.to_string()),
-        };
-        body.notes = keep_leading(notes, base, "notes");
-        json = match serialize(&body, "serializing the error") {
-            Ok(json) => json,
-            Err(e) => return internal_text(e.to_string()),
-        };
+    all.extend(notes);
+    let mut body = ErrorBody { error, notes: all };
+    let json = serialize(&body, "serializing the error")?;
+    if json.len() <= MAX_RESULT_BYTES || body.notes.is_empty() {
+        return Ok(json);
     }
-    if json.len() > MAX_RESULT_BYTES {
-        return over_limit("the error result", json.len());
-    }
-    json
+    let notes = std::mem::take(&mut body.notes);
+    body.notes = vec![left_out(notes.len(), "notes")];
+    let base = serialize(&body, "serializing the error")?.len();
+    body.notes = keep_leading(notes, base, "notes");
+    serialize(&body, "serializing the error")
 }
 
 /// The text of an `INTERNAL` envelope saying `what` is `size` bytes, over the cap.
@@ -827,6 +851,36 @@ mod tests {
         assert!(note.contains("error.details"), "{note}");
         assert!(note.contains(&size.to_string()), "{note}");
         assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
+    }
+
+    #[test]
+    fn details_are_left_out_when_they_leave_no_room_for_any_note() {
+        let details = json!("d".repeat(500_000));
+        let with_message = |message: &str| {
+            let mut envelope = invalid(message).to_envelope();
+            envelope.details = Some(details.clone());
+            envelope
+        };
+        let base = serde_json::to_string(&ErrorBody {
+            error: with_message(""),
+            notes: vec![],
+        })
+        .unwrap()
+        .len();
+        // Under the cap without notes, but too full for even a "left out" note.
+        let envelope = with_message(&"m".repeat(MAX_RESULT_BYTES - 10 - base));
+        let text = error_text(envelope, vec!["n".into()]);
+        assert!(text.len() <= MAX_RESULT_BYTES);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "not INTERNAL");
+        assert!(body["error"].get("details").is_none());
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].as_str().unwrap().contains("error.details"),
+            "{notes:?}"
+        );
+        assert_eq!(notes[1], "n");
     }
 
     #[test]

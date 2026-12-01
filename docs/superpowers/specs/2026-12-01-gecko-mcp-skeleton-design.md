@@ -93,9 +93,10 @@ the GECKO-shaped surface and never becomes a second raw-write tool.
    resolves.
 
 **Run events (the `Observer`).**
-1. **Collect per call, return in the result (chosen).** Each tool call uses its own
-   collecting observer (a `Mutex<Vec<RuntimeEvent>>`, synchronous, no channel). Notes the
-   agent should see, such as `IndexNotSaved`, go into the result as `notes`.
+1. **Collect per call, return in the result (chosen).** Each `run` and `sync` call uses
+   its own collecting observer (synchronous, no channel) that keeps only its kind's events
+   as note strings in a `Mutex<Vec<String>>`: `IndexNotSaved` for `run`, `BundleWarning`
+   for `sync`. Those go into the result as `notes`; `status` and `query` take no observer.
 2. *Forward as MCP log notifications* through a bounded channel and an ordered forwarder
    that flushes before the response. That only pays off once something actually streams.
 
@@ -171,7 +172,7 @@ the GECKO-shaped surface and never becomes a second raw-write tool.
 ### The server (`lib.rs`)
 
 `GeckoMcp { db: Database, policy: ToolPolicy, runs: Arc<Semaphore> }`, built by
-`GeckoMcp::new(db, McpConfig)`. Its documentation states that `run` needs a multi-thread
+`GeckoMcp::new(db, ToolPolicy)`. Its documentation states that `run` needs a multi-thread
 Tokio runtime (`run_playbook` refuses any other), which binds Stage 3's host too.
 
 `tools/list` returns only the tools the policy enables. A call to a disabled tool is
@@ -254,7 +255,8 @@ that fit and ends them with one saying `<N> more warnings were left out to fit t
 1048576-byte result limit`. An error result over the cap first leaves out
 `error.details` when the body is over the cap even without notes, with a first note
 naming the details' size; then it keeps the leading notes that fit, ending with one
-saying `<N> more notes were left out to fit the 1048576-byte result limit`. Any result
+saying `<N> more notes were left out to fit the 1048576-byte result limit`. If that is
+still over the cap with `error.details` kept, it is tried once more with them left out. Any result
 still over the cap, success or error, becomes an `INTERNAL` error naming its size and
 the limit. Nothing is cut silently.
 

@@ -736,6 +736,12 @@ mod tests {
             path_sources(&other, &PathEnv::default()).unwrap(),
             vec![src("semantic_index.dir", "/idx")]
         );
+        let without_model_path = index_cfg("other", Some("/idx"));
+        assert_eq!(
+            path_sources(&without_model_path, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")],
+            "no cache root is needed, so an unresolvable one is no error"
+        );
     }
 
     #[test]
