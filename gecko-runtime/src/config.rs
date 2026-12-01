@@ -295,7 +295,7 @@ impl GeckoConfig {
     /// Parses the text of the `gecko.toml` at `path`. A failure names
     /// `identity.actor` when that key is present and is not a valid actor name,
     /// even if another key is also at fault; any other failure names no field.
-    fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
+    pub fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
         let parse_err = match toml::from_str::<GeckoConfig>(text) {
             Ok(cfg) => return Ok(cfg),
             Err(e) => e,
@@ -333,7 +333,10 @@ impl GeckoConfig {
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
-pub use paths::{cache_dir, index_dir, index_file, index_lock_file, model_path};
+pub use paths::{
+    PathEnv, PathSource, cache_dir, index_dir, index_file, index_lock_file, model_path,
+    path_sources,
+};
 pub(crate) use paths::{model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
