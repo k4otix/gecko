@@ -29,3 +29,12 @@ rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 gecko-semantic-index = { path = "../core/gecko-semantic-index", default-features = false }
 tempfile = "3.27.0"
 tokio = { workspace = true }
+
+[[bin]]
+name = "gecko-mcp"
+path = "src/main.rs"
+required-features = ["stdio"]
+
+[[test]]
+name = "stdio_test"
+required-features = ["stdio"]

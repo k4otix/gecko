@@ -147,10 +147,24 @@ jobs:
       - name: Clippy (gecko-runtime, no orchestrate)
         run: cargo clippy -p gecko-runtime --no-default-features --all-targets --locked -- -D warnings
 
+      # The workspace build drops `stdio` with the default features, so these are the
+      # only steps that lint the `gecko-mcp` binary and its subprocess test, and the
+      # library built without it.
+      - name: Clippy (gecko-mcp, stdio)
+        run: cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets --locked -- -D warnings
+
+      - name: Clippy (gecko-mcp, library only)
+        run: cargo clippy -p gecko-mcp --no-default-features --all-targets --locked -- -D warnings
+
       # The tests gated on `cfg(not(feature = "orchestrate"))` run only in a build
       # without the feature, which the workspace test step below never makes.
       - name: Test (gecko-runtime, no orchestrate)
         run: cargo nextest run -p gecko-runtime --no-default-features --lib --locked
+
+      # The subprocess test needs the `gecko-mcp` binary, which only a build with
+      # `stdio` makes, and reaches the TypeDB service above.
+      - name: Test (gecko-mcp, stdio)
+        run: cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber --locked
 
       # Structural guard: this job must NEVER compile candle. `--no-default-
       # features` drops `real-embedder` (default-on since P4), so candle should
