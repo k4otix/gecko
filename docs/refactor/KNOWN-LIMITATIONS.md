@@ -356,6 +356,12 @@ that differ only in case on a case-insensitive filesystem, or same-named databas
 two servers) share its lock too, so the second opens detached instead of overwriting the
 first's saves.
 
+`gecko-mcp` takes that lock on first index use, not at startup, and holds it for the
+session. While it runs, CLI runs on that database leave their index changes unsaved
+(they say so), and the server's recall misses their beliefs until it restarts, until
+the per-database watermark lands. One server serves one database, and it sends no live
+MCP notifications.
+
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first run, then again only after an
 update to it failed: a reconciliation that could not embed or store an item (for
