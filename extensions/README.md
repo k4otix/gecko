@@ -33,6 +33,61 @@ Register it in the Assembler (`build_extensions` in `gecko-runtime/src/config.rs
 build the extension only inside the CLI arms that use it — a typo in
 `[extensions] enabled` must not break unrelated commands like `up`/`drop`.
 
+### Registering an extension from another crate
+
+A program that embeds `gecko-runtime` registers its own extensions on the runtime
+builder, under the key `gecko.toml` lists them by, with no change to this repository:
+
+```rust
+let rt = GeckoRuntime::builder(cfg, conn)
+    .with_extension("my-ext", || Box::new(MyExt::new()))
+    .build();
+```
+
+```toml
+[extensions]
+enabled = ["my-ext"]
+```
+
+- The extension is assembled only when `enabled` lists its key, lazily, like a built-in
+  one, and its schema goes through the same core/mem checks and belief-edge registry.
+- The keys `mem` and `cyber` are reserved, and registering one, an empty or padded key,
+  or a key twice panics. An unregistered key in `enabled` is the usual
+  `unknown or not-compiled extension` error.
+- Two activated extensions with the same `name()` are refused: host calls are
+  dispatched by that name.
+
+An extension whose imports need the graph, the belief-edge writer or the run's
+identity adds a **bridge layer** (see [Host-import seams](#host-import-seams-which-one-to-use)). A layer
+wraps the host bridge after mem's and cyber's, receives a `BridgeContext`, and must
+return `next` untouched when its extension is not activated. The returned callback
+outlives the context, so it clones what it keeps:
+
+```rust
+let rt = GeckoRuntime::builder(cfg, conn)
+    .with_extension("my-ext", || Box::new(MyExt::new()))
+    .with_bridge_layer(|ctx, next| {
+        if !ctx.extensions.iter().any(|e| e.name() == "my-ext") {
+            return Ok(next);
+        }
+        let graph = Arc::clone(&ctx.graph);
+        let edges = (ctx.edge_writer_for)("my-ext")?;
+        let run_ctx = ctx.run_ctx.clone();
+        Ok(Arc::new(move |ext, func, args| {
+            if ext != "my-ext" {
+                return next(ext, func, args);
+            }
+            my_ext::dispatch(&graph, &edges, &run_ctx, func, args)
+        }))
+    })
+    .build();
+```
+
+The S3 scope gate refuses an ungranted call before any layer sees it, and a server
+lost through `ctx.graph` is reported with the run as `TYPEDB_UNREACHABLE`. A layer
+never receives mem's writer; `edge_writer_for` gives it the writer bound to the edges
+an extension's schema declares.
+
 ## The schema fragment
 
 - Subtype the core **`concept`** for records (observed, authoritative facts). It is
