@@ -34,6 +34,8 @@ pub type EdgeWriterLookup<'a> =
 /// The callback a layer returns outlives this context, so a layer clones what its
 /// callback keeps (`ctx.database.to_string()`, `ctx.run_ctx.clone()`,
 /// `Arc::clone(&ctx.graph)`) and resolves `edge_writer_for` before it returns.
+/// Only the runtime builds one; it may gain fields.
+#[non_exhaustive]
 pub struct BridgeContext<'a> {
     /// The database the run executes against.
     pub database: &'a str,
@@ -47,8 +49,8 @@ pub struct BridgeContext<'a> {
     pub extensions: &'a [Box<dyn GeckoExtension>],
     /// The belief-edge writer bound to the edges an extension's schema declares,
     /// cyber's included: a layer is trusted host code compiled into the binary. It
-    /// fails for an extension that declares none. The `MemWriter` itself is never
-    /// handed out.
+    /// fails, as a config error naming the extension, for one that declares none.
+    /// The `MemWriter` itself is never handed out.
     pub edge_writer_for: &'a EdgeWriterLookup<'a>,
 }
 
@@ -107,6 +109,10 @@ impl GeckoRuntimeBuilder {
     /// call first. A layer that fails fails the run before its script starts. The
     /// S3 scope gate runs before every layer, and the run's stop flag is checked
     /// after it.
+    ///
+    /// Both the layer and the callback it returns run synchronously on a runtime
+    /// worker inside `run_playbook`: async work goes through `block_in_place` and
+    /// `Handle::block_on`, and slow setup belongs in the callback, not the layer.
     ///
     /// A layer serving one extension checks that it is activated and otherwise
     /// returns `next` untouched:

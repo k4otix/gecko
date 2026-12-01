@@ -287,9 +287,13 @@ pub(crate) async fn build_host_bridge(
     // The builder's layers wrap last, in registration order, so the last registered
     // sees a call first.
     let edge_writer_for = |extension: &str| {
-        mem_writer
-            .edge_writer_for(extension)
-            .map_err(|e| RuntimeError::internal("resolving a belief-edge writer", e))
+        mem_writer.edge_writer_for(extension).map_err(|e| {
+            RuntimeError::config(
+                None,
+                &format!("no belief-edge writer for extension '{extension}'"),
+                e,
+            )
+        })
     };
     let ctx = crate::BridgeContext {
         database,
@@ -757,24 +761,50 @@ mod tests {
         #[cfg(not(feature = "cyber"))]
         let enabled: &[&str] = &[];
         let outcomes: Arc<std::sync::Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+        let refusal: Arc<std::sync::Mutex<Option<RuntimeError>>> = Arc::default();
         let record = Arc::clone(&outcomes);
+        let refused = Arc::clone(&refusal);
         let rt = layered(enabled)
             .with_bridge_layer(move |ctx, next| {
                 let mut outcomes = record.lock().unwrap();
                 for name in ["mem-gecko", "cyber-gecko"] {
                     outcomes.push((name, (ctx.edge_writer_for)(name).is_ok()));
                 }
+                *refused.lock().unwrap() = (ctx.edge_writer_for)("mem-gecko").err();
                 Ok(next)
             })
             .build();
         bridge_of(&rt, lazy_store(&rt)).await.unwrap();
         let outcomes = outcomes.lock().unwrap();
         assert_eq!(outcomes[0], ("mem-gecko", false), "mem declares no edges");
+        match refusal.lock().unwrap().take() {
+            Some(RuntimeError::Config { message, .. }) => {
+                assert!(message.contains("mem-gecko"), "{message}");
+            }
+            other => panic!("expected a Config error naming the extension, got {other:?}"),
+        }
         assert_eq!(
             outcomes[1],
             ("cyber-gecko", cfg!(feature = "cyber")),
             "cyber's edges are served only when cyber is activated"
         );
+    }
+
+    /// Regression test: a registered extension whose schema declares a belief edge
+    /// gets its edge writer from the context.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_custom_extension_with_a_belief_edge_gets_its_edge_writer() {
+        let served: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+        let record = Arc::clone(&served);
+        let rt = layered(&["edge"])
+            .with_extension("edge", || Box::new(crate::config::EdgeExt))
+            .with_bridge_layer(move |ctx, next| {
+                *record.lock().unwrap() = Some((ctx.edge_writer_for)("edge-ext").is_ok());
+                Ok(next)
+            })
+            .build();
+        bridge_of(&rt, lazy_store(&rt)).await.unwrap();
+        assert_eq!(*served.lock().unwrap(), Some(true));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -466,13 +466,23 @@ pub(crate) fn build_extensions(
     let mut named: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (extension, key) in extensions.iter().zip(&keys) {
         if let Some(first) = named.insert(extension.name(), key) {
+            let name = extension.name();
+            let message = if first == "mem" {
+                // mem is forced on, so only the other extension can give way.
+                format!(
+                    "extension '{key}' is named '{name}', the name of the always-on mem \
+                     substrate; host calls are dispatched by that name, so rename or remove \
+                     '{key}'"
+                )
+            } else {
+                format!(
+                    "extensions '{first}' and '{key}' are both named '{name}'; host calls are \
+                     dispatched by that name, so enable only one of them"
+                )
+            };
             return Err(RuntimeError::config_message(
                 Some("extensions.enabled"),
-                format!(
-                    "extensions '{first}' and '{key}' are both named '{}'; host calls are \
-                     dispatched by that name, so enable only one of them",
-                    extension.name()
-                ),
+                message,
             ));
         }
     }
@@ -552,6 +562,55 @@ impl GeckoExtension for NamedExt {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("{} exposes no import '{name}'", self.0))
+    }
+}
+
+/// An extension whose schema declares one belief edge, `custom-link`, from a
+/// belief to a concept, for edge-writer tests.
+#[cfg(test)]
+pub(crate) struct EdgeExt;
+
+#[cfg(test)]
+static EDGE_EXT_EDGES: [gecko_extension_api::BeliefEdgeDecl; 1] =
+    [gecko_extension_api::BeliefEdgeDecl {
+        relation: "custom-link",
+        belief_role: "linking-belief",
+        roles: &[gecko_extension_api::RoleDecl {
+            role: "linked-concept",
+            player: "concept",
+            key: "concept-id",
+        }],
+        owned_attrs: &[],
+    }];
+
+#[cfg(test)]
+impl GeckoExtension for EdgeExt {
+    fn name(&self) -> &str {
+        "edge-ext"
+    }
+
+    fn schema(&self) -> &str {
+        "define\n  relation custom-link @doc(\"Links a belief to a concept, for tests.\"),\n      \
+         relates linked-concept @card(1) @doc(\"The concept the belief is about.\"),\n      \
+         relates linking-belief @card(1) @doc(\"The belief carrying the link.\");\n  \
+         concept plays custom-link:linked-concept;\n  \
+         belief plays custom-link:linking-belief;"
+    }
+
+    fn belief_edges(&self) -> &[gecko_extension_api::BeliefEdgeDecl] {
+        &EDGE_EXT_EDGES
+    }
+
+    fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {
+        vec![]
+    }
+
+    fn call_import(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("edge-ext exposes no import '{name}'"))
     }
 }
 
@@ -829,9 +888,13 @@ mod tests {
 
         let (shadow, _) = registered("shadow-mem", "mem-gecko");
         let message = config_error(build_extensions(&cfg_with(&["shadow-mem"]), &[shadow]));
-        for part in ["shadow-mem", "mem-gecko"] {
+        for part in ["shadow-mem", "mem-gecko", "rename or remove"] {
             assert!(message.contains(part), "{part}: {message}");
         }
+        assert!(
+            !message.contains("enable only one"),
+            "mem cannot be disabled: {message}"
+        );
 
         #[cfg(feature = "cyber")]
         {
