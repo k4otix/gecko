@@ -1,0 +1,31 @@
+[package]
+name = "gecko-mcp"
+description = "A stdio MCP server over gecko-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["stdio", "cyber", "real-embedder"]
+stdio = ["dep:clap", "dep:tracing-subscriber", "rmcp/transport-io"]
+cyber = ["gecko-runtime/cyber"]
+real-embedder = ["gecko-runtime/real-embedder"]
+
+[dependencies]
+gecko-runtime = { path = "../gecko-runtime", default-features = false }
+rmcp = { workspace = true, features = ["server", "macros", "schemars"] }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true, features = ["env"], optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+gecko-semantic-index = { path = "../core/gecko-semantic-index", default-features = false }
+tempfile = "3.27.0"
+tokio = { workspace = true }
