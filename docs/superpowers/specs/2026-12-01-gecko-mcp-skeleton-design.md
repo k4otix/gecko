@@ -128,7 +128,8 @@ the GECKO-shaped surface and never becomes a second raw-write tool.
   silently run with the mem substrate only, the `system` actor and no index.
 - `--database <name>` is required, validated (trimmed, non-empty, no control characters)
   and never defaulted.
-- Connection: `--address`, `--username`, `--tls` and `--ca-cert` as on the CLI. The
+- Connection: `--address`, `--username`, `--tls` and `--ca-cert` as on the CLI;
+  `--ca-cert` requires `--tls` and must be an absolute path, or startup fails. The
   password follows standard precedence: `--password`, else `GECKO_TYPEDB_PASSWORD`, else
   the CLI's default (`#[arg(long, env = "GECKO_TYPEDB_PASSWORD", default_value = "password")]`),
   so an MCP client config can put it in its `env` block instead of the process arguments.
@@ -240,16 +241,22 @@ struct McpRunResult {
 budget is cut on a UTF-8 character boundary. `logs_truncated` becomes
 `execution.logs_truncated || capped_here`, so N17's own cut is never cleared.
 
-**Result cap.** A result's serialized JSON text is at most `MAX_RESULT_BYTES` (1 MiB);
-`structuredContent` repeats it, so a result stays well under `rmcp`'s 16 MiB line limit.
-A run result over the cap keeps everything but `execution.output`, which becomes `null`,
-and adds a note naming the size and the limit (and, for a successful run, that its writes
+**Result cap.** Every tool result's serialized JSON text is at most `MAX_RESULT_BYTES`
+(1 MiB); `structuredContent` repeats it, so a result stays well under `rmcp`'s 16 MiB line
+limit. A run result over the cap with a non-null `execution.output` sets it to `null` and
+adds a note naming the size and the limit (and, for a successful run, that its writes
 are committed); `isError` is unchanged. A failed run still over the cap keeps the head
-of its failure message that fits, cut on a char boundary, with a note naming the
-message's original size and the limit; `run_id` and `failure.kind` stay. Only a result
-still over the cap after that becomes an `INTERNAL` error. A query answer over the cap is
-refused as `INVALID_INPUT` on `tql`, asking for a narrower query or a lower `limit`.
-Nothing is cut silently.
+of its failure message whose JSON-escaped text fits, cut on a char boundary, with a note
+naming the message's original size and the limit; `run_id` and `failure.kind` stay. A
+query answer over the cap is refused as `INVALID_INPUT` on `tql`, asking for a narrower
+query or a lower `limit`. A successful sync over the cap keeps the leading `warnings`
+that fit and ends them with one saying `<N> more warnings were left out to fit the
+1048576-byte result limit`. An error result over the cap first leaves out
+`error.details` when the body is over the cap even without notes, with a first note
+naming the details' size; then it keeps the leading notes that fit, ending with one
+saying `<N> more notes were left out to fit the 1048576-byte result limit`. Any result
+still over the cap, success or error, becomes an `INTERNAL` error naming its size and
+the limit. Nothing is cut silently.
 
 **Notes** are the collected events the agent should act on, rendered as one line each:
 `IndexNotSaved` (database and reason) on `run`, and `BundleWarning`s on a `sync` that fails.

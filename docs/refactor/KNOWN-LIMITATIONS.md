@@ -363,9 +363,11 @@ the per-database watermark lands. One server serves one database, and it sends n
 MCP notifications. If the client closes stdin while a `run` is in flight, the server
 waits up to five seconds for its reply and then shuts down without waiting for the run
 to finish: writes the run already committed stay in TypeDB, and the index catches up
-at the next reconcile. `sync` confirms the canonical bundle directory is still a
-directory and not a symlink just before parsing it, but a parent directory swapped for
-a symlink after that check can still redirect the parse outside the sync roots.
+at the next reconcile. `sync` re-checks only the last component of the canonical
+bundle path, confirming it is still a directory and not a symlink, just before the
+parse. An intermediate directory swapped for a symlink is not caught, and the bundle
+directory itself can still be swapped between that re-check and the parse `sync_okf`
+runs on the blocking pool; either can redirect the parse outside the sync roots.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first run, then again only after an
