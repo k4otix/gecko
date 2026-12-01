@@ -240,6 +240,14 @@ struct McpRunResult {
 budget is cut on a UTF-8 character boundary. `logs_truncated` becomes
 `execution.logs_truncated || capped_here`, so N17's own cut is never cleared.
 
+**Result cap.** A result's serialized JSON text is at most `MAX_RESULT_BYTES` (1 MiB);
+`structuredContent` repeats it, so a result stays well under `rmcp`'s 16 MiB line limit.
+A run result over the cap keeps everything but `execution.output`, which becomes `null`,
+and adds a note naming the size and the limit (and, for a successful run, that its writes
+are committed); `isError` is unchanged. A query answer over the cap is refused as
+`INVALID_INPUT` on `tql`, asking for a narrower query or a lower `limit`. Nothing is cut
+silently.
+
 **Notes** are the collected events the agent should act on, rendered as one line each:
 `IndexNotSaved` (database and reason) on `run`, and `BundleWarning`s on a `sync` that fails.
 A successful `sync` returns `SyncOkfOutcome` unwrapped, because its `warnings` already

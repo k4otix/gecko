@@ -151,11 +151,11 @@ sync_roots = []              # absolute folders; non-empty lists `sync` for bund
 max_concurrent_runs = 4      # runs beyond this wait for a permit
 ```
 
-`query` runs in a read transaction with a `limit` of at most 1000. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder.
+`query` runs in a read transaction with a `limit` of at most 1000. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
 
 Every configured path that decides a path the server uses must be absolute: the winning source of the cache root (`GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME` or `HOME`), `[semantic_index] dir`, `model_path` for a real embedder, and `sync_roots`. `~` is not expanded.
 
-Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB.
+Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. A result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a query answer over it is `INVALID_INPUT` on `tql`.
 
 **Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, `belief-validity` and the supersede and retract rules, the belief-edge registry and the semantic index, and can leave rows that a later `schema-init` upgrade refuses. Even its reads bypass `visible-to` and mint no `retrieval-event`.
 
