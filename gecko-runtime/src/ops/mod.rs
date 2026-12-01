@@ -249,6 +249,10 @@ pub(crate) async fn build_host_bridge(
     #[cfg(feature = "cyber")]
     let cyber_active = extensions.iter().any(|e| e.name() == "cyber-gecko");
 
+    // The builder's layers see the run's own store and the activated extensions.
+    let graph: Arc<dyn gecko_extension_api::GraphReader> = store.clone();
+    let activated = Arc::clone(&extensions);
+
     // The base bridge dispatches plain host imports over the activated extensions.
     let base_cb: ExtensionCallback = Arc::new(move |ext_name, func_name, args| {
         for ext in extensions.iter() {
@@ -280,7 +284,28 @@ pub(crate) async fn build_host_bridge(
         mem_cb
     };
 
-    Ok(mem_cb)
+    // The builder's layers wrap last, in registration order, so the last registered
+    // sees a call first.
+    let edge_writer_for = |extension: &str| {
+        mem_writer.edge_writer_for(extension).map_err(|e| {
+            RuntimeError::config(
+                None,
+                &format!("no belief-edge writer for extension '{extension}'"),
+                e,
+            )
+        })
+    };
+    let ctx = crate::BridgeContext {
+        database,
+        run_ctx,
+        graph,
+        extensions: &activated,
+        edge_writer_for: &edge_writer_for,
+    };
+    inner
+        .bridge_layers
+        .iter()
+        .try_fold(mem_cb, |next, layer| layer(&ctx, next))
 }
 
 /// The belief-edge writer bound to cyber-gecko's declared edges, for the detect
@@ -629,5 +654,200 @@ mod tests {
             err.to_string().contains("declares no belief edges"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A builder over an unreachable server with `NamedExt("x-ext")` registered as
+    /// `x`, and `enabled` activated.
+    fn layered(enabled: &[&str]) -> crate::GeckoRuntimeBuilder {
+        let cfg = crate::GeckoConfig {
+            extensions: crate::config::ExtSel {
+                enabled: enabled.iter().map(|s| s.to_string()).collect(),
+            },
+            ..crate::GeckoConfig::default()
+        };
+        crate::GeckoRuntime::builder(cfg, crate::tests::conn_at("127.0.0.1:1"))
+            .with_extension("x", || Box::new(crate::config::NamedExt("x-ext")))
+    }
+
+    /// A store over an unreachable server that connects on first use.
+    fn lazy_store(rt: &crate::GeckoRuntime) -> Arc<RouterGraphStore> {
+        Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            rt.inner.router("bridge-rig"),
+        ))))
+    }
+
+    /// The host bridge `rt` builds for a run on `store`.
+    async fn bridge_of(
+        rt: &crate::GeckoRuntime,
+        store: Arc<RouterGraphStore>,
+    ) -> Result<ExtensionCallback, RuntimeError> {
+        let run_ctx = RunContext::new(
+            gecko_extension_api::ActorId::new("system"),
+            gecko_extension_api::ProvenanceSource::Manual,
+            chrono::Utc::now(),
+        );
+        let extensions = rt.inner.extensions()?;
+        build_host_bridge(&run_ctx, &rt.inner, store, "bridge-rig", extensions).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bridge_layers_wrap_in_registration_order() {
+        let seen: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+        let layer = |letter: &'static str| {
+            let seen = Arc::clone(&seen);
+            move |_ctx: &crate::BridgeContext<'_>, next: ExtensionCallback| {
+                let seen = Arc::clone(&seen);
+                let wrapped: ExtensionCallback = Arc::new(move |ext, func, args| {
+                    seen.lock().unwrap().push(letter);
+                    next(ext, func, args)
+                });
+                Ok(wrapped)
+            }
+        };
+        let rt = layered(&[])
+            .with_bridge_layer(layer("A"))
+            .with_bridge_layer(layer("B"))
+            .build();
+        let cb = bridge_of(&rt, lazy_store(&rt)).await.unwrap();
+        let err = cb("nobody", "f", serde_json::json!({})).unwrap_err();
+        assert!(err.contains("Extension 'nobody' not found"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), vec!["B", "A"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_layer_fails_the_bridge() {
+        let rt = layered(&[])
+            .with_bridge_layer(|_ctx, _next| {
+                Err(RuntimeError::config_message(None, "layer refused"))
+            })
+            .build();
+        let err = bridge_of(&rt, lazy_store(&rt))
+            .await
+            .err()
+            .expect("the layer's error fails the bridge");
+        match err {
+            RuntimeError::Config { message, .. } => assert_eq!(message, "layer refused"),
+            other => panic!("expected the layer's Config error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_sees_only_the_activated_extensions() {
+        for (enabled, expected) in [
+            (&[][..], vec!["mem-gecko"]),
+            (&["x"][..], vec!["mem-gecko", "x-ext"]),
+        ] {
+            let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let record = Arc::clone(&seen);
+            let rt = layered(enabled)
+                .with_bridge_layer(move |ctx, next| {
+                    let mut seen = record.lock().unwrap();
+                    seen.push(ctx.database.to_string());
+                    seen.extend(ctx.extensions.iter().map(|e| e.name().to_string()));
+                    Ok(next)
+                })
+                .build();
+            bridge_of(&rt, lazy_store(&rt)).await.unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0], "bridge-rig");
+            assert_eq!(seen[1..], expected[..], "enabled {enabled:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_layer_gets_edge_writers_not_the_writer() {
+        #[cfg(feature = "cyber")]
+        let enabled: &[&str] = &["cyber"];
+        #[cfg(not(feature = "cyber"))]
+        let enabled: &[&str] = &[];
+        let outcomes: Arc<std::sync::Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+        let refusal: Arc<std::sync::Mutex<Option<RuntimeError>>> = Arc::default();
+        let record = Arc::clone(&outcomes);
+        let refused = Arc::clone(&refusal);
+        let rt = layered(enabled)
+            .with_bridge_layer(move |ctx, next| {
+                let mut outcomes = record.lock().unwrap();
+                for name in ["mem-gecko", "cyber-gecko"] {
+                    outcomes.push((name, (ctx.edge_writer_for)(name).is_ok()));
+                }
+                *refused.lock().unwrap() = (ctx.edge_writer_for)("mem-gecko").err();
+                Ok(next)
+            })
+            .build();
+        bridge_of(&rt, lazy_store(&rt)).await.unwrap();
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes[0], ("mem-gecko", false), "mem declares no edges");
+        match refusal.lock().unwrap().take() {
+            Some(RuntimeError::Config { message, .. }) => {
+                assert!(message.contains("mem-gecko"), "{message}");
+            }
+            other => panic!("expected a Config error naming the extension, got {other:?}"),
+        }
+        assert_eq!(
+            outcomes[1],
+            ("cyber-gecko", cfg!(feature = "cyber")),
+            "cyber's edges are served only when cyber is activated"
+        );
+    }
+
+    /// Regression test: a registered extension whose schema declares a belief edge
+    /// gets its edge writer from the context.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_custom_extension_with_a_belief_edge_gets_its_edge_writer() {
+        let served: Arc<std::sync::Mutex<Option<bool>>> = Arc::default();
+        let record = Arc::clone(&served);
+        let rt = layered(&["edge"])
+            .with_extension("edge", || Box::new(crate::config::EdgeExt))
+            .with_bridge_layer(move |ctx, next| {
+                *record.lock().unwrap() = Some((ctx.edge_writer_for)("edge-ext").is_ok());
+                Ok(next)
+            })
+            .build();
+        bridge_of(&rt, lazy_store(&rt)).await.unwrap();
+        assert_eq!(*served.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_server_inside_a_layer_is_typedb_unreachable() {
+        let rt = layered(&[])
+            .with_bridge_layer(|ctx, _next| {
+                let graph = Arc::clone(&ctx.graph);
+                let cb: ExtensionCallback = Arc::new(move |_ext, _func, _args| {
+                    let read = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(graph.read(
+                            "match entity $t; fetch { \"t\": $t };",
+                            &[],
+                            &[],
+                        ))
+                    });
+                    read.map(|_| serde_json::json!({}))
+                        .map_err(|e| e.to_string())
+                });
+                Ok(cb)
+            })
+            .build();
+        let store = lazy_store(&rt);
+        let cb = bridge_of(&rt, Arc::clone(&store)).await.unwrap();
+        cb("probe", "f", serde_json::json!({})).expect_err("nothing listens");
+        assert!(store.stop_flag().load(std::sync::atomic::Ordering::SeqCst));
+        let lost = rt.inner.lost_server(&store, "c", "r");
+        assert!(
+            matches!(lost, Some(RuntimeError::TypeDbUnreachable { .. })),
+            "{lost:?}"
+        );
+    }
+
+    /// Regression test: a run's future is `Send`, so a long-lived host can spawn
+    /// it. The bridge context borrows a non-`Sync` lookup and must not be held
+    /// across an await.
+    #[test]
+    fn a_run_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let rt = layered(&[])
+            .with_bridge_layer(|_ctx, next| Ok(next))
+            .build();
+        let db = rt.database("bridge-rig");
+        let run = db.run_playbook("playbooks/x", None);
+        assert_send(&run);
     }
 }

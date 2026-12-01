@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
+pub(crate) mod builder;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -19,7 +20,8 @@ pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
 
-pub use config::GeckoConfig;
+pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
+pub use config::{ActorName, ActorNameError, GeckoConfig};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
@@ -60,6 +62,11 @@ pub(crate) struct RuntimeInner {
     pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
     /// What playbook runs share, each part built on first use.
     pub(crate) resources: ops::resources::RunResources,
+    /// Extensions registered on the builder, by `[extensions] enabled` key, in
+    /// registration order.
+    pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
+    /// Layers registered on the builder, in registration order.
+    pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
 }
 
 impl RuntimeInner {
@@ -68,7 +75,8 @@ impl RuntimeInner {
         if let Some(built) = self.extensions.get() {
             return Ok(Arc::clone(built));
         }
-        let built: Extensions = config::build_extensions(&self.cfg)?.into();
+        let built: Extensions =
+            config::build_extensions(&self.cfg, &self.custom_extensions)?.into();
         Ok(Arc::clone(self.extensions.get_or_init(|| built)))
     }
 
@@ -202,8 +210,23 @@ pub struct GeckoRuntime {
 
 impl GeckoRuntime {
     /// A runtime over `cfg` reaching the server through `conn`, reporting to a
-    /// [`NoopObserver`].
+    /// [`NoopObserver`], with only the extensions compiled into this crate.
     pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
+        Self::builder(cfg, conn).build()
+    }
+
+    /// A builder for a runtime over `cfg` that registers extensions and host-bridge
+    /// layers from outside this crate.
+    pub fn builder(cfg: GeckoConfig, conn: ConnectionOpts) -> GeckoRuntimeBuilder {
+        GeckoRuntimeBuilder::new(cfg, conn)
+    }
+
+    pub(crate) fn assemble(
+        cfg: GeckoConfig,
+        conn: ConnectionOpts,
+        custom_extensions: Vec<(String, builder::ExtensionFactory)>,
+        bridge_layers: Vec<builder::BridgeLayer>,
+    ) -> Self {
         let ConnectionOpts {
             address,
             username,
@@ -228,6 +251,8 @@ impl GeckoRuntime {
                 #[cfg(test)]
                 edge_checks: Default::default(),
                 resources: ops::resources::RunResources::default(),
+                custom_extensions,
+                bridge_layers,
             }),
             observer: Arc::new(NoopObserver),
         }
@@ -277,11 +302,13 @@ impl GeckoRuntime {
         self.inner.resources.evict_index(database)
     }
 
-    /// A handle onto the database `name`, reporting to this runtime's observer.
+    /// A handle onto the database `name`, reporting to this runtime's observer and
+    /// acting as the configured `[identity] actor`.
     pub fn database(&self, name: impl Into<String>) -> Database {
         Database {
             inner: Arc::clone(&self.inner),
             name: name.into(),
+            actor: self.inner.cfg.identity.actor.clone(),
             observer: Arc::clone(&self.observer),
         }
     }
@@ -292,6 +319,8 @@ impl GeckoRuntime {
 pub struct Database {
     pub(crate) inner: Arc<RuntimeInner>,
     pub(crate) name: String,
+    /// The actor this handle's runs are stamped with.
+    pub(crate) actor: ActorName,
     pub(crate) observer: Arc<dyn Observer>,
 }
 
@@ -301,12 +330,29 @@ impl Database {
         &self.name
     }
 
+    /// The actor this handle's runs are stamped with.
+    pub fn actor(&self) -> &ActorName {
+        &self.actor
+    }
+
+    /// This handle acting as `actor` instead; the configuration is unchanged.
+    ///
+    /// The actor is never fed from unauthenticated client input, such as a raw
+    /// HTTP header. The local CLI, MCP and HTTP servers keep `[identity] actor` for
+    /// writes; a host that passes another actor authenticates the caller first, or
+    /// limits the handle to read-only inspection.
+    pub fn with_actor(&self, actor: ActorName) -> Self {
+        Database {
+            actor,
+            ..self.clone()
+        }
+    }
+
     /// This handle reporting to `observer` instead.
     pub fn with_observer(&self, observer: Arc<dyn Observer>) -> Self {
         Database {
-            inner: Arc::clone(&self.inner),
-            name: self.name.clone(),
             observer,
+            ..self.clone()
         }
     }
 }
@@ -337,17 +383,50 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::ExtSel;
 
+    /// Connection settings onto `address` with the test server's credentials.
+    pub(crate) fn conn_at(address: &str) -> ConnectionOpts {
+        ConnectionOpts {
+            address: Some(address.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        }
+    }
+
     /// A runtime over `cfg` that connects to `address`.
     pub(crate) fn runtime_at(address: &str, cfg: GeckoConfig) -> GeckoRuntime {
-        GeckoRuntime::new(
-            cfg,
-            ConnectionOpts {
-                address: Some(address.to_string()),
-                username: "admin".into(),
-                password: "password".into(),
-                tls: TlsMode::Disabled,
-            },
-        )
+        GeckoRuntime::new(cfg, conn_at(address))
+    }
+
+    fn actor(name: &str) -> ActorName {
+        ActorName::try_from(name.to_string()).unwrap()
+    }
+
+    #[test]
+    fn database_with_actor_overrides_handle_actor_without_mutating_config() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        assert_eq!(rt.database("d").actor().as_str(), "system");
+        let scoped = rt.database("d").with_actor(actor("human:tester"));
+        assert_eq!(scoped.actor().as_str(), "human:tester");
+        assert_eq!(scoped.name(), "d");
+        assert_eq!(rt.config().identity.actor.as_str(), "system");
+        assert_eq!(rt.database("d").actor().as_str(), "system");
+    }
+
+    #[test]
+    fn with_observer_and_with_actor_keep_each_other() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let observer: Arc<dyn Observer> = Arc::new(NoopObserver);
+        let db = rt
+            .database("d")
+            .with_actor(actor("human:tester"))
+            .with_observer(Arc::clone(&observer));
+        assert_eq!(db.actor().as_str(), "human:tester");
+        let db = rt
+            .database("d")
+            .with_observer(Arc::clone(&observer))
+            .with_actor(actor("human:tester"));
+        assert!(Arc::ptr_eq(&db.observer, &observer));
     }
 
     #[test]

@@ -565,12 +565,21 @@ private replacement. Either removes the belief from its original owner's recall.
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is
-absent), and a belief written with no wider visibility is owned by that actor. Because
+absent), unless a program embedding `gecko-runtime` scopes its database handle to another
+actor with `Database::with_actor`; a belief written with no wider visibility is owned by
+the run's actor. Because
 `visible-to` admits a private belief only to its owner, changing the actor makes the private
 beliefs written under the earlier one invisible to recall, and to `supersede`, `retract`,
 `contest`, `rests_on` and `derive` evidence, for runs under the new actor. The beliefs are
 not lost: switching the actor back makes them visible again. Team and shared beliefs are
 unaffected. Keep the actor stable for a database whose private beliefs still matter.
+
+## A registered extension cannot read its own `gecko.toml` table
+
+An extension registered on `GeckoRuntime::builder` is activated by its key in
+`[extensions] enabled`, but `GeckoConfig` keeps only the tables GECKO itself defines and
+drops the rest, and an extension factory takes no arguments. An extension that needs
+settings parses `gecko.toml`, or its own file, itself.
 
 ## cyber-gecko `blinded`: ATT&CK's current detection model
 

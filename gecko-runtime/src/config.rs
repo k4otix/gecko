@@ -1,9 +1,9 @@
 //! Runtime extension selection via `gecko.toml`.
 //!
-//! One binary ships every compiled-in extension; the operator's `gecko.toml`
-//! decides which are **activated** at runtime. This is *selection* from
-//! first-party extensions, not plugin authorship — there is no dynamic loading,
-//! no ABI. See [`build_extensions`].
+//! One binary ships every compiled-in extension, those of this crate and those a
+//! program registers on [`GeckoRuntime::builder`](crate::GeckoRuntime::builder);
+//! the operator's `gecko.toml` decides which are **activated** at runtime. There is
+//! no dynamic loading and no ABI. See [`build_extensions`].
 //!
 //! ```toml
 //! [extensions]
@@ -403,20 +403,19 @@ mode = "orchestrated"
 /// **Registration is the gate:** only extensions returned here get their host
 /// functions loaded and their write-paths opened. A `cyber` entry that names a
 /// not-compiled extension is a hard error, so the `#[cfg]` arms below and the
-/// operator's config can never silently disagree.
-#[allow(clippy::vec_init_then_push)]
+/// operator's config can never silently disagree. Any other key names an
+/// extension registered on the runtime builder (`custom`); an unregistered key is
+/// refused. Two activated extensions with one `name()` are refused, because host
+/// calls are dispatched by that name; `mem` and `mem-gecko` are the substrate's.
 pub(crate) fn build_extensions(
     cfg: &GeckoConfig,
+    custom: &[(String, crate::builder::ExtensionFactory)],
 ) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
-    // Initialize-then-push (not `vec![..]`): the later domain-extension pushes are
-    // `#[cfg]`-gated, so under `--no-default-features` (no `cyber`) nothing else
-    // pushes — folding mem into `vec![..]` would then leave `mut` unused. Keeping
-    // the push also keeps mem's registration next to its explanatory log line.
-    let mut extensions: Vec<Box<dyn GeckoExtension>> = Vec::new();
-
     // Substrate — always-on, always first (mem types must exist before any
     // domain extension can subtype them).
-    extensions.push(mem_gecko::extension());
+    let mut extensions: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension()];
+    // The `enabled` key each extension was activated by, parallel to `extensions`.
+    let mut keys: Vec<&str> = vec!["mem"];
     info!(extension = "mem-gecko", "Registered substrate (forced-on)");
 
     let mut seen = std::collections::HashSet::new();
@@ -434,6 +433,7 @@ pub(crate) fn build_extensions(
             #[cfg(feature = "cyber")]
             "cyber" => {
                 extensions.push(cyber_gecko::extension());
+                keys.push("cyber");
                 info!(extension = "cyber-gecko", "Registered from gecko.toml");
             }
             #[cfg(not(feature = "cyber"))]
@@ -446,12 +446,47 @@ pub(crate) fn build_extensions(
                 ));
             }
 
-            other => {
-                return Err(RuntimeError::config_message(
-                    Some("extensions.enabled"),
-                    format!("unknown or not-compiled extension: {other}"),
-                ));
-            }
+            other => match custom.iter().find(|(key, _)| key == other) {
+                Some((key, factory)) => {
+                    let extension = factory();
+                    info!(extension = extension.name(), key = %key, "Registered from gecko.toml");
+                    extensions.push(extension);
+                    keys.push(key);
+                }
+                None => {
+                    return Err(RuntimeError::config_message(
+                        Some("extensions.enabled"),
+                        format!("unknown or not-compiled extension: {other}"),
+                    ));
+                }
+            },
+        }
+    }
+
+    // The substrate answers sandbox `mem.*` calls under `mem` as well as its own
+    // `mem-gecko`, so both names are taken.
+    let mut named: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::from([("mem", "mem")]);
+    for (extension, key) in extensions.iter().zip(&keys) {
+        if let Some(first) = named.insert(extension.name(), key) {
+            let name = extension.name();
+            let message = if first == "mem" {
+                // mem is forced on, so only the other extension can give way.
+                format!(
+                    "extension '{key}' is named '{name}', the name of the always-on mem \
+                     substrate; host calls are dispatched by that name, so rename or remove \
+                     '{key}'"
+                )
+            } else {
+                format!(
+                    "extensions '{first}' and '{key}' are both named '{name}'; host calls are \
+                     dispatched by that name, so enable only one of them"
+                )
+            };
+            return Err(RuntimeError::config_message(
+                Some("extensions.enabled"),
+                message,
+            ));
         }
     }
 
@@ -502,6 +537,83 @@ impl GeckoExtension for BadExt {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("bad-ext exposes no import '{name}'"))
+    }
+}
+
+/// An extension with a given name, a one-type schema and no imports, for
+/// assembly tests.
+#[cfg(test)]
+pub(crate) struct NamedExt(pub(crate) &'static str);
+
+#[cfg(test)]
+impl GeckoExtension for NamedExt {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn schema(&self) -> &str {
+        "define\n  entity custom-thing @doc(\"A test entity of a custom extension.\");"
+    }
+
+    fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {
+        vec![]
+    }
+
+    fn call_import(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("{} exposes no import '{name}'", self.0))
+    }
+}
+
+/// An extension whose schema declares one belief edge, `custom-link`, from a
+/// belief to a concept, for edge-writer tests.
+#[cfg(test)]
+pub(crate) struct EdgeExt;
+
+#[cfg(test)]
+static EDGE_EXT_EDGES: [gecko_extension_api::BeliefEdgeDecl; 1] =
+    [gecko_extension_api::BeliefEdgeDecl {
+        relation: "custom-link",
+        belief_role: "linking-belief",
+        roles: &[gecko_extension_api::RoleDecl {
+            role: "linked-concept",
+            player: "concept",
+            key: "concept-id",
+        }],
+        owned_attrs: &[],
+    }];
+
+#[cfg(test)]
+impl GeckoExtension for EdgeExt {
+    fn name(&self) -> &str {
+        "edge-ext"
+    }
+
+    fn schema(&self) -> &str {
+        "define\n  relation custom-link @doc(\"Links a belief to a concept, for tests.\"),\n      \
+         relates linked-concept @card(1) @doc(\"The concept the belief is about.\"),\n      \
+         relates linking-belief @card(1) @doc(\"The belief carrying the link.\");\n  \
+         concept plays custom-link:linked-concept;\n  \
+         belief plays custom-link:linking-belief;"
+    }
+
+    fn belief_edges(&self) -> &[gecko_extension_api::BeliefEdgeDecl] {
+        &EDGE_EXT_EDGES
+    }
+
+    fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {
+        vec![]
+    }
+
+    fn call_import(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("edge-ext exposes no import '{name}'"))
     }
 }
 
@@ -657,7 +769,7 @@ mod tests {
                 },
                 ..GeckoConfig::default()
             };
-            match build_extensions(&cfg) {
+            match build_extensions(&cfg, &[]) {
                 Err(RuntimeError::Config { field, message, .. }) => {
                     assert_eq!(field.as_deref(), Some("extensions.enabled"));
                     assert!(message.contains(names[0]), "{message}");
@@ -691,7 +803,7 @@ mod tests {
     #[cfg(feature = "cyber")]
     #[test]
     fn check_builds_the_registry_from_the_real_extensions() {
-        let exts = build_extensions(&cfg_with(&["cyber"])).unwrap();
+        let exts = build_extensions(&cfg_with(&["cyber"]), &[]).unwrap();
         let reg = check_extension_schemas(CORE_SCHEMA, &exts).unwrap();
         assert_eq!(reg.owner("technique-detection"), Some("cyber-gecko"));
         assert_eq!(reg.owner("alert-disposition"), Some("cyber-gecko"));
@@ -704,6 +816,117 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// A registration of `NamedExt(name)` under `key`, counting its builds.
+    fn registered(
+        key: &str,
+        name: &'static str,
+    ) -> (
+        (String, crate::builder::ExtensionFactory),
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let built = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&built);
+        let factory: crate::builder::ExtensionFactory = std::sync::Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(NamedExt(name))
+        });
+        ((key.to_string(), factory), built)
+    }
+
+    fn config_error(result: Result<Vec<Box<dyn GeckoExtension>>, RuntimeError>) -> String {
+        match result {
+            Err(RuntimeError::Config { field, message, .. }) => {
+                assert_eq!(field.as_deref(), Some("extensions.enabled"));
+                message
+            }
+            other => panic!("expected a Config error, got {:?}", other.err()),
+        }
+    }
+
+    #[test]
+    fn a_registered_but_unlisted_extension_is_not_assembled() {
+        let (custom, built) = registered("x", "x-ext");
+        let exts = build_extensions(&cfg_with(&[]), &[custom]).unwrap();
+        assert_eq!(names(&exts), vec!["mem-gecko"]);
+        assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_listed_custom_extension_is_assembled_in_order() {
+        let (custom, built) = registered("x", "x-ext");
+        let exts = build_extensions(&cfg_with(&["x"]), &[custom]).unwrap();
+        assert_eq!(names(&exts), vec!["mem-gecko", "x-ext"]);
+        assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 1);
+        check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &exts)
+            .expect("a custom type passes the registry");
+    }
+
+    #[test]
+    fn an_unregistered_enabled_name_is_the_same_config_error() {
+        let (custom, _) = registered("x", "x-ext");
+        let message = config_error(build_extensions(&cfg_with(&["nope"]), &[custom]));
+        assert_eq!(message, "unknown or not-compiled extension: nope");
+    }
+
+    #[test]
+    fn a_custom_key_listed_twice_is_a_config_error() {
+        let (custom, _) = registered("x", "x-ext");
+        let message = config_error(build_extensions(&cfg_with(&["x", "x"]), &[custom]));
+        assert!(message.contains("more than once"), "{message}");
+    }
+
+    #[test]
+    fn two_extensions_with_one_name_are_refused() {
+        let (first, _) = registered("first-key", "dup");
+        let (second, _) = registered("second-key", "dup");
+        let message = config_error(build_extensions(
+            &cfg_with(&["first-key", "second-key"]),
+            &[first, second],
+        ));
+        for part in ["first-key", "second-key", "dup"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+
+        let (shadow, _) = registered("shadow-mem", "mem-gecko");
+        let message = config_error(build_extensions(&cfg_with(&["shadow-mem"]), &[shadow]));
+        for part in ["shadow-mem", "mem-gecko", "rename or remove"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(
+            !message.contains("enable only one"),
+            "mem cannot be disabled: {message}"
+        );
+
+        // Sandbox `mem.*` calls are addressed to `mem`, not `mem-gecko`.
+        let (shadow, _) = registered("shadow-mem-calls", "mem");
+        let message = config_error(build_extensions(
+            &cfg_with(&["shadow-mem-calls"]),
+            &[shadow],
+        ));
+        for part in ["shadow-mem-calls", "rename or remove"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+
+        #[cfg(feature = "cyber")]
+        {
+            let (shadow, _) = registered("shadow-cyber", "cyber-gecko");
+            let message = config_error(build_extensions(
+                &cfg_with(&["cyber", "shadow-cyber"]),
+                &[shadow],
+            ));
+            assert!(message.contains("shadow-cyber"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_custom_extension_that_undefines_a_mem_type_is_refused() {
+        let factory: crate::builder::ExtensionFactory = std::sync::Arc::new(|| Box::new(BadExt));
+        let exts = build_extensions(&cfg_with(&["bad"]), &[("bad".to_string(), factory)])
+            .expect("assembly does not read schemas");
+        let err = check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &exts).unwrap_err();
+        assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
     }
 
     fn names(exts: &[Box<dyn GeckoExtension>]) -> Vec<&str> {
@@ -785,20 +1008,23 @@ mod tests {
     #[test]
     fn empty_config_is_substrate_only() {
         let cfg = GeckoConfig::default();
-        assert_eq!(names(&build_extensions(&cfg).unwrap()), vec!["mem-gecko"]);
+        assert_eq!(
+            names(&build_extensions(&cfg, &[]).unwrap()),
+            vec!["mem-gecko"]
+        );
     }
 
     #[cfg(feature = "cyber")]
     #[test]
     fn mem_is_forced_on_and_first() {
         // Even listing only cyber, mem is registered first (schema subtyping order).
-        let exts = build_extensions(&cfg_with(&["cyber"])).unwrap();
+        let exts = build_extensions(&cfg_with(&["cyber"]), &[]).unwrap();
         assert_eq!(exts[0].name(), "mem-gecko");
     }
 
     #[test]
     fn listing_mem_is_a_harmless_noop() {
-        let exts = build_extensions(&cfg_with(&["mem"])).unwrap();
+        let exts = build_extensions(&cfg_with(&["mem"]), &[]).unwrap();
         assert_eq!(names(&exts), vec!["mem-gecko"]);
     }
 
@@ -841,7 +1067,7 @@ mod tests {
     }
 
     fn expect_err(cfg: &GeckoConfig) -> String {
-        match build_extensions(cfg) {
+        match build_extensions(cfg, &[]) {
             Ok(_) => panic!("expected build_extensions to error"),
             Err(e) => e.to_string(),
         }
@@ -857,7 +1083,7 @@ mod tests {
     #[cfg(feature = "cyber")]
     #[test]
     fn cyber_registered_after_mem_when_compiled() {
-        let exts = build_extensions(&cfg_with(&["cyber"])).unwrap();
+        let exts = build_extensions(&cfg_with(&["cyber"]), &[]).unwrap();
         assert_eq!(names(&exts), vec!["mem-gecko", "cyber-gecko"]);
     }
 

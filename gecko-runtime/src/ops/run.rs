@@ -483,7 +483,7 @@ impl Database {
 
         // Exactly one host-minted RunContext per run, bound to the executing concept.
         let run_ctx = RunContext::new(
-            ActorId::new(self.inner.cfg.identity.actor.as_str()),
+            ActorId::new(self.actor.as_str()),
             ProvenanceSource::ExecutableDoc {
                 concept_id: ConceptId::new(concept_id),
             },
