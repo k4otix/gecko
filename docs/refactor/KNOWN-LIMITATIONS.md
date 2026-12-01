@@ -360,7 +360,12 @@ first's saves.
 session. While it runs, CLI runs on that database leave their index changes unsaved
 (they say so), and the server's recall misses their beliefs until it restarts, until
 the per-database watermark lands. One server serves one database, and it sends no live
-MCP notifications.
+MCP notifications. If the client closes stdin while a `run` is in flight, the server
+waits up to five seconds for its reply and then shuts down without waiting for the run
+to finish: writes the run already committed stay in TypeDB, and the index catches up
+at the next reconcile. `sync` confirms the canonical bundle directory is still a
+directory and not a symlink just before parsing it, but a parent directory swapped for
+a symlink after that check can still redirect the parse outside the sync roots.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first run, then again only after an

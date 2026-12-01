@@ -179,7 +179,7 @@ client that ignores the list.
 
 | Tool | Input | Calls | Annotations |
 |---|---|---|---|
-| `status` | `{}` | `Database::status` | read-only, idempotent |
+| `status` | `{}` | `Database::status`, answered as `{ database, bundles: [{ name }] }` without the host paths bundles were synced from | read-only, idempotent |
 | `run` | `{ concept_id: String, args?: Map<String, Value> }` | `Database::run_playbook`, inside the run semaphore | not read-only, not idempotent, destructive |
 | `query` (if `allow_query`) | `{ tql: String, limit?: NonZeroUsize }` | `Database::query` (a read transaction) | read-only, idempotent |
 | `sync` (if `sync_roots`) | `{ bundle_path: String }` | `Database::sync_okf` | not read-only, idempotent, destructive (it retires concepts removed from disk) |
@@ -244,7 +244,10 @@ budget is cut on a UTF-8 character boundary. `logs_truncated` becomes
 `structuredContent` repeats it, so a result stays well under `rmcp`'s 16 MiB line limit.
 A run result over the cap keeps everything but `execution.output`, which becomes `null`,
 and adds a note naming the size and the limit (and, for a successful run, that its writes
-are committed); `isError` is unchanged. A query answer over the cap is refused as
+are committed); `isError` is unchanged. A failed run still over the cap keeps the head
+of its failure message that fits, cut on a char boundary, with a note naming the
+message's original size and the limit; `run_id` and `failure.kind` stay. Only a result
+still over the cap after that becomes an `INTERNAL` error. A query answer over the cap is refused as
 `INVALID_INPUT` on `tql`, asking for a narrower query or a lower `limit`. Nothing is cut
 silently.
 
