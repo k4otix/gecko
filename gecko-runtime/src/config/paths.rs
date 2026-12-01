@@ -117,7 +117,9 @@ pub fn path_sources(cfg: &GeckoConfig, env: &PathEnv) -> Result<Vec<PathSource>,
     if !sic.enabled {
         return Ok(Vec::new());
     }
-    let real_embedder = sic.embedder != "stub";
+    // Only the candle embedder reads a model, the one `build_embedder` builds for
+    // `"candle"`; any other value is refused there before a path is used.
+    let real_embedder = sic.embedder == "candle";
     let dir = non_empty(sic.dir.as_deref());
     let model_path = non_empty(sic.model_path.as_deref()).filter(|_| real_embedder);
     let mut out = Vec::new();
@@ -723,6 +725,16 @@ mod tests {
                 src("semantic_index.dir", "/idx"),
                 src("semantic_index.model_path", "m")
             ]
+        );
+    }
+
+    #[test]
+    fn only_the_candle_embedder_needs_a_model_path_or_the_cache_root() {
+        let mut other = index_cfg("other", Some("/idx"));
+        other.semantic_index.model_path = Some("m".to_string());
+        assert_eq!(
+            path_sources(&other, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")]
         );
     }
 
