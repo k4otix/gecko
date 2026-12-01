@@ -42,8 +42,8 @@ pub struct BridgeContext<'a> {
     /// The run's own graph store, so a server lost inside a layer is reported with
     /// the run.
     pub graph: Arc<dyn GraphReader>,
-    /// The activated extensions, in registration order. A layer whose extension is
-    /// registered but not listed in `[extensions] enabled` finds it missing here.
+    /// The activated extensions: mem first, then in `[extensions] enabled` order. A
+    /// layer whose extension is registered but not listed there finds it missing.
     pub extensions: &'a [Box<dyn GeckoExtension>],
     /// The belief-edge writer bound to the edges an extension's schema declares,
     /// cyber's included: a layer is trusted host code compiled into the binary. It

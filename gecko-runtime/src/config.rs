@@ -407,23 +407,15 @@ mode = "orchestrated"
 /// extension registered on the runtime builder (`custom`); an unregistered key is
 /// refused. Two activated extensions with one `name()` are refused, because host
 /// calls are dispatched by that name.
-#[allow(clippy::vec_init_then_push)]
 pub(crate) fn build_extensions(
     cfg: &GeckoConfig,
     custom: &[(String, crate::builder::ExtensionFactory)],
 ) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
-    // Initialize-then-push (not `vec![..]`): the later domain-extension pushes are
-    // `#[cfg]`-gated, so under `--no-default-features` (no `cyber`) nothing else
-    // pushes — folding mem into `vec![..]` would then leave `mut` unused. Keeping
-    // the push also keeps mem's registration next to its explanatory log line.
-    let mut extensions: Vec<Box<dyn GeckoExtension>> = Vec::new();
-    // The `enabled` key each extension was activated by, parallel to `extensions`.
-    let mut keys: Vec<&str> = Vec::new();
-
     // Substrate — always-on, always first (mem types must exist before any
     // domain extension can subtype them).
-    extensions.push(mem_gecko::extension());
-    keys.push("mem");
+    let mut extensions: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension()];
+    // The `enabled` key each extension was activated by, parallel to `extensions`.
+    let mut keys: Vec<&str> = vec!["mem"];
     info!(extension = "mem-gecko", "Registered substrate (forced-on)");
 
     let mut seen = std::collections::HashSet::new();
