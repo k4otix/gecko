@@ -120,8 +120,8 @@ impl OpenIndex {
     /// One thing a handle in step does not see is a write another process makes
     /// to the same database: that is reconciled when the handle is next opened,
     /// after an eviction
-    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)) or in a
-    /// new runtime.
+    /// ([`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index)), in a
+    /// new runtime, or when a detached handle is promoted.
     pub(crate) async fn reconcile_if_drifted<F, Fut>(
         &self,
         reconcile: F,
@@ -132,8 +132,15 @@ impl OpenIndex {
     {
         let _reconciling = self.reconciling.lock().await;
         // Lowered before reconciling, so an update that fails meanwhile raises it
-        // for the next run.
-        if !self.drift.take() {
+        // for the next run. A superseded handle shares its drift with the handle
+        // that replaced it, so it reconciles itself but leaves the flag raised:
+        // lowering it would skip the replacement's reconciliation.
+        let drifted = if self.is_superseded() {
+            self.drift.is_raised()
+        } else {
+            self.drift.take()
+        };
+        if !drifted {
             return Ok(());
         }
         reconcile().await.inspect_err(|_| self.drift.raise())
@@ -824,6 +831,69 @@ mod tests {
         assert!(res2.cached_index("d").is_none());
         assert!(!old.is_superseded());
         assert!(!lock_held(dir.path()), "the fresh handle released its lock");
+    }
+
+    /// A superseded handle and its promoted successor, sharing a raised drift.
+    async fn promoted_pair(
+        dir: &std::path::Path,
+    ) -> (crate::GeckoRuntime, Arc<OpenIndex>, Arc<OpenIndex>) {
+        let (rt1, rt2) = (
+            runtime_at("127.0.0.1:1", indexed(dir)),
+            runtime_at("127.0.0.1:1", indexed(dir)),
+        );
+        let _first = rt1
+            .inner
+            .resources
+            .index(&rt1.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        let res2 = &rt2.inner.resources;
+        let old = res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        rt1.inner.resources.evict_index("d");
+        let promoted = res2.index(&rt2.inner.cfg, "d", &four_d()).await.unwrap();
+        assert!(old.is_superseded() && promoted.drift.is_raised());
+        (rt2, old, promoted)
+    }
+
+    /// Runs `open`'s reconciliation with a closure that records it ran.
+    async fn reconciles(open: &OpenIndex) -> bool {
+        let ran = AtomicBool::new(false);
+        open.reconcile_if_drifted(|| async {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        ran.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_superseded_handles_reconciliation_leaves_the_promoted_one_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, old, promoted) = promoted_pair(dir.path()).await;
+        assert!(reconciles(&old).await, "the old handle reconciles itself");
+        assert!(
+            reconciles(&promoted).await,
+            "the promoted handle still reconciles"
+        );
+        assert!(!reconciles(&promoted).await, "once in step, it does not");
+    }
+
+    #[tokio::test]
+    async fn a_late_change_on_the_superseded_handle_makes_the_promoted_one_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, old, promoted) = promoted_pair(dir.path()).await;
+        assert!(reconciles(&promoted).await);
+        let changed = Arc::new(mem_gecko::IndexChanged::default());
+        changed.mark();
+        drop(crate::ops::RunIndex {
+            open: Arc::clone(&old),
+            changed,
+        });
+        assert!(
+            reconciles(&promoted).await,
+            "the late change is reconciled in"
+        );
     }
 
     #[tokio::test]
