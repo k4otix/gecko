@@ -247,9 +247,9 @@ and adds a note naming the size and the limit (and, for a successful run, that i
 are committed); `isError` is unchanged. A failed run still over the cap keeps the head
 of its failure message that fits, cut on a char boundary, with a note naming the
 message's original size and the limit; `run_id` and `failure.kind` stay. Only a result
-still over the cap after that becomes an `INTERNAL` error. A query answer over the cap is refused as
-`INVALID_INPUT` on `tql`, asking for a narrower query or a lower `limit`. Nothing is cut
-silently.
+still over the cap after that becomes an `INTERNAL` error. A query answer over the cap is
+refused as `INVALID_INPUT` on `tql`, asking for a narrower query or a lower `limit`.
+Nothing is cut silently.
 
 **Notes** are the collected events the agent should act on, rendered as one line each:
 `IndexNotSaved` (database and reason) on `run`, and `BundleWarning`s on a `sync` that fails.

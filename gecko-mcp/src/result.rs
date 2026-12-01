@@ -121,8 +121,8 @@ pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToo
             ""
         };
         result.notes.push(format!(
-            "run output of {size} bytes exceeds the {MAX_RESULT_BYTES}-byte result limit \
-             and was left out{committed}"
+            "the run result of {size} bytes exceeds the {MAX_RESULT_BYTES}-byte result \
+             limit, so `execution.output` was left out{committed}"
         ));
         json = match serialize(&result, "serializing the run result") {
             Ok(json) => json,
