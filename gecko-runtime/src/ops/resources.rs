@@ -133,12 +133,19 @@ impl OpenIndex {
         let _reconciling = self.reconciling.lock().await;
         // Lowered before reconciling, so an update that fails meanwhile raises it
         // for the next run. A superseded handle shares its drift with the handle
-        // that replaced it, so it reconciles itself but leaves the flag raised:
-        // lowering it would skip the replacement's reconciliation.
+        // that replaced it: it always reconciles, since its successor may already
+        // have lowered the flag, and never lowers the flag itself, which would skip
+        // the successor's reconciliation. The supersede is marked before the
+        // successor raises the flag, so a take that races it sees the mark
+        // afterwards and puts the flag back.
         let drifted = if self.is_superseded() {
-            self.drift.is_raised()
+            true
         } else {
-            self.drift.take()
+            let taken = self.drift.take();
+            if self.is_superseded() {
+                self.drift.raise();
+            }
+            taken
         };
         if !drifted {
             return Ok(());
@@ -200,12 +207,12 @@ impl RunResources {
         embedder: &Arc<dyn Embedder>,
     ) -> Result<Arc<OpenIndex>, RuntimeError> {
         let slot = self.slot(database);
-        // A call that opened the handle has just tried its lock; only a later call
-        // tries again.
-        let opened_here = AtomicBool::new(false);
+        // A call that opened the handle has just tried its lock, so it does not
+        // try again. A call that waited on that open does, once.
+        let mut opened_here = false;
         let opened = slot
             .get_or_try_init(|| {
-                opened_here.store(true, Ordering::SeqCst);
+                opened_here = true;
                 self.open_index(cfg, database, embedder)
             })
             .await;
@@ -213,8 +220,7 @@ impl RunResources {
             Ok(open) => {
                 let open = Arc::clone(open);
                 self.settle(database, &slot, &open).await;
-                if matches!(open.mode, OpenMode::Detached(_)) && !opened_here.load(Ordering::SeqCst)
-                {
+                if matches!(open.mode, OpenMode::Detached(_)) && !opened_here {
                     return Ok(self.promote_if_free(database, open, embedder).await);
                 }
                 Ok(open)
@@ -257,19 +263,29 @@ impl RunResources {
     ) -> Arc<OpenIndex> {
         let prober = Arc::clone(&open);
         let _probing = prober.probe.lock().await;
-        if !self.caches(database, &open) {
-            return self.cached_handle(database).unwrap_or(open);
+        let current = self.cached_handle(database);
+        if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &open)) {
+            return current.unwrap_or(open);
         }
         #[cfg(test)]
         self.lock_probes.fetch_add(1, Ordering::SeqCst);
         let path = open.path.clone();
         let (model_id, dim) = (embedder.model_id().to_string(), embedder.dim());
+        let name = database.to_string();
         let probed = blocking("index lock probe", move || {
             match IndexLock::try_acquire(&index_lock_path(&path)) {
                 Ok(LockAttempt::Acquired(lock)) => {
                     HnswIndex::open_locked(&path, &model_id, dim, lock).map(Some)
                 }
-                Ok(LockAttempt::Contended) | Err(_) => Ok(None),
+                Ok(LockAttempt::Contended) => Ok(None),
+                Err(e) => {
+                    tracing::debug!(
+                        database = name,
+                        error = %e,
+                        "semantic index: its lock file failed; changes stay in memory"
+                    );
+                    Ok(None)
+                }
             }
         })
         .await;
@@ -304,7 +320,7 @@ impl RunResources {
     /// serves what the cache holds, or `old`. A cached handle that opened
     /// detached against `fresh`'s lock is promoted in turn, now that the lock is
     /// free.
-    pub(crate) async fn swap_in(
+    async fn swap_in(
         &self,
         database: &str,
         old: &Arc<OpenIndex>,
@@ -341,14 +357,6 @@ impl RunResources {
             Some(cached) => cached,
             None => Arc::clone(old),
         }
-    }
-
-    /// Whether `open` is the handle the cache holds for `database`.
-    fn caches(&self, database: &str, open: &Arc<OpenIndex>) -> bool {
-        self.cache()
-            .get(database)
-            .and_then(|slot| slot.get())
-            .is_some_and(|cached| Arc::ptr_eq(cached, open))
     }
 
     /// The handle the cache holds for `database`, if one has opened.
@@ -1007,6 +1015,18 @@ mod tests {
             "the promoted handle still reconciles"
         );
         assert!(!reconciles(&promoted).await, "once in step, it does not");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_handle_reconciles_even_after_its_successor_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, old, promoted) = promoted_pair(dir.path()).await;
+        assert!(reconciles(&promoted).await);
+        assert!(
+            reconciles(&old).await,
+            "a run still on the old handle never serves it unreconciled"
+        );
+        assert!(!promoted.drift.is_raised(), "and it leaves the flag alone");
     }
 
     #[tokio::test]

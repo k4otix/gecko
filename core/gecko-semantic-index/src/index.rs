@@ -17,7 +17,6 @@
 //! by building a clean graph.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,19 +128,6 @@ enum PersistMode {
 struct IndexState {
     inner: Inner,
     persist: PersistMode,
-}
-
-impl Deref for IndexState {
-    type Target = Inner;
-    fn deref(&self) -> &Inner {
-        &self.inner
-    }
-}
-
-impl DerefMut for IndexState {
-    fn deref_mut(&mut self) -> &mut Inner {
-        &mut self.inner
-    }
 }
 
 /// A native-Rust HNSW semantic index.
@@ -313,88 +299,88 @@ impl HnswIndex {
 
 impl SemanticIndex for HnswIndex {
     fn upsert(&self, id: ConceptId, v: &[f32], meta: FilterMeta) -> Result<()> {
-        let mut inner = self
+        let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if v.len() != inner.dim {
+        if v.len() != state.inner.dim {
             return Err(EpistemicError::Index(format!(
                 "dimension mismatch: index dim {}, vector dim {}",
-                inner.dim,
+                state.inner.dim,
                 v.len()
             )));
         }
-        inner.insert_entry(id, meta, v.to_vec());
-        self.persist(&inner)
+        state.inner.insert_entry(id, meta, v.to_vec());
+        self.persist(&state)
     }
 
     fn upsert_many(&self, items: Vec<(ConceptId, Vec<f32>, FilterMeta)>) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
-        let mut inner = self
+        let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
         for (id, v, meta) in items {
-            if v.len() != inner.dim {
+            if v.len() != state.inner.dim {
                 return Err(EpistemicError::Index(format!(
                     "dimension mismatch: index dim {}, vector dim {}",
-                    inner.dim,
+                    state.inner.dim,
                     v.len()
                 )));
             }
-            inner.insert_entry(id, meta, v);
+            state.inner.insert_entry(id, meta, v);
         }
         // A single persist for the whole batch — this is the whole point: a bulk
         // load of n vectors costs one snapshot rewrite, not n.
-        self.persist(&inner)
+        self.persist(&state)
     }
 
     fn remove(&self, id: ConceptId) -> Result<()> {
-        let mut inner = self
+        let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if let Some(old) = inner.active.remove(&id) {
-            inner.entries.remove(&old);
-            self.persist(&inner)?;
+        if let Some(old) = state.inner.active.remove(&id) {
+            state.inner.entries.remove(&old);
+            self.persist(&state)?;
         }
         Ok(())
     }
 
     fn remove_many(&self, ids: Vec<ConceptId>) -> Result<()> {
-        let mut inner = self
+        let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
         let doomed: HashSet<ConceptId> = ids
             .into_iter()
-            .filter(|id| inner.active.contains_key(id))
+            .filter(|id| state.inner.active.contains_key(id))
             .collect();
         if doomed.is_empty() {
             return Ok(());
         }
         // Compact: rebuild the ANN graph from the retained entries' stored vectors,
         // in concept-id order, so no tombstone outlives the call.
-        let mut kept: Vec<LiveEntry> = std::mem::take(&mut inner.entries)
+        let mut kept: Vec<LiveEntry> = std::mem::take(&mut state.inner.entries)
             .into_values()
             .filter(|e| !doomed.contains(&e.concept))
             .collect();
         kept.sort_by(|a, b| a.concept.0.cmp(&b.concept.0));
-        let mut fresh = Inner::empty(inner.dim);
+        let mut fresh = Inner::empty(state.inner.dim);
         for e in kept {
             fresh.insert_entry(e.concept, e.meta, e.vector);
         }
-        inner.inner = fresh;
+        state.inner = fresh;
         // The fresh `Hnsw` starts with searching mode unset again.
         self.searching_mode_set.store(false, Ordering::Release);
-        self.persist(&inner)
+        self.persist(&state)
     }
 
     fn ids(&self) -> Option<HashSet<ConceptId>> {
-        let inner = self.state.read().unwrap_or_else(|e| e.into_inner());
-        Some(inner.active.keys().cloned().collect())
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Some(state.inner.active.keys().cloned().collect())
     }
 
     fn query(&self, v: &[f32], k: usize, pre: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
@@ -402,31 +388,31 @@ impl SemanticIndex for HnswIndex {
         // the mode exactly once (briefly under the WRITE lock) so every other query
         // can proceed under a READ lock instead of serializing on one writer.
         if !self.searching_mode_set.load(Ordering::Acquire) {
-            let mut inner = self
+            let mut state = self
                 .state
                 .write()
                 .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-            inner.hnsw.set_searching_mode(true);
+            state.inner.hnsw.set_searching_mode(true);
             self.searching_mode_set.store(true, Ordering::Release);
         }
 
-        let inner = self
+        let state = self
             .state
             .read()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if inner.entries.is_empty() || k == 0 {
+        if state.inner.entries.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
         // Over-search to absorb tombstoned ids the ANN graph still returns, capped
         // at the total inserted points (includes tombstones, not just live ones).
-        let nb_point = inner.hnsw.get_nb_point();
+        let nb_point = state.inner.hnsw.get_nb_point();
         let knbn = k.saturating_mul(2).max(k).min(nb_point.max(1));
-        let neighbours: Vec<Neighbour> = inner.hnsw.search(v, knbn, params::EF_SEARCH);
+        let neighbours: Vec<Neighbour> = state.inner.hnsw.search(v, knbn, params::EF_SEARCH);
 
         let mut out: Vec<(ConceptId, f32)> = Vec::new();
         let mut seen: HashSet<ConceptId> = HashSet::new();
         for n in neighbours {
-            let Some(entry) = inner.entries.get(&n.d_id) else {
+            let Some(entry) = state.inner.entries.get(&n.d_id) else {
                 continue; // tombstoned / stale internal id
             };
             if !Self::passes_prefilter(entry, pre) {
@@ -450,19 +436,22 @@ impl SemanticIndex for HnswIndex {
     }
 
     fn len(&self) -> usize {
-        self.state.read().map(|i| i.entries.len()).unwrap_or(0)
+        self.state
+            .read()
+            .map(|state| state.inner.entries.len())
+            .unwrap_or(0)
     }
 
     fn reset(&self) {
-        if let Ok(mut inner) = self.state.write() {
-            let dim = inner.dim;
-            inner.inner = Inner::empty(dim);
+        if let Ok(mut state) = self.state.write() {
+            let dim = state.inner.dim;
+            state.inner = Inner::empty(dim);
             // The fresh `Hnsw` starts with searching mode unset again, so the next
             // `query` must re-toggle it.
             self.searching_mode_set.store(false, Ordering::Relaxed);
             // Persist the now-empty state so a crash mid-rebuild doesn't leave a
             // stale snapshot on disk. Best-effort: ignore a persist error here.
-            let _ = self.persist(&inner);
+            let _ = self.persist(&state);
         }
     }
 }

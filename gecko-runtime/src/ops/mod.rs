@@ -243,7 +243,7 @@ impl RunIndex {
     /// Sends [`RuntimeEvent::IndexNotSaved`] when the run changed the index and
     /// its handle does not save the file.
     pub(crate) fn report(&self, observer: &dyn Observer, database: &str) {
-        if !self.changed.is_marked() {
+        if !observer.wants_events() || !self.changed.is_marked() {
             return;
         }
         if let Some(reason) = self.open.not_saved_reason() {
@@ -425,6 +425,29 @@ mod tests {
                 ),
                 "{events:?}"
             );
+        }
+
+        #[test]
+        fn an_observer_that_wants_no_events_is_sent_none() {
+            /// Records every event, but says it wants none.
+            #[derive(Default)]
+            struct Uninterested(RecordingObserver);
+            impl Observer for Uninterested {
+                fn event(&self, event: RuntimeEvent) {
+                    self.0.event(event);
+                }
+                fn wants_events(&self) -> bool {
+                    false
+                }
+            }
+            let run = run_index(
+                OpenMode::Detached(DetachReason::Contended),
+                detached(),
+                true,
+            );
+            let observer = Uninterested::default();
+            run.report(&observer, "d");
+            assert!(observer.0.events().is_empty());
         }
 
         #[test]
