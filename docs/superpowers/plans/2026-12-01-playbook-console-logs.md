@@ -25,6 +25,13 @@ TypeDB 3.15 (live tests only).
 - Lines come from `String::from_utf8_lossy` and then `str::lines()`. When the logs were cut, any
   incomplete trailing UTF-8 sequence is removed first.
 - Logs never change a run's `output`, `success`, `failure_kind` or error.
+- The logs are everything the guest wrote to stderr. That includes the Rust runtime's panic
+  text when the guest aborts, for example "failed printing to stdout" on the output limit. It
+  is not filtered: filtering would need a guest rebuild, and on a trap it is the clue to the
+  cause. Tests on a trapped run assert on the leading lines only.
+- A log of only newlines can be about 1 Mi entries, each with its own event and CLI line. That
+  is accepted, because it stays bounded by the cap. There is no separate line-count cap.
+- `RuntimeEvent` derives only `Debug` and `Clone`, so event assertions use `matches!(.., RuntimeEvent::PlaybookLog { line } if line == "..")`.
 - Every result of a run that called `_start` carries its logs. A `Setup` failure before `_start`
   carries `[]` and `false`.
 - Serialization always emits `logs` and `logs_truncated`. Deserialization defaults both
@@ -58,7 +65,12 @@ to the task that owns it.
    - Pinned by Task 2: `logs_never_mix_with_output`.
 5. **A failed run's events are sent before the return.** That is what lets the CLI print them
    ahead of `Execution failed!`.
-   - Pinned by Task 3's `emit_logs` unit test and by the live test.
+   - The order of events is pinned by Task 3's `emit_logs` unit test.
+   - That `run_playbook` calls it before returning, for a failed run too, is pinned only by
+     the live test (Tier 2).
+   - The CLI writes logs to stderr and `Execution failed!` to stdout. A captured `Output`
+     cannot order the two streams, so the CLI test checks only which stream each line lands
+     on.
 
 ---
 
@@ -67,6 +79,7 @@ to the task that owns it.
 **Files:**
 - Create: `core/gecko-engine/src/sandbox/log_pipe.rs`
 - Modify: `core/gecko-engine/src/sandbox/mod.rs` (add `mod log_pipe;` and re-export `MAX_LOG_LEN`)
+- Modify: `core/gecko-engine/Cargo.toml`, adding `bytes = "1"`, and `Cargo.lock`. `OutputStream::write` takes `bytes::Bytes`, and `wasmtime-wasi` does not re-export it.
 
 **Interfaces:**
 - Produces:
@@ -95,11 +108,11 @@ to the task that owns it.
   - Expected: compile failure, because `CappedLogPipe` is not defined.
 
 - [ ] **Step 3: Implement `CappedLogPipe`**
-  - Use the set of impls `MemoryOutputPipe` has (wasmtime-wasi 51 `p2/pipe.rs`): `OutputStream`, `Pollable` and `AsyncWrite`. Add `StdoutStream`, overriding `p2_stream` to return a boxed clone, and `IsTerminal` returning `false`.
+  - Use the set of impls `MemoryOutputPipe` has (wasmtime-wasi 51 `p2/pipe.rs`): `OutputStream`, `Pollable` and `AsyncWrite`. Add `StdoutStream` and `IsTerminal` (returning `false`). In `StdoutStream`, `async_stream` (required) and `p2_stream` (overridden) both return a boxed clone. WASI p1 reaches stderr only through `p2_stream`. Imports: `wasmtime_wasi::p2::{OutputStream, Pollable, StreamResult}` and `wasmtime_wasi::cli::{StdoutStream, IsTerminal}`.
   - The shared state is `Arc<Mutex<(Vec<u8>, bool)>>`. Lock it with `.unwrap_or_else(|e| e.into_inner())`.
   - `write` appends `min(len, cap - buf.len())` bytes. When it can't take all of them it sets truncated, and it always returns `Ok(())`.
   - `check_write` always returns `Ok(64 * 1024)`.
-  - `AsyncWrite::poll_write` returns `Ready(Ok(buf.len()))`.
+  - `AsyncWrite::poll_write` goes through the same capped-append helper as `write`, then returns `Ready(Ok(buf.len()))`.
   - `logs()`:
     - when truncated, drops an incomplete trailing UTF-8 sequence: from the end, step back over at most 3 continuation bytes (`0b10xx_xxxx`) to a lead byte, and cut at that lead when the sequence it starts is longer than the bytes left after it;
     - then decodes lossily and collects `lines()` into owned strings.
@@ -110,7 +123,7 @@ to the task that owns it.
 
 - [ ] **Step 5: Commit**
   ```bash
-  git add core/gecko-engine/src/sandbox/log_pipe.rs core/gecko-engine/src/sandbox/mod.rs
+  git add core/gecko-engine/src/sandbox/log_pipe.rs core/gecko-engine/src/sandbox/mod.rs core/gecko-engine/Cargo.toml Cargo.lock
   git commit -m "A capped stderr pipe that never refuses the guest's write"
   ```
 
@@ -142,7 +155,7 @@ to the task that owns it.
       - the joined length of `logs` is `<= MAX_LOG_LEN`.
     - `a_timed_out_run_keeps_its_logs`: `console.log("before"); while (true) {}` with `Some(200)` fails as `Timeout`, with logs `["before"]`.
     - `a_thrown_error_keeps_its_logs`: `console.log("before"); throw new Error("boom")` fails and has logs `["before"]`.
-    - `an_output_limit_run_keeps_its_logs`: `console.log("before"); "x".repeat(11 * 1024 * 1024)` fails as `OutputLimit` and has logs `["before"]`.
+    - `an_output_limit_run_keeps_its_logs`: `console.log("before"); "x".repeat(11 * 1024 * 1024)` fails as `OutputLimit`. Its `logs[0] == "before"`, and some line contains `failed printing to stdout`: the guest's abort text is kept, per Global Constraints.
     - `logs_never_mix_with_output`: `console.log('{"a":1}'); ({b: 2})` has output `{"b": 2}` and logs `['{"a":1}']`.
     - `a_setup_failure_has_no_logs`: `Some(0)` as the timeout fails as `Setup`, with `[]` and `false`.
 
@@ -152,6 +165,7 @@ to the task that owns it.
 
 - [ ] **Step 3: Implement**
   - **Fields and serialization.** Add the fields, `with_logs`, and the record fields: `#[serde(default)]` on `ExecutionRecord`, always present on `ExecutionRecordRef`.
+  - **Pinned strings.** Update the pinned strings in `engine.rs`'s `execution_result_wire_format_is_pinned_and_roundtrips` (about `:207` and `:216`): each gains `,"logs":[],"logs_truncated":false` after `failure_kind`. Also update the `ExecutionResult` doc comment ("It serializes as …").
   - **The pipe.** In `evaluate`, create `CappedLogPipe::new(MAX_LOG_LEN)` next to `stdout` and pass a clone to `wasi_builder.stderr(..)`.
   - **Which returns carry logs.** Every return from the `start_func.call_async` arm onward chains `.with_logs(..)` from `pipe.logs()`: timeout, stop, output limit, trap and the parsed result. Earlier `fail(..)` returns stay without logs.
 
@@ -193,7 +207,8 @@ to the task that owns it.
 - [ ] **Step 1: Write the failing tests**
   - **`run.rs` unit tests:**
     - `execution_outcome_carries_logs`: `execution_outcome(ExecutionResult::failed(..).with_logs(vec!["a".into()], true))` has `logs == ["a"]` and `logs_truncated`.
-    - `an_outcome_always_serializes_its_logs`:
+    - Existing pinned shapes gain `"logs":[],"logs_truncated":false` after `duration_ms`. These are `assert_shape` at about `run.rs:766`, `ok_text` and `bad_text` at about `:779` and `:789`, and the borrowed wire-format test at about `:882`. Also update the `ExecutionOutcome` doc comment ("It serializes as …") and `CliObserver`'s doc in `render.rs` (about `:41`) to mention playbook logs on stderr.
+    - `an_outcome_always_serializes_its_logs` (if the updated `:779`/`:882` pins already cover it, fold its deserialize-defaults half into them instead):
       - a plain `succeeded(json!(1), 1)` serializes to exactly `{"success":true,"output":1,"duration_ms":1,"logs":[],"logs_truncated":false}`;
       - `{"success":true,"output":1,"duration_ms":1}` deserializes with empty logs.
     - Update the existing failed-outcome `starts_with` assertion to `{"success":false,"output":null,"duration_ms":9,"logs":[],"logs_truncated":false,"failure":{`.
@@ -203,11 +218,12 @@ to the task that owns it.
     - `PlaybookLogsTruncated{limit_bytes: MAX_LOG_LEN}`.
 
     An untruncated outcome with no logs sends no events.
-  - **Live,** `playbook_logs_test.rs`:
+  - **Live,** `playbook_logs_test.rs`. `RecordingObserver` is `cfg(test) pub(crate)`, so define a local `Recorder(Mutex<Vec<RuntimeEvent>>)` that implements `gecko_runtime::Observer`, and attach it with `Database::with_observer`:
     - `a_run_returns_and_announces_its_logs`: a `log.md` playbook does `console.log("hello"); ({ok: true})`. The `RecordingObserver` events end with `PlaybookLog{"hello"}`, and `run.execution.logs == ["hello"]`.
     - `a_failed_run_returns_and_announces_its_logs`: a `fail.md` playbook does `console.log("before"); throw new Error("boom")`. The run is `Ok` with `!success()`, its logs are `["before"]`, and the events end with `PlaybookLog{"before"}`.
   - **CLI,** `run_args_cli_test.rs`:
-    - `a_failed_run_prints_its_logs_on_stderr`: a playbook does `console.log("trace-line"); throw new Error("boom")`. Human-mode stderr contains `trace-line`, stdout doesn't, and stdout contains `Execution failed!`.
+    - `a_failed_run_prints_its_logs_on_stderr`: a playbook does `console.log("trace-line"); throw new Error("boom")`. Human-mode stderr contains `trace-line`, stdout doesn't, and stdout contains `Execution failed!`. The cross-stream order the spec names can't be observed in a captured `Output`; the live runtime test stands in for it. This is a ledgered deviation.
+    - `a_successful_run_prints_its_logs_on_stderr`: `console.log("ok-line"); ({ok: true})`. stderr contains `ok-line`, and stdout contains `Execution successful!` and not `ok-line`.
     - `json_mode_returns_logs_and_keeps_them_off_stderr`: the same playbook with `--json` gives `execution.logs == ["trace-line"]` and `execution.logs_truncated == false`, and stderr doesn't contain `trace-line`.
 
 - [ ] **Step 2: Run to verify failure**

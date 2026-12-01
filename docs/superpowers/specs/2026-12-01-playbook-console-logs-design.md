@@ -72,6 +72,10 @@ must not.
     - an empty buffer gives `[]`;
     - a trailing `\r` is stripped along with the `\n`.
 
+- The logs are all of the guest's stderr, so a guest that aborts also leaves the Rust
+  runtime's panic text there, for example "failed printing to stdout" on the output limit.
+  It is kept: filtering it would need a guest rebuild, and on a trap it shows the cause.
+
 ### The engine result
 
 - `ExecutionResult` gains `logs: Vec<String>` and `logs_truncated: bool`.
