@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
+pub(crate) mod builder;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -19,7 +20,8 @@ pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
 
-pub use config::GeckoConfig;
+pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
+pub use config::{ActorName, GeckoConfig};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
@@ -60,6 +62,13 @@ pub(crate) struct RuntimeInner {
     pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
     /// What playbook runs share, each part built on first use.
     pub(crate) resources: ops::resources::RunResources,
+    /// Extensions registered on the builder, by `[extensions] enabled` key, in
+    /// registration order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by build_extensions"))]
+    pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
+    /// Layers registered on the builder, in registration order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by build_host_bridge"))]
+    pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
 }
 
 impl RuntimeInner {
@@ -202,8 +211,23 @@ pub struct GeckoRuntime {
 
 impl GeckoRuntime {
     /// A runtime over `cfg` reaching the server through `conn`, reporting to a
-    /// [`NoopObserver`].
+    /// [`NoopObserver`], with only the extensions compiled into this crate.
     pub fn new(cfg: GeckoConfig, conn: ConnectionOpts) -> Self {
+        Self::builder(cfg, conn).build()
+    }
+
+    /// A builder for a runtime over `cfg` that registers extensions and host-bridge
+    /// layers from outside this crate.
+    pub fn builder(cfg: GeckoConfig, conn: ConnectionOpts) -> GeckoRuntimeBuilder {
+        GeckoRuntimeBuilder::new(cfg, conn)
+    }
+
+    pub(crate) fn assemble(
+        cfg: GeckoConfig,
+        conn: ConnectionOpts,
+        custom_extensions: Vec<(String, builder::ExtensionFactory)>,
+        bridge_layers: Vec<builder::BridgeLayer>,
+    ) -> Self {
         let ConnectionOpts {
             address,
             username,
@@ -228,6 +252,8 @@ impl GeckoRuntime {
                 #[cfg(test)]
                 edge_checks: Default::default(),
                 resources: ops::resources::RunResources::default(),
+                custom_extensions,
+                bridge_layers,
             }),
             observer: Arc::new(NoopObserver),
         }
@@ -337,17 +363,19 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::ExtSel;
 
+    /// Connection settings onto `address` with the test server's credentials.
+    pub(crate) fn conn_at(address: &str) -> ConnectionOpts {
+        ConnectionOpts {
+            address: Some(address.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        }
+    }
+
     /// A runtime over `cfg` that connects to `address`.
     pub(crate) fn runtime_at(address: &str, cfg: GeckoConfig) -> GeckoRuntime {
-        GeckoRuntime::new(
-            cfg,
-            ConnectionOpts {
-                address: Some(address.to_string()),
-                username: "admin".into(),
-                password: "password".into(),
-                tls: TlsMode::Disabled,
-            },
-        )
+        GeckoRuntime::new(cfg, conn_at(address))
     }
 
     #[test]
