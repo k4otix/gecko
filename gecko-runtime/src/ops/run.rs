@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::required::defines_attribute;
 use gecko_engine::db::router::TypeDbRouter;
-use gecko_engine::pipeline::{self, PipelineError, PlaybookRun};
+use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
@@ -494,9 +494,15 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        let ext_cb = build_host_bridge(&run_ctx, &self.inner, store, &self.name, extensions)
-            .await
-            .map_err(|e| self.inner.with_mode(e))?;
+        let ext_cb = build_host_bridge(
+            &run_ctx,
+            &self.inner,
+            Arc::clone(&store),
+            &self.name,
+            extensions,
+        )
+        .await
+        .map_err(|e| self.inner.with_mode(e))?;
 
         // The pipeline owns the state-handle lifecycle (RAII) and the execution
         // record; the sandbox pool and state registry are the runtime's, shared by
@@ -507,8 +513,9 @@ impl Database {
             scopes: &playbook.scopes,
             timeout_ms: playbook.timeout_ms,
             args,
+            stop: Some(store.stop_flag()),
         };
-        let result = pipeline::execute_playbook(
+        let executed = pipeline::execute_playbook(
             &run,
             &mut db,
             &self.inner.resources.state,
@@ -516,13 +523,12 @@ impl Database {
             &HostImports::default(),
             Some(ext_cb),
         )
-        .await
-        .map_err(|e| match e {
-            PipelineError::Db(e) => self
-                .inner
-                .db_error(e, Some("Pipeline execution failed: Database error")),
-            other => RuntimeError::internal("Pipeline execution failed", other),
-        })?;
+        .await;
+        // A run whose graph store lost the server is that failure, whatever the
+        // script made of it.
+        let result =
+            self.inner
+                .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())?;
 
         Ok(RunOutcome {
             database: self.name.clone(),

@@ -105,6 +105,62 @@ impl RuntimeInner {
         self.with_mode(RuntimeError::from_db(err, &self.address, context))
     }
 
+    /// Classifies an epistemic error, `context` naming the failing operation: a
+    /// lost graph server is [`RuntimeError::TypeDbUnreachable`] with the run mode's
+    /// hint, and anything else is a storage error.
+    pub(crate) fn epistemic_error(
+        &self,
+        err: gecko_extension_api::EpistemicError,
+        context: Option<&str>,
+    ) -> RuntimeError {
+        match err {
+            gecko_extension_api::EpistemicError::Unreachable(message) => {
+                self.db_error(DbError::Unreachable(message), context)
+            }
+            other => match context {
+                Some(context) => RuntimeError::storage(context, other),
+                None => crate::ops::storage_error(other),
+            },
+        }
+    }
+
+    /// The result of a run that `store` served: a recorded lost server, whatever
+    /// the run returned, and otherwise the run's own result, a pipeline failure
+    /// classified.
+    pub(crate) fn settle_run<T>(
+        &self,
+        store: &gecko_engine::db::RouterGraphStore,
+        executed: Result<T, gecko_engine::pipeline::PipelineError>,
+        concept_id: &str,
+        run_id: &str,
+    ) -> Result<T, RuntimeError> {
+        use gecko_engine::pipeline::PipelineError;
+        if let Some(lost) = self.lost_server(store, concept_id, run_id) {
+            return Err(lost);
+        }
+        executed.map_err(|e| match e {
+            PipelineError::Db(e) => {
+                self.db_error(e, Some("Pipeline execution failed: Database error"))
+            }
+            other @ PipelineError::ExecutionFailed(_) => {
+                RuntimeError::internal("Pipeline execution failed", other)
+            }
+        })
+    }
+
+    /// The error of a run whose graph store lost the server, naming the concept
+    /// and the run; `None` when it never lost it. The loss is taken, so a second
+    /// call returns `None`.
+    pub(crate) fn lost_server(
+        &self,
+        store: &gecko_engine::db::RouterGraphStore,
+        concept_id: &str,
+        run_id: &str,
+    ) -> Option<RuntimeError> {
+        let lost = store.take_unreachable()?;
+        Some(self.db_error(lost, Some(&format!("running {concept_id} (run {run_id})"))))
+    }
+
     /// The error of a failed request on a transaction `db` began (a query or its
     /// answer stream): a connection failure is classified as one, and a lost
     /// server makes `db` discard the shared connection; anything else is
@@ -414,5 +470,120 @@ pub(crate) mod tests {
         assert!(!shown.contains("hunter2-secret"), "{shown}");
         assert!(shown.contains("[REDACTED]"), "{shown}");
         assert!(shown.contains("admin") && shown.contains("localhost:1729"));
+    }
+
+    #[test]
+    fn an_unreachable_epistemic_error_is_typedb_unreachable() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::Unreachable("refused".into()),
+            Some("reconciling the semantic index"),
+        );
+        let RuntimeError::TypeDbUnreachable {
+            orchestrated_hint, ..
+        } = &err
+        else {
+            panic!("expected TypeDbUnreachable, got {err:?}");
+        };
+        assert!(orchestrated_hint, "the default mode is orchestrated");
+        let message = err.to_string();
+        assert!(
+            message.contains("TypeDB connection error: refused"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("TypeDB connection error").count(),
+            1,
+            "{message}"
+        );
+        assert!(
+            message.contains("reconciling the semantic index"),
+            "{message}"
+        );
+        assert_eq!(
+            err.to_envelope().code,
+            crate::error::ErrorCode::TypedbUnreachable
+        );
+    }
+
+    #[test]
+    fn other_epistemic_errors_stay_storage() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::Storage("x".into()),
+            None,
+        );
+        assert!(matches!(err, RuntimeError::Storage { .. }), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_store_that_lost_the_server_reports_it_with_the_run() {
+        use gecko_extension_api::GraphReader;
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let store = gecko_engine::db::RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            rt.inner.router("d"),
+        )));
+        assert!(rt.inner.lost_server(&store, "playbooks/x", "r1").is_none());
+        store
+            .read("match entity $t; fetch { \"t\": $t };", &[], &[])
+            .await
+            .expect_err("nothing listens");
+        let err = rt
+            .inner
+            .lost_server(&store, "playbooks/x", "r1")
+            .expect("the loss is reported");
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("playbooks/x") && message.contains("r1"),
+            "{message}"
+        );
+        assert!(rt.inner.lost_server(&store, "playbooks/x", "r1").is_none());
+    }
+
+    /// A store over this runtime that recorded a lost server.
+    async fn store_that_lost_the_server(rt: &GeckoRuntime) -> gecko_engine::db::RouterGraphStore {
+        use gecko_extension_api::GraphReader;
+        let store = gecko_engine::db::RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            rt.inner.router("d"),
+        )));
+        store
+            .read("match entity $t; fetch { \"t\": $t };", &[], &[])
+            .await
+            .expect_err("nothing listens");
+        store
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_server_outweighs_whatever_the_run_returned() {
+        use gecko_engine::pipeline::PipelineError;
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        for executed in [
+            Ok("succeeded"),
+            Err(PipelineError::ExecutionFailed("trapped".into())),
+        ] {
+            let store = store_that_lost_the_server(&rt).await;
+            let err = rt
+                .inner
+                .settle_run(&store, executed, "playbooks/x", "r1")
+                .expect_err("the loss is the run's result");
+            assert!(
+                matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("playbooks/x"), "{err}");
+        }
+
+        let quiet = gecko_engine::db::RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
+            rt.inner.router("d"),
+        )));
+        let kept = rt
+            .inner
+            .settle_run(&quiet, Ok("succeeded"), "playbooks/x", "r1")
+            .expect("no loss keeps the outcome");
+        assert_eq!(kept, "succeeded");
     }
 }

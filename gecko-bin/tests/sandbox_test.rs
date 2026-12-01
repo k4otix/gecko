@@ -134,6 +134,7 @@ const y = 2;
                 scopes: &[],
                 timeout_ms: None,
                 args: None,
+                stop: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),

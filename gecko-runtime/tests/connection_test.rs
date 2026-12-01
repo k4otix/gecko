@@ -6,13 +6,14 @@
 //! deleted, after which a recreated one starts a fresh stamper. Each test uses throwaway
 //! databases; the real `gecko` database is never reached.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
 use gecko_engine::db::write_stamp::StepClock;
 use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore};
-use gecko_extension_api::{GraphStore, GraphValue, GraphWrite};
+use gecko_extension_api::{EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
 use tokio::net::{TcpListener, TcpStream};
@@ -188,6 +189,78 @@ async fn losing_the_server_mid_transaction_discards_the_driver() {
         "{err:?} classified as {failure:?}"
     );
     assert!(!conn.is_connected(), "the lost driver is discarded");
+}
+
+/// A graph store whose server goes away reports the loss as unreachable, records
+/// it and raises its stop flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_store_cut");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let store = RouterGraphStore::from_handle(router.graph_handle().await.expect("handle"));
+    let read = "match $c isa concept; fetch { \"c\": $c.concept-id };";
+    store
+        .read(read, &[], &[])
+        .await
+        .expect("the store reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), store.read(read, &[], &[]))
+        .await
+        .expect("a lost server fails the read in time")
+        .expect_err("the server is gone");
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    assert!(store.stop_flag().load(Ordering::SeqCst));
+    assert!(matches!(
+        store.take_unreachable(),
+        Some(DbError::Unreachable(_))
+    ));
+}
+
+/// A sensor check and an index reconciliation over a store whose server went away
+/// both fail as unreachable.
+#[cfg(feature = "cyber")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
+    use cyber_gecko::sensors::{self, SensorError};
+    use gecko_extension_api::{Embedder, SemanticIndex};
+    use gecko_semantic_index::{HnswIndex, StubEmbedder};
+
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_cut_checks");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let store = Arc::new(RouterGraphStore::from_handle(
+        router.graph_handle().await.expect("handle"),
+    ));
+    relay.cut().await;
+
+    let graph: Arc<dyn GraphReader> = store.clone();
+    let err = tokio::time::timeout(Duration::from_secs(60), sensors::check_attack(&graph))
+        .await
+        .expect("a cut connection fails promptly")
+        .expect_err("the server is gone");
+    assert!(
+        matches!(err, SensorError::GraphRead(EpistemicError::Unreachable(_))),
+        "{err:?}"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(8));
+    let index: Arc<dyn SemanticIndex> =
+        Arc::new(HnswIndex::open(dir.path().join("index"), embedder.model_id(), 8).expect("index"));
+    let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index));
+    let err = tokio::time::timeout(Duration::from_secs(60), writer.reconcile_index())
+        .await
+        .expect("a cut connection fails promptly")
+        .expect_err("the server is gone");
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
 }
 
 /// One `bundle` row whose `synced-at` is the write stamp.

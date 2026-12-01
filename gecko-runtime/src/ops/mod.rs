@@ -197,7 +197,10 @@ pub(crate) async fn build_epistemic_writer(
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
     open.reconcile_if_drifted(|| async {
-        let reconciled = writer.reconcile_index().await.map_err(storage_error)?;
+        let reconciled = writer
+            .reconcile_index()
+            .await
+            .map_err(|e| inner.epistemic_error(e, Some("reconciling the semantic index")))?;
         info!(
             path = %index_path.display(),
             embedder = embedder_kind,

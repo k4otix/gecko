@@ -37,6 +37,9 @@ pub struct PlaybookRun<'a> {
     pub timeout_ms: Option<u64>,
     /// The run arguments the program reads as `gecko.args`; `None` gives it `{}`.
     pub args: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    /// When raised after a host call reaches the extension callback, the run
+    /// stops there.
+    pub stop: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'a> PlaybookRun<'a> {
@@ -49,6 +52,7 @@ impl<'a> PlaybookRun<'a> {
             scopes: &concept.scopes,
             timeout_ms: concept.timeout_ms,
             args: None,
+            stop: None,
         })
     }
 }
@@ -112,6 +116,7 @@ pub async fn execute_playbook(
                 scopes: run.scopes,
                 timeout_ms: run.timeout_ms,
                 args: run.args,
+                stop: run.stop,
             },
             handle_id,
             host_imports,

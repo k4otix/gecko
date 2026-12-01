@@ -9,7 +9,8 @@
 //! into `MemWriter`, so mem keeps its only non-dev dependency as
 //! `gecko-extension-api`.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -36,6 +37,10 @@ use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_sta
 /// the router lock once a handle is held.
 pub struct RouterGraphStore {
     source: ConnectionSource,
+    /// The first lost-server error any operation met.
+    unreachable: StdMutex<Option<DbError>>,
+    /// Raised by every lost-server error, and never lowered.
+    stop: Arc<AtomicBool>,
 }
 
 /// Where a [`RouterGraphStore`] gets its [`GraphHandle`].
@@ -52,18 +57,68 @@ enum ConnectionSource {
 impl RouterGraphStore {
     /// Wraps a shared router as a graph store.
     pub fn new(router: Arc<Mutex<TypeDbRouter>>) -> Self {
-        Self {
-            source: ConnectionSource::Lazy {
-                router,
-                handle: OnceCell::new(),
-            },
-        }
+        Self::over(ConnectionSource::Lazy {
+            router,
+            handle: OnceCell::new(),
+        })
     }
 
     /// Wraps an established connection handle as a graph store.
     pub fn from_handle(handle: GraphHandle) -> Self {
+        Self::over(ConnectionSource::Ready(handle))
+    }
+
+    fn over(source: ConnectionSource) -> Self {
         Self {
-            source: ConnectionSource::Ready(handle),
+            source,
+            unreachable: StdMutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The flag raised when an operation of this store first loses the server.
+    pub fn stop_flag(&self) -> &Arc<AtomicBool> {
+        &self.stop
+    }
+
+    /// The first lost-server error an operation of this store met, taken once.
+    pub fn take_unreachable(&self) -> Option<DbError> {
+        self.unreachable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The epistemic error of a failed connection or transaction step. A lost
+    /// server is [`EpistemicError::Unreachable`] with the error's own message, is
+    /// recorded if it is the first, and raises the stop flag; any other class is a
+    /// storage error.
+    fn epistemic_error(&self, err: DbError) -> EpistemicError {
+        let DbError::Unreachable(message) = &err else {
+            return store_err(err);
+        };
+        let mapped = EpistemicError::Unreachable(message.clone());
+        let mut first = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first.is_none() && !self.stop.load(Ordering::SeqCst) {
+            *first = Some(err);
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        mapped
+    }
+
+    /// The epistemic error of a graph op on one of `handle`'s transactions: a
+    /// connection failure is classified as one, and a lost server discards the
+    /// connection the handle came from.
+    fn op_error(&self, handle: &GraphHandle, err: GraphOpError) -> EpistemicError {
+        match err {
+            GraphOpError::Driver(e) => match handle.connection_failure(&e) {
+                Some(failure) => self.epistemic_error(failure),
+                None => store_err(e),
+            },
+            GraphOpError::Refused(e) => e,
         }
     }
 
@@ -74,7 +129,7 @@ impl RouterGraphStore {
             ConnectionSource::Lazy { router, handle } => handle
                 .get_or_try_init(|| async { router.lock().await.graph_handle().await })
                 .await
-                .map_err(store_err),
+                .map_err(|e| self.epistemic_error(e)),
             ConnectionSource::Ready(handle) => Ok(handle),
         }
     }
@@ -118,19 +173,6 @@ impl GraphOpError {
     fn into_error(self) -> EpistemicError {
         match self {
             Self::Driver(e) => store_err(e),
-            Self::Refused(e) => e,
-        }
-    }
-
-    /// The storage error of an op on one of `handle`'s transactions. A connection
-    /// failure is worded as one, and a lost server discards the connection the
-    /// handle came from.
-    fn into_error_on(self, handle: &GraphHandle) -> EpistemicError {
-        match self {
-            Self::Driver(e) => match handle.connection_failure(&e) {
-                Some(failure) => store_err(failure),
-                None => store_err(e),
-            },
             Self::Refused(e) => e,
         }
     }
@@ -214,13 +256,16 @@ pub(crate) async fn run_writes(
 impl GraphStore for RouterGraphStore {
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError> {
         let handle = self.handle().await?;
-        let wtx = handle.begin_write().await.map_err(store_err)?;
+        let wtx = handle
+            .begin_write()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
         // Stamped under the writer gate, so stamps follow commit order.
         let (ops, stamp) = resolve_write_stamp(ops, Some(handle.stamper()))?;
         run_writes(wtx.transaction(), &ops)
             .await
-            .map_err(|e| e.into_error_on(handle))?;
-        wtx.commit().await.map_err(store_err)?;
+            .map_err(|e| self.op_error(handle, e))?;
+        wtx.commit().await.map_err(|e| self.epistemic_error(e))?;
         Ok(stamp)
     }
 }
@@ -234,7 +279,10 @@ impl GraphReader for RouterGraphStore {
         row: &[GraphValue],
     ) -> Result<Vec<serde_json::Value>, EpistemicError> {
         let handle = self.handle().await?;
-        let tx = handle.begin_read().await.map_err(store_err)?;
+        let tx = handle
+            .begin_read()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
         let read = async {
             let answer = if vars.is_empty() {
                 tx.query(query).await?
@@ -245,7 +293,7 @@ impl GraphReader for RouterGraphStore {
             };
             collect_documents(answer).await
         };
-        read.await.map_err(|e| e.into_error_on(handle))
+        read.await.map_err(|e| self.op_error(handle, e))
     }
 
     async fn read_rows(
@@ -259,7 +307,10 @@ impl GraphReader for RouterGraphStore {
             return Ok(Vec::new());
         }
         let handle = self.handle().await?;
-        let tx = handle.begin_read().await.map_err(store_err)?;
+        let tx = handle
+            .begin_read()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
         let read = async {
             let mut given = GivenRows::new(vars.to_vec(), rows.len());
             for row in rows {
@@ -268,7 +319,7 @@ impl GraphReader for RouterGraphStore {
             let answer = tx.query_with_rows(query, given).await?;
             collect_documents(answer).await
         };
-        read.await.map_err(|e| e.into_error_on(handle))
+        read.await.map_err(|e| self.op_error(handle, e))
     }
 }
 
@@ -318,5 +369,69 @@ mod tests {
         })));
         let store = RouterGraphStore::new(router);
         assert!(matches!(store.source, ConnectionSource::Lazy { .. }));
+    }
+
+    /// A store over a router whose address nothing listens on.
+    fn unconnected_store() -> RouterGraphStore {
+        RouterGraphStore::new(Arc::new(Mutex::new(TypeDbRouter::new(DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..DbConfig::default()
+        }))))
+    }
+
+    fn flag_raised(store: &RouterGraphStore) -> bool {
+        store.stop_flag().load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_lost_server_is_unreachable_and_recorded() {
+        let store = unconnected_store();
+        let err = store.epistemic_error(DbError::Unreachable("refused".into()));
+        assert!(
+            matches!(&err, EpistemicError::Unreachable(m) if m == "refused"),
+            "{err:?}"
+        );
+        assert!(flag_raised(&store));
+        assert!(
+            matches!(store.take_unreachable(), Some(DbError::Unreachable(m)) if m == "refused")
+        );
+        assert!(
+            store.take_unreachable().is_none(),
+            "the record is taken once"
+        );
+    }
+
+    #[test]
+    fn credentials_and_config_stay_storage_errors() {
+        let store = unconnected_store();
+        for err in [
+            DbError::Auth("x".into()),
+            DbError::ConnectionConfig("x".into()),
+        ] {
+            let mapped = store.epistemic_error(err);
+            assert!(matches!(mapped, EpistemicError::Storage(_)), "{mapped:?}");
+        }
+        assert!(!flag_raised(&store));
+        assert!(store.take_unreachable().is_none());
+    }
+
+    #[test]
+    fn only_the_first_loss_is_recorded() {
+        let store = unconnected_store();
+        store.epistemic_error(DbError::Unreachable("first".into()));
+        store.epistemic_error(DbError::Unreachable("second".into()));
+        store.epistemic_error(DbError::Query("q".into()));
+        assert!(matches!(store.take_unreachable(), Some(DbError::Unreachable(m)) if m == "first"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lazy_store_that_cannot_connect_is_unreachable() {
+        let store = unconnected_store();
+        let err = store
+            .read("match entity $t; fetch { \"t\": $t };", &[], &[])
+            .await
+            .expect_err("nothing listens");
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+        assert!(flag_raised(&store));
     }
 }
