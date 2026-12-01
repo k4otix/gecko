@@ -83,7 +83,9 @@ let rt = GeckoRuntime::builder(cfg, conn)
     .build();
 ```
 
-The S3 scope gate refuses an ungranted call before any layer sees it, and a server
+`ctx.extensions`, `edge_writer_for` and the calls a layer receives all use the
+extension's `name()`, not its `enabled` key; the two differ for the built-ins
+(`cyber` activates `cyber-gecko`). The S3 scope gate refuses an ungranted call before any layer sees it, and a server
 lost through `ctx.graph` is reported with the run as `TYPEDB_UNREACHABLE`. A layer
 never receives mem's writer; `edge_writer_for` gives it the writer bound to the edges
 an extension's schema declares.

@@ -46,11 +46,14 @@ pub struct BridgeContext<'a> {
     pub graph: Arc<dyn GraphReader>,
     /// The activated extensions: mem first, then in `[extensions] enabled` order. A
     /// layer whose extension is registered but not listed there finds it missing.
+    /// Match on [`GeckoExtension::name`] (`cyber-gecko`), not the `enabled` key
+    /// (`cyber`).
     pub extensions: &'a [Box<dyn GeckoExtension>],
     /// The belief-edge writer bound to the edges an extension's schema declares,
-    /// cyber's included: a layer is trusted host code compiled into the binary. It
-    /// fails, as a config error naming the extension, for one that declares none.
-    /// The `MemWriter` itself is never handed out.
+    /// looked up by [`GeckoExtension::name`], not the `enabled` key. It serves any
+    /// extension, cyber's included: a layer is trusted host code compiled into the
+    /// binary. It fails, as a config error naming the extension, for one that
+    /// declares no edges. The `MemWriter` itself is never handed out.
     pub edge_writer_for: &'a EdgeWriterLookup<'a>,
 }
 

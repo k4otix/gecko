@@ -406,7 +406,7 @@ mode = "orchestrated"
 /// operator's config can never silently disagree. Any other key names an
 /// extension registered on the runtime builder (`custom`); an unregistered key is
 /// refused. Two activated extensions with one `name()` are refused, because host
-/// calls are dispatched by that name.
+/// calls are dispatched by that name; `mem` and `mem-gecko` are the substrate's.
 pub(crate) fn build_extensions(
     cfg: &GeckoConfig,
     custom: &[(String, crate::builder::ExtensionFactory)],
@@ -463,7 +463,10 @@ pub(crate) fn build_extensions(
         }
     }
 
-    let mut named: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    // The substrate answers sandbox `mem.*` calls under `mem` as well as its own
+    // `mem-gecko`, so both names are taken.
+    let mut named: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::from([("mem", "mem")]);
     for (extension, key) in extensions.iter().zip(&keys) {
         if let Some(first) = named.insert(extension.name(), key) {
             let name = extension.name();
@@ -895,6 +898,16 @@ mod tests {
             !message.contains("enable only one"),
             "mem cannot be disabled: {message}"
         );
+
+        // Sandbox `mem.*` calls are addressed to `mem`, not `mem-gecko`.
+        let (shadow, _) = registered("shadow-mem-calls", "mem");
+        let message = config_error(build_extensions(
+            &cfg_with(&["shadow-mem-calls"]),
+            &[shadow],
+        ));
+        for part in ["shadow-mem-calls", "rename or remove"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
 
         #[cfg(feature = "cyber")]
         {

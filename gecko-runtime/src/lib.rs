@@ -21,7 +21,7 @@ pub(crate) mod ops;
 pub mod orchestrator;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
-pub use config::{ActorName, GeckoConfig};
+pub use config::{ActorName, ActorNameError, GeckoConfig};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
