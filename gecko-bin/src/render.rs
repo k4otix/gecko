@@ -75,6 +75,16 @@ fn logs_truncated_notice(limit_bytes: usize, limit_lines: usize) -> String {
     format!("… (logs truncated: a run keeps at most {bytes} and {limit_lines} lines)")
 }
 
+/// The note a run prints when it changed an index it cannot save, made
+/// terminal-safe.
+fn index_not_saved_note(database: &str, reason: &str) -> String {
+    format!(
+        "note: index changes for '{}' were kept in memory only: {}",
+        terminal_safe(database),
+        terminal_safe(reason)
+    )
+}
+
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
 /// notices on stdout; index-cleanup warnings and a playbook's logs on stderr.
 pub struct CliObserver;
@@ -186,6 +196,10 @@ impl Observer for CliObserver {
                 &mut std::io::stderr().lock(),
                 &logs_truncated_notice(limit_bytes, limit_lines),
             ),
+            RuntimeEvent::IndexNotSaved { database, reason } => {
+                let note = format!("{}\n", index_not_saved_note(&database, &reason));
+                let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), note.as_bytes());
+            }
             _ => {}
         }
     }
@@ -396,6 +410,18 @@ fn write_typedb_json(value: &Json, out: &mut String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_index_not_saved_note_names_the_database_and_reason() {
+        assert_eq!(
+            index_not_saved_note("d", "another process holds its lock"),
+            "note: index changes for 'd' were kept in memory only: another process holds its lock"
+        );
+        assert_eq!(
+            index_not_saved_note("d\x1b[2J", "x"),
+            "note: index changes for 'd\\u{1b}[2J' were kept in memory only: x"
+        );
+    }
 
     #[test]
     fn the_truncation_notice_names_both_limits() {

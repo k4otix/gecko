@@ -543,7 +543,8 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        let ext_cb = build_host_bridge(
+        // Bound for the whole run, so its drop settles the index on every exit.
+        let (ext_cb, run_index) = build_host_bridge(
             &run_ctx,
             &self.inner,
             Arc::clone(&store),
@@ -581,6 +582,9 @@ impl Database {
 
         let execution = execution_outcome(result.execution);
         emit_logs(&*self.observer, &execution);
+        if let Some(run_index) = &run_index {
+            run_index.report(&*self.observer, &self.name);
+        }
         Ok(RunOutcome {
             database: self.name.clone(),
             run_id: run_ctx.run_id.to_string(),

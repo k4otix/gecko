@@ -104,6 +104,11 @@ impl OpenIndex {
         self.superseded.load(Ordering::SeqCst)
     }
 
+    /// Records that a promoted handle replaced this one in the cache.
+    pub(crate) fn mark_superseded(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
+    }
+
     /// Runs `reconcile` when the handle may be out of step with the graph: on its
     /// first run, after a reconciliation that failed or could not embed or store
     /// every item, and after a run whose post-commit index update failed. A run
@@ -294,7 +299,7 @@ impl RunResources {
                     database.to_string(),
                     Arc::new(OnceCell::new_with(Some(Arc::clone(&fresh)))),
                 );
-                old.superseded.store(true, Ordering::SeqCst);
+                old.mark_superseded();
                 return fresh;
             }
         }
@@ -1039,6 +1044,7 @@ mod tests {
                 "d",
             )
             .await
+            .map(|(writer, _)| writer)
             .err()
             .expect("the reconciliation reads the unreachable graph");
             assert!(

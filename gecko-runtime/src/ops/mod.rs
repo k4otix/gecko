@@ -17,6 +17,7 @@ use tracing::info;
 use crate::RuntimeInner;
 use crate::config::check_extension_schemas;
 use crate::error::RuntimeError;
+use crate::observer::{Observer, RuntimeEvent};
 
 pub mod lifecycle;
 pub mod query;
@@ -164,12 +165,13 @@ pub(crate) async fn build_epistemic_writer(
     inner: &RuntimeInner,
     edges: mem_gecko::BeliefEdgeRegistry,
     database: &str,
-) -> Result<Arc<mem_gecko::MemWriter>, RuntimeError> {
+) -> Result<(Arc<mem_gecko::MemWriter>, Option<RunIndex>), RuntimeError> {
     let cfg = &inner.cfg;
     let sic = &cfg.semantic_index;
     if !sic.enabled {
-        return Ok(Arc::new(
-            mem_gecko::MemWriter::without_index(store).with_belief_edges(edges),
+        return Ok((
+            Arc::new(mem_gecko::MemWriter::without_index(store).with_belief_edges(edges)),
+            None,
         ));
     }
     if sic.backend != "hnsw" {
@@ -189,10 +191,12 @@ pub(crate) async fn build_epistemic_writer(
     let index_path = &open.path;
     let index: Arc<dyn SemanticIndex> = open.index.clone();
 
+    let changed = Arc::new(mem_gecko::IndexChanged::default());
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index))
         .with_retrieval_provenance(sic.record_provenance())
         .with_belief_edges(edges)
-        .with_index_drift(Arc::clone(&open.drift));
+        .with_index_drift(Arc::clone(&open.drift))
+        .with_index_changed(Arc::clone(&changed));
     // Bring the accelerator in step with the graph (the source of truth) before
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
@@ -206,6 +210,7 @@ pub(crate) async fn build_epistemic_writer(
             embedder = embedder_kind,
             dim,
             record_provenance = sic.record_provenance(),
+            saves = open.saves(),
             added = reconciled.added,
             removed = reconciled.removed,
             failures = reconciled.failures,
@@ -214,7 +219,48 @@ pub(crate) async fn build_epistemic_writer(
         Ok(())
     })
     .await?;
-    Ok(Arc::new(writer))
+    let run_index = RunIndex {
+        open: Arc::clone(&open),
+        changed,
+    };
+    Ok((Arc::new(writer), Some(run_index)))
+}
+
+/// One run's view of its database's index handle: whether the run changed the
+/// index, so the run can say when those changes were not saved.
+///
+/// Dropped at the end of the run, on every exit: when the run changed the index
+/// and a promoted handle has replaced this one in the cache, it raises the drift
+/// the two share. A change this run made on the superseded handle may have landed
+/// after the promoted handle reconciled, and a write on a handle that does not
+/// save raises nothing itself, so the promoted handle's next run reconciles it in.
+pub(crate) struct RunIndex {
+    pub(crate) open: Arc<resources::OpenIndex>,
+    pub(crate) changed: Arc<mem_gecko::IndexChanged>,
+}
+
+impl RunIndex {
+    /// Sends [`RuntimeEvent::IndexNotSaved`] when the run changed the index and
+    /// its handle does not save the file.
+    pub(crate) fn report(&self, observer: &dyn Observer, database: &str) {
+        if !self.changed.is_marked() {
+            return;
+        }
+        if let Some(reason) = self.open.not_saved_reason() {
+            observer.event(RuntimeEvent::IndexNotSaved {
+                database: database.to_string(),
+                reason,
+            });
+        }
+    }
+}
+
+impl Drop for RunIndex {
+    fn drop(&mut self) {
+        if self.changed.is_marked() && self.open.is_superseded() {
+            self.open.drift.raise();
+        }
+    }
 }
 
 /// A storage error whose message is the epistemic error's own.
@@ -237,10 +283,11 @@ pub(crate) async fn build_host_bridge(
     store: Arc<RouterGraphStore>,
     database: &str,
     extensions: Arc<[Box<dyn GeckoExtension>]>,
-) -> Result<ExtensionCallback, RuntimeError> {
+) -> Result<(ExtensionCallback, Option<RunIndex>), RuntimeError> {
     // A bad extension declaration fails the run before anything executes.
     let edges = inner.belief_edges()?;
-    let mem_writer = build_epistemic_writer(store.clone(), inner, edges, database).await?;
+    let (mem_writer, run_index) =
+        build_epistemic_writer(store.clone(), inner, edges, database).await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
     // the same object (shared per-run scratch). See docs/refactor/KNOWN-LIMITATIONS.md.
@@ -302,10 +349,11 @@ pub(crate) async fn build_host_bridge(
         extensions: &activated,
         edge_writer_for: &edge_writer_for,
     };
-    inner
+    let callback = inner
         .bridge_layers
         .iter()
-        .try_fold(mem_cb, |next, layer| layer(&ctx, next))
+        .try_fold(mem_cb, |next, layer| layer(&ctx, next))?;
+    Ok((callback, run_index))
 }
 
 /// The belief-edge writer bound to cyber-gecko's declared edges, for the detect
@@ -323,6 +371,121 @@ mod tests {
     use super::*;
     use crate::config::BadExt;
     use gecko_engine::db::router::DbConfig;
+
+    mod run_index {
+        use super::*;
+        use crate::observer::RecordingObserver;
+        use crate::ops::resources::{DetachReason, OpenIndex, OpenMode};
+        use gecko_semantic_index::HnswIndex;
+        use mem_gecko::{IndexChanged, IndexDrift};
+
+        fn run_index(mode: OpenMode, index: HnswIndex, changed: bool) -> RunIndex {
+            let flag = Arc::new(IndexChanged::default());
+            if changed {
+                flag.mark();
+            }
+            RunIndex {
+                open: Arc::new(OpenIndex::new(
+                    "unused.hnsw".into(),
+                    index,
+                    mode,
+                    Arc::new(IndexDrift::default()),
+                )),
+                changed: flag,
+            }
+        }
+
+        fn detached() -> HnswIndex {
+            HnswIndex::open_detached("unused.hnsw", "m", 4).unwrap()
+        }
+
+        fn saving(dir: &std::path::Path) -> HnswIndex {
+            HnswIndex::open(dir.join("d.hnsw"), "m", 4).unwrap()
+        }
+
+        fn reported(run: &RunIndex) -> Vec<RuntimeEvent> {
+            let observer = RecordingObserver::default();
+            run.report(&observer, "d");
+            observer.events()
+        }
+
+        #[test]
+        fn a_run_that_changed_a_non_saving_index_reports_it() {
+            let run = run_index(
+                OpenMode::Detached(DetachReason::Contended),
+                detached(),
+                true,
+            );
+            let events = reported(&run);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [RuntimeEvent::IndexNotSaved { database, reason }]
+                        if database == "d" && reason == "another process holds its lock"
+                ),
+                "{events:?}"
+            );
+        }
+
+        #[test]
+        fn a_run_that_changed_nothing_reports_nothing() {
+            let run = run_index(
+                OpenMode::Detached(DetachReason::Contended),
+                detached(),
+                false,
+            );
+            assert!(reported(&run).is_empty());
+        }
+
+        #[test]
+        fn a_saving_index_reports_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let run = run_index(OpenMode::Locked, saving(dir.path()), true);
+            assert!(reported(&run).is_empty());
+        }
+
+        #[test]
+        fn an_evicted_locked_handle_reports_eviction() {
+            let dir = tempfile::tempdir().unwrap();
+            let run = run_index(OpenMode::Locked, saving(dir.path()), true);
+            run.open.index.detach();
+            let events = reported(&run);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [RuntimeEvent::IndexNotSaved { reason, .. }] if reason == "the index was evicted"
+                ),
+                "{events:?}"
+            );
+        }
+
+        #[test]
+        fn a_superseded_handle_raises_the_shared_drift_when_dropped() {
+            for (changed, raised) in [(true, true), (false, false)] {
+                let run = run_index(
+                    OpenMode::Detached(DetachReason::Contended),
+                    detached(),
+                    changed,
+                );
+                let drift = Arc::clone(&run.open.drift);
+                run.open.mark_superseded();
+                drop(run);
+                assert_eq!(drift.is_raised(), raised, "changed: {changed}");
+            }
+        }
+
+        #[test]
+        fn a_handle_never_superseded_raises_no_drift_when_dropped() {
+            let run = run_index(
+                OpenMode::Detached(DetachReason::Contended),
+                detached(),
+                true,
+            );
+            let drift = Arc::clone(&run.open.drift);
+            drop(run);
+            assert!(!drift.is_raised());
+        }
+    }
 
     /// Regression test: a refused extension schema never reaches the database.
     #[tokio::test]
@@ -482,13 +645,15 @@ mod tests {
         let rt = indexed_runtime(dir.path());
         let inner = &rt.inner;
         let graph = Arc::new(OneBeliefGraph::default());
-        let writer = || {
+        let writer = || async {
             build_epistemic_writer(
                 graph.clone(),
                 inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
                 "d",
             )
+            .await
+            .map(|(writer, _)| writer)
         };
 
         // Two reads per reconciliation: beliefs, then episodes.
@@ -687,7 +852,9 @@ mod tests {
             chrono::Utc::now(),
         );
         let extensions = rt.inner.extensions()?;
-        build_host_bridge(&run_ctx, &rt.inner, store, "bridge-rig", extensions).await
+        build_host_bridge(&run_ctx, &rt.inner, store, "bridge-rig", extensions)
+            .await
+            .map(|(callback, _)| callback)
     }
 
     #[tokio::test(flavor = "multi_thread")]
