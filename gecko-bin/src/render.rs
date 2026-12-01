@@ -7,6 +7,7 @@ use gecko_runtime::{
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value as Json;
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 /// The progress bar of the model file downloading, drawn on stderr.
@@ -36,6 +37,25 @@ fn clear_model_progress() {
     if let Some(bar) = slot.take() {
         bar.finish_and_clear();
     }
+}
+
+/// Text an untrusted playbook wrote, made safe to print: every control character but
+/// tab and newline is shown escaped (`\u{1b}`, `\r`), so the text cannot move the
+/// cursor, restyle or retitle the terminal, or overwrite a line already printed.
+fn terminal_safe(text: &str) -> Cow<'_, str> {
+    let unsafe_char = |c: char| c.is_control() && c != '\t' && c != '\n';
+    if !text.chars().any(unsafe_char) {
+        return Cow::Borrowed(text);
+    }
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_char(c) {
+            safe.extend(c.escape_default());
+        } else {
+            safe.push(c);
+        }
+    }
+    Cow::Owned(safe)
 }
 
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
@@ -139,7 +159,7 @@ impl Observer for CliObserver {
                 println!("Extensions loaded: {extensions:?}");
                 println!("Running script using engine: {engine}...");
             }
-            RuntimeEvent::PlaybookLog { line } => eprintln!("{line}"),
+            RuntimeEvent::PlaybookLog { line } => eprintln!("{}", terminal_safe(&line)),
             RuntimeEvent::PlaybookLogsTruncated { limit_bytes } => {
                 eprintln!("… (logs truncated at {} MiB)", limit_bytes / (1024 * 1024));
             }
@@ -295,7 +315,7 @@ pub fn run(outcome: &RunOutcome) {
         }
         Some(failure) => {
             println!("Execution failed!");
-            println!("Error: {}", failure.message);
+            println!("Error: {}", terminal_safe(&failure.message));
         }
     }
 }
@@ -345,6 +365,16 @@ fn write_typedb_json(value: &Json, out: &mut String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn guest_text_reaches_the_terminal_with_its_controls_escaped() {
+        assert_eq!(
+            terminal_safe("a\u{1b}[31mb\tc\u{9b}d\re\u{7f}"),
+            "a\\u{1b}[31mb\tc\\u{9b}d\\re\\u{7f}"
+        );
+        assert_eq!(terminal_safe("one\ntwo"), "one\ntwo");
+        assert_eq!(terminal_safe("plain ✓ text"), "plain ✓ text");
+    }
 
     #[test]
     fn documents_print_in_the_typedb_driver_display_format() {
