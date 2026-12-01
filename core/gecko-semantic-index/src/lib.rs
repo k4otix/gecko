@@ -36,6 +36,7 @@
 mod embedder;
 pub mod fetch;
 mod index;
+mod lock;
 
 #[cfg(feature = "real-embedder")]
 mod candle_embedder;
@@ -44,6 +45,7 @@ mod candle_embedder;
 pub use candle_embedder::CandleEmbedder;
 pub use embedder::StubEmbedder;
 pub use index::{HnswIndex, NoopIndex};
+pub use lock::{ExistingLockAttempt, IndexLock, LockAttempt, index_lock_path};
 
 /// The BGE query-side prefix. Prepended on the query side only (never the
 /// document side) so query and document embeddings of the same text
