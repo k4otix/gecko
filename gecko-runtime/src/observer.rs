@@ -94,9 +94,12 @@ pub enum RuntimeEvent {
     /// The running playbook wrote `line` to stderr. A run's lines arrive in order,
     /// after it ends and before its outcome returns, whether it succeeded or failed.
     PlaybookLog { line: String },
-    /// The playbook wrote more than `limit_bytes` of logs; the rest were dropped.
-    /// Follows the run's last [`RuntimeEvent::PlaybookLog`].
-    PlaybookLogsTruncated { limit_bytes: usize },
+    /// The playbook logged more than `limit_bytes` bytes or `limit_lines` lines; the
+    /// rest were dropped. Follows the run's last [`RuntimeEvent::PlaybookLog`].
+    PlaybookLogsTruncated {
+        limit_bytes: usize,
+        limit_lines: usize,
+    },
 }
 
 /// A sink for [`RuntimeEvent`]s.

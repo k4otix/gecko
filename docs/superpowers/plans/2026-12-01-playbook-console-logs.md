@@ -29,8 +29,8 @@ TypeDB 3.15 (live tests only).
   text when the guest aborts, for example "failed printing to stdout" on the output limit. It
   is not filtered: filtering would need a guest rebuild, and on a trap it is the clue to the
   cause. Tests on a trapped run assert on the leading lines only.
-- A log of only newlines can be about 1 Mi entries, each with its own event and CLI line. That
-  is accepted, because it stays bounded by the cap. There is no separate line-count cap.
+- The logs keep at most `MAX_LOG_LINES = 10_000` lines as well, so a log of only newlines
+  cannot become about a million entries. This was added after the final review.
 - `RuntimeEvent` derives only `Debug` and `Clone`, so event assertions use `matches!(.., RuntimeEvent::PlaybookLog { line } if line == "..")`.
 - Every result of a run that called `_start` carries its logs. A `Setup` failure before `_start`
   carries `[]` and `false`.

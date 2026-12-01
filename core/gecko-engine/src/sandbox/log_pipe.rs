@@ -16,19 +16,24 @@ const WRITE_PERMIT: usize = 64 * 1024;
 /// The most of a run's stderr kept as its logs (1 MiB).
 pub const MAX_LOG_LEN: usize = 1024 * 1024;
 
+/// The most lines a run's logs keep, so a log of short lines stays small once split.
+pub const MAX_LOG_LINES: usize = 10_000;
+
 /// A WASI stderr that keeps the first `capacity` bytes and drops the rest. It never
-/// refuses a write, so a guest that logs past the cap keeps running. Clones share
-/// one buffer.
+/// refuses a write, so a guest that logs past the cap keeps running. Its logs keep
+/// at most `max_lines` lines. Clones share one buffer.
 #[derive(Clone)]
 pub(crate) struct CappedLogPipe {
     capacity: usize,
+    max_lines: usize,
     state: Arc<Mutex<(Vec<u8>, bool)>>,
 }
 
 impl CappedLogPipe {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, max_lines: usize) -> Self {
         Self {
             capacity,
+            max_lines,
             state: Arc::new(Mutex::new((Vec::new(), false))),
         }
     }
@@ -46,7 +51,8 @@ impl CappedLogPipe {
         }
     }
 
-    /// The lines written so far, and whether any bytes were dropped at the cap.
+    /// The lines written so far, and whether any were dropped at the byte or line
+    /// cap.
     pub(crate) fn logs(&self) -> (Vec<String>, bool) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (buf, truncated) = &*state;
@@ -55,11 +61,15 @@ impl CappedLogPipe {
         } else {
             &buf[..]
         };
-        let lines = String::from_utf8_lossy(kept)
-            .lines()
+        let text = String::from_utf8_lossy(kept);
+        let mut split = text.lines();
+        let lines: Vec<String> = split
+            .by_ref()
+            .take(self.max_lines)
             .map(str::to_string)
             .collect();
-        (lines, *truncated)
+        let past_line_cap = split.next().is_some();
+        (lines, *truncated || past_line_cap)
     }
 }
 
@@ -142,7 +152,11 @@ mod tests {
     use super::*;
 
     fn written(capacity: usize, writes: &[&[u8]]) -> (Vec<String>, bool) {
-        let pipe = CappedLogPipe::new(capacity);
+        written_lines(capacity, MAX_LOG_LINES, writes)
+    }
+
+    fn written_lines(capacity: usize, max_lines: usize, writes: &[&[u8]]) -> (Vec<String>, bool) {
+        let pipe = CappedLogPipe::new(capacity, max_lines);
         let mut stream = pipe.clone();
         for w in writes {
             assert!(OutputStream::check_write(&mut stream).unwrap() > 0);
@@ -194,6 +208,40 @@ mod tests {
         let (logs, truncated) = written(4, &["ab€".as_bytes()]);
         assert_eq!((logs.clone(), truncated), (lines(&["ab"]), true));
         assert!(!logs.concat().contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn a_cut_inside_a_four_byte_character_drops_all_of_it() {
+        let text = "a😀".as_bytes(); // 1 + 4 bytes
+        for cap in [2, 3, 4] {
+            assert_eq!(written(cap, &[text]), (lines(&["a"]), true), "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn a_four_byte_character_that_exactly_fills_the_cap_is_kept() {
+        assert_eq!(written(5, &["a😀".as_bytes()]), (lines(&["a😀"]), false));
+        assert_eq!(
+            written(5, &["a😀".as_bytes(), b"b"]),
+            (lines(&["a😀"]), true)
+        );
+    }
+
+    #[test]
+    fn a_stray_continuation_byte_at_the_cut_decodes_lossily() {
+        assert_eq!(written(2, &[b"a\x80b"]), (lines(&["a\u{FFFD}"]), true));
+    }
+
+    #[test]
+    fn lines_past_the_line_cap_are_dropped() {
+        assert_eq!(
+            written_lines(64, 2, &[b"a\nb\nc\n"]),
+            (lines(&["a", "b"]), true)
+        );
+        assert_eq!(
+            written_lines(64, 2, &[b"a\nb\n"]),
+            (lines(&["a", "b"]), false)
+        );
     }
 
     #[test]

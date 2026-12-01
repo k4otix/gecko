@@ -19,7 +19,7 @@ use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::{Database, RuntimeInner};
-use gecko_engine::sandbox::MAX_LOG_LEN;
+use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 
 /// Why a sandboxed run failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,8 +42,8 @@ pub struct ExecutionOutcome {
     /// The lines the playbook wrote to stderr, success or failure: its
     /// `console.log` lines, and the guest runtime's abort message when it trapped.
     pub logs: Vec<String>,
-    /// Whether the playbook wrote more than `MAX_LOG_LEN` bytes of logs and the rest
-    /// was dropped.
+    /// Whether the playbook logged more than `MAX_LOG_LEN` bytes or `MAX_LOG_LINES`
+    /// lines and the rest was dropped.
     pub logs_truncated: bool,
     failure: Option<ExecutionFailure>,
 }
@@ -260,6 +260,7 @@ fn emit_logs(observer: &dyn Observer, execution: &ExecutionOutcome) {
     if execution.logs_truncated {
         observer.event(RuntimeEvent::PlaybookLogsTruncated {
             limit_bytes: MAX_LOG_LEN,
+            limit_lines: MAX_LOG_LINES,
         });
     }
 }
@@ -885,8 +886,9 @@ mod tests {
                 [
                     RuntimeEvent::PlaybookLog { line: a },
                     RuntimeEvent::PlaybookLog { line: b },
-                    RuntimeEvent::PlaybookLogsTruncated { limit_bytes },
+                    RuntimeEvent::PlaybookLogsTruncated { limit_bytes, limit_lines },
                 ] if a == "a" && b == "b" && *limit_bytes == MAX_LOG_LEN
+                    && *limit_lines == MAX_LOG_LINES
             ),
             "{:?}",
             recording.events()

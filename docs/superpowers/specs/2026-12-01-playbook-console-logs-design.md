@@ -57,6 +57,9 @@ must not.
 ### The pipe (`gecko-engine`, `sandbox/`)
 
 - `MAX_LOG_LEN = 1024 * 1024`, the same size as `MAX_RUN_ARGS_LEN`.
+- `MAX_LOG_LINES = 10_000`. Without it, 1 MiB of bare newlines would become about a million
+  lines, a million events and a million CLI writes. Lines past it are dropped and
+  `logs_truncated` is set, the same as bytes past `MAX_LOG_LEN`.
 - A small `OutputStream` with a shared buffer, `CappedLogPipe`, is wired with
   `wasi_builder.stderr(..)`.
   - It keeps bytes up to the cap.
@@ -95,7 +98,7 @@ must not.
 - The JSON path is `execution.logs` and `execution.logs_truncated`.
 - `RuntimeEvent` gains:
   - `PlaybookLog { line: String }`;
-  - `PlaybookLogsTruncated { limit_bytes: usize }`.
+  - `PlaybookLogsTruncated { limit_bytes: usize, limit_lines: usize }`.
 - After `settle_run` returns an outcome, `run_playbook` sends one `PlaybookLog` per line,
   in order, then `PlaybookLogsTruncated` if the logs were cut.
   - This happens whether `execution.success()` is true or false.
@@ -107,9 +110,12 @@ must not.
 
 ### The CLI
 
-`CliObserver` prints each `PlaybookLog` to stderr as the line itself. It prints
-`PlaybookLogsTruncated` to stderr as `… (logs truncated at 1 MiB)`. Under `--json` the
-observer is `NoopObserver`, and the lines are only in the JSON.
+`CliObserver` prints each `PlaybookLog` to stderr. Every control character except tab
+and newline is shown escaped, because the playbook is untrusted and must not drive the
+terminal. It prints `PlaybookLogsTruncated` to stderr as
+`… (logs truncated: a run keeps at most 1 MiB and 10000 lines)`. A write to a closed stderr
+drops the line and never panics. Under `--json` the observer is `NoopObserver`, and the
+lines are only in the JSON, unescaped.
 
 ## Tests
 

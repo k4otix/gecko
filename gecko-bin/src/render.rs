@@ -58,6 +58,23 @@ fn terminal_safe(text: &str) -> Cow<'_, str> {
     Cow::Owned(safe)
 }
 
+/// Writes one line of a playbook's logs, made terminal-safe. A failed write (a closed
+/// stderr) drops the line: the run already finished, and its outcome still prints.
+fn write_log_line(out: &mut impl std::io::Write, line: &str) {
+    let _ = writeln!(out, "{}", terminal_safe(line));
+}
+
+/// The line that ends a run's logs when some were dropped at either limit.
+fn logs_truncated_notice(limit_bytes: usize, limit_lines: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    let bytes = if limit_bytes.is_multiple_of(MIB) {
+        format!("{} MiB", limit_bytes / MIB)
+    } else {
+        format!("{limit_bytes} bytes")
+    };
+    format!("… (logs truncated: a run keeps at most {bytes} and {limit_lines} lines)")
+}
+
 /// An [`Observer`] that prints each event as the CLI shows it: progress and
 /// notices on stdout; index-cleanup warnings and a playbook's logs on stderr.
 pub struct CliObserver;
@@ -159,10 +176,16 @@ impl Observer for CliObserver {
                 println!("Extensions loaded: {extensions:?}");
                 println!("Running script using engine: {engine}...");
             }
-            RuntimeEvent::PlaybookLog { line } => eprintln!("{}", terminal_safe(&line)),
-            RuntimeEvent::PlaybookLogsTruncated { limit_bytes } => {
-                eprintln!("… (logs truncated at {} MiB)", limit_bytes / (1024 * 1024));
+            RuntimeEvent::PlaybookLog { line } => {
+                write_log_line(&mut std::io::stderr().lock(), &line);
             }
+            RuntimeEvent::PlaybookLogsTruncated {
+                limit_bytes,
+                limit_lines,
+            } => write_log_line(
+                &mut std::io::stderr().lock(),
+                &logs_truncated_notice(limit_bytes, limit_lines),
+            ),
             _ => {}
         }
     }
@@ -365,6 +388,38 @@ fn write_typedb_json(value: &Json, out: &mut String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_truncation_notice_names_both_limits() {
+        assert_eq!(
+            logs_truncated_notice(1024 * 1024, 10_000),
+            "… (logs truncated: a run keeps at most 1 MiB and 10000 lines)"
+        );
+        assert_eq!(
+            logs_truncated_notice(1000, 5),
+            "… (logs truncated: a run keeps at most 1000 bytes and 5 lines)"
+        );
+    }
+
+    /// A writer whose every write fails, as a closed stderr does.
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_log_line_to_a_closed_stderr_is_dropped_without_a_panic() {
+        write_log_line(&mut Closed, "line");
+        let mut open = Vec::new();
+        write_log_line(&mut open, "a\u{1b}b");
+        assert_eq!(open, b"a\\u{1b}b\n");
+    }
 
     #[test]
     fn guest_text_reaches_the_terminal_with_its_controls_escaped() {

@@ -28,7 +28,7 @@ use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
-use super::log_pipe::{CappedLogPipe, MAX_LOG_LEN};
+use super::log_pipe::{CappedLogPipe, MAX_LOG_LEN, MAX_LOG_LINES};
 
 // Embed the pre-compiled QuickJS (Boa) JavaScript WebAssembly binary.
 const QUICKJS_WASM: &[u8] = include_bytes!("quickjs.wasm");
@@ -392,7 +392,7 @@ impl WasmExecutor {
         //    logs). No fs or network.
         let stdin = MemoryInputPipe::new(code.to_string());
         let stdout = MemoryOutputPipe::new(MAX_OUTPUT_LEN);
-        let stderr = CappedLogPipe::new(MAX_LOG_LEN);
+        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES);
 
         let mut wasi_builder = WasiCtxBuilder::new();
         wasi_builder.stdin(stdin);
@@ -694,14 +694,58 @@ mod tests {
     async fn logs_past_the_cap_are_dropped_and_the_run_still_succeeds() {
         let r = evaluate_with(
             &WasmExecutor::new().unwrap(),
-            r#"for (let i = 0; i < 20000; i++) console.log("x".repeat(100)); ({done: true})"#,
+            r#"for (let i = 0; i < 2000; i++) console.log("x".repeat(1000)); ({done: true})"#,
             None,
         )
         .await;
         assert!(r.success(), "{:?}", r.error());
         assert_eq!(r.output, serde_json::json!({"done": true}));
         assert!(r.logs_truncated);
-        assert!(r.logs.iter().map(String::len).sum::<usize>() <= MAX_LOG_LEN);
+        // 1001-byte lines: the cap keeps 1047 whole lines and the head of the next.
+        let whole = MAX_LOG_LEN / 1001;
+        assert_eq!(r.logs.len(), whole + 1);
+        assert!(r.logs[..whole].iter().all(|l| l.len() == 1000));
+        assert_eq!(r.logs[whole], "x".repeat(MAX_LOG_LEN - whole * 1001));
+    }
+
+    #[tokio::test]
+    async fn logs_past_the_line_cap_are_dropped_and_the_run_still_succeeds() {
+        let r = evaluate_with(
+            &WasmExecutor::new().unwrap(),
+            r#"for (let i = 0; i < 20000; i++) console.log(""); ({done: true})"#,
+            None,
+        )
+        .await;
+        assert!(r.success(), "{:?}", r.error());
+        assert!(r.logs_truncated);
+        assert_eq!(r.logs.len(), MAX_LOG_LINES);
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_by_the_host_keeps_its_logs() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            flag.store(true, Ordering::SeqCst);
+            Err("lost".into())
+        });
+        let r = WasmExecutor::new()
+            .unwrap()
+            .evaluate(
+                SandboxRun {
+                    code: r#"console.log("before"); gecko.callExtension("t", "f", {})"#,
+                    scopes: &["t:f".to_string()],
+                    timeout_ms: None,
+                    args: None,
+                    stop: Some(&stop),
+                },
+                Uuid::new_v4(),
+                &HostImports::default(),
+                Some(cb),
+            )
+            .await;
+        assert_eq!(r.error(), Some("t.f: the run was stopped by the host"));
+        assert_eq!(r.logs.first().map(String::as_str), Some("before"));
     }
 
     #[tokio::test]
@@ -749,10 +793,8 @@ mod tests {
         );
         assert_eq!(r.logs.first().map(String::as_str), Some("before"));
         assert!(
-            r.logs
-                .iter()
-                .any(|l| l.contains("failed printing to stdout")),
-            "{:?}",
+            r.logs.len() > 1,
+            "the guest's abort message follows: {:?}",
             r.logs
         );
     }

@@ -59,8 +59,8 @@ pub struct ExecutionResult {
     /// The lines the guest wrote to stderr: its `console.log` lines, and the guest
     /// runtime's abort message when it trapped. Empty when the guest never started.
     pub logs: Vec<String>,
-    /// Whether the guest wrote more stderr than `MAX_LOG_LEN` and the rest was
-    /// dropped.
+    /// Whether the guest wrote more stderr than `MAX_LOG_LEN` bytes or
+    /// `MAX_LOG_LINES` lines and the rest was dropped.
     pub logs_truncated: bool,
 }
 
