@@ -54,3 +54,5 @@ sha2 = { workspace = true }
 chrono = { workspace = true }
 futures-util = "0.3.32"
 typedb-driver.workspace = true
+gecko-mcp = { path = "../gecko-mcp", default-features = false }
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
