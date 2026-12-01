@@ -268,7 +268,8 @@ async fn sync_paths_outside_the_roots_all_fail_alike() {
         root.join("link"),
     ];
     let mut messages = BTreeSet::new();
-    for candidate in &candidates {
+    let relative = [PathBuf::from("root"), PathBuf::from("./x")];
+    for candidate in candidates.iter().chain(&relative) {
         let result = call(&client, "sync", path_arg(candidate)).await;
         let error = envelope(&result);
         assert_eq!(error["code"], "INVALID_INPUT", "{candidate:?}: {error}");

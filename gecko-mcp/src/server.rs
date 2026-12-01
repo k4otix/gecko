@@ -1,7 +1,7 @@
 //! The MCP server: the tools over one [`Database`], filtered by a [`ToolPolicy`].
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gecko_runtime::{DEFAULT_QUERY_LIMIT, Database, QueryOpts, RuntimeError};
@@ -69,7 +69,7 @@ pub(crate) fn parse_input<T: DeserializeOwned>(args: JsonObject) -> Result<T, Ru
     })
 }
 
-/// Canonicalizes `raw` and accepts it only as a directory under one of the
+/// Canonicalizes an absolute `raw` and accepts it only as a directory under one of the
 /// canonical `roots`. Every refusal carries the same message, so the answer says
 /// nothing about what exists on disk.
 pub(crate) async fn check_bundle_path(
@@ -80,6 +80,9 @@ pub(crate) async fn check_bundle_path(
         field: "bundle_path".to_string(),
         message: BUNDLE_PATH_REFUSED.to_string(),
     };
+    if !Path::new(raw).is_absolute() {
+        return Err(refused());
+    }
     let canonical = tokio::fs::canonicalize(raw).await.map_err(|_| refused())?;
     let is_dir = tokio::fs::metadata(&canonical)
         .await
@@ -311,6 +314,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path, root.join("b"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relative_path_is_refused_not_resolved() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert!(cwd.join("src").is_dir(), "tests run from the package root");
+        let err = check_bundle_path(std::slice::from_ref(&cwd), "src")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 
     #[tokio::test(flavor = "multi_thread")]
