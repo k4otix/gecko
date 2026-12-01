@@ -42,8 +42,9 @@ pub enum FailureKind {
 /// [`succeeded`](Self::succeeded) or [`failed`](Self::failed); a failed result
 /// always carries both its kind and its message, and a successful one neither.
 ///
-/// It serializes as `output`, `duration_ms`, `engine`, `success`, `error` and
-/// `failure_kind`; deserializing refuses a value whose last three disagree.
+/// It serializes as `output`, `duration_ms`, `engine`, `success`, `error`,
+/// `failure_kind`, `logs` and `logs_truncated`; deserializing refuses a value whose
+/// `success`, `error` and `failure_kind` disagree, and reads absent logs as none.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "ExecutionRecord")]
 pub struct ExecutionResult {
@@ -55,6 +56,12 @@ pub struct ExecutionResult {
     pub engine: ScriptEngine,
     /// Why execution failed and its message; `None` on success.
     failure: Option<(FailureKind, String)>,
+    /// The lines the guest wrote to stderr: its `console.log` lines, and the guest
+    /// runtime's abort message when it trapped. Empty when the guest never started.
+    pub logs: Vec<String>,
+    /// Whether the guest wrote more stderr than `MAX_LOG_LEN` and the rest was
+    /// dropped.
+    pub logs_truncated: bool,
 }
 
 impl ExecutionResult {
@@ -65,6 +72,8 @@ impl ExecutionResult {
             duration_ms,
             engine: ScriptEngine::QuickJs,
             failure: None,
+            logs: Vec::new(),
+            logs_truncated: false,
         }
     }
 
@@ -80,6 +89,17 @@ impl ExecutionResult {
             duration_ms,
             engine: ScriptEngine::QuickJs,
             failure: Some((kind, message)),
+            logs: Vec::new(),
+            logs_truncated: false,
+        }
+    }
+
+    /// This result with the guest's logs, and whether they were cut at the cap.
+    pub fn with_logs(self, logs: Vec<String>, truncated: bool) -> Self {
+        Self {
+            logs,
+            logs_truncated: truncated,
+            ..self
         }
     }
 
@@ -109,6 +129,10 @@ struct ExecutionRecord {
     error: Option<String>,
     #[serde(default)]
     failure_kind: Option<FailureKind>,
+    #[serde(default)]
+    logs: Vec<String>,
+    #[serde(default)]
+    logs_truncated: bool,
 }
 
 /// The serialized form of an [`ExecutionResult`], borrowing its fields so that
@@ -121,6 +145,8 @@ struct ExecutionRecordRef<'a> {
     success: bool,
     error: Option<&'a str>,
     failure_kind: Option<FailureKind>,
+    logs: &'a [String],
+    logs_truncated: bool,
 }
 
 impl Serialize for ExecutionResult {
@@ -132,6 +158,8 @@ impl Serialize for ExecutionResult {
             success: self.success(),
             error: self.error(),
             failure_kind: self.failure_kind(),
+            logs: &self.logs,
+            logs_truncated: self.logs_truncated,
         }
         .serialize(serializer)
     }
@@ -156,6 +184,8 @@ impl TryFrom<ExecutionRecord> for ExecutionResult {
             duration_ms: record.duration_ms,
             engine: record.engine,
             failure,
+            logs: record.logs,
+            logs_truncated: record.logs_truncated,
         })
     }
 }
@@ -204,7 +234,7 @@ mod tests {
     #[test]
     fn execution_result_wire_format_is_pinned_and_roundtrips() {
         let ok = ExecutionResult::succeeded(serde_json::json!({"r": 1}), 7);
-        let ok_text = r#"{"output":{"r":1},"duration_ms":7,"engine":"quickjs","success":true,"error":null,"failure_kind":null}"#;
+        let ok_text = r#"{"output":{"r":1},"duration_ms":7,"engine":"quickjs","success":true,"error":null,"failure_kind":null,"logs":[],"logs_truncated":false}"#;
         assert_eq!(serde_json::to_string(&ok).unwrap(), ok_text);
 
         let bad = ExecutionResult::failed(
@@ -213,13 +243,41 @@ mod tests {
             serde_json::json!([1]),
             9,
         );
-        let bad_text = r#"{"output":[1],"duration_ms":9,"engine":"quickjs","success":false,"error":"boom","failure_kind":"script"}"#;
+        let bad_text = r#"{"output":[1],"duration_ms":9,"engine":"quickjs","success":false,"error":"boom","failure_kind":"script","logs":[],"logs_truncated":false}"#;
         assert_eq!(serde_json::to_string(&bad).unwrap(), bad_text);
 
         for text in [ok_text, bad_text] {
             let back: ExecutionResult = serde_json::from_str(text).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_result_serializes_its_logs_and_defaults_them_when_absent() {
+        let logged = ExecutionResult::succeeded(serde_json::json!(1), 1)
+            .with_logs(vec!["x".to_string()], true);
+        let text = serde_json::to_string(&logged).unwrap();
+        assert!(
+            text.ends_with(r#""logs":["x"],"logs_truncated":true}"#),
+            "{text}"
+        );
+        let back: ExecutionResult = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (back.logs, back.logs_truncated),
+            (vec!["x".to_string()], true)
+        );
+
+        let bare: ExecutionResult = serde_json::from_value(serde_json::json!({
+            "output": 1,
+            "duration_ms": 1,
+            "engine": "quickjs",
+            "success": true,
+            "error": null,
+            "failure_kind": null
+        }))
+        .unwrap();
+        assert!(bare.logs.is_empty());
+        assert!(!bare.logs_truncated);
     }
 
     /// A serialized result whose success, error and failure kind disagree is
