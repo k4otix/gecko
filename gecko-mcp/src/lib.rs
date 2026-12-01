@@ -1,9 +1,13 @@
 //! A stdio MCP server over `gecko-runtime`.
+//!
+//! [`GeckoMcp`] serves on a multi-thread Tokio runtime (`#[tokio::main]`, or
+//! `#[tokio::test(flavor = "multi_thread")]`): the runtime refuses a playbook run on
+//! any other flavour, so `run` fails there.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod config;
-// Consumed by the tool handlers.
-#[allow(dead_code)]
 mod result;
+mod server;
 
 pub use config::{McpConfig, ToolPolicy, validate_database_name, validate_startup};
+pub use server::GeckoMcp;

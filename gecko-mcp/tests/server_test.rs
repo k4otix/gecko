@@ -1,0 +1,315 @@
+//! The server over an in-process transport, with no TypeDB: every call here either
+//! lists tools or fails before it reaches the database.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gecko_mcp::{GeckoMcp, ToolPolicy};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
+use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, Tool};
+use rmcp::service::RunningService;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{Value, json};
+
+fn policy() -> ToolPolicy {
+    ToolPolicy {
+        allow_query: false,
+        sync_roots: Vec::new(),
+        max_concurrent_runs: NonZeroUsize::new(4).unwrap(),
+    }
+}
+
+fn server(policy: ToolPolicy) -> GeckoMcp {
+    let rt = GeckoRuntime::new(
+        GeckoConfig::default(),
+        ConnectionOpts {
+            address: Some("127.0.0.1:1".into()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    );
+    GeckoMcp::new(rt.database("mcp_unit"), policy)
+}
+
+async fn connect(server: GeckoMcp) -> RunningService<RoleClient, ()> {
+    let (server_half, client_half) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        let running = server.serve(server_half).await.expect("server starts");
+        let _ = running.waiting().await;
+    });
+    ().serve(client_half).await.expect("client connects")
+}
+
+async fn serve(policy: ToolPolicy) -> RunningService<RoleClient, ()> {
+    connect(server(policy)).await
+}
+
+fn args(value: Value) -> JsonObject {
+    value.as_object().expect("an object").clone()
+}
+
+async fn call(
+    client: &RunningService<RoleClient, ()>,
+    name: &'static str,
+    arguments: Value,
+) -> CallToolResult {
+    client
+        .call_tool(CallToolRequestParams::new(name).with_arguments(args(arguments)))
+        .await
+        .expect("a tool result")
+}
+
+/// The `error` envelope of a failed tool result.
+fn envelope(result: &CallToolResult) -> Value {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let text = &result.content[0].as_text().expect("text content").text;
+    let body: Value = serde_json::from_str(text).expect("json text");
+    body["error"].clone()
+}
+
+async fn tools(client: &RunningService<RoleClient, ()>) -> Vec<Tool> {
+    client.list_all_tools().await.expect("tools/list")
+}
+
+async fn names(client: &RunningService<RoleClient, ()>) -> BTreeSet<String> {
+    tools(client)
+        .await
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+fn assert_invalid_arguments(result: &CallToolResult) -> String {
+    let error = envelope(result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "arguments", "{error}");
+    error["message"].as_str().expect("a message").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_default_policy_lists_status_and_run() {
+    let client = serve(policy()).await;
+    assert_eq!(names(&client).await, set(&["status", "run"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_query_lists_query() {
+    let client = serve(ToolPolicy {
+        allow_query: true,
+        ..policy()
+    })
+    .await;
+    assert_eq!(names(&client).await, set(&["status", "run", "query"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_roots_list_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = serve(ToolPolicy {
+        sync_roots: vec![dir.path().canonicalize().unwrap()],
+        ..policy()
+    })
+    .await;
+    assert_eq!(names(&client).await, set(&["status", "run", "sync"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_tool_is_refused_at_dispatch() {
+    let client = serve(policy()).await;
+    let outcome = client
+        .call_tool(
+            CallToolRequestParams::new("query")
+                .with_arguments(args(json!({"tql": "match $x isa thing;"}))),
+        )
+        .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_fields_are_refused() {
+    let client = serve(policy()).await;
+    let result = call(
+        &client,
+        "run",
+        json!({"concept_id": "p", "actor": "mallory"}),
+    )
+    .await;
+    let message = assert_invalid_arguments(&result);
+    assert!(message.contains("actor"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_object_args_are_refused() {
+    let client = serve(policy()).await;
+    let result = call(&client, "run", json!({"concept_id": "p", "args": [1]})).await;
+    assert_invalid_arguments(&result);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_limit_is_refused() {
+    let client = serve(ToolPolicy {
+        allow_query: true,
+        ..policy()
+    })
+    .await;
+    let result = call(
+        &client,
+        "query",
+        json!({"tql": "match $x isa thing;", "limit": 0}),
+    )
+    .await;
+    assert_invalid_arguments(&result);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_required_field_is_refused() {
+    let client = serve(policy()).await;
+    let result = call(&client, "run", json!({})).await;
+    let message = assert_invalid_arguments(&result);
+    assert!(message.contains("concept_id"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listed_schema_is_the_typed_one() {
+    let client = serve(policy()).await;
+    let run = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "run")
+        .expect("run is listed");
+    let schema = Value::Object((*run.input_schema).clone());
+    let required = schema["required"].as_array().expect("required");
+    assert!(required.contains(&json!("concept_id")), "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_waits_for_a_permit() {
+    let server = server(ToolPolicy {
+        max_concurrent_runs: NonZeroUsize::new(1).unwrap(),
+        ..policy()
+    });
+    let held = server
+        .run_permits()
+        .acquire_owned()
+        .await
+        .expect("the semaphore is open");
+    let client = connect(server).await;
+    let peer = client.peer().clone();
+    let pending = tokio::spawn(async move {
+        peer.call_tool(
+            CallToolRequestParams::new("run").with_arguments(args(json!({"concept_id": "p"}))),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!pending.is_finished(), "the run did not wait for a permit");
+    drop(held);
+    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the run resolves once the permit is free")
+        .expect("the task completes")
+        .expect("a tool result");
+    assert_eq!(envelope(&result)["code"], "TYPEDB_UNREACHABLE");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_over_the_ceiling_is_a_tool_error() {
+    let client = serve(ToolPolicy {
+        allow_query: true,
+        ..policy()
+    })
+    .await;
+    let result = call(
+        &client,
+        "query",
+        json!({"tql": "match $x isa thing;", "limit": 1001}),
+    )
+    .await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "limit", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("1000"),
+        "{error}"
+    );
+}
+
+fn path_arg(path: &Path) -> Value {
+    json!({ "bundle_path": path.to_str().unwrap() })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_paths_outside_the_roots_all_fail_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp: PathBuf = dir.path().canonicalize().unwrap();
+    let root = tmp.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(tmp.join("root2/b")).unwrap();
+    std::fs::create_dir_all(tmp.join("outside")).unwrap();
+    std::os::unix::fs::symlink(tmp.join("outside"), root.join("link")).unwrap();
+
+    let client = serve(ToolPolicy {
+        sync_roots: vec![root.clone()],
+        ..policy()
+    })
+    .await;
+    let candidates = [
+        tmp.join("root2/b"),
+        root.join("../outside"),
+        root.join("missing"),
+        root.join("link"),
+    ];
+    let mut messages = BTreeSet::new();
+    for candidate in &candidates {
+        let result = call(&client, "sync", path_arg(candidate)).await;
+        let error = envelope(&result);
+        assert_eq!(error["code"], "INVALID_INPUT", "{candidate:?}: {error}");
+        assert_eq!(error["field"], "bundle_path", "{candidate:?}: {error}");
+        messages.insert(error["message"].as_str().unwrap().to_string());
+    }
+    assert_eq!(messages.len(), 1, "{messages:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tools_carry_their_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = serve(ToolPolicy {
+        sync_roots: vec![dir.path().canonicalize().unwrap()],
+        ..policy()
+    })
+    .await;
+    let listed = tools(&client).await;
+    let hints = |name: &str| {
+        listed
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.annotations.clone())
+            .unwrap_or_else(|| panic!("{name} carries annotations"))
+    };
+    let status = hints("status");
+    assert_eq!(status.read_only_hint, Some(true));
+    let run = hints("run");
+    assert_eq!(run.destructive_hint, Some(true));
+    assert_eq!(run.idempotent_hint, Some(false));
+    let sync = hints("sync");
+    assert_eq!(sync.destructive_hint, Some(true));
+    assert_eq!(sync.idempotent_hint, Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_names_its_database() {
+    let client = serve(policy()).await;
+    let info = client.peer_info().expect("the server introduced itself");
+    let server_info = info.server_info.as_ref().expect("server info");
+    assert_eq!(server_info.name, "gecko-mcp");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("mcp_unit"), "{instructions}");
+}
