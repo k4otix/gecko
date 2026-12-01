@@ -356,6 +356,19 @@ that differ only in case on a case-insensitive filesystem, or same-named databas
 two servers) share its lock too, so the second opens detached instead of overwriting the
 first's saves.
 
+`gecko-mcp` takes that lock on first index use, not at startup, and holds it for the
+session. While it runs, CLI runs on that database leave their index changes unsaved
+(they say so), and the server's recall misses their beliefs until it restarts, until
+the per-database watermark lands. One server serves one database, and it sends no live
+MCP notifications. If the client closes stdin while a `run` is in flight, the server
+waits up to five seconds for its reply and then shuts down without waiting for the run
+to finish: writes the run already committed stay in TypeDB, and the index catches up
+at the next reconcile. `sync` re-checks only the last component of the canonical
+bundle path, confirming it is still a directory and not a symlink, just before the
+parse. An intermediate directory swapped for a symlink is not caught, and the bundle
+directory itself can still be swapped between that re-check and the parse `sync_okf`
+runs on the blocking pool; either can redirect the parse outside the sync roots.
+
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first run, then again only after an
 update to it failed: a reconciliation that could not embed or store an item (for

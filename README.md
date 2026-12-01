@@ -124,6 +124,41 @@ A playbook takes its inputs from `gecko run <concept-id> --args '<json object>'`
 
 Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One bundle per database by default (`sync` picks the database from `bundle.json`'s name); bundles may share a database with `--database`, and a sync whose concept IDs collide with another bundle's is refused.
 
+## Use GECKO from an MCP client
+
+`gecko-mcp` serves one database to an MCP client over stdio. Build it with `cargo build -p gecko-mcp`, then register it with the client:
+
+```json
+{
+  "mcpServers": {
+    "gecko": {
+      "command": "/abs/path/to/gecko-mcp",
+      "args": ["--config", "/abs/gecko.toml", "--database", "<db>"],
+      "env": { "GECKO_TYPEDB_PASSWORD": "..." }
+    }
+  }
+}
+```
+
+`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. The actor comes from `gecko.toml` only.
+
+`status` and `run` are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
+
+```toml
+[mcp]
+allow_query = false          # true lists `query`: it reads every actor's beliefs, bypassing `visible-to`
+sync_roots = []              # absolute folders; non-empty lists `sync` for bundle directories inside one
+max_concurrent_runs = 4      # runs beyond this wait for a permit
+```
+
+`query` runs in a read transaction with a `limit` of at most 1000. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
+
+Every configured path that decides a path the server uses must be absolute: the winning source of the cache root (`GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME` or `HOME`), `[semantic_index] dir`, `model_path` for the `candle` embedder, and `sync_roots`. `~` is not expanded.
+
+Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. Every result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a failed run still over it keeps the head of its failure message with a note; a query answer over it is `INVALID_INPUT` on `tql`; a sync keeps the leading warnings that fit and says how many it left out; an error leaves out oversized `error.details` and the notes that do not fit, each with a note saying so. A result still over the cap is an `INTERNAL` error naming its size.
+
+**Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, `belief-validity` and the supersede and retract rules, the belief-edge registry and the semantic index, and can leave rows that a later `schema-init` upgrade refuses. Even its reads bypass `visible-to` and mint no `retrieval-event`.
+
 ## Epistemic Memory & Semantic Retrieval
 
 The `mem` substrate is always compiled and always active — no feature flag, no rebuild. Playbooks reach it through an ergonomic sandbox namespace, each call **capability-gated** (see Security Model):

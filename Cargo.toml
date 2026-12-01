@@ -5,6 +5,7 @@ members = [
     "core/mem-gecko", "core/gecko-semantic-index",
     "extensions/cyber-gecko",
     "gecko-runtime",
+    "gecko-mcp",
     "gecko-bin",
 ]
 default-members = [
@@ -14,6 +15,7 @@ default-members = [
     "core/gecko-semantic-index",
     "extensions/cyber-gecko",
     "gecko-runtime",
+    "gecko-mcp",
     "gecko-bin",
 ]
 
@@ -62,6 +64,10 @@ anyhow = "1"
 # Logging / tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# MCP server
+rmcp = { version = "3.12", default-features = false }
+schemars = "1"
 
 # CLI
 clap = { version = "4", features = ["derive"] }

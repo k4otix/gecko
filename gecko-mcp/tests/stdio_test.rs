@@ -1,0 +1,381 @@
+//! The `gecko-mcp` binary driven by an MCP client over stdio, against live TypeDB
+//! (`localhost:1729`): tools over each policy, runs that succeed and fail, startup
+//! refusals, the password from the environment, a server that comes back, and a
+//! clean exit that releases the index lock. Each test uses throwaway databases; the
+//! real `gecko` database is never reached.
+
+use std::collections::BTreeSet;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gecko_semantic_index::{IndexLock, LockAttempt, index_lock_path};
+use rmcp::ServiceExt;
+use serde_json::json;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+mod common;
+use common::{
+    Rig, Settings, TestDb, bytes, call, command, error_body, error_code, setup, spawn_mcp,
+    spawn_mcp_with, success, toml_str,
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_and_run_work_over_stdio() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_stdio");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let status = success(&call(&client, "status", json!({})).await);
+    assert_eq!(status["database"], db.name.as_str(), "{status}");
+    let bundles = status["bundles"].as_array().expect("bundles");
+    assert!(!bundles.is_empty(), "{status}");
+    for bundle in bundles {
+        assert!(bundle["name"].is_string(), "{status}");
+        assert!(bundle.get("path").is_none(), "no host path: {status}");
+    }
+
+    let run = success(&call(&client, "run", json!({"concept_id": "playbooks/first"})).await);
+    assert_eq!(run["execution"]["success"], true, "{run}");
+    assert_eq!(run["actor"], "system", "{run}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_playbook_is_an_error_with_its_outcome() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_fails");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let result = call(&client, "run", json!({"concept_id": "playbooks/fails"})).await;
+    let body = error_body(&result);
+    assert!(body["run_id"].is_string(), "{body}");
+    assert!(body["execution"]["failure"]["kind"].is_string(), "{body}");
+    assert_eq!(body["execution"]["success"], false, "{body}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_an_unknown_concept_is_a_not_found_tool_error() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_unknown");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let result = call(&client, "run", json!({"concept_id": "playbooks/nope"})).await;
+    assert_eq!(error_code(&result), "NOT_FOUND");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_actor_comes_from_the_config() {
+    let rig = Rig::with(Settings {
+        actor: Some("agent-a".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_actor");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let run = success(&call(&client, "run", json!({"concept_id": "playbooks/first"})).await);
+    assert_eq!(run["actor"], "agent-a", "{run}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_then_query_succeed_over_stdio() {
+    let rig = Rig::new();
+    let root = rig.okf_dir.parent().expect("the bundle has a parent");
+    let mcp = format!(
+        "\n[mcp]\nallow_query = true\nsync_roots = [{}]\n",
+        toml_str(root.to_str().expect("utf-8 temp path"))
+    );
+    let mut text = std::fs::read_to_string(&rig.config).expect("read gecko.toml");
+    text.push_str(&mcp);
+    std::fs::write(&rig.config, text).expect("write gecko.toml");
+    let db = TestDb::new("mcp_sync_query");
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let bundle = rig.okf_dir.to_str().expect("utf-8 temp path");
+    let synced = success(&call(&client, "sync", json!({"bundle_path": bundle})).await);
+    assert_eq!(synced["bundle_name"], "mcp-rig", "{synced}");
+    assert!(
+        synced["concepts_found"].as_u64().expect("a count") >= 1,
+        "{synced}"
+    );
+
+    let tql = "match $c isa concept, has concept-id $id; select $id;";
+    let answer = success(&call(&client, "query", json!({"tql": tql})).await);
+    assert_eq!(answer["kind"], "rows", "{answer}");
+    let rows = answer["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter()
+            .any(|row| row.to_string().contains("playbooks/first")),
+        "{answer}"
+    );
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_never_shows_the_password_from_the_environment() {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko-mcp"));
+    cmd.arg("--help")
+        .env("GECKO_TYPEDB_PASSWORD", "s3cret-from-env");
+    let (ok, stdout, stderr) = exit_of(cmd).await;
+    assert!(ok, "--help exits cleanly: {stderr}");
+    assert!(stdout.contains("GECKO_TYPEDB_PASSWORD"), "{stdout}");
+    assert!(!stdout.contains("s3cret-from-env"), "{stdout}");
+}
+
+/// Runs the binary with stdin closed and returns its exit success, stdout and stderr.
+async fn exit_of(mut cmd: tokio::process::Command) -> (bool, String, String) {
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        cmd.stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .expect("the binary exits")
+    .expect("spawn gecko-mcp");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_config_exits_with_an_error() {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko-mcp"));
+    cmd.args(["--config", "/nonexistent/gecko.toml", "--database", "x"]);
+    let (ok, stdout, stderr) = exit_of(cmd).await;
+    assert!(!ok, "a missing config fails startup");
+    assert!(stderr.contains("/nonexistent/gecko.toml"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_database_exits_with_an_error() {
+    let rig = Rig::new();
+    let (ok, stdout, stderr) = exit_of(command(&rig, "  ", &[], &[])).await;
+    assert!(!ok, "a blank database fails startup: {stderr}");
+    assert!(stderr.contains("database"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_index_dir_exits_with_an_error() {
+    let rig = Rig::with(Settings {
+        index_dir: Some(toml_str("idx")),
+        ..Settings::default()
+    });
+    let (ok, stdout, stderr) = exit_of(command(&rig, "mcp_reldir", &[], &[])).await;
+    assert!(!ok, "a relative index dir fails startup");
+    assert!(stderr.contains("semantic_index.dir"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_cert_without_tls_exits_with_an_error() {
+    let rig = Rig::new();
+    let (ok, stdout, stderr) = exit_of(command(
+        &rig,
+        "mcp_cacert",
+        &["--ca-cert", "/abs/ca.pem"],
+        &[],
+    ))
+    .await;
+    assert!(!ok, "--ca-cert without --tls fails startup");
+    assert!(stderr.contains("--tls"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_ca_cert_exits_with_an_error() {
+    let rig = Rig::new();
+    let args = ["--tls", "--ca-cert", "certs/ca.pem"];
+    let (ok, stdout, stderr) = exit_of(command(&rig, "mcp_cacert", &args, &[])).await;
+    assert!(!ok, "a relative --ca-cert fails startup");
+    assert!(stderr.contains("--ca-cert"), "{stderr}");
+    assert!(stderr.contains("certs/ca.pem"), "{stderr}");
+    assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_is_read_from_the_environment() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_password");
+    setup(&rig, &db).await;
+
+    let wrong = spawn_mcp(&rig, &db.name, &[("GECKO_TYPEDB_PASSWORD", "wrong")]).await;
+    let result = call(&wrong, "status", json!({})).await;
+    assert_eq!(error_code(&result), "TYPEDB_AUTH_FAILED");
+    wrong.cancel().await.expect("client closes");
+
+    let right = spawn_mcp(&rig, &db.name, &[("GECKO_TYPEDB_PASSWORD", "password")]).await;
+    success(&call(&right, "status", json!({})).await);
+    right.cancel().await.expect("client closes");
+}
+
+/// A TCP relay from a local port onto the live server.
+struct Relay {
+    accept: JoinHandle<()>,
+    links: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl Relay {
+    async fn start(port: u16) -> Relay {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind the relay port");
+        let links: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+        let held = Arc::clone(&links);
+        let accept = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let link = tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(common::LIVE).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                held.lock().unwrap_or_else(|e| e.into_inner()).push(link);
+            }
+        });
+        Relay { accept, links }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.accept.abort();
+        for link in self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            link.abort();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_server_is_a_tool_error_and_the_session_survives() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_unreachable");
+    setup(&rig, &db).await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("reserve a port")
+        .local_addr()
+        .expect("local address")
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let client = spawn_mcp_with(&rig, &db.name, &["--address", &address], &[]).await;
+
+    let result = call(&client, "status", json!({})).await;
+    assert_eq!(error_code(&result), "TYPEDB_UNREACHABLE");
+
+    let _relay = Relay::start(port).await;
+    let status = success(&call(&client, "status", json!({})).await);
+    assert_eq!(status["database"], db.name.as_str(), "{status}");
+    client.cancel().await.expect("client closes");
+}
+
+async fn tool_names(rig: &Rig) -> BTreeSet<String> {
+    let client = spawn_mcp(rig, "mcp_tools", &[]).await;
+    let names = client
+        .list_all_tools()
+        .await
+        .expect("tools/list")
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    client.cancel().await.expect("client closes");
+    names
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_policy_lists_its_tools_over_stdio() {
+    let roots = tempfile::tempdir().expect("temp dir");
+    let root = toml_str(roots.path().to_str().expect("utf-8 temp path"));
+    let open = Rig::with(Settings {
+        mcp: Some(format!("allow_query = true\nsync_roots = [{root}]")),
+        ..Settings::default()
+    });
+    assert_eq!(
+        tool_names(&open).await,
+        set(&["status", "run", "query", "sync"])
+    );
+    assert_eq!(tool_names(&Rig::new()).await, set(&["status", "run"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_extension_fails_run_but_not_status() {
+    let rig = Rig::with(Settings {
+        extensions: "[\"nobody\"]".to_string(),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_badext");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let status = success(&call(&client, "status", json!({})).await);
+    assert_eq!(status["database"], db.name.as_str(), "{status}");
+    let result = call(&client, "run", json!({"concept_id": "playbooks/first"})).await;
+    assert_eq!(error_code(&result), "CONFIG_ERROR");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_stdin_exits_and_releases_the_lock() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_close");
+    setup(&rig, &db).await;
+    let mut child = command(&rig, &db.name, &[], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn gecko-mcp");
+    let stdout = child.stdout.take().expect("child stdout");
+    let stdin = child.stdin.take().expect("child stdin");
+    let client = ().serve((stdout, stdin)).await.expect("client connects");
+
+    success(&call(&client, "run", json!({"concept_id": "playbooks/first"})).await);
+    let index_file = rig.index_file(&db.name);
+    let before = bytes(&index_file);
+    client.cancel().await.expect("client closes");
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("the server exits once stdin closes")
+        .expect("wait for gecko-mcp");
+    assert!(status.success(), "a clean exit: {status}");
+
+    match IndexLock::try_acquire(&index_lock_path(&index_file)).expect("try the lock") {
+        LockAttempt::Acquired(lock) => drop(lock),
+        LockAttempt::Contended => panic!("the exited server still holds the lock"),
+    }
+    let rt = rig.runtime();
+    let outcome = rt
+        .database(db.name.clone())
+        .run_playbook("playbooks/second", None)
+        .await
+        .expect("run in process");
+    assert!(outcome.execution.success(), "{outcome:?}");
+    assert_ne!(
+        bytes(&index_file),
+        before,
+        "the in-process run saved the index"
+    );
+    let name = db.name.clone();
+    let evicted = tokio::task::spawn_blocking(move || rt.evict_index(&name))
+        .await
+        .expect("evict");
+    assert!(evicted, "the in-process run held the index");
+}

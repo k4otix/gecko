@@ -1,0 +1,911 @@
+//! Adapters from runtime results and errors to MCP tool results.
+
+use std::sync::{Arc, Mutex};
+
+use gecko_runtime::{
+    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RunOutcome,
+    RuntimeError, RuntimeEvent, SyncOkfOutcome,
+};
+use rmcp::model::{CallToolResult, ContentBlock};
+use serde::Serialize;
+use serde_json::Value;
+
+/// The most log lines a run result carries.
+pub(crate) const MAX_RESULT_LOG_LINES: usize = 200;
+/// The most log bytes (summed line lengths) a run result carries.
+pub(crate) const MAX_RESULT_LOG_BYTES: usize = 32 * 1024;
+/// The most bytes a tool result's serialized JSON text may hold.
+pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
+
+/// Which operation's notes a [`CollectingObserver`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteKind {
+    /// Notes from a run: an index that was kept in memory only.
+    Run,
+    /// Notes from a sync: bundle warnings.
+    Sync,
+}
+
+/// An [`Observer`] that keeps, as note lines, the events of one [`NoteKind`] and
+/// drops every other event.
+pub(crate) struct CollectingObserver {
+    kind: NoteKind,
+    notes: Mutex<Vec<String>>,
+}
+
+impl CollectingObserver {
+    pub(crate) fn new(kind: NoteKind) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            notes: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The note lines, in the order their events arrived.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Observer for CollectingObserver {
+    fn event(&self, event: RuntimeEvent) {
+        let note = match (self.kind, event) {
+            (NoteKind::Run, RuntimeEvent::IndexNotSaved { database, reason }) => {
+                format!("index changes for '{database}' were kept in memory only: {reason}")
+            }
+            (NoteKind::Sync, RuntimeEvent::BundleWarning { message }) => message,
+            _ => return,
+        };
+        self.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(note);
+    }
+
+    /// True: the runtime sends `IndexNotSaved` only to an observer that wants events.
+    fn wants_events(&self) -> bool {
+        true
+    }
+}
+
+/// A run outcome with the notes the run produced.
+#[derive(Serialize)]
+pub(crate) struct McpRunResult {
+    #[serde(flatten)]
+    outcome: RunOutcome,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// The body of a failed tool result.
+#[derive(Serialize)]
+struct ErrorBody {
+    error: ErrorEnvelope,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// A successful tool result: the value as structured content and as text. A value
+/// whose JSON text exceeds [`MAX_RESULT_BYTES`] is an `INTERNAL` error instead.
+pub(crate) fn ok_result<T: Serialize>(value: &T) -> CallToolResult {
+    match serialize(value, "serializing the result") {
+        Ok(json) => structured(json),
+        Err(e) => err_result(&e, vec![]),
+    }
+}
+
+/// A failed tool result: `{"error": envelope, "notes"?}` as text only, within
+/// [`MAX_RESULT_BYTES`] (see [`error_text`]).
+pub(crate) fn err_result(err: &RuntimeError, notes: Vec<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(error_text(
+        err.to_envelope(),
+        notes,
+    ))])
+}
+
+/// The JSON text of an error body within [`MAX_RESULT_BYTES`]. Over the cap,
+/// `error.details` is left out when the body is over it even without notes, with a
+/// first note naming the details' size; then the leading notes that fit are kept,
+/// followed by one saying how many were left out. If that is still over the cap with
+/// `details` kept, it is tried once more with `details` left out. A body still over
+/// the cap becomes an `INTERNAL` envelope naming its size.
+fn error_text(envelope: ErrorEnvelope, notes: Vec<String>) -> String {
+    let body = ErrorBody {
+        error: envelope,
+        notes,
+    };
+    let json = match serialize(&body, "serializing the error") {
+        Ok(json) => json,
+        Err(e) => return internal_text(e.to_string()),
+    };
+    if json.len() <= MAX_RESULT_BYTES {
+        return json;
+    }
+    let ErrorBody { error, notes } = body;
+    let bare = ErrorBody {
+        error: error.clone(),
+        notes: Vec::new(),
+    };
+    let bare = match serialize(&bare, "serializing the error") {
+        Ok(json) => json.len(),
+        Err(e) => return internal_text(e.to_string()),
+    };
+    let mut attempts = vec![bare > MAX_RESULT_BYTES];
+    if bare <= MAX_RESULT_BYTES && error.details.is_some() {
+        attempts.push(true);
+    }
+    let mut size = json.len();
+    for drop_details in attempts {
+        match fit_notes(error.clone(), notes.clone(), drop_details) {
+            Ok(json) if json.len() <= MAX_RESULT_BYTES => return json,
+            Ok(json) => size = json.len(),
+            Err(e) => return internal_text(e.to_string()),
+        }
+    }
+    over_limit("the error result", size)
+}
+
+/// The JSON text of `error` with `notes`, `details` left out when `drop_details`
+/// (with a first note naming its size), and the notes cut to the leading ones that
+/// fit. The text may still exceed [`MAX_RESULT_BYTES`].
+fn fit_notes(
+    mut error: ErrorEnvelope,
+    notes: Vec<String>,
+    drop_details: bool,
+) -> Result<String, RuntimeError> {
+    let mut all = Vec::with_capacity(notes.len() + 1);
+    if drop_details && let Some(details) = error.details.take() {
+        let size = details.to_string().len();
+        all.push(format!(
+            "error.details of {size} bytes were left out to fit the {MAX_RESULT_BYTES}-byte \
+             result limit"
+        ));
+    }
+    all.extend(notes);
+    let mut body = ErrorBody { error, notes: all };
+    let json = serialize(&body, "serializing the error")?;
+    if json.len() <= MAX_RESULT_BYTES || body.notes.is_empty() {
+        return Ok(json);
+    }
+    let notes = std::mem::take(&mut body.notes);
+    body.notes = vec![left_out(notes.len(), "notes")];
+    let base = serialize(&body, "serializing the error")?.len();
+    body.notes = keep_leading(notes, base, "notes");
+    serialize(&body, "serializing the error")
+}
+
+/// The text of an `INTERNAL` envelope saying `what` is `size` bytes, over the cap.
+fn over_limit(what: &str, size: usize) -> String {
+    internal_text(format!(
+        "{what} is {size} bytes, over the {MAX_RESULT_BYTES}-byte result limit"
+    ))
+}
+
+/// `{"error": INTERNAL envelope}` with `message`, built without any cap check: its
+/// callers pass messages far below [`MAX_RESULT_BYTES`].
+fn internal_text(message: String) -> String {
+    let envelope = RuntimeError::Internal {
+        message,
+        source: None,
+    }
+    .to_envelope();
+    serde_json::json!({ "error": envelope }).to_string()
+}
+
+/// A successful result from its JSON text, or an `INTERNAL` error when the text
+/// exceeds [`MAX_RESULT_BYTES`].
+fn structured(json: String) -> CallToolResult {
+    if json.len() > MAX_RESULT_BYTES {
+        return CallToolResult::error(vec![ContentBlock::text(over_limit(
+            "the result",
+            json.len(),
+        ))]);
+    }
+    match serde_json::from_str::<Value>(&json) {
+        Ok(value) => CallToolResult::structured(value),
+        Err(e) => err_result(
+            &RuntimeError::internal("reading back the result", e),
+            vec![],
+        ),
+    }
+}
+
+/// The note or warning ending a list cut to fit: how many `noun` were left out.
+fn left_out(count: usize, noun: &str) -> String {
+    format!("{count} more {noun} were left out to fit the {MAX_RESULT_BYTES}-byte result limit")
+}
+
+/// The leading `items` that fit, followed by [`left_out`] for the rest. `base` is
+/// the JSON text length of the enclosing value with the list holding only the
+/// `left_out` line for all of `items`.
+fn keep_leading(items: Vec<String>, base: usize, noun: &str) -> Vec<String> {
+    let total = items.len();
+    let mut used = base;
+    let mut kept = Vec::new();
+    for item in items {
+        // The item's quotes and the comma before the next element.
+        let add = escaped_len(&item) + 3;
+        if used + add > MAX_RESULT_BYTES {
+            break;
+        }
+        used += add;
+        kept.push(item);
+    }
+    let dropped = total - kept.len();
+    if dropped > 0 {
+        kept.push(left_out(dropped, noun));
+    }
+    kept
+}
+
+/// The tool result of a successful sync. An outcome whose JSON text exceeds
+/// [`MAX_RESULT_BYTES`] keeps the leading warnings that fit, followed by one saying
+/// how many were left out.
+pub(crate) fn sync_result(mut outcome: SyncOkfOutcome) -> CallToolResult {
+    let json = match serialize(&outcome, "serializing the sync outcome") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() <= MAX_RESULT_BYTES || outcome.warnings.is_empty() {
+        return structured(json);
+    }
+    let warnings = std::mem::take(&mut outcome.warnings);
+    outcome.warnings = vec![left_out(warnings.len(), "warnings")];
+    let base = match serialize(&outcome, "serializing the sync outcome") {
+        Ok(json) => json.len(),
+        Err(e) => return err_result(&e, vec![]),
+    };
+    outcome.warnings = keep_leading(warnings, base, "warnings");
+    ok_result(&outcome)
+}
+
+/// The tool result of a run. A run that failed is an error result carrying its
+/// full outcome as text; only a success carries structured content. A result whose
+/// JSON text exceeds [`MAX_RESULT_BYTES`] leaves out a non-null `execution.output`,
+/// and a failed run still over it has its failure message cut to the head that
+/// fits; each says so in a note.
+pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToolResult {
+    let (logs, truncated) = cap_logs(
+        std::mem::take(&mut outcome.execution.logs),
+        outcome.execution.logs_truncated,
+    );
+    outcome.execution.logs = logs;
+    outcome.execution.logs_truncated = truncated;
+    let success = outcome.execution.success();
+    let mut result = McpRunResult { outcome, notes };
+    let mut json = match serialize(&result, "serializing the run result") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES && !result.outcome.execution.output.is_null() {
+        let size = json.len();
+        result.outcome.execution.output = Value::Null;
+        let committed = if success {
+            "; the run's writes are committed"
+        } else {
+            ""
+        };
+        result.notes.push(format!(
+            "the run result of {size} bytes exceeds the {MAX_RESULT_BYTES}-byte result \
+             limit, so `execution.output` was left out{committed}"
+        ));
+        json = match serialize(&result, "serializing the run result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+    }
+    if json.len() > MAX_RESULT_BYTES
+        && let Some(failure) = result.outcome.execution.failure().cloned()
+    {
+        let original = failure.message.len();
+        result.notes.push(format!(
+            "failure message of {original} bytes exceeds the {MAX_RESULT_BYTES}-byte \
+             result limit and was cut to the head that fits"
+        ));
+        let with_note = match serialize(&result, "serializing the run result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+        let excess = with_note.len().saturating_sub(MAX_RESULT_BYTES);
+        let budget = escaped_len(&failure.message).saturating_sub(excess);
+        let message = cut_head(failure.message, budget);
+        let execution = &mut result.outcome.execution;
+        let logs = std::mem::take(&mut execution.logs);
+        *execution = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: failure.kind,
+                message,
+            },
+            Value::Null,
+            execution.duration_ms,
+        )
+        .with_logs(logs, execution.logs_truncated);
+        json = match serialize(&result, "serializing the run result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+    }
+    if json.len() > MAX_RESULT_BYTES {
+        let over = RuntimeError::Internal {
+            message: format!(
+                "the run result is {} bytes without its output, over the \
+                 {MAX_RESULT_BYTES}-byte result limit",
+                json.len()
+            ),
+            source: None,
+        };
+        return err_result(&over, vec![]);
+    }
+    if success {
+        structured(json)
+    } else {
+        CallToolResult::error(vec![ContentBlock::text(json)])
+    }
+}
+
+/// The tool result of a query. An answer whose JSON text exceeds
+/// [`MAX_RESULT_BYTES`] is refused as `INVALID_INPUT` on `tql`, never cut.
+pub(crate) fn query_result(outcome: &QueryOutcome) -> CallToolResult {
+    let json = match serialize(outcome, "serializing the query answer") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES {
+        let over = RuntimeError::InvalidInput {
+            field: "tql".to_string(),
+            message: format!(
+                "the answer is {} bytes, over the {MAX_RESULT_BYTES}-byte result limit; \
+                 narrow the query or lower limit",
+                json.len()
+            ),
+        };
+        return err_result(&over, vec![]);
+    }
+    structured(json)
+}
+
+/// The bytes `c` takes inside a JSON string as `serde_json` writes it.
+fn escaped_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        c if u32::from(c) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// The bytes `text` takes inside a JSON string, without the quotes.
+fn escaped_len(text: &str) -> usize {
+    text.chars().map(escaped_char_len).sum()
+}
+
+/// The longest head of `text`, on a char boundary, whose JSON-escaped length is at
+/// most `budget`.
+fn cut_head(mut text: String, budget: usize) -> String {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (i, c) in text.char_indices() {
+        let width = escaped_char_len(c);
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        end = i + c.len_utf8();
+    }
+    text.truncate(end);
+    text
+}
+
+/// `value` as compact JSON text, the form a tool result's text content takes.
+fn serialize<T: Serialize>(value: &T, context: &str) -> Result<String, RuntimeError> {
+    serde_json::to_string(value).map_err(|e| RuntimeError::internal(context, e))
+}
+
+/// Keeps the newest log lines within [`MAX_RESULT_LOG_LINES`] and
+/// [`MAX_RESULT_LOG_BYTES`]. A newest line that alone exceeds the byte budget is
+/// cut to its last bytes at a char boundary. The flag is true when the input was
+/// already truncated or anything was dropped or cut.
+pub(crate) fn cap_logs(logs: Vec<String>, already_truncated: bool) -> (Vec<String>, bool) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let mut cut = false;
+    for line in logs.iter().rev() {
+        if kept.len() >= MAX_RESULT_LOG_LINES {
+            cut = true;
+            break;
+        }
+        if kept.is_empty() && line.len() > MAX_RESULT_LOG_BYTES {
+            let mut start = line.len() - MAX_RESULT_LOG_BYTES;
+            while !line.is_char_boundary(start) {
+                start += 1;
+            }
+            bytes = line.len() - start;
+            kept.push(line[start..].to_string());
+            cut = true;
+            continue;
+        }
+        if bytes + line.len() > MAX_RESULT_LOG_BYTES {
+            cut = true;
+            break;
+        }
+        bytes += line.len();
+        kept.push(line.clone());
+    }
+    kept.reverse();
+    (kept, already_truncated || cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gecko_runtime::FailureKind;
+    use serde_json::json;
+
+    fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
+        (0..n).map(f).collect()
+    }
+
+    fn text(result: &CallToolResult) -> Value {
+        let raw = result.content[0].as_text().expect("text content");
+        serde_json::from_str(&raw.text).expect("json text")
+    }
+
+    fn outcome(execution: ExecutionOutcome) -> RunOutcome {
+        RunOutcome {
+            database: "d".into(),
+            run_id: "r1".into(),
+            actor: "a".into(),
+            concept_id: "playbooks/p".into(),
+            extensions: vec![],
+            execution,
+        }
+    }
+
+    #[test]
+    fn few_logs_pass_through_with_the_flag_kept() {
+        let logs = lines(3, |i| format!("l{i}"));
+        let (kept, flag) = cap_logs(logs.clone(), true);
+        assert_eq!(kept, logs);
+        assert!(flag);
+    }
+
+    #[test]
+    fn the_last_200_lines_are_kept() {
+        let (kept, flag) = cap_logs(lines(250, |i| format!("l{i}")), false);
+        assert_eq!(kept.len(), 200);
+        assert_eq!(kept[0], "l50");
+        assert!(flag);
+    }
+
+    #[test]
+    fn the_byte_budget_keeps_the_newest_lines() {
+        let logs = lines(10, |i| i.to_string().repeat(5000));
+        let (kept, flag) = cap_logs(logs.clone(), false);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept, logs[4..]);
+        assert!(flag);
+    }
+
+    #[test]
+    fn an_oversized_multibyte_line_is_cut_on_a_char_boundary() {
+        let line = "€".repeat(20_000);
+        let (kept, flag) = cap_logs(vec![line.clone()], false);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].len() <= 32_768);
+        assert_eq!(kept[0].len() % 3, 0);
+        assert!(line.ends_with(&kept[0]));
+        assert!(flag);
+    }
+
+    #[test]
+    fn an_error_without_notes_is_just_the_envelope() {
+        let err = RuntimeError::InvalidInput {
+            field: "x".into(),
+            message: "m".into(),
+        };
+        let result = err_result(&err, vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let body = text(&result);
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    }
+
+    #[test]
+    fn an_error_keeps_its_notes() {
+        let err = RuntimeError::InvalidInput {
+            field: "x".into(),
+            message: "m".into(),
+        };
+        let body = text(&err_result(&err, vec!["n".into()]));
+        assert_eq!(body["notes"], json!(["n"]));
+    }
+
+    #[test]
+    fn a_failed_run_is_an_error_with_its_full_outcome() {
+        let execution = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message: "boom".into(),
+            },
+            Value::Null,
+            5,
+        )
+        .with_logs(vec!["line".into()], false);
+        let result = run_result(outcome(execution), vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let body = text(&result);
+        assert_eq!(body["run_id"], "r1");
+        assert!(body["execution"]["failure"]["kind"].is_string());
+        assert_eq!(body["execution"]["logs"], json!(["line"]));
+    }
+
+    #[test]
+    fn a_successful_run_is_structured() {
+        let execution = ExecutionOutcome::succeeded(json!({"ok": 1}), 3);
+        let result = run_result(outcome(execution), vec!["index changes …".into()]);
+        assert_eq!(result.is_error, Some(false));
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["notes"], json!(["index changes …"]));
+    }
+
+    #[test]
+    fn run_result_caps_the_logs() {
+        let execution = ExecutionOutcome::succeeded(json!(null), 1)
+            .with_logs(lines(250, |i| format!("l{i}")), false);
+        let result = run_result(outcome(execution), vec![]);
+        assert_eq!(result.is_error, Some(false));
+        let body = text(&result);
+        assert_eq!(body["execution"]["logs"].as_array().unwrap().len(), 200);
+        assert_eq!(body["execution"]["logs_truncated"], json!(true));
+    }
+
+    /// The byte length of a result's text content.
+    fn text_len(result: &CallToolResult) -> usize {
+        result.content[0]
+            .as_text()
+            .expect("text content")
+            .text
+            .len()
+    }
+
+    #[test]
+    fn an_oversized_run_output_is_left_out_with_a_note() {
+        let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });
+        let size = serde_json::to_string(&McpRunResult {
+            outcome: outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
+            notes: vec!["kept".into()],
+        })
+        .unwrap()
+        .len();
+        let result = run_result(
+            outcome(ExecutionOutcome::succeeded(output, 3)),
+            vec!["kept".into()],
+        );
+        assert_eq!(result.is_error, Some(false));
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["run_id"], "r1");
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes[0], "kept");
+        let note = notes[1].as_str().expect("a note");
+        assert!(note.contains(&size.to_string()), "{note}");
+        assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
+        assert!(note.contains("committed"), "{note}");
+    }
+
+    #[test]
+    fn an_oversized_failure_message_is_cut_with_a_note() {
+        let message = "€".repeat(700_000);
+        let execution = ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message: message.clone(),
+            },
+            json!("x".repeat(2_000_000)),
+            7,
+        )
+        .with_logs(vec!["line".into()], false);
+        let result = run_result(outcome(execution), vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(body["run_id"], "r1", "an outcome, not an INTERNAL envelope");
+        assert_eq!(body["execution"]["success"], false);
+        assert!(body["execution"]["failure"]["kind"].is_string());
+        assert_eq!(body["execution"]["output"], Value::Null);
+        assert_eq!(body["execution"]["logs"], json!(["line"]));
+        assert_eq!(body["execution"]["duration_ms"], 7);
+        let cut = body["execution"]["failure"]["message"]
+            .as_str()
+            .expect("a message");
+        assert!(!cut.is_empty());
+        assert!(cut.len() < message.len());
+        assert_eq!(cut.len() % 3, 0, "cut on a char boundary");
+        assert!(message.starts_with(cut), "the head is kept");
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let note = notes[1].as_str().expect("a note");
+        assert!(note.contains(&message.len().to_string()), "{note}");
+        assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
+    }
+
+    #[test]
+    fn a_run_within_the_budget_keeps_its_output() {
+        let output = json!("x".repeat(MAX_RESULT_BYTES / 2));
+        let result = run_result(
+            outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
+            vec![],
+        );
+        let body = text(&result);
+        assert_eq!(body["execution"]["output"], output);
+        assert!(body.get("notes").is_none(), "{body}");
+    }
+
+    fn documents(n: usize, each: usize) -> QueryOutcome {
+        QueryOutcome {
+            database: "d".into(),
+            truncated: false,
+            payload: gecko_runtime::QueryPayload::Documents {
+                documents: (0..n).map(|_| json!("y".repeat(each))).collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_oversized_query_answer_is_invalid_input_on_tql() {
+        let answer = documents(1000, 2000);
+        let size = serde_json::to_string(&answer).unwrap().len();
+        assert!(size > MAX_RESULT_BYTES);
+        let result = query_result(&answer);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let error = &text(&result)["error"];
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "tql", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains(&size.to_string()), "{message}");
+        assert!(message.contains(&MAX_RESULT_BYTES.to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_query_answer_within_the_budget_is_structured() {
+        let result = query_result(&documents(10, 100));
+        assert_eq!(result.is_error, Some(false));
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["documents"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn ok_result_is_structured() {
+        let result = ok_result(&json!({"a": 1}));
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content.as_ref(), Some(&text(&result)));
+    }
+
+    #[test]
+    fn the_observer_keeps_only_the_notes_for_its_kind() {
+        let events = || {
+            [
+                RuntimeEvent::ExecutingPlaybook {
+                    concept_id: "c".into(),
+                },
+                RuntimeEvent::IndexNotSaved {
+                    database: "d".into(),
+                    reason: "r".into(),
+                },
+                RuntimeEvent::BundleWarning {
+                    message: "w".into(),
+                },
+            ]
+        };
+        let run = CollectingObserver::new(NoteKind::Run);
+        let sync = CollectingObserver::new(NoteKind::Sync);
+        for event in events() {
+            run.event(event);
+        }
+        for event in events() {
+            sync.event(event);
+        }
+        assert_eq!(
+            run.notes(),
+            vec!["index changes for 'd' were kept in memory only: r"]
+        );
+        assert_eq!(sync.notes(), vec!["w"]);
+    }
+
+    fn failed(message: String, output: Value) -> ExecutionOutcome {
+        ExecutionOutcome::failed(
+            ExecutionFailure {
+                kind: FailureKind::Script,
+                message,
+            },
+            output,
+            7,
+        )
+    }
+
+    #[test]
+    fn an_oversized_failure_message_with_null_output_gets_one_note() {
+        let message = "m".repeat(2_000_000);
+        let result = run_result(outcome(failed(message.clone(), Value::Null)), vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(body["run_id"], "r1", "an outcome, not an INTERNAL envelope");
+        assert!(body["execution"]["failure"]["kind"].is_string());
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = notes[0].as_str().expect("a note");
+        assert!(note.contains("failure message"), "{note}");
+        assert!(note.contains(&message.len().to_string()), "{note}");
+    }
+
+    #[test]
+    fn a_failure_message_dense_in_escapes_keeps_a_head() {
+        let message = format!("{}tail", "\u{1}".repeat(400_000));
+        let result = run_result(outcome(failed(message.clone(), Value::Null)), vec![]);
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(body["run_id"], "r1", "an outcome, not an INTERNAL envelope");
+        let cut = body["execution"]["failure"]["message"]
+            .as_str()
+            .expect("a message");
+        assert!(!cut.is_empty(), "the head is kept");
+        assert!(message.starts_with(cut), "the head is kept");
+    }
+
+    fn sync_outcome(warnings: Vec<String>) -> SyncOkfOutcome {
+        SyncOkfOutcome {
+            database: "d".into(),
+            bundle_name: "b".into(),
+            concepts_found: 1,
+            warnings,
+            result: gecko_runtime::SyncResult::default(),
+        }
+    }
+
+    #[test]
+    fn an_oversized_sync_keeps_the_leading_warnings_that_fit() {
+        let warnings = lines(3000, |i| format!("w{i:04}{}", "x".repeat(1000)));
+        let result = sync_result(sync_outcome(warnings.clone()));
+        assert_eq!(result.is_error, Some(false));
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(result.structured_content.as_ref(), Some(&body));
+        assert_eq!(body["bundle_name"], "b");
+        let kept = body["warnings"].as_array().expect("warnings");
+        let (last, head) = kept.split_last().expect("a warning");
+        assert!(!head.is_empty());
+        for (i, w) in head.iter().enumerate() {
+            assert_eq!(w, &json!(warnings[i]));
+        }
+        let last = last.as_str().expect("a warning");
+        let left = warnings.len() - head.len();
+        assert!(
+            last.contains(&format!("{left} more warnings were left out")),
+            "{last}"
+        );
+        assert!(last.contains(&MAX_RESULT_BYTES.to_string()), "{last}");
+    }
+
+    #[test]
+    fn a_sync_within_the_budget_keeps_every_warning() {
+        let result = sync_result(sync_outcome(vec!["w".into()]));
+        assert_eq!(text(&result)["warnings"], json!(["w"]));
+    }
+
+    fn invalid(message: &str) -> RuntimeError {
+        RuntimeError::InvalidInput {
+            field: "x".into(),
+            message: message.into(),
+        }
+    }
+
+    #[test]
+    fn an_error_keeps_the_leading_notes_that_fit() {
+        let notes = lines(3000, |i| format!("n{i:04}{}", "x".repeat(1000)));
+        let result = err_result(&invalid("m"), notes.clone());
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let body = text(&result);
+        assert_eq!(body["error"]["code"], "INVALID_INPUT");
+        let kept = body["notes"].as_array().expect("notes");
+        let (last, head) = kept.split_last().expect("a note");
+        assert!(!head.is_empty());
+        for (i, n) in head.iter().enumerate() {
+            assert_eq!(n, &json!(notes[i]));
+        }
+        let left = notes.len() - head.len();
+        let last = last.as_str().expect("a note");
+        assert!(
+            last.contains(&format!("{left} more notes were left out")),
+            "{last}"
+        );
+        assert!(last.contains(&MAX_RESULT_BYTES.to_string()), "{last}");
+    }
+
+    #[test]
+    fn oversized_error_details_are_left_out_with_a_note() {
+        let mut envelope = invalid("m").to_envelope();
+        let details = json!({ "blob": "d".repeat(2_000_000) });
+        let size = details.to_string().len();
+        envelope.details = Some(details);
+        let text = error_text(envelope, vec!["kept".into()]);
+        assert!(text.len() <= MAX_RESULT_BYTES);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_INPUT");
+        assert!(body["error"].get("details").is_none(), "{}", body["error"]);
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(
+            notes[1], "kept",
+            "a small note is not dropped for the details"
+        );
+        let note = notes[0].as_str().expect("a note");
+        assert!(note.contains("error.details"), "{note}");
+        assert!(note.contains(&size.to_string()), "{note}");
+        assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
+    }
+
+    #[test]
+    fn details_are_left_out_when_they_leave_no_room_for_any_note() {
+        let details = json!("d".repeat(500_000));
+        let with_message = |message: &str| {
+            let mut envelope = invalid(message).to_envelope();
+            envelope.details = Some(details.clone());
+            envelope
+        };
+        let base = serde_json::to_string(&ErrorBody {
+            error: with_message(""),
+            notes: vec![],
+        })
+        .unwrap()
+        .len();
+        // Under the cap without notes, but too full for even a "left out" note.
+        let envelope = with_message(&"m".repeat(MAX_RESULT_BYTES - 10 - base));
+        let text = error_text(envelope, vec!["n".into()]);
+        assert!(text.len() <= MAX_RESULT_BYTES);
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "not INTERNAL");
+        assert!(body["error"].get("details").is_none());
+        let notes = body["notes"].as_array().expect("notes");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].as_str().unwrap().contains("error.details"),
+            "{notes:?}"
+        );
+        assert_eq!(notes[1], "n");
+    }
+
+    #[test]
+    fn an_error_still_over_the_cap_becomes_internal() {
+        let huge = "e".repeat(2_000_000);
+        let result = err_result(&invalid(&huge), vec![]);
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let error = &text(&result)["error"];
+        assert_eq!(error["code"], "INTERNAL", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains(&MAX_RESULT_BYTES.to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_success_over_the_cap_becomes_internal() {
+        let value = json!({ "blob": "x".repeat(2_000_000) });
+        let size = value.to_string().len();
+        let result = ok_result(&value);
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        assert!(text_len(&result) <= MAX_RESULT_BYTES);
+        let error = &text(&result)["error"];
+        assert_eq!(error["code"], "INTERNAL", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains(&size.to_string()), "{message}");
+        assert!(message.contains(&MAX_RESULT_BYTES.to_string()), "{message}");
+    }
+}

@@ -28,6 +28,34 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.filter(|v| !v.is_empty())
 }
 
+/// The error for a cache root no source resolves.
+fn unresolved_cache_dir() -> RuntimeError {
+    RuntimeError::config_message(
+        Some("cache_dir"),
+        "cannot resolve GECKO cache dir: set GECKO_CACHE_DIR, or `cache_dir` in \
+         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set",
+    )
+}
+
+/// The single source that decides the cache root, as its label and raw value.
+/// Order: `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` > `XDG_CACHE_HOME` >
+/// `HOME`; an empty value is unset. Does no I/O.
+fn winning_cache_source<'a>(
+    env_override: Option<&'a str>,
+    cfg_cache: Option<&'a str>,
+    xdg_cache_home: Option<&'a str>,
+    home: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    [
+        ("GECKO_CACHE_DIR", env_override),
+        ("cache_dir", cfg_cache),
+        ("XDG_CACHE_HOME", xdg_cache_home),
+        ("HOME", home),
+    ]
+    .into_iter()
+    .find_map(|(label, v)| non_empty(v).map(|v| (label, v)))
+}
+
 /// Pure precedence resolver for the cache root, factored out for testing. Order:
 /// `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` > `XDG_CACHE_HOME/gecko` >
 /// `<home>/.cache/gecko`. Does no I/O and reads no environment itself — callers
@@ -38,23 +66,90 @@ fn resolve_cache_dir(
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
 ) -> Result<PathBuf, RuntimeError> {
-    if let Some(v) = non_empty(env_override) {
-        return Ok(PathBuf::from(v));
+    match winning_cache_source(env_override, cfg_cache, xdg_cache_home, home) {
+        Some(("XDG_CACHE_HOME", v)) => Ok(PathBuf::from(v).join("gecko")),
+        Some(("HOME", v)) => Ok(PathBuf::from(v).join(".cache").join("gecko")),
+        Some((_, v)) => Ok(PathBuf::from(v)),
+        None => Err(unresolved_cache_dir()),
     }
-    if let Some(v) = non_empty(cfg_cache) {
-        return Ok(PathBuf::from(v));
+}
+
+/// The environment variables that take part in resolving the cache root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathEnv {
+    /// `GECKO_CACHE_DIR`.
+    pub gecko_cache_dir: Option<String>,
+    /// `XDG_CACHE_HOME`.
+    pub xdg_cache_home: Option<String>,
+    /// `HOME`.
+    pub home: Option<String>,
+}
+
+impl PathEnv {
+    /// Reads the variables from the process environment.
+    pub fn from_process() -> PathEnv {
+        PathEnv {
+            gecko_cache_dir: std::env::var("GECKO_CACHE_DIR").ok(),
+            xdg_cache_home: std::env::var("XDG_CACHE_HOME").ok(),
+            home: std::env::var("HOME").ok(),
+        }
     }
-    if let Some(v) = non_empty(xdg_cache_home) {
-        return Ok(PathBuf::from(v).join("gecko"));
+}
+
+/// One configured path and the source that decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSource {
+    /// The deciding source: `GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME`,
+    /// `HOME`, `semantic_index.dir` or `semantic_index.model_path`.
+    pub source: &'static str,
+    /// The source's value as configured; for `XDG_CACHE_HOME` and `HOME` the raw
+    /// variable, not the directory derived from it.
+    pub path: PathBuf,
+}
+
+/// Lists the sources that decide the paths the runtime will use for `cfg` under
+/// `env`, by the same precedence as the resolvers above. A disabled index uses no
+/// paths. The cache root is listed (as its single winning source) only when a path
+/// falls back to it. Does not validate `[semantic_index] path`; `index_dir` refuses
+/// that key. Does no I/O.
+pub fn path_sources(cfg: &GeckoConfig, env: &PathEnv) -> Result<Vec<PathSource>, RuntimeError> {
+    let sic = &cfg.semantic_index;
+    if !sic.enabled {
+        return Ok(Vec::new());
     }
-    if let Some(v) = non_empty(home) {
-        return Ok(PathBuf::from(v).join(".cache").join("gecko"));
+    // Only the candle embedder reads a model, the one `build_embedder` builds for
+    // `"candle"`; any other value is refused there before a path is used.
+    let real_embedder = sic.embedder == "candle";
+    let dir = non_empty(sic.dir.as_deref());
+    let model_path = non_empty(sic.model_path.as_deref()).filter(|_| real_embedder);
+    let mut out = Vec::new();
+    if let Some(d) = dir {
+        out.push(PathSource {
+            source: "semantic_index.dir",
+            path: PathBuf::from(d),
+        });
     }
-    Err(RuntimeError::config_message(
-        Some("cache_dir"),
-        "cannot resolve GECKO cache dir: set GECKO_CACHE_DIR, or `cache_dir` in \
-         gecko.toml, or ensure HOME/XDG_CACHE_HOME is set",
-    ))
+    if let Some(m) = model_path {
+        out.push(PathSource {
+            source: "semantic_index.model_path",
+            path: PathBuf::from(m),
+        });
+    }
+    let needs_cache_root = dir.is_none() || (real_embedder && model_path.is_none());
+    if needs_cache_root {
+        let (source, value) = winning_cache_source(
+            env.gecko_cache_dir.as_deref(),
+            cfg.cache_dir.as_deref(),
+            env.xdg_cache_home.as_deref(),
+            env.home.as_deref(),
+        )
+        .ok_or_else(unresolved_cache_dir)?;
+        out.push(PathSource {
+            source,
+            path: PathBuf::from(value),
+        });
+    }
+    Ok(out)
 }
 
 /// Resolves the GECKO cache root and ensures it exists and is writable.
@@ -521,5 +616,158 @@ mod tests {
                 "{p:?} must not be under target/"
             );
         }
+    }
+
+    fn src(source: &'static str, path: &str) -> PathSource {
+        PathSource {
+            source,
+            path: PathBuf::from(path),
+        }
+    }
+
+    fn index_cfg(embedder: &str, dir: Option<&str>) -> GeckoConfig {
+        GeckoConfig {
+            semantic_index: SemanticIndexConfig {
+                enabled: true,
+                embedder: embedder.to_string(),
+                dir: dir.map(str::to_string),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_index_that_is_off_needs_no_paths() {
+        let cfg = GeckoConfig {
+            semantic_index: SemanticIndexConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(path_sources(&cfg, &PathEnv::default()).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn the_winning_cache_source_is_the_one_reported() {
+        let mut cfg = index_cfg("stub", None);
+        cfg.cache_dir = Some("/abs".to_string());
+        let env = PathEnv {
+            gecko_cache_dir: Some("rel/cache".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            path_sources(&cfg, &env).unwrap(),
+            vec![src("GECKO_CACHE_DIR", "rel/cache")]
+        );
+    }
+
+    #[test]
+    fn an_empty_value_falls_through() {
+        let mut cfg = index_cfg("stub", None);
+        cfg.cache_dir = Some(String::new());
+        let env = PathEnv {
+            gecko_cache_dir: Some(String::new()),
+            xdg_cache_home: Some("/x".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            path_sources(&cfg, &env).unwrap(),
+            vec![src("XDG_CACHE_HOME", "/x")]
+        );
+    }
+
+    #[test]
+    fn an_explicit_dir_with_the_stub_needs_no_cache_root() {
+        let cfg = index_cfg("stub", Some("/idx"));
+        assert_eq!(
+            path_sources(&cfg, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")]
+        );
+    }
+
+    #[test]
+    fn a_real_embedder_without_model_path_needs_the_cache_root() {
+        let cfg = index_cfg("candle", Some("/idx"));
+        let env = PathEnv {
+            home: Some("/h".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            path_sources(&cfg, &env).unwrap(),
+            vec![src("semantic_index.dir", "/idx"), src("HOME", "/h")]
+        );
+    }
+
+    #[test]
+    fn a_needed_cache_root_that_cannot_resolve_is_a_config_error() {
+        let err = path_sources(&index_cfg("stub", None), &PathEnv::default()).unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Config { field: Some(f), .. } if f == "cache_dir"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn model_path_is_reported_only_for_a_real_embedder() {
+        let mut stub = index_cfg("stub", Some("/idx"));
+        stub.semantic_index.model_path = Some("m".to_string());
+        assert_eq!(
+            path_sources(&stub, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")]
+        );
+        let mut real = index_cfg("candle", Some("/idx"));
+        real.semantic_index.model_path = Some("m".to_string());
+        assert_eq!(
+            path_sources(&real, &PathEnv::default()).unwrap(),
+            vec![
+                src("semantic_index.dir", "/idx"),
+                src("semantic_index.model_path", "m")
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_candle_embedder_needs_a_model_path_or_the_cache_root() {
+        let mut other = index_cfg("other", Some("/idx"));
+        other.semantic_index.model_path = Some("m".to_string());
+        assert_eq!(
+            path_sources(&other, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")]
+        );
+        let without_model_path = index_cfg("other", Some("/idx"));
+        assert_eq!(
+            path_sources(&without_model_path, &PathEnv::default()).unwrap(),
+            vec![src("semantic_index.dir", "/idx")],
+            "no cache root is needed, so an unresolvable one is no error"
+        );
+    }
+
+    #[test]
+    fn the_config_cache_dir_beats_xdg_cache_home() {
+        let mut cfg = index_cfg("stub", None);
+        cfg.cache_dir = Some("/c".to_string());
+        let env = PathEnv {
+            xdg_cache_home: Some("/x".to_string()),
+            home: Some("/h".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            path_sources(&cfg, &env).unwrap(),
+            vec![src("cache_dir", "/c")]
+        );
+    }
+
+    #[test]
+    fn home_alone_is_the_fallback_cache_source() {
+        let env = PathEnv {
+            home: Some("/h".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            path_sources(&index_cfg("stub", None), &env).unwrap(),
+            vec![src("HOME", "/h")]
+        );
     }
 }
