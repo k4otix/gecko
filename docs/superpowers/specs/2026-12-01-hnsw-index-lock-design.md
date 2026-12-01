@@ -1,6 +1,6 @@
 # N18 — One process saves a database's index file (`<db>.hnsw.lock`) — Design
 
-**Status:** Draft 2026-12-01 (review folded in)
+**Status:** Approved 2026-12-01
 **Ledger:** N18 (`docs/refactor/OWED-WORK-LEDGER.md`)
 **Implements:** Decision 3 of `2026-11-29-gecko-runtime-and-cli-json-design.md` (the "runtime
 spec"), the persist-lock half. The watermark and lazy reconcile are N20.
