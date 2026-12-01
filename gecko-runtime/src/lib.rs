@@ -142,7 +142,9 @@ impl RuntimeInner {
             PipelineError::Db(e) => {
                 self.db_error(e, Some("Pipeline execution failed: Database error"))
             }
-            other => RuntimeError::internal("Pipeline execution failed", other),
+            other @ PipelineError::ExecutionFailed(_) => {
+                RuntimeError::internal("Pipeline execution failed", other)
+            }
         })
     }
 

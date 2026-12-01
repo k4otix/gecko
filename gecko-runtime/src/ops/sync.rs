@@ -824,10 +824,17 @@ mod tests {
                 "reading database d to check the sensor file contents",
             );
             match &err {
-                RuntimeError::TypeDbUnreachable { context, .. } => assert_eq!(
-                    context.as_deref(),
-                    Some("reading database d to check the sensor file contents")
-                ),
+                RuntimeError::TypeDbUnreachable {
+                    context,
+                    orchestrated_hint,
+                    ..
+                } => {
+                    assert_eq!(
+                        context.as_deref(),
+                        Some("reading database d to check the sensor file contents")
+                    );
+                    assert!(orchestrated_hint, "the default mode is orchestrated");
+                }
                 other => panic!("expected TypeDbUnreachable, got {other:?}"),
             }
         }
@@ -842,8 +849,13 @@ mod tests {
                 SensorError::GraphRead(EpistemicError::Unreachable("refused".into())),
             );
             match &lost {
-                RuntimeError::TypeDbUnreachable { context, .. } => {
-                    assert_eq!(context.as_deref(), Some("reading the post-sync notices"))
+                RuntimeError::TypeDbUnreachable {
+                    context,
+                    orchestrated_hint,
+                    ..
+                } => {
+                    assert_eq!(context.as_deref(), Some("reading the post-sync notices"));
+                    assert!(orchestrated_hint, "the default mode is orchestrated");
                 }
                 other => panic!("expected TypeDbUnreachable, got {other:?}"),
             }

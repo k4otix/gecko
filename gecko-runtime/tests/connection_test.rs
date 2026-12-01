@@ -242,8 +242,9 @@ async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
     relay.cut().await;
 
     let graph: Arc<dyn GraphReader> = store.clone();
-    let err = sensors::check_attack(&graph)
+    let err = tokio::time::timeout(Duration::from_secs(60), sensors::check_attack(&graph))
         .await
+        .expect("a cut connection fails promptly")
         .expect_err("the server is gone");
     assert!(
         matches!(err, SensorError::GraphRead(EpistemicError::Unreachable(_))),
@@ -255,9 +256,9 @@ async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
     let index: Arc<dyn SemanticIndex> =
         Arc::new(HnswIndex::open(dir.path().join("index"), embedder.model_id(), 8).expect("index"));
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index));
-    let err = writer
-        .reconcile_index()
+    let err = tokio::time::timeout(Duration::from_secs(60), writer.reconcile_index())
         .await
+        .expect("a cut connection fails promptly")
         .expect_err("the server is gone");
     assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
 }

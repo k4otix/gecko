@@ -85,7 +85,7 @@ impl RouterGraphStore {
     pub fn take_unreachable(&self) -> Option<DbError> {
         self.unreachable
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
 
@@ -98,7 +98,10 @@ impl RouterGraphStore {
             return store_err(err);
         };
         let mapped = EpistemicError::Unreachable(message.clone());
-        let mut first = self.unreachable.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first = self
+            .unreachable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if first.is_none() && !self.stop.load(Ordering::SeqCst) {
             *first = Some(err);
         }

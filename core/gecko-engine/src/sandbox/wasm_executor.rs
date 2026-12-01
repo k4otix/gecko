@@ -566,15 +566,15 @@ impl WasmExecutor {
                     format!("execution timed out after {timeout_ms} ms"),
                 );
             }
+            if let Some(stopped) = e.downcast_ref::<RunStopped>() {
+                return fail(FailureKind::Trap, stopped.to_string());
+            }
             // A full pipe refuses the guest's write, and the guest aborts on it.
             if stdout.contents().len() >= MAX_OUTPUT_LEN {
                 return fail(
                     FailureKind::OutputLimit,
                     "guest output exceeded the 10 MiB limit".to_string(),
                 );
-            }
-            if let Some(stopped) = e.downcast_ref::<RunStopped>() {
-                return fail(FailureKind::Trap, stopped.to_string());
             }
             return fail(FailureKind::Trap, format!("JS Execution trap: {e}"));
         }
