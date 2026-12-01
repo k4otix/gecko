@@ -17,6 +17,7 @@ use crate::observer::RuntimeEvent;
 use crate::ops::{apply_all_schemas, blocking, read_failure};
 use crate::orchestrator::PINNED_TYPEDB;
 use crate::{Database, GeckoRuntime, RuntimeInner};
+use gecko_semantic_index::{ExistingLockAttempt, IndexLock, index_lock_path};
 
 /// What `init` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -577,6 +578,8 @@ enum IndexCleanup {
 
 /// Deletes `database`'s index file and any temp files a crash left beside it,
 /// reporting each removal and failure in order.
+/// Skipped, with a warning, when another process holds the index's lock or the
+/// lock file cannot be opened.
 fn remove_index_file(inner: &RuntimeInner, database: &str) -> Vec<IndexCleanup> {
     let mut steps = Vec::new();
     let path = match config::index_file(&inner.cfg, database) {
@@ -584,6 +587,25 @@ fn remove_index_file(inner: &RuntimeInner, database: &str) -> Vec<IndexCleanup> 
         Err(e) => {
             steps.push(IndexCleanup::Warning(format!(
                 "could not resolve the index file of '{database}': {e}"
+            )));
+            return steps;
+        }
+    };
+    // Another process may hold the index; removing its files would undo its next
+    // save or delete a temp file it is writing. The lock file itself is never
+    // removed, and none is created here.
+    let _lock = match IndexLock::try_acquire_existing(&index_lock_path(&path)) {
+        Ok(ExistingLockAttempt::Acquired(lock)) => Some(lock),
+        Ok(ExistingLockAttempt::NotFound) => None,
+        Ok(ExistingLockAttempt::Contended) => {
+            steps.push(IndexCleanup::Warning(format!(
+                "index cleanup for '{database}' was skipped: another runtime holds its lock"
+            )));
+            return steps;
+        }
+        Err(e) => {
+            steps.push(IndexCleanup::Warning(format!(
+                "index cleanup for '{database}' was skipped: its lock file failed: {e}"
             )));
             return steps;
         }
@@ -800,6 +822,90 @@ pub(crate) mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("unresolved '<revision>'"), "{err}");
+    }
+
+    /// A runtime whose index files live in `idx`, which this does not create.
+    fn indexed_at(idx: &std::path::Path) -> crate::GeckoRuntime {
+        let mut cfg = GeckoConfig::default();
+        cfg.semantic_index.enabled = true;
+        cfg.semantic_index.dir = Some(idx.display().to_string());
+        crate::tests::runtime_at("127.0.0.1:1", cfg)
+    }
+
+    fn warnings(steps: &[IndexCleanup]) -> Vec<String> {
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                IndexCleanup::Warning(m) => Some(m.clone()),
+                IndexCleanup::Removed(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_drop_while_another_process_holds_the_lock_keeps_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_at(dir.path());
+        let file = config::index_file(&rt.inner.cfg, "d").unwrap();
+        let tmp = dir.path().join("d.hnsw.1.0.tmp");
+        std::fs::write(&file, b"{}").unwrap();
+        std::fs::write(&tmp, b"{}").unwrap();
+        let _held = match gecko_semantic_index::IndexLock::try_acquire(
+            &config::index_lock_file(&rt.inner.cfg, "d").unwrap(),
+        )
+        .unwrap()
+        {
+            gecko_semantic_index::LockAttempt::Acquired(l) => l,
+            gecko_semantic_index::LockAttempt::Contended => panic!("contended"),
+        };
+        let steps = remove_index_file(&rt.inner, "d");
+        assert_eq!(
+            warnings(&steps),
+            vec!["index cleanup for 'd' was skipped: another runtime holds its lock".to_string()]
+        );
+        assert_eq!(steps.len(), 1);
+        assert!(file.exists() && tmp.exists());
+    }
+
+    #[test]
+    fn a_drop_without_an_index_creates_no_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = dir.path().join("idx");
+        let rt = indexed_at(&idx);
+        assert!(remove_index_file(&rt.inner, "d").is_empty());
+        assert!(!idx.exists());
+    }
+
+    #[test]
+    fn a_drop_under_a_free_lock_removes_the_index_and_keeps_the_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_at(dir.path());
+        let file = config::index_file(&rt.inner.cfg, "d").unwrap();
+        let lock = config::index_lock_file(&rt.inner.cfg, "d").unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        let steps = remove_index_file(&rt.inner, "d");
+        assert!(matches!(&steps[..], [IndexCleanup::Removed(p)] if *p == file));
+        assert!(!file.exists());
+        assert!(lock.exists(), "the lock file is never removed");
+    }
+
+    #[test]
+    fn a_drop_whose_lock_cannot_be_opened_is_skipped_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_at(dir.path());
+        let file = config::index_file(&rt.inner.cfg, "d").unwrap();
+        std::fs::write(&file, b"{}").unwrap();
+        std::fs::create_dir(config::index_lock_file(&rt.inner.cfg, "d").unwrap()).unwrap();
+        let steps = remove_index_file(&rt.inner, "d");
+        let warned = warnings(&steps);
+        assert_eq!(steps.len(), 1);
+        assert!(
+            warned[0].starts_with("index cleanup for 'd' was skipped: its lock file failed: "),
+            "{}",
+            warned[0]
+        );
+        assert!(file.exists());
     }
 
     /// An index directory that cannot be listed is a cleanup warning, not a

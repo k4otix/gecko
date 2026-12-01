@@ -333,7 +333,7 @@ impl GeckoConfig {
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
-pub use paths::{cache_dir, index_dir, index_file, model_path};
+pub use paths::{cache_dir, index_dir, index_file, index_lock_file, model_path};
 pub(crate) use paths::{model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the

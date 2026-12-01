@@ -82,6 +82,11 @@ pub enum RuntimeEvent {
     /// Removing or locating a dropped database's index file failed. The index is a
     /// rebuildable bolt-on, so the drop itself succeeded.
     IndexWarning { message: String },
+    /// A run changed `database`'s semantic index but its handle does not save the
+    /// index file, so the changes stay in this process's memory; `reason` says why
+    /// (another process holds the file's lock, the index was evicted, or the lock
+    /// file failed). Sent at the end of the run, after its playbook logs.
+    IndexNotSaved { database: String, reason: String },
     /// A run of the playbook `concept_id` is starting; the playbook is fetched next.
     ExecutingPlaybook { concept_id: String },
     /// The playbook `concept_id` was fetched and is about to run in the sandbox

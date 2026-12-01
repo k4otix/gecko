@@ -339,6 +339,23 @@ startup reconciles the index with the graph, but each alternation re-embeds the
 difference. A `gecko.toml` that still sets `[semantic_index] path` is refused by
 `gecko run` with a pointer to `dir`.
 
+One handle, across all processes, saves a database's index file at a time: the one
+holding the exclusive lock on `<dir>/<database>.hnsw.lock`, taken when the handle opens.
+A run whose runtime cannot take it, because another process (or another runtime in the
+same process) holds it or because the lock file cannot be created or locked, still
+commits to TypeDB and keeps its index changes in memory; when the run changed the index,
+it says so (`IndexNotSaved`, a `note:` on stderr in the CLI). A runtime kept across runs
+takes the lock at a later run once it is free, rereading the file and reconciling with
+the graph. Until then, and until the per-database watermark lands, the holder's recall
+misses beliefs other processes wrote until it next reconciles: after an eviction, in a
+new runtime, or when it took over the lock. Lock files stay on disk, even after
+`drop_database`: deleting one another process holds would let a third lock a fresh file
+at the same path, making two writers. A drop while another process holds the lock
+leaves the index file in place and warns. Databases that share an index file (names
+that differ only in case on a case-insensitive filesystem, or same-named databases on
+two servers) share its lock too, so the second opens detached instead of overwriting the
+first's saves.
+
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first run, then again only after an
 update to it failed: a reconciliation that could not embed or store an item (for

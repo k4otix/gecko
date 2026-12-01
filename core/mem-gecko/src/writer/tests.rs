@@ -274,6 +274,42 @@ async fn assert_belief_survives_failing_embed() {
 }
 
 #[tokio::test]
+async fn a_belief_write_marks_the_index_changed() {
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore::default()),
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(OkIndex::default())),
+    );
+    assert!(!w.index_changed());
+    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
+        .await
+        .unwrap();
+    assert!(w.index_changed());
+}
+
+#[tokio::test]
+async fn reconciling_does_not_mark_the_index_changed() {
+    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
+    let w = MemWriter::new(graph_with_one_item(), Some(Arc::new(OkEmbedder)), Some(idx));
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!(report.added, 1, "the reconciliation changed the index");
+    assert!(!w.index_changed());
+}
+
+#[tokio::test]
+async fn writes_without_an_index_do_not_mark_it() {
+    let w = MemWriter::new(
+        Arc::new(RecordingGraphStore::default()),
+        Some(Arc::new(OkEmbedder)),
+        None,
+    );
+    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
+        .await
+        .unwrap();
+    assert!(!w.index_changed());
+}
+
+#[tokio::test]
 async fn a_post_commit_index_update_that_succeeds_raises_no_drift() {
     let drift = Arc::new(crate::IndexDrift::default());
     let w = MemWriter::new(
@@ -1012,6 +1048,30 @@ mod edges {
             assert!(store.writes.lock().unwrap().is_empty(), "{name}");
             assert_eq!(*store.reads.lock().unwrap(), 0, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_bound_edge_writer_marks_the_index_changed() {
+        let store = passing_store();
+        let w = Arc::new(
+            MemWriter::new(
+                store.clone(),
+                Some(Arc::new(OkEmbedder)),
+                Some(Arc::new(OkIndex::default())),
+            )
+            .with_belief_edges(registry()),
+        );
+        let h = w.edge_writer_for("probe-ext").unwrap();
+        h.assert_belief_with_edges(
+            &ctx(),
+            belief(),
+            &[],
+            DerivationMethod::TypeJoin,
+            &[probe_edge("c/a", "t/1", "yes")],
+        )
+        .await
+        .expect("a valid belief with edges is written");
+        assert!(w.index_changed());
     }
 
     #[tokio::test]

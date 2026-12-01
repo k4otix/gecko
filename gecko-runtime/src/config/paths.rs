@@ -185,6 +185,13 @@ pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeE
     Ok(index_dir(cfg)?.join(format!("{}.hnsw", encode_database_name(database)?)))
 }
 
+/// Resolves `database`'s index lock file, `<index file>.lock`, creating nothing.
+pub fn index_lock_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeError> {
+    Ok(gecko_semantic_index::index_lock_path(&index_file(
+        cfg, database,
+    )?))
+}
+
 /// The longest encoded stem kept whole; longer ones are cut and suffixed with a hash
 /// so the filename stays under the common 255-byte limit.
 const MAX_INDEX_STEM: usize = 200;
@@ -400,6 +407,14 @@ mod tests {
         assert!(
             !tmp.path().join("index").exists(),
             "resolving creates nothing"
+        );
+    }
+
+    #[test]
+    fn the_lock_file_sits_beside_the_index_file() {
+        assert_eq!(
+            index_lock_file(&with_dir("/x/idx"), "alpha").unwrap(),
+            PathBuf::from("/x/idx/alpha.hnsw.lock")
         );
     }
 

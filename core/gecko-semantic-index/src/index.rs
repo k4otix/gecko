@@ -25,6 +25,7 @@ use gecko_extension_api::{ConceptId, EpistemicError, FilterMeta, SemanticIndex, 
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
 use serde::{Deserialize, Serialize};
 
+use crate::IndexLock;
 use crate::params;
 
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -110,9 +111,28 @@ impl Inner {
     }
 }
 
+/// Whether a handle writes its file, and the lock that makes it the file's one
+/// writer when it holds one.
+enum PersistMode {
+    /// Saves without a lock: a standalone handle whose caller owns the file.
+    Unlocked,
+    /// Saves, holding the file's lock until the handle detaches or drops.
+    Locked(#[expect(dead_code, reason = "held for its drop, which releases the lock")] IndexLock),
+    /// Never writes the file.
+    Detached,
+}
+
+/// An index's interior and its persist mode, under the one lock that orders
+/// every save against a detach. A compaction or reset replaces `inner` only, so it
+/// never drops the lock.
+struct IndexState {
+    inner: Inner,
+    persist: PersistMode,
+}
+
 /// A native-Rust HNSW semantic index.
 pub struct HnswIndex {
-    inner: RwLock<Inner>,
+    state: RwLock<IndexState>,
     /// Immutable after construction — the embedder identity the index is bound to.
     /// Cached on the struct (not behind the lock) so `model_id(&self) -> &str` can
     /// hand back a borrow.
@@ -125,7 +145,8 @@ pub struct HnswIndex {
     /// [`reset`](SemanticIndex::reset)) since a freshly built `Hnsw` starts with
     /// searching mode unset again.
     searching_mode_set: AtomicBool,
-    /// Set by [`detach`](Self::detach); a detached index never writes its file.
+    /// Whether the persist mode is `Detached`, readable without the lock. Set
+    /// under the write lock alongside the mode.
     detached: AtomicBool,
 }
 
@@ -141,7 +162,29 @@ impl HnswIndex {
     /// adopted from the caller's `model_id`, so [`model_id`](SemanticIndex::model_id)
     /// matches the embedder after a bump.
     pub fn open(path: impl AsRef<Path>, model_id: &str, dim: usize) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with(path.as_ref(), model_id, dim, PersistMode::Unlocked)
+    }
+
+    /// Opens as [`open`](Self::open) does, holding `lock`, the lock of the file at
+    /// `path`, until the handle detaches or drops. Take the lock before opening, so
+    /// the snapshot read is the last one its previous holder finished.
+    pub fn open_locked(
+        path: impl AsRef<Path>,
+        model_id: &str,
+        dim: usize,
+        lock: IndexLock,
+    ) -> Result<Self> {
+        Self::open_with(path.as_ref(), model_id, dim, PersistMode::Locked(lock))
+    }
+
+    /// Opens as [`open`](Self::open) does a handle that never writes its file: its
+    /// changes stay in memory.
+    pub fn open_detached(path: impl AsRef<Path>, model_id: &str, dim: usize) -> Result<Self> {
+        Self::open_with(path.as_ref(), model_id, dim, PersistMode::Detached)
+    }
+
+    fn open_with(path: &Path, model_id: &str, dim: usize, persist: PersistMode) -> Result<Self> {
+        let path = path.to_path_buf();
         let mut inner = Inner::empty(dim);
 
         if let Ok(bytes) = std::fs::read(&path)
@@ -157,11 +200,11 @@ impl HnswIndex {
         // A header mismatch or a corrupt snapshot opens empty; reconciliation refills it.
 
         Ok(Self {
-            inner: RwLock::new(inner),
+            detached: AtomicBool::new(matches!(persist, PersistMode::Detached)),
+            state: RwLock::new(IndexState { inner, persist }),
             model_id: model_id.to_string(),
             path,
             searching_mode_set: AtomicBool::new(false),
-            detached: AtomicBool::new(false),
         })
     }
 
@@ -169,10 +212,16 @@ impl HnswIndex {
     /// only. A persist already under way finishes before this returns, so once it
     /// does, removing the file removes it for good. For a handle whose file another
     /// handle owns or that is being deleted, such as an index evicted while runs
-    /// still hold it.
+    /// still hold it. A lock the handle held is released before this returns.
     pub fn detach(&self) {
-        let _quiesced = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.persist = PersistMode::Detached;
         self.detached.store(true, Ordering::Release);
+    }
+
+    /// Whether this handle never writes its file. Never waits on a save.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
     }
 
     /// Holds the lock a persist holds, until the returned guard drops, so a test can
@@ -180,7 +229,7 @@ impl HnswIndex {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn hold_as_persist(&self) -> impl Sized + '_ {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+        self.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Serializes the current live state to the configured path (atomic rename via a
@@ -188,10 +237,11 @@ impl HnswIndex {
     /// in-memory index stays correct, and the next startup reconciliation rewrites it.
     /// A [detached](Self::detach) index writes nothing. Every caller holds the
     /// write lock, which orders this check after a `detach`.
-    fn persist(&self, inner: &Inner) -> Result<()> {
-        if self.detached.load(Ordering::Acquire) {
+    fn persist(&self, state: &IndexState) -> Result<()> {
+        if matches!(state.persist, PersistMode::Detached) {
             return Ok(());
         }
+        let inner = &state.inner;
         let mut entries: Vec<SnapEntry> = inner
             .entries
             .values()
@@ -249,88 +299,88 @@ impl HnswIndex {
 
 impl SemanticIndex for HnswIndex {
     fn upsert(&self, id: ConceptId, v: &[f32], meta: FilterMeta) -> Result<()> {
-        let mut inner = self
-            .inner
+        let mut state = self
+            .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if v.len() != inner.dim {
+        if v.len() != state.inner.dim {
             return Err(EpistemicError::Index(format!(
                 "dimension mismatch: index dim {}, vector dim {}",
-                inner.dim,
+                state.inner.dim,
                 v.len()
             )));
         }
-        inner.insert_entry(id, meta, v.to_vec());
-        self.persist(&inner)
+        state.inner.insert_entry(id, meta, v.to_vec());
+        self.persist(&state)
     }
 
     fn upsert_many(&self, items: Vec<(ConceptId, Vec<f32>, FilterMeta)>) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
-        let mut inner = self
-            .inner
+        let mut state = self
+            .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
         for (id, v, meta) in items {
-            if v.len() != inner.dim {
+            if v.len() != state.inner.dim {
                 return Err(EpistemicError::Index(format!(
                     "dimension mismatch: index dim {}, vector dim {}",
-                    inner.dim,
+                    state.inner.dim,
                     v.len()
                 )));
             }
-            inner.insert_entry(id, meta, v);
+            state.inner.insert_entry(id, meta, v);
         }
         // A single persist for the whole batch — this is the whole point: a bulk
         // load of n vectors costs one snapshot rewrite, not n.
-        self.persist(&inner)
+        self.persist(&state)
     }
 
     fn remove(&self, id: ConceptId) -> Result<()> {
-        let mut inner = self
-            .inner
+        let mut state = self
+            .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if let Some(old) = inner.active.remove(&id) {
-            inner.entries.remove(&old);
-            self.persist(&inner)?;
+        if let Some(old) = state.inner.active.remove(&id) {
+            state.inner.entries.remove(&old);
+            self.persist(&state)?;
         }
         Ok(())
     }
 
     fn remove_many(&self, ids: Vec<ConceptId>) -> Result<()> {
-        let mut inner = self
-            .inner
+        let mut state = self
+            .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
         let doomed: HashSet<ConceptId> = ids
             .into_iter()
-            .filter(|id| inner.active.contains_key(id))
+            .filter(|id| state.inner.active.contains_key(id))
             .collect();
         if doomed.is_empty() {
             return Ok(());
         }
         // Compact: rebuild the ANN graph from the retained entries' stored vectors,
         // in concept-id order, so no tombstone outlives the call.
-        let mut kept: Vec<LiveEntry> = std::mem::take(&mut inner.entries)
+        let mut kept: Vec<LiveEntry> = std::mem::take(&mut state.inner.entries)
             .into_values()
             .filter(|e| !doomed.contains(&e.concept))
             .collect();
         kept.sort_by(|a, b| a.concept.0.cmp(&b.concept.0));
-        let mut fresh = Inner::empty(inner.dim);
+        let mut fresh = Inner::empty(state.inner.dim);
         for e in kept {
             fresh.insert_entry(e.concept, e.meta, e.vector);
         }
-        *inner = fresh;
+        state.inner = fresh;
         // The fresh `Hnsw` starts with searching mode unset again.
         self.searching_mode_set.store(false, Ordering::Release);
-        self.persist(&inner)
+        self.persist(&state)
     }
 
     fn ids(&self) -> Option<HashSet<ConceptId>> {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        Some(inner.active.keys().cloned().collect())
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Some(state.inner.active.keys().cloned().collect())
     }
 
     fn query(&self, v: &[f32], k: usize, pre: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
@@ -338,31 +388,31 @@ impl SemanticIndex for HnswIndex {
         // the mode exactly once (briefly under the WRITE lock) so every other query
         // can proceed under a READ lock instead of serializing on one writer.
         if !self.searching_mode_set.load(Ordering::Acquire) {
-            let mut inner = self
-                .inner
+            let mut state = self
+                .state
                 .write()
                 .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-            inner.hnsw.set_searching_mode(true);
+            state.inner.hnsw.set_searching_mode(true);
             self.searching_mode_set.store(true, Ordering::Release);
         }
 
-        let inner = self
-            .inner
+        let state = self
+            .state
             .read()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if inner.entries.is_empty() || k == 0 {
+        if state.inner.entries.is_empty() || k == 0 {
             return Ok(Vec::new());
         }
         // Over-search to absorb tombstoned ids the ANN graph still returns, capped
         // at the total inserted points (includes tombstones, not just live ones).
-        let nb_point = inner.hnsw.get_nb_point();
+        let nb_point = state.inner.hnsw.get_nb_point();
         let knbn = k.saturating_mul(2).max(k).min(nb_point.max(1));
-        let neighbours: Vec<Neighbour> = inner.hnsw.search(v, knbn, params::EF_SEARCH);
+        let neighbours: Vec<Neighbour> = state.inner.hnsw.search(v, knbn, params::EF_SEARCH);
 
         let mut out: Vec<(ConceptId, f32)> = Vec::new();
         let mut seen: HashSet<ConceptId> = HashSet::new();
         for n in neighbours {
-            let Some(entry) = inner.entries.get(&n.d_id) else {
+            let Some(entry) = state.inner.entries.get(&n.d_id) else {
                 continue; // tombstoned / stale internal id
             };
             if !Self::passes_prefilter(entry, pre) {
@@ -386,19 +436,22 @@ impl SemanticIndex for HnswIndex {
     }
 
     fn len(&self) -> usize {
-        self.inner.read().map(|i| i.entries.len()).unwrap_or(0)
+        self.state
+            .read()
+            .map(|state| state.inner.entries.len())
+            .unwrap_or(0)
     }
 
     fn reset(&self) {
-        if let Ok(mut inner) = self.inner.write() {
-            let dim = inner.dim;
-            *inner = Inner::empty(dim);
+        if let Ok(mut state) = self.state.write() {
+            let dim = state.inner.dim;
+            state.inner = Inner::empty(dim);
             // The fresh `Hnsw` starts with searching mode unset again, so the next
             // `query` must re-toggle it.
             self.searching_mode_set.store(false, Ordering::Relaxed);
             // Persist the now-empty state so a crash mid-rebuild doesn't leave a
             // stale snapshot on disk. Best-effort: ignore a persist error here.
-            let _ = self.persist(&inner);
+            let _ = self.persist(&state);
         }
     }
 }
@@ -434,6 +487,7 @@ impl SemanticIndex for NoopIndex {
 mod tests {
     use super::*;
     use gecko_extension_api::{ActorId, BeliefState};
+    use std::sync::Arc;
 
     fn meta(owner: &str, vis: Visibility) -> FilterMeta {
         FilterMeta {
@@ -776,6 +830,101 @@ mod tests {
             }),
             "a detached index wrote a temp file"
         );
+    }
+
+    fn lock_at(path: &Path) -> crate::IndexLock {
+        match crate::IndexLock::try_acquire(&crate::index_lock_path(path)).unwrap() {
+            crate::LockAttempt::Acquired(l) => l,
+            crate::LockAttempt::Contended => panic!("contended"),
+        }
+    }
+
+    fn contended(path: &Path) -> bool {
+        matches!(
+            crate::IndexLock::try_acquire(&crate::index_lock_path(path)).unwrap(),
+            crate::LockAttempt::Contended
+        )
+    }
+
+    #[test]
+    fn a_locked_index_saves_and_holds_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap();
+        idx.upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        assert!(path.exists());
+        assert!(contended(&path));
+        assert!(!idx.is_detached());
+    }
+
+    #[test]
+    fn detaching_a_locked_index_releases_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap();
+        idx.upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        idx.detach();
+        assert!(idx.is_detached());
+        assert!(!contended(&path), "the lock is free after a detach");
+        idx.upsert(cid(1), &v_i(1), meta("u", Visibility::Private))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_index_opened_detached_never_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = HnswIndex::open_detached(&path, "m@4", 4).unwrap();
+        assert!(idx.is_detached());
+        idx.upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn compaction_and_reset_keep_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap();
+        for i in 0..2 {
+            idx.upsert(cid(i), &v_i(i), meta("u", Visibility::Private))
+                .unwrap();
+        }
+        idx.remove_many(vec![cid(0)]).unwrap();
+        idx.reset();
+        assert!(contended(&path), "compaction and reset keep the lock");
+        std::fs::remove_file(&path).unwrap();
+        idx.upsert(cid(3), &v_i(3), meta("u", Visibility::Private))
+            .unwrap();
+        assert!(path.exists(), "the index still saves");
+    }
+
+    #[test]
+    fn the_lock_lives_as_long_as_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = Arc::new(HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap());
+        let clone = Arc::clone(&idx);
+        drop(idx);
+        assert!(contended(&path), "a live clone keeps the lock");
+        drop(clone);
+        assert!(!contended(&path), "the last drop releases it");
+    }
+
+    #[test]
+    fn a_locked_open_reads_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        HnswIndex::open(&path, "m@4", 4)
+            .unwrap()
+            .upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        let idx = HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap();
+        assert_eq!(idx.len(), 1);
     }
 
     #[test]

@@ -243,3 +243,69 @@ async fn a_stale_path_key_fails_run_but_not_databases_or_drop() {
         "drop warns about the index:\n{text}"
     );
 }
+
+/// Runs the binary with the rig's config and cache against `db`, with `--json`
+/// first when `json`, returning its status, stdout and stderr apart.
+async fn gecko_split(rig: &Rig, db: &str, json: bool, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"));
+    if json {
+        cmd.arg("--json");
+    }
+    let out = cmd
+        .arg("--config")
+        .arg(&rig.config)
+        .arg("--database")
+        .arg(db)
+        .args(args)
+        .env("GECKO_CACHE_DIR", &rig.cache)
+        .output()
+        .await
+        .expect("spawn gecko");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A `gecko run` whose index lock another process holds (the test itself) commits
+/// its belief, leaves the index file alone, and says so on stderr; under `--json`
+/// the note stays off both streams.
+#[tokio::test]
+async fn a_run_whose_index_lock_is_held_prints_the_note() {
+    let rig = Rig::new();
+    let db = TestDb::new("idxlock");
+    setup(&rig, &db.name).await;
+    run_derive(&rig, &db.name, "playbooks/first").await;
+    let file = rig.index_file(&db.name);
+    let saved = std::fs::read(&file).expect("the first run saved");
+
+    let lock = gecko_semantic_index::index_lock_path(&file);
+    let _held = match gecko_semantic_index::IndexLock::try_acquire(&lock).expect("lock file") {
+        gecko_semantic_index::LockAttempt::Acquired(l) => l,
+        gecko_semantic_index::LockAttempt::Contended => panic!("contended"),
+    };
+    let note = format!(
+        "note: index changes for '{}' were kept in memory only: another runtime holds its lock",
+        db.name
+    );
+
+    let (ok, stdout, stderr) =
+        gecko_split(&rig, &db.name, false, &["run", "playbooks/second"]).await;
+    assert!(ok, "{stdout}{stderr}");
+    assert!(stderr.contains(&note), "{stderr}");
+    assert!(!stdout.contains("note:"), "{stdout}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        saved,
+        "the file is unchanged"
+    );
+
+    let (ok, stdout, stderr) = gecko_split(&rig, &db.name, true, &["run", "playbooks/first"]).await;
+    assert!(ok, "{stdout}{stderr}");
+    let outcome: serde_json::Value = serde_json::from_str(stdout.trim()).expect("JSON");
+    assert!(outcome["execution"].is_object(), "{outcome}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    assert!(!stdout.contains("note:"), "{stdout}");
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+}

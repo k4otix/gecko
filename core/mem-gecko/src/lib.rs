@@ -12,7 +12,7 @@ mod tql;
 pub mod writer;
 
 pub use belief_edge::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
-pub use writer::{IndexDrift, IndexReconciliation, MemWriter};
+pub use writer::{IndexChanged, IndexDrift, IndexReconciliation, MemWriter};
 
 /// The mem-gecko substrate schema, split into two source fragments (invariant 3):
 /// the type ontology (`mem_types.tql`) and the persisted reasoning functions
