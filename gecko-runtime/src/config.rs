@@ -399,7 +399,7 @@ mode = "orchestrated"
 # reads `beliefs`, `belief`, `provenance` and `blast_radius` are listed.
 # [mcp]
 # allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
-# allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on; not run, sync or recall
+# allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on, and cyber_claim and cyber_disposition when cyber is enabled; not run, sync or recall
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one
 # max_concurrent_runs = 4    # runs beyond this wait for a permit
 "#

@@ -6,6 +6,10 @@ monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
 [`disposition`](#disposition), [`coverage_gaps`](#coverage_gaps), [`blinded`](#blinded),
 [`recommend_sources`](#recommend_sources) and [`precision`](#precision). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
+An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
+`cyber_disposition`, `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`
+and `cyber_precision` (the writes only with `[mcp] allow_writes`, and only with the
+methods `llm-synthesis` and `external-tool`).
 The [worked example](#worked-example) walks through all of them. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/refactor/KNOWN-LIMITATIONS.md`](../../docs/refactor/KNOWN-LIMITATIONS.md).

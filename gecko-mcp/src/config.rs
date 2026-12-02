@@ -21,8 +21,9 @@ pub struct McpConfig {
     #[serde(default)]
     pub allow_query: bool,
     /// Whether the memory write tools (`remember`, `derive`, `supersede`, `contest`,
-    /// `retract`, `rests_on`) are offered. It does not affect `run`, `sync` or
-    /// `recall`.
+    /// `retract`, `rests_on`) are offered, and the cyber writes (`cyber_claim`,
+    /// `cyber_disposition`) when the config enables cyber. It does not affect `run`,
+    /// `sync`, `recall` or the cyber reads.
     #[serde(default)]
     pub allow_writes: bool,
     /// The directories `sync` may read bundles from; empty disables `sync`.
