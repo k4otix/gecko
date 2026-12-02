@@ -115,7 +115,9 @@ impl RuntimeInner {
 
     /// Classifies an epistemic error, `context` naming the failing operation: a
     /// lost graph server is [`RuntimeError::TypeDbUnreachable`] with the run mode's
-    /// hint, and anything else is a storage error.
+    /// hint, a refused input is [`RuntimeError::InvalidInput`] on the field
+    /// `input` (the epistemic layer names no field), and anything else is a
+    /// storage error.
     pub(crate) fn epistemic_error(
         &self,
         err: gecko_extension_api::EpistemicError,
@@ -124,6 +126,12 @@ impl RuntimeInner {
         match err {
             gecko_extension_api::EpistemicError::Unreachable(message) => {
                 self.db_error(DbError::Unreachable(message), context)
+            }
+            gecko_extension_api::EpistemicError::InvalidInput(message) => {
+                RuntimeError::InvalidInput {
+                    field: "input".to_string(),
+                    message,
+                }
             }
             other => match context {
                 Some(context) => RuntimeError::storage(context, other),
@@ -621,6 +629,22 @@ pub(crate) mod tests {
             "{message}"
         );
         assert!(rt.inner.lost_server(&store, "playbooks/x", "r1").is_none());
+    }
+
+    /// An `InvalidInput` from the epistemic layer is a refused input, not a storage
+    /// fault.
+    #[test]
+    fn an_epistemic_invalid_input_is_invalid_input() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::InvalidInput("bad".into()),
+            None,
+        );
+        assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, message } if field == "input" && message == "bad"),
+            "{err:?}"
+        );
     }
 
     /// A store over this runtime that recorded a lost server.

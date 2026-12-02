@@ -462,7 +462,7 @@ pub async fn dispatch_mem_call(
 
 /// The default number of chunks a `mem.recall` returns when the sandbox omits an
 /// explicit `max_chunks`.
-const DEFAULT_RECALL_MAX_CHUNKS: usize = 8;
+pub const DEFAULT_RECALL_MAX_CHUNKS: usize = 8;
 
 /// Dispatches a host-stamped `mem.recall` to the injected [`EpistemicReader`].
 ///
