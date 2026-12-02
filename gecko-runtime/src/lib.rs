@@ -22,6 +22,13 @@ pub mod orchestrator;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
 pub use config::{ActorName, ActorNameError, GeckoConfig};
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
+    BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
+    DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
+    PrecisionWindow, RetiredTechnique, SourceRecommendation, SourceStep, StaleComponent,
+    SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim, UnfixableReason,
+};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
@@ -42,6 +49,11 @@ pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
     DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
     MAX_PROVENANCE_NODES, ProvenanceOpts, ProvenanceOutcome,
+};
+#[cfg(feature = "cyber")]
+pub use ops::cyber::{
+    BlindedOutcome, CoverageGapsOutcome, PrecisionOpts, PrecisionOutcome,
+    SourceRecommendationOutcome,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,

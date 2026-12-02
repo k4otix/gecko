@@ -412,7 +412,7 @@ impl Database {
 /// Refuses an operation that needs the cyber extension when the config has not
 /// enabled it.
 #[cfg(feature = "cyber")]
-fn require_cyber(extensions: &Extensions) -> Result<(), RuntimeError> {
+pub(crate) fn require_cyber(extensions: &Extensions) -> Result<(), RuntimeError> {
     if extensions.iter().any(|ext| ext.name() == "cyber-gecko") {
         return Ok(());
     }
