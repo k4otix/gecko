@@ -14,6 +14,7 @@ real-embedder = ["gecko-runtime/real-embedder"]
 
 [dependencies]
 gecko-runtime = { path = "../gecko-runtime", default-features = false }
+chrono = { workspace = true }
 rmcp = { workspace = true, features = ["server", "macros", "schemars"] }
 schemars = { workspace = true }
 serde = { workspace = true }
