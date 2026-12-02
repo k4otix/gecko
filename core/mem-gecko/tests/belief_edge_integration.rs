@@ -1230,6 +1230,52 @@ mod card_edges {
     }
 
     #[tokio::test]
+    async fn card_keeps_an_edge_where_the_belief_plays_two_roles() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation probe-two @doc("A belief in two roles."),
+      relates r-one @doc("First belief role."),
+      relates r-two @doc("Second belief role."),
+      relates r-target @doc("The target.");
+  belief plays probe-two:r-one, plays probe-two:r-two;
+  concept plays probe-two:r-target;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$c isa concept, has concept-id "c1"; probe-two (r-one: $b, r-two: $b, r-target: $c);"#,
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        assert!(!card.domain_edges.is_empty(), "the edge is not dropped");
+        let roles: Vec<&str> = card
+            .domain_edges
+            .iter()
+            .map(|e| e.belief_role.as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["r-one", "r-two"],
+            "one edge per role the belief plays"
+        );
+        for edge in &card.domain_edges {
+            assert_eq!(edge.players["r-target"].len(), 1, "{edge:?}");
+            assert_eq!(
+                edge.players["r-target"][0].fields["concept-id"],
+                serde_json::json!("c1")
+            );
+        }
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
     async fn card_skips_cut_leftover_relations() {
         let fx = Fixture::new().await;
         define(

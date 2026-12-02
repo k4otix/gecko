@@ -100,22 +100,22 @@ impl RuntimeInner {
     /// none, and `[extensions] enabled` is never read.
     pub(crate) fn key_hints(&self) -> &[mem_gecko::reads::KeyHint] {
         self.key_hints.get_or_init(|| {
-            let mut decls: Vec<gecko_extension_api::BeliefEdgeDecl> = Vec::new();
-            #[cfg(feature = "cyber")]
-            decls.extend(cyber_gecko::CYBER_BELIEF_EDGES.iter().cloned());
-            for (_, factory) in &self.custom_extensions {
-                decls.extend(factory().belief_edges().iter().cloned());
-            }
-            decls
-                .iter()
-                .flat_map(|d| {
-                    d.roles.iter().map(|r| mem_gecko::reads::KeyHint {
+            let mut hints = Vec::new();
+            let mut push = |decls: &[gecko_extension_api::BeliefEdgeDecl]| {
+                for d in decls {
+                    hints.extend(d.roles.iter().map(|r| mem_gecko::reads::KeyHint {
                         relation: d.relation.to_string(),
                         role: r.role.to_string(),
                         key: r.key.to_string(),
-                    })
-                })
-                .collect()
+                    }));
+                }
+            };
+            #[cfg(feature = "cyber")]
+            push(&cyber_gecko::CYBER_BELIEF_EDGES);
+            for (_, factory) in &self.custom_extensions {
+                push(factory().belief_edges());
+            }
+            hints
         })
     }
 

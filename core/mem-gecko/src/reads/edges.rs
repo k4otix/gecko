@@ -110,7 +110,8 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
         .collect();
     let owns = ownership(scope).await?;
     let mut memory_types = None;
-    let mut players: HashMap<(String, String), BTreeMap<String, Vec<DomainEdgePlayer>>> =
+    // Keyed by (belief role, player role, player type), then instance iid.
+    let mut players: HashMap<(String, String, String), BTreeMap<String, Vec<DomainEdgePlayer>>> =
         HashMap::new();
     for (relation, belief_role, role, ty) in &kinds {
         let found = kind_players(
@@ -122,18 +123,20 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
             &mut memory_types,
         )
         .await?;
-        let entry = players.entry((role.clone(), ty.clone())).or_default();
+        let entry = players
+            .entry((belief_role.clone(), role.clone(), ty.clone()))
+            .or_default();
         for (rel, list) in found {
             entry.entry(rel).or_default().extend(list);
         }
     }
 
     let mut out = Vec::new();
-    'edge: for (rel, instance) in instances {
+    'edge: for ((rel, _), instance) in instances {
         let mut by_role: BTreeMap<String, Vec<DomainEdgePlayer>> = BTreeMap::new();
         for ((role, ty), count) in instance.counts {
             let seen = players
-                .get(&(role.clone(), ty.clone()))
+                .get(&(instance.belief_role.clone(), role.clone(), ty.clone()))
                 .and_then(|m| m.get(&rel))
                 .cloned()
                 .unwrap_or_default();
@@ -161,7 +164,9 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
     out.sort_by_key(|e| {
         (
             e.relation.clone(),
+            e.belief_role.clone(),
             serde_json::to_string(&e.players).unwrap_or_default(),
+            serde_json::to_string(&e.attrs).unwrap_or_default(),
         )
     });
     Ok(out)
@@ -176,9 +181,12 @@ struct Instance {
     counts: BTreeMap<(String, String), usize>,
 }
 
-/// The belief's relation instances outside mem and the cut leftovers, by iid, every
-/// label checked.
-async fn instances(scope: &ReadScope<'_>, id: &str) -> Result<BTreeMap<String, Instance>> {
+/// The belief's relation instances outside mem and the cut leftovers, by iid and the
+/// role the belief plays, every label checked.
+async fn instances(
+    scope: &ReadScope<'_>,
+    id: &str,
+) -> Result<BTreeMap<(String, String), Instance>> {
     let mut p = scope.params();
     p.s("id", id.to_string());
     let (q, v, r) = p.read(
@@ -190,7 +198,7 @@ async fn instances(scope: &ReadScope<'_>, id: &str) -> Result<BTreeMap<String, I
          fetch { \"rel\": iid($rel), \"b\": iid($b), \"p\": iid($p), \"rt\": $rtl,
                  \"br\": $brl, \"role\": $rl, \"type\": $ptl, \"attrs\": { $rel.* } };",
     );
-    let mut out: BTreeMap<String, Instance> = BTreeMap::new();
+    let mut out: BTreeMap<(String, String), Instance> = BTreeMap::new();
     for d in scope.graph.read(&q, &v, &r).await? {
         let relation = required_str(&d, "rt")?;
         if MEM_RELATIONS.contains(&relation) || CUT_RELATIONS.contains(&relation.as_str()) {
@@ -205,8 +213,10 @@ async fn instances(scope: &ReadScope<'_>, id: &str) -> Result<BTreeMap<String, I
         {
             continue;
         }
+        // A belief playing two roles in one instance is one edge per role, so each
+        // role's players are counted against that role's own read.
         let instance = out
-            .entry(required_str(&d, "rel")?)
+            .entry((required_str(&d, "rel")?, belief_role.clone()))
             .or_insert_with(|| Instance {
                 relation,
                 belief_role,

@@ -1,6 +1,7 @@
 //! Provenance: why a belief is believed, as a DAG of derivations with the origins of
 //! each node and, kept apart (invariant 8), the retrieval context that informed it.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
 use gecko_extension_api::{BeliefState, DerivationMethod, EpistemicError, kebab};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::list::{Contested, rows};
-use super::{ReadScope, Result, id_params, per_id, target_visible};
+use super::{IdParams, ReadScope, Result, per_id, target_visible};
 use crate::tql::visible_to_actor;
 use crate::writer::{f64_field, required_str};
 
@@ -144,46 +145,40 @@ async fn walk(
     let mut depth = 0;
     while !frontier.is_empty() {
         let hops = hop(scope, &frontier).await?;
-        if depth == bounds.max_depth {
-            // Not walked further: a derivation whose sources are all in the graph is
-            // still an edge between shown nodes; one reaching past it is left out.
-            for h in hops {
-                if h.sources.iter().all(|s| seen.contains(s)) {
-                    edges.push(DerivationEdge {
-                        derived: h.derived,
-                        sources: h.sources,
-                        method: h.method,
-                        confidence: h.confidence,
-                    });
-                } else {
-                    truncated = true;
-                }
-            }
-            break;
-        }
-        let fresh: BTreeSet<String> = hops
-            .iter()
-            .flat_map(|h| h.sources.iter())
-            .filter(|s| !seen.contains(*s))
-            .cloned()
-            .collect();
         let mut next = Vec::new();
-        for s in fresh {
-            if visited.len() >= bounds.max_nodes {
-                truncated = true;
-                break;
+        if depth < bounds.max_depth {
+            let fresh: BTreeSet<String> = hops
+                .iter()
+                .flat_map(|h| h.sources.iter())
+                .filter(|s| !seen.contains(*s))
+                .cloned()
+                .collect();
+            for s in fresh {
+                if visited.len() >= bounds.max_nodes {
+                    break;
+                }
+                seen.insert(s.clone());
+                visited.push(s.clone());
+                next.push(s);
             }
-            seen.insert(s.clone());
-            visited.push(s.clone());
-            next.push(s);
         }
+        // One rule for both bounds: an edge keeps the sources that are nodes. A source
+        // left out by a bound sets `truncated`, and an edge whose every source was left
+        // out is not shown, so `sources: []` only ever means the sources are hidden.
         for h in hops {
-            edges.push(DerivationEdge {
-                sources: h.sources.into_iter().filter(|s| seen.contains(s)).collect(),
-                derived: h.derived,
-                method: h.method,
-                confidence: h.confidence,
-            });
+            let total = h.sources.len();
+            let kept: Vec<String> = h.sources.into_iter().filter(|s| seen.contains(s)).collect();
+            if kept.len() < total {
+                truncated = true;
+            }
+            if total == 0 || !kept.is_empty() {
+                edges.push(DerivationEdge {
+                    derived: h.derived,
+                    sources: kept,
+                    method: h.method,
+                    confidence: h.confidence,
+                });
+            }
         }
         frontier = next;
         depth += 1;
@@ -194,7 +189,7 @@ async fn walk(
 
 /// The derivations of each node in `frontier`, with their sources the actor can see.
 async fn hop(scope: &ReadScope<'_>, frontier: &[String]) -> Result<Vec<Hop>> {
-    let mut p = id_params();
+    let mut p = IdParams::new();
     p.s("aid", scope.actor.0.clone());
     let body = format!(
         "match $x isa memory-item, has concept-id $xid; $xid == $id;
@@ -232,10 +227,9 @@ async fn hop(scope: &ReadScope<'_>, frontier: &[String]) -> Result<Vec<Hop>> {
 
 /// The ids among `ids` that are of type `ty`.
 async fn of_type(scope: &ReadScope<'_>, ids: &[String], ty: &str) -> Result<BTreeSet<String>> {
-    let body = format!(
-        "match $n isa {ty}, has concept-id $nid; $nid == $id; fetch {{ \"id\": $nid, \"t\": $n.title }};"
-    );
-    Ok(per_id(scope, ids, id_params(), &body)
+    let body =
+        format!("match $n isa {ty}, has concept-id $nid; $nid == $id; fetch {{ \"id\": $nid }};");
+    Ok(per_id(scope, ids, IdParams::new(), &body)
         .await?
         .into_keys()
         .collect())
@@ -245,7 +239,7 @@ async fn nodes(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<ProvNode>> {
     let texts = per_id(
         scope,
         ids,
-        id_params(),
+        IdParams::new(),
         "match $n isa memory-item, has concept-id $nid; $nid == $id;
          fetch { \"id\": $nid, \"t\": $n.title };",
     )
@@ -304,7 +298,7 @@ async fn origins(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<OriginLink
                    $o isa {ty}, has {attr} $v;
              fetch {{ \"id\": $nid, \"v\": $v, \"kind\": $l.origin-kind }};"
         );
-        for (memory, docs) in per_id(scope, ids, id_params(), &body).await? {
+        for (memory, docs) in per_id(scope, ids, IdParams::new(), &body).await? {
             for d in docs {
                 let v = required_str(&d, "v")?;
                 out.push(OriginLink {
@@ -326,7 +320,7 @@ async fn origins(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<OriginLink
 
 /// The recalls that informed each belief node, trimmed to what the actor can see.
 async fn retrievals(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<RetrievalView>> {
-    let mut p = id_params();
+    let mut p = IdParams::new();
     p.s("aid", scope.actor.0.clone());
     let body = format!(
         "match $b isa belief, has concept-id $bid; $bid == $id;
@@ -383,14 +377,26 @@ async fn retrievals(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<Retriev
         }
     }
     out.sort_by(|a, b| {
-        let key = |r: &RetrievalView| {
-            (
-                r.synthesized.clone(),
-                r.method.clone(),
-                r.surfaced.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
-            )
-        };
-        key(a).cmp(&key(b))
+        a.synthesized
+            .cmp(&b.synthesized)
+            .then_with(|| a.method.cmp(&b.method))
+            .then_with(|| a.candidate_count.cmp(&b.candidate_count))
+            .then_with(|| surfaced_order(&a.surfaced, &b.surfaced))
     });
     Ok(out)
+}
+
+/// A total order over two recalls' surfaced lists: item by item on id, use and
+/// similarity, then by length.
+fn surfaced_order(a: &[SurfacedView], b: &[SurfacedView]) -> Ordering {
+    let similarity = |s: &SurfacedView| s.similarity.unwrap_or(f64::NEG_INFINITY);
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            x.id.cmp(&y.id)
+                .then_with(|| x.was_used.cmp(&y.was_used))
+                .then_with(|| similarity(x).total_cmp(&similarity(y)))
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
 }

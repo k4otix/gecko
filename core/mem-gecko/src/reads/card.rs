@@ -75,7 +75,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &str) -> Result<Option<Belie
         return Ok(None);
     }
     let ids = [id.to_string()];
-    let row = rows(scope, &ids, Contested::Read { known_at: None })
+    let mut row = rows(scope, &ids, Contested::Skip)
         .await?
         .pop()
         .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no row")))?;
@@ -92,6 +92,9 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &str) -> Result<Option<Belie
     intervals.sort_by_key(|i| (i.recorded_from, i.valid_from));
     let supersedes = links(scope, id, "superseding", "superseded").await?;
     let superseded_by = links(scope, id, "superseded", "superseding").await?.pop();
+    // The list's rule, read once: contested when a contradiction shown here exists.
+    let contradictions = contradictions(scope, id).await?;
+    row.contested = !contradictions.is_empty();
     Ok(Some(BeliefCardView {
         row,
         retrieval_provenance: own.get("rp").and_then(Value::as_str).map(str::to_string),
@@ -99,7 +102,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &str) -> Result<Option<Belie
         supersedes,
         superseded_by,
         rests_on: rests_on(scope, id).await?,
-        contradictions: contradictions(scope, id).await?,
+        contradictions,
         retraction: retraction(scope, id).await?,
         domain_edges: domain_edges(scope, id).await?,
     }))

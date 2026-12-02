@@ -220,20 +220,24 @@ pub(crate) struct RestsOnInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BeliefsInput {
-    /// The lineage label: asserted, superseded, retracted or contested.
+    /// The lineage label. `contest` does not change it: to find disputed beliefs,
+    /// use `contested: true`.
     #[serde(default)]
+    #[schemars(extend("enum" = ["asserted", "superseded", "retracted", "contested", null]))]
     pub(crate) state: Option<String>,
     /// true: a contradiction over the belief has another claim you can see; false: none.
     #[serde(default)]
     pub(crate) contested: Option<bool>,
-    /// axiom, user-stated, tool-derived, inferred or llm.
+    /// How firmly the belief is held.
     #[serde(default)]
+    #[schemars(extend("enum" = ["axiom", "user-stated", "tool-derived", "inferred", "llm", null]))]
     pub(crate) entrenchment: Option<String>,
     /// Beliefs this actor owns; you still see only beliefs visible to you.
     #[serde(default)]
     pub(crate) owner: Option<String>,
-    /// private, team or shared.
+    /// Who may see the belief; `private` also matches one with none recorded.
     #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
     pub(crate) visibility: Option<String>,
     /// RFC 3339 world time: beliefs that held then.
     #[serde(default)]
@@ -1049,6 +1053,25 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert_eq!(description, "The arguments of `beliefs`.");
+    }
+
+    #[test]
+    fn the_beliefs_schema_lists_its_filter_values() {
+        let schema = schema_for_type::<BeliefsInput>();
+        let values = |field: &str| schema["properties"][field]["enum"].clone();
+        assert_eq!(
+            values("state"),
+            serde_json::json!(["asserted", "superseded", "retracted", "contested", null])
+        );
+        assert_eq!(
+            values("visibility"),
+            serde_json::json!(["private", "team", "shared", null])
+        );
+        assert!(
+            values("entrenchment")
+                .as_array()
+                .is_some_and(|v| v.len() == 6)
+        );
     }
 
     #[test]

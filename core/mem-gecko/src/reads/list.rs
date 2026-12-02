@@ -1,18 +1,23 @@
 //! The belief list: the beliefs visible to the actor, filtered and paged newest first.
 
+use std::num::NonZeroUsize;
+
 use gecko_extension_api::{ActorId, BeliefState, DateTime, Entrenchment, Visibility, kebab};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ReadScope, Result, id_params, opt_parsed, per_id, state_of, sub_datetimes, sub_strings,
+    IdParams, ReadScope, Result, opt_parsed, per_id, state_of, sub_datetimes, sub_strings,
     widest_visibility,
 };
 use crate::tql::visible_to_actor;
 use crate::writer::{f64_field, required_str};
 use gecko_extension_api::EpistemicError;
 
+/// The page size of a [`BeliefQuery::default`].
+pub const DEFAULT_PAGE: NonZeroUsize = NonZeroUsize::new(25).expect("25 is positive");
+
 /// What to list. Every filter is optional and they combine with AND.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BeliefQuery {
     /// The raw `belief-state` lineage label.
     pub state: Option<BeliefState>,
@@ -29,9 +34,26 @@ pub struct BeliefQuery {
     /// Recorded time: beliefs as the system knew them then.
     pub known_at: Option<DateTime>,
     /// The most rows to return.
-    pub limit: usize,
+    pub limit: NonZeroUsize,
     /// The last id of the previous page; this page starts below it.
     pub cursor: Option<String>,
+}
+
+impl Default for BeliefQuery {
+    /// No filter, the first page of [`DEFAULT_PAGE`] rows.
+    fn default() -> Self {
+        BeliefQuery {
+            state: None,
+            entrenchment: None,
+            owner: None,
+            visibility: None,
+            contested: None,
+            as_of: None,
+            known_at: None,
+            limit: DEFAULT_PAGE,
+            cursor: None,
+        }
+    }
 }
 
 /// One belief in a list.
@@ -69,8 +91,9 @@ pub struct BeliefPage {
 /// The beliefs visible to the scope's actor matching `q`, newest first by id.
 pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<BeliefPage> {
     let mut ids = page_ids(scope, q).await?;
-    let has_more = ids.len() > q.limit;
-    ids.truncate(q.limit);
+    let limit = q.limit.get();
+    let has_more = ids.len() > limit;
+    ids.truncate(limit);
     let beliefs = rows(
         scope,
         &ids,
@@ -87,10 +110,23 @@ pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Belie
     })
 }
 
-/// The ids of the page, one more than `q.limit` when more follow.
+/// The ids of the page, one more than `q.limit` when more follow. A time filter
+/// binds `$b` through `believed-at` / `believed-as-of`, which inline the interval
+/// window instead of calling a check function per belief.
 async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>> {
     let mut p = scope.params();
-    let mut body = String::from("match $b isa belief, has concept-id $bid;\n");
+    let mut body = match (q.as_of, q.known_at) {
+        (None, None) => String::from("match $b isa belief, has concept-id $bid;\n"),
+        (Some(vt), None) => {
+            p.dt("vt", vt);
+            String::from("match let $b in believed-at($vt);\n$b has concept-id $bid;\n")
+        }
+        (vt, Some(kt)) => {
+            p.dt("vt", vt.unwrap_or(kt));
+            p.dt("kt", kt);
+            String::from("match let $b in believed-as-of($vt, $kt);\n$b has concept-id $bid;\n")
+        }
+    };
     body.push_str(&visible_to_actor("$b", "v"));
     if let Some(state) = q.state {
         p.s("state", state.as_str());
@@ -128,18 +164,6 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
         }
         None => {}
     }
-    match (q.as_of, q.known_at) {
-        (None, None) => {}
-        (Some(vt), None) => {
-            p.dt("vt", vt);
-            body.push_str("true == holds-at($b, $vt);\n");
-        }
-        (vt, Some(kt)) => {
-            p.dt("vt", vt.unwrap_or(kt));
-            p.dt("kt", kt);
-            body.push_str("true == held-as-of($b, $vt, $kt);\n");
-        }
-    }
     let dated = q.known_at.is_some();
     match q.contested {
         Some(true) => body.push_str(&format!(
@@ -156,7 +180,8 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
     // `limit` is a validated integer; TypeQL takes it inline, not as a parameter.
     body.push_str(&format!(
         "sort $bid desc; limit {};\nfetch {{ \"id\": $bid }};",
-        q.limit + 1
+        // One row past the page says whether more follow; capped to TypeQL's range.
+        q.limit.get().saturating_add(1).min(i64::MAX as usize)
     ));
     let (query, vars, row) = p.read(&body);
     let docs = scope.graph.read(&query, &vars, &row).await?;
@@ -209,7 +234,7 @@ pub(super) async fn rows(
     let details = per_id(
         scope,
         ids,
-        id_params(),
+        IdParams::new(),
         "match $b isa belief, has concept-id $bid; $bid == $id;
          fetch {
            \"id\": $bid, \"text\": $b.title, \"state\": $b.belief-state,
@@ -223,7 +248,7 @@ pub(super) async fn rows(
          };",
     )
     .await?;
-    let mut p = id_params();
+    let mut p = IdParams::new();
     p.dt("now", scope.now);
     let holding = per_id(
         scope,
@@ -236,7 +261,7 @@ pub(super) async fn rows(
     let contested = match contested {
         Contested::Skip => Default::default(),
         Contested::Read { known_at } => {
-            let mut p = id_params();
+            let mut p = IdParams::new();
             p.s("aid", scope.actor.0.clone());
             if let Some(kt) = known_at {
                 p.dt("kt", kt);

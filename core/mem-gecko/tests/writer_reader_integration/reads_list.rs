@@ -22,7 +22,7 @@ pub(crate) async fn list_as(fx: &Fixture, actor: &str, q: &BeliefQuery) -> Belie
 
 pub(crate) fn query(limit: usize) -> BeliefQuery {
     BeliefQuery {
-        limit,
+        limit: std::num::NonZeroUsize::new(limit).expect("a positive limit"),
         ..BeliefQuery::default()
     }
 }
@@ -481,5 +481,76 @@ async fn as_of_contested_ignores_later_and_undated_contradictions() {
         "an undated contradiction is excluded as of a known time"
     );
 
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_huge_limit_lists_everything_without_overflow() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let t = assert_as(&w, "a", "t", Visibility::Team).await;
+    let q = BeliefQuery {
+        limit: std::num::NonZeroUsize::MAX,
+        ..BeliefQuery::default()
+    };
+    let page = list_as(&fx, "a", &q).await;
+    assert_eq!(ids(&page), vec![t.0.clone()]);
+    assert!(!page.has_more);
+    assert_eq!(page.next_cursor, None);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn recorded_from_is_the_earliest_of_several_intervals() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
+    let old = assert_as(&w, "a", "old", Visibility::Team).await;
+    let later = gecko_extension_api::BeliefDraft {
+        valid_from: Some(dt("2026-03-01T00:00:00Z")),
+        ..belief_vis("new", "a", 0.6, Visibility::Team)
+    };
+    w.supersede(
+        &ctx,
+        old.clone(),
+        later,
+        "changed",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .unwrap();
+
+    let rows = fx
+        .raw_fetch(&format!(
+            "match $b isa belief, has concept-id \"{}\";
+                   $v isa belief-validity, links (subject: $b), has recorded-from $rf;
+             fetch {{ \"rf\": $rf }};",
+            old.0
+        ))
+        .await;
+    let stamps: Vec<DateTime> = rows
+        .iter()
+        .map(|r| {
+            let s = r["rf"].as_str().unwrap();
+            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .unwrap()
+                .and_utc()
+        })
+        .collect();
+    assert!(stamps.len() > 1, "the truncation added a row: {rows:?}");
+    let earliest = *stamps.iter().min().unwrap();
+    assert!(
+        stamps.iter().any(|s| *s != earliest),
+        "the rows differ: {stamps:?}"
+    );
+
+    let q = BeliefQuery {
+        state: Some(BeliefState::Superseded),
+        ..query(10)
+    };
+    assert_eq!(
+        list_as(&fx, "a", &q).await.beliefs[0].recorded_from,
+        Some(earliest)
+    );
     fx.drop_db().await;
 }

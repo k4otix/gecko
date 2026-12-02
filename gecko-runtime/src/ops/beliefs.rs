@@ -19,7 +19,7 @@ use crate::error::RuntimeError;
 /// The most beliefs one list page may ask for.
 pub const MAX_BELIEF_PAGE: usize = 100;
 /// The page size when a list does not ask for one.
-pub const DEFAULT_BELIEF_PAGE: usize = 25;
+pub const DEFAULT_BELIEF_PAGE: usize = reads::DEFAULT_PAGE.get();
 /// The deepest provenance walk one call may ask for.
 pub const MAX_PROVENANCE_DEPTH: usize = 32;
 /// The provenance depth when a call does not ask for one.
@@ -156,8 +156,8 @@ impl Database {
         if let Some(cursor) = &opts.cursor {
             non_blank("cursor", cursor)?;
         }
-        let limit = opts.limit.map_or(DEFAULT_BELIEF_PAGE, NonZeroUsize::get);
-        at_most("limit", limit, MAX_BELIEF_PAGE)?;
+        let limit = opts.limit.unwrap_or(reads::DEFAULT_PAGE);
+        at_most("limit", limit.get(), MAX_BELIEF_PAGE)?;
         let doing = "listing beliefs";
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());

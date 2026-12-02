@@ -261,7 +261,9 @@ pub(crate) fn blast_radius_result(outcome: BlastRadiusPreview) -> CallToolResult
         Ok(json) => json,
         Err(e) => return err_result(&e, vec![]),
     };
-    if json.len() <= MAX_RESULT_BYTES {
+    // Nothing to cut: an oversized preview with no dependents is the over-limit error
+    // for its own size, never reported as a cut.
+    if json.len() <= MAX_RESULT_BYTES || result.outcome.preview.dependents.is_empty() {
         return structured(json);
     }
     let dependents = std::mem::take(&mut result.outcome.preview.dependents);
@@ -763,6 +765,35 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains(&format!("{} dependents", 1000 - kept))
+        );
+    }
+
+    #[test]
+    fn an_empty_preview_is_never_reported_as_cut() {
+        let preview = gecko_runtime::BlastRadiusPreview {
+            database: "d".into(),
+            actor: "a".into(),
+            preview: gecko_runtime::BlastPreviewView {
+                target: gecko_runtime::BlastTarget {
+                    id: "i".repeat(2 * MAX_RESULT_BYTES),
+                    state: gecko_runtime::BeliefState::Asserted,
+                    holds_now: true,
+                    entrenchment: None,
+                },
+                dependents: vec![],
+            },
+        };
+        let size = serde_json::to_string(&preview).unwrap().len();
+        let result = blast_radius_result(preview);
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "over the limit with nothing to cut"
+        );
+        let text = result.content[0].as_text().expect("text").text.clone();
+        assert!(
+            text.contains(&size.to_string()),
+            "the error names the preview's own size, with no cut fields added: {text}"
         );
     }
 

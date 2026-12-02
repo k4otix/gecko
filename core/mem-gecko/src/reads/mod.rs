@@ -26,7 +26,7 @@ pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
 };
 pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
-pub use list::{BeliefPage, BeliefQuery, BeliefRow, belief_list};
+pub use list::{BeliefPage, BeliefQuery, BeliefRow, DEFAULT_PAGE, belief_list};
 pub use provenance::{
     DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,
     RetrievalView, SurfacedView, provenance,
@@ -83,22 +83,35 @@ pub(crate) async fn target_visible(scope: &ReadScope<'_>, id: &str) -> Result<bo
     Ok(!scope.graph.read(&q, &v, &r).await?.is_empty())
 }
 
-/// Parameters whose first is the `$id` placeholder [`per_id`] fills once per row.
-fn id_params() -> Params {
-    let mut p = Params::new();
-    p.s("id", String::new());
-    p
+/// Parameters for [`per_id`]: the `$id` placeholder it fills once per row comes
+/// first, and only this type's constructor can put it there.
+struct IdParams(Params);
+
+impl IdParams {
+    fn new() -> Self {
+        let mut p = Params::new();
+        p.s("id", String::new());
+        IdParams(p)
+    }
+
+    fn s(&mut self, name: &str, v: impl Into<String>) {
+        self.0.s(name, v);
+    }
+
+    fn dt(&mut self, name: &str, v: DateTime) {
+        self.0.dt(name, v);
+    }
 }
 
-/// Runs `body` once per id in `ids` with the parameters `p` (built from
-/// [`id_params`]), and returns the documents keyed by their `"id"` field.
+/// Runs `body` once per id in `ids` with the parameters `p`, and returns the
+/// documents keyed by their `"id"` field.
 async fn per_id(
     scope: &ReadScope<'_>,
     ids: &[String],
-    p: Params,
+    p: IdParams,
     body: &str,
 ) -> Result<HashMap<String, Vec<Value>>> {
-    let (query, vars, first) = p.read(body);
+    let (query, vars, first) = p.0.read(body);
     let rows: Vec<Vec<GraphValue>> = ids
         .iter()
         .map(|id| {

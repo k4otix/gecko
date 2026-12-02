@@ -339,3 +339,53 @@ async fn an_edge_back_into_the_graph_at_the_depth_limit_is_kept() {
 
     fx.drop_db().await;
 }
+
+#[tokio::test]
+async fn at_the_depth_limit_the_in_graph_part_of_an_edge_is_kept() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let d = assert_as(&w, "a", "d", Visibility::Team).await;
+    let b = assert_as(&w, "a", "b", Visibility::Team).await;
+    let a = derive(&w, "a", "a", Visibility::Team, &[b.clone(), d.clone()]).await;
+    let c = derive(&w, "a", "c", Visibility::Team, &[a.clone(), b.clone()]).await;
+
+    let one = ProvenanceBounds {
+        max_depth: 1,
+        max_nodes: 100,
+    };
+    let view = prov_as(&fx, "a", &c.0, one).await.unwrap();
+    assert!(!node_ids(&view).contains(&d.0), "d is past the limit");
+    assert!(
+        view.derivations
+            .iter()
+            .any(|e| e.derived == a.0 && e.sources == vec![b.0.clone()]),
+        "a's edge to b, in the graph, is kept: {:?}",
+        view.derivations
+    );
+    assert!(view.truncated, "d was left out");
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_node_cut_edge_is_not_shown_as_hidden_sources() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let a = assert_as(&w, "a", "a", Visibility::Team).await;
+    let root = derive(&w, "a", "root", Visibility::Team, std::slice::from_ref(&a)).await;
+
+    let tiny = ProvenanceBounds {
+        max_depth: 8,
+        max_nodes: 1,
+    };
+    let view = prov_as(&fx, "a", &root.0, tiny).await.unwrap();
+    assert_eq!(node_ids(&view), vec![root.0.clone()]);
+    assert!(view.truncated);
+    assert!(
+        view.derivations.iter().all(|e| !e.sources.is_empty()),
+        "no edge claims its sources are hidden when the bound cut them: {:?}",
+        view.derivations
+    );
+
+    fx.drop_db().await;
+}
