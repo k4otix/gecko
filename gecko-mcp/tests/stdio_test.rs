@@ -85,6 +85,67 @@ async fn the_actor_comes_from_the_config() {
     client.cancel().await.expect("client closes");
 }
 
+/// Regression test: over stdio, writes and a recall share the session's run, and a
+/// derive citing a recalled belief is linked to that recall.
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_then_derive_links_over_stdio() {
+    let rig = Rig::with(Settings {
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_link");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let ep = success(&call(&client, "remember", json!({"text": "port 4444 open"})).await);
+    let belief = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "a listener runs on 4444", "evidence": [ep["id"]]}),
+        )
+        .await,
+    );
+    let recalled = success(&call(&client, "recall", json!({"text": "listener 4444"})).await);
+    assert_eq!(recalled["ranking"], "similarity", "{recalled}");
+    assert!(
+        recalled["chunks"]
+            .as_array()
+            .expect("chunks")
+            .iter()
+            .any(|c| c["id"] == belief["id"]),
+        "{recalled}"
+    );
+    let synth = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "the host runs a backdoor", "evidence": [belief["id"]]}),
+        )
+        .await,
+    );
+    for result in [&belief, &recalled, &synth] {
+        assert_eq!(result["run_id"], ep["run_id"], "{result}");
+    }
+    client.cancel().await.expect("client closes");
+
+    let tql = format!(
+        r#"match $b isa belief, has concept-id "{}";
+           $i isa informs-synthesis, links (synthesized: $b);"#,
+        synth["id"].as_str().expect("an id")
+    );
+    let linked = rig
+        .runtime()
+        .database(db.name.clone())
+        .query(&tql, gecko_runtime::QueryOpts::default())
+        .await
+        .expect("query");
+    match linked.payload {
+        gecko_runtime::QueryPayload::Rows { rows } => assert_eq!(rows.len(), 1, "{rows:?}"),
+        other => panic!("rows expected: {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_then_query_succeed_over_stdio() {
     let rig = Rig::new();

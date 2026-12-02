@@ -9,7 +9,9 @@
 //! its forgery resistance.
 //!
 //! The write ops route to [`dispatch_mem_call`] and `recall` routes to
-//! [`dispatch_mem_recall`]. The guest reaches these via a `mem.*` global exposed by
+//! [`dispatch_mem_recall`]. Each write's input is validated once, by its typed request
+//! ([`DeriveRequest`] and the rest), which the sandbox builds by parsing JSON and a
+//! direct caller (`gecko-runtime`'s `MemSession`) builds from typed values. The guest reaches these via a `mem.*` global exposed by
 //! the exec-doc JS runtime (`core/js-sandbox/src/main.rs`, compiled into the
 //! committed `quickjs.wasm`); `gecko-bin/tests/mem_recall_e2e_test.rs` exercises the
 //! full `mem.recall` → later `mem.derive` path end to end.
@@ -19,8 +21,8 @@
 //! The host mints one [`RunContext`] for the whole run and threads the same
 //! reference through every mem call. Its `run_id`/`actor`/`source` are the host's,
 //! un-forgeable by the sandbox (invariant 2), and its `scratch` is shared across
-//! every call in the run. That shared scratch is what lets a `recall` populate
-//! `ctx.scratch.retrievals` and a later `assert_belief` in the same run read it
+//! every call in the run. That shared scratch is what lets a `recall` record its
+//! retrievals there and a later `assert_belief` in the same run read them
 //! back, correlating the synthesized belief to the retrieval that informed it
 //! (retrieval-provenance). Both the write bridge and the reader bridge borrow the
 //! same `ctx`, so the correlation holds across the reader→writer boundary.
