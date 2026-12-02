@@ -132,7 +132,7 @@ fn not_found(id: &str) -> RuntimeError {
 
 impl Database {
     /// A reader over one read transaction of this database.
-    async fn snapshot(&self, doing: &str) -> Result<TransactionReader, RuntimeError> {
+    pub(crate) async fn snapshot(&self, doing: &str) -> Result<TransactionReader, RuntimeError> {
         let handle = self
             .inner
             .router(&self.name)

@@ -673,6 +673,48 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   declaration names (cyber's, and those of extensions registered on the builder). An
   edge whose other player is a memory item the actor cannot see is left out whole.
 
+## Cyber detection over MCP
+
+When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
+`gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and
+`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim` and
+`cyber_disposition`. They run cyber-gecko's detect operations directly, on the server's
+`MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
+that recall (with the semantic index on, as for `derive`). Over MCP both writes accept
+only `llm-synthesis` (the default) and `external-tool`, so an agent's claim or verdict
+lands in the `llm` or `tool-derived` tier.
+
+- **`precision` counts every verdict that holds now, whoever recorded it.** An agent's
+  `llm`-tier verdict moves a detection's precision exactly as an analyst's
+  `user-stated` one does. Telling them apart (a per-tier breakdown, or a minimum
+  entrenchment) would read each verdict belief's own `entrenchment`, and is left to the
+  UI work that separates human from agent verdicts.
+- **The detect reads ignore `visible-to`.** `coverage_gaps`, `blinded`,
+  `recommend_sources` and `precision` count every actor's claims and verdicts, which are
+  written `private`. In a multi-actor database actor B's analysis reflects actor A's
+  private claims, while B's `beliefs`, `belief`, `provenance` and `retract` cannot see
+  them (`NOT_FOUND`). Playbooks behave the same: the analysis is a team view of
+  coverage.
+- **The three large reports take no filter.** Over the 1 MiB result limit,
+  `cyber_coverage_gaps`, `cyber_blinded` and `cyber_recommend_sources` keep the leading
+  entries of their main list (`undetected_techniques`, `blinded_detections`, `steps`)
+  that fit, with `<list>_truncated`, `<list>_total` and a note, and cut the second list
+  the same way if that is not enough. When the second list alone is over the limit it is
+  cut first, so a short main list stays whole. Enterprise ATT&CK fits well under the
+  limit.
+- **MCP `run` can still write `user-stated` beliefs.** `run` is listed without
+  `allow_writes`, and a playbook chooses its own methods: the sample `record_verdict`
+  calls cyber's `disposition`, which stamps `human-assertion`, and `claim_detection`
+  passes the caller's `method` through. A run's context does not say whether an agent
+  started it. Ledger row N25 owns closing this.
+- **Cyber enabled on a database without the cyber schema.** `cyber_claim` fails with
+  `STORAGE_ERROR` (its existence check reads a type the database lacks),
+  `cyber_disposition` with `INVALID_INPUT` naming the `alert-disposition` edge, and the
+  reads with `STORAGE_ERROR`. Run `gecko schema-init` with cyber enabled.
+- **A typo elsewhere in `[extensions] enabled`** does not stop the server listing the
+  cyber tools; the first cyber call reports it as `CONFIG_ERROR` on
+  `extensions.enabled`, as `run` does.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

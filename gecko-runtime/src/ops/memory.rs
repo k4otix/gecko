@@ -275,7 +275,7 @@ pub(crate) fn retract_outcome(
 
 impl MemSession {
     /// The database, actor and run every outcome names.
-    fn stamp(&self) -> (String, String, String) {
+    pub(super) fn stamp(&self) -> (String, String, String) {
         let db = self.database();
         (
             db.name.clone(),
@@ -285,7 +285,7 @@ impl MemSession {
     }
 
     /// The database's graph store.
-    async fn store(&self, doing: &str) -> Result<Arc<dyn GraphStore>, RuntimeError> {
+    pub(super) async fn store(&self, doing: &str) -> Result<Arc<dyn GraphStore>, RuntimeError> {
         let db = self.database();
         let handle = db
             .inner
@@ -313,8 +313,39 @@ impl MemSession {
         .await
     }
 
+    /// The database's graph store and a belief-edge writer bound to cyber-gecko's
+    /// declared edges, updating the semantic index after it commits without
+    /// reconciling it first.
+    #[cfg(feature = "cyber")]
+    pub(super) async fn cyber_writer(
+        &self,
+        doing: &str,
+    ) -> Result<
+        (
+            Arc<dyn GraphStore>,
+            Arc<dyn gecko_extension_api::BeliefEdgeWriter>,
+            Option<RunIndex>,
+        ),
+        RuntimeError,
+    > {
+        let db = self.database();
+        // A bad extension declaration fails here, before anything connects.
+        let belief_edges = db.inner.belief_edges()?;
+        let store = self.store(doing).await?;
+        let (writer, run_index) = build_epistemic_writer(
+            Arc::clone(&store),
+            &db.inner,
+            belief_edges,
+            &db.name,
+            Reconcile::Skip,
+        )
+        .await?;
+        let edges = crate::ops::cyber_bridge_handles(&writer)?;
+        Ok((store, edges, run_index))
+    }
+
     /// Reports an index change the write could not save.
-    fn report(&self, run_index: &Option<RunIndex>) {
+    pub(super) fn report(&self, run_index: &Option<RunIndex>) {
         if let Some(run_index) = run_index {
             let db = self.database();
             run_index.report(db.observer.as_ref(), &db.name);

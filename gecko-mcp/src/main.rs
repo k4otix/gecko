@@ -7,10 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use gecko_mcp::{
-    GeckoMcp, McpConfig, READ_TOOLS, ToolPolicy, WRITE_TOOLS, validate_database_name,
-    validate_startup,
-};
+use gecko_mcp::{GeckoMcp, McpConfig, validate_database_name, validate_startup};
 use gecko_runtime::config::PathEnv;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use rmcp::ServiceExt;
@@ -68,22 +65,6 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
     }
 }
 
-/// The names of the tools `policy` exposes.
-fn tool_names(policy: &ToolPolicy) -> Vec<&'static str> {
-    let mut names = vec!["status", "run", "recall"];
-    names.extend(READ_TOOLS);
-    if policy.allow_query() {
-        names.push("query");
-    }
-    if !policy.sync_roots().is_empty() {
-        names.push("sync");
-    }
-    if policy.allow_writes() {
-        names.extend(WRITE_TOOLS);
-    }
-    names
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -133,7 +114,6 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
     let policy = policy?;
 
     let actor = cfg.identity.actor.as_str().to_string();
-    let tools = tool_names(&policy).join(", ");
     let rt = GeckoRuntime::new(
         cfg,
         ConnectionOpts {
@@ -144,6 +124,7 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
         },
     );
     let server = GeckoMcp::new(rt.database(db_name.clone()), policy);
+    let tools = server.offered().join(", ");
     tracing::info!(
         "gecko-mcp serving config {}, database `{db_name}`, actor `{actor}`, tools: {tools}",
         cli.config.display()
@@ -155,61 +136,4 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Eviction may wait on an index save under way, so it runs off the async workers.
     tokio::task::spawn_blocking(move || rt.evict_index(&db_name)).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_startup_tool_list_names_every_listed_tool() {
-        let policy = ToolPolicy::new(
-            false,
-            false,
-            Vec::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            tool_names(&policy),
-            vec![
-                "status",
-                "run",
-                "recall",
-                "beliefs",
-                "belief",
-                "provenance",
-                "blast_radius"
-            ]
-        );
-    }
-
-    #[test]
-    fn tool_names_lists_the_writes_when_allowed() {
-        let policy = ToolPolicy::new(
-            false,
-            true,
-            Vec::new(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            tool_names(&policy),
-            vec![
-                "status",
-                "run",
-                "recall",
-                "beliefs",
-                "belief",
-                "provenance",
-                "blast_radius",
-                "remember",
-                "derive",
-                "supersede",
-                "contest",
-                "retract",
-                "rests_on"
-            ]
-        );
-    }
 }

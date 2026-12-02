@@ -1,0 +1,178 @@
+//! The Stage 2 gate over stdio, against live TypeDB (`localhost:1729`): an agent
+//! recalls, derives, claims detections, records a verdict and runs the cyber
+//! detection analysis through the `gecko-mcp` binary. The database is seeded in
+//! process first (ATT&CK, the sample detections, the sample sensor file): loading
+//! them is an operator's ingestion, not the agent's loop.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+#[allow(dead_code)]
+mod common;
+use common::{Rig, Settings, TestDb, call, spawn_mcp, success};
+
+#[path = "../../gecko-bin/tests/common/walkthrough.rs"]
+mod walkthrough;
+
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
+}
+
+/// Syncs the walkthrough ATT&CK bundle, the sample sensor file and the sample
+/// detections into `db` through the rig's cyber runtime.
+async fn seed(rig: &Rig, db: &TestDb) {
+    let handle = rig.runtime().database(db.name.clone());
+    handle.schema_init(None).await.expect("schema with cyber");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stix = tmp.path().join("attack.json");
+    std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
+    handle.sync_stix(&stix, None).await.expect("sync ATT&CK");
+    handle
+        .sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+        .await
+        .expect("sync sensors");
+    handle
+        .sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+        .await
+        .expect("sync the sample detections");
+}
+
+fn attack_ids(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|row| row["attack_id"].as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_runs_the_detection_loop_over_stdio() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_gate");
+    seed(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let gaps = success(&call(&client, "cyber_coverage_gaps", json!({})).await);
+    assert!(
+        attack_ids(&gaps["undetected_techniques"]).contains(&"T1059.001"),
+        "{gaps}"
+    );
+
+    let ep = success(
+        &call(
+            &client,
+            "remember",
+            json!({"text": "powershell ran an encoded command on host-7"}),
+        )
+        .await,
+    );
+    let belief = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "encoded powershell ran on host-7", "evidence": [ep["id"]]}),
+        )
+        .await,
+    );
+    let recalled = success(&call(&client, "recall", json!({"text": "encoded powershell"})).await);
+    assert!(
+        recalled["chunks"]
+            .as_array()
+            .expect("chunks")
+            .iter()
+            .any(|c| c["id"] == belief["id"]),
+        "{recalled}"
+    );
+
+    let claim = success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({
+                "logic_id": "detections/encoded_powershell",
+                "technique_id": "T1059.001",
+                "confidence": 0.8,
+                "evidence": [belief["id"]],
+            }),
+        )
+        .await,
+    );
+    assert_eq!(claim["run_id"], ep["run_id"], "{claim}");
+    success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({
+                "logic_id": "detections/scheduled_task_persistence",
+                "technique_id": "T1053.005",
+                "confidence": 0.8,
+            }),
+        )
+        .await,
+    );
+    let verdict = success(
+        &call(
+            &client,
+            "cyber_disposition",
+            json!({"logic_id": "detections/encoded_powershell", "verdict": "true-positive"}),
+        )
+        .await,
+    );
+    assert_eq!(verdict["verdict"], "true-positive", "{verdict}");
+
+    let gaps = success(&call(&client, "cyber_coverage_gaps", json!({})).await);
+    assert!(
+        !attack_ids(&gaps["undetected_techniques"]).contains(&"T1059.001"),
+        "{gaps}"
+    );
+    let blinded = success(&call(&client, "cyber_blinded", json!({})).await);
+    assert!(
+        blinded["blinded_detections"]
+            .as_array()
+            .expect("blinded detections")
+            .iter()
+            .any(|d| d["technique"] == "T1053.005"),
+        "{blinded}"
+    );
+    let recommended = success(&call(&client, "cyber_recommend_sources", json!({})).await);
+    assert!(
+        recommended["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .flat_map(|s| s["add"].as_array().expect("add").iter())
+            .any(|a| a["log_source"] == "WinEventLog:Security"),
+        "{recommended}"
+    );
+    let precision = success(
+        &call(
+            &client,
+            "cyber_precision",
+            json!({"logic_id": "detections/encoded_powershell", "window": 86400}),
+        )
+        .await,
+    );
+    assert_eq!(precision["precision"], json!(1.0), "{precision}");
+    client.cancel().await.expect("client closes");
+
+    let tql = format!(
+        r#"match $b isa belief, has concept-id "{}";
+           $i isa informs-synthesis, links (synthesized: $b);"#,
+        claim["belief_id"].as_str().expect("a belief id")
+    );
+    let linked = rig
+        .runtime()
+        .database(db.name.clone())
+        .query(&tql, gecko_runtime::QueryOpts::default())
+        .await
+        .expect("query");
+    match linked.payload {
+        gecko_runtime::QueryPayload::Rows { rows } => assert_eq!(rows.len(), 1, "{rows:?}"),
+        other => panic!("rows expected: {other:?}"),
+    }
+}

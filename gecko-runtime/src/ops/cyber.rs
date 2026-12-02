@@ -1,0 +1,344 @@
+//! The cyber detect operations: coverage gaps, blindness, log-source
+//! recommendations and precision on [`Database`], each read in one transaction, and
+//! claims and verdicts on [`MemSession`], written in the session's run.
+
+use chrono::Utc;
+use cyber_gecko::detect::{
+    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
+    DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
+    SourceRecommendation,
+};
+use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource};
+use serde::{Deserialize, Serialize};
+
+use crate::error::RuntimeError;
+use crate::ops::session::MemSession;
+use crate::ops::sync::require_cyber;
+use crate::{Database, RuntimeInner};
+
+/// The arguments of [`MemSession::claim`].
+#[derive(Debug, Clone)]
+pub struct ClaimOpts {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The ATT&CK id of the technique it detects.
+    pub technique_id: String,
+    pub method: DerivationMethod,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the claim is derived from.
+    pub evidence: Vec<String>,
+    pub source: ProvenanceSource,
+}
+
+/// A committed claim, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: ClaimReply,
+}
+
+/// The arguments of [`MemSession::disposition`].
+#[derive(Debug, Clone)]
+pub struct DispositionOpts {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    pub verdict: DetectionVerdict,
+    pub method: DerivationMethod,
+    /// Ids of the beliefs or episodes the verdict is derived from.
+    pub evidence: Vec<String>,
+    pub source: ProvenanceSource,
+}
+
+/// A committed verdict, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispositionOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: DispositionReply,
+}
+
+fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
+    ids.into_iter().map(MemId::new).collect()
+}
+
+impl MemSession {
+    /// Claims that a detection logic detects a technique, as a belief committed with
+    /// its `technique-detection` edge in this session's run. Evidence this session
+    /// recalled links the claim to that recall.
+    pub async fn claim(&self, opts: ClaimOpts) -> Result<ClaimOutcome, RuntimeError> {
+        let doing = "claiming a detection";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        let req = ClaimRequest::new(
+            opts.logic_id,
+            opts.technique_id,
+            opts.method,
+            opts.confidence,
+            mem_ids(opts.evidence),
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(ClaimOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+
+    /// Records a verdict on a detection, as a belief committed with its
+    /// `alert-disposition` edge in this session's run. Evidence this session
+    /// recalled links the verdict to that recall.
+    pub async fn disposition(
+        &self,
+        opts: DispositionOpts,
+    ) -> Result<DispositionOutcome, RuntimeError> {
+        let doing = "recording a verdict";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        let req = DispositionRequest::new(
+            opts.logic_id,
+            opts.verdict,
+            opts.method,
+            mem_ids(opts.evidence),
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(DispositionOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+}
+
+/// The live techniques no claim holding now detects, in one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageGapsOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub report: CoverageGaps,
+}
+
+/// The claims holding now that are blind or unassessed, in one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlindedOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub report: Blinded,
+}
+
+/// The log sources to add to unblind claims, in one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceRecommendationOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub report: SourceRecommendation,
+}
+
+/// A detection's precision, in one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrecisionOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub report: Precision,
+}
+
+/// The arguments of [`Database::precision`].
+#[derive(Debug, Clone)]
+pub struct PrecisionOpts {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The trailing window whose verdicts count.
+    pub window: PrecisionWindow,
+}
+
+impl Database {
+    /// The live techniques no claim holding now detects, and coverage by tactic.
+    pub async fn coverage_gaps(&self) -> Result<CoverageGapsOutcome, RuntimeError> {
+        let doing = "reading coverage gaps";
+        require_cyber(&self.inner.extensions()?)?;
+        let reader = self.snapshot(doing).await?;
+        let report = detect::coverage_gaps(&reader, Utc::now())
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(CoverageGapsOutcome {
+            database: self.name.clone(),
+            report,
+        })
+    }
+
+    /// The claims holding now that are blind or unassessed on a declared platform.
+    pub async fn blinded(&self) -> Result<BlindedOutcome, RuntimeError> {
+        let doing = "checking blindness";
+        require_cyber(&self.inner.extensions()?)?;
+        let reader = self.snapshot(doing).await?;
+        let report = detect::blinded(&reader, Utc::now())
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(BlindedOutcome {
+            database: self.name.clone(),
+            report,
+        })
+    }
+
+    /// The log sources to add, in order, to unblind the most claims.
+    pub async fn recommend_sources(&self) -> Result<SourceRecommendationOutcome, RuntimeError> {
+        let doing = "recommending log sources";
+        require_cyber(&self.inner.extensions()?)?;
+        let reader = self.snapshot(doing).await?;
+        let report = detect::recommend_sources(&reader, Utc::now())
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(SourceRecommendationOutcome {
+            database: self.name.clone(),
+            report,
+        })
+    }
+
+    /// A detection's true-positive precision over a trailing window. A logic the
+    /// database does not hold has no verdicts, so its precision is `None`.
+    pub async fn precision(&self, opts: PrecisionOpts) -> Result<PrecisionOutcome, RuntimeError> {
+        let doing = "reading precision";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = PrecisionRequest::new(opts.logic_id, opts.window)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let report = detect::precision(&reader, Utc::now(), req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(PrecisionOutcome {
+            database: self.name.clone(),
+            report,
+        })
+    }
+
+    /// The runtime error for a detect failure while `doing`.
+    pub(crate) fn detect_error(&self, err: DetectError, doing: &str) -> RuntimeError {
+        detect_error(&self.inner, &self.name, err, doing)
+    }
+
+    /// The runtime error for a detect read's failure while `doing`: a failed graph
+    /// read is a storage failure (or a lost server), never the caller's input.
+    pub(crate) fn detect_read_error(&self, err: DetectError, doing: &str) -> RuntimeError {
+        match err {
+            DetectError::Epistemic(e) => self.inner.graph_error(e, doing),
+            other => self.detect_error(other, doing),
+        }
+    }
+}
+
+/// The runtime error for a detect failure in `database` while `doing`.
+pub(crate) fn detect_error(
+    inner: &RuntimeInner,
+    database: &str,
+    err: DetectError,
+    doing: &str,
+) -> RuntimeError {
+    match err {
+        DetectError::InvalidInput { field, message } => {
+            RuntimeError::InvalidInput { field, message }
+        }
+        DetectError::NotFound {
+            resource,
+            id,
+            message,
+        } => RuntimeError::NotFound {
+            resource,
+            id,
+            message,
+        },
+        DetectError::RetiredTechnique { message, .. } => RuntimeError::InvalidInput {
+            field: "technique_id".to_string(),
+            message,
+        },
+        DetectError::NotJudgeable { resource, message } => RuntimeError::NotFound {
+            resource,
+            id: database.to_string(),
+            message,
+        },
+        DetectError::GraphChanged(message) | DetectError::Internal(message) => {
+            RuntimeError::Internal {
+                message: format!("{doing}: {message}"),
+                source: None,
+            }
+        }
+        DetectError::Malformed(message) => RuntimeError::Storage {
+            message: format!("{doing}: {message}"),
+            source: None,
+        },
+        DetectError::Epistemic(e) => inner.epistemic_error(e, Some(doing)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gecko_extension_api::EpistemicError;
+
+    use super::*;
+    use crate::ErrorCode;
+    use crate::GeckoConfig;
+    use crate::tests::runtime_at;
+
+    #[test]
+    fn a_failed_detect_read_is_never_blamed_on_the_caller() {
+        let db = runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let err = db.detect_read_error(
+            DetectError::Epistemic(EpistemicError::InvalidInput("bad query".into())),
+            "reading coverage gaps",
+        );
+        assert_eq!(err.to_envelope().code, ErrorCode::StorageError, "{err:?}");
+        let err = db.detect_read_error(
+            DetectError::Epistemic(EpistemicError::Unreachable("gone".into())),
+            "reading coverage gaps",
+        );
+        assert_eq!(
+            err.to_envelope().code,
+            ErrorCode::TypedbUnreachable,
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_extension_declaration_fails_a_cyber_write_before_connecting() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let exts: crate::Extensions = vec![
+            mem_gecko::extension(),
+            cyber_gecko::extension(),
+            Box::new(crate::config::BadExt) as Box<_>,
+        ]
+        .into();
+        assert!(rt.inner.extensions.set(exts).is_ok());
+        let err = rt
+            .database("d")
+            .mem_session()
+            .claim(ClaimOpts {
+                logic_id: "detections/d".into(),
+                technique_id: "T1059.001".into(),
+                method: DerivationMethod::HumanAssertion,
+                confidence: 0.5,
+                evidence: vec![],
+                source: ProvenanceSource::Manual,
+            })
+            .await
+            .expect_err("a bad declaration");
+        assert_eq!(err.to_envelope().code, ErrorCode::SchemaError, "{err:?}");
+    }
+}

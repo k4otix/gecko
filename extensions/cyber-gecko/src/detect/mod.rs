@@ -9,6 +9,11 @@
 //! edges, and the host-minted [`RunContext`]. Every write is a belief committed
 //! atomically with its edges; the bridge holds no raw graph write path.
 //!
+//! The same functions are a typed API for a host that calls them directly: each
+//! takes a request checked before any I/O ([`ClaimRequest`], [`DispositionRequest`],
+//! [`PrecisionRequest`]) and returns a serde report or a [`DetectError`]. The bridge
+//! parses a playbook's JSON into those requests and returns the reports as JSON.
+//!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
 //!   live end of its `revoked-by` chain when it has one.
@@ -46,16 +51,28 @@
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
+mod error;
 mod recommend;
+mod report;
+mod request;
+#[cfg(test)]
+mod testing;
+
+pub use error::DetectError;
+pub use report::*;
+pub use request::{
+    ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
+    PrecisionWindow,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gecko_extension_api::{
     BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, ExtensionCallback, GraphReader,
-    GraphValue, MemId, RunContext, Visibility, shown, whole_number,
+    GraphValue, MemId, RunContext, Visibility,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const CYBER_EXT: &str = "cyber-gecko";
 const DETECT_FNS: [&str; 6] = [
@@ -66,10 +83,6 @@ const DETECT_FNS: [&str; 6] = [
     "recommend_sources",
     "precision",
 ];
-
-/// The analyst verdicts accepted by `disposition`, matching the schema's
-/// `detection-verdict @values(...)`.
-const VERDICTS: [&str; 3] = ["true-positive", "false-positive", "benign-true"];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`
 /// and the belief-edge writer `edges`. Every other extension call falls through to
@@ -94,52 +107,112 @@ pub fn cyber_extension_callback(
             let ctx = ctx.clone();
             let func = func_name.to_string();
             return tokio::task::block_in_place(|| {
-                handle.block_on(dispatch(&graph, &edges, &ctx, &func, args))
+                handle.block_on(dispatch(graph.as_ref(), edges.as_ref(), &ctx, &func, args))
             });
         }
         base(ext_name, func_name, args)
     })
 }
 
+/// Parses a sandbox call's JSON `args`, runs the detect function `func`, and
+/// returns its report as JSON or its failure as the message a playbook sees.
 async fn dispatch(
-    graph: &Arc<dyn GraphReader>,
-    edges: &Arc<dyn BeliefEdgeWriter>,
+    graph: &dyn GraphReader,
+    edges: &dyn BeliefEdgeWriter,
     ctx: &RunContext,
     func: &str,
     args: Value,
 ) -> Result<Value, String> {
+    let now = ctx.occurred_at;
     match func {
-        "claim" => claim(graph, edges, ctx, &args).await,
-        "disposition" => disposition(graph, edges, ctx, &args).await,
-        "coverage_gaps" => coverage_gaps(graph, ctx.occurred_at).await,
-        "blinded" => blinded(graph, ctx.occurred_at).await,
-        "recommend_sources" => recommend_sources(graph, ctx.occurred_at).await,
-        "precision" => precision(graph, ctx, &args).await,
+        "claim" => {
+            let reply = claim(graph, edges, ctx, claim_request(&args)?).await;
+            to_json(reply)
+        }
+        "disposition" => {
+            let reply = disposition(graph, edges, ctx, disposition_request(&args)?).await;
+            to_json(reply)
+        }
+        "coverage_gaps" => to_json(coverage_gaps(graph, now).await),
+        "blinded" => to_json(blinded(graph, now).await),
+        "recommend_sources" => to_json(recommend_sources(graph, now).await),
+        "precision" => to_json(precision(graph, now, precision_request(&args)?).await),
         other => Err(format!("unknown detect function {other:?}")),
     }
 }
 
-/// Asserts "logic detects technique" as a belief committed with its
-/// `technique-detection` edge. Errors (never fabricates) on a missing/invalid
-/// argument or when the referenced logic or technique is absent from the graph.
-async fn claim(
-    graph: &Arc<dyn GraphReader>,
-    edges: &Arc<dyn BeliefEdgeWriter>,
-    ctx: &RunContext,
-    args: &Value,
-) -> Result<Value, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let technique_id = req_str(args, "technique_id")?;
+/// A report as the JSON a playbook reads, or its failure's message.
+fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value, String> {
+    let report = result.map_err(|e| e.to_string())?;
+    serde_json::to_value(report).map_err(|e| format!("serializing a detect report: {e}"))
+}
+
+/// `claim`'s sandbox arguments; `method` is required.
+fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
+    let logic_id = req_id(args, "logic_id")?;
+    let technique_id = req_id(args, "technique_id")?;
     let method_str = req_str(args, "method")?;
     let method = DerivationMethod::from_str(&method_str)
         .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
     let confidence = req_f64(args, "confidence")?;
-    if !(0.0..=1.0).contains(&confidence) {
-        return Err(format!("confidence {confidence} is outside [0.0, 1.0]"));
+    // The confidence is judged before the evidence is read, as the arguments are
+    // documented; `ClaimRequest::new` applies the same rule again.
+    if let Some(refusal) =
+        gecko_extension_api::validation::confidence_refusal(Some(confidence), Some(method))
+    {
+        return Err(refusal);
     }
-    let evidence = mem_ids(args, "evidence")?;
+    ClaimRequest::new(
+        logic_id,
+        technique_id,
+        method,
+        confidence,
+        mem_ids(args, "evidence")?,
+    )
+    .map_err(|e| e.to_string())
+}
 
-    // Refuse to assert a claim about a logic or technique that does not exist.
+/// `disposition`'s sandbox arguments, recorded as a human assertion: a playbook
+/// records the verdict of the operator who chose to run it.
+fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
+    let logic_id = req_id(args, "logic_id")?;
+    let raw_verdict = req_str(args, "verdict")?;
+    let verdict = DetectionVerdict::from_str(&raw_verdict).ok_or_else(|| {
+        let names: Vec<&str> = DetectionVerdict::ALL.iter().map(|v| v.as_str()).collect();
+        format!("unknown verdict {raw_verdict:?}; expected one of {names:?}")
+    })?;
+    // Alert references, if supplied, back the disposition belief.
+    DispositionRequest::new(
+        logic_id,
+        verdict,
+        DerivationMethod::HumanAssertion,
+        mem_ids(args, "evidence")?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// `precision`'s sandbox arguments; `logic_id` is checked before `window`.
+fn precision_request(args: &Value) -> Result<PrecisionRequest, String> {
+    let logic_id = req_id(args, "logic_id")?;
+    PrecisionRequest::new(logic_id, window_arg(args)?).map_err(|e| e.to_string())
+}
+
+/// Asserts "logic detects technique" as a belief committed with its
+/// `technique-detection` edge. Refuses (never fabricates) when the logic or the
+/// technique is absent from the graph, or the technique is retired.
+pub async fn claim(
+    graph: &dyn GraphReader,
+    edges: &dyn BeliefEdgeWriter,
+    ctx: &RunContext,
+    req: ClaimRequest,
+) -> Result<ClaimReply, DetectError> {
+    let ClaimRequest {
+        logic_id,
+        technique_id,
+        method,
+        confidence,
+        evidence,
+    } = req;
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
 
     let belief = BeliefDraft {
@@ -170,37 +243,35 @@ async fn claim(
     };
     let belief_id = edges
         .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(json!({
-        "belief_id": belief_id.0,
-        "logic_id": logic_id,
-        "technique_id": technique_id,
-    }))
+        .await?;
+    Ok(ClaimReply {
+        belief_id: belief_id.0,
+        logic_id,
+        technique_id,
+    })
 }
 
-/// Records an analyst verdict on a detection as a belief committed with its
-/// `alert-disposition` edge carrying the verdict.
-async fn disposition(
-    graph: &Arc<dyn GraphReader>,
-    edges: &Arc<dyn BeliefEdgeWriter>,
+/// Records a verdict on a detection as a belief committed with its
+/// `alert-disposition` edge carrying the verdict. Refuses when the logic is absent.
+pub async fn disposition(
+    graph: &dyn GraphReader,
+    edges: &dyn BeliefEdgeWriter,
     ctx: &RunContext,
-    args: &Value,
-) -> Result<Value, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let verdict = req_str(args, "verdict")?;
-    if !VERDICTS.contains(&verdict.as_str()) {
-        return Err(format!(
-            "unknown verdict {verdict:?}; expected one of {VERDICTS:?}"
-        ));
-    }
-    // Alert references, if supplied, back the disposition belief.
-    let evidence = mem_ids(args, "evidence")?;
+    req: DispositionRequest,
+) -> Result<DispositionReply, DetectError> {
+    let DispositionRequest {
+        logic_id,
+        verdict,
+        method,
+        evidence,
+    } = req;
     ensure_concept(graph, &logic_id).await?;
 
     let belief = BeliefDraft {
-        text: format!("disposition of detection '{logic_id}': {verdict}"),
+        text: format!(
+            "disposition of detection '{logic_id}': {}",
+            verdict.as_str()
+        ),
         owner: ctx.actor.clone(),
         visibility: Visibility::Private,
         confidence: None,
@@ -221,17 +292,13 @@ async fn disposition(
         )],
     };
     let belief_id = edges
-        .assert_belief_with_edges(
-            ctx,
-            belief,
-            &evidence,
-            DerivationMethod::HumanAssertion,
-            &[edge],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(json!({ "belief_id": belief_id.0, "logic_id": logic_id, "verdict": verdict }))
+        .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
+        .await?;
+    Ok(DispositionReply {
+        belief_id: belief_id.0,
+        logic_id,
+        verdict,
+    })
 }
 
 /// Live techniques with no detection claim holding now (the
@@ -239,11 +306,11 @@ async fn disposition(
 /// live tactics. A technique with live sub-techniques also carries how many of
 /// them have a claim holding now. `by_tactic` gives each live tactic's count of live
 /// techniques, how many of them are gaps, and those gaps.
-async fn coverage_gaps(
-    graph: &Arc<dyn GraphReader>,
+pub async fn coverage_gaps(
+    graph: &dyn GraphReader,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Value, String> {
-    let mut rows = graph
+) -> Result<CoverageGaps, DetectError> {
+    let rows = graph
         .read(
             "given $now: datetime; \
              match let $t in undetected-techniques($now); \
@@ -251,22 +318,14 @@ async fn coverage_gaps(
             &["now".into()],
             &[GraphValue::Datetime(now)],
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     // Gap technique concept id -> its ATT&CK id. A live sub-technique is claimed
     // exactly when it is not in the gap list, which applies the same liveness.
     let gap_ids: BTreeMap<String, Option<String>> = rows
         .iter()
-        .map(|row| {
-            Ok((
-                row_str(row, "concept_id")?,
-                row.get("attack_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            ))
-        })
-        .collect::<Result<_, String>>()?;
+        .map(|row| Ok((field(row, "concept_id")?, opt_str(row, "attack_id"))))
+        .collect::<Result<_, DetectError>>()?;
     let sub_rows = read(
         graph,
         &format!(
@@ -281,9 +340,9 @@ async fn coverage_gaps(
     // parent concept id -> (claimed, total)
     let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for row in &sub_rows {
-        let entry = counts.entry(row_str(row, "parent")?).or_default();
+        let entry = counts.entry(field(row, "parent")?).or_default();
         entry.1 += 1;
-        if !gap_ids.contains_key(&row_str(row, "sub")?) {
+        if !gap_ids.contains_key(&field(row, "sub")?) {
             entry.0 += 1;
         }
     }
@@ -301,38 +360,40 @@ async fn coverage_gaps(
         &[],
     )
     .await?;
-    let (tactics, by_tactic) = group_by_tactic(&pairs, &gap_ids)?;
-    for row in &mut rows {
-        let concept_id = row_str(row, "concept_id")?;
-        if let Some((claimed, total)) = counts.get(&concept_id) {
-            row["sub_techniques"] = json!({ "claimed": claimed, "total": total });
-        }
-        row["tactics"] = json!(tactics.get(&concept_id).cloned().unwrap_or_default());
-    }
-    sort_gap_rows(&mut rows);
-    Ok(json!({ "undetected_techniques": rows, "by_tactic": by_tactic }))
+    let (mut tactics, by_tactic) =
+        group_by_tactic(&pairs, &gap_ids).map_err(DetectError::Malformed)?;
+    let mut undetected: Vec<UndetectedTechnique> = gap_ids
+        .into_iter()
+        .map(|(concept_id, attack_id)| UndetectedTechnique {
+            sub_techniques: counts
+                .get(&concept_id)
+                .map(|&(claimed, total)| SubTechniqueCount { claimed, total }),
+            tactics: tactics.remove(&concept_id).unwrap_or_default(),
+            concept_id,
+            attack_id,
+        })
+        .collect();
+    sort_gap_rows(&mut undetected);
+    Ok(CoverageGaps {
+        undetected_techniques: undetected,
+        by_tactic,
+    })
 }
 
 /// Orders gap rows by ATT&CK id, then the rows without one by concept id.
-fn sort_gap_rows(rows: &mut [Value]) {
-    let key = |r: &Value| {
-        let aid = r
-            .get("attack_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let cid = r
-            .get("concept_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        (aid.is_none(), aid, cid)
-    };
-    rows.sort_by_key(key);
+fn sort_gap_rows(rows: &mut [UndetectedTechnique]) {
+    rows.sort_by(|a, b| {
+        (a.attack_id.is_none(), &a.attack_id, &a.concept_id).cmp(&(
+            b.attack_id.is_none(),
+            &b.attack_id,
+            &b.concept_id,
+        ))
+    });
 }
 
 /// Each gap technique's sorted tactic ATT&CK ids, by concept id, and the
 /// `by_tactic` entries.
-type TacticGrouping = (BTreeMap<String, Vec<String>>, Vec<Value>);
+type TacticGrouping = (BTreeMap<String, Vec<String>>, Vec<TacticCoverage>);
 
 /// Groups live `technique-tactic` rows by tactic. `gaps` maps each gap technique's
 /// concept id to its ATT&CK id, if it has one. Returns each gap technique's sorted
@@ -345,8 +406,8 @@ fn group_by_tactic(
 ) -> Result<TacticGrouping, String> {
     struct Tactic {
         concept_id: String,
-        shortname: Value,
-        name: Value,
+        shortname: Option<String>,
+        name: Option<String>,
         live: BTreeSet<String>,
         gaps: BTreeSet<String>,
     }
@@ -364,8 +425,8 @@ fn group_by_tactic(
             .entry(tac_aid.to_string())
             .or_insert_with(|| Tactic {
                 concept_id: tac_cid,
-                shortname: row.get("shortname").cloned().unwrap_or(Value::Null),
-                name: row.get("name").cloned().unwrap_or(Value::Null),
+                shortname: opt_str(row, "shortname"),
+                name: opt_str(row, "name"),
                 live: BTreeSet::new(),
                 gaps: BTreeSet::new(),
             });
@@ -379,10 +440,14 @@ fn group_by_tactic(
     }
     let by_tactic = by_tactic
         .into_iter()
-        .map(|(attack_id, t)| {
-            json!({ "attack_id": attack_id, "concept_id": t.concept_id,
-                    "shortname": t.shortname, "name": t.name, "live": t.live.len(),
-                    "undetected": t.gaps.len(), "techniques": t.gaps })
+        .map(|(attack_id, t)| TacticCoverage {
+            attack_id,
+            concept_id: t.concept_id,
+            shortname: t.shortname,
+            name: t.name,
+            live: t.live.len() as u64,
+            undetected: t.gaps.len() as u64,
+            techniques: t.gaps.into_iter().collect(),
         })
         .collect();
     let tactics = tactics
@@ -409,38 +474,42 @@ fn row_str(row: &Value, field: &str) -> Result<String, String> {
         .ok_or_else(|| format!("a graph row has no string `{field}`: {row}"))
 }
 
+/// `row`'s string `field`, or a malformed-row error naming it.
+fn field(row: &Value, name: &str) -> Result<String, DetectError> {
+    row_str(row, name).map_err(DetectError::Malformed)
+}
+
+/// `row`'s string `field`, or `None` when it is absent or not a string.
+fn opt_str(row: &Value, name: &str) -> Option<String> {
+    row.get(name).and_then(Value::as_str).map(str::to_string)
+}
+
 /// Runs `query` with the string parameters `names` bound to `values`.
 async fn read(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     query: &str,
     names: &[&str],
     values: &[&str],
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, DetectError> {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let values: Vec<GraphValue> = values.iter().map(|v| GraphValue::from(*v)).collect();
-    graph
-        .read(query, &names, &values)
-        .await
-        .map_err(|e| e.to_string())
+    Ok(graph.read(query, &names, &values).await?)
 }
 
 /// Runs `query` once over every row of `rows`, binding the string parameters
 /// `names` to each row's values.
 async fn read_rows(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     query: &str,
     names: &[&str],
     rows: &[Vec<&str>],
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, DetectError> {
     let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
     let rows: Vec<Vec<GraphValue>> = rows
         .iter()
         .map(|row| row.iter().map(|v| GraphValue::from(*v)).collect())
         .collect();
-    graph
-        .read_rows(query, &names, &rows)
-        .await
-        .map_err(|e| e.to_string())
+    Ok(graph.read_rows(query, &names, &rows).await?)
 }
 
 /// One claim the report covers: its detecting logic and its technique.
@@ -499,10 +568,10 @@ fn readings_for<'a>(
 /// cannot assess: the blind platforms with what each lacks, and the unassessed
 /// platforms. Errors on a graph it cannot judge: one with no sensor file, or with
 /// no current ATT&CK detection data.
-async fn blinded(
-    graph: &Arc<dyn GraphReader>,
+pub async fn blinded(
+    graph: &dyn GraphReader,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Value, String> {
+) -> Result<Blinded, DetectError> {
     require_judgeable(graph).await?;
     let claims = claim_statuses(graph, now).await?;
     let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
@@ -528,10 +597,9 @@ async fn blinded(
                 continue;
             }
             if status.contains("blind") {
-                blind_platforms.extend(blind_analytics(
-                    platform,
-                    readings_for(&readings, &key.technique_concept_id, platform)?,
-                )?);
+                let gathered = readings_for(&readings, &key.technique_concept_id, platform)
+                    .map_err(DetectError::Internal)?;
+                blind_platforms.extend(blind_analytics(platform, gathered)?);
             } else {
                 unassessed.push(platform.clone());
             }
@@ -539,30 +607,29 @@ async fn blinded(
         if blind_platforms.is_empty() && unassessed.is_empty() {
             continue;
         }
-        let mut row = json!({
-            "concept_id": key.concept_id,
-            "technique": statuses.technique,
-            "technique_concept_id": key.technique_concept_id,
-            "blind_platforms": blind_platforms,
-            "unassessed_platforms": unassessed,
+        detections.push(BlindedDetection {
+            concept_id: key.concept_id.clone(),
+            technique: statuses.technique.clone(),
+            technique_concept_id: key.technique_concept_id.clone(),
+            blind_platforms,
+            unassessed_platforms: unassessed,
+            // Only a retired technique's row names its retired id and replacement.
+            retired: statuses.retired.as_ref().map(|retired| RetiredTechnique {
+                retired_technique: retired.clone(),
+                replaced_by: replacements.get(&key.technique_concept_id).cloned(),
+            }),
         });
-        // Only a retired technique's row names its retired id and replacement.
-        if let Some(retired) = &statuses.retired {
-            row["retired_technique"] = json!(retired);
-            row["replaced_by"] = json!(replacements.get(&key.technique_concept_id));
-        }
-        detections.push(row);
     }
 
-    Ok(json!({
-        "blinded_detections": detections,
-        "stale_sensor_components": stale_sensor_components(graph).await?,
-    }))
+    Ok(Blinded {
+        blinded_detections: detections,
+        stale_sensor_components: stale_sensor_components(graph).await?,
+    })
 }
 
 /// Errs on a graph the blindness checks cannot judge: one with no live sensor-file
 /// environment, or with no current ATT&CK detection strategies.
-async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
+async fn require_judgeable(graph: &dyn GraphReader) -> Result<(), DetectError> {
     let env = read(
         graph,
         &format!(
@@ -574,10 +641,12 @@ async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
     )
     .await?;
     if env.is_empty() {
-        return Err(
-            "no sensor file synced: sync one with `gecko sync-sensors` before checking blindness"
+        return Err(DetectError::NotJudgeable {
+            resource: "sensor-file".into(),
+            message: "no sensor file synced: sync one with `gecko sync-sensors` before \
+                      checking blindness"
                 .into(),
-        );
+        });
     }
     let strategies = read(
         graph,
@@ -588,12 +657,13 @@ async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
     )
     .await?;
     if strategies.is_empty() {
-        return Err(
-            "no current ATT&CK detection data: the graph holds no detection strategies \
-             (ATT&CK v18 or later); sync or re-sync the ATT&CK bundle into this database, \
-             which an upgraded database needs before its first check"
+        return Err(DetectError::NotJudgeable {
+            resource: "attack-detection-strategies".into(),
+            message: "no current ATT&CK detection data: the graph holds no detection strategies \
+                      (ATT&CK v18 or later); sync or re-sync the ATT&CK bundle into this database, \
+                      which an upgraded database needs before its first check"
                 .into(),
-        );
+        });
     }
     Ok(())
 }
@@ -601,9 +671,9 @@ async fn require_judgeable(graph: &Arc<dyn GraphReader>) -> Result<(), String> {
 /// The `claim-platforms($now)` statuses of every claim holding now, grouped by claim
 /// and by declared platform.
 async fn claim_statuses(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<BTreeMap<ClaimKey, ClaimStatuses>, String> {
+) -> Result<BTreeMap<ClaimKey, ClaimStatuses>, DetectError> {
     let rows = graph
         .read(
             "given $now: datetime; \
@@ -614,13 +684,12 @@ async fn claim_statuses(
             &["now".into()],
             &[GraphValue::Datetime(now)],
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     let mut claims: BTreeMap<ClaimKey, ClaimStatuses> = BTreeMap::new();
     for row in &rows {
         let key = ClaimKey {
-            concept_id: row_str(row, "concept_id")?,
-            technique_concept_id: row_str(row, "technique_concept_id")?,
+            concept_id: field(row, "concept_id")?,
+            technique_concept_id: field(row, "technique_concept_id")?,
         };
         let entry = claims.entry(key).or_default();
         if let Some(t) = row.get("technique").and_then(Value::as_str) {
@@ -631,9 +700,9 @@ async fn claim_statuses(
         }
         entry
             .platforms
-            .entry(row_str(row, "platform")?)
+            .entry(field(row, "platform")?)
             .or_default()
-            .insert(row_str(row, "status")?);
+            .insert(field(row, "status")?);
     }
     Ok(claims)
 }
@@ -654,8 +723,8 @@ struct GapRow {
 /// One live analytic of a technique on a platform `claim-platforms($now)` called blind.
 #[derive(Debug, Clone)]
 struct Reading {
-    /// The analytic's attack-id, or null when it has none.
-    analytic: Value,
+    /// The analytic's attack-id, if it has one.
+    analytic: Option<String>,
     /// The analytic's concept id.
     concept_id: String,
     /// Whether the analytic has a requirement on a live data component.
@@ -668,9 +737,9 @@ struct Reading {
 /// gaps on the pair's platform, in three reads. Every requested pair is in the map,
 /// with no readings when its analytics were not found.
 async fn analytic_readings(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
-) -> Result<BTreeMap<Pair, Vec<Reading>>, String> {
+) -> Result<BTreeMap<Pair, Vec<Reading>>, DetectError> {
     let pair_rows: Vec<Vec<&str>> = pairs
         .iter()
         .map(|(technique, platform)| vec![technique.as_str(), platform.as_str()])
@@ -692,7 +761,8 @@ async fn analytic_readings(
         &pair_rows,
     )
     .await?;
-    let mut readings = readings_from_analytics(pairs, &analytics)?;
+    let mut readings =
+        readings_from_analytics(pairs, &analytics).map_err(DetectError::Malformed)?;
 
     let analytic_ids: BTreeSet<String> = readings
         .values()
@@ -714,7 +784,7 @@ async fn analytic_readings(
         &id_rows,
     )
     .await?;
-    mark_requirements(&mut readings, &requirements)?;
+    mark_requirements(&mut readings, &requirements).map_err(DetectError::Malformed)?;
 
     let gapped: BTreeSet<(String, String)> = readings
         .iter()
@@ -742,7 +812,7 @@ async fn analytic_readings(
         &gapped_rows,
     )
     .await?;
-    attach_gaps(&mut readings, &gaps)?;
+    attach_gaps(&mut readings, &gaps).map_err(DetectError::Malformed)?;
     Ok(readings)
 }
 
@@ -754,7 +824,7 @@ fn readings_from_analytics(
     pairs: &BTreeSet<Pair>,
     rows: &[Value],
 ) -> Result<BTreeMap<Pair, Vec<Reading>>, String> {
-    let mut by_pair: BTreeMap<Pair, BTreeMap<String, (Value, String)>> = pairs
+    let mut by_pair: BTreeMap<Pair, BTreeMap<String, (Option<String>, String)>> = pairs
         .iter()
         .map(|pair| (pair.clone(), BTreeMap::new()))
         .collect();
@@ -764,8 +834,8 @@ fn readings_from_analytics(
             .get_mut(&pair)
             .ok_or_else(|| format!("an analytic row matched no requested pair: {row}"))?;
         let concept_id = row_str(row, "analytic_concept_id")?;
-        let attack_id = row.get("analytic").cloned().unwrap_or(Value::Null);
-        let sort_key = attack_id.as_str().unwrap_or(&concept_id).to_string();
+        let attack_id = opt_str(row, "analytic");
+        let sort_key = attack_id.clone().unwrap_or_else(|| concept_id.clone());
         match analytics.get(&sort_key) {
             Some((_, kept)) if *kept <= concept_id => {}
             _ => {
@@ -849,7 +919,10 @@ fn attach_gaps(readings: &mut BTreeMap<Pair, Vec<Reading>>, rows: &[Value]) -> R
 
 /// The `blind_platforms` entries for `platform` from its analytics' `readings`:
 /// one per live analytic there that cannot run, sorted by analytic.
-fn blind_analytics(platform: &str, readings: &[Reading]) -> Result<Vec<Value>, String> {
+fn blind_analytics(
+    platform: &str,
+    readings: &[Reading],
+) -> Result<Vec<BlindAnalytic>, DetectError> {
     let analytics = readings
         .iter()
         .map(|r| {
@@ -859,8 +932,9 @@ fn blind_analytics(platform: &str, readings: &[Reading]) -> Result<Vec<Value>, S
                 missing: missing_log_sources(r)?,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    blind_platform_entries(platform, analytics)
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(DetectError::Malformed)?;
+    blind_platform_entries(platform, analytics).map_err(DetectError::GraphChanged)
 }
 
 /// The error for a platform `claim-platforms($now)` called blind whose analytics no
@@ -876,22 +950,23 @@ fn graph_changed(platform: &str) -> String {
 /// platform it called blind.
 #[derive(Debug, Clone)]
 struct AnalyticReading {
-    /// The analytic's attack-id, or null when it has none.
-    analytic: Value,
+    /// The analytic's attack-id, if it has one.
+    analytic: Option<String>,
     /// Whether the analytic has a requirement on a live data component.
     has_requirements: bool,
     /// Its uncovered requirements, grouped by log source.
-    missing: Vec<Value>,
+    missing: Vec<MissingLogSource>,
 }
 
 /// The `blind_platforms` entries for `platform`, which `claim-platforms($now)` called
-/// blind and not covered, so every live analytic there cannot run. Each read is its
-/// own snapshot: finding no analytic, or one that can run, means a sync landed
-/// between them, and is an error rather than a dropped platform.
+/// blind and not covered, so every live analytic there cannot run. A reader that
+/// gives each read its own snapshot (the sandbox's per-read store) can see a sync
+/// land between them: finding no analytic, or one that can run, is then an error
+/// rather than a dropped platform.
 fn blind_platform_entries(
     platform: &str,
     readings: Vec<AnalyticReading>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<BlindAnalytic>, String> {
     let changed = || graph_changed(platform);
     if readings.is_empty() {
         return Err(changed());
@@ -901,12 +976,12 @@ fn blind_platform_entries(
         if r.has_requirements && r.missing.is_empty() {
             return Err(changed());
         }
-        out.push(json!({
-            "platform": platform,
-            "analytic": r.analytic,
-            "no_log_sources": !r.has_requirements,
-            "missing": r.missing,
-        }));
+        out.push(BlindAnalytic {
+            platform: platform.to_string(),
+            analytic: r.analytic,
+            no_log_sources: !r.has_requirements,
+            missing: r.missing,
+        });
     }
     Ok(out)
 }
@@ -914,10 +989,10 @@ fn blind_platform_entries(
 /// The greedy list of log sources to add, per declared platform, that lets the most
 /// claims holding now run their analytics, and the blind or unassessed claims no log
 /// source can fix. Errors on a graph `blinded` cannot judge.
-async fn recommend_sources(
-    graph: &Arc<dyn GraphReader>,
+pub async fn recommend_sources(
+    graph: &dyn GraphReader,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<Value, String> {
+) -> Result<SourceRecommendation, DetectError> {
     require_judgeable(graph).await?;
     let claims = claim_statuses(graph, now).await?;
     let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
@@ -928,16 +1003,15 @@ async fn recommend_sources(
     let mut pairs = Vec::new();
     let mut unfixable = Vec::new();
     for (key, statuses) in &claims {
-        let claim_ref = json!({
-            "concept_id": key.concept_id,
-            "technique": statuses.technique,
-            "technique_concept_id": key.technique_concept_id,
-        });
-        let unfixable_entry = |platform: &str, reason: &str| {
-            let mut entry = claim_ref.clone();
-            entry["platform"] = json!(platform);
-            entry["reason"] = json!(reason);
-            entry
+        let claim_ref = ClaimRef {
+            concept_id: key.concept_id.clone(),
+            technique: statuses.technique.clone(),
+            technique_concept_id: key.technique_concept_id.clone(),
+        };
+        let unfixable_entry = |platform: &str, reason| UnfixableClaim {
+            claim: claim_ref.clone(),
+            platform: platform.to_string(),
+            reason,
         };
         let claim = claim_refs.len();
         for (platform, status) in &statuses.platforms {
@@ -945,16 +1019,15 @@ async fn recommend_sources(
                 continue;
             }
             if !status.contains("blind") {
-                unfixable.push(unfixable_entry(platform, "no-analytic"));
+                unfixable.push(unfixable_entry(platform, UnfixableReason::NoAnalytic));
                 continue;
             }
-            let analytics = blind_gap_sets(
-                platform,
-                readings_for(&readings, &key.technique_concept_id, platform)?,
-                &mut sources,
-            )?;
+            let gathered = readings_for(&readings, &key.technique_concept_id, platform)
+                .map_err(DetectError::Internal)?;
+            let analytics = blind_gap_sets(platform, gathered, &mut sources)
+                .map_err(DetectError::GraphChanged)?;
             if analytics.is_empty() {
-                unfixable.push(unfixable_entry(platform, "no-requirements"));
+                unfixable.push(unfixable_entry(platform, UnfixableReason::NoRequirements));
             } else {
                 pairs.push(recommend::BlindPair {
                     claim,
@@ -967,27 +1040,36 @@ async fn recommend_sources(
     }
 
     let mut steps = Vec::new();
-    for step in recommend::plan(&pairs)? {
+    for step in recommend::plan(&pairs).map_err(DetectError::Internal)? {
         let mut add = Vec::new();
         for k in &step.add {
             let (name, channels) = sources
                 .get(&(step.platform.clone(), k.clone()))
-                .ok_or_else(|| format!("log source '{k}' on '{}' was never read", step.platform))?;
-            add.push(json!({ "log_source": name, "key": k, "channels": channels }));
+                .ok_or_else(|| {
+                    DetectError::Internal(format!(
+                        "log source '{k}' on '{}' was never read",
+                        step.platform
+                    ))
+                })?;
+            add.push(LogSourceToAdd {
+                log_source: name.clone(),
+                key: k.clone(),
+                channels: channels.iter().cloned().collect(),
+            });
         }
-        let unblinds: Vec<&Value> = step
+        let unblinds = step
             .unblinds
             .iter()
-            .map(|&i| &claim_refs[pairs[i].claim])
+            .map(|&i| claim_refs[pairs[i].claim].clone())
             .collect();
-        steps.push(json!({
-            "platform": step.platform,
-            "add": add,
-            "unblinds": unblinds,
-            "cumulative_unblinded": step.cumulative_unblinded,
-        }));
+        steps.push(SourceStep {
+            platform: step.platform,
+            add,
+            unblinds,
+            cumulative_unblinded: step.cumulative_unblinded as u64,
+        });
     }
-    Ok(json!({ "steps": steps, "unfixable": unfixable }))
+    Ok(SourceRecommendation { steps, unfixable })
 }
 
 /// The missing log-source keys on `platform` of each analytic in `readings` that has
@@ -1054,7 +1136,7 @@ fn gap_sets(platform: &str, readings: Vec<GapReading>) -> Result<Vec<BTreeSet<St
 /// The gaps of the analytic `reading`, grouped by log-source key: each key's
 /// smallest trimmed spelling and the sorted names of the data components it would
 /// serve, sorted by spelling.
-fn missing_log_sources(reading: &Reading) -> Result<Vec<Value>, String> {
+fn missing_log_sources(reading: &Reading) -> Result<Vec<MissingLogSource>, String> {
     let mut groups: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
     for gap in &reading.gaps {
         let component = gap.component.as_deref().ok_or_else(|| {
@@ -1079,15 +1161,18 @@ fn missing_log_sources(reading: &Reading) -> Result<Vec<Value>, String> {
     missing.sort();
     Ok(missing
         .into_iter()
-        .map(|(display, _, components)| {
-            json!({ "log_source": display, "data_components": components })
+        .map(|(display, _, components)| MissingLogSource {
+            log_source: display.to_string(),
+            data_components: components.into_iter().map(str::to_string).collect(),
         })
         .collect())
 }
 
 /// Each live sensor's fallback component that matches no live data component,
 /// sorted by sensor and component.
-async fn stale_sensor_components(graph: &Arc<dyn GraphReader>) -> Result<Vec<Value>, String> {
+async fn stale_sensor_components(
+    graph: &dyn GraphReader,
+) -> Result<Vec<StaleComponent>, DetectError> {
     let declared = read(
         graph,
         &format!(
@@ -1113,38 +1198,28 @@ async fn stale_sensor_components(graph: &Arc<dyn GraphReader>) -> Result<Vec<Val
     )
     .await?
     .iter()
-    .map(|row| row_str(row, "key"))
+    .map(|row| field(row, "key"))
     .collect::<Result<_, _>>()?;
 
     let mut stale = BTreeSet::new();
     for row in &declared {
-        let component = row_str(row, "component")?;
+        let component = field(row, "component")?;
         if !keys.contains(&component.to_lowercase()) {
-            stale.insert((row_str(row, "sensor")?, component));
+            stale.insert((field(row, "sensor")?, component));
         }
     }
     Ok(stale
         .into_iter()
-        .map(|(sensor, component)| json!({ "sensor": sensor, "component": component }))
+        .map(|(sensor, component)| StaleComponent { sensor, component })
         .collect())
 }
 
-/// The longest `precision` window: 100 Julian years (`100 * 365.25 * 86_400` seconds).
-const MAX_WINDOW_SECONDS: u64 = 3_155_760_000;
-
-/// Reads `precision`'s `window` as a whole number of seconds in
-/// `1..=MAX_WINDOW_SECONDS`; anything else is refused with the value as written.
-fn window_seconds(args: &Value) -> Result<u64, String> {
-    let v = args.get("window").unwrap_or(&Value::Null);
-    whole_number(v)
-        .filter(|w| (1..=MAX_WINDOW_SECONDS).contains(w))
-        .ok_or_else(|| {
-            format!(
-                "precision 'window' must be an integer number of seconds from 1 to \
-                 {MAX_WINDOW_SECONDS} (100 years), got {}",
-                shown(v)
-            )
-        })
+/// `precision`'s `window`: a whole number of seconds in `1..=MAX_WINDOW_SECONDS`,
+/// written as an integer or a whole float; anything else is refused with the value
+/// as written.
+fn window_arg(args: &Value) -> Result<PrecisionWindow, String> {
+    PrecisionWindow::from_json(args.get("window").unwrap_or(&Value::Null))
+        .map_err(|e| e.to_string())
 }
 
 /// The start of a trailing `window` ending at `occurred_at`, refused rather than
@@ -1152,15 +1227,18 @@ fn window_seconds(args: &Value) -> Result<u64, String> {
 fn window_cutoff(
     occurred_at: chrono::DateTime<chrono::Utc>,
     window: u64,
-) -> Result<chrono::DateTime<chrono::Utc>, String> {
+) -> Result<chrono::DateTime<chrono::Utc>, DetectError> {
     i64::try_from(window)
         .ok()
         .and_then(chrono::Duration::try_seconds)
         .and_then(|d| occurred_at.checked_sub_signed(d))
         .ok_or_else(|| {
-            format!(
-                "precision 'window' of {window} seconds reaches before the earliest \
-                 representable time"
+            DetectError::invalid(
+                "window",
+                format!(
+                    "precision 'window' of {window} seconds reaches before the earliest \
+                     representable time"
+                ),
             )
         })
 }
@@ -1168,14 +1246,14 @@ fn window_cutoff(
 /// True-positive precision of a detection over a trailing time window, computed
 /// host-side from the dispositions recorded against it that hold at the run's
 /// `occurred_at` and whose holding interval started inside the window.
-async fn precision(
-    graph: &Arc<dyn GraphReader>,
-    ctx: &RunContext,
-    args: &Value,
-) -> Result<Value, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let window = window_seconds(args)?;
-    let cutoff = window_cutoff(ctx.occurred_at, window)?;
+pub async fn precision(
+    graph: &dyn GraphReader,
+    now: chrono::DateTime<chrono::Utc>,
+    req: PrecisionRequest,
+) -> Result<Precision, DetectError> {
+    let PrecisionRequest { logic_id, window } = req;
+    let window = window.seconds();
+    let cutoff = window_cutoff(now, window)?;
 
     let rows = graph
         .read(
@@ -1191,11 +1269,10 @@ async fn precision(
             &[
                 GraphValue::from(logic_id.as_str()),
                 GraphValue::Datetime(cutoff),
-                GraphValue::Datetime(ctx.occurred_at),
+                GraphValue::Datetime(now),
             ],
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     let mut true_positives = 0u64;
     let mut false_positives = 0u64;
@@ -1208,13 +1285,13 @@ async fn precision(
         }
     }
 
-    Ok(json!({
-        "logic_id": logic_id,
-        "window_seconds": window,
-        "true_positives": true_positives,
-        "false_positives": false_positives,
-        "precision": precision_ratio(true_positives, false_positives),
-    }))
+    Ok(Precision {
+        logic_id,
+        window_seconds: window,
+        true_positives,
+        false_positives,
+        precision: precision_ratio(true_positives, false_positives),
+    })
 }
 
 /// Precision = TP / (TP + FP); `None` when there are no positives to score.
@@ -1231,6 +1308,13 @@ fn req_str(args: &Value, field: &str) -> Result<String, String> {
         .map(String::from)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("missing required string argument '{field}'"))
+}
+
+/// The string id argument `field`, refused when missing, empty or blank.
+fn req_id(args: &Value, field: &str) -> Result<String, String> {
+    let id = req_str(args, field)?;
+    request::non_blank(field, &id).map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 fn req_f64(args: &Value, field: &str) -> Result<f64, String> {
@@ -1258,7 +1342,7 @@ fn mem_ids(args: &Value, field: &str) -> Result<Vec<MemId>, String> {
         .collect()
 }
 
-async fn ensure_concept(graph: &Arc<dyn GraphReader>, concept_id: &str) -> Result<(), String> {
+async fn ensure_concept(graph: &dyn GraphReader, concept_id: &str) -> Result<(), DetectError> {
     let rows = graph
         .read(
             "given $l: string; \
@@ -1267,23 +1351,27 @@ async fn ensure_concept(graph: &Arc<dyn GraphReader>, concept_id: &str) -> Resul
             &["l".into()],
             &[GraphValue::from(concept_id)],
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     if rows.is_empty() {
-        return Err(format!("no concept '{concept_id}' in the graph"));
+        return Err(DetectError::NotFound {
+            resource: "concept".into(),
+            id: concept_id.to_string(),
+            message: format!("no concept '{concept_id}' in the graph"),
+        });
     }
     Ok(())
 }
 
-/// Errors with "no detection logic '<id>'", "no detection logic … or technique …",
+/// Errors with "no detection logic '<id>'" (the technique exists), "no technique
+/// '<id>'" (the logic exists), "no detection logic … or technique …" (neither),
 /// "… is deprecated (or revoked) with no replacement" or "… is revoked; ATT&CK
 /// replaces it with …" unless the logic and a live technique with that attack-id
 /// both exist.
 async fn ensure_logic_and_technique(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     logic_id: &str,
     technique_id: &str,
-) -> Result<(), String> {
+) -> Result<(), DetectError> {
     let logic_exists = !read(
         graph,
         "given $l: string; \
@@ -1306,7 +1394,13 @@ async fn ensure_logic_and_technique(
     .is_empty();
     match (logic_exists, technique_exists) {
         (true, true) => return Ok(()),
-        (false, true) => return Err(format!("no detection logic '{logic_id}' in the graph")),
+        (false, true) => {
+            return Err(DetectError::NotFound {
+                resource: "detection-logic".into(),
+                id: logic_id.to_string(),
+                message: format!("no detection logic '{logic_id}' in the graph"),
+            });
+        }
         _ => {}
     }
 
@@ -1321,18 +1415,33 @@ async fn ensure_logic_and_technique(
     )
     .await?
     .iter()
-    .map(|row| row_str(row, "concept_id"))
+    .map(|row| field(row, "concept_id"))
     .collect::<Result<_, _>>()?;
     if retired.is_empty() {
-        return Err(format!(
-            "no detection logic '{logic_id}' or technique '{technique_id}' in the graph"
-        ));
+        return Err(if logic_exists {
+            DetectError::NotFound {
+                resource: "technique".into(),
+                id: technique_id.to_string(),
+                message: format!("no technique '{technique_id}' in the graph"),
+            }
+        } else {
+            DetectError::NotFound {
+                resource: "detection-logic".into(),
+                id: logic_id.to_string(),
+                message: format!(
+                    "no detection logic '{logic_id}' or technique '{technique_id}' in the graph"
+                ),
+            }
+        });
     }
     let replacements: BTreeSet<String> = live_replacements(graph, &retired, "attack-pattern")
         .await?
         .into_values()
         .collect();
-    Err(retired_technique_error(technique_id, &replacements))
+    Err(DetectError::RetiredTechnique {
+        technique_id: technique_id.to_string(),
+        message: retired_technique_error(technique_id, &replacements),
+    })
 }
 
 /// The refusal of a claim on the retired technique `technique_id`, naming each of
@@ -1370,10 +1479,10 @@ fn replacement_of(edges: &BTreeMap<String, String>, start: &str) -> Option<Strin
 /// `revoked-by` chain when that end is a live `kind` (a fixed schema label) and
 /// carries an attack-id.
 async fn live_replacements(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     starts: &BTreeSet<String>,
     kind: &str,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, String>, DetectError> {
     let mut edges = BTreeMap::new();
     for row in read(
         graph,
@@ -1384,7 +1493,7 @@ async fn live_replacements(
     )
     .await?
     {
-        edges.insert(row_str(&row, "revoked")?, row_str(&row, "replacement")?);
+        edges.insert(field(&row, "revoked")?, field(&row, "replacement")?);
     }
 
     let ends: BTreeMap<&String, String> = starts
@@ -1407,7 +1516,7 @@ async fn live_replacements(
     )
     .await?
     {
-        live_ends.insert(row_str(&row, "concept_id")?, row_str(&row, "attack_id")?);
+        live_ends.insert(field(&row, "concept_id")?, field(&row, "attack_id")?);
     }
 
     Ok(ends
@@ -1422,7 +1531,156 @@ async fn live_replacements(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    use super::testing::ScriptedReader;
     use super::*;
+
+    fn row(id: &str) -> Value {
+        json!({ "id": id })
+    }
+
+    async fn existence(replies: Vec<Vec<Value>>) -> DetectError {
+        let graph = ScriptedReader::new(replies);
+        ensure_logic_and_technique(&graph, "detections/d", "T1")
+            .await
+            .expect_err("refused")
+    }
+
+    fn not_found(err: DetectError) -> (String, String) {
+        match err {
+            DetectError::NotFound { resource, id, .. } => (resource, id),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_logic_is_not_found_on_detection_logic() {
+        let err = existence(vec![vec![], vec![row("T1")]]).await;
+        assert_eq!(
+            err.to_string(),
+            "no detection logic 'detections/d' in the graph"
+        );
+        assert_eq!(
+            not_found(err),
+            ("detection-logic".to_string(), "detections/d".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_technique_is_not_found_on_technique() {
+        let err = existence(vec![vec![row("detections/d")], vec![], vec![]]).await;
+        assert_eq!(err.to_string(), "no technique 'T1' in the graph");
+        assert_eq!(not_found(err), ("technique".to_string(), "T1".to_string()));
+    }
+
+    #[test]
+    fn claim_arguments_are_checked_in_their_documented_order() {
+        let err = claim_request(&json!({})).expect_err("nothing given");
+        assert!(err.contains("'logic_id'"), "{err}");
+        let err = claim_request(&json!({ "logic_id": "d" })).expect_err("no technique");
+        assert!(err.contains("'technique_id'"), "{err}");
+        let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1" }))
+            .expect_err("no method");
+        assert!(err.contains("'method'"), "{err}");
+        // A blank logic_id is named before any later argument.
+        let err = claim_request(&json!({ "logic_id": "   " })).expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
+        let err = precision_request(&json!({ "logic_id": "   ", "window": 0 })).expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
+        let err = disposition_request(&json!({ "logic_id": "  ", "verdict": "maybe" }))
+            .expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
+        // An out-of-range confidence is named before a malformed evidence list.
+        let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1",
+            "method": "human-assertion", "confidence": 1.5, "evidence": "ev1" }))
+        .expect_err("two faults");
+        assert!(err.starts_with("confidence"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_logic_and_technique_is_not_found_on_detection_logic() {
+        let err = existence(vec![vec![], vec![], vec![]]).await;
+        assert_eq!(
+            err.to_string(),
+            "no detection logic 'detections/d' or technique 'T1' in the graph"
+        );
+        assert_eq!(not_found(err).0, "detection-logic");
+    }
+
+    #[tokio::test]
+    async fn a_retired_technique_is_retired_technique() {
+        let err = existence(vec![
+            vec![row("detections/d")],
+            vec![],
+            vec![json!({ "concept_id": "techniques/old" })],
+            vec![],
+            vec![],
+        ])
+        .await;
+        match err {
+            DetectError::RetiredTechnique {
+                technique_id,
+                message,
+            } => {
+                assert_eq!(technique_id, "T1");
+                assert_eq!(message, retired_technique_error("T1", &BTreeSet::new()));
+            }
+            other => panic!("expected RetiredTechnique, got {other:?}"),
+        }
+    }
+
+    fn not_judgeable(err: DetectError) -> String {
+        match err {
+            DetectError::NotJudgeable { resource, .. } => resource,
+            other => panic!("expected NotJudgeable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_sensor_file_is_not_judgeable_on_sensor_file() {
+        let graph = ScriptedReader::new(vec![vec![]]);
+        let err = require_judgeable(&graph).await.expect_err("refused");
+        assert!(
+            err.to_string().starts_with("no sensor file synced"),
+            "{err}"
+        );
+        assert_eq!(not_judgeable(err), "sensor-file");
+    }
+
+    #[tokio::test]
+    async fn no_strategies_is_not_judgeable_on_attack_detection_strategies() {
+        let graph = ScriptedReader::new(vec![vec![row("env")], vec![]]);
+        let err = require_judgeable(&graph).await.expect_err("refused");
+        assert_eq!(not_judgeable(err), "attack-detection-strategies");
+    }
+
+    #[test]
+    fn a_window_reaching_before_the_epoch_is_invalid_on_window() {
+        match window_cutoff(chrono::DateTime::<chrono::Utc>::MIN_UTC, 1) {
+            Err(DetectError::InvalidInput { field, .. }) => assert_eq!(field, "window"),
+            other => panic!("expected InvalidInput on window, got {other:?}"),
+        }
+    }
+
+    /// Each gap technique's tactics, and the tactic entries as JSON.
+    type JsonGrouping = (BTreeMap<String, Vec<String>>, Vec<Value>);
+
+    /// `group_by_tactic` with its tactic entries as JSON.
+    fn group(
+        pairs: &[Value],
+        gaps: &BTreeMap<String, Option<String>>,
+    ) -> Result<JsonGrouping, String> {
+        let (tactics, by_tactic) = group_by_tactic(pairs, gaps)?;
+        Ok((tactics, by_tactic.iter().map(|t| json!(t)).collect()))
+    }
+
+    /// `blind_analytics` as JSON, its failure as its message.
+    fn analytics_json(platform: &str, readings: &[Reading]) -> Result<Vec<Value>, String> {
+        blind_analytics(platform, readings)
+            .map(|entries| entries.iter().map(|e| json!(e)).collect())
+            .map_err(|e| e.to_string())
+    }
 
     fn ts(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(rfc3339)
@@ -1432,13 +1690,16 @@ mod tests {
 
     #[test]
     fn a_whole_float_window_is_read_as_an_integer() {
-        assert_eq!(window_seconds(&json!({ "window": 5.0 })), Ok(5));
         assert_eq!(
-            window_seconds(&json!({ "window": MAX_WINDOW_SECONDS })),
+            window_arg(&json!({ "window": 5.0 })).map(|w| w.seconds()),
+            Ok(5)
+        );
+        assert_eq!(
+            window_arg(&json!({ "window": MAX_WINDOW_SECONDS })).map(|w| w.seconds()),
             Ok(MAX_WINDOW_SECONDS)
         );
         assert_eq!(
-            window_seconds(&json!({ "window": 3155760000.0 })),
+            window_arg(&json!({ "window": 3155760000.0 })).map(|w| w.seconds()),
             Ok(MAX_WINDOW_SECONDS)
         );
     }
@@ -1459,7 +1720,7 @@ mod tests {
             json!({ "window": 1e20 }),
             json!({ "window": 100_000_000_000_000u64 }),
         ] {
-            let err = window_seconds(&args).expect_err(&args.to_string());
+            let err = window_arg(&args).expect_err(&args.to_string());
             assert!(
                 err.contains("3155760000") && err.contains("window"),
                 "{args}: {err}"
@@ -1469,15 +1730,15 @@ mod tests {
 
     #[test]
     fn a_refused_window_is_shown_without_echoing_a_large_value() {
-        let err = window_seconds(&json!({ "window": "x".repeat(10_000) })).unwrap_err();
+        let err = window_arg(&json!({ "window": "x".repeat(10_000) })).unwrap_err();
         assert!(err.len() < 300, "a {}-byte error", err.len());
     }
 
     #[test]
     fn window_cutoff_at_the_ceiling_is_100_julian_years_earlier() {
         assert_eq!(
-            window_cutoff(ts("2026-11-27T00:00:00Z"), MAX_WINDOW_SECONDS),
-            Ok(ts("1926-11-27T00:00:00Z"))
+            window_cutoff(ts("2026-11-27T00:00:00Z"), MAX_WINDOW_SECONDS).ok(),
+            Some(ts("1926-11-27T00:00:00Z"))
         );
     }
 
@@ -1489,7 +1750,9 @@ mod tests {
             (t, 100_000_000_000_000),
             (t, u64::MAX),
         ] {
-            let err = window_cutoff(at, window).expect_err(&window.to_string());
+            let err = window_cutoff(at, window)
+                .expect_err(&window.to_string())
+                .to_string();
             assert!(err.contains("precision 'window' of"), "{err}");
         }
     }
@@ -1507,17 +1770,20 @@ mod tests {
 
     #[test]
     fn gap_rows_sort_by_attack_id_then_concept_id() {
+        let gap = |concept_id: &str, attack_id: Option<&str>| UndetectedTechnique {
+            concept_id: concept_id.into(),
+            attack_id: attack_id.map(str::to_string),
+            sub_techniques: None,
+            tactics: vec![],
+        };
         let mut rows = vec![
-            json!({ "concept_id": "c/b", "attack_id": "T2" }),
-            json!({ "concept_id": "c/z", "attack_id": null }),
-            json!({ "concept_id": "c/a", "attack_id": "T1" }),
-            json!({ "concept_id": "c/y" }),
+            gap("c/b", Some("T2")),
+            gap("c/z", None),
+            gap("c/a", Some("T1")),
+            gap("c/y", None),
         ];
         sort_gap_rows(&mut rows);
-        let order: Vec<&str> = rows
-            .iter()
-            .map(|r| r["concept_id"].as_str().unwrap())
-            .collect();
+        let order: Vec<&str> = rows.iter().map(|r| r.concept_id.as_str()).collect();
         assert_eq!(order, ["c/a", "c/b", "c/y", "c/z"]);
     }
 
@@ -1528,7 +1794,7 @@ mod tests {
             tactic_pair("c/t1", "c/ta2", Some("TA2")),
             tactic_pair("c/t1", "c/ta1", Some("TA1")),
         ];
-        let (tactics, by_tactic) = group_by_tactic(&pairs, &gaps(&[("c/t1", Some("T1"))])).unwrap();
+        let (tactics, by_tactic) = group(&pairs, &gaps(&[("c/t1", Some("T1"))])).unwrap();
         assert_eq!(
             by_tactic,
             vec![
@@ -1548,8 +1814,7 @@ mod tests {
     #[test]
     fn group_by_tactic_counts_a_duplicate_pair_once() {
         let p = tactic_pair("c/t1", "c/ta1", Some("TA1"));
-        let (tactics, by_tactic) =
-            group_by_tactic(&[p.clone(), p], &gaps(&[("c/t1", Some("T1"))])).unwrap();
+        let (tactics, by_tactic) = group(&[p.clone(), p], &gaps(&[("c/t1", Some("T1"))])).unwrap();
         assert_eq!(by_tactic[0]["live"], 1);
         assert_eq!(by_tactic[0]["undetected"], 1);
         assert_eq!(by_tactic[0]["techniques"], json!(["T1"]));
@@ -1559,7 +1824,7 @@ mod tests {
     #[test]
     fn group_by_tactic_keeps_a_fully_covered_tactic() {
         let (_, by_tactic) =
-            group_by_tactic(&[tactic_pair("c/t1", "c/ta1", Some("TA1"))], &gaps(&[])).unwrap();
+            group(&[tactic_pair("c/t1", "c/ta1", Some("TA1"))], &gaps(&[])).unwrap();
         assert_eq!(by_tactic[0]["live"], 1);
         assert_eq!(by_tactic[0]["undetected"], 0);
         assert_eq!(by_tactic[0]["techniques"], json!([]));
@@ -1569,19 +1834,19 @@ mod tests {
     fn group_by_tactic_gives_a_titleless_tactic_a_null_name() {
         let mut p = tactic_pair("c/t1", "c/ta1", Some("TA1"));
         p.as_object_mut().unwrap().remove("name");
-        let (_, by_tactic) = group_by_tactic(&[p], &gaps(&[])).unwrap();
+        let (_, by_tactic) = group(&[p], &gaps(&[])).unwrap();
         assert_eq!(by_tactic[0]["name"], Value::Null);
     }
 
     #[test]
     fn group_by_tactic_refuses_a_tactic_without_an_attack_id() {
-        let err = group_by_tactic(&[tactic_pair("c/t1", "c/ta-x", None)], &gaps(&[])).unwrap_err();
+        let err = group(&[tactic_pair("c/t1", "c/ta-x", None)], &gaps(&[])).unwrap_err();
         assert!(err.contains("c/ta-x"), "{err}");
     }
 
     #[test]
     fn group_by_tactic_lists_an_id_less_gap_technique_by_concept_id() {
-        let (_, by_tactic) = group_by_tactic(
+        let (_, by_tactic) = group(
             &[tactic_pair("c/t-x", "c/ta1", Some("TA1"))],
             &gaps(&[("c/t-x", None)]),
         )
@@ -1659,9 +1924,12 @@ mod tests {
 
     fn reading(has_requirements: bool, missing: Vec<Value>) -> AnalyticReading {
         AnalyticReading {
-            analytic: json!("AN0001"),
+            analytic: Some("AN0001".into()),
             has_requirements,
-            missing,
+            missing: missing
+                .into_iter()
+                .map(|m| serde_json::from_value(m).expect("a missing log source"))
+                .collect(),
         }
     }
 
@@ -1674,7 +1942,7 @@ mod tests {
         )
         .expect("blind analytics");
         assert_eq!(
-            entries,
+            entries.iter().map(|e| json!(e)).collect::<Vec<_>>(),
             vec![
                 json!({ "platform": "Windows", "analytic": "AN0001", "no_log_sources": false, "missing": [gap] }),
                 json!({ "platform": "Windows", "analytic": "AN0001", "no_log_sources": true, "missing": [] }),
@@ -1717,7 +1985,7 @@ mod tests {
         let windows = &readings[&pair("t1", "Windows")];
         assert!(windows.is_empty());
         assert_eq!(
-            blind_analytics("Windows", windows),
+            analytics_json("Windows", windows),
             Err(graph_changed("Windows"))
         );
         assert_eq!(
@@ -1737,7 +2005,7 @@ mod tests {
             analytic_row("t2", "Linux", "AN3", "a/w"),
         ];
         let readings = readings_from_analytics(&pairs, &rows).expect("readings");
-        let ids = |p: &Pair| -> Vec<(Value, String)> {
+        let ids = |p: &Pair| -> Vec<(Option<String>, String)> {
             readings[p]
                 .iter()
                 .map(|r| (r.analytic.clone(), r.concept_id.clone()))
@@ -1745,9 +2013,15 @@ mod tests {
         };
         assert_eq!(
             ids(&pair("t1", "Windows")),
-            [(json!("AN1"), "a/x".into()), (json!("AN2"), "a/z".into())]
+            [
+                (Some("AN1".into()), "a/x".into()),
+                (Some("AN2".into()), "a/z".into())
+            ]
         );
-        assert_eq!(ids(&pair("t2", "Linux")), [(json!("AN3"), "a/w".into())]);
+        assert_eq!(
+            ids(&pair("t2", "Linux")),
+            [(Some("AN3".into()), "a/w".into())]
+        );
     }
 
     #[test]
@@ -1800,7 +2074,7 @@ mod tests {
             Ok(vec![["k1", "k3"].iter().map(|k| k.to_string()).collect()])
         );
         assert_eq!(
-            blind_analytics("Windows", windows),
+            analytics_json("Windows", windows),
             Ok(vec![
                 json!({ "platform": "Windows", "analytic": "AN1", "no_log_sources": false,
                         "missing": [
@@ -1824,7 +2098,7 @@ mod tests {
         row.as_object_mut().expect("object").remove("component");
         attach_gaps(&mut readings, &[row]).expect("gaps");
         let windows = &readings[&pair("t1", "Windows")];
-        let err = blind_analytics("Windows", windows).expect_err("no component name");
+        let err = analytics_json("Windows", windows).expect_err("no component name");
         assert!(err.contains("has no name"), "{err}");
         assert!(err.contains("analytic 'a/x'"), "{err}");
         assert!(err.contains("log source '"), "{err}");

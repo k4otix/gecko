@@ -644,3 +644,192 @@ async fn a_bad_mode_is_refused_on_mode() {
     );
     assert_eq!(error["field"], "mode", "{error}");
 }
+
+/// A server on an unreachable address whose config enables `enabled`.
+fn server_enabling(policy: ToolPolicy, enabled: &[&str]) -> GeckoMcp {
+    let rt = GeckoRuntime::new(
+        GeckoConfig {
+            extensions: gecko_runtime::config::ExtSel {
+                enabled: enabled.iter().map(|e| e.to_string()).collect(),
+            },
+            ..GeckoConfig::default()
+        },
+        ConnectionOpts {
+            address: Some("127.0.0.1:1".into()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    );
+    GeckoMcp::new(rt.database("mcp_unit"), policy)
+}
+
+/// Every tool name any policy can list.
+fn every_tool() -> Vec<&'static str> {
+    let mut all = vec!["status", "run", "recall", "query", "sync"];
+    all.extend(gecko_mcp::READ_TOOLS);
+    all.extend(gecko_mcp::WRITE_TOOLS);
+    all.extend(gecko_mcp::CYBER_READ_TOOLS);
+    all.extend(gecko_mcp::CYBER_WRITE_TOOLS);
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listed_tools_are_exactly_the_offered_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for allow_query in [false, true] {
+        for allow_writes in [false, true] {
+            for roots in [Vec::new(), vec![root.clone()]] {
+                for enabled in [&[][..], &["cyber"][..]] {
+                    let policy = ToolPolicy::new(
+                        allow_query,
+                        allow_writes,
+                        roots.clone(),
+                        NonZeroUsize::new(4).unwrap(),
+                    )
+                    .unwrap();
+                    let expected = gecko_mcp::offered_tools(
+                        &policy,
+                        !enabled.is_empty() && cfg!(feature = "cyber"),
+                    );
+                    let client = connect(server_enabling(policy, enabled)).await;
+                    let case = format!("{allow_query}/{allow_writes}/{roots:?}/{enabled:?}");
+                    assert_eq!(names(&client).await, set(&expected), "{case}");
+                    let info = client.peer_info().expect("the server introduced itself");
+                    let instructions = info.instructions.as_deref().expect("instructions");
+                    for name in every_tool() {
+                        assert_eq!(
+                            instructions.contains(&format!("`{name}`")),
+                            expected.contains(&name),
+                            "{case}: `{name}` in {instructions}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cyber")]
+mod cyber {
+    use super::*;
+
+    fn cyber_writes() -> GeckoMcp {
+        server_enabling(writes_policy(), &["cyber"])
+    }
+
+    fn claim_args() -> Value {
+        json!({ "logic_id": "detections/d", "technique_id": "T1059.001", "confidence": 0.5 })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cyber_writes_refuse_human_assertion() {
+        let client = connect(cyber_writes()).await;
+        for (tool, mut arguments) in [
+            ("cyber_claim", claim_args()),
+            (
+                "cyber_disposition",
+                json!({ "logic_id": "detections/d", "verdict": "true-positive" }),
+            ),
+        ] {
+            arguments["method"] = json!("human-assertion");
+            let error = envelope(&call(&client, tool, arguments).await);
+            assert_eq!(error["code"], "INVALID_INPUT", "{tool}: {error}");
+            assert_eq!(error["field"], "method", "{tool}: {error}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_verdict_is_invalid_input_on_verdict() {
+        let client = connect(cyber_writes()).await;
+        let error = envelope(
+            &call(
+                &client,
+                "cyber_disposition",
+                json!({ "logic_id": "detections/d", "verdict": "maybe" }),
+            )
+            .await,
+        );
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "verdict", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overconfident_llm_claim_is_refused_before_connecting() {
+        let client = connect(cyber_writes()).await;
+        let mut arguments = claim_args();
+        arguments["confidence"] = json!(1.0);
+        let error = envelope(&call(&client, "cyber_claim", arguments).await);
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "confidence", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_window_is_invalid_input_on_window() {
+        let client = connect(cyber_writes()).await;
+        let error = envelope(
+            &call(
+                &client,
+                "cyber_precision",
+                json!({ "logic_id": "detections/d", "window": 0 }),
+            )
+            .await,
+        );
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "window", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_is_read_as_the_sandbox_reads_it() {
+        let client = connect(cyber_writes()).await;
+        for bad in [json!("60"), json!(-1), json!(5.5)] {
+            let error = envelope(
+                &call(
+                    &client,
+                    "cyber_precision",
+                    json!({ "logic_id": "detections/d", "window": bad }),
+                )
+                .await,
+            );
+            assert_eq!(error["code"], "INVALID_INPUT", "{bad}: {error}");
+            assert_eq!(error["field"], "window", "{bad}: {error}");
+        }
+        // A whole float is a window; the call then fails only on the lost server.
+        let error = envelope(
+            &call(
+                &client,
+                "cyber_precision",
+                json!({ "logic_id": "detections/d", "window": 3600.0 }),
+            )
+            .await,
+        );
+        assert_eq!(error["code"], "TYPEDB_UNREACHABLE", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_config_typo_still_lists_cyber_and_fails_the_call() {
+        let client = connect(server_enabling(policy(), &["cyber", "nope"])).await;
+        assert!(names(&client).await.contains("cyber_coverage_gaps"));
+        let error = envelope(&call(&client, "cyber_coverage_gaps", json!({})).await);
+        assert_eq!(error["code"], "CONFIG_ERROR", "{error}");
+        assert_eq!(error["field"], "extensions.enabled", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_verdict_and_window_schemas_name_their_bounds() {
+        let client = connect(cyber_writes()).await;
+        let listed = tools(&client).await;
+        let schema = |name: &str| {
+            let tool = listed.iter().find(|t| t.name == name).expect(name);
+            Value::Object((*tool.input_schema).clone())
+        };
+        assert_eq!(
+            schema("cyber_disposition")["properties"]["verdict"]["enum"],
+            json!(["true-positive", "false-positive", "benign-true"])
+        );
+        let window = &schema("cyber_precision")["properties"]["window"];
+        assert_eq!(window["minimum"], json!(1), "{window}");
+        assert_eq!(window["maximum"], json!(3_155_760_000u64), "{window}");
+    }
+}

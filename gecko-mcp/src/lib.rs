@@ -11,4 +11,6 @@ mod server;
 
 pub use config::{McpConfig, ToolPolicy, validate_database_name, validate_startup};
 pub use result::MAX_RESULT_BYTES;
-pub use server::{GeckoMcp, READ_TOOLS, WRITE_TOOLS};
+pub use server::{
+    CYBER_READ_TOOLS, CYBER_WRITE_TOOLS, GeckoMcp, READ_TOOLS, WRITE_TOOLS, offered_tools,
+};

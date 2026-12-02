@@ -194,6 +194,13 @@ Two reference bridges exist, wired in `build_host_bridge` (`gecko-runtime/src/op
 - **cyber** — `cyber_extension_callback` (`extensions/cyber-gecko/src/detect/mod.rs`)
   routes the detect imports to a `GraphReader` and a `BeliefEdgeWriter`.
 
+When a host also calls an extension's operations directly (as `gecko-runtime` and
+`gecko-mcp` call cyber's), keep one typed API under the bridge, as `cyber_gecko::detect`
+does: requests checked before any I/O (`ClaimRequest::new` …), serde reports, and a
+typed error (`DetectError`) the host maps to its own error codes. The bridge parses the
+playbook's JSON into those requests and turns the reports into JSON, so the sandbox and
+the host apply the same rules and the host never classifies an error by its words.
+
 The shape (copy it):
 
 ```rust
