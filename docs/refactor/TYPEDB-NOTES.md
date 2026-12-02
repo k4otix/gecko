@@ -137,3 +137,10 @@ owed-work ledger on 2026-11-24.
   belief, gains 5-15%. Variables must not repeat across the branches of an `or` when one
   branch binds them only inside a `not` (`[REP44]`). Observed on 3.15.0
   (`shipped_two_axis_reads_over_10k_beliefs`).
+- **Several aggregates read in one transaction through query-local functions.** One read
+  query can declare `with fun f() -> integer: match …; return count($x);` (or
+  `-> datetime: … return max($x);`) per aggregate, then `match let $one = 1;` and a single
+  `fetch { "a": f(), "b": g(), … };`. It returns exactly one document even on an empty
+  database: `count` gives `0` and `max` gives `null`. A `[ match …; reduce $c = count; ]`
+  fetch subquery is refused with `[FER20]` ("no fetch found"). Mem's index watermark
+  (`tql::index_watermark_read`) reads this way. Observed on 3.15.0, 2026-12-01.

@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefState, ConceptId, DateTime, Embedder, FilterMeta, MemId,
-    SemanticIndex, Visibility,
+    ActorId, BeliefDraft, BeliefState, ConceptId, DateTime, Embedder, EpistemicError, FilterMeta,
+    MemId, SemanticIndex, Visibility,
 };
 use serde_json::Value;
 use tracing::warn;
 
-use super::{MemWriter, Result, dt_field, str_field};
+use super::{MemWriter, Result, dt_field, parse_dt, str_field};
 use crate::tql;
 
 /// What a startup reconciliation changed in the index.
@@ -57,6 +57,26 @@ impl IndexDrift {
     }
 }
 
+/// A fingerprint of a database's belief tier, the rows its semantic index is built
+/// from. It changes whenever the indexed set may have changed: the counts only
+/// grow, and the latest stamps tell a recreated database apart from the one it
+/// replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexWatermark {
+    /// `belief-validity` rows.
+    pub validity_rows: u64,
+    /// `belief-validity` rows whose `recorded-to` is set.
+    pub closed_validity_rows: u64,
+    /// Episodes other than retrieval-events.
+    pub episodes: u64,
+    /// The latest `recorded-from` of any `belief-validity` row.
+    pub last_recorded_from: Option<DateTime>,
+    /// The latest `recorded-to` of any `belief-validity` row.
+    pub last_recorded_to: Option<DateTime>,
+    /// The latest `ingest-time` of an episode other than a retrieval-event.
+    pub last_episode_ingest: Option<DateTime>,
+}
+
 /// Whether a run's writer changed its semantic index after a commit: set by every
 /// post-commit index update the writer starts, whatever its outcome, and never by a
 /// reconciliation. A host reads it to learn whether a run's index changes needed
@@ -92,6 +112,28 @@ impl MemWriter {
                  the index hooks use the writer's clock"
             );
             self.clock.now()
+        })
+    }
+
+    /// Reads the database's [`IndexWatermark`] in one read transaction.
+    pub async fn index_watermark(&self) -> Result<IndexWatermark> {
+        let docs = self
+            .graph
+            .read(tql::index_watermark_read(), &[], &[])
+            .await?;
+        let [d] = docs.as_slice() else {
+            return Err(EpistemicError::Storage(format!(
+                "the index watermark read returned {} documents, not one",
+                docs.len()
+            )));
+        };
+        Ok(IndexWatermark {
+            validity_rows: count_field(d, "rows")?,
+            closed_validity_rows: count_field(d, "closed")?,
+            episodes: count_field(d, "episodes")?,
+            last_recorded_from: max_field(d, "last_from")?,
+            last_recorded_to: max_field(d, "last_to")?,
+            last_episode_ingest: max_field(d, "last_ingest")?,
         })
     }
 
@@ -526,5 +568,29 @@ async fn on_blocking_pool(
             warn!(error = %e, "semantic index: {what} task failed");
             1
         }
+    }
+}
+
+/// The count `key` of the watermark document; a missing or non-count value is a
+/// storage error, never zero.
+fn count_field(d: &Value, key: &str) -> Result<u64> {
+    d.get(key).and_then(Value::as_u64).ok_or_else(|| {
+        EpistemicError::Storage(format!("the index watermark lacks a count `{key}`: {d}"))
+    })
+}
+
+/// The latest datetime `key` of the watermark document: `null` when no row has
+/// one, and a storage error when it is missing or unreadable.
+fn max_field(d: &Value, key: &str) -> Result<Option<DateTime>> {
+    match d.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => parse_dt(s).map(Some).ok_or_else(|| {
+            EpistemicError::Storage(format!(
+                "the index watermark's `{key}` is not a datetime: {s}"
+            ))
+        }),
+        _ => Err(EpistemicError::Storage(format!(
+            "the index watermark lacks a datetime `{key}`: {d}"
+        ))),
     }
 }

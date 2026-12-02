@@ -29,7 +29,15 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn new() -> Self {
-        let name = format!("a3test_{}", Ulid::generate().to_string().to_lowercase());
+        Self::named(format!(
+            "a3test_{}",
+            Ulid::generate().to_string().to_lowercase()
+        ))
+        .await
+    }
+
+    /// A fixture on the database `name`, created with core and mem schema.
+    pub(crate) async fn named(name: String) -> Self {
         let mut router = TypeDbRouter::new(DbConfig {
             address: "localhost:1729".to_string(),
             database: name.clone(),
