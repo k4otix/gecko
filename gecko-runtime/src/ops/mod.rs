@@ -20,6 +20,7 @@ use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 
 pub mod lifecycle;
+pub mod memory;
 pub mod query;
 pub mod recall;
 pub(crate) mod resources;

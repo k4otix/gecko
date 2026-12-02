@@ -27,11 +27,17 @@ pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
-pub use gecko_extension_api::{ProvenanceSource, shown};
+pub use gecko_extension_api::{
+    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, shown,
+};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
+};
+pub use ops::memory::{
+    ContestOpts, ContestOutcome, DeriveOpts, DeriveOutcome, RememberOpts, RememberOutcome,
+    RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeOpts, SupersedeOutcome,
 };
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
@@ -546,6 +552,78 @@ pub(crate) mod tests {
                 source: crate::ProvenanceSource::Manual,
             })
             .await,
+        );
+        let session = db.mem_session();
+        let manual = || crate::ProvenanceSource::Manual;
+        assert_no_extension_error(
+            "remember",
+            session
+                .remember(crate::RememberOpts {
+                    text: "t".into(),
+                    event_time: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "derive",
+            session
+                .derive(crate::DeriveOpts {
+                    text: "t".into(),
+                    evidence: vec![],
+                    method: crate::DerivationMethod::LlmSynthesis,
+                    confidence: None,
+                    valid_from: None,
+                    valid_to: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "supersede",
+            session
+                .supersede(crate::SupersedeOpts {
+                    old: "o".into(),
+                    text: "t".into(),
+                    reason: None,
+                    confidence: None,
+                    valid_from: None,
+                    valid_to: None,
+                    mode: crate::SupersedeMode::WorldChange,
+                    entrenchment: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "contest",
+            session
+                .contest(crate::ContestOpts {
+                    claims: vec!["a".into(), "b".into()],
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "retract",
+            session
+                .retract(crate::RetractOpts {
+                    id: "a".into(),
+                    reason: None,
+                    max_entrenchment: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "rests_on",
+            session
+                .rests_on(crate::RestsOnOpts {
+                    resting: "a".into(),
+                    assumptions: vec!["b".into()],
+                    source: manual(),
+                })
+                .await,
         );
         assert_no_extension_error(
             "model_fetch",
