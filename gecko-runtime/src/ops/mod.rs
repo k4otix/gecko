@@ -155,9 +155,9 @@ pub(crate) async fn apply_all_schemas(
 ///   path; no drag).
 /// - **Enabled** ⇒ `database`'s own `HnswIndex` and the configured `Embedder`, both
 ///   shared by every run on `inner`, recording retrieval provenance per config. The
-///   index is reconciled with the graph before it serves a recall, and again
-///   whenever an update to it has failed (see
-///   [`OpenIndex::reconcile_if_drifted`](resources::OpenIndex::reconcile_if_drifted)).
+///   index is reconciled with the graph before it serves a recall, whenever the
+///   database's watermark has moved since, and whenever an update to it has failed
+///   (see [`OpenIndex::reconcile_if_stale`](resources::OpenIndex::reconcile_if_stale)).
 ///   The `SemanticIndex` trait is the swap seam: a future `typedb-native` backend
 ///   drops in here.
 pub(crate) async fn build_epistemic_writer(
@@ -200,7 +200,13 @@ pub(crate) async fn build_epistemic_writer(
     // Bring the accelerator in step with the graph (the source of truth) before
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
-    open.reconcile_if_drifted(|| async {
+    let watermark = || async {
+        writer
+            .index_watermark()
+            .await
+            .map_err(|e| inner.epistemic_error(e, Some("reading the index watermark")))
+    };
+    open.reconcile_if_stale(watermark, || async {
         let reconciled = writer
             .reconcile_index()
             .await
@@ -603,12 +609,46 @@ mod tests {
         );
     }
 
-    /// A graph holding one asserted belief, counting its reads; each read waits a
-    /// moment so concurrent runs overlap, and `fail` makes every read fail.
-    #[derive(Default)]
+    /// The watermark document of a database whose belief tier holds `rows` rows.
+    fn watermark_doc(rows: u64) -> serde_json::Value {
+        serde_json::json!({
+            "rows": rows, "closed": 0, "episodes": 0,
+            "last_from": null, "last_to": null, "last_ingest": null,
+        })
+    }
+
+    /// A graph holding one asserted belief, counting its enumeration reads and its
+    /// watermark reads apart; each read waits a moment so concurrent runs overlap.
+    /// `fail` makes every read fail, `fail_watermark` only the watermark read, and
+    /// `bump_on_enumerate` moves the watermark once during the next belief
+    /// enumeration, as a commit landing mid-reconcile would.
     struct OneBeliefGraph {
         reads: std::sync::atomic::AtomicUsize,
+        watermark_reads: std::sync::atomic::AtomicUsize,
         fail: std::sync::atomic::AtomicBool,
+        fail_watermark: std::sync::atomic::AtomicBool,
+        bump_on_enumerate: std::sync::atomic::AtomicBool,
+        watermark: std::sync::Mutex<serde_json::Value>,
+    }
+
+    impl Default for OneBeliefGraph {
+        fn default() -> Self {
+            OneBeliefGraph {
+                reads: Default::default(),
+                watermark_reads: Default::default(),
+                fail: Default::default(),
+                fail_watermark: Default::default(),
+                bump_on_enumerate: Default::default(),
+                watermark: std::sync::Mutex::new(watermark_doc(0)),
+            }
+        }
+    }
+
+    impl OneBeliefGraph {
+        /// Sets the watermark the graph reports to that of `rows` rows.
+        fn set_rows(&self, rows: u64) {
+            *self.watermark.lock().unwrap() = watermark_doc(rows);
+        }
     }
 
     #[async_trait::async_trait]
@@ -620,12 +660,24 @@ mod tests {
             _row: &[gecko_extension_api::GraphValue],
         ) -> Result<Vec<serde_json::Value>, gecko_extension_api::EpistemicError> {
             use std::sync::atomic::Ordering;
+            let down = || gecko_extension_api::EpistemicError::Storage("graph down".into());
+            // The watermark query names `isa belief-validity`, so it is told apart first.
+            if query.contains("wm-rows") {
+                self.watermark_reads.fetch_add(1, Ordering::SeqCst);
+                if self.fail.load(Ordering::SeqCst) || self.fail_watermark.load(Ordering::SeqCst) {
+                    return Err(down());
+                }
+                return Ok(vec![self.watermark.lock().unwrap().clone()]);
+            }
             self.reads.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             if self.fail.load(Ordering::SeqCst) {
-                return Err(gecko_extension_api::EpistemicError::Storage(
-                    "graph down".into(),
-                ));
+                return Err(down());
+            }
+            if query.contains("isa belief") && self.bump_on_enumerate.swap(false, Ordering::SeqCst)
+            {
+                let rows = self.watermark.lock().unwrap()["rows"].as_u64().unwrap();
+                self.set_rows(rows + 1);
             }
             Ok(if query.contains("isa belief") {
                 vec![serde_json::json!({
@@ -658,7 +710,7 @@ mod tests {
 
     /// The index is reconciled with the graph when it may be out of step:
     /// concurrent first runs share one reconciliation, later runs on the warm
-    /// handle read no graph, a failed reconciliation is retried by the next run,
+    /// handle read only the watermark, a failed reconciliation is retried by the next run,
     /// a run whose index update failed makes the next run reconcile, and a
     /// reopened handle reconciles again.
     #[tokio::test]
@@ -679,11 +731,13 @@ mod tests {
             .map(|(writer, _)| writer)
         };
 
-        // Two reads per reconciliation: beliefs, then episodes.
+        // Two enumeration reads per reconciliation: beliefs, then episodes. A
+        // failing graph fails at the watermark read, before enumerating.
         graph.fail.store(true, Ordering::SeqCst);
         assert!(writer().await.is_err(), "the graph read fails");
+        assert!(graph.watermark_reads.load(Ordering::SeqCst) >= 1);
         let failed_reads = graph.reads.load(Ordering::SeqCst);
-        assert!(failed_reads >= 1);
+        assert_eq!(failed_reads, 0, "nothing was enumerated");
         graph.fail.store(false, Ordering::SeqCst);
 
         let (a, b) = tokio::join!(writer(), writer());
@@ -701,11 +755,17 @@ mod tests {
             "embedded once"
         );
 
+        let watermarks = graph.watermark_reads.load(Ordering::SeqCst);
         writer().await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
             2,
-            "a warm run reads no graph"
+            "a warm run enumerates nothing"
+        );
+        assert_eq!(
+            graph.watermark_reads.load(Ordering::SeqCst) - watermarks,
+            1,
+            "a warm run reads only the watermark"
         );
 
         // What a writer does when a post-commit embed or index update fails.
@@ -759,6 +819,151 @@ mod tests {
         }
     }
 
+    /// A watermark read that always returns the same value.
+    async fn fixed_watermark() -> Result<mem_gecko::IndexWatermark, RuntimeError> {
+        Ok(mem_gecko::IndexWatermark {
+            validity_rows: 1,
+            closed_validity_rows: 0,
+            episodes: 0,
+            last_recorded_from: None,
+            last_recorded_to: None,
+            last_episode_ingest: None,
+        })
+    }
+
+    /// A runtime's writer builder over `graph` for the database `d`.
+    async fn build_over(
+        inner: &RuntimeInner,
+        graph: &Arc<OneBeliefGraph>,
+    ) -> Result<Arc<mem_gecko::MemWriter>, RuntimeError> {
+        build_epistemic_writer(
+            graph.clone(),
+            inner,
+            mem_gecko::BeliefEdgeRegistry::default(),
+            "d",
+        )
+        .await
+        .map(|(writer, _)| writer)
+    }
+
+    /// Another process's write moves the watermark: the next run reconciles once,
+    /// and the run after it, finding the watermark where it was cached, does not.
+    #[tokio::test]
+    async fn a_moved_watermark_reconciles_once_then_caches() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let graph = Arc::new(OneBeliefGraph::default());
+        build_over(&rt.inner, &graph).await.unwrap();
+        let warm = graph.reads.load(Ordering::SeqCst);
+
+        graph.set_rows(1);
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "reconciled");
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "cached");
+    }
+
+    /// A reconciliation that could not embed every item does not cache the
+    /// watermark it read: with the drift flag cleared, the next run still
+    /// reconciles, and only a clean reconciliation caches.
+    #[tokio::test]
+    async fn a_reconcile_with_failures_does_not_cache() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let inner = &rt.inner;
+        let late = Arc::new(LateEmbedder {
+            ready: std::sync::atomic::AtomicBool::new(false),
+        });
+        let embedder: Arc<dyn gecko_extension_api::Embedder> = late.clone();
+        let open = inner
+            .resources
+            .index(&inner.cfg, "d", &embedder)
+            .await
+            .unwrap();
+        let graph = Arc::new(OneBeliefGraph::default());
+        let reconcile = || async {
+            let index: Arc<dyn SemanticIndex> = open.index.clone();
+            let store: Arc<dyn GraphStore> = graph.clone();
+            let writer = mem_gecko::MemWriter::new(store, Some(embedder.clone()), Some(index))
+                .with_index_drift(Arc::clone(&open.drift));
+            open.reconcile_if_stale(fixed_watermark, || async {
+                writer.reconcile_index().await.map_err(storage_error)?;
+                Ok(())
+            })
+            .await
+        };
+        let reads = || graph.reads.load(Ordering::SeqCst);
+
+        reconcile().await.unwrap();
+        assert_eq!(reads(), 2);
+        assert!(open.drift.take(), "the failed embed raised drift");
+        reconcile().await.unwrap();
+        assert_eq!(reads(), 4, "the watermark was not cached");
+
+        late.ready.store(true, Ordering::SeqCst);
+        open.drift.take();
+        reconcile().await.unwrap();
+        assert_eq!(reads(), 6);
+        reconcile().await.unwrap();
+        assert_eq!(reads(), 6, "a clean reconciliation caches");
+    }
+
+    /// The watermark is read before reconciling, so a commit that lands while the
+    /// graph is enumerated is reconciled in by the next run, never cached as seen.
+    #[tokio::test]
+    async fn a_write_during_reconcile_is_caught_up_next_use() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let graph = Arc::new(OneBeliefGraph::default());
+        build_over(&rt.inner, &graph).await.unwrap();
+        let warm = graph.reads.load(Ordering::SeqCst);
+
+        graph.set_rows(1);
+        graph.bump_on_enumerate.store(true, Ordering::SeqCst);
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2);
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst) - warm,
+            4,
+            "the mid-reconcile commit is caught up"
+        );
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 4);
+    }
+
+    /// A failed watermark read fails the run and leaves the drift flag as it was,
+    /// so nothing is marked in step that was not reconciled.
+    #[tokio::test]
+    async fn a_watermark_read_error_fails_and_stays_due() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = indexed_runtime(dir.path());
+        let graph = Arc::new(OneBeliefGraph::default());
+        build_over(&rt.inner, &graph).await.unwrap();
+        let open = rt.inner.resources.cached_index("d").expect("cached");
+        let warm = graph.reads.load(Ordering::SeqCst);
+
+        graph.fail_watermark.store(true, Ordering::SeqCst);
+        assert!(build_over(&rt.inner, &graph).await.is_err());
+        assert!(!open.drift.is_raised(), "a lowered flag stays lowered");
+        open.drift.raise();
+        assert!(build_over(&rt.inner, &graph).await.is_err());
+        assert!(open.drift.is_raised(), "a raised flag stays raised");
+        assert_eq!(
+            graph.reads.load(Ordering::SeqCst),
+            warm,
+            "nothing enumerated"
+        );
+
+        graph.fail_watermark.store(false, Ordering::SeqCst);
+        build_over(&rt.inner, &graph).await.unwrap();
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "still due");
+    }
+
     /// A reconciliation that could not embed an item leaves the handle flagged,
     /// so the run after the model arrives indexes it.
     #[tokio::test]
@@ -782,7 +987,7 @@ mod tests {
             let writer =
                 mem_gecko::MemWriter::new(graph.clone(), Some(embedder.clone()), Some(index))
                     .with_index_drift(Arc::clone(&open.drift));
-            open.reconcile_if_drifted(|| async {
+            open.reconcile_if_stale(fixed_watermark, || async {
                 writer.reconcile_index().await.map_err(storage_error)?;
                 Ok(())
             })
