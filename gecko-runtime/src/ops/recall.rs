@@ -138,6 +138,7 @@ impl Database {
                 &self.inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
                 &self.name,
+                crate::ops::Reconcile::Before,
             )
             .await?;
             // A writer with an index handle ranks by similarity; without one, recall

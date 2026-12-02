@@ -340,6 +340,16 @@ impl GeckoRuntime {
         self.inner.resources.evict_index(database)
     }
 
+    /// How many reconciliations `database`'s open index handle has run, or `None`
+    /// when no handle is open. For tests that observe when the index reconciles.
+    #[doc(hidden)]
+    pub fn index_reconciles(&self, database: &str) -> Option<u64> {
+        self.inner
+            .resources
+            .cached_index(database)
+            .map(|open| open.reconcile_count())
+    }
+
     /// A handle onto the database `name`, reporting to this runtime's observer and
     /// acting as the configured `[identity] actor`.
     pub fn database(&self, name: impl Into<String>) -> Database {
