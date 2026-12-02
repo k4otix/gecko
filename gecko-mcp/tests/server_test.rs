@@ -315,6 +315,18 @@ async fn recall_refuses_a_malformed_as_of() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_huge_malformed_as_of_is_refused_without_echoing_it() {
+    let client = serve(policy()).await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    let result = call(&client, "recall", json!({ "as_of": huge })).await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "code");
+    assert_eq!(error["field"], "as_of");
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.len() < 1024, "{} bytes", message.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_recall_schema_carries_its_range() {
     let client = serve(policy()).await;
     let recall = tools(&client)

@@ -89,7 +89,8 @@ pub(crate) struct RecallInput {
     pub(crate) max_chunks: Option<NonZeroUsize>,
 }
 
-/// Parses the RFC 3339 time `field`, refusing a malformed one by name.
+/// Parses the RFC 3339 time `field`, refusing a malformed one by name without
+/// echoing a long value back.
 fn rfc3339(
     field: &str,
     value: Option<String>,
@@ -100,7 +101,10 @@ fn rfc3339(
                 .map(|t| t.with_timezone(&chrono::Utc))
                 .map_err(|e| RuntimeError::InvalidInput {
                     field: field.to_string(),
-                    message: format!("{field} must be an RFC 3339 time, got {raw:?}: {e}"),
+                    message: format!(
+                        "{field} must be an RFC 3339 time, got {}: {e}",
+                        gecko_runtime::shown(&Value::String(raw.clone()))
+                    ),
                 })
         })
         .transpose()

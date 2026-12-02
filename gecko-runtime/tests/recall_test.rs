@@ -128,9 +128,43 @@ async fn a_present_recall_finds_a_belief() {
 
     let outcome = db.recall(present("sky")).await.expect("recall");
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
-    assert!(!outcome.temporal);
     assert_eq!(outcome.ranking, RecallRanking::Similarity);
     assert_eq!(outcome.database, name);
+}
+
+/// Regression test: a present-state recall assembles no extension, so a bad
+/// `[extensions] enabled` does not break it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_present_recall_ignores_a_bad_extension_selection() {
+    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let name = unique("gecko_recall_badext");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime(idx.path(), Some("stub")).database(&name);
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    derive(&db, "the sky is blue").await;
+
+    let mut cfg = GeckoConfig {
+        semantic_index: SemanticIndexConfig {
+            enabled: true,
+            dir: Some(idx.path().display().to_string()),
+            embedder: "stub".to_string(),
+            ..SemanticIndexConfig::default()
+        },
+        ..GeckoConfig::default()
+    };
+    cfg.extensions.enabled = vec!["no-such".into()];
+    let bad = GeckoRuntime::new(
+        cfg,
+        ConnectionOpts {
+            address: Some(LIVE.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    )
+    .database(&name);
+    let outcome = bad.recall(present("sky")).await.expect("recall");
+    assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
 
 /// Without the semantic index a present-state recall returns recent, salient
@@ -166,7 +200,6 @@ async fn a_known_at_recall_is_temporal() {
         ..present("")
     };
     let then = db.recall(opts(before)).await.expect("recall");
-    assert!(then.temporal);
     assert_eq!(then.ranking, RecallRanking::Time);
     assert!(then.chunks.is_empty(), "{:?}", texts(&then));
     let now = db.recall(opts(chrono::Utc::now())).await.expect("recall");
@@ -198,7 +231,6 @@ async fn a_temporal_recall_opens_no_index() {
         })
         .await
         .expect("a temporal recall never builds the embedder");
-    assert!(outcome.temporal);
     assert_eq!(outcome.ranking, RecallRanking::Time);
     assert_eq!(texts(&outcome), vec!["the sea is wide".to_string()]);
     assert!(!idx.path().join(format!("{name}.hnsw")).exists());

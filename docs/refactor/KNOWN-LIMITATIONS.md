@@ -363,7 +363,10 @@ it sends no live MCP notifications. A present-state `recall` with `[semantic_ind
 enabled and an embedder that cannot be used (unknown, `candle` not compiled in, the model
 not fetched) fails with its typed error rather than falling back to results not matched
 to its text; a temporal `recall` (`as_of`/`known_at`) never opens the index and still
-works. If the client closes stdin while a `run` is in flight, the server
+works. With the index enabled, a present-state `recall` on a database that does not
+exist opens and locks `<db>.hnsw` before its first graph read fails, leaving a lock file
+and a cached handle (released by `GeckoRuntime::evict_index`); a host serving many
+databases by name should check the name first. If the client closes stdin while a `run` is in flight, the server
 waits up to five seconds for its reply and then shuts down without waiting for the run
 to finish: writes the run already committed stay in TypeDB, and the index catches up
 at the next reconcile. `sync` re-checks only the last component of the canonical

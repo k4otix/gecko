@@ -153,7 +153,8 @@ async fn a_recreated_database_with_equal_counts_differs() {
     fx.drop_db().await;
 
     let again = Fixture::named(fx.name.clone()).await;
-    let b = write(again.writer(None, None), "2026-03-01T00:00:00Z").await;
+    // The same run time both times: only the host's write stamp tells them apart.
+    let b = write(again.writer(None, None), "2026-01-01T00:00:00Z").await;
     assert_eq!(
         (a.validity_rows, a.closed_validity_rows, a.episodes),
         (b.validity_rows, b.closed_validity_rows, b.episodes),

@@ -713,7 +713,6 @@ mod tests {
             database: "d".into(),
             actor: "a".into(),
             run_id: "r".into(),
-            temporal: false,
             ranking: gecko_runtime::RecallRanking::Similarity,
             chunks: vec![chunk; 100],
         };
@@ -733,13 +732,12 @@ mod tests {
             database: "d".into(),
             actor: "a".into(),
             run_id: "r".into(),
-            temporal: true,
             ranking: gecko_runtime::RecallRanking::Time,
             chunks: Vec::new(),
         };
         let result = recall_result(&outcome);
         assert_eq!(result.is_error, Some(false));
-        assert_eq!(text(&result)["temporal"], json!(true));
+        assert_eq!(text(&result)["ranking"], json!("time"));
     }
 
     #[test]

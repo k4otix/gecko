@@ -73,10 +73,8 @@ pub struct RecallOutcome {
     /// when the recall recorded its retrieval: an index-seeded recall with
     /// recording on and at least one hit.
     pub run_id: String,
-    /// Whether `as_of` or `known_at` made this a temporal recall.
-    pub temporal: bool,
-    /// How the chunks were chosen: only [`RecallRanking::Similarity`] reads the
-    /// text.
+    /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
+    /// and only [`RecallRanking::Similarity`] reads the text.
     pub ranking: RecallRanking,
     /// The recalled memories, best first.
     pub chunks: Vec<RecallChunk>,
@@ -91,8 +89,11 @@ impl Database {
     /// outcome's `ranking` says which.
     ///
     /// With the index enabled, a present-state recall on a database that does not
-    /// exist opens and locks `<db>.hnsw` before its first graph read fails, as a
-    /// run does.
+    /// exist opens and locks `<db>.hnsw`, and keeps the handle, before its first
+    /// graph read fails; a run fails earlier, at its playbook fetch. A host serving
+    /// many databases releases such a handle with
+    /// [`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index); the lock
+    /// file stays on disk, as every lock file does.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
         let max_chunks = opts
             .max_chunks
@@ -127,10 +128,10 @@ impl Database {
         let store: Arc<dyn GraphStore> = Arc::new(RouterGraphStore::from_handle(handle));
         // A temporal recall never consults the index (invariant 8), so it never
         // builds the embedder or opens the index file.
-        let (reader, _run_index) = if temporal {
+        let (reader, _run_index, ranking) = if temporal {
             let reader: Arc<dyn EpistemicReader> =
                 Arc::new(mem_gecko::MemWriter::without_index(store));
-            (reader, None)
+            (reader, None, RecallRanking::Time)
         } else {
             let (writer, run_index) = build_epistemic_writer(
                 store,
@@ -139,17 +140,17 @@ impl Database {
                 &self.name,
             )
             .await?;
+            // A writer with an index handle ranks by similarity; without one, recall
+            // falls back to salience.
+            let ranking = if run_index.is_some() {
+                RecallRanking::Similarity
+            } else {
+                RecallRanking::Salience
+            };
             let reader: Arc<dyn EpistemicReader> = writer;
-            (reader, run_index)
+            (reader, run_index, ranking)
         };
 
-        let ranking = if temporal {
-            RecallRanking::Time
-        } else if self.inner.cfg.semantic_index.enabled {
-            RecallRanking::Similarity
-        } else {
-            RecallRanking::Salience
-        };
         let ctx = RunContext::new(ActorId::new(self.actor.as_str()), opts.source, Utc::now());
         let query = RecallQuery {
             text,
@@ -164,7 +165,6 @@ impl Database {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
             run_id: ctx.run_id.to_string(),
-            temporal,
             ranking,
             chunks: chunks
                 .into_iter()
@@ -198,6 +198,40 @@ mod tests {
         match err {
             RuntimeError::InvalidInput { field, .. } => field,
             other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_recall_outcome_has_a_stable_shape() {
+        crate::ops::lifecycle::tests::assert_shape(
+            &RecallOutcome {
+                database: "d".into(),
+                actor: "a".into(),
+                run_id: "r1".into(),
+                ranking: RecallRanking::Salience,
+                chunks: vec![RecallChunk {
+                    id: "mem/bel/1".into(),
+                    text: "the sky is blue".into(),
+                    score: 0.0,
+                }],
+            },
+            serde_json::json!({
+                "database": "d",
+                "actor": "a",
+                "run_id": "r1",
+                "ranking": "salience",
+                "chunks": [{ "id": "mem/bel/1", "text": "the sky is blue", "score": 0.0 }],
+            }),
+        );
+        for (ranking, wire) in [
+            (RecallRanking::Similarity, "similarity"),
+            (RecallRanking::Salience, "salience"),
+            (RecallRanking::Time, "time"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(ranking).unwrap(),
+                serde_json::json!(wire)
+            );
         }
     }
 

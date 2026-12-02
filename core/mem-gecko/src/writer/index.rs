@@ -27,6 +27,13 @@ pub struct IndexReconciliation {
     pub failures: usize,
 }
 
+impl IndexReconciliation {
+    /// Whether the reconciliation changed nothing and met no failure.
+    pub fn is_noop(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.failures == 0
+    }
+}
+
 /// Whether a semantic index may be out of step with its graph. A writer raises
 /// it when an index update it attempted failed, in a reconciliation or in a
 /// post-commit hook; whoever reconciles the index lowers it. A host that keeps
@@ -592,5 +599,31 @@ fn max_field(d: &Value, key: &str) -> Result<Option<DateTime>> {
         _ => Err(EpistemicError::Storage(format!(
             "the index watermark lacks a datetime `{key}`: {d}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_tests {
+    use super::IndexReconciliation;
+
+    #[test]
+    fn only_an_empty_reconciliation_is_a_noop() {
+        assert!(IndexReconciliation::default().is_noop());
+        for r in [
+            IndexReconciliation {
+                added: 1,
+                ..Default::default()
+            },
+            IndexReconciliation {
+                removed: 1,
+                ..Default::default()
+            },
+            IndexReconciliation {
+                failures: 1,
+                ..Default::default()
+            },
+        ] {
+            assert!(!r.is_noop(), "{r:?}");
+        }
     }
 }

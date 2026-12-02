@@ -121,7 +121,8 @@ impl OpenIndex {
     /// `watermark` is read before reconciling, never after: a commit that lands
     /// while the graph is enumerated moves the database past the value cached
     /// here, so the next use reconciles it in. A failed watermark read returns its
-    /// error and leaves the drift flag and the cache as they were.
+    /// error and leaves the drift flag and the cache as they were, and a
+    /// reconciliation cancelled or panicking midway raises the flag again.
     ///
     /// `reconcile` raises [`drift`](Self::drift) itself when an index update fails
     /// (the writer it drives shares the flag); an error it returns raises it here.
@@ -165,11 +166,35 @@ impl OpenIndex {
             drifted,
             "reconciling the semantic index"
         );
-        reconcile().await.inspect_err(|_| self.drift.raise())?;
+        // Raises the flag again unless the reconciliation completes: a caller
+        // cancelled (or a panic) after the take must leave the handle due.
+        let due = DueUnlessDone(Some(&self.drift));
+        let reconciled = reconcile().await;
+        due.done();
+        reconciled.inspect_err(|_| self.drift.raise())?;
         if !self.drift.is_raised() {
             *cached = Some(current);
         }
         Ok(())
+    }
+}
+
+/// Raises its drift flag when dropped before [`done`](Self::done), so a
+/// reconciliation that never finished leaves the handle due.
+struct DueUnlessDone<'a>(Option<&'a IndexDrift>);
+
+impl DueUnlessDone<'_> {
+    /// The reconciliation finished, whatever its outcome.
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DueUnlessDone<'_> {
+    fn drop(&mut self) {
+        if let Some(drift) = self.0 {
+            drift.raise();
+        }
     }
 }
 
@@ -1012,26 +1037,60 @@ mod tests {
         (rt2, old, promoted)
     }
 
+    /// A watermark read that always returns one row's watermark.
+    async fn watermark_one() -> Result<IndexWatermark, RuntimeError> {
+        Ok(IndexWatermark {
+            validity_rows: 1,
+            closed_validity_rows: 0,
+            episodes: 0,
+            last_recorded_from: None,
+            last_recorded_to: None,
+            last_episode_ingest: None,
+        })
+    }
+
     /// Runs `open`'s reconciliation with a closure that records it ran.
     async fn reconciles(open: &OpenIndex) -> bool {
         let ran = AtomicBool::new(false);
-        let watermark = || async {
-            Ok(mem_gecko::IndexWatermark {
-                validity_rows: 1,
-                closed_validity_rows: 0,
-                episodes: 0,
-                last_recorded_from: None,
-                last_recorded_to: None,
-                last_episode_ingest: None,
-            })
-        };
-        open.reconcile_if_stale(watermark, || async {
+        open.reconcile_if_stale(watermark_one, || async {
             ran.store(true, Ordering::SeqCst);
             Ok(())
         })
         .await
         .unwrap();
         ran.load(Ordering::SeqCst)
+    }
+
+    /// A reconciliation cancelled after it took the drift flag puts the flag back,
+    /// so a handle whose cached watermark still matches reconciles next time.
+    #[tokio::test]
+    async fn a_cancelled_reconciliation_leaves_the_handle_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let open = rt
+            .inner
+            .resources
+            .index(&rt.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        assert!(reconciles(&open).await, "the first use reconciles");
+        assert!(
+            !reconciles(&open).await,
+            "in step, with the watermark cached"
+        );
+
+        open.drift.raise();
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            open.reconcile_if_stale(watermark_one, std::future::pending),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the reconciliation was cancelled");
+        assert!(
+            open.drift.is_raised(),
+            "the cancelled reconciliation is still due"
+        );
+        assert!(reconciles(&open).await);
     }
 
     #[tokio::test]
