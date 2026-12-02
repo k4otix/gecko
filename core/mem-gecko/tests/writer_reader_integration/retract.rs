@@ -1,7 +1,11 @@
 //! Retract: closing a belief's window, recording who withdrew it and why, its refusals, and the dependents it reports.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gecko_extension_api::{
-    ActorId, ContextBudget, DateTime, DerivationMethod, EpistemicReader, EpistemicWriter, MemId,
+    ActorId, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpistemicError,
+    EpistemicReader, EpistemicWriter, GraphReader, GraphStore, GraphValue, GraphWrite, MemId,
     RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
@@ -421,5 +425,95 @@ async fn retract_reports_the_visible_current_beliefs_that_rested_on_it() {
     for gone in [&root, &p, &s, &x] {
         assert!(!radius.contains(gone), "{gone:?} in {radius:?}");
     }
+    fx.drop_db().await;
+}
+
+/// A graph store that delegates to a real one and fails every read once armed.
+struct FailingReads {
+    inner: Arc<dyn GraphStore>,
+    fail_reads: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl GraphReader for FailingReads {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(EpistemicError::Unreachable("reads are failing".into()));
+        }
+        self.inner.read(query, vars, row).await
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphStore for FailingReads {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError> {
+        self.inner.write(ops).await
+    }
+}
+
+/// A retraction that commits and then cannot read its blast radius is reported as
+/// committed, with the read's error beside it; the trait's `retract` keeps its
+/// error naming the commit.
+#[tokio::test]
+async fn retract_committed_reports_a_failed_radius_read() {
+    let fx = Fixture::new().await;
+    let store = Arc::new(FailingReads {
+        inner: Arc::new(gecko_engine::db::RouterGraphStore::new(fx.shared.clone())),
+        fail_reads: AtomicBool::new(false),
+    });
+    let w = MemWriter::without_index(store.clone());
+    let at = "2026-01-01T00:00:00Z";
+    let a = assert_at(&w, "agent-1", at, "first").await;
+    let b = assert_at(&w, "agent-1", at, "second").await;
+
+    store.fail_reads.store(true, Ordering::SeqCst);
+    let report = w
+        .retract_committed(&ctx_at("agent-1", dt(at)), a.clone(), Some("wrong"))
+        .await
+        .expect("the retraction committed");
+    assert!(report.radius.is_err(), "{:?}", report.radius);
+
+    let err = w
+        .retract(&ctx_at("agent-1", dt(at)), b.clone(), Some("wrong"))
+        .await
+        .expect_err("the trait reports the failed read");
+    assert!(
+        err.to_string()
+            .contains("committed; reading its blast radius failed"),
+        "{err}"
+    );
+    store.fail_reads.store(false, Ordering::SeqCst);
+    assert_eq!(belief_state(&fx, &a).await, "retracted");
+    assert_eq!(belief_state(&fx, &b).await, "retracted");
+    fx.drop_db().await;
+}
+
+/// `entrenchment_of` reads a visible belief's tier, and nothing for a belief the
+/// actor cannot see.
+#[tokio::test]
+async fn entrenchment_of_reads_the_tier() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let at = "2026-01-01T00:00:00Z";
+    let held = assert_at(&w, "agent-1", at, "a human said so").await;
+    observe_as(&w, "agent-2", dt(at)).await;
+
+    assert_eq!(
+        w.entrenchment_of(&held, &ActorId::new("agent-1"))
+            .await
+            .unwrap(),
+        Some(Entrenchment::UserStated)
+    );
+    assert_eq!(
+        w.entrenchment_of(&held, &ActorId::new("agent-2"))
+            .await
+            .unwrap(),
+        None
+    );
     fx.drop_db().await;
 }

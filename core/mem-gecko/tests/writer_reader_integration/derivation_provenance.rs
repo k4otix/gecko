@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use gecko_extension_api::{
-    DerivationMethod, EpisodeDraft, EpistemicReader, EpistemicWriter, MemId,
+    DerivationMethod, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, MemId,
 };
 
-use super::support::{Fixture, belief, ctx_at, dt};
+use super::support::{Fixture, belief, belief_ids, ctx_at, dt};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Writer level: provenance is host-mediated + run-stamped.
@@ -324,5 +324,46 @@ async fn blast_radius_follows_a_derivation_chain() {
     let radius: BTreeSet<MemId> = w.blast_radius(a).await.unwrap().into_iter().collect();
     assert_eq!(radius, BTreeSet::from([b, c]));
 
+    fx.drop_db().await;
+}
+
+/// A derivation naming one evidence id twice is refused and writes nothing.
+#[tokio::test]
+async fn derive_refuses_duplicate_evidence() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let ep = w
+        .observe(
+            &ctx_at("agent-1", at),
+            EpisodeDraft {
+                text: "seen".into(),
+                event_time: at,
+                ingest_time: at,
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = w
+        .assert_belief(
+            &ctx_at("agent-1", at),
+            belief("twice", "agent-1", 0.5),
+            &[ep.clone(), ep.clone()],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect_err("duplicate evidence is refused");
+    match err {
+        EpistemicError::InvalidInput(m) => {
+            assert!(m.contains(&ep.0) && m.contains("more than once"), "{m}")
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert!(
+        belief_ids(&fx, r#"match $b isa belief, has title "twice";"#)
+            .await
+            .is_empty()
+    );
     fx.drop_db().await;
 }

@@ -616,6 +616,43 @@ async fn non_unique_key_commits_no_belief() {
     fx.drop_db().await;
 }
 
+/// A duplicate evidence id is refused before the edge declarations are checked
+/// against the live schema, so nothing is read or written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_refuses_duplicate_evidence_before_live_check() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(GHOST_SCHEMA, &DECL_MISSING));
+    let e = MemId::new("mem/ep/dup");
+
+    let err = w
+        .assert_belief_with_edges(
+            &run_ctx(),
+            draft("probe dup"),
+            &[e.clone(), e],
+            DerivationMethod::LlmSynthesis,
+            &[BeliefEdge {
+                relation: "probe-link".to_string(),
+                players: vec![("probe-missing".to_string(), GraphValue::from("s1"))],
+                attrs: vec![],
+            }],
+        )
+        .await
+        .expect_err("duplicate evidence is refused");
+    match err {
+        EpistemicError::InvalidInput(m) => {
+            assert!(
+                m.contains("mem/ep/dup") && m.contains("more than once"),
+                "{m}"
+            )
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!(beliefs_titled(&fx, "probe dup").await, 0);
+
+    fx.drop_db().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_schema_mismatch_is_refused_before_writing() {
     let fx = Fixture::new().await;

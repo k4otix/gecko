@@ -13,7 +13,7 @@ use gecko_extension_api::{
 
 use super::beliefs::{
     BeliefOps, draft_valid_from, name_missing_evidence, name_missing_provenance,
-    validate_confidence, validate_window,
+    validate_confidence, validate_evidence, validate_window,
 };
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
@@ -83,6 +83,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .map(|e| validate_edge(&self.writer.belief_edges, &self.extension, e))
             .collect::<Result<Vec<_>>>()?;
         validate_confidence(draft.confidence, Some(method))?;
+        validate_evidence(evidence)?;
         let vf = draft_valid_from(ctx, &draft);
         validate_window(vf, draft.valid_to)?;
 

@@ -559,3 +559,43 @@ async fn contest_and_contradicts() {
 
     fx.drop_db().await;
 }
+
+/// A supersede whose new belief is `llm`, inherited or explicit, must carry
+/// confidence below 1.0 (invariant 7), and writes nothing when it does not.
+#[tokio::test]
+async fn supersede_to_llm_refuses_confidence_one() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
+    let old = w
+        .assert_belief(
+            &ctx,
+            belief("guess", "agent-1", 0.5),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .unwrap();
+
+    for draft in [
+        belief("certain", "agent-1", 1.0),
+        belief_ent("certain", "agent-1", 1.0, Entrenchment::Llm),
+    ] {
+        let err = w
+            .supersede(
+                &ctx,
+                old.clone(),
+                draft,
+                "sure now",
+                SupersedeMode::Correction,
+            )
+            .await
+            .expect_err("an llm belief at confidence 1.0 is refused");
+        match err {
+            EpistemicError::InvalidInput(m) => assert!(m.contains("invariant 7"), "{m}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+    assert_eq!(supersessions_of(&fx, &old).await, 0);
+    fx.drop_db().await;
+}
