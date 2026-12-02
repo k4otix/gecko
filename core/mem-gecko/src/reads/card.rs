@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::edges::{DomainEdge, domain_edges};
-use super::list::{BeliefRow, rows};
+use super::list::{BeliefRow, Contested, rows};
 use super::{ReadScope, Result, target_visible};
 use crate::tql::visible_to_actor;
 use crate::writer::{dt_field, required_str};
@@ -75,7 +75,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &str) -> Result<Option<Belie
         return Ok(None);
     }
     let ids = [id.to_string()];
-    let row = rows(scope, &ids, None)
+    let row = rows(scope, &ids, Contested::Read { known_at: None })
         .await?
         .pop()
         .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no row")))?;
@@ -193,25 +193,24 @@ async fn rests_on(scope: &ReadScope<'_>, id: &str) -> Result<Vec<String>> {
 async fn contradictions(scope: &ReadScope<'_>, id: &str) -> Result<Vec<ContradictionView>> {
     let body = format!(
         "match $b isa belief, has concept-id $bid; $bid == $id;
-               $c isa contradiction, links (hub: $an, claim: $b, claim: $p);
+               $c isa contradiction, links (claim: $b, claim: $p);
                not {{ $p is $b; }};
-               $an has concept-id $hub;
                $p has concept-id $pid;
                {}
-         fetch {{ \"hub\": $hub, \"peer\": $pid, \"at\": $c.created-at }};",
+         fetch {{ \"c\": iid($c), \"peer\": $pid, \"at\": $c.created-at }};",
         visible_to_actor("$p", "p")
     );
-    let mut by_hub: BTreeMap<String, ContradictionView> = BTreeMap::new();
+    let mut by_contradiction: BTreeMap<String, ContradictionView> = BTreeMap::new();
     for d in one(scope, id, &body).await? {
-        let entry = by_hub
-            .entry(required_str(&d, "hub")?)
+        let entry = by_contradiction
+            .entry(required_str(&d, "c")?)
             .or_insert_with(|| ContradictionView {
                 peers: Vec::new(),
                 created_at: dt_field(&d, "at"),
             });
         entry.peers.push(required_str(&d, "peer")?);
     }
-    let mut out: Vec<ContradictionView> = by_hub
+    let mut out: Vec<ContradictionView> = by_contradiction
         .into_values()
         .map(|mut c| {
             c.peers.sort();

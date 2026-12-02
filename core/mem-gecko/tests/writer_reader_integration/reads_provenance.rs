@@ -310,3 +310,32 @@ async fn a_fresh_actor_walks_team_provenance() {
 
     fx.drop_db().await;
 }
+
+#[tokio::test]
+async fn an_edge_back_into_the_graph_at_the_depth_limit_is_kept() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = assert_as(&w, "a", "b", Visibility::Team).await;
+    let a = derive(&w, "a", "a", Visibility::Team, std::slice::from_ref(&b)).await;
+    let c = derive(&w, "a", "c", Visibility::Team, &[a.clone(), b.clone()]).await;
+
+    let one = ProvenanceBounds {
+        max_depth: 1,
+        max_nodes: 100,
+    };
+    let view = prov_as(&fx, "a", &c.0, one).await.unwrap();
+    assert_eq!(
+        node_ids(&view),
+        sorted(vec![a.0.clone(), b.0.clone(), c.0.clone()])
+    );
+    assert!(
+        view.derivations
+            .iter()
+            .any(|d| d.derived == a.0 && d.sources == vec![b.0.clone()]),
+        "a's derivation from b, both in the graph, is shown: {:?}",
+        view.derivations
+    );
+    assert!(!view.truncated, "nothing was left out");
+
+    fx.drop_db().await;
+}

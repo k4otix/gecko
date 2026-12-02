@@ -352,7 +352,7 @@ mod tests {
             visibility: Visibility::Team,
             owners: vec!["a".into()],
             contested: false,
-            recorded_from: at(),
+            recorded_from: Some(at()),
         }
     }
 

@@ -198,3 +198,75 @@ async fn a_missing_database_answers_as_query_does() {
         assert_eq!(code, queried);
     }
 }
+
+/// A regression pin over the real cyber schema: a detection claim's card names the
+/// technique by its declared key and shows no document body.
+#[cfg(feature = "cyber")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyber_claim_card_shows_the_technique_by_its_attack_id() {
+    use gecko_engine::db::RouterGraphStore;
+    use gecko_extension_api::{GraphStore, GraphValue, GraphWrite};
+
+    let name = unique("gecko_beliefs_cyber");
+    let _cleanup = Cleanup(name.clone());
+    let rt = GeckoRuntime::new(
+        GeckoConfig {
+            extensions: gecko_runtime::config::ExtSel {
+                enabled: vec!["cyber".into()],
+            },
+            ..GeckoConfig::default()
+        },
+        ConnectionOpts {
+            address: Some(LIVE.to_string()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    );
+    let db = rt.database(&name);
+    db.schema_init(None).await.expect("schema with cyber");
+    let claim = private_belief(&db, "system").await;
+
+    let conn = Arc::new(SharedConnection::new(DbConfig {
+        address: LIVE.to_string(),
+        database: String::new(),
+        username: "admin".to_string(),
+        password: "password".to_string(),
+        tls: TlsMode::Disabled,
+    }));
+    let store = RouterGraphStore::from_handle(conn.router(&name).graph_handle().await.unwrap());
+    store
+        .write(&[GraphWrite::single(
+            "given $bid: string;
+             match $b isa belief, has concept-id $bc; $bc == $bid;
+             insert $c isa concept, has concept-id \"rules/encoded_powershell\",
+                      has title \"Encoded PowerShell\", has body \"# a whole rule document\";
+                    $t isa attack-pattern, has concept-id \"attack-pattern--t1059-001\",
+                      has attack-id \"T1059.001\", has title \"PowerShell\";
+                    technique-detection (detecting-logic: $c, detected-technique: $t,
+                      detection-claim: $b);",
+            vec!["bid".into()],
+            vec![GraphValue::String(claim.clone())],
+        )])
+        .await
+        .expect("the claim's edge is written");
+
+    let card = db.belief_card(&claim).await.expect("card").card;
+    assert_eq!(card.domain_edges.len(), 1, "{:?}", card.domain_edges);
+    let edge = &card.domain_edges[0];
+    assert_eq!(edge.relation, "technique-detection");
+    assert_eq!(edge.belief_role, "detection-claim");
+    let technique = &edge.players["detected-technique"][0];
+    assert_eq!(technique.type_label, "attack-pattern");
+    assert_eq!(
+        technique.fields["attack-id"],
+        serde_json::json!("T1059.001")
+    );
+    assert_eq!(technique.fields["title"], serde_json::json!("PowerShell"));
+    let logic = &edge.players["detecting-logic"][0];
+    assert_eq!(
+        logic.fields["concept-id"],
+        serde_json::json!("rules/encoded_powershell")
+    );
+    assert!(!logic.fields.contains_key("body"));
+}

@@ -948,14 +948,27 @@ mod card_edges {
     }
 
     #[tokio::test]
-    async fn card_an_invalid_key_hint_label_is_refused() {
+    async fn card_an_invalid_key_hint_is_skipped() {
         let fx = Fixture::new().await;
         let (_w, b) = claim(&fx).await;
         link(&fx, &b, SUBJECT_AND_TARGET).await;
 
-        let hints = [hint("probe-link", "probe-object", "probe-ref; delete")];
-        let err = card(&fx, "agent-1", &b, &hints).await.unwrap_err();
-        assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+        let hints = [
+            hint("probe-link", "probe-object", "probe-ref; delete"),
+            hint("probe-link", "probe-object", "probe-ref"),
+        ];
+        let card = card(&fx, "agent-1", &b, &hints).await.unwrap().unwrap();
+        let object = &card.domain_edges[0].players["probe-object"][0];
+        assert_eq!(
+            object.fields["probe-ref"],
+            serde_json::json!("R1"),
+            "the valid hint applies"
+        );
+        assert_eq!(
+            object.fields.len(),
+            2,
+            "only concept-id and probe-ref: {object:?}"
+        );
 
         fx.drop_db().await;
     }
@@ -1180,6 +1193,38 @@ mod card_edges {
         let mut titles: Vec<String> = serde_json::from_value(titles).unwrap();
         titles.sort();
         assert_eq!(titles, vec!["one", "two"]);
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_keeps_an_edge_with_no_other_player() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation probe-flag @doc("A flag on a belief alone."),
+      owns probe-tag,
+      relates pclaim @doc("The belief.");
+  belief plays probe-flag:pclaim;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"probe-flag (pclaim: $b), has probe-tag "flagged";"#,
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        assert_eq!(card.domain_edges.len(), 1, "{:?}", card.domain_edges);
+        let edge = &card.domain_edges[0];
+        assert_eq!(edge.relation, "probe-flag");
+        assert_eq!(edge.belief_role, "pclaim");
+        assert_eq!(edge.attrs["probe-tag"], serde_json::json!("flagged"));
+        assert!(edge.players.is_empty());
 
         fx.drop_db().await;
     }

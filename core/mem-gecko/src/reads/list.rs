@@ -52,8 +52,9 @@ pub struct BeliefRow {
     pub owners: Vec<String>,
     /// Whether a contradiction over it has another claim visible to the actor.
     pub contested: bool,
-    /// The earliest `recorded-from` across all its intervals.
-    pub recorded_from: DateTime,
+    /// The earliest `recorded-from` across all its intervals; `None` only for a
+    /// belief stored without one, which the schema forbids.
+    pub recorded_from: Option<DateTime>,
 }
 
 /// One page of the list.
@@ -70,7 +71,14 @@ pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Belie
     let mut ids = page_ids(scope, q).await?;
     let has_more = ids.len() > q.limit;
     ids.truncate(q.limit);
-    let beliefs = rows(scope, &ids, q.known_at).await?;
+    let beliefs = rows(
+        scope,
+        &ids,
+        Contested::Read {
+            known_at: q.known_at,
+        },
+    )
+    .await?;
     let next_cursor = if has_more { ids.last().cloned() } else { None };
     Ok(BeliefPage {
         beliefs,
@@ -180,11 +188,20 @@ fn scope_with(var: &str, value: &str) -> String {
     format!("not {{ not {{ {} }}; }};\n", scope_clause(var, value, "w"))
 }
 
+/// Whether [`rows`] reads each row's `contested`, and as of when.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Contested {
+    /// Not read; every row says `false`. For a caller that does not show it.
+    Skip,
+    /// Read present-state, or as of `known_at` when given.
+    Read { known_at: Option<DateTime> },
+}
+
 /// The rows for `ids`, in the order of `ids`.
 pub(super) async fn rows(
     scope: &ReadScope<'_>,
     ids: &[String],
-    known_at: Option<DateTime>,
+    contested: Contested,
 ) -> Result<Vec<BeliefRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -216,23 +233,28 @@ pub(super) async fn rows(
          fetch { \"id\": $bid };",
     )
     .await?;
-    let mut p = id_params();
-    p.s("aid", scope.actor.0.clone());
-    if let Some(kt) = known_at {
-        p.dt("kt", kt);
-    }
-    let contested = per_id(
-        scope,
-        ids,
-        p,
-        &format!(
-            "match $b isa belief, has concept-id $bid; $bid == $id;
-             not {{ not {{ {} }}; }};
-             fetch {{ \"id\": $bid }};",
-            contested_clause(known_at.is_some())
-        ),
-    )
-    .await?;
+    let contested = match contested {
+        Contested::Skip => Default::default(),
+        Contested::Read { known_at } => {
+            let mut p = id_params();
+            p.s("aid", scope.actor.0.clone());
+            if let Some(kt) = known_at {
+                p.dt("kt", kt);
+            }
+            per_id(
+                scope,
+                ids,
+                p,
+                &format!(
+                    "match $b isa belief, has concept-id $bid; $bid == $id;
+                     not {{ not {{ {} }}; }};
+                     fetch {{ \"id\": $bid }};",
+                    contested_clause(known_at.is_some())
+                ),
+            )
+            .await?
+        }
+    };
     ids.iter()
         .map(|id| {
             let d = details
@@ -249,10 +271,7 @@ fn row(d: &serde_json::Value, holds_now: bool, contested: bool) -> Result<Belief
     let mut owners = sub_strings(d, "owners", "a");
     owners.sort();
     owners.dedup();
-    let recorded_from = sub_datetimes(d, "rf", "r")
-        .into_iter()
-        .min()
-        .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no interval")))?;
+    let recorded_from = sub_datetimes(d, "rf", "r").into_iter().min();
     Ok(BeliefRow {
         text: d.get("text").and_then(|v| v.as_str()).map(str::to_string),
         state: state_of(d, "state")?,
@@ -265,4 +284,23 @@ fn row(d: &serde_json::Value, holds_now: bool, contested: bool) -> Result<Belief
         recorded_from,
         id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::row;
+
+    /// The schema requires an interval on every belief, but a damaged database may
+    /// hold one without; it lists with no `recorded_from` instead of failing the page.
+    #[test]
+    fn a_belief_without_an_interval_lists_with_no_recorded_from() {
+        let doc = json!({
+            "id": "mem/bel/1", "text": null, "state": "asserted", "confidence": null,
+            "entrenchment": null, "owners": [], "vis": [], "rf": [],
+        });
+        let row = row(&doc, false, false).expect("the row reads");
+        assert_eq!(row.recorded_from, None);
+    }
 }

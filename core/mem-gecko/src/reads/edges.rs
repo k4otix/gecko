@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use gecko_extension_api::{EpistemicError, is_schema_label};
+use gecko_extension_api::is_schema_label;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -74,15 +74,21 @@ static MEM_RELATIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
 /// Edges are found from the belief's relation instances, never by naming a relation
 /// type, so an abstract relation, or a role only a subtype plays, cannot fail the read.
 pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<DomainEdge>> {
-    for h in scope.key_hints {
-        for label in [&h.relation, &h.role, &h.key] {
-            if !is_schema_label(label) {
-                return Err(EpistemicError::InvalidInput(format!(
-                    "a key hint names an invalid schema label {label:?}"
-                )));
+    // A hint with a label that is not a TypeQL identifier never enters a query; it is
+    // skipped, so one bad declaration cannot stop every card from opening.
+    let hints: Vec<&KeyHint> = scope
+        .key_hints
+        .iter()
+        .filter(|h| {
+            let valid = [&h.relation, &h.role, &h.key]
+                .iter()
+                .all(|l| is_schema_label(l));
+            if !valid {
+                tracing::warn!(hint = ?h, "skipping a domain-edge key hint with an invalid label");
             }
-        }
-    }
+            valid
+        })
+        .collect();
     let instances = instances(scope, id).await?;
     if instances.is_empty() {
         return Ok(Vec::new());
@@ -110,6 +116,7 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
         let found = kind_players(
             scope,
             id,
+            &hints,
             (relation, belief_role, role, ty),
             owns.get(ty),
             &mut memory_types,
@@ -214,9 +221,8 @@ async fn instances(scope: &ReadScope<'_>, id: &str) -> Result<BTreeMap<String, I
             *instance.counts.entry((role, ty)).or_default() += 1;
         }
     }
-    // Both links of the pattern can bind the belief's own edge; a row whose only
-    // player is the belief is no edge.
-    out.retain(|_, i| !i.counts.is_empty());
+    // Both links of the pattern can bind the belief's own edge, so a relation whose
+    // only player is the belief still has a row, and is kept with no other players.
     Ok(out)
 }
 
@@ -257,12 +263,13 @@ async fn ownership(scope: &ReadScope<'_>) -> Result<HashMap<String, HashSet<Stri
 async fn kind_players(
     scope: &ReadScope<'_>,
     id: &str,
+    hints: &[&KeyHint],
     (relation, belief_role, role, ty): (&String, &String, &String, &String),
     owned: Option<&HashSet<String>>,
     memory_types: &mut Option<HashSet<String>>,
 ) -> Result<BTreeMap<String, Vec<DomainEdgePlayer>>> {
     let mut fields: Vec<&str> = COMPACT_FIELDS.to_vec();
-    for h in scope.key_hints {
+    for h in hints {
         if h.relation == *relation && h.role == *role {
             fields.push(&h.key);
         }

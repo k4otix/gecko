@@ -7,7 +7,7 @@ use gecko_extension_api::{BeliefState, DerivationMethod, EpistemicError, kebab};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::list::rows;
+use super::list::{Contested, rows};
 use super::{ReadScope, Result, id_params, per_id, target_visible};
 use crate::tql::visible_to_actor;
 use crate::writer::{f64_field, required_str};
@@ -145,9 +145,20 @@ async fn walk(
     while !frontier.is_empty() {
         let hops = hop(scope, &frontier).await?;
         if depth == bounds.max_depth {
-            truncated |= hops
-                .iter()
-                .any(|h| h.sources.iter().any(|s| !seen.contains(s)));
+            // Not walked further: a derivation whose sources are all in the graph is
+            // still an edge between shown nodes; one reaching past it is left out.
+            for h in hops {
+                if h.sources.iter().all(|s| seen.contains(s)) {
+                    edges.push(DerivationEdge {
+                        derived: h.derived,
+                        sources: h.sources,
+                        method: h.method,
+                        confidence: h.confidence,
+                    });
+                } else {
+                    truncated = true;
+                }
+            }
             break;
         }
         let fresh: BTreeSet<String> = hops
@@ -189,7 +200,7 @@ async fn hop(scope: &ReadScope<'_>, frontier: &[String]) -> Result<Vec<Hop>> {
         "match $x isa memory-item, has concept-id $xid; $xid == $id;
                $d isa derivation, links (derived: $x), has derivation-method $m;
          fetch {{
-           \"id\": $xid, \"d\": iid($d), \"m\": $m, \"c\": $d.confidence,
+           \"id\": $xid, \"m\": $m, \"c\": $d.confidence,
            \"src\": [ match $d links (source: $s); $s has concept-id $sid;
                       {}
                       fetch {{ \"s\": $sid }}; ]
@@ -246,7 +257,7 @@ async fn nodes(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<ProvNode>> {
         .filter(|i| beliefs.contains(*i))
         .cloned()
         .collect();
-    let belief_rows: HashMap<String, _> = rows(scope, &belief_ids, None)
+    let belief_rows: HashMap<String, _> = rows(scope, &belief_ids, Contested::Skip)
         .await?
         .into_iter()
         .map(|r| (r.id.clone(), r))

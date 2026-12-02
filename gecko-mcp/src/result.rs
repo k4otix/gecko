@@ -719,7 +719,7 @@ mod tests {
             visibility: gecko_runtime::Visibility::Team,
             owners: vec!["a".into()],
             contested: false,
-            recorded_from: chrono::Utc::now(),
+            recorded_from: Some(chrono::Utc::now()),
         }
     }
 

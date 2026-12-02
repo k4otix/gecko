@@ -95,8 +95,9 @@ pub(crate) struct RuntimeInner {
 impl RuntimeInner {
     /// The declared key of each domain-edge player role that this build knows from
     /// code: cyber's edges when the `cyber` feature is compiled, and each registered
-    /// extension's. Collected once, on first use, so building a runtime calls no
-    /// extension factory; `[extensions] enabled` is never read.
+    /// extension's. Collected once, on first use, by calling each registered factory
+    /// once, whether or not `[extensions] enabled` lists it; building a runtime calls
+    /// none, and `[extensions] enabled` is never read.
     pub(crate) fn key_hints(&self) -> &[mem_gecko::reads::KeyHint] {
         self.key_hints.get_or_init(|| {
             let mut decls: Vec<gecko_extension_api::BeliefEdgeDecl> = Vec::new();

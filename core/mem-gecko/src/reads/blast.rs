@@ -4,7 +4,7 @@
 use gecko_extension_api::{BeliefState, Entrenchment, EpistemicError, Visibility, kebab};
 use serde::{Deserialize, Serialize};
 
-use super::list::rows;
+use super::list::{Contested, rows};
 use super::{ReadScope, Result, target_visible};
 use crate::tql::visible_blast_dependents;
 use crate::writer::required_str;
@@ -49,7 +49,7 @@ pub async fn blast_radius_preview(
     if !target_visible(scope, id).await? {
         return Ok(None);
     }
-    let target = rows(scope, &[id.to_string()], None)
+    let target = rows(scope, &[id.to_string()], Contested::Skip)
         .await?
         .pop()
         .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no row")))?;
@@ -71,7 +71,7 @@ pub async fn blast_radius_preview(
         .collect::<Result<Vec<_>>>()?;
     ids.sort();
     ids.dedup();
-    let dependents = rows(scope, &ids, None)
+    let dependents = rows(scope, &ids, Contested::Skip)
         .await?
         .into_iter()
         .map(|row| BlastDependent {

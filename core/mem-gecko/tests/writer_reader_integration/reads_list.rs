@@ -285,7 +285,7 @@ async fn recorded_from_is_the_earliest_interval_even_when_closed() {
         ..query(10)
     };
     let page = list_as(&fx, "a", &q).await;
-    assert_eq!(page.beliefs[0].recorded_from, earliest);
+    assert_eq!(page.beliefs[0].recorded_from, Some(earliest));
 
     fx.drop_db().await;
 }
