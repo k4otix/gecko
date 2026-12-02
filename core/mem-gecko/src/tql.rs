@@ -203,15 +203,7 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
 /// Entrenchment tier implied by a derivation method (invariant 7 flavour: how
 /// defeasible the resulting belief is).
 pub(crate) fn entrenchment_for(method: DerivationMethod) -> &'static str {
-    match method {
-        DerivationMethod::HumanAssertion => "user-stated",
-        DerivationMethod::LlmSynthesis => "llm",
-        DerivationMethod::TypeJoin
-        | DerivationMethod::Cardinality
-        | DerivationMethod::FunctionalDependency
-        | DerivationMethod::TypeDbFunction
-        | DerivationMethod::ExternalTool => "tool-derived",
-    }
+    gecko_extension_api::Entrenchment::for_method(method).as_str()
 }
 
 /// Entrenchment strength for an entrenchment string read from the graph: **higher
