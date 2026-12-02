@@ -52,6 +52,8 @@ impl BoundEdgeWriter {
             let failure = match self.writer.graph.read(q, v, r).await {
                 Ok(docs) if !docs.is_empty() => continue,
                 Ok(_) => "no matching schema".to_owned(),
+                // A lost server says nothing about the schema.
+                Err(e @ EpistemicError::Unreachable(_)) => return Err(e),
                 Err(e) => e.to_string(),
             };
             return Err(EpistemicError::InvalidInput(format!(

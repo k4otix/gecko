@@ -699,7 +699,9 @@ lands in the `llm` or `tool-derived` tier.
   `cyber_coverage_gaps`, `cyber_blinded` and `cyber_recommend_sources` keep the leading
   entries of their main list (`undetected_techniques`, `blinded_detections`, `steps`)
   that fit, with `<list>_truncated`, `<list>_total` and a note, and cut the second list
-  the same way if that is not enough. Enterprise ATT&CK fits well under the limit.
+  the same way if that is not enough. When the second list alone is over the limit it is
+  cut first, so a short main list stays whole. Enterprise ATT&CK fits well under the
+  limit.
 - **MCP `run` can still write `user-stated` beliefs.** `run` is listed without
   `allow_writes`, and a playbook chooses its own methods: the sample `record_verdict`
   calls cyber's `disposition`, which stamps `human-assertion`, and `claim_detection`

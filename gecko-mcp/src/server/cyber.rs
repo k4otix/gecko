@@ -17,6 +17,13 @@ use crate::result::{
     CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
 };
 
+/// The lists `cyber_coverage_gaps` cuts to the result limit, main list first.
+const COVERAGE_LISTS: [&str; 2] = ["undetected_techniques", "by_tactic"];
+/// The lists `cyber_blinded` cuts to the result limit, main list first.
+const BLINDED_LISTS: [&str; 2] = ["blinded_detections", "stale_sensor_components"];
+/// The lists `cyber_recommend_sources` cuts to the result limit, main list first.
+const RECOMMENDATION_LISTS: [&str; 2] = ["steps", "unfixable"];
+
 /// The arguments of the cyber reports that take none.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -66,9 +73,9 @@ pub(crate) struct CyberDispositionInput {
 pub(crate) struct CyberPrecisionInput {
     /// The detection logic's concept id.
     pub(crate) logic_id: String,
-    /// The trailing window, in seconds, whose verdicts count.
-    #[schemars(range(min = 1, max = MAX_WINDOW_SECONDS))]
-    pub(crate) window: u64,
+    /// The trailing window, in whole seconds, whose verdicts count.
+    #[schemars(with = "u64", range(min = 1, max = MAX_WINDOW_SECONDS))]
+    pub(crate) window: serde_json::Value,
 }
 
 /// The verdict an agent names, refused by name when unknown.
@@ -106,7 +113,7 @@ impl GeckoMcp {
             return Ok(err_result(&e, vec![]));
         }
         Ok(match self.db.coverage_gaps().await {
-            Ok(outcome) => report(&outcome, &["undetected_techniques", "by_tactic"]),
+            Ok(outcome) => report(&outcome, &COVERAGE_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -126,7 +133,7 @@ impl GeckoMcp {
             return Ok(err_result(&e, vec![]));
         }
         Ok(match self.db.blinded().await {
-            Ok(outcome) => report(&outcome, &["blinded_detections", "stale_sensor_components"]),
+            Ok(outcome) => report(&outcome, &BLINDED_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -145,7 +152,7 @@ impl GeckoMcp {
             return Ok(err_result(&e, vec![]));
         }
         Ok(match self.db.recommend_sources().await {
-            Ok(outcome) => report(&outcome, &["steps", "unfixable"]),
+            Ok(outcome) => report(&outcome, &RECOMMENDATION_LISTS),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -164,7 +171,7 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let window = match PrecisionWindow::new(input.window) {
+        let window = match PrecisionWindow::from_json(&input.window) {
             Ok(window) => window,
             Err(e) => {
                 let refused = RuntimeError::InvalidInput {
@@ -258,5 +265,108 @@ impl GeckoMcp {
                 Err(e) => err_result(&e, obs.notes()),
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gecko_runtime::{
+        BlindedDetection, BlindedOutcome, ClaimRef, CoverageGaps, CoverageGapsOutcome,
+        SourceRecommendation, SourceRecommendationOutcome, SourceStep, UndetectedTechnique,
+    };
+    use serde_json::Value;
+
+    use super::*;
+    use crate::result::MAX_RESULT_BYTES;
+
+    /// A concept id of about 1 KiB, distinct per `n`.
+    fn long_id(n: usize) -> String {
+        format!("{n}-{}", "x".repeat(1024))
+    }
+
+    fn body(result: &CallToolResult) -> Value {
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        result.structured_content.clone().expect("structured")
+    }
+
+    fn assert_cut(body: &Value, list: &str, total: usize) {
+        assert_eq!(body[format!("{list}_truncated")], true, "{list}");
+        assert_eq!(body[format!("{list}_total")], total, "{list}");
+        assert!(serde_json::to_string(body).unwrap().len() <= MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn an_oversized_coverage_report_is_cut_along_its_own_lists() {
+        let outcome = CoverageGapsOutcome {
+            database: "d".into(),
+            report: CoverageGaps {
+                undetected_techniques: (0..2000)
+                    .map(|n| UndetectedTechnique {
+                        concept_id: long_id(n),
+                        attack_id: None,
+                        sub_techniques: None,
+                        tactics: vec![],
+                    })
+                    .collect(),
+                by_tactic: vec![],
+            },
+        };
+        assert_cut(
+            &body(&report(&outcome, &COVERAGE_LISTS)),
+            COVERAGE_LISTS[0],
+            2000,
+        );
+    }
+
+    #[test]
+    fn an_oversized_blindness_report_is_cut_along_its_own_lists() {
+        let outcome = BlindedOutcome {
+            database: "d".into(),
+            report: gecko_runtime::Blinded {
+                blinded_detections: (0..2000)
+                    .map(|n| BlindedDetection {
+                        concept_id: long_id(n),
+                        technique: None,
+                        technique_concept_id: "t".into(),
+                        blind_platforms: vec![],
+                        unassessed_platforms: vec![],
+                        retired: None,
+                    })
+                    .collect(),
+                stale_sensor_components: vec![],
+            },
+        };
+        assert_cut(
+            &body(&report(&outcome, &BLINDED_LISTS)),
+            BLINDED_LISTS[0],
+            2000,
+        );
+    }
+
+    #[test]
+    fn an_oversized_recommendation_is_cut_along_its_own_lists() {
+        let outcome = SourceRecommendationOutcome {
+            database: "d".into(),
+            report: SourceRecommendation {
+                steps: (0..2000)
+                    .map(|n| SourceStep {
+                        platform: "Windows".into(),
+                        add: vec![],
+                        unblinds: vec![ClaimRef {
+                            concept_id: long_id(n),
+                            technique: None,
+                            technique_concept_id: "t".into(),
+                        }],
+                        cumulative_unblinded: n as u64,
+                    })
+                    .collect(),
+                unfixable: vec![],
+            },
+        };
+        assert_cut(
+            &body(&report(&outcome, &RECOMMENDATION_LISTS)),
+            RECOMMENDATION_LISTS[0],
+            2000,
+        );
     }
 }

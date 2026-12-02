@@ -1,5 +1,6 @@
 //! The cyber detect operations: coverage gaps, blindness, log-source
-//! recommendations and precision, each read in one transaction.
+//! recommendations and precision on [`Database`], each read in one transaction, and
+//! claims and verdicts on [`MemSession`], written in the session's run.
 
 use chrono::Utc;
 use cyber_gecko::detect::{
@@ -176,7 +177,7 @@ impl Database {
         let reader = self.snapshot(doing).await?;
         let report = detect::coverage_gaps(&reader, Utc::now())
             .await
-            .map_err(|e| self.detect_error(e, doing))?;
+            .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(CoverageGapsOutcome {
             database: self.name.clone(),
             report,
@@ -190,7 +191,7 @@ impl Database {
         let reader = self.snapshot(doing).await?;
         let report = detect::blinded(&reader, Utc::now())
             .await
-            .map_err(|e| self.detect_error(e, doing))?;
+            .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(BlindedOutcome {
             database: self.name.clone(),
             report,
@@ -204,7 +205,7 @@ impl Database {
         let reader = self.snapshot(doing).await?;
         let report = detect::recommend_sources(&reader, Utc::now())
             .await
-            .map_err(|e| self.detect_error(e, doing))?;
+            .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(SourceRecommendationOutcome {
             database: self.name.clone(),
             report,
@@ -221,7 +222,7 @@ impl Database {
         let reader = self.snapshot(doing).await?;
         let report = detect::precision(&reader, Utc::now(), req)
             .await
-            .map_err(|e| self.detect_error(e, doing))?;
+            .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(PrecisionOutcome {
             database: self.name.clone(),
             report,
@@ -231,6 +232,15 @@ impl Database {
     /// The runtime error for a detect failure while `doing`.
     pub(crate) fn detect_error(&self, err: DetectError, doing: &str) -> RuntimeError {
         detect_error(&self.inner, &self.name, err, doing)
+    }
+
+    /// The runtime error for a detect read's failure while `doing`: a failed graph
+    /// read is a storage failure (or a lost server), never the caller's input.
+    pub(crate) fn detect_read_error(&self, err: DetectError, doing: &str) -> RuntimeError {
+        match err {
+            DetectError::Epistemic(e) => self.inner.graph_error(e, doing),
+            other => self.detect_error(other, doing),
+        }
     }
 }
 
@@ -274,5 +284,34 @@ pub(crate) fn detect_error(
             source: None,
         },
         DetectError::Epistemic(e) => inner.epistemic_error(e, Some(doing)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gecko_extension_api::EpistemicError;
+
+    use super::*;
+    use crate::ErrorCode;
+    use crate::GeckoConfig;
+    use crate::tests::runtime_at;
+
+    #[test]
+    fn a_failed_detect_read_is_never_blamed_on_the_caller() {
+        let db = runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let err = db.detect_read_error(
+            DetectError::Epistemic(EpistemicError::InvalidInput("bad query".into())),
+            "reading coverage gaps",
+        );
+        assert_eq!(err.to_envelope().code, ErrorCode::StorageError, "{err:?}");
+        let err = db.detect_read_error(
+            DetectError::Epistemic(EpistemicError::Unreachable("gone".into())),
+            "reading coverage gaps",
+        );
+        assert_eq!(
+            err.to_envelope().code,
+            ErrorCode::TypedbUnreachable,
+            "{err:?}"
+        );
     }
 }

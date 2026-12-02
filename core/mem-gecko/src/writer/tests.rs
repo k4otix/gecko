@@ -74,6 +74,8 @@ struct RecordingGraphStore {
     reads: Mutex<usize>,
     /// When set, every `read` fails.
     fail_read: bool,
+    /// When set, every `read` fails as a lost server.
+    unreachable_read: bool,
 }
 impl RecordingGraphStore {
     fn failing() -> Self {
@@ -111,6 +113,9 @@ impl GraphReader for RecordingGraphStore {
         _row: &[gecko_extension_api::GraphValue],
     ) -> Result<Vec<Value>> {
         *self.reads.lock().unwrap() += 1;
+        if self.unreachable_read {
+            return Err(EpistemicError::Unreachable("connection reset".into()));
+        }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
         }
@@ -939,6 +944,28 @@ mod edges {
         let e = write_failing_at(|_| 0).await;
         let mismatch = gecko_extension_api::RowCountMismatch::from_error(&e);
         assert_eq!(mismatch.map(|m| m.op), Some(0), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_server_during_the_schema_check_is_unreachable() {
+        let store = Arc::new(RecordingGraphStore {
+            unreachable_read: true,
+            ..Default::default()
+        });
+        let e = writer_over(&store)
+            .edge_writer_for("probe-ext")
+            .unwrap()
+            .assert_belief_with_edges(
+                &ctx(),
+                belief(),
+                &[],
+                DerivationMethod::TypeJoin,
+                &[probe_edge("c/a", "t/1", "yes")],
+            )
+            .await
+            .expect_err("the server is gone");
+        assert!(matches!(e, EpistemicError::Unreachable(_)), "{e:?}");
+        assert!(store.writes.lock().unwrap().is_empty(), "nothing written");
     }
 
     #[tokio::test]

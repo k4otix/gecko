@@ -88,7 +88,12 @@ backed by one typed detect API in `cyber-gecko` that the sandbox bridge also use
   operator chose to run). The runtime and MCP choose the method (§3, §4).
 - The sandbox gets the stricter pre-I/O checks too (blank ids, blank or duplicate evidence,
   the confidence cap). A playbook that passed one of these before failed later inside the
-  writer or TypeDB, so no valid call changes.
+  writer or TypeDB, so no valid call changes. One call that succeeded now fails:
+  `precision` with a whitespace-only `logic_id` returned zeros and is now refused, since a
+  blank id names no detection and zeros would report success over bad input.
+- The sandbox reads `claim`'s arguments in their documented order (`logic_id`,
+  `technique_id`, `method`, `confidence`, `evidence`), so a call with several faults names
+  the first.
 
 **Reports** are `Serialize + Deserialize + PartialEq + Debug` structs whose serde form is
 today's JSON exactly:
@@ -109,7 +114,8 @@ today's JSON exactly:
 **Errors.** `DetectError` (`thiserror`), with messages kept word for word from today's
 strings, except where a request uses a shared `validation` rule: its message is the shared
 one (the confidence refusal reads "confidence must be a number in [0.0, 1.0], got …"; no
-test asserts the old text):
+test asserts the old text), and a claim whose logic exists but whose technique does not
+reads "no technique '…' in the graph" rather than naming both:
 
 | Variant | Raised by | Runtime mapping |
 |---|---|---|
@@ -217,7 +223,10 @@ writes are allowed.
   in the handler with `DetectionVerdict::from_str`, as `DeriveInput` does for `method`: a bad
   verdict is `INVALID_INPUT` on `verdict`, not a serde error on `arguments`, and `schemars`
   stays out of `cyber-gecko`.
-- `cyber_precision`: `logic_id`, `window` (seconds, `#[schemars(range(min = 1, max = MAX_WINDOW_SECONDS))]`).
+- `cyber_precision`: `logic_id`, `window` (whole seconds, advertised as an integer with
+  `#[schemars(with = "u64", range(min = 1, max = MAX_WINDOW_SECONDS))]`, read with
+  `PrecisionWindow::from_json` as the sandbox reads it, so a whole float is accepted and any
+  refusal is `INVALID_INPUT` on `window`).
 - The other three take `{}`.
 - `method` goes through the existing `mcp_method` (N21), so `human-assertion` and the host-run
   methods are refused by name. The schema lists the accepted values. Source is
@@ -233,7 +242,9 @@ writes are allowed.
   (`undetected_techniques`, `blinded_detections`, `steps`), adds `<list>_truncated: true`,
   `<list>_total` and a note naming how many were left out. If the result is still over the cap
   with the main list cut, the secondary list (`by_tactic`, `stale_sensor_components`,
-  `unfixable`) is cut the same way, with its own `_truncated`/`_total` and note. A list that
+  `unfixable`) is cut the same way, with its own `_truncated`/`_total` and note. When the
+  result is over the cap even with the main list emptied, the secondary list is cut first,
+  so a small main list (a few `steps`) stays whole beside an oversized one. A list that
   dropped nothing never reports `_truncated` (as `an_empty_preview_is_never_reported_as_cut`
   pins for `blast_radius`), and no cyber read ever reaches `ok_result`'s `INTERNAL`. Enterprise ATT&CK 20.1 fits far under the cap today, so this is a guard, not a feature.
 

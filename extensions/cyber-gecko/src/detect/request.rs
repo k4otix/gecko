@@ -58,6 +58,16 @@ impl PrecisionWindow {
             .ok_or_else(|| DetectError::invalid("window", window_refusal(seconds)))
     }
 
+    /// The window a caller wrote as JSON: a whole number of seconds, written as an
+    /// integer or a whole float, refused with the value as written.
+    pub fn from_json(value: &serde_json::Value) -> Result<PrecisionWindow, DetectError> {
+        gecko_extension_api::whole_number(value)
+            .and_then(|seconds| PrecisionWindow::new(seconds).ok())
+            .ok_or_else(|| {
+                DetectError::invalid("window", window_refusal(gecko_extension_api::shown(value)))
+            })
+    }
+
     /// The window's length in seconds.
     pub fn seconds(&self) -> u64 {
         self.0.get()
@@ -324,6 +334,29 @@ mod tests {
             PrecisionWindow::new(MAX_WINDOW_SECONDS).unwrap().seconds(),
             MAX_WINDOW_SECONDS
         );
+    }
+
+    #[test]
+    fn a_json_window_accepts_a_whole_float_and_refuses_the_rest() {
+        assert_eq!(
+            PrecisionWindow::from_json(&serde_json::json!(3600.0))
+                .unwrap()
+                .seconds(),
+            3600
+        );
+        for bad in [
+            serde_json::json!("60"),
+            serde_json::json!(-1),
+            serde_json::json!(5.5),
+            serde_json::Value::Null,
+        ] {
+            let (field, message) = field_of(PrecisionWindow::from_json(&bad).expect_err("refused"));
+            assert_eq!(field, "window");
+            assert!(
+                message.ends_with(&gecko_extension_api::shown(&bad)),
+                "{message}"
+            );
+        }
     }
 
     #[test]

@@ -781,6 +781,33 @@ mod cyber {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_is_read_as_the_sandbox_reads_it() {
+        let client = connect(cyber_writes()).await;
+        for bad in [json!("60"), json!(-1), json!(5.5)] {
+            let error = envelope(
+                &call(
+                    &client,
+                    "cyber_precision",
+                    json!({ "logic_id": "detections/d", "window": bad }),
+                )
+                .await,
+            );
+            assert_eq!(error["code"], "INVALID_INPUT", "{bad}: {error}");
+            assert_eq!(error["field"], "window", "{bad}: {error}");
+        }
+        // A whole float is a window; the call then fails only on the lost server.
+        let error = envelope(
+            &call(
+                &client,
+                "cyber_precision",
+                json!({ "logic_id": "detections/d", "window": 3600.0 }),
+            )
+            .await,
+        );
+        assert_eq!(error["code"], "TYPEDB_UNREACHABLE", "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_config_typo_still_lists_cyber_and_fails_the_call() {
         let client = connect(server_enabling(policy(), &["cyber", "nope"])).await;
         assert!(names(&client).await.contains("cyber_coverage_gaps"));

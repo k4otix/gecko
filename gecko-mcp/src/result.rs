@@ -311,10 +311,12 @@ pub(crate) fn ok_result<T: Serialize>(value: &T) -> CallToolResult {
 }
 
 /// `value` as a tool result, cut to fit [`MAX_RESULT_BYTES`]. Over the cap, the
-/// arrays `lists` names are cut in order, each keeping its leading entries that fit
-/// and gaining `<list>_truncated: true`, `<list>_total` and a note saying how many
-/// it left out; a list cut to nothing passes the cut on to the next. An empty list
-/// is never cut, so it never reports `_truncated`.
+/// arrays `lists` names (main list first) are cut, each keeping its leading entries
+/// that fit and gaining `<list>_truncated: true`, `<list>_total` and a note saying
+/// how many it left out; a list cut to nothing passes the cut on to the next. The
+/// main list is cut first unless the result is over the cap even without it, so a
+/// small main list stays whole beside an oversized later one. An empty list is never
+/// cut, so it never reports `_truncated`.
 #[cfg(feature = "cyber")]
 pub(crate) fn listed_result(value: Value, lists: &[&str]) -> CallToolResult {
     match fit_lists(value, lists) {
@@ -329,10 +331,20 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     if size(&value)? <= MAX_RESULT_BYTES {
         return Ok(value);
     }
+    let mut order = lists.to_vec();
+    if let Some(main) = lists.first() {
+        let mut without_main = value.clone();
+        if let Some(items) = without_main.get_mut(*main).and_then(Value::as_array_mut) {
+            items.clear();
+        }
+        if size(&without_main)? > MAX_RESULT_BYTES {
+            order.reverse();
+        }
+    }
     let mut notes: Vec<String> = Vec::new();
-    for list in lists {
+    for list in order {
         let Some(items) = value
-            .get_mut(*list)
+            .get_mut(list)
             .and_then(Value::as_array_mut)
             .filter(|items| !items.is_empty())
             .map(std::mem::take)
@@ -360,7 +372,7 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
         if let Some(note) = notes.last_mut() {
             *note = left_out(total - kept.len(), &noun);
         }
-        value[*list] = Value::Array(kept);
+        value[list] = Value::Array(kept);
         value["notes"] = Value::from(notes.clone());
         if size(&value)? <= MAX_RESULT_BYTES {
             break;
@@ -801,13 +813,26 @@ mod tests {
         }
 
         #[test]
-        fn a_secondary_list_alone_over_the_cap_empties_the_main_then_cuts_itself() {
+        fn a_small_main_list_stays_whole_when_the_secondary_is_oversized() {
             let value = json!({ "main": kib_strings(3), "secondary": kib_strings(2000) });
             let body = body(&listed_result(value, &["main", "secondary"]));
-            assert_eq!(body["main_truncated"], true);
-            assert_eq!(body["main"], json!([]));
+            assert_eq!(body["main"].as_array().unwrap().len(), 3);
+            assert!(body.get("main_truncated").is_none(), "{}", body["notes"]);
             assert_eq!(body["secondary_truncated"], true);
-            assert_eq!(body["notes"].as_array().unwrap().len(), 2);
+            assert_eq!(body["secondary_total"], 2000);
+            assert_eq!(body["notes"].as_array().unwrap().len(), 1);
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+        }
+
+        #[test]
+        fn a_main_list_too_big_alone_is_cut_after_the_secondary_is_emptied() {
+            let value = json!({ "main": kib_strings(2000), "secondary": kib_strings(2000) });
+            let body = body(&listed_result(value, &["main", "secondary"]));
+            assert_eq!(body["secondary"], json!([]));
+            assert_eq!(body["secondary_truncated"], true);
+            assert_eq!(body["main_truncated"], true);
+            let kept = body["main"].as_array().unwrap().len();
+            assert!(kept > 0 && kept < 2000, "{kept}");
             assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
         }
     }

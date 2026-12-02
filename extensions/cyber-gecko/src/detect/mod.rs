@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use gecko_extension_api::{
     BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, ExtensionCallback, GraphReader,
-    GraphValue, MemId, RunContext, Visibility, shown, whole_number,
+    GraphValue, MemId, RunContext, Visibility,
 };
 use serde_json::Value;
 
@@ -149,14 +149,24 @@ fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value,
 
 /// `claim`'s sandbox arguments; `method` is required.
 fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
+    let logic_id = req_str(args, "logic_id")?;
+    let technique_id = req_str(args, "technique_id")?;
     let method_str = req_str(args, "method")?;
     let method = DerivationMethod::from_str(&method_str)
         .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
+    let confidence = req_f64(args, "confidence")?;
+    // The confidence is judged before the evidence is read, as the arguments are
+    // documented; `ClaimRequest::new` applies the same rule again.
+    if let Some(refusal) =
+        gecko_extension_api::validation::confidence_refusal(Some(confidence), Some(method))
+    {
+        return Err(refusal);
+    }
     ClaimRequest::new(
-        req_str(args, "logic_id")?,
-        req_str(args, "technique_id")?,
+        logic_id,
+        technique_id,
         method,
-        req_f64(args, "confidence")?,
+        confidence,
         mem_ids(args, "evidence")?,
     )
     .map_err(|e| e.to_string())
@@ -950,9 +960,10 @@ struct AnalyticReading {
 }
 
 /// The `blind_platforms` entries for `platform`, which `claim-platforms($now)` called
-/// blind and not covered, so every live analytic there cannot run. Each read is its
-/// own snapshot: finding no analytic, or one that can run, means a sync landed
-/// between them, and is an error rather than a dropped platform.
+/// blind and not covered, so every live analytic there cannot run. A reader that
+/// gives each read its own snapshot (the sandbox's per-read store) can see a sync
+/// land between them: finding no analytic, or one that can run, is then an error
+/// rather than a dropped platform.
 fn blind_platform_entries(
     platform: &str,
     readings: Vec<AnalyticReading>,
@@ -1207,10 +1218,9 @@ async fn stale_sensor_components(
 /// Reads `precision`'s `window` as a whole number of seconds in
 /// `1..=MAX_WINDOW_SECONDS`; anything else is refused with the value as written.
 fn window_seconds(args: &Value) -> Result<u64, String> {
-    let v = args.get("window").unwrap_or(&Value::Null);
-    whole_number(v)
-        .filter(|w| (1..=MAX_WINDOW_SECONDS).contains(w))
-        .ok_or_else(|| request::window_refusal(shown(v)))
+    PrecisionWindow::from_json(args.get("window").unwrap_or(&Value::Null))
+        .map(|window| window.seconds())
+        .map_err(|e| e.to_string())
 }
 
 /// The start of a trailing `window` ending at `occurred_at`, refused rather than
@@ -1401,19 +1411,19 @@ async fn ensure_logic_and_technique(
     .map(|row| field(row, "concept_id"))
     .collect::<Result<_, _>>()?;
     if retired.is_empty() {
-        let message =
-            format!("no detection logic '{logic_id}' or technique '{technique_id}' in the graph");
         return Err(if logic_exists {
             DetectError::NotFound {
                 resource: "technique".into(),
                 id: technique_id.to_string(),
-                message,
+                message: format!("no technique '{technique_id}' in the graph"),
             }
         } else {
             DetectError::NotFound {
                 resource: "detection-logic".into(),
                 id: logic_id.to_string(),
-                message,
+                message: format!(
+                    "no detection logic '{logic_id}' or technique '{technique_id}' in the graph"
+                ),
             }
         });
     }
@@ -1553,7 +1563,24 @@ mod tests {
     #[tokio::test]
     async fn a_missing_technique_is_not_found_on_technique() {
         let err = existence(vec![vec![row("detections/d")], vec![], vec![]]).await;
+        assert_eq!(err.to_string(), "no technique 'T1' in the graph");
         assert_eq!(not_found(err), ("technique".to_string(), "T1".to_string()));
+    }
+
+    #[test]
+    fn claim_arguments_are_checked_in_their_documented_order() {
+        let err = claim_request(&json!({})).expect_err("nothing given");
+        assert!(err.contains("'logic_id'"), "{err}");
+        let err = claim_request(&json!({ "logic_id": "d" })).expect_err("no technique");
+        assert!(err.contains("'technique_id'"), "{err}");
+        let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1" }))
+            .expect_err("no method");
+        assert!(err.contains("'method'"), "{err}");
+        // An out-of-range confidence is named before a malformed evidence list.
+        let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1",
+            "method": "human-assertion", "confidence": 1.5, "evidence": "ev1" }))
+        .expect_err("two faults");
+        assert!(err.starts_with("confidence"), "{err}");
     }
 
     #[tokio::test]
