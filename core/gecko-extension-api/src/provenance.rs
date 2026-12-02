@@ -1,6 +1,7 @@
 //! Host-minted provenance context threaded through every write-capable op.
 
 use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -20,12 +21,12 @@ pub struct RunScratch {
     /// oldest first.
     retrievals: VecDeque<(MemId, HashSet<ConceptId>)>,
     /// The most retrievals kept; the oldest is dropped past it. `None` is unbounded.
-    cap: Option<usize>,
+    cap: Option<NonZeroUsize>,
 }
 
 impl RunScratch {
     /// A scratch that keeps at most the `cap` most recent retrievals.
-    pub fn with_cap(cap: usize) -> RunScratch {
+    pub fn with_cap(cap: NonZeroUsize) -> RunScratch {
         RunScratch {
             retrievals: VecDeque::new(),
             cap: Some(cap),
@@ -124,7 +125,7 @@ impl RunContext {
     pub fn push_retrieval(&self, ev: MemId, candidates: HashSet<ConceptId>) {
         let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cap) = scratch.cap {
-            while scratch.retrievals.len() >= cap.max(1) {
+            while scratch.retrievals.len() >= cap.get() {
                 scratch.retrievals.pop_front();
             }
         }
@@ -183,7 +184,7 @@ mod tests {
 
     #[test]
     fn a_capped_scratch_drops_the_oldest() {
-        let ctx = ctx(RunScratch::with_cap(2));
+        let ctx = ctx(RunScratch::with_cap(NonZeroUsize::new(2).unwrap()));
         for ev in ["ev1", "ev2", "ev3"] {
             ctx.push_retrieval(MemId::new(ev), cands("b"));
         }
@@ -221,7 +222,7 @@ mod tests {
 
     #[test]
     fn with_scratch_shares_the_given_run() {
-        let scratch: SharedScratch = Arc::new(Mutex::new(RunScratch::with_cap(3)));
+        let scratch: SharedScratch = Arc::new(Mutex::new(RunScratch::with_cap(NonZeroUsize::MIN)));
         let run_id = RunId::new();
         let at = chrono::Utc::now();
         let ctx = RunContext::with_scratch(

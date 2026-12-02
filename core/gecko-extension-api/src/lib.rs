@@ -40,6 +40,7 @@ pub mod okf;
 pub mod provenance;
 pub mod relation_syntax;
 pub mod semantic;
+pub mod validation;
 
 pub use belief_edge::{
     AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, RoleDecl,

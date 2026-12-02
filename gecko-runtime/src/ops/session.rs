@@ -1,6 +1,7 @@
 //! `MemSession`: one run that spans many direct memory calls, so a recall and a
 //! later derive in the session share the retrieval scratch that links them.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -13,7 +14,7 @@ use crate::observer::Observer;
 
 /// The most retrievals a session keeps for linking later derivations; the oldest is
 /// dropped past it.
-pub const MEM_SESSION_SCRATCH_CAP: usize = 64;
+pub const MEM_SESSION_SCRATCH_CAP: NonZeroUsize = NonZeroUsize::new(64).expect("64 is not zero");
 
 /// One run across many direct memory calls, acting as one actor.
 ///
@@ -111,16 +112,19 @@ mod tests {
     fn a_session_scratch_is_capped() {
         let s = session();
         let ctx = s.context(ProvenanceSource::Manual);
-        for i in 0..=MEM_SESSION_SCRATCH_CAP {
+        for i in 0..=MEM_SESSION_SCRATCH_CAP.get() {
             ctx.push_retrieval(
                 MemId::new(format!("ev{i}")),
                 HashSet::from([ConceptId::new("b")]),
             );
         }
-        assert_eq!(ctx.scratch.lock().unwrap().len(), MEM_SESSION_SCRATCH_CAP);
+        assert_eq!(
+            ctx.scratch.lock().unwrap().len(),
+            MEM_SESSION_SCRATCH_CAP.get()
+        );
 
         let run = RunContext::new(ActorId::new("a"), ProvenanceSource::Manual, Utc::now());
-        for i in 0..=MEM_SESSION_SCRATCH_CAP {
+        for i in 0..=MEM_SESSION_SCRATCH_CAP.get() {
             run.push_retrieval(
                 MemId::new(format!("ev{i}")),
                 HashSet::from([ConceptId::new("b")]),
@@ -128,7 +132,7 @@ mod tests {
         }
         assert_eq!(
             run.scratch.lock().unwrap().len(),
-            MEM_SESSION_SCRATCH_CAP + 1
+            MEM_SESSION_SCRATCH_CAP.get() + 1
         );
     }
 

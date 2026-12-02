@@ -221,10 +221,8 @@ async fn each_write_round_trips() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        (sup.mode.as_str(), sup.run_id.as_str()),
-        ("correction", run_id.as_str())
-    );
+    assert_eq!(sup.mode, SupersedeMode::Correction);
+    assert_eq!(sup.run_id, run_id);
     let c = s
         .contest(ContestOpts {
             claims: vec![sup.id.clone(), b.clone()],
@@ -532,6 +530,11 @@ async fn supersede_with_a_lower_tier_is_refused() {
 
 /// A shared tool-derived belief written outside the runtime by `owner`.
 async fn shared_tool_belief(name: &str, owner: &str) -> String {
+    shared_belief(name, owner, DerivationMethod::ExternalTool).await
+}
+
+/// A shared belief derived by `method`, written outside the runtime by `owner`.
+async fn shared_belief(name: &str, owner: &str, method: DerivationMethod) -> String {
     use gecko_engine::db::RouterGraphStore;
     use gecko_engine::db::router::TypeDbRouter;
     use gecko_extension_api::{ActorId, BeliefDraft, EpistemicWriter, RunContext, Visibility};
@@ -563,7 +566,7 @@ async fn shared_tool_belief(name: &str, owner: &str) -> String {
                 valid_to: None,
             },
             &[],
-            DerivationMethod::ExternalTool,
+            method,
         )
         .await
         .expect("shared belief")
@@ -589,4 +592,37 @@ async fn retract_cap_allows_a_fresh_actor_a_shared_belief() {
         .await
         .expect("a shared tool-derived belief is within the cap");
     assert_eq!(state(s.database(), &shared).await, 0);
+}
+
+/// A retract refused by the cap writes nothing, not even the actor's `agent` node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_retract_by_a_fresh_actor_writes_nothing() {
+    let name = unique("gecko_mem_capnowrite");
+    let _cleanup = Cleanup(name.clone());
+    let idx = tempfile::tempdir().unwrap();
+    let rt = runtime(idx.path(), None);
+    let s = session(&rt, &name).await;
+    let held = shared_belief(&name, "agent:owner", DerivationMethod::HumanAssertion).await;
+    let fresh = s
+        .database()
+        .with_actor(ActorName::try_from("agent:fresh".to_string()).unwrap())
+        .mem_session();
+    let err = fresh
+        .retract(retract_opts(&held, Some(Entrenchment::ToolDerived)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_envelope().code,
+        ErrorCode::EntrenchmentViolation,
+        "{err}"
+    );
+    assert_eq!(
+        rows(
+            s.database(),
+            r#"match $a isa agent, has agent-id "agent:fresh";"#
+        )
+        .await,
+        0
+    );
+    assert_eq!(state(s.database(), &held).await, 1);
 }

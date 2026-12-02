@@ -12,7 +12,7 @@ use gecko_engine::sandbox::mem_host::{
     execute_supersede,
 };
 use gecko_extension_api::{
-    DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
+    ActorId, DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
     SupersedeMode,
 };
 use mem_gecko::{MemWriter, RetractReport};
@@ -148,7 +148,7 @@ pub struct SupersedeOutcome {
     /// The new belief.
     pub id: String,
     /// The mode applied: `world-change` or `correction`.
-    pub mode: String,
+    pub mode: SupersedeMode,
 }
 
 /// What a `contest` wrote.
@@ -394,7 +394,7 @@ impl MemSession {
             actor,
             run_id,
             id: reply.id.0,
-            mode: reply.mode.as_str().to_string(),
+            mode: reply.mode,
         })
     }
 
@@ -421,15 +421,12 @@ impl MemSession {
         non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
         let (writer, run_index) = self.indexed_writer("retracting").await?;
-        let ctx = self.context(opts.source);
         if let Some(cap) = opts.max_entrenchment {
-            writer
-                .ensure_actor(&ctx.actor)
-                .await
-                .map_err(|e| self.epistemic(e, "retracting"))?;
-            let read = writer.entrenchment_of(req.id(), &ctx.actor).await;
+            let actor = ActorId::new(self.database().actor.as_str());
+            let read = writer.entrenchment_of(req.id(), &actor).await;
             cap_verdict(req.id(), read, cap).map_err(|e| self.epistemic(e, "retracting"))?;
         }
+        let ctx = self.context(opts.source);
         let result = writer
             .retract_committed(&ctx, req.id().clone(), req.reason())
             .await;
@@ -575,7 +572,7 @@ mod tests {
             actor: "system".into(),
             run_id: "r".into(),
             id: "mem/bel/x".into(),
-            mode: "correction".into(),
+            mode: SupersedeMode::Correction,
         };
         assert_eq!(serde_json::to_value(&sup).unwrap()["mode"], "correction");
     }

@@ -528,9 +528,7 @@ impl GeckoMcp {
             as_of,
             known_at,
             max_chunks: input.max_chunks,
-            source: ProvenanceSource::Tool {
-                name: "recall".to_string(),
-            },
+            source: tool("recall"),
         };
         Ok(match self.session.recall(opts).await {
             Ok(outcome) => recall_result(&outcome),

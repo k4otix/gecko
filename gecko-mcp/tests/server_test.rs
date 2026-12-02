@@ -31,14 +31,7 @@ fn writes_policy() -> ToolPolicy {
     ToolPolicy::new(false, true, Vec::new(), NonZeroUsize::new(4).unwrap()).expect("a valid policy")
 }
 
-const WRITES: [&str; 6] = [
-    "remember",
-    "derive",
-    "supersede",
-    "contest",
-    "retract",
-    "rests_on",
-];
+const WRITES: [&str; 6] = gecko_mcp::WRITE_TOOLS;
 
 fn query_policy() -> ToolPolicy {
     policy_with(true, Vec::new(), 4)
@@ -156,6 +149,12 @@ async fn a_disabled_tool_is_refused_at_dispatch() {
         )
         .await;
     assert!(outcome.is_err(), "{outcome:?}");
+    for tool in WRITES {
+        let outcome = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(args(minimal(tool))))
+            .await;
+        assert!(outcome.is_err(), "{tool}: {outcome:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -491,6 +490,20 @@ async fn the_tools_carry_their_hints() {
     let sync = hints("sync");
     assert_eq!(sync.destructive_hint, Some(true));
     assert_eq!(sync.idempotent_hint, Some(true));
+
+    let client = serve(writes_policy()).await;
+    let listed = tools(&client).await;
+    for tool in WRITES {
+        let hints = listed
+            .iter()
+            .find(|t| t.name == tool)
+            .and_then(|t| t.annotations.clone())
+            .unwrap_or_else(|| panic!("{tool} carries annotations"));
+        let destructive = matches!(tool, "supersede" | "retract");
+        assert_eq!(hints.destructive_hint, Some(destructive), "{tool}");
+        assert_eq!(hints.read_only_hint, Some(false), "{tool}");
+        assert_eq!(hints.idempotent_hint, Some(false), "{tool}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

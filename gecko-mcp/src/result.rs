@@ -116,10 +116,11 @@ fn radius_cut(dropped: usize) -> String {
     )
 }
 
-/// The tool result of a committed retraction, which is never an error: a blast
-/// radius that could not be read is `null` with a note, and one whose result would
-/// exceed [`MAX_RESULT_BYTES`] keeps the leading ids that fit, with
-/// `blast_radius_truncated`, `blast_radius_total` and a note.
+/// The tool result of a committed retraction: a blast radius that could not be read
+/// is `null` with a note, an oversized `blast_radius_error` is cut to its head with a
+/// note, and a radius whose result would exceed [`MAX_RESULT_BYTES`] keeps the
+/// leading ids that fit, with `blast_radius_truncated`, `blast_radius_total` and a
+/// note. Only an id the caller sent over the limit can still make it an error.
 pub(crate) fn retract_result(outcome: RetractOutcome, mut notes: Vec<String>) -> CallToolResult {
     if outcome.blast_radius.is_none() {
         notes.push("the retraction committed; its blast radius could not be read".to_string());
@@ -130,15 +131,35 @@ pub(crate) fn retract_result(outcome: RetractOutcome, mut notes: Vec<String>) ->
         blast_radius_total: None,
         notes,
     };
-    let json = match serialize(&result, "serializing the retract result") {
+    let mut json = match serialize(&result, "serializing the retract result") {
         Ok(json) => json,
         Err(e) => return err_result(&e, vec![]),
     };
+    if json.len() > MAX_RESULT_BYTES
+        && let Some(error) = result.outcome.blast_radius_error.take()
+    {
+        let original = error.len();
+        result.notes.push(format!(
+            "blast_radius_error of {original} bytes exceeds the {MAX_RESULT_BYTES}-byte \
+             result limit and was cut to the head that fits"
+        ));
+        let with_note = match serialize(&result, "serializing the retract result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+        let budget = MAX_RESULT_BYTES
+            .saturating_sub(with_note.len())
+            .saturating_sub(",\"blast_radius_error\":\"\"".len());
+        result.outcome.blast_radius_error = Some(cut_head(error, budget));
+        json = match serialize(&result, "serializing the retract result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+    }
     let Some(ids) = result
         .outcome
         .blast_radius
-        .take()
-        .filter(|_| json.len() > MAX_RESULT_BYTES)
+        .take_if(|ids| !ids.is_empty() && json.len() > MAX_RESULT_BYTES)
     else {
         return structured(json);
     };
@@ -599,6 +620,38 @@ mod tests {
                 .unwrap()
                 .contains("the retraction committed; its blast radius could not be read")
         );
+    }
+
+    #[test]
+    fn an_oversized_radius_error_is_cut_not_an_error() {
+        let huge = "x".repeat(2 * MAX_RESULT_BYTES);
+        let result = retract_result(retracted(None, Some(&huge)), vec![]);
+        assert_eq!(result.is_error, Some(false), "the retraction committed");
+        let body = result.structured_content.clone().expect("structured");
+        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+        assert!(body["blast_radius"].is_null());
+        let error = body["blast_radius_error"].as_str().unwrap();
+        assert!(!error.is_empty() && error.len() < huge.len());
+        assert!(
+            body["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().contains("was cut")),
+            "{}",
+            body["notes"]
+        );
+    }
+
+    #[test]
+    fn an_empty_radius_is_never_reported_as_cut() {
+        let huge_id = "i".repeat(2 * MAX_RESULT_BYTES);
+        let mut outcome = retracted(Some(vec![]), None);
+        outcome.id = huge_id;
+        let result = retract_result(outcome, vec![]);
+        let text = format!("{result:?}");
+        assert!(!text.contains("blast-radius ids were left out"));
+        assert!(!text.contains("blast_radius_truncated"));
     }
 
     #[test]

@@ -637,5 +637,12 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
         "{err:?}"
     );
     assert_eq!(supersessions_of(&fx, &held).await, 0);
+    let agents = fx
+        .raw_fetch(r#"match $a isa agent, has agent-id "agent-fresh"; fetch { "a": $a.agent-id };"#)
+        .await;
+    assert!(
+        agents.is_empty(),
+        "a refused supersede writes nothing: {agents:?}"
+    );
     fx.drop_db().await;
 }

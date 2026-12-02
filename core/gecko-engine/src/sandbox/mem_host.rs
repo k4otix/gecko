@@ -33,6 +33,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
     EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
@@ -208,39 +209,17 @@ impl std::error::Error for MemInputError {}
 
 type Input<T> = Result<T, MemInputError>;
 
-/// Refuses a list naming one id more than once, with the writer's wording.
-fn no_duplicates(field: &str, ids: &[MemId], what: &str, noun: &str) -> Input<()> {
-    let mut seen = std::collections::HashSet::new();
-    match ids.iter().find(|id| !seen.insert(&id.0)) {
-        Some(dup) => Err(MemInputError::writer_rule(
-            field,
-            format!("{what} names {noun} {} more than once", dup.0),
-        )),
-        None => Ok(()),
-    }
+/// A refusal the writer also makes, on `field`, in the writer's words.
+fn writer_rule(field: &str, refusal: Option<String>) -> Input<()> {
+    refusal.map_or(Ok(()), |m| Err(MemInputError::writer_rule(field, m)))
 }
 
-/// Refuses a confidence outside `[0.0, 1.0]`, and one of 1.0 for a probabilistic
-/// `method` (invariant 7), in the writer's words.
-fn check_confidence(confidence: Option<f64>, method: Option<DerivationMethod>) -> Input<()> {
-    let Some(c) = confidence else {
-        return Ok(());
-    };
-    if !(0.0..=1.0).contains(&c) {
-        return Err(MemInputError::writer_rule(
-            "confidence",
-            format!("confidence must be a number in [0.0, 1.0], got {c}"),
-        ));
-    }
-    match method {
-        Some(m) if m.probabilistic() && c >= 1.0 => Err(MemInputError::writer_rule(
-            "confidence",
-            format!(
-                "a '{}' belief must carry confidence below 1.0 (invariant 7)",
-                m.as_str()
-            ),
-        )),
-        _ => Ok(()),
+/// Refuses a window given in full that is empty or inverted; one with an open start
+/// is checked by the writer against the call's time.
+fn check_window(valid_from: Option<DateTime>, valid_to: Option<DateTime>) -> Input<()> {
+    match valid_from {
+        Some(vf) => writer_rule("valid_to", validation::window_refusal(vf, valid_to)),
+        None => Ok(()),
     }
 }
 
@@ -280,8 +259,15 @@ impl DeriveRequest {
         valid_from: Option<DateTime>,
         valid_to: Option<DateTime>,
     ) -> Input<Self> {
-        check_confidence(confidence, Some(method))?;
-        no_duplicates("evidence", &evidence, "derive", "evidence")?;
+        writer_rule(
+            "confidence",
+            validation::confidence_refusal(confidence, Some(method)),
+        )?;
+        writer_rule(
+            "evidence",
+            validation::duplicate_refusal(&evidence, "derive", "evidence"),
+        )?;
+        check_window(valid_from, valid_to)?;
         Ok(Self {
             text,
             evidence,
@@ -322,7 +308,11 @@ impl SupersedeRequest {
     ) -> Input<Self> {
         let probabilistic =
             (entrenchment == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
-        check_confidence(confidence, probabilistic)?;
+        writer_rule(
+            "confidence",
+            validation::confidence_refusal(confidence, probabilistic),
+        )?;
+        check_window(valid_from, valid_to)?;
         Ok(Self {
             old,
             text,
@@ -345,13 +335,7 @@ pub struct ContestRequest {
 impl ContestRequest {
     /// An anomaly over at least two distinct `claims`.
     pub fn new(claims: Vec<MemId>) -> Input<Self> {
-        if claims.len() < 2 {
-            return Err(MemInputError::writer_rule(
-                "claims",
-                "contest requires at least two claims",
-            ));
-        }
-        no_duplicates("claims", &claims, "contest", "claim")?;
+        writer_rule("claims", validation::contest_refusal(&claims))?;
         Ok(Self { claims })
     }
 }
@@ -403,19 +387,10 @@ impl RestsOnRequest {
                 "mem call field 'assumptions' must be a non-empty id",
             ));
         }
-        if assumptions.is_empty() {
-            return Err(MemInputError::writer_rule(
-                "assumptions",
-                "rests_on requires at least one assumption",
-            ));
-        }
-        no_duplicates("assumptions", &assumptions, "rests_on", "assumption")?;
-        if assumptions.contains(&resting) {
-            return Err(MemInputError::writer_rule(
-                "assumptions",
-                format!("rests_on: {} cannot rest on itself", resting.0),
-            ));
-        }
+        writer_rule(
+            "assumptions",
+            validation::rests_on_refusal(&resting, &assumptions),
+        )?;
         Ok(Self {
             resting,
             assumptions,
@@ -1869,6 +1844,39 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");
+    }
+
+    /// An empty or inverted window given in full is refused before the writer runs,
+    /// on `valid_to`, in the writer's words.
+    #[tokio::test]
+    async fn an_inverted_window_is_refused_before_io() {
+        let text = "invalid input: valid_to 2026-01-01T00:00:00+00:00 must be after valid_from \
+                    2026-01-02T00:00:00+00:00: the window [valid_from, valid_to) would be empty";
+        for (func, args) in [
+            (
+                MemHostFn::Derive,
+                json!({"text": "t", "valid_from": "2026-01-02T00:00:00Z", "valid_to": "2026-01-01T00:00:00Z"}),
+            ),
+            (
+                MemHostFn::Supersede,
+                json!({"old": "o", "text": "t", "valid_from": "2026-01-02T00:00:00Z", "valid_to": "2026-01-01T00:00:00Z"}),
+            ),
+        ] {
+            let (out, probe) = write_call(func, args.clone()).await;
+            assert_eq!(out.unwrap_err(), text, "{args}");
+            assert_eq!(probe.probed(), None, "{args}");
+        }
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        let e = DeriveRequest::new(
+            "t".into(),
+            vec![],
+            DerivationMethod::LlmSynthesis,
+            None,
+            Some(t("2026-01-02T00:00:00Z")),
+            Some(t("2026-01-02T00:00:00Z")),
+        )
+        .unwrap_err();
+        assert_eq!(e.field, "valid_to");
     }
 
     #[test]

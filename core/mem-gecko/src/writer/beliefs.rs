@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DateTime, DerivationMethod,
     Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
@@ -44,9 +45,8 @@ pub struct RetractReport {
 
 impl MemWriter {
     /// The entrenchment tier of belief `id` as `actor` sees it: `None` when the
-    /// belief is absent, not visible to `actor`, or has no readable tier, and
-    /// always `None` until `actor` has an `agent` node (see
-    /// [`ensure_actor`](Self::ensure_actor)).
+    /// belief is absent, not visible to `actor`, or has no readable tier. An actor
+    /// with no `agent` node yet reads team and shared beliefs.
     pub async fn entrenchment_of(
         &self,
         id: &MemId,
@@ -97,16 +97,6 @@ impl MemWriter {
                 ))
             });
         Ok(RetractReport { radius })
-    }
-
-    /// Writes `actor`'s `agent` node unless it already exists, so a read that checks
-    /// visibility for `actor` can bind it.
-    pub async fn ensure_actor(&self, actor: &ActorId) -> Result<()> {
-        let (q, v, r) = tql::agent_read(actor);
-        if self.graph.read(&q, &v, &r).await?.is_empty() {
-            self.graph.write(&[tql::ensure_agent_id(actor)]).await?;
-        }
-        Ok(())
     }
 
     /// Reads the stored `entrenchment` tier of a belief visible to `actor`
@@ -186,14 +176,7 @@ pub(super) fn draft_valid_from(ctx: &RunContext, b: &BeliefDraft) -> DateTime {
 /// Refuses a world-time window `[vf, vt)` that is empty or inverted: when `vt` is
 /// given it must be strictly after `vf`.
 pub(crate) fn validate_window(vf: DateTime, vt: Option<DateTime>) -> Result<()> {
-    match vt {
-        Some(vt) if vt <= vf => Err(EpistemicError::InvalidInput(format!(
-            "valid_to {} must be after valid_from {}: the window [valid_from, valid_to) would be empty",
-            vt.to_rfc3339(),
-            vf.to_rfc3339()
-        ))),
-        _ => Ok(()),
-    }
+    refused(validation::window_refusal(vf, vt))
 }
 
 /// Rewrites a row-count mismatch on a retrieval-provenance op of belief `id` into an
@@ -349,9 +332,6 @@ impl EpistemicWriter for MemWriter {
         // draft carries one, else it INHERITS the old belief's tier (a revision
         // preserves entrenchment) — falling back to "inferred" only when the old tier
         // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
-        // The guard's visibility read binds the actor's `agent` node, so it must exist
-        // before the read, or a first-time actor would read no tier and skip the guard.
-        self.ensure_actor(&ctx.actor).await?;
         let old_entrenchment = self.read_entrenchment(&old, &ctx.actor).await?;
         let new_entrenchment: &str = match new.entrenchment {
             Some(e) => e.as_str(),
@@ -439,18 +419,7 @@ impl EpistemicWriter for MemWriter {
     }
 
     async fn contest(&self, ctx: &RunContext, claims: &[MemId]) -> Result<AnomalyId> {
-        if claims.len() < 2 {
-            return Err(EpistemicError::InvalidInput(
-                "contest requires at least two claims".into(),
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        if let Some(dup) = claims.iter().find(|c| !seen.insert(&c.0)) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "contest names claim {} more than once",
-                dup.0
-            )));
-        }
+        refused(validation::contest_refusal(claims))?;
         let anomaly = mint("mem/anom");
         let ops = tql::contest_ops(ctx, &anomaly, claims);
         let last = ops.len() - 1;
@@ -473,24 +442,7 @@ impl EpistemicWriter for MemWriter {
         resting: MemId,
         assumptions: &[MemId],
     ) -> Result<()> {
-        if assumptions.is_empty() {
-            return Err(EpistemicError::InvalidInput(
-                "rests_on requires at least one assumption".into(),
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        if let Some(dup) = assumptions.iter().find(|a| !seen.insert(&a.0)) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "rests_on names assumption {} more than once",
-                dup.0
-            )));
-        }
-        if assumptions.contains(&resting) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "rests_on: {} cannot rest on itself",
-                resting.0
-            )));
-        }
+        refused(validation::rests_on_refusal(&resting, assumptions))?;
         let ops = tql::rests_on_ops(ctx, &resting, assumptions);
         let last = ops.len() - 1;
         let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
@@ -724,14 +676,9 @@ fn unexplained_refusal(
 
 /// Refuses an evidence list that names one id more than once.
 pub(super) fn validate_evidence(evidence: &[MemId]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    match evidence.iter().find(|e| !seen.insert(&e.0)) {
-        Some(dup) => Err(EpistemicError::InvalidInput(format!(
-            "derive names evidence {} more than once",
-            dup.0
-        ))),
-        None => Ok(()),
-    }
+    refused(validation::duplicate_refusal(
+        evidence, "derive", "evidence",
+    ))
 }
 
 /// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of
@@ -740,22 +687,10 @@ pub(super) fn validate_confidence(
     confidence: Option<f64>,
     method: Option<DerivationMethod>,
 ) -> Result<()> {
-    let Some(c) = confidence else {
-        return Ok(());
-    };
-    if !(0.0..=1.0).contains(&c) {
-        return Err(EpistemicError::InvalidInput(format!(
-            "confidence must be a number in [0.0, 1.0], got {c}"
-        )));
-    }
-    if let Some(m) = method
-        && m.probabilistic()
-        && c >= 1.0
-    {
-        return Err(EpistemicError::InvalidInput(format!(
-            "a '{}' belief must carry confidence below 1.0 (invariant 7)",
-            m.as_str()
-        )));
-    }
-    Ok(())
+    refused(validation::confidence_refusal(confidence, method))
+}
+
+/// A refusal's words as an `InvalidInput`; no refusal is `Ok`.
+fn refused(refusal: Option<String>) -> Result<()> {
+    refusal.map_or(Ok(()), |m| Err(EpistemicError::InvalidInput(m)))
 }
