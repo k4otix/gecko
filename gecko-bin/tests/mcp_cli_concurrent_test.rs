@@ -1,7 +1,9 @@
 //! A `gecko` CLI run beside a live in-process MCP session on the same database,
 //! against live TypeDB (`localhost:1729`): the session's runtime holds the index
 //! lock, so the CLI run commits its belief but leaves the index file alone, while
-//! the holder keeps saving. Runs beyond the permit count wait and all complete.
+//! the holder keeps saving. The session's `recall` sees the CLI run's belief with
+//! no restart, and records its retrieval as a tool's. Runs beyond the permit count
+//! wait and all complete.
 //! Each test uses throwaway databases; the real `gecko` database is never reached.
 
 use std::path::{Path, PathBuf};
@@ -182,6 +184,29 @@ async fn run(client: &RunningService<RoleClient, ()>, concept_id: &str) -> CallT
         .expect("a tool result")
 }
 
+async fn recall(client: &RunningService<RoleClient, ()>, args: Value) -> CallToolResult {
+    let args = args.as_object().expect("an object").clone();
+    client
+        .call_tool(CallToolRequestParams::new("recall").with_arguments(args))
+        .await
+        .expect("a tool result")
+}
+
+/// The texts a successful recall returned.
+fn recalled_texts(result: &CallToolResult) -> Vec<String> {
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let body = result
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("no structured content: {result:?}"));
+    body["chunks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("chunks: {body}"))
+        .iter()
+        .map(|c| c["text"].as_str().expect("a text").to_string())
+        .collect()
+}
+
 /// The structured content of a successful tool result.
 fn success(result: &CallToolResult) -> Value {
     assert_eq!(result.is_error, Some(false), "{result:?}");
@@ -224,6 +249,56 @@ async fn a_cli_run_beside_an_mcp_session_never_overwrites_the_index() {
 
     success(&run(&client, "playbooks/first").await);
     assert_ne!(bytes(&file), saved, "the lock holder still saves");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_recall_sees_a_cli_run_without_a_restart() {
+    let rig = Rig::with("");
+    let db = TestDb::new("mcp_recall");
+    setup(&rig, &db.name).await;
+    let client = serve(&rig, &db.name).await;
+    success(&run(&client, "playbooks/first").await);
+
+    let before = recalled_texts(&recall(&client, json!({"text": "second claim"})).await);
+    assert!(!before.contains(&"second claim".to_string()), "{before:?}");
+
+    let (ok, stdout, stderr) = gecko(&rig, &db.name, false, &["run", "playbooks/second"]).await;
+    assert!(ok, "{stdout}{stderr}");
+
+    let after = recalled_texts(&recall(&client, json!({"text": "second claim"})).await);
+    assert!(after.contains(&"second claim".to_string()), "{after:?}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_recall_records_a_tool_retrieval() {
+    let rig = Rig::with("");
+    let db = TestDb::new("mcp_recall_rec");
+    setup(&rig, &db.name).await;
+    let client = serve(&rig, &db.name).await;
+    success(&run(&client, "playbooks/first").await);
+
+    let result = recall(&client, json!({"text": "first claim"})).await;
+    assert_eq!(recalled_texts(&result), vec!["first claim".to_string()]);
+    let run_id = result.structured_content.as_ref().unwrap()["run_id"]
+        .as_str()
+        .expect("a run id")
+        .to_string();
+    let tql = format!(
+        "match $re isa retrieval-event; $run isa doc-run, has run-id \"{run_id}\"; \
+         source-link (memory: $re, origin: $run), has origin-kind $k; select $k;"
+    );
+    let (ok, stdout, stderr) = gecko(&rig, &db.name, true, &["query", &tql]).await;
+    assert!(ok, "query failed:\n{stdout}{stderr}");
+    let doc: Value = serde_json::from_str(stdout.trim()).expect("query JSON");
+    let kinds: Vec<&str> = doc["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rows: {doc}"))
+        .iter()
+        .map(|r| r["k"]["value"].as_str().expect("a kind"))
+        .collect();
+    assert_eq!(kinds, vec!["tool"], "{doc}");
     client.cancel().await.expect("client closes");
 }
 

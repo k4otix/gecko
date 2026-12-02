@@ -346,9 +346,8 @@ same process) holds it or because the lock file cannot be created or locked, sti
 commits to TypeDB and keeps its index changes in memory; when the run changed the index,
 it says so (`IndexNotSaved`, a `note:` on stderr in the CLI). A runtime kept across runs
 takes the lock at a later run once it is free, rereading the file and reconciling with
-the graph. Until then, and until the per-database watermark lands, the holder's recall
-misses beliefs other processes wrote until it next reconciles: after an eviction, in a
-new runtime, or when it took over the lock. Lock files stay on disk, even after
+the graph. The holder sees beliefs other processes wrote at its next recall or run, when
+the database's watermark has moved (below). Lock files stay on disk, even after
 `drop_database`: deleting one another process holds would let a third lock a fresh file
 at the same path, making two writers. A drop while another process holds the lock
 leaves the index file in place and warns. Databases that share an index file (names
@@ -358,9 +357,13 @@ first's saves.
 
 `gecko-mcp` takes that lock on first index use, not at startup, and holds it for the
 session. While it runs, CLI runs on that database leave their index changes unsaved
-(they say so), and the server's recall misses their beliefs until it restarts, until
-the per-database watermark lands. One server serves one database, and it sends no live
-MCP notifications. If the client closes stdin while a `run` is in flight, the server
+(they say so); the server's next `recall` or `run` reconciles their beliefs in
+(`an_mcp_recall_sees_a_cli_run_without_a_restart`). One server serves one database, and
+it sends no live MCP notifications. A present-state `recall` with `[semantic_index]`
+enabled and an embedder that cannot be used (unknown, `candle` not compiled in, the model
+not fetched) fails with its typed error rather than falling back to results not matched
+to its text; a temporal `recall` (`as_of`/`known_at`) never opens the index and still
+works. If the client closes stdin while a `run` is in flight, the server
 waits up to five seconds for its reply and then shuts down without waiting for the run
 to finish: writes the run already committed stay in TypeDB, and the index catches up
 at the next reconcile. `sync` re-checks only the last component of the canonical
@@ -370,12 +373,17 @@ directory itself can still be swapped between that re-check and the parse `sync_
 runs on the blocking pool; either can redirect the parse outside the sync roots.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
-database's index once and reconciles it on the first run, then again only after an
-update to it failed: a reconciliation that could not embed or store an item (for
-example before the model is fetched), or a run's post-commit index update. Until that
-next run, recall misses the affected beliefs. A write another process makes to the
-same database is not seen at all by an open index; it is picked up when the index is
-next opened, after `GeckoRuntime::evict_index` or in a new runtime.
+database's index once and reconciles it on the first use. Before every later use (a
+run, or `Database::recall`) it reads the database's watermark, one read of the counts of
+`belief-validity` rows, closed rows and non-retrieval episodes with their latest stamps,
+and reconciles again when the watermark has moved since the last clean reconciliation,
+or after an update to the index failed: a reconciliation that could not embed or store
+an item (for example before the model is fetched), or a run's post-commit index update.
+Until that next use, recall misses the affected beliefs. Two costs are accepted. A write
+the holder's own run makes moves the watermark too, so its next use reconciles once,
+finding matching ids and embedding nothing. And time passing moves no watermark: a
+belief whose window ends stays in the index as a stale extra until the next
+reconciliation, which the authoritative `gate` keeps out of every recall.
 
 A belief is indexed while it has a currently believed row that has not ended
 (`index_membership_follows_current_intervals_not_state`). Time passing only removes
@@ -388,8 +396,8 @@ A correction that inherits the old belief's rows indexes the new belief without 
 them, so when every inherited row has already ended the new belief is a stale extra too,
 until the next reconciliation.
 Recall never returns a stale extra, because the authoritative `gate` filters it. In a
-long-lived host that reconciliation is the next startup or the next run after an index
-failure.
+long-lived host that reconciliation is the next use after the watermark moves or an
+index update fails.
 
 ## A long-lived host's async workers
 
