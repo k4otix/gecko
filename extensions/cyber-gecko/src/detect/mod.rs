@@ -46,7 +46,15 @@
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
+mod error;
 mod recommend;
+mod request;
+
+pub use error::DetectError;
+pub use request::{
+    ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
+    PrecisionWindow,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -66,10 +74,6 @@ const DETECT_FNS: [&str; 6] = [
     "recommend_sources",
     "precision",
 ];
-
-/// The analyst verdicts accepted by `disposition`, matching the schema's
-/// `detection-verdict @values(...)`.
-const VERDICTS: [&str; 3] = ["true-positive", "false-positive", "benign-true"];
 
 /// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`
 /// and the belief-edge writer `edges`. Every other extension call falls through to
@@ -128,16 +132,23 @@ async fn claim(
     ctx: &RunContext,
     args: &Value,
 ) -> Result<Value, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let technique_id = req_str(args, "technique_id")?;
     let method_str = req_str(args, "method")?;
     let method = DerivationMethod::from_str(&method_str)
         .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
-    let confidence = req_f64(args, "confidence")?;
-    if !(0.0..=1.0).contains(&confidence) {
-        return Err(format!("confidence {confidence} is outside [0.0, 1.0]"));
-    }
-    let evidence = mem_ids(args, "evidence")?;
+    let ClaimRequest {
+        logic_id,
+        technique_id,
+        method,
+        confidence,
+        evidence,
+    } = ClaimRequest::new(
+        req_str(args, "logic_id")?,
+        req_str(args, "technique_id")?,
+        method,
+        req_f64(args, "confidence")?,
+        mem_ids(args, "evidence")?,
+    )
+    .map_err(|e| e.to_string())?;
 
     // Refuse to assert a claim about a logic or technique that does not exist.
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
@@ -189,14 +200,25 @@ async fn disposition(
     args: &Value,
 ) -> Result<Value, String> {
     let logic_id = req_str(args, "logic_id")?;
-    let verdict = req_str(args, "verdict")?;
-    if !VERDICTS.contains(&verdict.as_str()) {
-        return Err(format!(
-            "unknown verdict {verdict:?}; expected one of {VERDICTS:?}"
-        ));
-    }
+    let raw_verdict = req_str(args, "verdict")?;
+    let verdict = DetectionVerdict::from_str(&raw_verdict).ok_or_else(|| {
+        let names: Vec<&str> = DetectionVerdict::ALL.iter().map(|v| v.as_str()).collect();
+        format!("unknown verdict {raw_verdict:?}; expected one of {names:?}")
+    })?;
     // Alert references, if supplied, back the disposition belief.
-    let evidence = mem_ids(args, "evidence")?;
+    let DispositionRequest {
+        logic_id,
+        verdict,
+        method,
+        evidence,
+    } = DispositionRequest::new(
+        logic_id,
+        verdict,
+        DerivationMethod::HumanAssertion,
+        mem_ids(args, "evidence")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let verdict = verdict.as_str();
     ensure_concept(graph, &logic_id).await?;
 
     let belief = BeliefDraft {
@@ -215,19 +237,10 @@ async fn disposition(
             "dispositioned-logic".into(),
             GraphValue::from(logic_id.as_str()),
         )],
-        attrs: vec![(
-            "detection-verdict".into(),
-            GraphValue::from(verdict.as_str()),
-        )],
+        attrs: vec![("detection-verdict".into(), GraphValue::from(verdict))],
     };
     let belief_id = edges
-        .assert_belief_with_edges(
-            ctx,
-            belief,
-            &evidence,
-            DerivationMethod::HumanAssertion,
-            &[edge],
-        )
+        .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1129,22 +1142,13 @@ async fn stale_sensor_components(graph: &Arc<dyn GraphReader>) -> Result<Vec<Val
         .collect())
 }
 
-/// The longest `precision` window: 100 Julian years (`100 * 365.25 * 86_400` seconds).
-const MAX_WINDOW_SECONDS: u64 = 3_155_760_000;
-
 /// Reads `precision`'s `window` as a whole number of seconds in
 /// `1..=MAX_WINDOW_SECONDS`; anything else is refused with the value as written.
 fn window_seconds(args: &Value) -> Result<u64, String> {
     let v = args.get("window").unwrap_or(&Value::Null);
     whole_number(v)
         .filter(|w| (1..=MAX_WINDOW_SECONDS).contains(w))
-        .ok_or_else(|| {
-            format!(
-                "precision 'window' must be an integer number of seconds from 1 to \
-                 {MAX_WINDOW_SECONDS} (100 years), got {}",
-                shown(v)
-            )
-        })
+        .ok_or_else(|| request::window_refusal(shown(v)))
 }
 
 /// The start of a trailing `window` ending at `occurred_at`, refused rather than
@@ -1174,7 +1178,10 @@ async fn precision(
     args: &Value,
 ) -> Result<Value, String> {
     let logic_id = req_str(args, "logic_id")?;
-    let window = window_seconds(args)?;
+    let window = PrecisionWindow::new(window_seconds(args)?).map_err(|e| e.to_string())?;
+    let PrecisionRequest { logic_id, window } =
+        PrecisionRequest::new(logic_id, window).map_err(|e| e.to_string())?;
+    let window = window.seconds();
     let cutoff = window_cutoff(ctx.occurred_at, window)?;
 
     let rows = graph
