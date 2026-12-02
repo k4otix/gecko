@@ -19,6 +19,7 @@ use gecko_extension_api::{
     validate_read_rows,
 };
 use tokio::sync::{Mutex, OnceCell};
+use typedb_driver::Transaction;
 use typedb_driver::answer::QueryAnswer;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
@@ -320,6 +321,76 @@ impl GraphReader for RouterGraphStore {
             collect_documents(answer).await
         };
         read.await.map_err(|e| self.op_error(handle, e))
+    }
+}
+
+/// A [`GraphReader`] answering every read from one read transaction, so a caller
+/// making several reads sees one snapshot of the database. The transaction closes
+/// when the reader is dropped.
+pub struct TransactionReader {
+    handle: GraphHandle,
+    tx: Transaction,
+}
+
+impl TransactionReader {
+    /// Opens the read transaction the reader answers from.
+    pub async fn open(handle: GraphHandle) -> Result<TransactionReader, DbError> {
+        let tx = handle.begin_read().await?;
+        Ok(TransactionReader { handle, tx })
+    }
+
+    fn op_error(&self, err: GraphOpError) -> EpistemicError {
+        match err {
+            GraphOpError::Driver(e) => match self.handle.connection_failure(&e) {
+                Some(DbError::Unreachable(message)) => EpistemicError::Unreachable(message),
+                Some(other) => store_err(other),
+                None => store_err(e),
+            },
+            GraphOpError::Refused(e) => e,
+        }
+    }
+}
+
+#[async_trait]
+impl GraphReader for TransactionReader {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        let read = async {
+            let answer = if vars.is_empty() {
+                self.tx.query(query).await?
+            } else {
+                let mut given = GivenRows::new(vars.to_vec(), 1);
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+                self.tx.query_with_rows(query, given).await?
+            };
+            collect_documents(answer).await
+        };
+        read.await.map_err(|e| self.op_error(e))
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        validate_read_rows(vars, rows)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = async {
+            let mut given = GivenRows::new(vars.to_vec(), rows.len());
+            for row in rows {
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+            }
+            let answer = self.tx.query_with_rows(query, given).await?;
+            collect_documents(answer).await
+        };
+        read.await.map_err(|e| self.op_error(e))
     }
 }
 

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
 use gecko_engine::db::write_stamp::StepClock;
-use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore};
+use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, TransactionReader};
 use gecko_extension_api::{EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
@@ -219,6 +219,34 @@ async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
         store.take_unreachable(),
         Some(DbError::Unreachable(_))
     ));
+}
+
+/// A transaction reader whose server goes away mid-view reports the loss as
+/// unreachable and drops the dead connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_mid_view_is_unreachable_and_drops_it() {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_view_cut");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let reader = TransactionReader::open(router.graph_handle().await.expect("handle"))
+        .await
+        .expect("a read transaction opens");
+    let read = "match $c isa concept; fetch { \"c\": $c.concept-id };";
+    reader
+        .read(read, &[], &[])
+        .await
+        .expect("the reader reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), reader.read(read, &[], &[]))
+        .await
+        .expect("a lost server fails the read in time")
+        .expect_err("the server is gone");
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    assert!(!conn.is_connected(), "the lost driver is discarded");
 }
 
 /// A sensor check and an index reconciliation over a store whose server went away

@@ -21,6 +21,7 @@ mod fixture_functions;
 mod gate_visibility;
 mod interval_reads;
 mod intervals;
+mod reads_snapshot;
 mod recall;
 mod rests_on;
 mod retract;

@@ -80,7 +80,7 @@ pub const CORE_MIGRATIONS: &[SchemaMigration] = &[
     ),
 ];
 
-pub use graph_store::{RouterGraphStore, run_graph_writes};
+pub use graph_store::{RouterGraphStore, TransactionReader, run_graph_writes};
 pub use label::validate_schema_label;
 pub use router::{GraphHandle, WriteTransaction};
 
