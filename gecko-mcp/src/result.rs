@@ -3,8 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use gecko_runtime::{
-    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RecallOutcome,
-    RetractOutcome, RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
+    BeliefCard, BeliefListOutcome, BlastRadiusPreview, ErrorEnvelope, ExecutionFailure,
+    ExecutionOutcome, Observer, ProvenanceOutcome, QueryOutcome, RecallOutcome, RetractOutcome,
+    RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
@@ -185,6 +186,108 @@ pub(crate) fn retract_result(outcome: RetractOutcome, mut notes: Vec<String>) ->
     }
     result.notes[0] = radius_cut(total - kept.len());
     result.outcome.blast_radius = Some(kept);
+    ok_result(&result)
+}
+
+/// `value` as a tool result, or, over [`MAX_RESULT_BYTES`], an `INVALID_INPUT` on
+/// `field`, the argument that bounds the result's size.
+fn bounded<T: Serialize>(value: &T, what: &str, field: &str, advice: &str) -> CallToolResult {
+    let json = match serialize(value, &format!("serializing the {what}")) {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES {
+        let over = RuntimeError::InvalidInput {
+            field: field.to_string(),
+            message: format!(
+                "the {what} is {} bytes, over the {MAX_RESULT_BYTES}-byte result limit; {advice}",
+                json.len()
+            ),
+        };
+        return err_result(&over, vec![]);
+    }
+    structured(json)
+}
+
+/// A belief-list page, or `INVALID_INPUT` on `limit` when it is over the result limit.
+pub(crate) fn beliefs_result(outcome: &BeliefListOutcome) -> CallToolResult {
+    bounded(outcome, "belief list", "limit", "lower limit")
+}
+
+/// A belief card, or `INVALID_INPUT` on `id` when it is over the result limit.
+pub(crate) fn belief_result(outcome: &BeliefCard) -> CallToolResult {
+    bounded(
+        outcome,
+        "belief card",
+        "id",
+        "the belief has too many links to show",
+    )
+}
+
+/// A provenance DAG, or `INVALID_INPUT` on `max_nodes` when it is over the result limit.
+pub(crate) fn provenance_result(outcome: &ProvenanceOutcome) -> CallToolResult {
+    bounded(outcome, "provenance", "max_nodes", "lower max_nodes")
+}
+
+/// A blast-radius preview with its dependents.
+#[derive(Serialize)]
+struct McpBlastResult {
+    #[serde(flatten)]
+    outcome: BlastRadiusPreview,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependents_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependents_total: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// The note saying a preview's dependents were cut by `dropped`.
+fn dependents_cut(dropped: usize) -> String {
+    format!("{dropped} dependents were left out to fit the {MAX_RESULT_BYTES}-byte result limit")
+}
+
+/// A blast-radius preview; one whose result would exceed [`MAX_RESULT_BYTES`] keeps
+/// the leading dependents that fit, with `dependents_truncated`,
+/// `dependents_total` and a note.
+pub(crate) fn blast_radius_result(outcome: BlastRadiusPreview) -> CallToolResult {
+    let mut result = McpBlastResult {
+        outcome,
+        dependents_truncated: None,
+        dependents_total: None,
+        notes: Vec::new(),
+    };
+    let json = match serialize(&result, "serializing the blast-radius preview") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() <= MAX_RESULT_BYTES {
+        return structured(json);
+    }
+    let dependents = std::mem::take(&mut result.outcome.preview.dependents);
+    let total = dependents.len();
+    // Measured with none kept and the longest note the cut can give.
+    result.dependents_truncated = Some(true);
+    result.dependents_total = Some(total);
+    result.notes.push(dependents_cut(total));
+    let mut used = match serialize(&result, "serializing the blast-radius preview") {
+        Ok(json) => json.len(),
+        Err(e) => return err_result(&e, vec![]),
+    };
+    let mut kept = Vec::new();
+    for dependent in dependents {
+        let add = match serialize(&dependent, "serializing a dependent") {
+            Ok(json) => json.len() + 1,
+            Err(e) => return err_result(&e, vec![]),
+        };
+        if used + add > MAX_RESULT_BYTES {
+            break;
+        }
+        used += add;
+        kept.push(dependent);
+    }
+    result.notes[0] = dependents_cut(total - kept.len());
+    result.outcome.preview.dependents = kept;
     ok_result(&result)
 }
 
@@ -603,6 +706,80 @@ mod tests {
                 )),
             "{note}"
         );
+    }
+
+    fn big_row(i: usize) -> gecko_runtime::BeliefRow {
+        gecko_runtime::BeliefRow {
+            id: format!("mem/bel/{i:026}"),
+            text: Some("x".repeat(4096)),
+            state: gecko_runtime::BeliefState::Asserted,
+            holds_now: true,
+            confidence: None,
+            entrenchment: None,
+            visibility: gecko_runtime::Visibility::Team,
+            owners: vec!["a".into()],
+            contested: false,
+            recorded_from: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn an_oversized_blast_preview_is_cut_not_an_error() {
+        let dependents: Vec<_> = (0..1000)
+            .map(|i| {
+                let row = big_row(i);
+                gecko_runtime::BlastDependent {
+                    id: row.id,
+                    text: row.text,
+                    entrenchment: None,
+                    visibility: row.visibility,
+                    owners: row.owners,
+                }
+            })
+            .collect();
+        let preview = gecko_runtime::BlastRadiusPreview {
+            database: "d".into(),
+            actor: "a".into(),
+            preview: gecko_runtime::BlastPreviewView {
+                target: gecko_runtime::BlastTarget {
+                    id: "mem/bel/t".into(),
+                    state: gecko_runtime::BeliefState::Asserted,
+                    holds_now: true,
+                    entrenchment: None,
+                },
+                dependents,
+            },
+        };
+        let result = blast_radius_result(preview);
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let body = result.structured_content.clone().expect("structured");
+        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+        assert_eq!(body["dependents_truncated"], json!(true));
+        assert_eq!(body["dependents_total"], json!(1000));
+        let kept = body["dependents"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 1000, "{kept}");
+        assert!(
+            body["notes"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{} dependents", 1000 - kept))
+        );
+    }
+
+    #[test]
+    fn an_oversized_belief_page_names_limit() {
+        let page = gecko_runtime::BeliefListOutcome {
+            database: "d".into(),
+            actor: "a".into(),
+            page: gecko_runtime::BeliefPage {
+                beliefs: (0..400).map(big_row).collect(),
+                has_more: false,
+                next_cursor: None,
+            },
+        };
+        let result = beliefs_result(&page);
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(text(&result)["error"]["field"], json!("limit"));
     }
 
     #[test]

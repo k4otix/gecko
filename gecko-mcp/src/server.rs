@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gecko_runtime::{
+    ActorName, BeliefListOpts, BeliefState, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
+    MAX_PROVENANCE_NODES, ProvenanceOpts, Visibility,
+};
+use gecko_runtime::{
     ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
     MAX_RECALL_CHUNKS, MemSession, ProvenanceSource, QueryOpts, RecallOpts, RememberOpts,
     RestsOnOpts, RetractOpts, RuntimeError, StatusOutcome, SupersedeMode, SupersedeOpts,
@@ -22,9 +26,13 @@ use tokio::sync::Semaphore;
 
 use crate::config::ToolPolicy;
 use crate::result::{
-    CollectingObserver, NoteKind, err_result, noted_ok_result, ok_result, query_result,
-    recall_result, retract_result, run_result, sync_result,
+    CollectingObserver, NoteKind, belief_result, beliefs_result, blast_radius_result, err_result,
+    noted_ok_result, ok_result, provenance_result, query_result, recall_result, retract_result,
+    run_result, sync_result,
 };
+
+/// The belief read tools, always offered.
+pub const READ_TOOLS: [&str; 4] = ["beliefs", "belief", "provenance", "blast_radius"];
 
 /// The memory write tools `[mcp] allow_writes` offers.
 pub const WRITE_TOOLS: [&str; 6] = [
@@ -209,6 +217,122 @@ pub(crate) struct RestsOnInput {
 }
 
 /// The derivation method an agent names, `llm-synthesis` when it names none.
+/// The arguments of `beliefs`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BeliefsInput {
+    /// The lineage label: asserted, superseded, retracted or contested.
+    #[serde(default)]
+    pub(crate) state: Option<String>,
+    /// true: a contradiction over the belief has another claim you can see; false: none.
+    #[serde(default)]
+    pub(crate) contested: Option<bool>,
+    /// axiom, user-stated, tool-derived, inferred or llm.
+    #[serde(default)]
+    pub(crate) entrenchment: Option<String>,
+    /// Beliefs this actor owns; you still see only beliefs visible to you.
+    #[serde(default)]
+    pub(crate) owner: Option<String>,
+    /// private, team or shared.
+    #[serde(default)]
+    pub(crate) visibility: Option<String>,
+    /// RFC 3339 world time: beliefs that held then.
+    #[serde(default)]
+    pub(crate) as_of: Option<String>,
+    /// RFC 3339 recorded time: beliefs as the system knew them then.
+    #[serde(default)]
+    pub(crate) known_at: Option<String>,
+    /// The page size; 25 by default, at most 100.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = MAX_BELIEF_PAGE))]
+    pub(crate) limit: Option<NonZeroUsize>,
+    /// The next_cursor of the previous page.
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+}
+
+/// The arguments of `belief` and `blast_radius`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BeliefIdInput {
+    /// The belief id, e.g. `mem/bel/01J…`.
+    pub(crate) id: String,
+}
+
+/// The arguments of `provenance`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProvenanceInput {
+    /// The belief id.
+    pub(crate) id: String,
+    /// Derivation hops to follow; 8 by default, at most 32; 0 is the belief alone.
+    #[serde(default)]
+    #[schemars(range(max = MAX_PROVENANCE_DEPTH))]
+    pub(crate) max_depth: Option<usize>,
+    /// The most nodes, counting the belief; 100 by default, at most 500.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = MAX_PROVENANCE_NODES))]
+    pub(crate) max_nodes: Option<NonZeroUsize>,
+}
+
+/// Parses the kebab-case value of `field`, refusing one outside `parse`'s set by name.
+fn kebab_value<T>(
+    field: &str,
+    raw: Option<String>,
+    parse: fn(&str) -> Option<T>,
+    accepted: &str,
+) -> Result<Option<T>, RuntimeError> {
+    raw.map(|raw| {
+        parse(&raw).ok_or_else(|| RuntimeError::InvalidInput {
+            field: field.to_string(),
+            message: format!(
+                "{field} must be one of {accepted}, got {}",
+                gecko_runtime::shown(&Value::String(raw))
+            ),
+        })
+    })
+    .transpose()
+}
+
+/// The list options `input` asks for.
+fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
+    let owner = input
+        .owner
+        .map(|raw| {
+            ActorName::try_from(raw).map_err(|e| RuntimeError::InvalidInput {
+                field: "owner".to_string(),
+                message: format!("owner is not an actor name: {e}"),
+            })
+        })
+        .transpose()?;
+    Ok(BeliefListOpts {
+        state: kebab_value(
+            "state",
+            input.state,
+            BeliefState::from_str,
+            "asserted, superseded, retracted, contested",
+        )?,
+        contested: input.contested,
+        entrenchment: kebab_value(
+            "entrenchment",
+            input.entrenchment,
+            Entrenchment::from_str,
+            "axiom, user-stated, tool-derived, inferred, llm",
+        )?,
+        owner,
+        visibility: kebab_value(
+            "visibility",
+            input.visibility,
+            Visibility::from_str,
+            "private, team, shared",
+        )?,
+        as_of: rfc3339("as_of", input.as_of)?,
+        known_at: rfc3339("known_at", input.known_at)?,
+        limit: input.limit,
+        cursor: input.cursor,
+    })
+}
+
 fn mcp_method(raw: Option<String>) -> Result<DerivationMethod, RuntimeError> {
     let accepted = || {
         MCP_METHODS
@@ -409,7 +533,9 @@ impl GeckoMcp {
              bundles; `run` executes a playbook concept by its id (e.g. `playbooks/hello_js`) \
              in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
              text only when the semantic index is enabled (its `ranking` says how), or as of \
-             a past time.",
+             a past time. `beliefs` lists the beliefs you can see, `belief` opens one, \
+             `provenance` shows why it is believed, and `blast_radius` previews what \
+             retracting it would undermine.",
             self.db.name()
         );
         if self.policy.allow_query() {
@@ -532,6 +658,96 @@ impl GeckoMcp {
         };
         Ok(match self.session.recall(opts).await {
             Ok(outcome) => recall_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Lists the beliefs you can see, newest first, a page at a time. Filters
+    /// combine; without as_of or known_at, superseded and retracted beliefs are
+    /// listed too (each row says whether it holds now).
+    #[tool(
+        input_schema = schema_for_type::<BeliefsInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn beliefs(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let opts = match parse_input::<BeliefsInput>(args).and_then(beliefs_opts) {
+            Ok(opts) => opts,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.db.belief_list(opts).await {
+            Ok(outcome) => beliefs_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Opens one belief: its intervals, what it replaced and what replaced it, what
+    /// it rests on, the contradictions over it, its retraction, and the domain
+    /// records it is linked to. Linked beliefs you cannot see are left out.
+    #[tool(
+        input_schema = schema_for_type::<BeliefIdInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn belief(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<BeliefIdInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.db.belief_card(&input.id).await {
+            Ok(outcome) => belief_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Why a belief is believed: the derivations it was drawn from, back to their
+    /// roots, with each node's origins, and separately the recalls that informed it
+    /// (search context, not evidence). It follows derivations only: what a belief
+    /// rests on is on `belief`, and what depends on it is `blast_radius`.
+    #[tool(
+        input_schema = schema_for_type::<ProvenanceInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn provenance(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<ProvenanceInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = ProvenanceOpts {
+            id: input.id,
+            max_depth: input.max_depth,
+            max_nodes: input.max_nodes,
+        };
+        Ok(match self.db.provenance(opts).await {
+            Ok(outcome) => provenance_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Previews retracting a belief: the beliefs you can see that rest on it or
+    /// were derived from it and still hold, exactly what `retract` would report.
+    /// It writes nothing.
+    #[tool(
+        input_schema = schema_for_type::<BeliefIdInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn blast_radius(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<BeliefIdInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.db.blast_radius_preview(&input.id).await {
+            Ok(outcome) => blast_radius_result(outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -823,6 +1039,42 @@ mod tests {
 
     fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_unknown_filter_value_names_its_field() {
+        let field = |input: BeliefsInput| match beliefs_opts(input) {
+            Err(RuntimeError::InvalidInput { field, .. }) => field,
+            other => panic!("expected invalid input, got {other:?}"),
+        };
+        let state = BeliefsInput {
+            state: Some("Asserted".into()),
+            ..Default::default()
+        };
+        assert_eq!(field(state), "state");
+        let entrenchment = BeliefsInput {
+            entrenchment: Some("human".into()),
+            ..Default::default()
+        };
+        assert_eq!(field(entrenchment), "entrenchment");
+        let visibility = BeliefsInput {
+            visibility: Some("public".into()),
+            ..Default::default()
+        };
+        assert_eq!(field(visibility), "visibility");
+        let owner = BeliefsInput {
+            owner: Some(" ".into()),
+            ..Default::default()
+        };
+        assert_eq!(field(owner), "owner");
+        let known = BeliefsInput {
+            state: Some("superseded".into()),
+            visibility: Some("team".into()),
+            ..Default::default()
+        };
+        let opts = beliefs_opts(known).unwrap();
+        assert_eq!(opts.state, Some(BeliefState::Superseded));
+        assert_eq!(opts.visibility, Some(Visibility::Team));
     }
 
     #[test]

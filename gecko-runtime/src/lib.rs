@@ -31,6 +31,12 @@ pub use gecko_extension_api::{BeliefState, Visibility};
 pub use gecko_extension_api::{
     DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, shown,
 };
+pub use mem_gecko::reads::{
+    BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
+    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, NodeKind,
+    Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
+    SurfacedView,
+};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
 pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,

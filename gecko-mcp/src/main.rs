@@ -8,7 +8,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use gecko_mcp::{
-    GeckoMcp, McpConfig, ToolPolicy, WRITE_TOOLS, validate_database_name, validate_startup,
+    GeckoMcp, McpConfig, READ_TOOLS, ToolPolicy, WRITE_TOOLS, validate_database_name,
+    validate_startup,
 };
 use gecko_runtime::config::PathEnv;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
@@ -70,6 +71,7 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
 /// The names of the tools `policy` exposes.
 fn tool_names(policy: &ToolPolicy) -> Vec<&'static str> {
     let mut names = vec!["status", "run", "recall"];
+    names.extend(READ_TOOLS);
     if policy.allow_query() {
         names.push("query");
     }
@@ -168,7 +170,18 @@ mod tests {
             std::num::NonZeroUsize::new(1).unwrap(),
         )
         .unwrap();
-        assert_eq!(tool_names(&policy), vec!["status", "run", "recall"]);
+        assert_eq!(
+            tool_names(&policy),
+            vec![
+                "status",
+                "run",
+                "recall",
+                "beliefs",
+                "belief",
+                "provenance",
+                "blast_radius"
+            ]
+        );
     }
 
     #[test]
@@ -186,6 +199,10 @@ mod tests {
                 "status",
                 "run",
                 "recall",
+                "beliefs",
+                "belief",
+                "provenance",
+                "blast_radius",
                 "remember",
                 "derive",
                 "supersede",

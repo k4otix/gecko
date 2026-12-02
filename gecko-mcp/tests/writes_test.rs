@@ -309,3 +309,40 @@ async fn an_unsaved_derive_carries_its_note() {
         "{result}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_tools_answer() {
+    let rt = runtime_at(None);
+    let db = TestDb::new("mcp_reads_inproc");
+    let client = serve(&rt, &db).await;
+    let derived = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "the sky is blue", "method": "external-tool"}),
+        )
+        .await,
+    );
+    let id = derived["id"].clone();
+
+    let listed = success(&call(&client, "beliefs", json!({"limit": 5})).await);
+    assert_eq!(listed["beliefs"][0]["id"], id, "{listed}");
+    assert_eq!(listed["has_more"], false, "{listed}");
+    let card = success(&call(&client, "belief", json!({"id": id})).await);
+    assert_eq!(card["entrenchment"], "tool-derived", "{card}");
+    let prov = success(&call(&client, "provenance", json!({"id": id, "max_depth": 0})).await);
+    assert_eq!(prov["root"], id, "{prov}");
+    let blast = success(&call(&client, "blast_radius", json!({"id": id})).await);
+    assert_eq!(blast["dependents"], json!([]), "{blast}");
+    assert_eq!(blast["target"]["state"], "asserted", "{blast}");
+
+    let missing = call(
+        &client,
+        "belief",
+        json!({"id": "mem/bel/01NOTHINGHERE0000000000000"}),
+    )
+    .await;
+    assert_eq!(error_code(&missing), "NOT_FOUND");
+    let bad = call(&client, "beliefs", json!({"state": "Asserted"})).await;
+    assert_eq!(error_code(&bad), "INVALID_INPUT");
+}
