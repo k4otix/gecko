@@ -21,6 +21,7 @@ use crate::observer::{Observer, RuntimeEvent};
 
 pub mod lifecycle;
 pub mod query;
+pub mod recall;
 pub(crate) mod resources;
 pub mod run;
 pub mod status;
