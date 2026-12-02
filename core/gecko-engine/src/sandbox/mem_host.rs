@@ -220,6 +220,30 @@ fn no_duplicates(field: &str, ids: &[MemId], what: &str, noun: &str) -> Input<()
     }
 }
 
+/// Refuses a confidence outside `[0.0, 1.0]`, and one of 1.0 for a probabilistic
+/// `method` (invariant 7), in the writer's words.
+fn check_confidence(confidence: Option<f64>, method: Option<DerivationMethod>) -> Input<()> {
+    let Some(c) = confidence else {
+        return Ok(());
+    };
+    if !(0.0..=1.0).contains(&c) {
+        return Err(MemInputError::writer_rule(
+            "confidence",
+            format!("confidence must be a number in [0.0, 1.0], got {c}"),
+        ));
+    }
+    match method {
+        Some(m) if m.probabilistic() && c >= 1.0 => Err(MemInputError::writer_rule(
+            "confidence",
+            format!(
+                "a '{}' belief must carry confidence below 1.0 (invariant 7)",
+                m.as_str()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A validated `remember`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RememberRequest {
@@ -246,7 +270,8 @@ pub struct DeriveRequest {
 }
 
 impl DeriveRequest {
-    /// A belief `text` derived by `method` from `evidence`; duplicate evidence is refused.
+    /// A belief `text` derived by `method` from `evidence`. Its confidence is checked
+    /// first, then its evidence for duplicates, as the writer checks them.
     pub fn new(
         text: String,
         evidence: Vec<MemId>,
@@ -255,6 +280,7 @@ impl DeriveRequest {
         valid_from: Option<DateTime>,
         valid_to: Option<DateTime>,
     ) -> Input<Self> {
+        check_confidence(confidence, Some(method))?;
         no_duplicates("evidence", &evidence, "derive", "evidence")?;
         Ok(Self {
             text,
@@ -294,12 +320,9 @@ impl SupersedeRequest {
         mode: SupersedeMode,
         entrenchment: Option<Entrenchment>,
     ) -> Input<Self> {
-        if entrenchment == Some(Entrenchment::Llm) && confidence.is_some_and(|c| c >= 1.0) {
-            return Err(MemInputError::writer_rule(
-                "confidence",
-                "a 'llm-synthesis' belief must carry confidence below 1.0 (invariant 7)",
-            ));
-        }
+        let probabilistic =
+            (entrenchment == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
+        check_confidence(confidence, probabilistic)?;
         Ok(Self {
             old,
             text,
@@ -1811,6 +1834,41 @@ mod tests {
             assert_eq!(out.unwrap_err(), text, "{args}");
             assert_eq!(probe.probed(), None, "{args}");
         }
+    }
+
+    /// A derive's confidence is checked before its evidence, as the writer checks
+    /// them, and an `llm-synthesis` derive at confidence 1.0 never reaches the writer.
+    #[tokio::test]
+    async fn derive_confidence_is_refused_first_and_before_io() {
+        let (out, probe) = write_call(
+            MemHostFn::Derive,
+            json!({"text": "t", "evidence": ["a", "a"], "confidence": 2.0}),
+        )
+        .await;
+        assert_eq!(
+            out.unwrap_err(),
+            "invalid input: confidence must be a number in [0.0, 1.0], got 2"
+        );
+        assert_eq!(probe.probed(), None);
+
+        let (out, probe) =
+            write_call(MemHostFn::Derive, json!({"text": "t", "confidence": 1.0})).await;
+        assert_eq!(
+            out.unwrap_err(),
+            "invalid input: a 'llm-synthesis' belief must carry confidence below 1.0 (invariant 7)"
+        );
+        assert_eq!(probe.probed(), None);
+
+        let e = DeriveRequest::new(
+            "t".into(),
+            vec![],
+            DerivationMethod::LlmSynthesis,
+            Some(1.0),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e.field, "confidence");
     }
 
     #[test]

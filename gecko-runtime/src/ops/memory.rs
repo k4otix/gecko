@@ -329,8 +329,8 @@ impl MemSession {
     pub async fn remember(&self, opts: RememberOpts) -> Result<RememberOutcome, RuntimeError> {
         non_blank("text", &opts.text)?;
         let req = RememberRequest::new(opts.text, opts.event_time)?;
-        let ctx = self.context(opts.source);
         let (writer, run_index) = self.indexed_writer("remembering").await?;
+        let ctx = self.context(opts.source);
         let result = execute_remember(writer.as_ref(), &ctx, req).await;
         self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "remembering"))?;
@@ -355,8 +355,8 @@ impl MemSession {
             opts.valid_from,
             opts.valid_to,
         )?;
-        let ctx = self.context(opts.source);
         let (writer, run_index) = self.indexed_writer("deriving").await?;
+        let ctx = self.context(opts.source);
         let result = execute_derive(writer.as_ref(), &ctx, req).await;
         self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "deriving"))?;
@@ -383,8 +383,8 @@ impl MemSession {
             opts.mode,
             opts.entrenchment,
         )?;
-        let ctx = self.context(opts.source);
         let (writer, run_index) = self.indexed_writer("superseding").await?;
+        let ctx = self.context(opts.source);
         let result = execute_supersede(writer.as_ref(), &ctx, req).await;
         self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "superseding"))?;
@@ -402,8 +402,8 @@ impl MemSession {
     pub async fn contest(&self, opts: ContestOpts) -> Result<ContestOutcome, RuntimeError> {
         non_empty_ids("claims", &opts.claims)?;
         let req = ContestRequest::new(mem_ids(opts.claims))?;
-        let ctx = self.context(opts.source);
         let writer = MemWriter::without_index(self.store("contesting").await?);
+        let ctx = self.context(opts.source);
         let reply = execute_contest(&writer, &ctx, req)
             .await
             .map_err(|e| self.epistemic(e, "contesting"))?;
@@ -420,9 +420,13 @@ impl MemSession {
     pub async fn retract(&self, opts: RetractOpts) -> Result<RetractOutcome, RuntimeError> {
         non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
-        let ctx = self.context(opts.source);
         let (writer, run_index) = self.indexed_writer("retracting").await?;
+        let ctx = self.context(opts.source);
         if let Some(cap) = opts.max_entrenchment {
+            writer
+                .ensure_actor(&ctx.actor)
+                .await
+                .map_err(|e| self.epistemic(e, "retracting"))?;
             let read = writer.entrenchment_of(req.id(), &ctx.actor).await;
             cap_verdict(req.id(), read, cap).map_err(|e| self.epistemic(e, "retracting"))?;
         }
@@ -436,9 +440,11 @@ impl MemSession {
 
     /// Records that a belief rests on assumptions.
     pub async fn rests_on(&self, opts: RestsOnOpts) -> Result<RestsOnOutcome, RuntimeError> {
+        non_empty_ids("resting", [&opts.resting])?;
+        non_empty_ids("assumptions", &opts.assumptions)?;
         let req = RestsOnRequest::new(MemId::new(opts.resting), mem_ids(opts.assumptions))?;
-        let ctx = self.context(opts.source);
         let writer = MemWriter::without_index(self.store("recording rests_on").await?);
+        let ctx = self.context(opts.source);
         let reply = execute_rests_on(&writer, &ctx, req)
             .await
             .map_err(|e| self.epistemic(e, "recording rests_on"))?;
@@ -572,6 +578,34 @@ mod tests {
             mode: "correction".into(),
         };
         assert_eq!(serde_json::to_value(&sup).unwrap()["mode"], "correction");
+    }
+
+    /// An empty `rests_on` id is refused in the runtime's own wording, naming its field.
+    #[tokio::test]
+    async fn rests_on_empty_ids_use_the_runtime_wording() {
+        let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
+            .database("d")
+            .mem_session();
+        for (resting, assumptions, field) in [
+            ("", vec!["b".to_string()], "resting"),
+            ("a", vec![String::new()], "assumptions"),
+        ] {
+            let err = s
+                .rests_on(RestsOnOpts {
+                    resting: resting.into(),
+                    assumptions,
+                    source: ProvenanceSource::Manual,
+                })
+                .await
+                .unwrap_err();
+            match err {
+                RuntimeError::InvalidInput { field: f, message } => {
+                    assert_eq!(f, field);
+                    assert_eq!(message, format!("{field} must not hold an empty id"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Blank text and empty ids are refused before any connection is tried.

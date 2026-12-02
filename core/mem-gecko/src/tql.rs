@@ -339,9 +339,24 @@ fn ensure_run(ctx: &RunContext) -> GraphWrite {
 
 /// Ensures the actor's `agent` node exists (keyed on agent-id).
 fn ensure_agent(ctx: &RunContext) -> GraphWrite {
+    ensure_agent_id(&ctx.actor)
+}
+
+/// Ensures `actor`'s `agent` node exists (keyed on agent-id).
+pub(crate) fn ensure_agent_id(actor: &ActorId) -> GraphWrite {
     let mut p = Params::new();
-    p.s("aid", ctx.actor.0.clone());
+    p.s("aid", actor.0.clone());
     p.write("put $ag isa agent, has agent-id == $aid;")
+}
+
+/// `actor`'s `agent` node, when it exists.
+pub(crate) fn agent_read(actor: &ActorId) -> (String, Vec<String>, Vec<GraphValue>) {
+    let mut p = Params::new();
+    p.s("aid", actor.0.clone());
+    p.read(
+        "match $ag isa agent, has agent-id $aa; $aa == $aid;
+         fetch { \"a\": $aa };",
+    )
 }
 
 // ── Write builders ───────────────────────────────────────────────────────────

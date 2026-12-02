@@ -529,3 +529,64 @@ async fn supersede_with_a_lower_tier_is_refused() {
     );
     assert_eq!(state(s.database(), &held).await, 1);
 }
+
+/// A shared tool-derived belief written outside the runtime by `owner`.
+async fn shared_tool_belief(name: &str, owner: &str) -> String {
+    use gecko_engine::db::RouterGraphStore;
+    use gecko_engine::db::router::TypeDbRouter;
+    use gecko_extension_api::{ActorId, BeliefDraft, EpistemicWriter, RunContext, Visibility};
+
+    let router = TypeDbRouter::new(DbConfig {
+        address: LIVE.to_string(),
+        database: name.to_string(),
+        username: "admin".to_string(),
+        password: "password".to_string(),
+        tls: TlsMode::Disabled,
+    });
+    let store = RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(router)));
+    let writer = mem_gecko::MemWriter::without_index(Arc::new(store));
+    let ctx = RunContext::new(
+        ActorId::new(owner),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+    writer
+        .assert_belief(
+            &ctx,
+            BeliefDraft {
+                text: "port 22 open".into(),
+                owner: ActorId::new(owner),
+                visibility: Visibility::Shared,
+                confidence: Some(0.8),
+                entrenchment: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            &[],
+            DerivationMethod::ExternalTool,
+        )
+        .await
+        .expect("shared belief")
+        .0
+}
+
+/// An actor whose first action in the database is the retract can retract a shared
+/// belief within the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn retract_cap_allows_a_fresh_actor_a_shared_belief() {
+    let name = unique("gecko_mem_capfresh");
+    let _cleanup = Cleanup(name.clone());
+    let idx = tempfile::tempdir().unwrap();
+    let rt = runtime(idx.path(), None);
+    let s = session(&rt, &name).await;
+    let shared = shared_tool_belief(&name, "agent:owner").await;
+    let fresh = s
+        .database()
+        .with_actor(ActorName::try_from("agent:fresh".to_string()).unwrap())
+        .mem_session();
+    fresh
+        .retract(retract_opts(&shared, Some(Entrenchment::ToolDerived)))
+        .await
+        .expect("a shared tool-derived belief is within the cap");
+    assert_eq!(state(s.database(), &shared).await, 0);
+}

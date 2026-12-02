@@ -44,7 +44,9 @@ pub struct RetractReport {
 
 impl MemWriter {
     /// The entrenchment tier of belief `id` as `actor` sees it: `None` when the
-    /// belief is absent, not visible to `actor`, or has no readable tier.
+    /// belief is absent, not visible to `actor`, or has no readable tier, and
+    /// always `None` until `actor` has an `agent` node (see
+    /// [`ensure_actor`](Self::ensure_actor)).
     pub async fn entrenchment_of(
         &self,
         id: &MemId,
@@ -95,6 +97,16 @@ impl MemWriter {
                 ))
             });
         Ok(RetractReport { radius })
+    }
+
+    /// Writes `actor`'s `agent` node unless it already exists, so a read that checks
+    /// visibility for `actor` can bind it.
+    pub async fn ensure_actor(&self, actor: &ActorId) -> Result<()> {
+        let (q, v, r) = tql::agent_read(actor);
+        if self.graph.read(&q, &v, &r).await?.is_empty() {
+            self.graph.write(&[tql::ensure_agent_id(actor)]).await?;
+        }
+        Ok(())
     }
 
     /// Reads the stored `entrenchment` tier of a belief visible to `actor`
@@ -337,6 +349,9 @@ impl EpistemicWriter for MemWriter {
         // draft carries one, else it INHERITS the old belief's tier (a revision
         // preserves entrenchment) — falling back to "inferred" only when the old tier
         // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
+        // The guard's visibility read binds the actor's `agent` node, so it must exist
+        // before the read, or a first-time actor would read no tier and skip the guard.
+        self.ensure_actor(&ctx.actor).await?;
         let old_entrenchment = self.read_entrenchment(&old, &ctx.actor).await?;
         let new_entrenchment: &str = match new.entrenchment {
             Some(e) => e.as_str(),
@@ -707,8 +722,6 @@ fn unexplained_refusal(
     ))
 }
 
-/// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of
-/// 1.0 from a probabilistic derivation method (invariant 7).
 /// Refuses an evidence list that names one id more than once.
 pub(super) fn validate_evidence(evidence: &[MemId]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
@@ -721,6 +734,8 @@ pub(super) fn validate_evidence(evidence: &[MemId]) -> Result<()> {
     }
 }
 
+/// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of
+/// 1.0 from a probabilistic derivation method (invariant 7).
 pub(super) fn validate_confidence(
     confidence: Option<f64>,
     method: Option<DerivationMethod>,
