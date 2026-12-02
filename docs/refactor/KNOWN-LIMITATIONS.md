@@ -637,6 +637,42 @@ does not affect `run` (gated per playbook by its `scopes`), `sync` (gated by
 - **The tool name is not stored.** A write's run records the source kind `tool`, not
   which tool.
 
+## Belief read views
+
+`Database::belief_list`, `belief_card`, `provenance` and `blast_radius_preview`, and the
+MCP tools `beliefs`, `belief`, `provenance` and `blast_radius`, answer as one actor from
+one read transaction and write nothing, not even an `agent` node. A missing id, a belief
+the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
+
+- **"View as" is not offered over MCP.** The MCP tools answer as `[identity] actor`. A
+  host embedding `gecko-runtime` gets another actor's view with `Database::with_actor`,
+  for read-only inspection.
+- **`contested` needs a visible peer.** A belief is contested, in the list and on the
+  card, only when a contradiction over it has another claim the actor can see. A
+  contradiction against another actor's private belief is not shown, so the belief
+  reads as uncontested to everyone but that actor. Under `known_at` a contradiction
+  counts only if it was recorded by then; one made before the upgrade has no
+  `created-at` and is left out (`as_of_contested_ignores_later_and_undated_contradictions`).
+- **Hidden derivation sources are left out.** A derivation whose sources the actor
+  cannot see is shown with `sources: []`, which is common for a team belief derived from
+  a private episode. The provenance walk stops at a hidden node, so a visible ancestor
+  reached only through it is not shown.
+- **Another actor's recall shows trimmed.** A recall that informed a belief the actor
+  can see is shown with only the surfaced items the actor can see. Its candidate count
+  is shown only to the actor who ran it, and the retrieval event's own id is never shown.
+- **The blast-radius preview can reveal a hidden link.** It reports what `retract` would:
+  beliefs the actor can see that still hold and depend on the target through
+  `rests-on` or `derivation`, through any memory item. With R ← P (hidden) ← D it lists
+  D, so the actor learns that some hidden item links R and D, though not which
+  (`a_dependent_through_a_hidden_belief_is_reported`).
+- **The list has no total count.** It pages newest first by id with `has_more` and
+  `next_cursor`, at most 100 rows a page.
+- **Domain edges show identifying fields only.** A card's domain edges carry each
+  relation's own attributes, and for each other player its type, `concept-id`, `title`
+  and `retired-at` when its type owns them, plus the key a known belief-edge
+  declaration names (cyber's, and those of extensions registered on the builder). An
+  edge whose other player is a memory item the actor cannot see is left out whole.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

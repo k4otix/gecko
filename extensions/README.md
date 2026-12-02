@@ -136,6 +136,12 @@ an extension's schema declares.
 - **Every graph `datetime` is UTC.** A bound passed to a function, a window written
   through a draft, and a value read back are all UTC instants; the host normalizes an
   offset spelling to the same instant.
+- **A belief edge shows on the belief card.** The card reads every relation a belief
+  plays a role in that is not mem's, from the live schema, so it needs no registration:
+  the relation's own attributes, and for each other player its type, `concept-id`,
+  `title` and `retired-at` when its type owns them, plus the `RoleDecl.key` the
+  declaration names. Never a player's other attributes, so a document's `body` stays
+  off the card.
 - **Retiring a belief edge** cannot be done from an extension fragment. It is a reviewed
   change to the fragments, applied to a fresh database or by a migration that mem reviews.
 - **`@meta("key","value")` (client-readable schema metadata) is deliberately unused.**
