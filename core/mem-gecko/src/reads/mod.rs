@@ -18,12 +18,17 @@ use crate::writer::{dt_field, required_str};
 mod card;
 mod edges;
 mod list;
+mod provenance;
 
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
 };
 pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use list::{BeliefPage, BeliefQuery, BeliefRow, belief_list};
+pub use provenance::{
+    DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,
+    RetrievalView, SurfacedView, provenance,
+};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 
