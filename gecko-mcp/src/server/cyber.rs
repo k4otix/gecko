@@ -39,7 +39,7 @@ pub(crate) struct CyberClaimInput {
     pub(crate) technique_id: String,
     /// How sure, in [0, 1]; an `llm-synthesis` claim stays below 1.
     pub(crate) confidence: f64,
-    /// Memory ids the claim rests on, each named once. Ids recalled earlier in this
+    /// Memory ids the claim is derived from, each named once. Ids recalled earlier in this
     /// session link the claim to that recall.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
@@ -58,7 +58,8 @@ pub(crate) struct CyberDispositionInput {
     /// The verdict on the detection's alert.
     #[schemars(extend("enum" = ["true-positive", "false-positive", "benign-true"]))]
     pub(crate) verdict: String,
-    /// Memory ids the verdict rests on, each named once.
+    /// Memory ids the verdict is derived from, each named once. Ids recalled earlier
+    /// in this session link the verdict to that recall.
     #[serde(default)]
     pub(crate) evidence: Option<Vec<String>>,
     /// How it was reached: `llm-synthesis` (the default) or `external-tool`.
@@ -228,7 +229,8 @@ impl GeckoMcp {
     }
 
     /// Records a verdict on a detection's alert, as a belief in this session's run;
-    /// `cyber_precision` counts it.
+    /// `cyber_precision` counts it. Evidence this session recalled links the verdict
+    /// to that recall.
     #[tool(
         input_schema = schema_for_type::<CyberDispositionInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)

@@ -610,8 +610,8 @@ impl GeckoMcp {
             text.push_str(
                 " `cyber_claim` records that a detection logic detects an ATT&CK technique; \
                  `cyber_disposition` records a verdict on a detection. They write in this \
-                 session's run, and a claim citing evidence this session recalled is linked \
-                 to that recall.",
+                 session's run, and a claim or verdict citing evidence this session recalled \
+                 is linked to that recall.",
             );
         }
         if !self.policy.sync_roots().is_empty() {

@@ -161,7 +161,7 @@ impl PrecisionRequest {
     }
 }
 
-fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
+pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
     if value.trim().is_empty() {
         return Err(DetectError::invalid(
             field,

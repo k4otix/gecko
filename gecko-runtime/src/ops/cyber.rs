@@ -26,7 +26,7 @@ pub struct ClaimOpts {
     pub method: DerivationMethod,
     /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
     pub confidence: f64,
-    /// Ids of the beliefs or episodes the claim rests on.
+    /// Ids of the beliefs or episodes the claim is derived from.
     pub evidence: Vec<String>,
     pub source: ProvenanceSource,
 }
@@ -48,7 +48,7 @@ pub struct DispositionOpts {
     pub logic_id: String,
     pub verdict: DetectionVerdict,
     pub method: DerivationMethod,
-    /// Ids of the beliefs or episodes the verdict rests on.
+    /// Ids of the beliefs or episodes the verdict is derived from.
     pub evidence: Vec<String>,
     pub source: ProvenanceSource,
 }
@@ -98,7 +98,8 @@ impl MemSession {
     }
 
     /// Records a verdict on a detection, as a belief committed with its
-    /// `alert-disposition` edge in this session's run.
+    /// `alert-disposition` edge in this session's run. Evidence this session
+    /// recalled links the verdict to that recall.
     pub async fn disposition(
         &self,
         opts: DispositionOpts,
@@ -313,5 +314,31 @@ mod tests {
             ErrorCode::TypedbUnreachable,
             "{err:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_extension_declaration_fails_a_cyber_write_before_connecting() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let exts: crate::Extensions = vec![
+            mem_gecko::extension(),
+            cyber_gecko::extension(),
+            Box::new(crate::config::BadExt) as Box<_>,
+        ]
+        .into();
+        assert!(rt.inner.extensions.set(exts).is_ok());
+        let err = rt
+            .database("d")
+            .mem_session()
+            .claim(ClaimOpts {
+                logic_id: "detections/d".into(),
+                technique_id: "T1059.001".into(),
+                method: DerivationMethod::HumanAssertion,
+                confidence: 0.5,
+                evidence: vec![],
+                source: ProvenanceSource::Manual,
+            })
+            .await
+            .expect_err("a bad declaration");
+        assert_eq!(err.to_envelope().code, ErrorCode::SchemaError, "{err:?}");
     }
 }

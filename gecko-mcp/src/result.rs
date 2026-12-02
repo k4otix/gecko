@@ -333,11 +333,17 @@ fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
     }
     let mut order = lists.to_vec();
     if let Some(main) = lists.first() {
-        let mut without_main = value.clone();
-        if let Some(items) = without_main.get_mut(*main).and_then(Value::as_array_mut) {
-            items.clear();
+        // Measured with the main list taken out and then put back, not with a copy of
+        // the whole result.
+        let taken = value
+            .get_mut(*main)
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take);
+        let over_without_main = size(&value);
+        if let Some(items) = taken {
+            value[*main] = Value::Array(items);
         }
-        if size(&without_main)? > MAX_RESULT_BYTES {
+        if over_without_main? > MAX_RESULT_BYTES {
             order.reverse();
         }
     }

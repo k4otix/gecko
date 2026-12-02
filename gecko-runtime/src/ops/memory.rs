@@ -329,11 +329,13 @@ impl MemSession {
         RuntimeError,
     > {
         let db = self.database();
+        // A bad extension declaration fails here, before anything connects.
+        let belief_edges = db.inner.belief_edges()?;
         let store = self.store(doing).await?;
         let (writer, run_index) = build_epistemic_writer(
             Arc::clone(&store),
             &db.inner,
-            db.inner.belief_edges()?,
+            belief_edges,
             &db.name,
             Reconcile::Skip,
         )

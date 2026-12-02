@@ -149,8 +149,8 @@ fn to_json<T: serde::Serialize>(result: Result<T, DetectError>) -> Result<Value,
 
 /// `claim`'s sandbox arguments; `method` is required.
 fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let technique_id = req_str(args, "technique_id")?;
+    let logic_id = req_id(args, "logic_id")?;
+    let technique_id = req_id(args, "technique_id")?;
     let method_str = req_str(args, "method")?;
     let method = DerivationMethod::from_str(&method_str)
         .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
@@ -175,7 +175,7 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
 /// `disposition`'s sandbox arguments, recorded as a human assertion: a playbook
 /// records the verdict of the operator who chose to run it.
 fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
-    let logic_id = req_str(args, "logic_id")?;
+    let logic_id = req_id(args, "logic_id")?;
     let raw_verdict = req_str(args, "verdict")?;
     let verdict = DetectionVerdict::from_str(&raw_verdict).ok_or_else(|| {
         let names: Vec<&str> = DetectionVerdict::ALL.iter().map(|v| v.as_str()).collect();
@@ -193,9 +193,8 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
 
 /// `precision`'s sandbox arguments; `logic_id` is checked before `window`.
 fn precision_request(args: &Value) -> Result<PrecisionRequest, String> {
-    let logic_id = req_str(args, "logic_id")?;
-    let window = PrecisionWindow::new(window_seconds(args)?).map_err(|e| e.to_string())?;
-    PrecisionRequest::new(logic_id, window).map_err(|e| e.to_string())
+    let logic_id = req_id(args, "logic_id")?;
+    PrecisionRequest::new(logic_id, window_arg(args)?).map_err(|e| e.to_string())
 }
 
 /// Asserts "logic detects technique" as a belief committed with its
@@ -724,8 +723,8 @@ struct GapRow {
 /// One live analytic of a technique on a platform `claim-platforms($now)` called blind.
 #[derive(Debug, Clone)]
 struct Reading {
-    /// The analytic's attack-id, or null when it has none.
-    analytic: Value,
+    /// The analytic's attack-id, if it has one.
+    analytic: Option<String>,
     /// The analytic's concept id.
     concept_id: String,
     /// Whether the analytic has a requirement on a live data component.
@@ -825,7 +824,7 @@ fn readings_from_analytics(
     pairs: &BTreeSet<Pair>,
     rows: &[Value],
 ) -> Result<BTreeMap<Pair, Vec<Reading>>, String> {
-    let mut by_pair: BTreeMap<Pair, BTreeMap<String, (Value, String)>> = pairs
+    let mut by_pair: BTreeMap<Pair, BTreeMap<String, (Option<String>, String)>> = pairs
         .iter()
         .map(|pair| (pair.clone(), BTreeMap::new()))
         .collect();
@@ -835,8 +834,8 @@ fn readings_from_analytics(
             .get_mut(&pair)
             .ok_or_else(|| format!("an analytic row matched no requested pair: {row}"))?;
         let concept_id = row_str(row, "analytic_concept_id")?;
-        let attack_id = row.get("analytic").cloned().unwrap_or(Value::Null);
-        let sort_key = attack_id.as_str().unwrap_or(&concept_id).to_string();
+        let attack_id = opt_str(row, "analytic");
+        let sort_key = attack_id.clone().unwrap_or_else(|| concept_id.clone());
         match analytics.get(&sort_key) {
             Some((_, kept)) if *kept <= concept_id => {}
             _ => {
@@ -928,7 +927,7 @@ fn blind_analytics(
         .iter()
         .map(|r| {
             Ok(AnalyticReading {
-                analytic: r.analytic.as_str().map(str::to_string),
+                analytic: r.analytic.clone(),
                 has_requirements: r.has_requirements,
                 missing: missing_log_sources(r)?,
             })
@@ -1215,11 +1214,11 @@ async fn stale_sensor_components(
         .collect())
 }
 
-/// Reads `precision`'s `window` as a whole number of seconds in
-/// `1..=MAX_WINDOW_SECONDS`; anything else is refused with the value as written.
-fn window_seconds(args: &Value) -> Result<u64, String> {
+/// `precision`'s `window`: a whole number of seconds in `1..=MAX_WINDOW_SECONDS`,
+/// written as an integer or a whole float; anything else is refused with the value
+/// as written.
+fn window_arg(args: &Value) -> Result<PrecisionWindow, String> {
     PrecisionWindow::from_json(args.get("window").unwrap_or(&Value::Null))
-        .map(|window| window.seconds())
         .map_err(|e| e.to_string())
 }
 
@@ -1311,6 +1310,13 @@ fn req_str(args: &Value, field: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing required string argument '{field}'"))
 }
 
+/// The string id argument `field`, refused when missing, empty or blank.
+fn req_id(args: &Value, field: &str) -> Result<String, String> {
+    let id = req_str(args, field)?;
+    request::non_blank(field, &id).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
 fn req_f64(args: &Value, field: &str) -> Result<f64, String> {
     args.get(field)
         .and_then(Value::as_f64)
@@ -1356,7 +1362,8 @@ async fn ensure_concept(graph: &dyn GraphReader, concept_id: &str) -> Result<(),
     Ok(())
 }
 
-/// Errors with "no detection logic '<id>'", "no detection logic … or technique …",
+/// Errors with "no detection logic '<id>'" (the technique exists), "no technique
+/// '<id>'" (the logic exists), "no detection logic … or technique …" (neither),
 /// "… is deprecated (or revoked) with no replacement" or "… is revoked; ATT&CK
 /// replaces it with …" unless the logic and a live technique with that attack-id
 /// both exist.
@@ -1576,6 +1583,14 @@ mod tests {
         let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1" }))
             .expect_err("no method");
         assert!(err.contains("'method'"), "{err}");
+        // A blank logic_id is named before any later argument.
+        let err = claim_request(&json!({ "logic_id": "   " })).expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
+        let err = precision_request(&json!({ "logic_id": "   ", "window": 0 })).expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
+        let err = disposition_request(&json!({ "logic_id": "  ", "verdict": "maybe" }))
+            .expect_err("blank");
+        assert!(err.contains("logic_id"), "{err}");
         // An out-of-range confidence is named before a malformed evidence list.
         let err = claim_request(&json!({ "logic_id": "d", "technique_id": "T1",
             "method": "human-assertion", "confidence": 1.5, "evidence": "ev1" }))
@@ -1675,13 +1690,16 @@ mod tests {
 
     #[test]
     fn a_whole_float_window_is_read_as_an_integer() {
-        assert_eq!(window_seconds(&json!({ "window": 5.0 })), Ok(5));
         assert_eq!(
-            window_seconds(&json!({ "window": MAX_WINDOW_SECONDS })),
+            window_arg(&json!({ "window": 5.0 })).map(|w| w.seconds()),
+            Ok(5)
+        );
+        assert_eq!(
+            window_arg(&json!({ "window": MAX_WINDOW_SECONDS })).map(|w| w.seconds()),
             Ok(MAX_WINDOW_SECONDS)
         );
         assert_eq!(
-            window_seconds(&json!({ "window": 3155760000.0 })),
+            window_arg(&json!({ "window": 3155760000.0 })).map(|w| w.seconds()),
             Ok(MAX_WINDOW_SECONDS)
         );
     }
@@ -1702,7 +1720,7 @@ mod tests {
             json!({ "window": 1e20 }),
             json!({ "window": 100_000_000_000_000u64 }),
         ] {
-            let err = window_seconds(&args).expect_err(&args.to_string());
+            let err = window_arg(&args).expect_err(&args.to_string());
             assert!(
                 err.contains("3155760000") && err.contains("window"),
                 "{args}: {err}"
@@ -1712,7 +1730,7 @@ mod tests {
 
     #[test]
     fn a_refused_window_is_shown_without_echoing_a_large_value() {
-        let err = window_seconds(&json!({ "window": "x".repeat(10_000) })).unwrap_err();
+        let err = window_arg(&json!({ "window": "x".repeat(10_000) })).unwrap_err();
         assert!(err.len() < 300, "a {}-byte error", err.len());
     }
 
@@ -1987,7 +2005,7 @@ mod tests {
             analytic_row("t2", "Linux", "AN3", "a/w"),
         ];
         let readings = readings_from_analytics(&pairs, &rows).expect("readings");
-        let ids = |p: &Pair| -> Vec<(Value, String)> {
+        let ids = |p: &Pair| -> Vec<(Option<String>, String)> {
             readings[p]
                 .iter()
                 .map(|r| (r.analytic.clone(), r.concept_id.clone()))
@@ -1995,9 +2013,15 @@ mod tests {
         };
         assert_eq!(
             ids(&pair("t1", "Windows")),
-            [(json!("AN1"), "a/x".into()), (json!("AN2"), "a/z".into())]
+            [
+                (Some("AN1".into()), "a/x".into()),
+                (Some("AN2".into()), "a/z".into())
+            ]
         );
-        assert_eq!(ids(&pair("t2", "Linux")), [(json!("AN3"), "a/w".into())]);
+        assert_eq!(
+            ids(&pair("t2", "Linux")),
+            [(Some("AN3".into()), "a/w".into())]
+        );
     }
 
     #[test]
