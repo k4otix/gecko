@@ -1,0 +1,201 @@
+//! The belief list: the beliefs visible to the actor, filtered and paged newest first.
+
+use gecko_extension_api::{ActorId, BeliefState, DateTime, Entrenchment, Visibility, kebab};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    ReadScope, Result, opt_parsed, per_id, state_of, sub_datetimes, sub_strings, widest_visibility,
+};
+use crate::tql::visible_to_actor;
+use crate::writer::{f64_field, required_str};
+use gecko_extension_api::EpistemicError;
+
+/// What to list. Every filter is optional and they combine with AND.
+#[derive(Debug, Clone, Default)]
+pub struct BeliefQuery {
+    /// The raw `belief-state` lineage label.
+    pub state: Option<BeliefState>,
+    pub entrenchment: Option<Entrenchment>,
+    /// A belief this actor owns; visibility still applies.
+    pub owner: Option<ActorId>,
+    /// `Private` matches an absent visibility too.
+    pub visibility: Option<Visibility>,
+    /// The most rows to return.
+    pub limit: usize,
+    /// The last id of the previous page; this page starts below it.
+    pub cursor: Option<String>,
+}
+
+/// One belief in a list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeliefRow {
+    pub id: String,
+    /// The belief's `title`.
+    pub text: Option<String>,
+    #[serde(with = "kebab")]
+    pub state: BeliefState,
+    /// Whether a currently believed interval holds at the scope's time.
+    pub holds_now: bool,
+    pub confidence: Option<f64>,
+    #[serde(default, with = "kebab::option")]
+    pub entrenchment: Option<Entrenchment>,
+    #[serde(with = "kebab")]
+    pub visibility: Visibility,
+    pub owners: Vec<String>,
+    /// Whether a contradiction over it has another claim visible to the actor.
+    pub contested: bool,
+    /// The earliest `recorded-from` across all its intervals.
+    pub recorded_from: DateTime,
+}
+
+/// One page of the list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeliefPage {
+    pub beliefs: Vec<BeliefRow>,
+    pub has_more: bool,
+    /// The cursor for the next page, when there is one.
+    pub next_cursor: Option<String>,
+}
+
+/// The beliefs visible to the scope's actor matching `q`, newest first by id.
+pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<BeliefPage> {
+    let mut ids = page_ids(scope, q).await?;
+    let has_more = ids.len() > q.limit;
+    ids.truncate(q.limit);
+    let beliefs = rows(scope, &ids).await?;
+    let next_cursor = if has_more { ids.last().cloned() } else { None };
+    Ok(BeliefPage {
+        beliefs,
+        has_more,
+        next_cursor,
+    })
+}
+
+/// The ids of the page, one more than `q.limit` when more follow.
+async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>> {
+    let mut p = scope.params();
+    let mut body = String::from("match $b isa belief, has concept-id $bid;\n");
+    body.push_str(&visible_to_actor("$b", "v"));
+    if let Some(state) = q.state {
+        p.s("state", state.as_str());
+        body.push_str("$b has belief-state $fst; $fst == $state;\n");
+    }
+    if let Some(ent) = q.entrenchment {
+        p.s("ent", ent.as_str());
+        body.push_str("$b has entrenchment $fen; $fen == $ent;\n");
+    }
+    if let Some(owner) = &q.owner {
+        p.s("owner", owner.0.clone());
+        body.push_str(
+            "not { not { $fo isa ownership, links (owned: $b, owner: $fag);
+               $fag isa agent, has agent-id $foa; $foa == $owner; }; };\n",
+        );
+    }
+    match q.visibility {
+        Some(Visibility::Shared) => body.push_str(&scope_with("$b", "shared")),
+        Some(Visibility::Team) => {
+            body.push_str(&scope_with("$b", "team"));
+            body.push_str(&format!(
+                "not {{ {} }};\n",
+                scope_clause("$b", "shared", "ns")
+            ));
+        }
+        Some(Visibility::Private) => {
+            body.push_str(&format!(
+                "not {{ {} }};\n",
+                scope_clause("$b", "team", "nt")
+            ));
+            body.push_str(&format!(
+                "not {{ {} }};\n",
+                scope_clause("$b", "shared", "nsh")
+            ));
+        }
+        None => {}
+    }
+    if let Some(cursor) = &q.cursor {
+        p.s("cursor", cursor.clone());
+        body.push_str("$bid < $cursor;\n");
+    }
+    // `limit` is a validated integer; TypeQL takes it inline, not as a parameter.
+    body.push_str(&format!(
+        "sort $bid desc; limit {};\nfetch {{ \"id\": $bid }};",
+        q.limit + 1
+    ));
+    let (query, vars, row) = p.read(&body);
+    let docs = scope.graph.read(&query, &vars, &row).await?;
+    docs.iter().map(|d| required_str(d, "id")).collect()
+}
+
+/// An ownership of `var` with visibility `value`.
+fn scope_clause(var: &str, value: &str, tag: &str) -> String {
+    format!("$o{tag} isa ownership, links (owned: {var}), has visibility \"{value}\";")
+}
+
+/// Requires an ownership of `var` with visibility `value`, once however many match.
+fn scope_with(var: &str, value: &str) -> String {
+    format!("not {{ not {{ {} }}; }};\n", scope_clause(var, value, "w"))
+}
+
+/// The rows for `ids`, in the order of `ids`.
+async fn rows(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<BeliefRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let details = per_id(
+        scope,
+        ids,
+        false,
+        "match $b isa belief, has concept-id $bid; $bid == $id;
+         fetch {
+           \"id\": $bid, \"text\": $b.title, \"state\": $b.belief-state,
+           \"confidence\": $b.confidence, \"entrenchment\": $b.entrenchment,
+           \"owners\": [ match $o isa ownership, links (owned: $b, owner: $oag);
+                         $oag has agent-id $oid; fetch { \"a\": $oid }; ],
+           \"vis\": [ match $ov isa ownership, links (owned: $b), has visibility $v;
+                      fetch { \"v\": $v }; ],
+           \"rf\": [ match $iv isa belief-validity, links (subject: $b), has recorded-from $r;
+                     fetch { \"r\": $r }; ]
+         };",
+    )
+    .await?;
+    let holding = per_id(
+        scope,
+        ids,
+        true,
+        "match $b isa belief, has concept-id $bid; $bid == $id; true == holds-at($b, $now);
+         fetch { \"id\": $bid };",
+    )
+    .await?;
+    ids.iter()
+        .map(|id| {
+            let d = details
+                .get(id)
+                .and_then(|docs| docs.first())
+                .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no row")))?;
+            row(d, holding.contains_key(id))
+        })
+        .collect()
+}
+
+fn row(d: &serde_json::Value, holds_now: bool) -> Result<BeliefRow> {
+    let id = required_str(d, "id")?;
+    let mut owners = sub_strings(d, "owners", "a");
+    owners.sort();
+    owners.dedup();
+    let recorded_from = sub_datetimes(d, "rf", "r")
+        .into_iter()
+        .min()
+        .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no interval")))?;
+    Ok(BeliefRow {
+        text: d.get("text").and_then(|v| v.as_str()).map(str::to_string),
+        state: state_of(d, "state")?,
+        holds_now,
+        confidence: f64_field(d, "confidence"),
+        entrenchment: opt_parsed(d, "entrenchment", Entrenchment::from_str)?,
+        visibility: widest_visibility(&sub_strings(d, "vis", "v"))?,
+        owners,
+        contested: false,
+        recorded_from,
+        id,
+    })
+}

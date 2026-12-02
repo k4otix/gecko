@@ -175,24 +175,24 @@ fn str_field(d: &Value, k: &str) -> String {
 
 /// The string field `k` of a graph row whose query always binds it; a row without
 /// it is a storage error, never an empty value.
-fn required_str(d: &Value, k: &str) -> Result<String> {
+pub(crate) fn required_str(d: &Value, k: &str) -> Result<String> {
     d.get(k)
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| EpistemicError::Storage(format!("a graph row lacks its `{k}` field: {d}")))
 }
 
-fn f64_field(d: &Value, k: &str) -> Option<f64> {
+pub(crate) fn f64_field(d: &Value, k: &str) -> Option<f64> {
     d.get(k).and_then(|v| v.as_f64())
 }
 
-fn dt_field(d: &Value, k: &str) -> Option<DateTime> {
+pub(crate) fn dt_field(d: &Value, k: &str) -> Option<DateTime> {
     d.get(k).and_then(|v| v.as_str()).and_then(parse_dt)
 }
 
 /// Parses a datetime from a TypeDB fetch result (ISO, with or without fractional
 /// seconds / offset), normalising to UTC.
-fn parse_dt(s: &str) -> Option<DateTime> {
+pub(crate) fn parse_dt(s: &str) -> Option<DateTime> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&chrono::Utc));
     }

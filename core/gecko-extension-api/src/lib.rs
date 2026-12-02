@@ -35,6 +35,7 @@ pub mod error;
 pub mod graph;
 pub mod guest_value;
 pub mod ids;
+pub mod kebab;
 pub mod migration;
 pub mod okf;
 pub mod provenance;
