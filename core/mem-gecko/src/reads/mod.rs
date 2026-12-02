@@ -22,7 +22,7 @@ mod list;
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
 };
-pub use edges::{DomainEdge, DomainEdgePlayer};
+pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use list::{BeliefPage, BeliefQuery, BeliefRow, belief_list};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -32,12 +32,27 @@ pub struct ReadScope<'a> {
     pub graph: &'a dyn GraphReader,
     pub actor: &'a ActorId,
     pub now: DateTime,
+    /// The declared key of each domain-edge player role the caller knows of.
+    pub key_hints: &'a [KeyHint],
 }
 
 impl<'a> ReadScope<'a> {
     /// A scope answering as `actor` at `now` over `graph`.
     pub fn new(graph: &'a dyn GraphReader, actor: &'a ActorId, now: DateTime) -> Self {
-        ReadScope { graph, actor, now }
+        ReadScope {
+            graph,
+            actor,
+            now,
+            key_hints: &[],
+        }
+    }
+
+    /// This scope, showing the declared key of each player role in `hints`.
+    pub fn with_key_hints(self, hints: &'a [KeyHint]) -> Self {
+        ReadScope {
+            key_hints: hints,
+            ..self
+        }
     }
 
     /// Parameters with the actor id bound as `$aid`, which every visibility clause reads.

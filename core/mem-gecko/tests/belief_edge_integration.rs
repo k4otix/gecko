@@ -836,3 +836,272 @@ async fn read_rows_refuses_a_row_of_the_wrong_length() {
         .expect_err("empty vars are refused");
     assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
 }
+
+// ── The belief card's domain edges ───────────────────────────────────────────
+
+mod card_edges {
+    use std::sync::Arc;
+
+    use gecko_engine::db::TransactionReader;
+    use gecko_extension_api::{
+        ActorId, DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
+        ProvenanceSource, RunContext,
+    };
+    use mem_gecko::MemWriter;
+    use mem_gecko::reads::{self, BeliefCardView, KeyHint, ReadScope};
+
+    use super::{Fixture, draft, run_ctx};
+
+    async fn card(
+        fx: &Fixture,
+        actor: &str,
+        id: &MemId,
+        hints: &[KeyHint],
+    ) -> Result<Option<BeliefCardView>, EpistemicError> {
+        let handle = fx.shared.lock().await.graph_handle().await.unwrap();
+        let reader = TransactionReader::open(handle).await.unwrap();
+        let actor = ActorId::new(actor);
+        let scope = ReadScope::new(&reader, &actor, chrono::Utc::now()).with_key_hints(hints);
+        reads::belief_card(&scope, &id.0).await
+    }
+
+    async fn claim(fx: &Fixture) -> (MemWriter, MemId) {
+        let w = MemWriter::without_index(Arc::new(fx.store()));
+        let id = w
+            .assert_belief(
+                &run_ctx(),
+                draft("a claim"),
+                &[],
+                DerivationMethod::HumanAssertion,
+            )
+            .await
+            .unwrap();
+        (w, id)
+    }
+
+    async fn link(fx: &Fixture, b: &MemId, players: &str) {
+        fx.raw_write(&format!(
+            "match $b isa belief, has concept-id \"{}\";
+             insert {players}",
+            b.0
+        ))
+        .await;
+    }
+
+    async fn define(fx: &Fixture, schema: &str) {
+        fx.shared.lock().await.apply_schema(schema).await.unwrap();
+    }
+
+    fn hint(relation: &str, role: &str, key: &str) -> KeyHint {
+        KeyHint {
+            relation: relation.into(),
+            role: role.into(),
+            key: key.into(),
+        }
+    }
+
+    const SUBJECT_AND_TARGET: &str = r#"$s isa concept, has concept-id "s1", has title "S one",
+                    has body "a whole document", has code-block "run()";
+               $t isa probe-target, has concept-id "t1", has probe-ref "R1", has probe-tag "x";
+               probe-link (probe-claim: $b, probe-subject: $s, probe-object: $t),
+                 has probe-verdict "yes";"#;
+
+    #[tokio::test]
+    async fn card_shows_a_probe_edge_with_compact_player_fields() {
+        let fx = Fixture::new().await;
+        let (_w, b) = claim(&fx).await;
+        link(&fx, &b, SUBJECT_AND_TARGET).await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        assert_eq!(card.domain_edges.len(), 1, "{:?}", card.domain_edges);
+        let edge = &card.domain_edges[0];
+        assert_eq!(edge.relation, "probe-link");
+        assert_eq!(edge.belief_role, "probe-claim");
+        assert_eq!(edge.attrs["probe-verdict"], serde_json::json!("yes"));
+        let subject = &edge.players["probe-subject"][0];
+        assert_eq!(subject.type_label, "concept");
+        assert_eq!(subject.fields["concept-id"], serde_json::json!("s1"));
+        assert_eq!(subject.fields["title"], serde_json::json!("S one"));
+        assert!(!subject.fields.contains_key("body"));
+        assert!(!subject.fields.contains_key("code-block"));
+        let object = &edge.players["probe-object"][0];
+        assert_eq!(object.type_label, "probe-target");
+        assert!(!object.fields.contains_key("probe-ref"), "no hint, no key");
+        assert!(!object.fields.contains_key("probe-tag"));
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_key_hint_adds_the_declared_key() {
+        let fx = Fixture::new().await;
+        let (_w, b) = claim(&fx).await;
+        link(&fx, &b, SUBJECT_AND_TARGET).await;
+
+        let hints = [hint("probe-link", "probe-object", "probe-ref")];
+        let card = card(&fx, "agent-1", &b, &hints).await.unwrap().unwrap();
+        let object = &card.domain_edges[0].players["probe-object"][0];
+        assert_eq!(object.fields["probe-ref"], serde_json::json!("R1"));
+        assert!(!object.fields.contains_key("probe-tag"));
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_an_invalid_key_hint_label_is_refused() {
+        let fx = Fixture::new().await;
+        let (_w, b) = claim(&fx).await;
+        link(&fx, &b, SUBJECT_AND_TARGET).await;
+
+        let hints = [hint("probe-link", "probe-object", "probe-ref; delete")];
+        let err = card(&fx, "agent-1", &b, &hints).await.unwrap_err();
+        assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_shows_a_retired_player_without_its_optional_key() {
+        let fx = Fixture::new().await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$s isa concept, has concept-id "s1", has retired-at 2026-03-01T00:00:00;
+               $t isa probe-target, has concept-id "t1";
+               probe-link (probe-claim: $b, probe-subject: $s, probe-object: $t),
+                 has probe-verdict "no";"#,
+        )
+        .await;
+
+        let hints = [hint("probe-link", "probe-object", "probe-ref")];
+        let card = card(&fx, "agent-1", &b, &hints).await.unwrap().unwrap();
+        assert_eq!(card.domain_edges.len(), 1);
+        let edge = &card.domain_edges[0];
+        let subject = &edge.players["probe-subject"][0];
+        assert!(subject.fields.contains_key("retired-at"));
+        assert!(!subject.fields.contains_key("title"), "absent, not null");
+        assert!(
+            !edge.players["probe-object"][0]
+                .fields
+                .contains_key("probe-ref")
+        );
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_keeps_both_players_of_a_role() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation probe-multi @doc("Test edge with a many-player role."),
+      relates probe-many @card(0..) @doc("Many."),
+      relates probe-claim @doc("The belief.");
+  concept plays probe-multi:probe-many;
+  belief plays probe-multi:probe-claim;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$x isa concept, has concept-id "x2"; $y isa concept, has concept-id "x1";
+               probe-multi (probe-claim: $b, probe-many: $x, probe-many: $y);"#,
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        let many: Vec<_> = card.domain_edges[0].players["probe-many"]
+            .iter()
+            .map(|p| p.fields["concept-id"].clone())
+            .collect();
+        assert_eq!(many, vec![serde_json::json!("x1"), serde_json::json!("x2")]);
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_drops_an_edge_with_a_hidden_memory_item_player() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation probe-mem @doc("Test edge to an episode."),
+      relates probe-ep @doc("The episode."),
+      relates probe-claim @doc("The belief.");
+  episode plays probe-mem:probe-ep;
+  belief plays probe-mem:probe-claim;
+"#,
+        )
+        .await;
+        let (w, b) = claim(&fx).await;
+        let now = chrono::Utc::now();
+        let episode = |actor: &str| {
+            let ctx = RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, now);
+            let w = &w;
+            async move {
+                w.observe(
+                    &ctx,
+                    EpisodeDraft {
+                        text: "seen".into(),
+                        event_time: now,
+                        ingest_time: now,
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let mine = episode("agent-1").await;
+        let theirs = episode("agent-2").await;
+        for ep in [&mine, &theirs] {
+            fx.raw_write(&format!(
+                "match $b isa belief, has concept-id \"{}\"; $e isa episode, has concept-id \"{}\";
+                 insert probe-mem (probe-claim: $b, probe-ep: $e);",
+                b.0, ep.0
+            ))
+            .await;
+        }
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        let eps: Vec<_> = card
+            .domain_edges
+            .iter()
+            .map(|e| e.players["probe-ep"][0].fields["concept-id"].clone())
+            .collect();
+        assert_eq!(eps, vec![serde_json::json!(mine.0)]);
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_skips_cut_leftover_relations() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation support @doc("A cut leftover."),
+      relates supported @doc("Supported."),
+      relates supporter @doc("Supporter.");
+  belief plays support:supported;
+  concept plays support:supporter;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$c isa concept, has concept-id "c1"; support (supported: $b, supporter: $c);"#,
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        assert!(card.domain_edges.is_empty(), "{:?}", card.domain_edges);
+
+        fx.drop_db().await;
+    }
+}

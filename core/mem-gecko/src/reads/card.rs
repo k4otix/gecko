@@ -7,7 +7,7 @@ use gecko_extension_api::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::edges::DomainEdge;
+use super::edges::{DomainEdge, domain_edges};
 use super::list::{BeliefRow, rows};
 use super::{ReadScope, Result, target_visible};
 use crate::tql::visible_to_actor;
@@ -101,7 +101,7 @@ pub async fn belief_card(scope: &ReadScope<'_>, id: &str) -> Result<Option<Belie
         rests_on: rests_on(scope, id).await?,
         contradictions: contradictions(scope, id).await?,
         retraction: retraction(scope, id).await?,
-        domain_edges: Vec::new(),
+        domain_edges: domain_edges(scope, id).await?,
     }))
 }
 

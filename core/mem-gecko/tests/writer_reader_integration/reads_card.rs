@@ -228,3 +228,19 @@ async fn contradiction_with_no_visible_peer_is_omitted() {
 
     fx.drop_db().await;
 }
+
+/// A regression pin: a database with no extension relations reads a card cleanly.
+#[tokio::test]
+async fn a_substrate_only_database_reads_a_card() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let t = assert_as(&w, "a", "t", Visibility::Team).await;
+    assert!(
+        card_as(&fx, "a", &t.0)
+            .await
+            .unwrap()
+            .domain_edges
+            .is_empty()
+    );
+    fx.drop_db().await;
+}
