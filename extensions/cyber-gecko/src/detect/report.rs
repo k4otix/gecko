@@ -1,0 +1,316 @@
+//! What the detect operations return, in the JSON a playbook reads.
+
+use serde::{Deserialize, Serialize};
+
+use super::DetectionVerdict;
+
+/// A committed detection claim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimReply {
+    pub belief_id: String,
+    pub logic_id: String,
+    pub technique_id: String,
+}
+
+/// A committed verdict on a detection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispositionReply {
+    pub belief_id: String,
+    pub logic_id: String,
+    pub verdict: DetectionVerdict,
+}
+
+/// The live techniques no claim holding now detects, and coverage by tactic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageGaps {
+    pub undetected_techniques: Vec<UndetectedTechnique>,
+    pub by_tactic: Vec<TacticCoverage>,
+}
+
+/// A live technique with no claim holding now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UndetectedTechnique {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    /// How many of its live sub-techniques are claimed; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_techniques: Option<SubTechniqueCount>,
+    /// The ATT&CK ids of its live tactics.
+    pub tactics: Vec<String>,
+}
+
+/// A technique's claimed live sub-techniques, of its live sub-techniques.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubTechniqueCount {
+    pub claimed: u64,
+    pub total: u64,
+}
+
+/// One live tactic's live techniques and its gaps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TacticCoverage {
+    pub attack_id: String,
+    pub concept_id: String,
+    pub shortname: Option<String>,
+    pub name: Option<String>,
+    /// How many live techniques it has.
+    pub live: u64,
+    /// How many of them no claim detects.
+    pub undetected: u64,
+    /// Those gaps, by ATT&CK id (concept id for a technique without one).
+    pub techniques: Vec<String>,
+}
+
+/// The claims holding now that are blind or unassessed on a declared platform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blinded {
+    pub blinded_detections: Vec<BlindedDetection>,
+    /// Sensor fallback components that match no live data component.
+    pub stale_sensor_components: Vec<StaleComponent>,
+}
+
+/// One claim with a blind or unassessed platform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlindedDetection {
+    pub concept_id: String,
+    pub technique: Option<String>,
+    pub technique_concept_id: String,
+    pub blind_platforms: Vec<BlindAnalytic>,
+    pub unassessed_platforms: Vec<String>,
+    /// Present only when the claimed technique is retired.
+    #[serde(flatten)]
+    pub retired: Option<RetiredTechnique>,
+}
+
+/// The retired technique a claim names, and its live replacement if it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredTechnique {
+    pub retired_technique: String,
+    pub replaced_by: Option<String>,
+}
+
+/// One live analytic on a blind platform that cannot run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlindAnalytic {
+    pub platform: String,
+    /// The analytic's ATT&CK id, if it has one.
+    pub analytic: Option<String>,
+    /// True when the analytic names no live log source.
+    pub no_log_sources: bool,
+    pub missing: Vec<MissingLogSource>,
+}
+
+/// An uncovered log source of a blind analytic and the data components it serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingLogSource {
+    pub log_source: String,
+    pub data_components: Vec<String>,
+}
+
+/// A sensor's fallback component that matches no live data component.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleComponent {
+    pub sensor: String,
+    pub component: String,
+}
+
+/// The log sources to add, in order, and the claims no log source can fix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceRecommendation {
+    pub steps: Vec<SourceStep>,
+    pub unfixable: Vec<UnfixableClaim>,
+}
+
+/// One step: log sources to add on a platform and the claims they unblind there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceStep {
+    pub platform: String,
+    pub add: Vec<LogSourceToAdd>,
+    pub unblinds: Vec<ClaimRef>,
+    /// The (claim, platform) pairs unblinded by this step and every step before it.
+    pub cumulative_unblinded: u64,
+}
+
+/// A log source to collect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogSourceToAdd {
+    pub log_source: String,
+    pub key: String,
+    pub channels: Vec<String>,
+}
+
+/// A claim, named by its logic and technique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRef {
+    pub concept_id: String,
+    pub technique: Option<String>,
+    pub technique_concept_id: String,
+}
+
+/// A claim's platform no log source can unblind, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnfixableClaim {
+    #[serde(flatten)]
+    pub claim: ClaimRef,
+    pub platform: String,
+    pub reason: UnfixableReason,
+}
+
+/// Why no log source can unblind a claim on a platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnfixableReason {
+    /// Every live analytic there names no live log source.
+    NoRequirements,
+    /// ATT&CK gives no live analytic there.
+    NoAnalytic,
+}
+
+/// A detection's true-positive precision over a trailing window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Precision {
+    pub logic_id: String,
+    pub window_seconds: u64,
+    pub true_positives: u64,
+    pub false_positives: u64,
+    /// `None` when the window holds no true or false positive.
+    pub precision: Option<f64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn gap(sub: Option<SubTechniqueCount>, attack_id: Option<&str>) -> UndetectedTechnique {
+        UndetectedTechnique {
+            concept_id: "techniques/t1".into(),
+            attack_id: attack_id.map(str::to_string),
+            sub_techniques: sub,
+            tactics: vec!["TA0002".into()],
+        }
+    }
+
+    #[test]
+    fn a_gap_row_omits_absent_sub_techniques() {
+        assert_eq!(
+            serde_json::to_value(gap(None, Some("T1"))).unwrap(),
+            json!({ "concept_id": "techniques/t1", "attack_id": "T1", "tactics": ["TA0002"] })
+        );
+    }
+
+    #[test]
+    fn a_gap_row_keeps_present_sub_techniques() {
+        let sub = SubTechniqueCount {
+            claimed: 1,
+            total: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(gap(Some(sub), Some("T1"))).unwrap(),
+            json!({ "concept_id": "techniques/t1", "attack_id": "T1",
+                    "sub_techniques": { "claimed": 1, "total": 3 }, "tactics": ["TA0002"] })
+        );
+    }
+
+    #[test]
+    fn a_gap_row_without_an_attack_id_serializes_null() {
+        assert_eq!(
+            serde_json::to_value(gap(None, None)).unwrap()["attack_id"],
+            Value::Null
+        );
+    }
+
+    fn blinded_row(retired: Option<RetiredTechnique>) -> BlindedDetection {
+        BlindedDetection {
+            concept_id: "detections/d".into(),
+            technique: Some("T1".into()),
+            technique_concept_id: "techniques/t1".into(),
+            blind_platforms: vec![BlindAnalytic {
+                platform: "Windows".into(),
+                analytic: None,
+                no_log_sources: false,
+                missing: vec![MissingLogSource {
+                    log_source: "WinEventLog:Security".into(),
+                    data_components: vec!["Process Creation".into()],
+                }],
+            }],
+            unassessed_platforms: vec![],
+            retired,
+        }
+    }
+
+    #[test]
+    fn a_live_blinded_row_has_no_retirement_fields() {
+        assert_eq!(
+            serde_json::to_value(blinded_row(None)).unwrap(),
+            json!({ "concept_id": "detections/d", "technique": "T1",
+                    "technique_concept_id": "techniques/t1",
+                    "blind_platforms": [{ "platform": "Windows", "analytic": null,
+                        "no_log_sources": false,
+                        "missing": [{ "log_source": "WinEventLog:Security",
+                                      "data_components": ["Process Creation"] }] }],
+                    "unassessed_platforms": [] })
+        );
+    }
+
+    #[test]
+    fn a_retired_row_without_a_replacement_has_replaced_by_null() {
+        let row = serde_json::to_value(blinded_row(Some(RetiredTechnique {
+            retired_technique: "T9".into(),
+            replaced_by: None,
+        })))
+        .unwrap();
+        assert_eq!(row["retired_technique"], "T9");
+        assert_eq!(row.get("replaced_by"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn a_retired_row_names_its_replacement() {
+        let row = blinded_row(Some(RetiredTechnique {
+            retired_technique: "T9".into(),
+            replaced_by: Some("T1".into()),
+        }));
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["replaced_by"], "T1");
+        assert_eq!(
+            serde_json::from_value::<BlindedDetection>(value).unwrap(),
+            row
+        );
+    }
+
+    #[test]
+    fn precision_without_positives_is_null() {
+        let p = Precision {
+            logic_id: "detections/d".into(),
+            window_seconds: 60,
+            true_positives: 0,
+            false_positives: 0,
+            precision: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({ "logic_id": "detections/d", "window_seconds": 60, "true_positives": 0,
+                    "false_positives": 0, "precision": null })
+        );
+    }
+
+    #[test]
+    fn an_unfixable_claim_flattens_its_claim() {
+        let u = UnfixableClaim {
+            claim: ClaimRef {
+                concept_id: "detections/d".into(),
+                technique: None,
+                technique_concept_id: "techniques/t1".into(),
+            },
+            platform: "Linux".into(),
+            reason: UnfixableReason::NoAnalytic,
+        };
+        assert_eq!(
+            serde_json::to_value(&u).unwrap(),
+            json!({ "concept_id": "detections/d", "technique": null,
+                    "technique_concept_id": "techniques/t1", "platform": "Linux",
+                    "reason": "no-analytic" })
+        );
+    }
+}
