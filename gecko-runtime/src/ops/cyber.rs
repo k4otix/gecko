@@ -3,14 +3,129 @@
 
 use chrono::Utc;
 use cyber_gecko::detect::{
-    self, Blinded, CoverageGaps, DetectError, Precision, PrecisionRequest, PrecisionWindow,
+    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
+    DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
     SourceRecommendation,
 };
+use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::ops::session::MemSession;
 use crate::ops::sync::require_cyber;
 use crate::{Database, RuntimeInner};
+
+/// The arguments of [`MemSession::claim`].
+#[derive(Debug, Clone)]
+pub struct ClaimOpts {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The ATT&CK id of the technique it detects.
+    pub technique_id: String,
+    pub method: DerivationMethod,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the claim rests on.
+    pub evidence: Vec<String>,
+    pub source: ProvenanceSource,
+}
+
+/// A committed claim, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: ClaimReply,
+}
+
+/// The arguments of [`MemSession::disposition`].
+#[derive(Debug, Clone)]
+pub struct DispositionOpts {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    pub verdict: DetectionVerdict,
+    pub method: DerivationMethod,
+    /// Ids of the beliefs or episodes the verdict rests on.
+    pub evidence: Vec<String>,
+    pub source: ProvenanceSource,
+}
+
+/// A committed verdict, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispositionOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: DispositionReply,
+}
+
+fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
+    ids.into_iter().map(MemId::new).collect()
+}
+
+impl MemSession {
+    /// Claims that a detection logic detects a technique, as a belief committed with
+    /// its `technique-detection` edge in this session's run. Evidence this session
+    /// recalled links the claim to that recall.
+    pub async fn claim(&self, opts: ClaimOpts) -> Result<ClaimOutcome, RuntimeError> {
+        let doing = "claiming a detection";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        let req = ClaimRequest::new(
+            opts.logic_id,
+            opts.technique_id,
+            opts.method,
+            opts.confidence,
+            mem_ids(opts.evidence),
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(ClaimOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+
+    /// Records a verdict on a detection, as a belief committed with its
+    /// `alert-disposition` edge in this session's run.
+    pub async fn disposition(
+        &self,
+        opts: DispositionOpts,
+    ) -> Result<DispositionOutcome, RuntimeError> {
+        let doing = "recording a verdict";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        let req = DispositionRequest::new(
+            opts.logic_id,
+            opts.verdict,
+            opts.method,
+            mem_ids(opts.evidence),
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(DispositionOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+}
 
 /// The live techniques no claim holding now detects, in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
