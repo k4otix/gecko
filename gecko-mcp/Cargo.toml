@@ -39,3 +39,7 @@ required-features = ["stdio"]
 [[test]]
 name = "stdio_test"
 required-features = ["stdio"]
+
+[[test]]
+name = "cyber_stdio_test"
+required-features = ["stdio", "cyber"]
