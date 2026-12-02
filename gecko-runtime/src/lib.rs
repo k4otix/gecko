@@ -39,6 +39,7 @@ pub use ops::query::{
 };
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
+pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,

@@ -24,6 +24,7 @@ pub mod query;
 pub mod recall;
 pub(crate) mod resources;
 pub mod run;
+pub mod session;
 pub mod status;
 pub mod sync;
 
