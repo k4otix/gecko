@@ -21,6 +21,7 @@ mod fixture_functions;
 mod gate_visibility;
 mod interval_reads;
 mod intervals;
+mod reads_blast;
 mod reads_card;
 mod reads_list;
 mod reads_provenance;

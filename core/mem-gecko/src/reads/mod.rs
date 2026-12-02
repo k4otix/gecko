@@ -15,11 +15,13 @@ use serde_json::Value;
 use crate::tql::Params;
 use crate::writer::{dt_field, required_str};
 
+mod blast;
 mod card;
 mod edges;
 mod list;
 mod provenance;
 
+pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
 };

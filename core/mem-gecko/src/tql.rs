@@ -1158,24 +1158,34 @@ pub(crate) fn blast_radius_read(retracted: &MemId) -> Read {
     )
 }
 
-/// The beliefs in `blast-radius($r)` of memory item `retracted` that are
-/// `visible-to` `actor` and still hold at `now`, as `gate` reads them. `retracted` is
-/// excluded explicitly, though after a retraction commits it no longer holds.
+/// Binds `$mid` to each belief in `blast-radius($r)` that is visible to the actor
+/// whose id is `$aid` and still holds at `$now`; `$r` itself is excluded. `$r` is not
+/// gated on its own state, because `retract` reads this after `$r` is retracted.
+/// Shared by `retract` and the blast-radius preview, so both report the same beliefs.
+pub(crate) fn visible_blast_dependents() -> String {
+    format!(
+        "let $m in blast-radius($r);
+               $m isa belief, has concept-id $mid;
+               not {{ $m is $r; }};
+               {}
+               true == holds-at($m, $now);\n",
+        visible_to_actor("$m", "m")
+    )
+}
+
+/// The beliefs in `blast-radius($r)` of memory item `retracted` that are visible to
+/// `actor` and still hold at `now` ([`visible_blast_dependents`]).
 pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("rid", retracted.0.clone());
     p.s("aid", actor.0.clone());
     p.dt("now", now);
-    p.read(
+    p.read(&format!(
         "match $r isa memory-item, has concept-id $rc; $rc == $rid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $m in blast-radius($r);
-               $m isa belief, has concept-id $mid;
-               not { $m is $r; };
-               true == visible-to($m, $ag);
-               true == holds-at($m, $now);
-         fetch { \"id\": $mid };",
-    )
+               {}
+         fetch {{ \"id\": $mid }};",
+        visible_blast_dependents()
+    ))
 }
 
 /// `canonical-entity($rec)` of record `rec`.
