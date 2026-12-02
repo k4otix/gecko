@@ -310,6 +310,65 @@ pub(crate) fn ok_result<T: Serialize>(value: &T) -> CallToolResult {
     }
 }
 
+/// `value` as a tool result, cut to fit [`MAX_RESULT_BYTES`]. Over the cap, the
+/// arrays `lists` names are cut in order, each keeping its leading entries that fit
+/// and gaining `<list>_truncated: true`, `<list>_total` and a note saying how many
+/// it left out; a list cut to nothing passes the cut on to the next. An empty list
+/// is never cut, so it never reports `_truncated`.
+#[cfg(feature = "cyber")]
+pub(crate) fn listed_result(value: Value, lists: &[&str]) -> CallToolResult {
+    match fit_lists(value, lists) {
+        Ok(value) => ok_result(&value),
+        Err(e) => err_result(&e, vec![]),
+    }
+}
+
+#[cfg(feature = "cyber")]
+fn fit_lists(mut value: Value, lists: &[&str]) -> Result<Value, RuntimeError> {
+    let size = |v: &Value| serialize(v, "serializing the result").map(|json| json.len());
+    if size(&value)? <= MAX_RESULT_BYTES {
+        return Ok(value);
+    }
+    let mut notes: Vec<String> = Vec::new();
+    for list in lists {
+        let Some(items) = value
+            .get_mut(*list)
+            .and_then(Value::as_array_mut)
+            .filter(|items| !items.is_empty())
+            .map(std::mem::take)
+        else {
+            continue;
+        };
+        let total = items.len();
+        let noun = format!("`{list}` entries");
+        value[format!("{list}_truncated")] = Value::Bool(true);
+        value[format!("{list}_total")] = Value::from(total);
+        // Measured with none kept and the longest note the cut can give.
+        notes.push(left_out(total, &noun));
+        value["notes"] = Value::from(notes.clone());
+        let mut used = size(&value)?;
+        let mut kept = Vec::new();
+        for item in items {
+            // The item and the comma before the next one.
+            let add = size(&item)? + 1;
+            if used + add > MAX_RESULT_BYTES {
+                break;
+            }
+            used += add;
+            kept.push(item);
+        }
+        if let Some(note) = notes.last_mut() {
+            *note = left_out(total - kept.len(), &noun);
+        }
+        value[*list] = Value::Array(kept);
+        value["notes"] = Value::from(notes.clone());
+        if size(&value)? <= MAX_RESULT_BYTES {
+            break;
+        }
+    }
+    Ok(value)
+}
+
 /// A failed tool result: `{"error": envelope, "notes"?}` as text only, within
 /// [`MAX_RESULT_BYTES`] (see [`error_text`]).
 pub(crate) fn err_result(err: &RuntimeError, notes: Vec<String>) -> CallToolResult {
@@ -676,6 +735,82 @@ mod tests {
     use super::*;
     use gecko_runtime::FailureKind;
     use serde_json::json;
+
+    #[cfg(feature = "cyber")]
+    mod listed {
+        use super::*;
+
+        /// `n` strings of 1 KiB each.
+        fn kib_strings(n: usize) -> Value {
+            json!(vec!["x".repeat(1024); n])
+        }
+
+        fn body(result: &CallToolResult) -> Value {
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            result.structured_content.clone().expect("structured")
+        }
+
+        #[test]
+        fn a_report_under_the_cap_is_untouched() {
+            let value = json!({ "main": [1, 2], "secondary": [3] });
+            assert_eq!(
+                body(&listed_result(value.clone(), &["main", "secondary"])),
+                value
+            );
+        }
+
+        #[test]
+        fn an_oversized_report_cuts_its_main_list() {
+            let value = json!({ "main": kib_strings(2000), "secondary": [] });
+            let result = listed_result(value, &["main", "secondary"]);
+            let body = body(&result);
+            assert_eq!(body["main_truncated"], true);
+            assert_eq!(body["main_total"], 2000);
+            let kept = body["main"].as_array().unwrap().len();
+            assert!(kept > 0 && kept < 2000, "{kept}");
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+            assert_eq!(
+                body["notes"].as_array().unwrap().len(),
+                1,
+                "{}",
+                body["notes"]
+            );
+            assert!(body.get("secondary_truncated").is_none());
+        }
+
+        #[test]
+        fn an_oversized_secondary_list_is_cut_too() {
+            let value = json!({ "main": [], "secondary": kib_strings(2000) });
+            let body = body(&listed_result(value, &["main", "secondary"]));
+            assert_eq!(body["secondary_truncated"], true);
+            assert_eq!(body["secondary_total"], 2000);
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+            assert!(body.get("main_truncated").is_none(), "{}", body["notes"]);
+        }
+
+        #[test]
+        fn the_main_list_is_cut_before_the_secondary() {
+            let value = json!({ "main": kib_strings(600), "secondary": kib_strings(600) });
+            let body = body(&listed_result(value, &["main", "secondary"]));
+            assert_eq!(body["main_truncated"], true);
+            let kept = body["main"].as_array().unwrap().len();
+            assert!(kept > 0 && kept < 600, "{kept}");
+            assert_eq!(body["secondary"].as_array().unwrap().len(), 600);
+            assert!(body.get("secondary_truncated").is_none());
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+        }
+
+        #[test]
+        fn a_secondary_list_alone_over_the_cap_empties_the_main_then_cuts_itself() {
+            let value = json!({ "main": kib_strings(3), "secondary": kib_strings(2000) });
+            let body = body(&listed_result(value, &["main", "secondary"]));
+            assert_eq!(body["main_truncated"], true);
+            assert_eq!(body["main"], json!([]));
+            assert_eq!(body["secondary_truncated"], true);
+            assert_eq!(body["notes"].as_array().unwrap().len(), 2);
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+        }
+    }
 
     fn retracted(radius: Option<Vec<String>>, error: Option<&str>) -> RetractOutcome {
         RetractOutcome {

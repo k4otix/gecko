@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "cyber")]
+mod cyber;
+
 use crate::config::ToolPolicy;
 use crate::result::{
     CollectingObserver, NoteKind, belief_result, beliefs_result, blast_radius_result, err_result,
@@ -43,6 +46,41 @@ pub const WRITE_TOOLS: [&str; 6] = [
     "retract",
     "rests_on",
 ];
+
+/// The cyber detection reads offered when the config enables cyber.
+pub const CYBER_READ_TOOLS: [&str; 4] = [
+    "cyber_coverage_gaps",
+    "cyber_blinded",
+    "cyber_recommend_sources",
+    "cyber_precision",
+];
+
+/// The cyber detection writes offered when the config enables cyber and
+/// `[mcp] allow_writes` is set.
+pub const CYBER_WRITE_TOOLS: [&str; 2] = ["cyber_claim", "cyber_disposition"];
+
+/// The tools a server lists under `policy`, with the cyber tools when `cyber`: the
+/// one list that decides what the server routes, logs and describes.
+pub fn offered_tools(policy: &ToolPolicy, cyber: bool) -> Vec<&'static str> {
+    let mut names = vec!["status", "run", "recall"];
+    names.extend(READ_TOOLS);
+    if policy.allow_query() {
+        names.push("query");
+    }
+    if !policy.sync_roots().is_empty() {
+        names.push("sync");
+    }
+    if policy.allow_writes() {
+        names.extend(WRITE_TOOLS);
+    }
+    if cyber {
+        names.extend(CYBER_READ_TOOLS);
+        if policy.allow_writes() {
+            names.extend(CYBER_WRITE_TOOLS);
+        }
+    }
+    names
+}
 
 /// The derivation methods an agent over MCP may claim: not a human's assertion, and
 /// not a provable or host-run derivation its tool call cannot back.
@@ -495,34 +533,39 @@ pub struct GeckoMcp {
     session: MemSession,
     policy: Arc<ToolPolicy>,
     runs: Arc<Semaphore>,
+    offered: Arc<[&'static str]>,
     tool_router: ToolRouter<Self>,
 }
 
 impl GeckoMcp {
-    /// A server over `db` offering the tools `policy` enables: `status`, `run` and
-    /// `recall` always, `query` when `allow_query`, `sync` when `sync_roots` is
-    /// non-empty, and the memory writes when `allow_writes`. It starts the session's
-    /// run.
+    /// A server over `db` offering the tools [`offered_tools`] lists for `policy`
+    /// and the config's cyber selection, which it reads without assembling any
+    /// extension or connecting. It starts the session's run.
     pub fn new(db: Database, policy: ToolPolicy) -> GeckoMcp {
+        let offered: Arc<[&'static str]> = offered_tools(&policy, db.cyber_enabled()).into();
         let mut tool_router = Self::tool_router();
-        if !policy.allow_writes() {
-            for name in WRITE_TOOLS {
-                tool_router.remove_route(name);
+        #[cfg(feature = "cyber")]
+        if db.cyber_enabled() {
+            tool_router.merge(Self::cyber_tool_router());
+        }
+        for tool in tool_router.list_all() {
+            if !offered.contains(&tool.name.as_ref()) {
+                tool_router.remove_route(&tool.name);
             }
-        }
-        if !policy.allow_query() {
-            tool_router.remove_route("query");
-        }
-        if policy.sync_roots().is_empty() {
-            tool_router.remove_route("sync");
         }
         GeckoMcp {
             session: db.mem_session(),
             db,
             runs: Arc::new(Semaphore::new(policy.max_concurrent_runs().get())),
             policy: Arc::new(policy),
+            offered,
             tool_router,
         }
+    }
+
+    /// The tools this server lists, in [`offered_tools`] order.
+    pub fn offered(&self) -> &[&'static str] {
+        &self.offered
     }
 
     /// The semaphore `run` takes a permit from.
@@ -553,6 +596,22 @@ impl GeckoMcp {
                  belief assumes. They write as one run for this session, and a belief derived \
                  from evidence this session recalled is linked to that recall. An agent may \
                  not claim, replace or retract a human-stated belief: `contest` it instead.",
+            );
+        }
+        if self.offered.contains(&CYBER_READ_TOOLS[0]) {
+            text.push_str(
+                " `cyber_coverage_gaps` lists the live ATT&CK techniques no detection claim \
+                 covers; `cyber_blinded` lists the claims the synced sensors leave blind; \
+                 `cyber_recommend_sources` orders the log sources that would unblind them; \
+                 `cyber_precision` scores a detection by its verdicts over a window.",
+            );
+        }
+        if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {
+            text.push_str(
+                " `cyber_claim` records that a detection logic detects an ATT&CK technique; \
+                 `cyber_disposition` records a verdict on a detection. They write in this \
+                 session's run, and a claim citing evidence this session recalled is linked \
+                 to that recall.",
             );
         }
         if !self.policy.sync_roots().is_empty() {
@@ -1040,6 +1099,50 @@ impl ServerHandler for GeckoMcp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn tool_policy(allow_writes: bool) -> ToolPolicy {
+        ToolPolicy::new(
+            false,
+            allow_writes,
+            Vec::new(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap()
+    }
+
+    const BASE: [&str; 7] = [
+        "status",
+        "run",
+        "recall",
+        "beliefs",
+        "belief",
+        "provenance",
+        "blast_radius",
+    ];
+
+    #[test]
+    fn offered_tools_lists_no_cyber_tools_when_disabled() {
+        assert_eq!(offered_tools(&tool_policy(false), false), BASE.to_vec());
+        let mut with_writes = BASE.to_vec();
+        with_writes.extend(WRITE_TOOLS);
+        assert_eq!(offered_tools(&tool_policy(true), false), with_writes);
+    }
+
+    #[test]
+    fn offered_tools_adds_cyber_reads_when_enabled() {
+        let mut expected = BASE.to_vec();
+        expected.extend(CYBER_READ_TOOLS);
+        assert_eq!(offered_tools(&tool_policy(false), true), expected);
+    }
+
+    #[test]
+    fn offered_tools_adds_cyber_writes_only_with_allow_writes() {
+        let mut expected = BASE.to_vec();
+        expected.extend(WRITE_TOOLS);
+        expected.extend(CYBER_READ_TOOLS);
+        expected.extend(CYBER_WRITE_TOOLS);
+        assert_eq!(offered_tools(&tool_policy(true), true), expected);
+    }
 
     fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
