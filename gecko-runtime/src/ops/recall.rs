@@ -48,6 +48,20 @@ pub struct RecallChunk {
     pub score: f32,
 }
 
+/// How a recall's chunks were chosen and ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallRanking {
+    /// By similarity to the recall's text, through the semantic index.
+    Similarity,
+    /// By recency and salience, without reading the text: the semantic index is
+    /// disabled.
+    Salience,
+    /// The beliefs held at the recall's time, newest interval first; the text is
+    /// not read.
+    Time,
+}
+
 /// What a recall returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallOutcome {
@@ -61,6 +75,9 @@ pub struct RecallOutcome {
     pub run_id: String,
     /// Whether `as_of` or `known_at` made this a temporal recall.
     pub temporal: bool,
+    /// How the chunks were chosen: only [`RecallRanking::Similarity`] reads the
+    /// text.
+    pub ranking: RecallRanking,
     /// The recalled memories, best first.
     pub chunks: Vec<RecallChunk>,
 }
@@ -68,9 +85,10 @@ pub struct RecallOutcome {
 impl Database {
     /// Recalls memories visible to this handle's actor. A present-state recall
     /// ranks by `text` through the semantic index when it is enabled (reconciling
-    /// it first when the database has changed), or falls back to recent, salient
-    /// beliefs when it is not. A temporal recall reads the believed set at
-    /// `as_of`/`known_at` from the graph and never opens the index.
+    /// it first when the database has changed), or returns recent, salient beliefs
+    /// whatever the text when it is not. A temporal recall reads the believed set
+    /// at `as_of`/`known_at` from the graph and never opens the index. The
+    /// outcome's `ranking` says which.
     ///
     /// With the index enabled, a present-state recall on a database that does not
     /// exist opens and locks `<db>.hnsw` before its first graph read fails, as a
@@ -125,6 +143,13 @@ impl Database {
             (reader, run_index)
         };
 
+        let ranking = if temporal {
+            RecallRanking::Time
+        } else if self.inner.cfg.semantic_index.enabled {
+            RecallRanking::Similarity
+        } else {
+            RecallRanking::Salience
+        };
         let ctx = RunContext::new(ActorId::new(self.actor.as_str()), opts.source, Utc::now());
         let query = RecallQuery {
             text,
@@ -140,6 +165,7 @@ impl Database {
             actor: self.actor.as_str().to_string(),
             run_id: ctx.run_id.to_string(),
             temporal,
+            ranking,
             chunks: chunks
                 .into_iter()
                 .map(|c| RecallChunk {

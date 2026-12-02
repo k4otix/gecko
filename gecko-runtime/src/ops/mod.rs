@@ -12,7 +12,7 @@ use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
 use gecko_extension_api::{
     EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SemanticIndex,
 };
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::RuntimeInner;
 use crate::config::check_extension_schemas;
@@ -212,17 +212,34 @@ pub(crate) async fn build_epistemic_writer(
             .reconcile_index()
             .await
             .map_err(|e| inner.epistemic_error(e, Some("reconciling the semantic index")))?;
-        info!(
-            path = %index_path.display(),
-            embedder = embedder_kind,
-            dim,
-            record_provenance = sic.record_provenance(),
-            saves = open.saves(),
-            added = reconciled.added,
-            removed = reconciled.removed,
-            failures = reconciled.failures,
-            "Semantic index enabled (hnsw); reconciled with the graph"
-        );
+        // A reconcile that changed nothing (the usual one after this runtime's own
+        // writes moved the watermark) is logged at debug, so a long-lived server's
+        // log is not one line per write.
+        if reconciled.added + reconciled.removed + reconciled.failures == 0 {
+            debug!(
+                path = %index_path.display(),
+                embedder = embedder_kind,
+                dim,
+                record_provenance = sic.record_provenance(),
+                saves = open.saves(),
+                added = reconciled.added,
+                removed = reconciled.removed,
+                failures = reconciled.failures,
+                "Semantic index enabled (hnsw); reconciled with the graph"
+            );
+        } else {
+            info!(
+                path = %index_path.display(),
+                embedder = embedder_kind,
+                dim,
+                record_provenance = sic.record_provenance(),
+                saves = open.saves(),
+                added = reconciled.added,
+                removed = reconciled.removed,
+                failures = reconciled.failures,
+                "Semantic index enabled (hnsw); reconciled with the graph"
+            );
+        }
         Ok(())
     })
     .await?;

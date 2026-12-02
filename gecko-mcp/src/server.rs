@@ -73,8 +73,8 @@ pub(crate) struct SyncInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecallInput {
-    /// What to recall. Required unless as_of or known_at is given; it does not rank a
-    /// temporal recall.
+    /// What to recall. Required unless as_of or known_at is given; it ranks the
+    /// result only when the semantic index is enabled, never a temporal recall.
     #[serde(default)]
     pub(crate) text: Option<String>,
     /// RFC 3339 world time: recall what held then.
@@ -226,8 +226,9 @@ impl GeckoMcp {
         let mut text = format!(
             "GECKO knowledge graph on the TypeDB database `{}`. `status` lists its synced \
              bundles; `run` executes a playbook concept by its id (e.g. `playbooks/hello_js`) \
-             in the WebAssembly sandbox; `recall` retrieves beliefs by text, or as of a past \
-             time.",
+             in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
+             text only when the semantic index is enabled (its `ranking` says how), or as of \
+             a past time.",
             self.db.name()
         );
         if self.policy.allow_query() {
@@ -307,9 +308,12 @@ impl GeckoMcp {
         )
     }
 
-    /// Recalls beliefs relevant to `text`, or, with `as_of`/`known_at`, what was
-    /// believed at that time (text does not rank a temporal recall). With retrieval
-    /// recording on, it records the recall in the graph.
+    /// Recalls beliefs. With the semantic index enabled, the beliefs most similar
+    /// to `text`; without it, the most recent and salient, whatever `text` says.
+    /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
+    /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
+    /// A similarity recall with at least one result is recorded in the graph when
+    /// retrieval recording is on.
     #[tool(
         input_schema = schema_for_type::<RecallInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)

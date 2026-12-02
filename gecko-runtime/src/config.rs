@@ -395,7 +395,7 @@ mode = "orchestrated"
 # [identity]
 # actor = "system"
 
-# The `gecko-mcp` server's tool policy. Absent, only `status` and `run` are listed.
+# The `gecko-mcp` server's tool policy. Absent, only `status`, `run` and `recall` are listed.
 # [mcp]
 # allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one

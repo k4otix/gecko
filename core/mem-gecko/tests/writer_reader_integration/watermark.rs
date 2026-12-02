@@ -161,3 +161,35 @@ async fn a_recreated_database_with_equal_counts_differs() {
     assert_ne!(a, b, "the stamps tell the recreated database apart");
     again.drop_db().await;
 }
+
+/// Regression test: a correction (`SupersedeMode::Correction`) inherits the old
+/// belief's rows and closes them in system time, so it moves the watermark too.
+#[tokio::test]
+async fn a_correction_moves_the_watermark() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let wrong = w
+        .assert_belief(
+            &ctx_at("u", dt("2026-01-01T00:00:00Z")),
+            belief("wrong", "u", 0.9),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let before = w.index_watermark().await.unwrap();
+    w.supersede(
+        &ctx_at("u", dt("2026-01-02T00:00:00Z")),
+        wrong,
+        belief("right", "u", 0.9),
+        "it was always right",
+        SupersedeMode::Correction,
+    )
+    .await
+    .unwrap();
+    let after = w.index_watermark().await.unwrap();
+    assert_ne!(after, before);
+    assert!(after.closed_validity_rows > before.closed_validity_rows);
+    assert!(after.validity_rows > before.validity_rows);
+    fx.drop_db().await;
+}

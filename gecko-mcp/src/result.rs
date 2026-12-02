@@ -714,6 +714,7 @@ mod tests {
             actor: "a".into(),
             run_id: "r".into(),
             temporal: false,
+            ranking: gecko_runtime::RecallRanking::Similarity,
             chunks: vec![chunk; 100],
         };
         let size = serde_json::to_string(&outcome).unwrap().len();
@@ -733,6 +734,7 @@ mod tests {
             actor: "a".into(),
             run_id: "r".into(),
             temporal: true,
+            ranking: gecko_runtime::RecallRanking::Time,
             chunks: Vec::new(),
         };
         let result = recall_result(&outcome);

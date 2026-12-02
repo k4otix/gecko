@@ -364,6 +364,31 @@ async fn recall_does_not_wait_for_a_run_permit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recall_says_text_ranks_only_with_the_semantic_index() {
+    let client = serve(policy()).await;
+    let recall = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "recall")
+        .expect("recall is listed");
+    let description = recall.description.as_deref().expect("described");
+    assert!(description.contains("semantic index"), "{description}");
+    assert!(description.contains("ranking"), "{description}");
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("semantic index"), "{instructions}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_refuses_max_chunks_over_the_ceiling() {
+    let client = serve(policy()).await;
+    let result = call(&client, "recall", json!({"text": "x", "max_chunks": 101})).await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "max_chunks", "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_instructions_mention_recall() {
     let client = serve(policy()).await;
     let info = client.peer_info().expect("the server introduced itself");

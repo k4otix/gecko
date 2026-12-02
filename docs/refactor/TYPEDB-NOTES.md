@@ -143,4 +143,7 @@ owed-work ledger on 2026-11-24.
   `fetch { "a": f(), "b": g(), … };`. It returns exactly one document even on an empty
   database: `count` gives `0` and `max` gives `null`. A `[ match …; reduce $c = count; ]`
   fetch subquery is refused with `[FER20]` ("no fetch found"). Mem's index watermark
-  (`tql::index_watermark_read`) reads this way. Observed on 3.15.0, 2026-12-01.
+  (`tql::index_watermark_read`) reads this way. Over the 10,000-belief seed of
+  `shipped_two_axis_reads_over_10k_beliefs` (19,999 `belief-validity` rows, 9,999 closed) it
+  takes 27 ms in release, best of three, against 118 ms for `believed-at(now)`. Observed on
+  3.15.0, 2026-12-01.

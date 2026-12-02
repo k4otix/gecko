@@ -12,6 +12,7 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{
     ConnectionOpts, Database, ErrorCode, GeckoConfig, GeckoRuntime, ProvenanceSource, RecallOpts,
+    RecallRanking,
 };
 use serde_json::{Map, json};
 
@@ -128,7 +129,48 @@ async fn a_present_recall_finds_a_belief() {
     let outcome = db.recall(present("sky")).await.expect("recall");
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
     assert!(!outcome.temporal);
+    assert_eq!(outcome.ranking, RecallRanking::Similarity);
     assert_eq!(outcome.database, name);
+}
+
+/// Without the semantic index a present-state recall returns recent, salient
+/// beliefs whatever its text, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recall_without_the_index_says_it_ranked_by_salience() {
+    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let name = unique("gecko_recall_salience");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime(idx.path(), None).database(&name);
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    derive(&db, "the sky is blue").await;
+
+    let outcome = db.recall(present("unrelated words")).await.expect("recall");
+    assert_eq!(outcome.ranking, RecallRanking::Salience);
+    assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
+}
+
+/// A recall with only `known_at` is temporal: what was believed then about then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_at_recall_is_temporal() {
+    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let name = unique("gecko_recall_known");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime(idx.path(), None).database(&name);
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    let before = chrono::Utc::now();
+    derive(&db, "the sky is blue").await;
+
+    let opts = |at| RecallOpts {
+        text: None,
+        known_at: Some(at),
+        ..present("")
+    };
+    let then = db.recall(opts(before)).await.expect("recall");
+    assert!(then.temporal);
+    assert_eq!(then.ranking, RecallRanking::Time);
+    assert!(then.chunks.is_empty(), "{:?}", texts(&then));
+    let now = db.recall(opts(chrono::Utc::now())).await.expect("recall");
+    assert_eq!(texts(&now), vec!["the sky is blue".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -157,6 +199,7 @@ async fn a_temporal_recall_opens_no_index() {
         .await
         .expect("a temporal recall never builds the embedder");
     assert!(outcome.temporal);
+    assert_eq!(outcome.ranking, RecallRanking::Time);
     assert_eq!(texts(&outcome), vec!["the sea is wide".to_string()]);
     assert!(!idx.path().join(format!("{name}.hnsw")).exists());
     assert!(!idx.path().join(format!("{name}.hnsw.lock")).exists());
@@ -256,6 +299,7 @@ async fn an_unfetched_model_fails_a_present_recall() {
     .database(&name);
     let err = db.recall(present("sky")).await.unwrap_err();
     let env = err.to_envelope();
+    assert_eq!(env.code, ErrorCode::StorageError, "{}", env.message);
     assert!(
         env.message.contains("gecko model fetch"),
         "{:?}: {}",

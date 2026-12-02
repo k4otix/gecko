@@ -375,8 +375,8 @@ runs on the blocking pool; either can redirect the parse outside the sync roots.
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a
 run, or `Database::recall`) it reads the database's watermark, one read of the counts of
-`belief-validity` rows, closed rows and non-retrieval episodes with their latest stamps,
-and reconciles again when the watermark has moved since the last clean reconciliation,
+`belief-validity` rows, closed rows and non-retrieval episodes with their latest stamps
+(27 ms over 10,000 beliefs, `TYPEDB-NOTES.md`), and reconciles again when the watermark has moved since the last clean reconciliation,
 or after an update to the index failed: a reconciliation that could not embed or store
 an item (for example before the model is fetched), or a run's post-commit index update.
 Until that next use, recall misses the affected beliefs. Two costs are accepted. A write

@@ -37,7 +37,7 @@ pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
     QueryStreamSummary, TypeCategory,
 };
-pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome};
+pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
