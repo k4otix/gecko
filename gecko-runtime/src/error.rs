@@ -32,6 +32,7 @@ pub enum ErrorCode {
     NotExecutable,
     ConceptIdCollision,
     BeliefTierWrite,
+    EntrenchmentViolation,
     TypeChangeReferenced,
     TypeChangeShared,
     InvalidTimeout,
@@ -214,6 +215,11 @@ pub enum RuntimeError {
         #[source]
         source: Option<BoxError>,
     },
+
+    /// A write would let a less entrenched belief replace or remove a more
+    /// entrenched one (invariant 7).
+    #[error("{message}")]
+    EntrenchmentViolation { message: String },
 
     /// A read or write against the graph failed.
     #[error("{message}")]
@@ -458,6 +464,9 @@ impl RuntimeError {
                 database,
                 message: wrap(message),
             },
+            E::EntrenchmentViolation { message } => E::EntrenchmentViolation {
+                message: wrap(message),
+            },
             E::ReservedDatabase {
                 database,
                 context,
@@ -684,6 +693,9 @@ impl RuntimeError {
             }
             RuntimeError::Orchestrator { .. } => (ErrorCode::OrchestratorError, None, None),
             RuntimeError::Query { .. } => (ErrorCode::QueryError, None, None),
+            RuntimeError::EntrenchmentViolation { .. } => {
+                (ErrorCode::EntrenchmentViolation, None, None)
+            }
             RuntimeError::Storage { .. } => (ErrorCode::StorageError, None, None),
             RuntimeError::Io { .. } => (ErrorCode::IoError, None, None),
             RuntimeError::Internal { .. } => (ErrorCode::Internal, None, None),
@@ -693,6 +705,15 @@ impl RuntimeError {
             field,
             message: self.to_string(),
             details,
+        }
+    }
+}
+
+impl From<gecko_engine::sandbox::mem_host::MemInputError> for RuntimeError {
+    fn from(e: gecko_engine::sandbox::mem_host::MemInputError) -> Self {
+        RuntimeError::InvalidInput {
+            field: e.field,
+            message: e.message,
         }
     }
 }
@@ -953,6 +974,14 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                RuntimeError::EntrenchmentViolation {
+                    message: "an 'llm' belief cannot supersede a 'user-stated' one".into(),
+                },
+                ErrorCode::EntrenchmentViolation,
+                None,
+                None,
+            ),
         ];
 
         for (err, code, field, details) in cases {
@@ -961,6 +990,24 @@ mod tests {
             assert_eq!(env.field.as_deref(), field, "{err}");
             assert_eq!(env.details, details, "{err}");
             assert_eq!(env.message, err.to_string());
+        }
+    }
+
+    #[test]
+    fn entrenchment_violation_has_its_code() {
+        let json = serde_json::to_string(&ErrorCode::EntrenchmentViolation).unwrap();
+        assert_eq!(json, "\"ENTRENCHMENT_VIOLATION\"");
+    }
+
+    #[test]
+    fn mem_input_error_keeps_its_field() {
+        let e = gecko_engine::sandbox::mem_host::ContestRequest::new(vec![]).unwrap_err();
+        match RuntimeError::from(e) {
+            RuntimeError::InvalidInput { field, message } => {
+                assert_eq!(field, "claims");
+                assert_eq!(message, "contest requires at least two claims");
+            }
+            other => panic!("{other:?}"),
         }
     }
 

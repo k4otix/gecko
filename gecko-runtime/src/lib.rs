@@ -138,6 +138,14 @@ impl RuntimeInner {
                     },
                 }
             }
+            gecko_extension_api::EpistemicError::EntrenchmentViolation(message) => {
+                RuntimeError::EntrenchmentViolation {
+                    message: match context {
+                        Some(context) => format!("{context}: {message}"),
+                        None => message,
+                    },
+                }
+            }
             other => match context {
                 Some(context) => RuntimeError::storage(context, other),
                 None => crate::ops::storage_error(other),
@@ -686,6 +694,22 @@ pub(crate) mod tests {
             matches!(&err, RuntimeError::InvalidInput { message, .. } if message == "recalling: bad"),
             "the operation's context is kept: {err:?}"
         );
+    }
+
+    /// An invariant-7 refusal from the epistemic layer keeps its own code.
+    #[test]
+    fn epistemic_entrenchment_maps_to_its_code() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::EntrenchmentViolation("too weak".into()),
+            Some("superseding"),
+        );
+        assert_eq!(
+            err.to_envelope().code,
+            ErrorCode::EntrenchmentViolation,
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "superseding: too weak");
     }
 
     /// A graph read the runtime makes for itself is never the caller's input: an
