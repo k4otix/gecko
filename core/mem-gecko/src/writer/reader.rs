@@ -72,12 +72,30 @@ impl MemWriter {
         agent: &ActorId,
         now: DateTime,
     ) -> Result<Vec<(MemId, f64)>> {
+        Ok(self
+            .scored_for_context(agent, now)
+            .await?
+            .into_iter()
+            .map(|(id, _, score)| (id, score))
+            .collect())
+    }
+
+    /// [`select_for_context`](Self::select_for_context) with each belief's text.
+    async fn scored_for_context(
+        &self,
+        agent: &ActorId,
+        now: DateTime,
+    ) -> Result<Vec<(MemId, String, f64)>> {
         let (q, v, r) = tql::select_for_context_read(agent, now);
         let docs = self.graph.read(&q, &v, &r).await?;
         docs.iter()
             .map(|d| {
                 let base = f64_field(d, "score").unwrap_or(0.0);
-                Ok((MemId::new(required_str(d, "id")?), base * decay_of(d, now)))
+                Ok((
+                    MemId::new(required_str(d, "id")?),
+                    str_field(d, "title"),
+                    base * decay_of(d, now),
+                ))
             })
             .collect()
     }
@@ -257,14 +275,14 @@ impl MemWriter {
     /// scoped beliefs via `select-for-context`, sorted by score descending.
     async fn recall_fallback(&self, ctx: &RunContext, budget: ContextBudget) -> Result<Vec<Chunk>> {
         let now = ctx.occurred_at;
-        let mut scored = self.select_for_context(&ctx.actor, now).await?;
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut scored = self.scored_for_context(&ctx.actor, now).await?;
+        scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         Ok(scored
             .into_iter()
             .take(budget.max_chunks)
-            .map(|(id, _)| Chunk {
+            .map(|(id, text, _)| Chunk {
                 id,
-                text: String::new(),
+                text,
                 score: 0.0,
             })
             .collect())

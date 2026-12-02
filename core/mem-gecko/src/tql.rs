@@ -1115,7 +1115,7 @@ pub(crate) fn retrieval_score_read(m: &MemId, now: DateTime) -> Read {
     )
 }
 
-/// `select-for-context($agent, $now)`: each belief id, score and `last-access`.
+/// `select-for-context($agent, $now)`: each belief id, title, score and `last-access`.
 pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("aid", agent.0.clone());
@@ -1124,7 +1124,7 @@ pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
         "match $ag isa agent, has agent-id $aa; $aa == $aid;
                let $b, $score in select-for-context($ag, $now);
                $b has concept-id $bid;
-         fetch { \"id\": $bid, \"score\": $score, \"la\": $b.last-access };",
+         fetch { \"id\": $bid, \"title\": $b.title, \"score\": $score, \"la\": $b.last-access };",
     )
 }
 

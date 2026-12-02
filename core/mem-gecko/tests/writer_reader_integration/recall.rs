@@ -359,6 +359,11 @@ async fn recall_falls_back_when_no_index() {
         chunks.iter().any(|c| c.id == b),
         "fallback recall surfaces the gated belief"
     );
+    assert_eq!(
+        chunks.iter().find(|c| c.id == b).unwrap().text,
+        "recent salient belief",
+        "fallback recall returns the belief's text"
+    );
 
     fx.drop_db().await;
 }
