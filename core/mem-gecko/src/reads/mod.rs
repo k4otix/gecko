@@ -5,8 +5,10 @@
 //! read transaction, so a view sees one snapshot), writes nothing, and never shows
 //! the actor a belief `visible-to` would hide.
 
+use std::collections::HashMap;
+
 use gecko_extension_api::{
-    ActorId, BeliefState, DateTime, EpistemicError, GraphReader, Visibility,
+    ActorId, BeliefState, DateTime, EpistemicError, GraphReader, GraphValue, Visibility,
 };
 use serde_json::Value;
 
@@ -40,32 +42,32 @@ impl<'a> ReadScope<'a> {
     }
 }
 
-/// Runs `body` once per id in `ids`, binding each as `$id` (and the scope's time as
-/// `$now` when `with_now`), and returns the documents keyed by their `"id"` field.
+/// Parameters whose first is the `$id` placeholder [`per_id`] fills once per row.
+fn id_params() -> Params {
+    let mut p = Params::new();
+    p.s("id", String::new());
+    p
+}
+
+/// Runs `body` once per id in `ids` with the parameters `p` (built from
+/// [`id_params`]), and returns the documents keyed by their `"id"` field.
 async fn per_id(
     scope: &ReadScope<'_>,
     ids: &[String],
-    with_now: bool,
+    p: Params,
     body: &str,
-) -> Result<std::collections::HashMap<String, Vec<Value>>> {
-    let mut p = Params::new();
-    p.s("id", String::new());
-    if with_now {
-        p.dt("now", scope.now);
-    }
-    let (query, vars, _) = p.read(body);
-    let rows: Vec<Vec<_>> = ids
+) -> Result<HashMap<String, Vec<Value>>> {
+    let (query, vars, first) = p.read(body);
+    let rows: Vec<Vec<GraphValue>> = ids
         .iter()
         .map(|id| {
-            let mut row = vec![gecko_extension_api::GraphValue::String(id.clone())];
-            if with_now {
-                row.push(gecko_extension_api::GraphValue::Datetime(scope.now));
-            }
+            let mut row = first.clone();
+            row[0] = GraphValue::String(id.clone());
             row
         })
         .collect();
     let docs = scope.graph.read_rows(&query, &vars, &rows).await?;
-    let mut out: std::collections::HashMap<String, Vec<Value>> = std::collections::HashMap::new();
+    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
     for d in docs {
         out.entry(required_str(&d, "id")?).or_default().push(d);
     }

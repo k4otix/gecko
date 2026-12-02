@@ -289,3 +289,197 @@ async fn recorded_from_is_the_earliest_interval_even_when_closed() {
 
     fx.drop_db().await;
 }
+
+fn team_window(
+    text: &str,
+    owner: &str,
+    from: &str,
+    to: Option<&str>,
+) -> gecko_extension_api::BeliefDraft {
+    gecko_extension_api::BeliefDraft {
+        valid_from: Some(dt(from)),
+        valid_to: to.map(dt),
+        ..belief_vis(text, owner, 0.5, Visibility::Team)
+    }
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn time_filters_follow_recall_routing() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
+    let hm = DerivationMethod::HumanAssertion;
+    let x = w
+        .assert_belief(
+            &ctx,
+            team_window("x", "a", "2020-01-01T00:00:00Z", None),
+            &[],
+            hm,
+        )
+        .await
+        .unwrap();
+    let z = w
+        .assert_belief(
+            &ctx,
+            team_window(
+                "z",
+                "a",
+                "2020-01-01T00:00:00Z",
+                Some("2021-01-01T00:00:00Z"),
+            ),
+            &[],
+            hm,
+        )
+        .await
+        .unwrap();
+    let k1 = chrono::Utc::now();
+    let y = w
+        .supersede(
+            &ctx,
+            x.clone(),
+            belief_vis("y", "a", 0.6, Visibility::Team),
+            "corrected",
+            SupersedeMode::Correction,
+        )
+        .await
+        .unwrap()
+        .id;
+
+    let at = |as_of: Option<&str>, known_at: Option<DateTime>| BeliefQuery {
+        as_of: as_of.map(dt),
+        known_at,
+        ..query(10)
+    };
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &at(None, None)).await)),
+        sorted(vec![x.0.clone(), y.0.clone(), z.0.clone()]),
+        "no time: every belief"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(
+            &fx,
+            "a",
+            &at(Some("2020-06-01T00:00:00Z"), None)
+        )
+        .await)),
+        sorted(vec![y.0.clone(), z.0.clone()]),
+        "as_of alone: held then, by current knowledge"
+    );
+    assert_eq!(
+        ids(&list_as(&fx, "a", &at(None, Some(k1))).await),
+        vec![x.0.clone()],
+        "known_at alone: as known then about then"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(
+            &fx,
+            "a",
+            &at(Some("2020-06-01T00:00:00Z"), Some(k1))
+        )
+        .await)),
+        sorted(vec![x.0.clone(), z.0.clone()]),
+        "both: as_of as recorded at known_at"
+    );
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn contested_needs_a_visible_peer() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let t1 = assert_as(&w, "a", "t1", Visibility::Team).await;
+    let t2 = assert_as(&w, "a", "t2", Visibility::Team).await;
+    let t3 = assert_as(&w, "a", "t3", Visibility::Team).await;
+    let t4 = assert_as(&w, "a", "t4", Visibility::Team).await;
+    let p = assert_as(&w, "b", "b private", Visibility::Private).await;
+    let bctx = ctx_at("b", dt("2026-01-01T00:00:00Z"));
+    w.contest(&bctx, &[t1.clone(), t2.clone()]).await.unwrap();
+    w.contest(&bctx, &[t1.clone(), t4.clone()]).await.unwrap();
+    w.contest(&bctx, &[t3.clone(), p.clone()]).await.unwrap();
+
+    let row = |page: &BeliefPage, id: &MemId| {
+        page.beliefs
+            .iter()
+            .find(|r| r.id == id.0)
+            .map(|r| r.contested)
+            .unwrap()
+    };
+    let as_a = list_as(&fx, "a", &query(10)).await;
+    assert!(row(&as_a, &t1), "a sees t1's peers");
+    assert!(!row(&as_a, &t3), "t3's only peer is b's private belief");
+    let as_b = list_as(&fx, "b", &query(10)).await;
+    assert!(row(&as_b, &t3), "b sees its own peer");
+
+    let contested = BeliefQuery {
+        contested: Some(true),
+        ..query(10)
+    };
+    assert_eq!(
+        ids(&list_as(&fx, "a", &contested).await).len(),
+        3,
+        "t1, t2, t4 each once, though t1 is in two contradictions"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &contested).await)),
+        sorted(vec![t1.0.clone(), t2.0.clone(), t4.0.clone()])
+    );
+    let quiet = BeliefQuery {
+        contested: Some(false),
+        ..query(10)
+    };
+    assert_eq!(ids(&list_as(&fx, "a", &quiet).await), vec![t3.0.clone()]);
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn as_of_contested_ignores_later_and_undated_contradictions() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let t5 = assert_as(&w, "a", "t5", Visibility::Team).await;
+    let t6 = assert_as(&w, "a", "t6", Visibility::Team).await;
+    let t7 = assert_as(&w, "a", "t7", Visibility::Team).await;
+    let t8 = assert_as(&w, "a", "t8", Visibility::Team).await;
+    let before = chrono::Utc::now();
+    let actx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
+    w.contest(&actx, &[t5.clone(), t6.clone()]).await.unwrap();
+    fx.raw_seed(&format!(
+        "match $x isa belief, has concept-id \"{}\"; $y isa belief, has concept-id \"{}\";
+         insert $an isa anomaly, has concept-id \"mem/an/{}\";
+                contradiction (hub: $an, claim: $x, claim: $y);",
+        t7.0,
+        t8.0,
+        Ulid::generate()
+    ))
+    .await;
+    let after = chrono::Utc::now();
+
+    let contested_at = |known_at: Option<DateTime>| BeliefQuery {
+        contested: Some(true),
+        known_at,
+        ..query(10)
+    };
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &contested_at(None)).await)),
+        sorted(vec![t5.0.clone(), t6.0.clone(), t7.0.clone(), t8.0.clone()]),
+        "present-state counts dated and undated contradictions"
+    );
+    assert_eq!(
+        ids(&list_as(&fx, "a", &contested_at(Some(before))).await),
+        Vec::<String>::new(),
+        "a contradiction recorded later does not count"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &contested_at(Some(after))).await)),
+        sorted(vec![t5.0.clone(), t6.0.clone()]),
+        "an undated contradiction is excluded as of a known time"
+    );
+
+    fx.drop_db().await;
+}

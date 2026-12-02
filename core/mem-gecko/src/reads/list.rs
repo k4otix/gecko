@@ -4,7 +4,8 @@ use gecko_extension_api::{ActorId, BeliefState, DateTime, Entrenchment, Visibili
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ReadScope, Result, opt_parsed, per_id, state_of, sub_datetimes, sub_strings, widest_visibility,
+    ReadScope, Result, id_params, opt_parsed, per_id, state_of, sub_datetimes, sub_strings,
+    widest_visibility,
 };
 use crate::tql::visible_to_actor;
 use crate::writer::{f64_field, required_str};
@@ -20,6 +21,13 @@ pub struct BeliefQuery {
     pub owner: Option<ActorId>,
     /// `Private` matches an absent visibility too.
     pub visibility: Option<Visibility>,
+    /// `true`: a contradiction over it has another claim visible to the actor;
+    /// `false`: none has.
+    pub contested: Option<bool>,
+    /// World time: beliefs that held then.
+    pub as_of: Option<DateTime>,
+    /// Recorded time: beliefs as the system knew them then.
+    pub known_at: Option<DateTime>,
     /// The most rows to return.
     pub limit: usize,
     /// The last id of the previous page; this page starts below it.
@@ -62,7 +70,7 @@ pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Belie
     let mut ids = page_ids(scope, q).await?;
     let has_more = ids.len() > q.limit;
     ids.truncate(q.limit);
-    let beliefs = rows(scope, &ids).await?;
+    let beliefs = rows(scope, &ids, q.known_at).await?;
     let next_cursor = if has_more { ids.last().cloned() } else { None };
     Ok(BeliefPage {
         beliefs,
@@ -112,6 +120,27 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
         }
         None => {}
     }
+    match (q.as_of, q.known_at) {
+        (None, None) => {}
+        (Some(vt), None) => {
+            p.dt("vt", vt);
+            body.push_str("true == holds-at($b, $vt);\n");
+        }
+        (vt, Some(kt)) => {
+            p.dt("vt", vt.unwrap_or(kt));
+            p.dt("kt", kt);
+            body.push_str("true == held-as-of($b, $vt, $kt);\n");
+        }
+    }
+    let dated = q.known_at.is_some();
+    match q.contested {
+        Some(true) => body.push_str(&format!(
+            "not {{ not {{ {} }}; }};\n",
+            contested_clause(dated)
+        )),
+        Some(false) => body.push_str(&format!("not {{ {} }};\n", contested_clause(dated))),
+        None => {}
+    }
     if let Some(cursor) = &q.cursor {
         p.s("cursor", cursor.clone());
         body.push_str("$bid < $cursor;\n");
@@ -126,6 +155,21 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
     docs.iter().map(|d| required_str(d, "id")).collect()
 }
 
+/// A contradiction over `$b` with another claim visible to the actor; when `dated`,
+/// one recorded at or before `$kt` (a contradiction with no `created-at` is then
+/// excluded).
+fn contested_clause(dated: bool) -> String {
+    let date = if dated {
+        "$cc has created-at $cca; $cca <= $kt;\n"
+    } else {
+        ""
+    };
+    format!(
+        "$cc isa contradiction, links (claim: $b, claim: $cpeer); not {{ $cpeer is $b; }};\n{}{date}",
+        visible_to_actor("$cpeer", "cp")
+    )
+}
+
 /// An ownership of `var` with visibility `value`.
 fn scope_clause(var: &str, value: &str, tag: &str) -> String {
     format!("$o{tag} isa ownership, links (owned: {var}), has visibility \"{value}\";")
@@ -137,14 +181,18 @@ fn scope_with(var: &str, value: &str) -> String {
 }
 
 /// The rows for `ids`, in the order of `ids`.
-async fn rows(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<BeliefRow>> {
+async fn rows(
+    scope: &ReadScope<'_>,
+    ids: &[String],
+    known_at: Option<DateTime>,
+) -> Result<Vec<BeliefRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let details = per_id(
         scope,
         ids,
-        false,
+        id_params(),
         "match $b isa belief, has concept-id $bid; $bid == $id;
          fetch {
            \"id\": $bid, \"text\": $b.title, \"state\": $b.belief-state,
@@ -158,12 +206,31 @@ async fn rows(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<BeliefRow>> {
          };",
     )
     .await?;
+    let mut p = id_params();
+    p.dt("now", scope.now);
     let holding = per_id(
         scope,
         ids,
-        true,
+        p,
         "match $b isa belief, has concept-id $bid; $bid == $id; true == holds-at($b, $now);
          fetch { \"id\": $bid };",
+    )
+    .await?;
+    let mut p = id_params();
+    p.s("aid", scope.actor.0.clone());
+    if let Some(kt) = known_at {
+        p.dt("kt", kt);
+    }
+    let contested = per_id(
+        scope,
+        ids,
+        p,
+        &format!(
+            "match $b isa belief, has concept-id $bid; $bid == $id;
+             not {{ not {{ {} }}; }};
+             fetch {{ \"id\": $bid }};",
+            contested_clause(known_at.is_some())
+        ),
     )
     .await?;
     ids.iter()
@@ -172,12 +239,12 @@ async fn rows(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<BeliefRow>> {
                 .get(id)
                 .and_then(|docs| docs.first())
                 .ok_or_else(|| EpistemicError::Storage(format!("belief `{id}` has no row")))?;
-            row(d, holding.contains_key(id))
+            row(d, holding.contains_key(id), contested.contains_key(id))
         })
         .collect()
 }
 
-fn row(d: &serde_json::Value, holds_now: bool) -> Result<BeliefRow> {
+fn row(d: &serde_json::Value, holds_now: bool, contested: bool) -> Result<BeliefRow> {
     let id = required_str(d, "id")?;
     let mut owners = sub_strings(d, "owners", "a");
     owners.sort();
@@ -194,7 +261,7 @@ fn row(d: &serde_json::Value, holds_now: bool) -> Result<BeliefRow> {
         entrenchment: opt_parsed(d, "entrenchment", Entrenchment::from_str)?,
         visibility: widest_visibility(&sub_strings(d, "vis", "v"))?,
         owners,
-        contested: false,
+        contested,
         recorded_from,
         id,
     })
