@@ -15,7 +15,7 @@ pub(super) enum Mode {
 
 /// One `;`-terminated statement, as whole tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Statement {
+pub(crate) struct Statement {
     tokens: Vec<String>,
     mode: Mode,
 }
@@ -92,7 +92,7 @@ impl Statement {
 
     /// The label this statement introduces with `[define] <kind> <label>`, where `kind` is
     /// `entity`, `relation` or `attribute`.
-    pub(super) fn introduces(&self, kind: &str) -> Option<&str> {
+    pub(crate) fn introduces(&self, kind: &str) -> Option<&str> {
         let rest = match self.tokens.first().map(String::as_str) {
             Some("define") => &self.tokens[1..],
             _ => self.tokens.as_slice(),
@@ -105,7 +105,7 @@ impl Statement {
 }
 
 /// Returns the statements of `fragment`, with comments and string literals removed.
-pub(super) fn statements(fragment: &str) -> Vec<Statement> {
+pub(crate) fn statements(fragment: &str) -> Vec<Statement> {
     let mut mode = Mode::Define;
     tokenize(&strip_comments_and_strings(fragment))
         .split(|t| t == ";")

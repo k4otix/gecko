@@ -102,6 +102,16 @@ fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| n.to_string()).collect()
 }
 
+/// The tools every policy lists, with `extra`.
+fn always(extra: &[&str]) -> BTreeSet<String> {
+    let mut names = set(&["recall", "status", "run"]);
+    names.extend(set(&READS));
+    names.extend(set(extra));
+    names
+}
+
+const READS: [&str; 4] = ["beliefs", "belief", "provenance", "blast_radius"];
+
 fn assert_invalid_arguments(result: &CallToolResult) -> String {
     let error = envelope(result);
     assert_eq!(error["code"], "INVALID_INPUT", "{error}");
@@ -112,16 +122,13 @@ fn assert_invalid_arguments(result: &CallToolResult) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_policy_lists_recall_run_and_status() {
     let client = serve(policy()).await;
-    assert_eq!(names(&client).await, set(&["recall", "status", "run"]));
+    assert_eq!(names(&client).await, always(&[]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn allow_query_lists_query() {
     let client = serve(query_policy()).await;
-    assert_eq!(
-        names(&client).await,
-        set(&["recall", "status", "run", "query"])
-    );
+    assert_eq!(names(&client).await, always(&["query"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -133,10 +140,7 @@ async fn sync_roots_list_sync() {
         4,
     ))
     .await;
-    assert_eq!(
-        names(&client).await,
-        set(&["recall", "status", "run", "sync"])
-    );
+    assert_eq!(names(&client).await, always(&["sync"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -490,6 +494,12 @@ async fn the_tools_carry_their_hints() {
     let sync = hints("sync");
     assert_eq!(sync.destructive_hint, Some(true));
     assert_eq!(sync.idempotent_hint, Some(true));
+    for tool in READS {
+        let read = hints(tool);
+        assert_eq!(read.read_only_hint, Some(true), "{tool}");
+        assert_eq!(read.idempotent_hint, Some(true), "{tool}");
+        assert_eq!(read.destructive_hint, Some(false), "{tool}");
+    }
 
     let client = serve(writes_policy()).await;
     let listed = tools(&client).await;
@@ -520,9 +530,7 @@ async fn the_server_names_its_database() {
 async fn allow_writes_lists_the_six() {
     let server = server(writes_policy());
     let client = connect(server.clone()).await;
-    let mut expected = vec!["recall", "status", "run"];
-    expected.extend(WRITES);
-    assert_eq!(names(&client).await, set(&expected));
+    assert_eq!(names(&client).await, always(&WRITES));
     let info = client.peer_info().expect("server info");
     let instructions = info.instructions.clone().unwrap_or_default();
     for tool in WRITES {

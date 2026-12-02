@@ -395,7 +395,8 @@ mode = "orchestrated"
 # [identity]
 # actor = "system"
 
-# The `gecko-mcp` server's tool policy. Absent, only `status`, `run` and `recall` are listed.
+# The `gecko-mcp` server's tool policy. Absent, only `status`, `run`, `recall` and the belief
+# reads `beliefs`, `belief`, `provenance` and `blast_radius` are listed.
 # [mcp]
 # allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
 # allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on; not run, sync or recall
@@ -1191,6 +1192,27 @@ mod tests {
             }
         }
         assert!(snippets >= 4, "found only {snippets} snippets");
+    }
+
+    #[test]
+    fn the_default_config_names_the_always_listed_mcp_tools() {
+        let lines: Vec<&str> = default_gecko_toml().lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("tool policy"))
+            .expect("the [mcp] comment");
+        let line = lines[at..=at + 1].join(" ");
+        for tool in [
+            "status",
+            "run",
+            "recall",
+            "beliefs",
+            "belief",
+            "provenance",
+            "blast_radius",
+        ] {
+            assert!(line.contains(&format!("`{tool}`")), "{tool}: {line}");
+        }
     }
 
     #[test]

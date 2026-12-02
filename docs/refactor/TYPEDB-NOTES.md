@@ -147,3 +147,22 @@ owed-work ledger on 2026-11-24.
   `shipped_two_axis_reads_over_10k_beliefs` (19,999 `belief-validity` rows, 9,999 closed) it
   takes 27 ms in release, best of three, against 118 ms for `believed-at(now)`. Observed on
   3.15.0, 2026-12-01.
+- **An `or` whose branches both match returns one row.** Variables bound only inside a
+  branch are not part of the answer, so a belief that is both team-visible and owned by
+  the reader is one row of `{ … } or { … };` (observed on 3.15.0, 2026-12-02, while
+  building the belief list; the list still wraps the disjunction in `not { not { … }; }`).
+- **Type inference that proves a pattern empty raises an error, not no rows.**
+  `$t label concept; $t sub memory-item;` raises `[INF6]`, as does `not { $p is $b; }`
+  when `$p`'s possible types can never be `$b`'s. Read the subtypes once
+  (`$m label memory-item; $t sub $m;`) and test membership in Rust; compare `iid($p)` with
+  `iid($b)` instead of `is`. A fetch of `$x.attr` whose type cannot own `attr` is a type
+  error (`[QUA8]`), so a role played by several types needs `$x isa <type>` first
+  (`informs-synthesis:retrieval` is played by `execution-episode`, so reading
+  `retrieval-method` needs `$re isa retrieval-event`). Observed on 3.15.0, 2026-12-02.
+- **Schema introspection through `fetch`.** These forms work in a read transaction:
+  `$t label belief; $t plays $r; $rel relates $r; let $rl = label($r);` (roles are
+  scoped, `rel:role`, and include roles inherited from supertypes); `$t owns $a`;
+  `{ $rel.* }` for every attribute a relation owns; `iid($x)` to tell instances apart;
+  `$rel links ($role: $p); $p isa! $pt; let $pl = label($pt);` for players by exact type.
+  Two `links` constraints on one relation match different role players, so the belief
+  matched by the first is not repeated by the second. Observed on 3.15.0, 2026-12-02.

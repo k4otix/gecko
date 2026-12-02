@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
 use gecko_engine::db::write_stamp::StepClock;
-use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore};
+use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, TransactionReader};
 use gecko_extension_api::{EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
@@ -221,6 +221,34 @@ async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
     ));
 }
 
+/// A transaction reader whose server goes away mid-view reports the loss as
+/// unreachable and drops the dead connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_mid_view_is_unreachable_and_drops_it() {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let db = unique("gecko_conn_view_cut");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let reader = TransactionReader::open(router.graph_handle().await.expect("handle"))
+        .await
+        .expect("a read transaction opens");
+    let read = "match $c isa concept; fetch { \"c\": $c.concept-id };";
+    reader
+        .read(read, &[], &[])
+        .await
+        .expect("the reader reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), reader.read(read, &[], &[]))
+        .await
+        .expect("a lost server fails the read in time")
+        .expect_err("the server is gone");
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    assert!(!conn.is_connected(), "the lost driver is discarded");
+}
+
 /// A sensor check and an index reconciliation over a store whose server went away
 /// both fail as unreachable.
 #[cfg(feature = "cyber")]
@@ -424,4 +452,39 @@ async fn a_runtime_reuses_its_connection_and_a_reached_drop_evicts_the_index() {
     assert!(!rt.is_connected());
     rt.databases().await.expect("the next operation reconnects");
     assert!(rt.is_connected());
+}
+
+/// A belief read whose server goes away fails as unreachable, and the runtime
+/// drops the dead connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_belief_read_after_the_server_is_lost_is_unreachable() {
+    let relay = Relay::start(0).await;
+    let rt = GeckoRuntime::new(
+        GeckoConfig::default(),
+        ConnectionOpts {
+            address: Some(relay.address()),
+            username: "admin".into(),
+            password: "password".into(),
+            tls: TlsMode::Disabled,
+        },
+    );
+    let name = unique("gecko_conn_beliefs_cut");
+    let _cleanup = Cleanup(name.clone());
+    let db = rt.database(&name);
+    db.schema_init(None).await.expect("schema");
+    db.belief_list(Default::default())
+        .await
+        .expect("the list reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), db.belief_list(Default::default()))
+        .await
+        .expect("a lost server fails the read in time")
+        .expect_err("the server is gone");
+    assert_eq!(
+        err.to_envelope().code,
+        gecko_runtime::ErrorCode::TypedbUnreachable,
+        "{err:?}"
+    );
+    assert!(!rt.is_connected(), "the lost driver is discarded");
 }

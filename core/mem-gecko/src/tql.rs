@@ -353,6 +353,23 @@ const VISIBLE_TO_AID: &str = "{ $own isa ownership, links (owned: $b), has visib
            or { $ag isa agent, has agent-id $aa; $aa == $aid;
              $mine isa ownership, links (owned: $b, owner: $ag); };";
 
+/// A match clause requiring memory item `var` to be visible to the actor whose id is
+/// the `$aid` parameter: an `ownership` of it has visibility `team` or `shared`, or
+/// the actor owns it. It never binds the actor's `agent` first, so an actor with no
+/// `agent` node still sees team and shared items, and the double negation yields one
+/// row per item however many branches hold. `tag` suffixes the clause's variables, so
+/// the clause can appear once per item in one query.
+pub(crate) fn visible_to_actor(var: &str, tag: &str) -> String {
+    format!(
+        "not {{ not {{
+             {{ $vo{tag} isa ownership, links (owned: {var}), has visibility $vv{tag};
+               {{ $vv{tag} == \"team\"; }} or {{ $vv{tag} == \"shared\"; }}; }}
+             or {{ $vp{tag} isa ownership, links (owned: {var}, owner: $va{tag});
+               $va{tag} isa agent, has agent-id $vi{tag}; $vi{tag} == $aid; }};
+           }}; }};\n"
+    )
+}
+
 // ── Write builders ───────────────────────────────────────────────────────────
 
 /// `observe`: an `episode` with BOTH event-time and ingest-time (invariant 6), a
@@ -1141,24 +1158,34 @@ pub(crate) fn blast_radius_read(retracted: &MemId) -> Read {
     )
 }
 
-/// The beliefs in `blast-radius($r)` of memory item `retracted` that are
-/// `visible-to` `actor` and still hold at `now`, as `gate` reads them. `retracted` is
-/// excluded explicitly, though after a retraction commits it no longer holds.
+/// Binds `$mid` to each belief in `blast-radius($r)` that is visible to the actor
+/// whose id is `$aid` and still holds at `$now`; `$r` itself is excluded. `$r` is not
+/// gated on its own state, because `retract` reads this after `$r` is retracted.
+/// Shared by `retract` and the blast-radius preview, so both report the same beliefs.
+pub(crate) fn visible_blast_dependents() -> String {
+    format!(
+        "let $m in blast-radius($r);
+               $m isa belief, has concept-id $mid;
+               not {{ $m is $r; }};
+               {}
+               true == holds-at($m, $now);\n",
+        visible_to_actor("$m", "m")
+    )
+}
+
+/// The beliefs in `blast-radius($r)` of memory item `retracted` that are visible to
+/// `actor` and still hold at `now` ([`visible_blast_dependents`]).
 pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("rid", retracted.0.clone());
     p.s("aid", actor.0.clone());
     p.dt("now", now);
-    p.read(
+    p.read(&format!(
         "match $r isa memory-item, has concept-id $rc; $rc == $rid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $m in blast-radius($r);
-               $m isa belief, has concept-id $mid;
-               not { $m is $r; };
-               true == visible-to($m, $ag);
-               true == holds-at($m, $now);
-         fetch { \"id\": $mid };",
-    )
+               {}
+         fetch {{ \"id\": $mid }};",
+        visible_blast_dependents()
+    ))
 }
 
 /// `canonical-entity($rec)` of record `rec`.

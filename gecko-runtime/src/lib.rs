@@ -27,10 +27,22 @@ pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
+pub use gecko_extension_api::{BeliefState, Visibility};
 pub use gecko_extension_api::{
     DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, shown,
 };
+pub use mem_gecko::reads::{
+    BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
+    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, NodeKind,
+    Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
+    SurfacedView,
+};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use ops::beliefs::{
+    BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
+    DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
+    MAX_PROVENANCE_NODES, ProvenanceOpts, ProvenanceOutcome,
+};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
@@ -67,6 +79,8 @@ pub(crate) struct RuntimeInner {
     /// The belief-edge registry the extensions' schemas declare, validated on the
     /// first run.
     belief_edges: OnceLock<mem_gecko::BeliefEdgeRegistry>,
+    /// The declared key of each domain-edge player role, collected on first use.
+    key_hints: OnceLock<Vec<mem_gecko::reads::KeyHint>>,
     #[cfg(test)]
     pub(crate) edge_checks: std::sync::atomic::AtomicUsize,
     /// What playbook runs share, each part built on first use.
@@ -79,6 +93,32 @@ pub(crate) struct RuntimeInner {
 }
 
 impl RuntimeInner {
+    /// The declared key of each domain-edge player role that this build knows from
+    /// code: cyber's edges when the `cyber` feature is compiled, and each registered
+    /// extension's. Collected once, on first use, by calling each registered factory
+    /// once, whether or not `[extensions] enabled` lists it; building a runtime calls
+    /// none, and `[extensions] enabled` is never read.
+    pub(crate) fn key_hints(&self) -> &[mem_gecko::reads::KeyHint] {
+        self.key_hints.get_or_init(|| {
+            let mut hints = Vec::new();
+            let mut push = |decls: &[gecko_extension_api::BeliefEdgeDecl]| {
+                for d in decls {
+                    hints.extend(d.roles.iter().map(|r| mem_gecko::reads::KeyHint {
+                        relation: d.relation.to_string(),
+                        role: r.role.to_string(),
+                        key: r.key.to_string(),
+                    }));
+                }
+            };
+            #[cfg(feature = "cyber")]
+            push(&cyber_gecko::CYBER_BELIEF_EDGES);
+            for (_, factory) in &self.custom_extensions {
+                push(factory().belief_edges());
+            }
+            hints
+        })
+    }
+
     /// The activated extensions, assembled once from the config.
     pub(crate) fn extensions(&self) -> Result<Extensions, RuntimeError> {
         if let Some(built) = self.extensions.get() {
@@ -293,6 +333,7 @@ impl GeckoRuntime {
                 connection,
                 extensions: OnceLock::new(),
                 belief_edges: OnceLock::new(),
+                key_hints: OnceLock::new(),
                 #[cfg(test)]
                 edge_checks: Default::default(),
                 resources: ops::resources::RunResources::default(),
@@ -624,6 +665,21 @@ pub(crate) mod tests {
                     source: manual(),
                 })
                 .await,
+        );
+        assert_no_extension_error("belief_list", db.belief_list(Default::default()).await);
+        assert_no_extension_error("belief_card", db.belief_card("mem/bel/x").await);
+        assert_no_extension_error(
+            "provenance",
+            db.provenance(crate::ProvenanceOpts {
+                id: "mem/bel/x".into(),
+                max_depth: None,
+                max_nodes: None,
+            })
+            .await,
+        );
+        assert_no_extension_error(
+            "blast_radius_preview",
+            db.blast_radius_preview("mem/bel/x").await,
         );
         assert_no_extension_error(
             "model_fetch",

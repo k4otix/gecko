@@ -9,12 +9,7 @@ use crate::db::router::DbError;
 /// an extension-supplied label must be constrained to the TypeQL identifier
 /// charset first — otherwise a crafted label would be an injection vector.
 pub fn validate_schema_label(label: &str) -> Result<(), DbError> {
-    let valid = !label.is_empty()
-        && !label.starts_with(|c: char| c.is_ascii_digit())
-        && label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if valid {
+    if gecko_extension_api::is_schema_label(label) {
         Ok(())
     } else {
         Err(DbError::Schema(format!(

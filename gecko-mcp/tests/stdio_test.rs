@@ -370,11 +370,29 @@ async fn each_policy_lists_its_tools_over_stdio() {
     });
     assert_eq!(
         tool_names(&open).await,
-        set(&["recall", "status", "run", "query", "sync"])
+        set(&[
+            "recall",
+            "status",
+            "run",
+            "beliefs",
+            "belief",
+            "provenance",
+            "blast_radius",
+            "query",
+            "sync"
+        ])
     );
     assert_eq!(
         tool_names(&Rig::new()).await,
-        set(&["recall", "status", "run"])
+        set(&[
+            "recall",
+            "status",
+            "run",
+            "beliefs",
+            "belief",
+            "provenance",
+            "blast_radius"
+        ])
     );
 }
 
@@ -442,4 +460,46 @@ async fn closing_stdin_exits_and_releases_the_lock() {
         .await
         .expect("evict");
     assert!(evicted, "the in-process run held the index");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_tools_list_and_answer_over_stdio() {
+    let rig = Rig::with(Settings {
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_reads");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let ep = success(&call(&client, "remember", json!({"text": "port 4444 open"})).await);
+    let belief = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "a listener runs on 4444", "evidence": [ep["id"]]}),
+        )
+        .await,
+    );
+    let id = belief["id"].clone();
+
+    let listed = success(&call(&client, "beliefs", json!({})).await);
+    assert!(
+        listed["beliefs"]
+            .as_array()
+            .expect("beliefs")
+            .iter()
+            .any(|b| b["id"] == id),
+        "{listed}"
+    );
+    let card = success(&call(&client, "belief", json!({"id": id})).await);
+    assert_eq!(card["id"], id, "{card}");
+    assert_eq!(card["entrenchment"], "llm", "{card}");
+    let prov = success(&call(&client, "provenance", json!({"id": id})).await);
+    assert_eq!(prov["root"], id, "{prov}");
+    assert_eq!(prov["derivations"][0]["sources"][0], ep["id"], "{prov}");
+    let blast = success(&call(&client, "blast_radius", json!({"id": id})).await);
+    assert_eq!(blast["target"]["id"], id, "{blast}");
+    assert_eq!(blast["dependents"], json!([]), "{blast}");
+    client.cancel().await.expect("client closes");
 }

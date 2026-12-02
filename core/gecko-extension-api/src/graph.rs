@@ -241,6 +241,18 @@ pub trait GraphStore: GraphReader {
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError>;
 }
 
+/// Whether `label` is a TypeQL identifier safe to interpolate into query text: ASCII
+/// alphanumeric, `-` or `_`, non-empty, with no leading digit. A schema label cannot
+/// be a query parameter, so every label read from outside the query's author is
+/// checked with this first.
+pub fn is_schema_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with(|c: char| c.is_ascii_digit())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

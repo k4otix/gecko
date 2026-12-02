@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use gecko_extension_api::{GeckoExtension, HostImportDef, SchemaMigration};
 
 pub mod belief_edge;
+pub mod reads;
 mod tql;
 pub mod writer;
 
