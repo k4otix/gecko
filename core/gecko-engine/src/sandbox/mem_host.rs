@@ -32,9 +32,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, SupersedeMode,
-    Visibility, shown, whole_number,
+    ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
+    EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
+    RunContext, RunId, SupersedeMode, Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -156,7 +156,249 @@ pub fn bind_mem_call(ctx: &RunContext, func: MemHostFn, mut args: Value) -> Stam
     }
 }
 
-// ── Async writer dispatch + the async→sync sandbox bridge ────────────────────
+// ── Typed requests: the one validation of each mem write ────────────────────
+
+/// A mem call's input refused before any I/O: the field at fault and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemInputError {
+    /// The payload field at fault.
+    pub field: String,
+    /// What is wrong with it.
+    pub message: String,
+    /// Whether the rule mirrors one the writer also enforces; the sandbox shows
+    /// such a refusal as the writer's `invalid input:` error.
+    mirrors_writer: bool,
+}
+
+impl MemInputError {
+    fn new(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            field: field.to_string(),
+            message: message.into(),
+            mirrors_writer: false,
+        }
+    }
+
+    fn writer_rule(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            mirrors_writer: true,
+            ..Self::new(field, message)
+        }
+    }
+
+    /// The text the sandbox reports for this refusal.
+    fn sandbox_text(&self) -> String {
+        if self.mirrors_writer {
+            EpistemicError::InvalidInput(self.message.clone()).to_string()
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+impl std::fmt::Display for MemInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MemInputError {}
+
+type Input<T> = Result<T, MemInputError>;
+
+/// Refuses a list naming one id more than once, with the writer's wording.
+fn no_duplicates(field: &str, ids: &[MemId], what: &str, noun: &str) -> Input<()> {
+    let mut seen = std::collections::HashSet::new();
+    match ids.iter().find(|id| !seen.insert(&id.0)) {
+        Some(dup) => Err(MemInputError::writer_rule(
+            field,
+            format!("{what} names {noun} {} more than once", dup.0),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A validated `remember`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RememberRequest {
+    text: String,
+    event_time: Option<DateTime>,
+}
+
+impl RememberRequest {
+    /// An episode with `text`, which happened at `event_time` (the run's time when absent).
+    pub fn new(text: String, event_time: Option<DateTime>) -> Input<Self> {
+        Ok(Self { text, event_time })
+    }
+}
+
+/// A validated `derive`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeriveRequest {
+    text: String,
+    evidence: Vec<MemId>,
+    method: DerivationMethod,
+    confidence: Option<f64>,
+    valid_from: Option<DateTime>,
+    valid_to: Option<DateTime>,
+}
+
+impl DeriveRequest {
+    /// A belief `text` derived by `method` from `evidence`; duplicate evidence is refused.
+    pub fn new(
+        text: String,
+        evidence: Vec<MemId>,
+        method: DerivationMethod,
+        confidence: Option<f64>,
+        valid_from: Option<DateTime>,
+        valid_to: Option<DateTime>,
+    ) -> Input<Self> {
+        no_duplicates("evidence", &evidence, "derive", "evidence")?;
+        Ok(Self {
+            text,
+            evidence,
+            method,
+            confidence,
+            valid_from,
+            valid_to,
+        })
+    }
+}
+
+/// A validated `supersede`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupersedeRequest {
+    old: MemId,
+    text: String,
+    reason: Option<String>,
+    confidence: Option<f64>,
+    valid_from: Option<DateTime>,
+    valid_to: Option<DateTime>,
+    mode: SupersedeMode,
+    entrenchment: Option<Entrenchment>,
+}
+
+impl SupersedeRequest {
+    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (the old
+    /// belief's tier when `None`); an `llm` tier at confidence 1.0 is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        old: MemId,
+        text: String,
+        reason: Option<String>,
+        confidence: Option<f64>,
+        valid_from: Option<DateTime>,
+        valid_to: Option<DateTime>,
+        mode: SupersedeMode,
+        entrenchment: Option<Entrenchment>,
+    ) -> Input<Self> {
+        if entrenchment == Some(Entrenchment::Llm) && confidence.is_some_and(|c| c >= 1.0) {
+            return Err(MemInputError::writer_rule(
+                "confidence",
+                "a 'llm-synthesis' belief must carry confidence below 1.0 (invariant 7)",
+            ));
+        }
+        Ok(Self {
+            old,
+            text,
+            reason,
+            confidence,
+            valid_from,
+            valid_to,
+            mode,
+            entrenchment,
+        })
+    }
+}
+
+/// A validated `contest`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContestRequest {
+    claims: Vec<MemId>,
+}
+
+impl ContestRequest {
+    /// An anomaly over at least two distinct `claims`.
+    pub fn new(claims: Vec<MemId>) -> Input<Self> {
+        if claims.len() < 2 {
+            return Err(MemInputError::writer_rule(
+                "claims",
+                "contest requires at least two claims",
+            ));
+        }
+        no_duplicates("claims", &claims, "contest", "claim")?;
+        Ok(Self { claims })
+    }
+}
+
+/// A validated `retract`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetractRequest {
+    id: MemId,
+    reason: Option<String>,
+}
+
+impl RetractRequest {
+    /// Withdraws belief `id`, for `reason`.
+    pub fn new(id: MemId, reason: Option<String>) -> Input<Self> {
+        Ok(Self { id, reason })
+    }
+
+    /// The belief to retract.
+    pub fn id(&self) -> &MemId {
+        &self.id
+    }
+
+    /// Why it is retracted.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+}
+
+/// A validated `rests_on`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestsOnRequest {
+    resting: MemId,
+    assumptions: Vec<MemId>,
+}
+
+impl RestsOnRequest {
+    /// Records that `resting` rests on each of at least one distinct, non-empty
+    /// `assumptions`, none of them `resting` itself.
+    pub fn new(resting: MemId, assumptions: Vec<MemId>) -> Input<Self> {
+        if resting.0.is_empty() {
+            return Err(MemInputError::new(
+                "resting",
+                "mem call field 'resting' must be a non-empty id",
+            ));
+        }
+        if assumptions.iter().any(|a| a.0.is_empty()) {
+            return Err(MemInputError::new(
+                "assumptions",
+                "mem call field 'assumptions' must be a non-empty id",
+            ));
+        }
+        if assumptions.is_empty() {
+            return Err(MemInputError::writer_rule(
+                "assumptions",
+                "rests_on requires at least one assumption",
+            ));
+        }
+        no_duplicates("assumptions", &assumptions, "rests_on", "assumption")?;
+        if assumptions.contains(&resting) {
+            return Err(MemInputError::writer_rule(
+                "assumptions",
+                format!("rests_on: {} cannot rest on itself", resting.0),
+            ));
+        }
+        Ok(Self {
+            resting,
+            assumptions,
+        })
+    }
+}
+
+// ── Parsing: the sandbox's JSON rules ────────────────────────────────────────
 
 /// The payload keys each mem function accepts, after the reserved provenance keys
 /// are stripped. `gecko.callExtension("mem", …)` reaches the dispatchers without the
@@ -189,25 +431,32 @@ fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
 }
 
 /// Checks that the payload is a JSON object holding only `func`'s allowed keys.
-fn check_payload(func: MemHostFn, p: &Value) -> Result<(), String> {
+fn check_payload(func: MemHostFn, p: &Value) -> Input<()> {
     let name = func.as_str();
-    let obj = p
-        .as_object()
-        .ok_or_else(|| format!("mem.{name} payload must be a JSON object, got {}", shown(p)))?;
+    let obj = p.as_object().ok_or_else(|| {
+        MemInputError::new(
+            "payload",
+            format!("mem.{name} payload must be a JSON object, got {}", shown(p)),
+        )
+    })?;
     if let Some(k) = HOST_STAMPED_TIME_KEYS
         .iter()
         .find(|k| obj.contains_key(**k))
     {
-        return Err(format!(
-            "mem.{name} does not accept the field '{k}'; the host stamps recorded time"
+        return Err(MemInputError::new(
+            k,
+            format!("mem.{name} does not accept the field '{k}'; the host stamps recorded time"),
         ));
     }
     let allowed = allowed_keys(func);
     match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        Some(k) => Err(format!(
-            "mem.{name} does not accept the field {}; it accepts {}",
-            shown(&Value::String(k.clone())),
-            allowed.join(", ")
+        Some(k) => Err(MemInputError::new(
+            k,
+            format!(
+                "mem.{name} does not accept the field {}; it accepts {}",
+                shown(&Value::String(k.clone())),
+                allowed.join(", ")
+            ),
         )),
         None => Ok(()),
     }
@@ -219,103 +468,128 @@ fn present<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// Reads a required string field, erroring with the field name if absent/non-string.
-fn req_str(payload: &Value, key: &str) -> Result<String, String> {
+fn req_str(payload: &Value, key: &str) -> Input<String> {
     payload
         .get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| format!("mem call missing required string field '{key}'"))
+        .ok_or_else(|| {
+            MemInputError::new(
+                key,
+                format!("mem call missing required string field '{key}'"),
+            )
+        })
 }
 
 /// An optional string field; a present non-string is an error naming the field.
-fn opt_str<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+fn opt_str<'a>(p: &'a Value, key: &str) -> Input<Option<&'a str>> {
     present(p, key)
         .map(|v| {
-            v.as_str()
-                .ok_or_else(|| format!("mem call field '{key}' must be a string, got {}", shown(v)))
+            v.as_str().ok_or_else(|| {
+                MemInputError::new(
+                    key,
+                    format!("mem call field '{key}' must be a string, got {}", shown(v)),
+                )
+            })
         })
         .transpose()
 }
 
 /// An optional number field; a present non-number is an error naming the field.
-fn opt_number(p: &Value, key: &str) -> Result<Option<f64>, String> {
+fn opt_number(p: &Value, key: &str) -> Input<Option<f64>> {
     present(p, key)
         .map(|v| {
-            v.as_f64()
-                .ok_or_else(|| format!("mem call field '{key}' must be a number, got {}", shown(v)))
+            v.as_f64().ok_or_else(|| {
+                MemInputError::new(
+                    key,
+                    format!("mem call field '{key}' must be a number, got {}", shown(v)),
+                )
+            })
         })
         .transpose()
 }
 
 /// An optional RFC 3339 datetime field; a present value that is not one is an error.
-fn opt_rfc3339(p: &Value, key: &str) -> Result<Option<DateTime>, String> {
+fn opt_rfc3339(p: &Value, key: &str) -> Input<Option<DateTime>> {
     opt_str(p, key)
-        .map_err(|_| format!("mem call field '{key}' must be an RFC3339 string"))?
+        .map_err(|_| {
+            MemInputError::new(
+                key,
+                format!("mem call field '{key}' must be an RFC3339 string"),
+            )
+        })?
         .map(|s| {
             chrono::DateTime::parse_from_rfc3339(s)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
-                .map_err(|e| format!("mem call field '{key}' is not valid RFC3339: {e}"))
+                .map_err(|e| {
+                    MemInputError::new(
+                        key,
+                        format!("mem call field '{key}' is not valid RFC3339: {e}"),
+                    )
+                })
         })
         .transpose()
 }
 
 /// An optional whole number (see [`whole_number`]) that must be at least 1.
-fn opt_positive_int(p: &Value, key: &str) -> Result<Option<usize>, String> {
+fn opt_positive_int(p: &Value, key: &str) -> Input<Option<usize>> {
     let Some(v) = present(p, key) else {
         return Ok(None);
     };
     let n = whole_number(v).and_then(|n| usize::try_from(n).ok());
     match n {
         Some(n) if n >= 1 => Ok(Some(n)),
-        _ => Err(format!(
-            "mem call field '{key}' must be an integer of at least 1, got {}",
-            shown(v)
+        _ => Err(MemInputError::new(
+            key,
+            format!(
+                "mem call field '{key}' must be an integer of at least 1, got {}",
+                shown(v)
+            ),
         )),
     }
 }
 
 /// Collects a `[MemId]` from an optional string-array field: absent or `null` ⇒ empty,
 /// and a non-array or a non-string entry is an error naming the field.
-fn mem_ids(payload: &Value, key: &str) -> Result<Vec<MemId>, String> {
+fn mem_ids(payload: &Value, key: &str) -> Input<Vec<MemId>> {
     let Some(field) = present(payload, key) else {
         return Ok(Vec::new());
     };
-    let arr = field
-        .as_array()
-        .ok_or_else(|| format!("mem call field '{key}' must be an array of id strings"))?;
+    let arr = field.as_array().ok_or_else(|| {
+        MemInputError::new(
+            key,
+            format!("mem call field '{key}' must be an array of id strings"),
+        )
+    })?;
     arr.iter()
         .enumerate()
         .map(|(i, v)| {
             v.as_str().map(MemId::new).ok_or_else(|| {
-                format!(
-                    "mem call field '{key}' must be an array of id strings; [{i}] is {}",
-                    shown(v)
+                MemInputError::new(
+                    key,
+                    format!(
+                        "mem call field '{key}' must be an array of id strings; [{i}] is {}",
+                        shown(v)
+                    ),
                 )
             })
         })
         .collect()
 }
 
-/// Refuses an empty id in field `key`; any other id is returned as given.
-fn non_empty_id(id: String, key: &str) -> Result<String, String> {
-    if id.is_empty() {
-        return Err(format!("mem call field '{key}' must be a non-empty id"));
-    }
-    Ok(id)
-}
-
 /// Collects a required `[MemId]` field: missing and `null` are both errors.
-fn required_mem_ids(payload: &Value, key: &str) -> Result<Vec<MemId>, String> {
+fn required_mem_ids(payload: &Value, key: &str) -> Input<Vec<MemId>> {
     if present(payload, key).is_none() {
-        return Err(format!(
-            "mem call missing required field '{key}' (an array of id strings)"
+        return Err(MemInputError::new(
+            key,
+            format!("mem call missing required field '{key}' (an array of id strings)"),
         ));
     }
     mem_ids(payload, key)
 }
 
 /// Parses the optional `method` field; absent is [`DerivationMethod::LlmSynthesis`].
-fn derivation_method(p: &Value) -> Result<DerivationMethod, String> {
+fn derivation_method(p: &Value) -> Input<DerivationMethod> {
     let accepted = || {
         DerivationMethod::ALL
             .iter()
@@ -329,44 +603,244 @@ fn derivation_method(p: &Value) -> Result<DerivationMethod, String> {
             .as_str()
             .and_then(DerivationMethod::from_str)
             .ok_or_else(|| {
-                format!(
-                    "mem call field 'method' must be one of {}, got {}",
-                    accepted(),
-                    shown(v)
+                MemInputError::new(
+                    "method",
+                    format!(
+                        "mem call field 'method' must be one of {}, got {}",
+                        accepted(),
+                        shown(v)
+                    ),
                 )
             }),
     }
 }
 
-/// Builds a [`BeliefDraft`] from the sandbox payload, owned by the run's actor.
-///
-/// Entrenchment is left `None`: a fresh assertion derives it from the method (see
-/// `entrenchment_for`), and a supersede inherits the old belief's tier while the
-/// invariant-7 guard blocks a downgrade. The sandbox never sets it directly.
-fn belief_draft_from_payload(ctx: &RunContext, p: &Value) -> Result<BeliefDraft, String> {
-    Ok(BeliefDraft {
-        text: req_str(p, "text")?,
-        owner: ctx.actor.clone(),
-        visibility: Visibility::Private,
-        confidence: opt_number(p, "confidence")?,
-        entrenchment: None,
-        valid_from: opt_rfc3339(p, "valid_from")?,
-        valid_to: opt_rfc3339(p, "valid_to")?,
-    })
-}
-
 /// Parses the optional supersede `mode`; absent is [`SupersedeMode::WorldChange`].
-fn supersede_mode(p: &Value) -> Result<SupersedeMode, String> {
+fn supersede_mode(p: &Value) -> Input<SupersedeMode> {
     match present(p, "mode") {
         None => Ok(SupersedeMode::WorldChange),
         Some(v) => v.as_str().and_then(SupersedeMode::from_str).ok_or_else(|| {
-            format!(
-                "mem call field 'mode' must be \"world-change\" or \"correction\", got {}",
-                shown(v)
+            MemInputError::new(
+                "mode",
+                format!(
+                    "mem call field 'mode' must be \"world-change\" or \"correction\", got {}",
+                    shown(v)
+                ),
             )
         }),
     }
 }
+
+/// Parses a `mem.remember` payload.
+pub fn parse_remember(p: &Value) -> Input<RememberRequest> {
+    check_payload(MemHostFn::Remember, p)?;
+    RememberRequest::new(req_str(p, "text")?, opt_rfc3339(p, "event_time")?)
+}
+
+/// Parses a `mem.derive` payload.
+pub fn parse_derive(p: &Value) -> Input<DeriveRequest> {
+    check_payload(MemHostFn::Derive, p)?;
+    let text = req_str(p, "text")?;
+    let confidence = opt_number(p, "confidence")?;
+    let valid_from = opt_rfc3339(p, "valid_from")?;
+    let valid_to = opt_rfc3339(p, "valid_to")?;
+    let evidence = mem_ids(p, "evidence")?;
+    let method = derivation_method(p)?;
+    DeriveRequest::new(text, evidence, method, confidence, valid_from, valid_to)
+}
+
+/// Parses a `mem.supersede` payload; the sandbox never sets the new tier.
+pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
+    check_payload(MemHostFn::Supersede, p)?;
+    let old = MemId::new(req_str(p, "old")?);
+    let text = req_str(p, "text")?;
+    let confidence = opt_number(p, "confidence")?;
+    let valid_from = opt_rfc3339(p, "valid_from")?;
+    let valid_to = opt_rfc3339(p, "valid_to")?;
+    let reason = opt_str(p, "reason")?.map(str::to_string);
+    let mode = supersede_mode(p)?;
+    SupersedeRequest::new(
+        old, text, reason, confidence, valid_from, valid_to, mode, None,
+    )
+}
+
+/// Parses a `mem.contest` payload.
+pub fn parse_contest(p: &Value) -> Input<ContestRequest> {
+    check_payload(MemHostFn::Contest, p)?;
+    ContestRequest::new(required_mem_ids(p, "claims")?)
+}
+
+/// Parses a `mem.retract` payload.
+pub fn parse_retract(p: &Value) -> Input<RetractRequest> {
+    check_payload(MemHostFn::Retract, p)?;
+    let id = req_str(p, "id")?;
+    let reason = opt_str(p, "reason")?.map(str::to_string);
+    RetractRequest::new(MemId::new(id), reason)
+}
+
+/// Parses a `mem.rests_on` payload.
+pub fn parse_rests_on(p: &Value) -> Input<RestsOnRequest> {
+    check_payload(MemHostFn::RestsOn, p)?;
+    let resting = req_str(p, "resting")?;
+    if resting.is_empty() {
+        return RestsOnRequest::new(MemId::new(resting), Vec::new());
+    }
+    RestsOnRequest::new(MemId::new(resting), required_mem_ids(p, "assumptions")?)
+}
+
+// ── Typed dispatch ───────────────────────────────────────────────────────────
+
+/// The id `remember` minted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RememberReply {
+    /// The new episode.
+    pub id: MemId,
+}
+
+/// The id `derive` minted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeriveReply {
+    /// The new belief.
+    pub id: MemId,
+}
+
+/// The new belief a `supersede` wrote and the mode it was applied as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupersedeReply {
+    /// The new belief.
+    pub id: MemId,
+    /// The mode applied.
+    pub mode: SupersedeMode,
+}
+
+/// The anomaly a `contest` opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContestReply {
+    /// The new anomaly.
+    pub anomaly: MemId,
+}
+
+/// The ids a `rests_on` linked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestsOnReply {
+    /// The belief that rests.
+    pub resting: MemId,
+    /// What it rests on.
+    pub assumptions: Vec<MemId>,
+}
+
+/// A belief draft from a request's fields, owned by the run's actor.
+///
+/// Entrenchment `None` lets a fresh assertion derive it from the method and a
+/// supersede inherit the old belief's tier while the invariant-7 guard blocks a
+/// downgrade.
+fn draft(
+    ctx: &RunContext,
+    text: String,
+    confidence: Option<f64>,
+    entrenchment: Option<Entrenchment>,
+    valid_from: Option<DateTime>,
+    valid_to: Option<DateTime>,
+) -> BeliefDraft {
+    BeliefDraft {
+        text,
+        owner: ctx.actor.clone(),
+        visibility: Visibility::Private,
+        confidence,
+        entrenchment,
+        valid_from,
+        valid_to,
+    }
+}
+
+/// Writes a `remember` as an episode stamped with `ctx`.
+pub async fn execute_remember(
+    writer: &dyn EpistemicWriter,
+    ctx: &RunContext,
+    req: RememberRequest,
+) -> Result<RememberReply, EpistemicError> {
+    let ep = EpisodeDraft {
+        text: req.text,
+        event_time: req.event_time.unwrap_or(ctx.occurred_at),
+        ingest_time: ctx.occurred_at,
+    };
+    Ok(RememberReply {
+        id: writer.observe(ctx, ep).await?,
+    })
+}
+
+/// Writes a `derive` as a belief stamped with `ctx`.
+pub async fn execute_derive(
+    writer: &dyn EpistemicWriter,
+    ctx: &RunContext,
+    req: DeriveRequest,
+) -> Result<DeriveReply, EpistemicError> {
+    let belief = draft(
+        ctx,
+        req.text,
+        req.confidence,
+        None,
+        req.valid_from,
+        req.valid_to,
+    );
+    let id = writer
+        .assert_belief(ctx, belief, &req.evidence, req.method)
+        .await?;
+    Ok(DeriveReply { id })
+}
+
+/// Writes a `supersede` stamped with `ctx`.
+pub async fn execute_supersede(
+    writer: &dyn EpistemicWriter,
+    ctx: &RunContext,
+    req: SupersedeRequest,
+) -> Result<SupersedeReply, EpistemicError> {
+    let belief = draft(
+        ctx,
+        req.text,
+        req.confidence,
+        req.entrenchment,
+        req.valid_from,
+        req.valid_to,
+    );
+    let reason = req.reason.as_deref().unwrap_or("");
+    let superseded = writer
+        .supersede(ctx, req.old, belief, reason, req.mode)
+        .await?;
+    Ok(SupersedeReply {
+        id: superseded.id,
+        mode: superseded.mode,
+    })
+}
+
+/// Opens a `contest` anomaly stamped with `ctx`.
+pub async fn execute_contest(
+    writer: &dyn EpistemicWriter,
+    ctx: &RunContext,
+    req: ContestRequest,
+) -> Result<ContestReply, EpistemicError> {
+    let anomaly = writer.contest(ctx, &req.claims).await?;
+    Ok(ContestReply {
+        anomaly: MemId::new(anomaly.0),
+    })
+}
+
+/// Writes a `rests_on` stamped with `ctx`.
+pub async fn execute_rests_on(
+    writer: &dyn EpistemicWriter,
+    ctx: &RunContext,
+    req: RestsOnRequest,
+) -> Result<RestsOnReply, EpistemicError> {
+    writer
+        .rests_on(ctx, req.resting.clone(), &req.assumptions)
+        .await?;
+    Ok(RestsOnReply {
+        resting: req.resting,
+        assumptions: req.assumptions,
+    })
+}
+
+// ── The sandbox's write bridge ───────────────────────────────────────────────
 
 /// Dispatches a host-stamped mem call to the injected [`EpistemicWriter`].
 ///
@@ -375,79 +849,58 @@ fn supersede_mode(p: &Value) -> Result<SupersedeMode, String> {
 /// (invariant 2). See module docs for the shared-scratch mechanism. `call` only
 /// supplies the already-stamped `run_id`/`actor`/`source`/`payload` (see
 /// [`bind_mem_call`]); it must have been stamped from this same `ctx`. The payload
-/// is validated whole before the writer runs: a non-object, an unknown field or a
-/// malformed value is an error, and an absent optional field takes its default.
-/// `recall` is a *reader* op and is not reachable through this write bridge.
+/// is parsed and validated whole before the writer runs: a non-object, an unknown
+/// field or a malformed value is an error, and an absent optional field takes its
+/// default. `recall` is a *reader* op and is not reachable through this write bridge.
 pub async fn dispatch_mem_call(
     writer: &Arc<dyn EpistemicWriter>,
     ctx: &RunContext,
     call: StampedMemCall,
 ) -> Result<Value, String> {
     let p = &call.payload;
-    let err = |e: gecko_extension_api::EpistemicError| e.to_string();
-    if call.func != MemHostFn::Recall {
-        check_payload(call.func, p)?;
-    }
-
+    let input = |e: MemInputError| e.sandbox_text();
+    let err = |e: EpistemicError| e.to_string();
+    let w = writer.as_ref();
     match call.func {
         MemHostFn::Remember => {
-            let text = req_str(p, "text")?;
-            let ep = EpisodeDraft {
-                text,
-                event_time: opt_rfc3339(p, "event_time")?.unwrap_or(ctx.occurred_at),
-                ingest_time: ctx.occurred_at,
-            };
-            let id = writer.observe(ctx, ep).await.map_err(err)?;
-            Ok(json!({ "id": id.0 }))
+            let reply = execute_remember(w, ctx, parse_remember(p).map_err(input)?)
+                .await
+                .map_err(err)?;
+            Ok(json!({ "id": reply.id.0 }))
         }
         MemHostFn::Derive => {
-            let belief = belief_draft_from_payload(ctx, p)?;
-            let evidence = mem_ids(p, "evidence")?;
-            let method = derivation_method(p)?;
-            let id = writer
-                .assert_belief(ctx, belief, &evidence, method)
+            let reply = execute_derive(w, ctx, parse_derive(p).map_err(input)?)
                 .await
                 .map_err(err)?;
-            Ok(json!({ "id": id.0 }))
+            Ok(json!({ "id": reply.id.0 }))
         }
         MemHostFn::Supersede => {
-            let old = MemId::new(req_str(p, "old")?);
-            let belief = belief_draft_from_payload(ctx, p)?;
-            let reason = opt_str(p, "reason")?.unwrap_or("");
-            let mode = supersede_mode(p)?;
-            let superseded = writer
-                .supersede(ctx, old, belief, reason, mode)
+            let reply = execute_supersede(w, ctx, parse_supersede(p).map_err(input)?)
                 .await
                 .map_err(err)?;
-            Ok(json!({ "id": superseded.id.0, "mode": superseded.mode.as_str() }))
+            Ok(json!({ "id": reply.id.0, "mode": reply.mode.as_str() }))
         }
         MemHostFn::Contest => {
-            let claims = required_mem_ids(p, "claims")?;
-            let anomaly = writer.contest(ctx, &claims).await.map_err(err)?;
-            Ok(json!({ "anomaly": anomaly.0 }))
+            let reply = execute_contest(w, ctx, parse_contest(p).map_err(input)?)
+                .await
+                .map_err(err)?;
+            Ok(json!({ "anomaly": reply.anomaly.0 }))
         }
         MemHostFn::Retract => {
-            let id = req_str(p, "id")?;
-            let reason = opt_str(p, "reason")?;
-            let radius = writer
-                .retract(ctx, MemId::new(id.clone()), reason)
+            let req = parse_retract(p).map_err(input)?;
+            let radius = w
+                .retract(ctx, req.id().clone(), req.reason())
                 .await
                 .map_err(err)?;
             let radius: Vec<String> = radius.into_iter().map(|m| m.0).collect();
-            Ok(json!({ "id": id, "blast_radius": radius }))
+            Ok(json!({ "id": req.id().0, "blast_radius": radius }))
         }
         MemHostFn::RestsOn => {
-            let resting = non_empty_id(req_str(p, "resting")?, "resting")?;
-            let assumptions = required_mem_ids(p, "assumptions")?;
-            for a in &assumptions {
-                non_empty_id(a.0.clone(), "assumptions")?;
-            }
-            writer
-                .rests_on(ctx, MemId::new(resting.clone()), &assumptions)
+            let reply = execute_rests_on(w, ctx, parse_rests_on(p).map_err(input)?)
                 .await
                 .map_err(err)?;
-            let assumptions: Vec<String> = assumptions.into_iter().map(|m| m.0).collect();
-            Ok(json!({ "resting": resting, "assumptions": assumptions }))
+            let assumptions: Vec<String> = reply.assumptions.into_iter().map(|m| m.0).collect();
+            Ok(json!({ "resting": reply.resting.0, "assumptions": assumptions }))
         }
         // `mem.recall` is a *reader* op: it is dispatched through the separate
         // reader bridge ([`dispatch_mem_recall`]), which the callback routes to when
@@ -477,14 +930,17 @@ pub async fn dispatch_mem_recall(
     call: StampedMemCall,
 ) -> Result<Value, String> {
     let p = &call.payload;
-    check_payload(MemHostFn::Recall, p)?;
+    let input = |e: MemInputError| e.sandbox_text();
+    check_payload(MemHostFn::Recall, p).map_err(input)?;
 
-    let text = req_str(p, "text")?;
+    let text = req_str(p, "text").map_err(input)?;
     // A malformed `as_of` is an error, never a silent fall-through to present-state recall.
-    let as_of = opt_rfc3339(p, "as_of")?;
-    let known_at = opt_rfc3339(p, "known_at")?;
+    let as_of = opt_rfc3339(p, "as_of").map_err(input)?;
+    let known_at = opt_rfc3339(p, "known_at").map_err(input)?;
     let budget = ContextBudget {
-        max_chunks: opt_positive_int(p, "max_chunks")?.unwrap_or(DEFAULT_RECALL_MAX_CHUNKS),
+        max_chunks: opt_positive_int(p, "max_chunks")
+            .map_err(input)?
+            .unwrap_or(DEFAULT_RECALL_MAX_CHUNKS),
     };
 
     let query = RecallQuery {
@@ -1046,13 +1502,17 @@ mod tests {
 
     #[test]
     fn mem_ids_rejects_a_non_array() {
-        let e = mem_ids(&json!({"evidence": "mem/ep/1"}), "evidence").unwrap_err();
+        let e = mem_ids(&json!({"evidence": "mem/ep/1"}), "evidence")
+            .unwrap_err()
+            .message;
         assert!(e.contains("'evidence'"), "{e}");
     }
 
     #[test]
     fn mem_ids_rejects_a_non_string_entry() {
-        let e = mem_ids(&json!({"claims": ["mem/bel/1", 42]}), "claims").unwrap_err();
+        let e = mem_ids(&json!({"claims": ["mem/bel/1", 42]}), "claims")
+            .unwrap_err()
+            .message;
         assert!(e.contains("'claims'"), "{e}");
         assert!(e.contains("[1]"), "{e}");
     }
@@ -1252,6 +1712,206 @@ mod tests {
         let e = out.expect_err(&format!("{args} is refused"));
         assert!(e.contains(key), "{args}: {e}");
         assert_eq!(probe.probed(), None, "{args}: the writer never ran");
+    }
+
+    // ── Typed requests ──────────────────────────────────────────────────────
+
+    /// The JSON parse and the typed constructor refuse the same input with the
+    /// same field.
+    #[test]
+    fn parse_and_new_refuse_alike() {
+        let dup = || vec![MemId::new("e"), MemId::new("e")];
+        let typed = DeriveRequest::new(
+            "t".into(),
+            dup(),
+            DerivationMethod::LlmSynthesis,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let parsed = parse_derive(&json!({"text": "t", "evidence": ["e", "e"]})).unwrap_err();
+        assert_eq!(
+            (typed.field.as_str(), parsed.field.as_str()),
+            ("evidence", "evidence")
+        );
+
+        let typed = ContestRequest::new(vec![MemId::new("a")]).unwrap_err();
+        let parsed = parse_contest(&json!({"claims": ["a"]})).unwrap_err();
+        assert_eq!(
+            (typed.field.as_str(), parsed.field.as_str()),
+            ("claims", "claims")
+        );
+
+        for (assumptions, resting) in [
+            (vec![], "r"),
+            (vec!["a", "a"], "r"),
+            (vec!["r"], "r"),
+            (vec![""], "r"),
+        ] {
+            let ids: Vec<MemId> = assumptions.iter().map(|a| MemId::new(*a)).collect();
+            let typed = RestsOnRequest::new(MemId::new(resting), ids).unwrap_err();
+            let parsed = parse_rests_on(&json!({"resting": resting, "assumptions": assumptions}))
+                .unwrap_err();
+            assert_eq!(typed.field, parsed.field, "{assumptions:?}");
+            assert_eq!(typed.field, "assumptions", "{assumptions:?}");
+        }
+        let typed = RestsOnRequest::new(MemId::new(""), vec![MemId::new("a")]).unwrap_err();
+        assert_eq!(typed.field, "resting");
+    }
+
+    /// A duplicate evidence id never reaches the writer.
+    #[tokio::test]
+    async fn duplicate_evidence_is_refused_before_io() {
+        let (out, probe) = write_call(
+            MemHostFn::Derive,
+            json!({"text": "t", "evidence": ["a", "a"]}),
+        )
+        .await;
+        assert_eq!(
+            out.unwrap_err(),
+            "invalid input: derive names evidence a more than once"
+        );
+        assert_eq!(probe.probed(), None);
+    }
+
+    /// The checks that mirror the writer's keep the sandbox text the writer gave.
+    #[tokio::test]
+    async fn moved_checks_keep_their_sandbox_text() {
+        for (func, args, text) in [
+            (
+                MemHostFn::Contest,
+                json!({"claims": ["a"]}),
+                "invalid input: contest requires at least two claims",
+            ),
+            (
+                MemHostFn::Contest,
+                json!({"claims": ["a", "a"]}),
+                "invalid input: contest names claim a more than once",
+            ),
+            (
+                MemHostFn::RestsOn,
+                json!({"resting": "r", "assumptions": []}),
+                "invalid input: rests_on requires at least one assumption",
+            ),
+            (
+                MemHostFn::RestsOn,
+                json!({"resting": "r", "assumptions": ["a", "a"]}),
+                "invalid input: rests_on names assumption a more than once",
+            ),
+            (
+                MemHostFn::RestsOn,
+                json!({"resting": "r", "assumptions": ["r"]}),
+                "invalid input: rests_on: r cannot rest on itself",
+            ),
+        ] {
+            let (out, probe) = write_call(func, args.clone()).await;
+            assert_eq!(out.unwrap_err(), text, "{args}");
+            assert_eq!(probe.probed(), None, "{args}");
+        }
+    }
+
+    #[test]
+    fn llm_supersede_confidence_one_is_refused_by_the_request() {
+        let e = SupersedeRequest::new(
+            MemId::new("old"),
+            "t".into(),
+            None,
+            Some(1.0),
+            None,
+            None,
+            SupersedeMode::WorldChange,
+            Some(Entrenchment::Llm),
+        )
+        .unwrap_err();
+        assert_eq!(e.field, "confidence");
+        assert!(e.message.contains("invariant 7"), "{}", e.message);
+    }
+
+    /// A writer that fails every call with `Unreachable`.
+    struct Unreachable;
+
+    #[async_trait::async_trait]
+    impl EpistemicWriter for Unreachable {
+        async fn observe(&self, _: &RunContext, _: EpisodeDraft) -> Result<MemId, EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn assert_belief(
+            &self,
+            _: &RunContext,
+            _: BeliefDraft,
+            _: &[MemId],
+            _: DerivationMethod,
+        ) -> Result<MemId, EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn supersede(
+            &self,
+            _: &RunContext,
+            _: MemId,
+            _: BeliefDraft,
+            _: &str,
+            _: SupersedeMode,
+        ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn contest(
+            &self,
+            _: &RunContext,
+            _: &[MemId],
+        ) -> Result<gecko_extension_api::AnomalyId, EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn retract(
+            &self,
+            _: &RunContext,
+            _: MemId,
+            _: Option<&str>,
+        ) -> Result<Vec<MemId>, EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn rests_on(
+            &self,
+            _: &RunContext,
+            _: MemId,
+            _: &[MemId],
+        ) -> Result<(), EpistemicError> {
+            Err(EpistemicError::Unreachable("down".into()))
+        }
+        async fn record_prediction(
+            &self,
+            _: &RunContext,
+            _: MemId,
+            _: f64,
+        ) -> Result<(), EpistemicError> {
+            unreachable!("record_prediction")
+        }
+        async fn resolve_prediction(
+            &self,
+            _: &RunContext,
+            _: MemId,
+            _: gecko_extension_api::Outcome,
+        ) -> Result<(), EpistemicError> {
+            unreachable!("resolve_prediction")
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_keeps_the_error_variant() {
+        let ctx = host_ctx();
+        let req = DeriveRequest::new(
+            "t".into(),
+            vec![],
+            DerivationMethod::LlmSynthesis,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        match execute_derive(&Unreachable, &ctx, req).await {
+            Err(EpistemicError::Unreachable(_)) => {}
+            other => panic!("expected Unreachable, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1585,7 +2245,9 @@ mod tests {
 
     #[test]
     fn a_short_value_is_still_shown_in_a_refusal() {
-        let e = opt_number(&json!({"confidence": "0.5"}), "confidence").unwrap_err();
+        let e = opt_number(&json!({"confidence": "0.5"}), "confidence")
+            .unwrap_err()
+            .message;
         assert!(e.contains("\"0.5\""), "{e}");
     }
 }
