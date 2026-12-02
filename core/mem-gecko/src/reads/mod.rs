@@ -15,8 +15,14 @@ use serde_json::Value;
 use crate::tql::Params;
 use crate::writer::{dt_field, required_str};
 
+mod card;
+mod edges;
 mod list;
 
+pub use card::{
+    BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
+};
+pub use edges::{DomainEdge, DomainEdgePlayer};
 pub use list::{BeliefPage, BeliefQuery, BeliefRow, belief_list};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -40,6 +46,19 @@ impl<'a> ReadScope<'a> {
         p.s("aid", self.actor.0.clone());
         p
     }
+}
+
+/// Whether `id` names a belief visible to the scope's actor. A missing id, a hidden
+/// belief and a non-belief all answer `false`, so a caller cannot tell them apart.
+pub(crate) async fn target_visible(scope: &ReadScope<'_>, id: &str) -> Result<bool> {
+    let mut p = scope.params();
+    p.s("id", id.to_string());
+    let body = format!(
+        "match $b isa belief, has concept-id $bid; $bid == $id;\n{}fetch {{ \"id\": $bid }};",
+        crate::tql::visible_to_actor("$b", "t")
+    );
+    let (q, v, r) = p.read(&body);
+    Ok(!scope.graph.read(&q, &v, &r).await?.is_empty())
 }
 
 /// Parameters whose first is the `$id` placeholder [`per_id`] fills once per row.

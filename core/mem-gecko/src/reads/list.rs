@@ -181,7 +181,7 @@ fn scope_with(var: &str, value: &str) -> String {
 }
 
 /// The rows for `ids`, in the order of `ids`.
-async fn rows(
+pub(super) async fn rows(
     scope: &ReadScope<'_>,
     ids: &[String],
     known_at: Option<DateTime>,
