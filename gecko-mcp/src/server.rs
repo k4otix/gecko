@@ -216,7 +216,6 @@ pub(crate) struct RestsOnInput {
     pub(crate) assumptions: Vec<String>,
 }
 
-/// The derivation method an agent names, `llm-synthesis` when it names none.
 /// The arguments of `beliefs`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -333,6 +332,7 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
     })
 }
 
+/// The derivation method an agent names, `llm-synthesis` when it names none.
 fn mcp_method(raw: Option<String>) -> Result<DerivationMethod, RuntimeError> {
     let accepted = || {
         MCP_METHODS
@@ -1039,6 +1039,16 @@ mod tests {
 
     fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_beliefs_schema_describes_its_own_arguments() {
+        let schema = schema_for_type::<BeliefsInput>();
+        let description = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert_eq!(description, "The arguments of `beliefs`.");
     }
 
     #[test]

@@ -1078,6 +1078,113 @@ mod card_edges {
     }
 
     #[tokio::test]
+    async fn card_survives_an_abstract_edge_relation() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  relation probe-base @abstract @doc("An abstract edge."),
+      relates pclaim @doc("The belief."),
+      relates pthing @doc("The thing.");
+  relation probe-sub sub probe-base @doc("A concrete edge.");
+  belief plays probe-base:pclaim;
+  concept plays probe-base:pthing;
+"#,
+        )
+        .await;
+        let (w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$c isa concept, has concept-id "c1"; probe-sub (pclaim: $b, pthing: $c);"#,
+        )
+        .await;
+        let unlinked = w
+            .assert_belief(
+                &run_ctx(),
+                draft("no edges"),
+                &[],
+                DerivationMethod::HumanAssertion,
+            )
+            .await
+            .unwrap();
+
+        let linked = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        assert_eq!(linked.domain_edges.len(), 1, "{:?}", linked.domain_edges);
+        assert_eq!(linked.domain_edges[0].relation, "probe-sub");
+        assert_eq!(linked.domain_edges[0].belief_role, "pclaim");
+        assert_eq!(
+            linked.domain_edges[0].players["pthing"][0].fields["concept-id"],
+            serde_json::json!("c1")
+        );
+        let plain = card(&fx, "agent-1", &unlinked, &[]).await.unwrap().unwrap();
+        assert!(plain.domain_edges.is_empty());
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_shows_a_player_whose_type_owns_nothing() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  entity bare-thing @doc("Owns no attributes."), plays probe-bare:pbare;
+  relation probe-bare @doc("An edge to a bare thing."),
+      relates pclaim @doc("The belief."),
+      relates pbare @doc("The bare thing.");
+  belief plays probe-bare:pclaim;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            "$x isa bare-thing; probe-bare (pclaim: $b, pbare: $x);",
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        let bare = &card.domain_edges[0].players["pbare"][0];
+        assert_eq!(bare.type_label, "bare-thing");
+        assert!(bare.fields.is_empty());
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn card_shows_a_multi_valued_title() {
+        let fx = Fixture::new().await;
+        define(
+            &fx,
+            r#"define
+  entity multi-thing @doc("Has many titles."), owns title @card(0..), plays probe-many-t:pm;
+  relation probe-many-t @doc("An edge to a many-titled thing."),
+      relates pclaim @doc("The belief."),
+      relates pm @doc("The thing.");
+  belief plays probe-many-t:pclaim;
+"#,
+        )
+        .await;
+        let (_w, b) = claim(&fx).await;
+        link(
+            &fx,
+            &b,
+            r#"$m isa multi-thing, has title "one", has title "two"; probe-many-t (pclaim: $b, pm: $m);"#,
+        )
+        .await;
+
+        let card = card(&fx, "agent-1", &b, &[]).await.unwrap().unwrap();
+        let titles = card.domain_edges[0].players["pm"][0].fields["title"].clone();
+        let mut titles: Vec<String> = serde_json::from_value(titles).unwrap();
+        titles.sort();
+        assert_eq!(titles, vec!["one", "two"]);
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
     async fn card_skips_cut_leftover_relations() {
         let fx = Fixture::new().await;
         define(
