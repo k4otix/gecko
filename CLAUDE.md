@@ -19,14 +19,18 @@ just test         # Tier 1: lib/bins, serviceless, stub embedder. No candle/mode
 just test-it      # Tier 2: real TypeDB (starts it), still the stub embedder.
 just test-model   # Tier 3: OPT-IN real bge-large model (first run downloads ~1.3GB) + real TypeDB.
 
-# What CI actually runs (candle-free whole-suite + lint):
+# What CI actually runs (candle-free whole-suite + gecko-mcp stdio + lint):
 cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber
+cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber
 cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings
+cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets -- -D warnings
 cargo fmt --all -- --check
 
 # A single test (nextest substring filter, or plain cargo):
 cargo test -p gecko-bin --test mem_recall_e2e_test recall_then_derive --no-default-features -- --test-threads=1
 ```
+
+**No live-TypeDB test lives in `src/`:** `just test` runs `--lib --bins` and must stay serviceless. When an integration test under `tests/` needs to observe crate-private state, expose a `#[doc(hidden)] pub` accessor (e.g. `GeckoRuntime::index_reconciles`).
 
 **Integration tests need a live TypeDB on `localhost:1729`** (admin/password). They create uniquely-named throwaway databases and self-delete. **Never touch the database named `gecko`**, and don't disrupt a TypeDB you didn't start — run integration tests with `--test-threads=1` to avoid contention.
 
@@ -44,6 +48,8 @@ JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, che
 
 **Host-import seams.** A host import that needs only its arguments uses the synchronous `GeckoExtension::call_import`. An import that needs the graph, the belief-write path, or run identity cannot use `call_import` (it has none of those) — it is serviced by a **host bridge**: a wrapper around the sandbox `ExtensionCallback`, composed in `build_host_bridge` (`gecko-runtime/src/ops/mod.rs`), that captures a `GraphReader`/`BeliefEdgeWriter`/`RunContext` (mem's own bridge captures the `EpistemicWriter`) and drives the async work sync→async (`block_in_place` + `block_on`, multi-thread runtime). Reference bridges: mem's `epistemic_extension_callback` and cyber's `cyber_extension_callback`. Bridges compose (each wraps the previous); the S3 scope gate runs before any of them.
 
+**Direct memory ops & single validation.** Direct runtime/MCP memory ops run on `gecko-runtime`'s `MemSession` (one actor, one `run_id`, and a bounded retrieval scratch across calls). Memory-write input is validated once by `mem_host`'s typed requests (`DeriveRequest`, …) backed by `gecko_extension_api::validation`, built from JSON in the sandbox and from typed values in `gecko-runtime` — never copy the rules. Keep `EpistemicError` typed into `RuntimeInner::epistemic_error` (convert to `String` only at the sandbox boundary) so `TYPEDB_UNREACHABLE` and `ENTRENCHMENT_VIOLATION` survive intact.
+
 **Lifecycle** (`gecko-bin/src/main.rs` → `gecko-runtime/src/ops/` → `core/gecko-engine/src/pipeline.rs`): parse OKF bundle → idempotent TypeDB sync (content-hashed, parameterized writes) → retrieve a concept's code block → execute in the sandbox. One bundle per database by default (`sync` picks the database from `bundle.json`'s name); bundles may share a database with `--database`. Concept IDs are plain bundle-relative OKF paths (e.g. `playbooks/hello_js`) and must not collide across the bundles of one database; a colliding sync is refused.
 
 **Sandbox host boundary** (`core/gecko-engine/src/sandbox/wasm_executor.rs`): two wasm imports. `host_call_extension(ext, func, args)` runs the extension callback **at most once**, holds its JSON reply or error message host-side (capped at 16 MiB), and returns `+len` or `-len`; the guest allocates exactly that and reads it with `host_read_reply(ptr, cap)`, which takes the outcome (readable once). Every host call is **S3 default-deny gated** on an `"ext:func"` scope the concept must grant in frontmatter (`scopes: [mem:recall, mem:derive]`) — checked before the args are even read, so ungranted calls fail before the callback runs. The ABI and its return codes: `docs/refactor/guest-wasm.md`. The guest exposes `console.log`, `gecko.callExtension(ext, func, args)`, the run's arguments as the deep-frozen `gecko.args` (passed as `GECKO_ARGS`; `gecko run --args`), and the `mem.*` namespace.
@@ -54,7 +60,8 @@ JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, che
 
 ## Feature flags and the model-as-runtime-asset rule
 
-- `real-embedder` (default-ON for `gecko-bin`) → compiles the candle `CandleEmbedder`. `--no-default-features` drops it (and `cyber`) for the fast, candle-free build.
+- `real-embedder` (default-ON for `gecko-bin` and `gecko-mcp`) → compiles the candle `CandleEmbedder`. `--no-default-features` drops it (and `cyber`/`stdio`) for the fast, candle-free build.
+- `stdio` (default-ON for `gecko-mcp`) → compiles the `gecko-mcp` binary and its `stdio_test` suite.
 - `integration-model` (NON-default) → the ONLY flag that compiles the Tier-3 real-model tests. Implies `real-embedder`.
 - `cyber` → the optional cyber-gecko domain extension.
 
@@ -72,15 +79,17 @@ Hold new code to these — they encode recurring pitfalls specific to this codeb
 
 **The guest is untrusted.** At the `host_call_extension` boundary, cap every guest-supplied length against a constant *before* allocating a host buffer (see `MAX_IMPORT_NAME_LEN`/`MAX_ARGS_JSON_LEN` in `wasm_executor.rs`). Scope-deny (S3) is checked before anything else, so an ungranted call never leaks whether its payload was even well-formed.
 
-**The semantic index is a rebuildable bolt-on (invariant 8).** Bulk load/rebuild paths must call `SemanticIndex::upsert_many` (one persist for the batch) — never `upsert` in a loop, which re-serializes the whole snapshot per item (O(n²)). Index mutations are best-effort and post-commit; a failure logs a warning, never fails the authoritative graph write, and is repaired when the index is next reconciled with the graph: at the next startup, or on the next run of a runtime that keeps the index open (the failure raises its `IndexDrift`).
+**The semantic index is a rebuildable bolt-on (invariant 8).** Bulk load/rebuild paths must call `SemanticIndex::upsert_many` (one persist for the batch) — never `upsert` in a loop, which re-serializes the whole snapshot per item (O(n²)). Index mutations are best-effort and post-commit under `<db>.hnsw.lock`; a failure logs a warning, never fails the authoritative graph write, and raises `IndexDrift`. Reads (`recall`, `run_playbook`) reconcile lazily when the belief-tier watermark moves or `IndexDrift` is raised; direct writes skip pre-write reconciliation (`Reconcile::Skip`).
 
 **Don't block the async runtime.** CPU-heavy embedding, `ureq` downloads, and `std::thread::sleep`/`std::fs` reached from an `async fn` must go through `tokio::task::spawn_blocking` (or the `tokio::*` async equivalent). The real embedder and `gecko up`/`down` orchestration are the usual offenders.
 
 **Lock poisoning on best-effort or `Drop` paths** uses `.unwrap_or_else(|e| e.into_inner())`, not `.expect()`/`.unwrap()` — a panic in one task must not cascade into every later access (or abort the process from a `Drop`).
 
-**Assembler wiring.** Build extensions only inside the CLI arms that use them (`SchemaInit`/`Sync`/`Run`); a typo in `[extensions] enabled` must not break unrelated commands like `up`/`drop`/`databases`. The engine refuses to delete the reserved `gecko` database.
+**Visibility reads must work for an actor with no `agent` node.** `visible-to($b, $ag)` requires an existing `agent` entity, so binding `$ag` first returns nothing for a fresh actor — even on `team`/`shared` beliefs — causing a guard that treats "none" as "unconstrained" to fail open. Never write an `agent` node before the check either (a refused write must write nothing). Use the read-only `VISIBLE_TO_AID` fragment in `core/mem-gecko/src/tql.rs`.
 
-**Observability tells the truth.** Idempotent syncs use `not { … }` guards, so counts are *attempted*, not *created* (`SyncResult.links_attempted`/`citations_attempted`); don't relabel an attempt count as a mutation count. Stream loops (`while let Some(Ok(row)) = …`) must handle `Some(Err(e))` explicitly — silently ending on error truncates results or masks a real DB failure as "not found".
+**Assembler wiring.** Assemble extensions lazily on `GeckoRuntime` only for operations that need them (`schema_init`/`sync`/`run_playbook`); a typo in `[extensions] enabled` must not break `up`/`down`/`databases`/`drop`/`status`/`query`/`recall` or direct memory writes (pinned by `server_and_read_ops_never_assemble_extensions`). The engine refuses to delete the reserved `gecko` database.
+
+**Observability tells the truth.** Idempotent syncs use `not { … }` guards, so counts are *attempted*, not *created* (`SyncResult.links_attempted`/`citations_attempted`); don't relabel an attempt count as a mutation count. Stream loops (`while let Some(Ok(row)) = …`) must handle `Some(Err(e))` explicitly — silently ending on error truncates results or masks a real DB failure as "not found". A write that committed is never reported as an error; a post-commit failure (a follow-up read, or an oversized MCP result) is returned alongside a success outcome with a note.
 
 **All TQL is parameterized** — values go through `Params`, never string interpolation (injection-safe). `tql.rs` owns the schema-specific query text.
 
