@@ -233,14 +233,16 @@ async fn an_unfetched_model_fails_a_present_recall() {
     setup.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&setup, "the sky is blue").await;
 
-    let mut cfg = GeckoConfig::default();
-    cfg.semantic_index = SemanticIndexConfig {
-        enabled: true,
-        dir: Some(idx.path().display().to_string()),
-        embedder: "candle".to_string(),
-        auto_fetch: false,
-        model_path: Some(empty_models.path().display().to_string()),
-        ..SemanticIndexConfig::default()
+    let cfg = GeckoConfig {
+        semantic_index: SemanticIndexConfig {
+            enabled: true,
+            dir: Some(idx.path().display().to_string()),
+            embedder: "candle".to_string(),
+            auto_fetch: false,
+            model_path: Some(empty_models.path().display().to_string()),
+            ..SemanticIndexConfig::default()
+        },
+        ..GeckoConfig::default()
     };
     let db = GeckoRuntime::new(
         cfg,
