@@ -80,6 +80,20 @@ kebab_enum! {
 }
 
 impl Entrenchment {
+    /// The tier a fresh belief derived by `method` takes.
+    pub fn for_method(method: crate::DerivationMethod) -> Entrenchment {
+        use crate::DerivationMethod as M;
+        match method {
+            M::HumanAssertion => Self::UserStated,
+            M::LlmSynthesis => Self::Llm,
+            M::TypeJoin
+            | M::Cardinality
+            | M::FunctionalDependency
+            | M::TypeDbFunction
+            | M::ExternalTool => Self::ToolDerived,
+        }
+    }
+
     /// Entrenchment strength: **higher is more entrenched** (`axiom` = 4 … `llm` = 0),
     /// the @values order. A supersede is forbidden when the new belief's strength is
     /// *below* the old belief's (invariant 7).
@@ -199,6 +213,24 @@ pub trait SemanticIndex: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn for_method_maps_every_method() {
+        use crate::DerivationMethod as M;
+        let expect = [
+            (M::TypeJoin, Entrenchment::ToolDerived),
+            (M::Cardinality, Entrenchment::ToolDerived),
+            (M::FunctionalDependency, Entrenchment::ToolDerived),
+            (M::TypeDbFunction, Entrenchment::ToolDerived),
+            (M::ExternalTool, Entrenchment::ToolDerived),
+            (M::HumanAssertion, Entrenchment::UserStated),
+            (M::LlmSynthesis, Entrenchment::Llm),
+        ];
+        assert_eq!(expect.len(), M::ALL.len());
+        for (m, e) in expect {
+            assert_eq!(Entrenchment::for_method(m), e, "{}", m.as_str());
+        }
+    }
 
     #[test]
     fn visibility_roundtrips() {

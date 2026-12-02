@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DateTime, DerivationMethod,
-    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GraphWrite, MemId,
-    Outcome, RowCountMismatch, RunContext, SupersedeMode, Superseded, Visibility,
+    Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
+    GraphWrite, MemId, Outcome, RowCountMismatch, RunContext, SupersedeMode, Superseded,
+    Visibility,
 };
 
 use super::index::not_ended;
@@ -33,7 +35,70 @@ pub(super) struct ProvenanceOp {
     pub(super) item: Option<MemId>,
 }
 
+/// What a committed retraction reports: the visible current beliefs that rest on
+/// the retracted one, or the error that kept them from being read.
+#[derive(Debug)]
+pub struct RetractReport {
+    /// The blast radius, read after the retraction committed.
+    pub radius: Result<Vec<MemId>>,
+}
+
 impl MemWriter {
+    /// The entrenchment tier of belief `id` as `actor` sees it: `None` when the
+    /// belief is absent, not visible to `actor`, or has no readable tier. An actor
+    /// with no `agent` node yet reads team and shared beliefs.
+    pub async fn entrenchment_of(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+    ) -> Result<Option<Entrenchment>> {
+        Ok(self
+            .read_entrenchment(id, actor)
+            .await?
+            .and_then(|e| Entrenchment::from_str(&e)))
+    }
+
+    /// Retracts belief `id` and then reads its blast radius. An `Err` means nothing
+    /// was committed; a failed radius read after the commit is carried in the report.
+    pub async fn retract_committed(
+        &self,
+        ctx: &RunContext,
+        id: MemId,
+        reason: Option<&str>,
+    ) -> Result<RetractReport> {
+        let ops = tql::retraction_ops(ctx, &id, reason);
+        if let Err(e) = self.graph.write(&ops).await {
+            return match RowCountMismatch::from_error(&e) {
+                Some(m) if m.op >= tql::RETRACTION_LINK_OP => {
+                    let why = self
+                        .refusal_reason(&id, &ctx.actor, None)
+                        .await
+                        .map_err(|re| unexplained_refusal(&e, "retract", &id, &re))?;
+                    Err(refusal(&e, "retract", &id, why))
+                }
+                _ => Err(e),
+            };
+        }
+        self.best_effort_remove(ConceptId(id.0.clone())).await;
+        let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor, ctx.occurred_at);
+        let radius = self
+            .graph
+            .read(&q, &v, &r)
+            .await
+            .map(|docs| {
+                let mut radius = dedup_ids(&docs);
+                radius.sort();
+                radius.into_iter().map(MemId).collect()
+            })
+            .map_err(|e| {
+                EpistemicError::Storage(format!(
+                    "retract of {} committed; reading its blast radius failed: {e}",
+                    id.0
+                ))
+            });
+        Ok(RetractReport { radius })
+    }
+
     /// Reads the stored `entrenchment` tier of a belief visible to `actor`
     /// (invariant-7 supersede guard input). `None` when the belief is absent, not
     /// visible to `actor`, or carries no entrenchment attribute.
@@ -111,14 +176,7 @@ pub(super) fn draft_valid_from(ctx: &RunContext, b: &BeliefDraft) -> DateTime {
 /// Refuses a world-time window `[vf, vt)` that is empty or inverted: when `vt` is
 /// given it must be strictly after `vf`.
 pub(crate) fn validate_window(vf: DateTime, vt: Option<DateTime>) -> Result<()> {
-    match vt {
-        Some(vt) if vt <= vf => Err(EpistemicError::InvalidInput(format!(
-            "valid_to {} must be after valid_from {}: the window [valid_from, valid_to) would be empty",
-            vt.to_rfc3339(),
-            vf.to_rfc3339()
-        ))),
-        _ => Ok(()),
-    }
+    refused(validation::window_refusal(vf, vt))
 }
 
 /// Rewrites a row-count mismatch on a retrieval-provenance op of belief `id` into an
@@ -222,6 +280,7 @@ impl EpistemicWriter for MemWriter {
         method: DerivationMethod,
     ) -> Result<MemId> {
         validate_confidence(b.confidence, Some(method))?;
+        validate_evidence(evidence)?;
         let vf = draft_valid_from(ctx, &b);
         validate_window(vf, b.valid_to)?;
         let id = mint("mem/bel");
@@ -278,6 +337,9 @@ impl EpistemicWriter for MemWriter {
             Some(e) => e.as_str(),
             None => old_entrenchment.as_deref().unwrap_or("inferred"),
         };
+        if new_entrenchment == Entrenchment::Llm.as_str() {
+            validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
+        }
         if let Some(old_ent) = &old_entrenchment
             && tql::entrenchment_rank(new_entrenchment) < tql::entrenchment_rank(old_ent)
         {
@@ -353,45 +415,11 @@ impl EpistemicWriter for MemWriter {
         id: MemId,
         reason: Option<&str>,
     ) -> Result<Vec<MemId>> {
-        let ops = tql::retraction_ops(ctx, &id, reason);
-        if let Err(e) = self.graph.write(&ops).await {
-            return match RowCountMismatch::from_error(&e) {
-                Some(m) if m.op >= tql::RETRACTION_LINK_OP => {
-                    let why = self
-                        .refusal_reason(&id, &ctx.actor, None)
-                        .await
-                        .map_err(|re| unexplained_refusal(&e, "retract", &id, &re))?;
-                    Err(refusal(&e, "retract", &id, why))
-                }
-                _ => Err(e),
-            };
-        }
-        self.best_effort_remove(ConceptId(id.0.clone())).await;
-        let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor, ctx.occurred_at);
-        let docs = self.graph.read(&q, &v, &r).await.map_err(|e| {
-            EpistemicError::Storage(format!(
-                "retract of {} committed; reading its blast radius failed: {e}",
-                id.0
-            ))
-        })?;
-        let mut radius = dedup_ids(&docs);
-        radius.sort();
-        Ok(radius.into_iter().map(MemId).collect())
+        self.retract_committed(ctx, id, reason).await?.radius
     }
 
     async fn contest(&self, ctx: &RunContext, claims: &[MemId]) -> Result<AnomalyId> {
-        if claims.len() < 2 {
-            return Err(EpistemicError::InvalidInput(
-                "contest requires at least two claims".into(),
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        if let Some(dup) = claims.iter().find(|c| !seen.insert(&c.0)) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "contest names claim {} more than once",
-                dup.0
-            )));
-        }
+        refused(validation::contest_refusal(claims))?;
         let anomaly = mint("mem/anom");
         let ops = tql::contest_ops(ctx, &anomaly, claims);
         let last = ops.len() - 1;
@@ -414,24 +442,7 @@ impl EpistemicWriter for MemWriter {
         resting: MemId,
         assumptions: &[MemId],
     ) -> Result<()> {
-        if assumptions.is_empty() {
-            return Err(EpistemicError::InvalidInput(
-                "rests_on requires at least one assumption".into(),
-            ));
-        }
-        let mut seen = std::collections::HashSet::new();
-        if let Some(dup) = assumptions.iter().find(|a| !seen.insert(&a.0)) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "rests_on names assumption {} more than once",
-                dup.0
-            )));
-        }
-        if assumptions.contains(&resting) {
-            return Err(EpistemicError::InvalidInput(format!(
-                "rests_on: {} cannot rest on itself",
-                resting.0
-            )));
-        }
+        refused(validation::rests_on_refusal(&resting, assumptions))?;
         let ops = tql::rests_on_ops(ctx, &resting, assumptions);
         let last = ops.len() - 1;
         let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
@@ -663,28 +674,23 @@ fn unexplained_refusal(
     ))
 }
 
+/// Refuses an evidence list that names one id more than once.
+pub(super) fn validate_evidence(evidence: &[MemId]) -> Result<()> {
+    refused(validation::duplicate_refusal(
+        evidence, "derive", "evidence",
+    ))
+}
+
 /// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of
 /// 1.0 from a probabilistic derivation method (invariant 7).
 pub(super) fn validate_confidence(
     confidence: Option<f64>,
     method: Option<DerivationMethod>,
 ) -> Result<()> {
-    let Some(c) = confidence else {
-        return Ok(());
-    };
-    if !(0.0..=1.0).contains(&c) {
-        return Err(EpistemicError::InvalidInput(format!(
-            "confidence must be a number in [0.0, 1.0], got {c}"
-        )));
-    }
-    if let Some(m) = method
-        && m.probabilistic()
-        && c >= 1.0
-    {
-        return Err(EpistemicError::InvalidInput(format!(
-            "a '{}' belief must carry confidence below 1.0 (invariant 7)",
-            m.as_str()
-        )));
-    }
-    Ok(())
+    refused(validation::confidence_refusal(confidence, method))
+}
+
+/// A refusal's words as an `InvalidInput`; no refusal is `Ok`.
+fn refused(refusal: Option<String>) -> Result<()> {
+    refusal.map_or(Ok(()), |m| Err(EpistemicError::InvalidInput(m)))
 }

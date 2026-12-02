@@ -20,6 +20,11 @@ pub struct McpConfig {
     /// Whether the `query` tool is offered.
     #[serde(default)]
     pub allow_query: bool,
+    /// Whether the memory write tools (`remember`, `derive`, `supersede`, `contest`,
+    /// `retract`, `rests_on`) are offered. It does not affect `run`, `sync` or
+    /// `recall`.
+    #[serde(default)]
+    pub allow_writes: bool,
     /// The directories `sync` may read bundles from; empty disables `sync`.
     #[serde(default)]
     pub sync_roots: Vec<PathBuf>,
@@ -32,6 +37,7 @@ impl Default for McpConfig {
     fn default() -> Self {
         McpConfig {
             allow_query: false,
+            allow_writes: false,
             sync_roots: Vec::new(),
             max_concurrent_runs: four(),
         }
@@ -63,6 +69,7 @@ impl McpConfig {
 #[derive(Debug, Clone)]
 pub struct ToolPolicy {
     allow_query: bool,
+    allow_writes: bool,
     sync_roots: Vec<PathBuf>,
     max_concurrent_runs: NonZeroUsize,
 }
@@ -73,6 +80,7 @@ impl ToolPolicy {
     /// calls it off the async workers.
     pub fn new(
         allow_query: bool,
+        allow_writes: bool,
         sync_roots: Vec<PathBuf>,
         max_concurrent_runs: NonZeroUsize,
     ) -> Result<ToolPolicy, RuntimeError> {
@@ -96,6 +104,7 @@ impl ToolPolicy {
         }
         Ok(ToolPolicy {
             allow_query,
+            allow_writes,
             sync_roots: canonical_roots,
             max_concurrent_runs,
         })
@@ -104,6 +113,11 @@ impl ToolPolicy {
     /// Whether the `query` tool is offered.
     pub fn allow_query(&self) -> bool {
         self.allow_query
+    }
+
+    /// Whether the memory write tools are offered.
+    pub fn allow_writes(&self) -> bool {
+        self.allow_writes
     }
 
     /// The canonical directories `sync` may read from; empty disables `sync`.
@@ -143,6 +157,7 @@ pub fn validate_startup(
     }
     ToolPolicy::new(
         mcp.allow_query,
+        mcp.allow_writes,
         mcp.sync_roots.clone(),
         mcp.max_concurrent_runs,
     )
@@ -202,6 +217,22 @@ mod tests {
         assert!(!c.allow_query);
         assert!(c.sync_roots.is_empty());
         assert_eq!(c.max_concurrent_runs.get(), 4);
+    }
+
+    #[test]
+    fn allow_writes_defaults_off() {
+        for text in ["[typedb]\n", "[mcp]\n"] {
+            assert!(!McpConfig::parse(text, p()).unwrap().allow_writes, "{text}");
+        }
+        assert!(!McpConfig::default().allow_writes);
+    }
+
+    #[test]
+    fn allow_writes_parses() {
+        let c = McpConfig::parse("[mcp]\nallow_writes = true\n", p()).unwrap();
+        assert!(c.allow_writes);
+        let policy = validate_startup(&GeckoConfig::default(), &c, &PathEnv::default()).unwrap();
+        assert!(policy.allow_writes());
     }
 
     #[test]
@@ -274,7 +305,7 @@ mod tests {
     fn an_unusable_sync_root_keeps_its_io_error_as_the_source() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("nope");
-        let e = ToolPolicy::new(false, vec![missing], NonZeroUsize::MIN).unwrap_err();
+        let e = ToolPolicy::new(false, false, vec![missing], NonZeroUsize::MIN).unwrap_err();
         let source = std::error::Error::source(&e).expect("a source");
         assert!(
             source.downcast_ref::<std::io::Error>().is_some(),
@@ -288,7 +319,7 @@ mod tests {
         let raw = tmp.path().join("r/../r");
         std::fs::create_dir(tmp.path().join("r")).unwrap();
         let runs = NonZeroUsize::new(2).unwrap();
-        let policy = ToolPolicy::new(true, vec![raw], runs).unwrap();
+        let policy = ToolPolicy::new(true, false, vec![raw], runs).unwrap();
         assert!(policy.allow_query());
         assert_eq!(policy.max_concurrent_runs(), runs);
         assert_eq!(

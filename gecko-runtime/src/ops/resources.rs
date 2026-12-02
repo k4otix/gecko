@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gecko_engine::sandbox::wasm_pool::SandboxPool;
@@ -61,6 +61,8 @@ pub(crate) struct OpenIndex {
     /// reconciliation and none embeds an item twice. It holds the database's
     /// watermark as of the last clean reconciliation: `None` until one completes.
     reconciling: tokio::sync::Mutex<Option<IndexWatermark>>,
+    /// How many reconciliations of this handle ran to success.
+    reconciles: AtomicU64,
 }
 
 impl OpenIndex {
@@ -78,6 +80,7 @@ impl OpenIndex {
             probe: tokio::sync::Mutex::new(()),
             drift,
             reconciling: tokio::sync::Mutex::new(None),
+            reconciles: AtomicU64::new(0),
         }
     }
 
@@ -99,6 +102,11 @@ impl OpenIndex {
             }
             OpenMode::Detached(DetachReason::Io(e)) => format!("its lock file failed: {e}"),
         })
+    }
+
+    /// How many reconciliations of this handle ran to success.
+    pub(crate) fn reconcile_count(&self) -> u64 {
+        self.reconciles.load(Ordering::SeqCst)
     }
 
     /// Whether a promoted handle replaced this one in the cache.
@@ -172,6 +180,7 @@ impl OpenIndex {
         let reconciled = reconcile().await;
         due.done();
         reconciled.inspect_err(|_| self.drift.raise())?;
+        self.reconciles.fetch_add(1, Ordering::SeqCst);
         if !self.drift.is_raised() {
             *cached = Some(current);
         }
@@ -491,7 +500,6 @@ impl RunResources {
     }
 
     /// The cached handle onto `database`'s index, if one is open.
-    #[cfg(test)]
     pub(crate) fn cached_index(&self, database: &str) -> Option<Arc<OpenIndex>> {
         self.cache()
             .get(database)
@@ -1061,6 +1069,28 @@ mod tests {
         ran.load(Ordering::SeqCst)
     }
 
+    /// The handle counts each reconciliation that ran to success, and a use in step
+    /// adds none.
+    #[tokio::test]
+    async fn reconcile_count_counts_each_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let open = rt
+            .inner
+            .resources
+            .index(&rt.inner.cfg, "d", &four_d())
+            .await
+            .unwrap();
+        assert_eq!(open.reconcile_count(), 0);
+        assert!(reconciles(&open).await);
+        assert_eq!(open.reconcile_count(), 1);
+        assert!(!reconciles(&open).await);
+        assert_eq!(open.reconcile_count(), 1);
+        open.drift.raise();
+        assert!(reconciles(&open).await);
+        assert_eq!(open.reconcile_count(), 2);
+    }
+
     /// A reconciliation cancelled after it took the drift flag puts the flag back,
     /// so a handle whose cached watermark still matches reconciles next time.
     #[tokio::test]
@@ -1352,6 +1382,7 @@ mod tests {
                 inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
                 "d",
+                crate::ops::Reconcile::Before,
             )
             .await
             .map(|(writer, _)| writer)

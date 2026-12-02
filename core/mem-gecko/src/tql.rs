@@ -203,15 +203,7 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
 /// Entrenchment tier implied by a derivation method (invariant 7 flavour: how
 /// defeasible the resulting belief is).
 pub(crate) fn entrenchment_for(method: DerivationMethod) -> &'static str {
-    match method {
-        DerivationMethod::HumanAssertion => "user-stated",
-        DerivationMethod::LlmSynthesis => "llm",
-        DerivationMethod::TypeJoin
-        | DerivationMethod::Cardinality
-        | DerivationMethod::FunctionalDependency
-        | DerivationMethod::TypeDbFunction
-        | DerivationMethod::ExternalTool => "tool-derived",
-    }
+    gecko_extension_api::Entrenchment::for_method(method).as_str()
 }
 
 /// Entrenchment strength for an entrenchment string read from the graph: **higher
@@ -235,12 +227,11 @@ pub(crate) fn read_entrenchment_read(
     let mut p = Params::new();
     p.s("bid", old.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $b isa belief, has concept-id $bc, has entrenchment $e; $bc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == visible-to($b, $ag);
-         fetch { \"e\": $e };",
-    )
+               {VISIBLE_TO_AID}
+         fetch {{ \"e\": $e }};"
+    ))
 }
 
 /// A tiny typed-parameter accumulator: keeps the `given` declaration, the variable
@@ -351,6 +342,16 @@ fn ensure_agent(ctx: &RunContext) -> GraphWrite {
     p.s("aid", ctx.actor.0.clone());
     p.write("put $ag isa agent, has agent-id == $aid;")
 }
+
+/// Matches when belief `$b` is visible to the actor whose id is `$aid`: the same
+/// rule as the `visible-to` function (team or shared, or owned by the actor), written
+/// out so it holds for an actor with no `agent` node yet. A read whose answer an
+/// actor's first write depends on uses it, so that write never has to create the
+/// node before reading.
+const VISIBLE_TO_AID: &str = "{ $own isa ownership, links (owned: $b), has visibility $vis;
+             { $vis == \"team\"; } or { $vis == \"shared\"; }; }
+           or { $ag isa agent, has agent-id $aa; $aa == $aid;
+             $mine isa ownership, links (owned: $b, owner: $ag); };";
 
 // ── Write builders ───────────────────────────────────────────────────────────
 
@@ -1266,14 +1267,13 @@ pub(crate) fn current_rows_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $b isa belief, has concept-id $bc; $bc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == visible-to($b, $ag);
+               {VISIBLE_TO_AID}
                $v isa belief-validity, links (subject: $b), has valid-from $vf;
-               not { $v has recorded-to $rt; };
-         fetch { \"vf\": $vf, \"vt\": $v.valid-to };",
-    )
+               not {{ $v has recorded-to $rt; }};
+         fetch {{ \"vf\": $vf, \"vt\": $v.valid-to }};"
+    ))
 }
 
 /// The belief that supersedes belief `id`, when both are `visible-to` `actor`.

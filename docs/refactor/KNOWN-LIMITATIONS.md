@@ -603,6 +603,40 @@ check visibility.
 Another agent may supersede or retract a team or shared belief; a supersede may use a
 private replacement. Either removes the belief from its original owner's recall.
 
+## MCP memory writes
+
+`gecko-mcp` offers `remember`, `derive`, `supersede`, `contest`, `retract` and `rests_on`
+only when `[mcp] allow_writes = true`; an absent `[mcp]` table leaves them off. The switch
+does not affect `run` (gated per playbook by its `scopes`), `sync` (gated by
+`sync_roots`) or `recall`.
+
+- **One MCP session is one run.** `recall` and the writes share one `MemSession`: one
+  `run_id`, one retrieval scratch, and each call stamped at its own time. The run has no
+  explicit end; it ends when the server process exits. One `GeckoMcp` value is one
+  session and its clones share it, so a host serving several clients builds one per
+  client.
+- **Linking needs the semantic index.** A `derive` citing a belief this session recalled
+  is linked to that recall (`informs-synthesis`, `surfaced was-used`) only when the
+  recall ranked by similarity with retrieval recording on, which needs
+  `[semantic_index] enabled`. Without the index, evidence is still recorded, but no
+  retrieval is.
+- **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
+  still held that surfaced one of its evidence ids, and not to older ones.
+- **An agent cannot claim or override a human's belief.** Over MCP, `derive` and
+  `supersede` accept only `llm-synthesis` (the default) and `external-tool`; a supersede
+  gives the new belief the tier of its method instead of inheriting the old one's, so
+  replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
+  and so is replacing a `tool-derived` belief with the default method. `retract` refuses
+  a belief above `tool-derived`, and one whose tier the actor cannot read, with the same
+  code. `contest` is the agent's way to dispute such a belief. Playbooks keep the general
+  rules: any method, and a supersede that inherits the old tier.
+- **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
+  `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
+  MCP each call has its own time, so the old belief stays valid until the supersede;
+  pass `mode: "correction"` to replace it from its start.
+- **The tool name is not stored.** A write's run records the source kind `tool`, not
+  which tool.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

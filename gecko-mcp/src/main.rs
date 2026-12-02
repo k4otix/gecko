@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use gecko_mcp::{GeckoMcp, McpConfig, ToolPolicy, validate_database_name, validate_startup};
+use gecko_mcp::{
+    GeckoMcp, McpConfig, ToolPolicy, WRITE_TOOLS, validate_database_name, validate_startup,
+};
 use gecko_runtime::config::PathEnv;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use rmcp::ServiceExt;
@@ -73,6 +75,9 @@ fn tool_names(policy: &ToolPolicy) -> Vec<&'static str> {
     }
     if !policy.sync_roots().is_empty() {
         names.push("sync");
+    }
+    if policy.allow_writes() {
+        names.extend(WRITE_TOOLS);
     }
     names
 }
@@ -156,8 +161,38 @@ mod tests {
 
     #[test]
     fn the_startup_tool_list_names_every_listed_tool() {
-        let policy =
-            ToolPolicy::new(false, Vec::new(), std::num::NonZeroUsize::new(1).unwrap()).unwrap();
+        let policy = ToolPolicy::new(
+            false,
+            false,
+            Vec::new(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
         assert_eq!(tool_names(&policy), vec!["status", "run", "recall"]);
+    }
+
+    #[test]
+    fn tool_names_lists_the_writes_when_allowed() {
+        let policy = ToolPolicy::new(
+            false,
+            true,
+            Vec::new(),
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            tool_names(&policy),
+            vec![
+                "status",
+                "run",
+                "recall",
+                "remember",
+                "derive",
+                "supersede",
+                "contest",
+                "retract",
+                "rests_on"
+            ]
+        );
     }
 }

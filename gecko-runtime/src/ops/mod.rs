@@ -20,10 +20,12 @@ use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 
 pub mod lifecycle;
+pub mod memory;
 pub mod query;
 pub mod recall;
 pub(crate) mod resources;
 pub mod run;
+pub mod session;
 pub mod status;
 pub mod sync;
 
@@ -155,8 +157,8 @@ pub(crate) async fn apply_all_schemas(
 /// - **Disabled** ⇒ `MemWriter::without_index` (recall falls back to the non-vector
 ///   path; no drag).
 /// - **Enabled** ⇒ `database`'s own `HnswIndex` and the configured `Embedder`, both
-///   shared by every run on `inner`, recording retrieval provenance per config. The
-///   index is reconciled with the graph before it serves a recall, whenever the
+///   shared by every run on `inner`, recording retrieval provenance per config. With
+///   [`Reconcile::Before`] the index is reconciled with the graph on first use, whenever the
 ///   database's watermark has moved since, and whenever an update to it has failed
 ///   (see [`OpenIndex::reconcile_if_stale`](resources::OpenIndex::reconcile_if_stale)).
 ///   The `SemanticIndex` trait is the swap seam: a future `typedb-native` backend
@@ -166,6 +168,7 @@ pub(crate) async fn build_epistemic_writer(
     inner: &RuntimeInner,
     edges: mem_gecko::BeliefEdgeRegistry,
     database: &str,
+    reconcile: Reconcile,
 ) -> Result<(Arc<mem_gecko::MemWriter>, Option<RunIndex>), RuntimeError> {
     let cfg = &inner.cfg;
     let sic = &cfg.semantic_index;
@@ -198,6 +201,13 @@ pub(crate) async fn build_epistemic_writer(
         .with_belief_edges(edges)
         .with_index_drift(Arc::clone(&open.drift))
         .with_index_changed(Arc::clone(&changed));
+    let run_index = RunIndex {
+        open: Arc::clone(&open),
+        changed,
+    };
+    if reconcile == Reconcile::Skip {
+        return Ok((Arc::new(writer), Some(run_index)));
+    }
     // Bring the accelerator in step with the graph (the source of truth) before
     // serving recalls. For the real embedder this stays lazy: when the id sets
     // match, nothing is embedded, so the model is never loaded here.
@@ -238,11 +248,19 @@ pub(crate) async fn build_epistemic_writer(
         Ok(())
     })
     .await?;
-    let run_index = RunIndex {
-        open: Arc::clone(&open),
-        changed,
-    };
     Ok((Arc::new(writer), Some(run_index)))
+}
+
+/// Whether [`build_epistemic_writer`] reconciles the index with the graph before
+/// returning the writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reconcile {
+    /// Reconcile when the index may be out of step: for recall and playbook runs,
+    /// which read the index.
+    Before,
+    /// Never reconcile: for direct writes, which only update the index after they
+    /// commit and never read it.
+    Skip,
 }
 
 /// One run's view of its database's index handle: whether the run changed the
@@ -306,7 +324,7 @@ pub(crate) async fn build_host_bridge(
     // A bad extension declaration fails the run before anything executes.
     let edges = inner.belief_edges()?;
     let (mem_writer, run_index) =
-        build_epistemic_writer(store.clone(), inner, edges, database).await?;
+        build_epistemic_writer(store.clone(), inner, edges, database, Reconcile::Before).await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
     // the same object (shared per-run scratch). See docs/refactor/KNOWN-LIMITATIONS.md.
@@ -739,6 +757,7 @@ mod tests {
                 inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
                 "d",
+                Reconcile::Before,
             )
             .await
             .map(|(writer, _)| writer)
@@ -854,6 +873,7 @@ mod tests {
             inner,
             mem_gecko::BeliefEdgeRegistry::default(),
             "d",
+            Reconcile::Before,
         )
         .await
         .map(|(writer, _)| writer)

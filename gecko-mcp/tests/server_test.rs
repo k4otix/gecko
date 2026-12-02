@@ -18,9 +18,20 @@ fn policy() -> ToolPolicy {
 }
 
 fn policy_with(allow_query: bool, sync_roots: Vec<PathBuf>, runs: usize) -> ToolPolicy {
-    ToolPolicy::new(allow_query, sync_roots, NonZeroUsize::new(runs).unwrap())
-        .expect("a valid policy")
+    ToolPolicy::new(
+        allow_query,
+        false,
+        sync_roots,
+        NonZeroUsize::new(runs).unwrap(),
+    )
+    .expect("a valid policy")
 }
+
+fn writes_policy() -> ToolPolicy {
+    ToolPolicy::new(false, true, Vec::new(), NonZeroUsize::new(4).unwrap()).expect("a valid policy")
+}
+
+const WRITES: [&str; 6] = gecko_mcp::WRITE_TOOLS;
 
 fn query_policy() -> ToolPolicy {
     policy_with(true, Vec::new(), 4)
@@ -138,6 +149,12 @@ async fn a_disabled_tool_is_refused_at_dispatch() {
         )
         .await;
     assert!(outcome.is_err(), "{outcome:?}");
+    for tool in WRITES {
+        let outcome = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(args(minimal(tool))))
+            .await;
+        assert!(outcome.is_err(), "{tool}: {outcome:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -473,6 +490,20 @@ async fn the_tools_carry_their_hints() {
     let sync = hints("sync");
     assert_eq!(sync.destructive_hint, Some(true));
     assert_eq!(sync.idempotent_hint, Some(true));
+
+    let client = serve(writes_policy()).await;
+    let listed = tools(&client).await;
+    for tool in WRITES {
+        let hints = listed
+            .iter()
+            .find(|t| t.name == tool)
+            .and_then(|t| t.annotations.clone())
+            .unwrap_or_else(|| panic!("{tool} carries annotations"));
+        let destructive = matches!(tool, "supersede" | "retract");
+        assert_eq!(hints.destructive_hint, Some(destructive), "{tool}");
+        assert_eq!(hints.read_only_hint, Some(false), "{tool}");
+        assert_eq!(hints.idempotent_hint, Some(false), "{tool}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -483,4 +514,125 @@ async fn the_server_names_its_database() {
     assert_eq!(server_info.name, "gecko-mcp");
     let instructions = info.instructions.as_deref().expect("instructions");
     assert!(instructions.contains("mcp_unit"), "{instructions}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_writes_lists_the_six() {
+    let server = server(writes_policy());
+    let client = connect(server.clone()).await;
+    let mut expected = vec!["recall", "status", "run"];
+    expected.extend(WRITES);
+    assert_eq!(names(&client).await, set(&expected));
+    let info = client.peer_info().expect("server info");
+    let instructions = info.instructions.clone().unwrap_or_default();
+    for tool in WRITES {
+        assert!(
+            instructions.contains(&format!("`{tool}`")),
+            "{instructions}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_write_schemas_list_only_accepted_values() {
+    let client = serve(writes_policy()).await;
+    let all = tools(&client).await;
+    let schema = |name: &str| {
+        let tool = all.iter().find(|t| t.name == name).expect("listed");
+        Value::Object((*tool.input_schema).clone())
+    };
+    let methods = json!(["llm-synthesis", "external-tool", null]);
+    assert_eq!(
+        schema("derive")["properties"]["method"]["enum"],
+        methods,
+        "{}",
+        schema("derive")
+    );
+    assert_eq!(schema("supersede")["properties"]["method"]["enum"], methods);
+    assert_eq!(
+        schema("supersede")["properties"]["mode"]["enum"],
+        json!(["world-change", "correction", null])
+    );
+}
+
+/// The arguments each write tool accepts, minimally.
+fn minimal(tool: &str) -> Value {
+    match tool {
+        "remember" => json!({"text": "t"}),
+        "derive" => json!({"text": "t"}),
+        "supersede" => json!({"old": "o", "text": "t"}),
+        "contest" => json!({"claims": ["a", "b"]}),
+        "retract" => json!({"id": "a"}),
+        "rests_on" => json!({"resting": "a", "assumptions": ["b"]}),
+        other => panic!("{other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_refuse_forged_provenance() {
+    let client = serve(writes_policy()).await;
+    for tool in WRITES {
+        for forged in ["run_id", "actor", "source", "occurred_at", "recorded_from"] {
+            let mut arguments = minimal(tool);
+            arguments[forged] = json!("forged");
+            let result = call(&client, tool, arguments).await;
+            let message = assert_invalid_arguments(&result);
+            assert!(message.contains(forged), "{tool}/{forged}: {message}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_refuses_human_assertion_and_provable_methods() {
+    let client = serve(writes_policy()).await;
+    for method in [
+        "human-assertion",
+        "type-join",
+        "cardinality",
+        "functional-dependency",
+        "type-db-function",
+        "nonsense",
+    ] {
+        for tool in ["derive", "supersede"] {
+            let mut arguments = minimal(tool);
+            arguments["method"] = json!(method);
+            let error = envelope(&call(&client, tool, arguments).await);
+            assert_eq!(error["code"], "INVALID_INPUT", "{tool}/{method}: {error}");
+            assert_eq!(error["field"], "method", "{tool}/{method}: {error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(
+                message.contains("llm-synthesis") && message.contains("external-tool"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supersede_llm_confidence_one_is_refused() {
+    let client = serve(writes_policy()).await;
+    let error = envelope(
+        &call(
+            &client,
+            "supersede",
+            json!({"old": "o", "text": "t", "confidence": 1.0}),
+        )
+        .await,
+    );
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "confidence", "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_mode_is_refused_on_mode() {
+    let client = serve(writes_policy()).await;
+    let error = envelope(
+        &call(
+            &client,
+            "supersede",
+            json!({"old": "o", "text": "t", "mode": "sideways"}),
+        )
+        .await,
+    );
+    assert_eq!(error["field"], "mode", "{error}");
 }

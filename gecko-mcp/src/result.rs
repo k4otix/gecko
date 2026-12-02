@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use gecko_runtime::{
     ErrorEnvelope, ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RecallOutcome,
-    RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
+    RetractOutcome, RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
@@ -20,7 +20,7 @@ pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// Which operation's notes a [`CollectingObserver`] keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteKind {
-    /// Notes from a run: an index that was kept in memory only.
+    /// Notes from a run or a memory write: an index change kept in memory only.
     Run,
     /// Notes from a sync: bundle warnings.
     Sync,
@@ -75,6 +75,117 @@ pub(crate) struct McpRunResult {
     outcome: RunOutcome,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+}
+
+/// An outcome flattened with the notes its call produced.
+#[derive(Serialize)]
+struct Noted<'a, T: Serialize> {
+    #[serde(flatten)]
+    outcome: &'a T,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// A successful result carrying `value` with `notes`, which are left out when empty.
+pub(crate) fn noted_ok_result<T: Serialize>(value: &T, notes: Vec<String>) -> CallToolResult {
+    ok_result(&Noted {
+        outcome: value,
+        notes,
+    })
+}
+
+/// A retract outcome as an MCP result: the cut to the result limit, when one was
+/// needed, and the call's notes.
+#[derive(Serialize)]
+struct McpRetractResult {
+    #[serde(flatten)]
+    outcome: RetractOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blast_radius_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blast_radius_total: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// The note saying a committed retraction's blast radius was cut by `dropped` ids.
+fn radius_cut(dropped: usize) -> String {
+    format!(
+        "the retraction committed; {dropped} blast-radius ids were left out to fit the \
+         {MAX_RESULT_BYTES}-byte result limit"
+    )
+}
+
+/// The tool result of a committed retraction: a blast radius that could not be read
+/// is `null` with a note, an oversized `blast_radius_error` is cut to its head with a
+/// note, and a radius whose result would exceed [`MAX_RESULT_BYTES`] keeps the
+/// leading ids that fit, with `blast_radius_truncated`, `blast_radius_total` and a
+/// note. Only an id the caller sent over the limit can still make it an error.
+pub(crate) fn retract_result(outcome: RetractOutcome, mut notes: Vec<String>) -> CallToolResult {
+    if outcome.blast_radius.is_none() {
+        notes.push("the retraction committed; its blast radius could not be read".to_string());
+    }
+    let mut result = McpRetractResult {
+        outcome,
+        blast_radius_truncated: None,
+        blast_radius_total: None,
+        notes,
+    };
+    let mut json = match serialize(&result, "serializing the retract result") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES
+        && let Some(error) = result.outcome.blast_radius_error.take()
+    {
+        let original = error.len();
+        result.notes.push(format!(
+            "blast_radius_error of {original} bytes exceeds the {MAX_RESULT_BYTES}-byte \
+             result limit and was cut to the head that fits"
+        ));
+        let with_note = match serialize(&result, "serializing the retract result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+        let budget = MAX_RESULT_BYTES
+            .saturating_sub(with_note.len())
+            .saturating_sub(",\"blast_radius_error\":\"\"".len());
+        result.outcome.blast_radius_error = Some(cut_head(error, budget));
+        json = match serialize(&result, "serializing the retract result") {
+            Ok(json) => json,
+            Err(e) => return err_result(&e, vec![]),
+        };
+    }
+    let Some(ids) = result
+        .outcome
+        .blast_radius
+        .take_if(|ids| !ids.is_empty() && json.len() > MAX_RESULT_BYTES)
+    else {
+        return structured(json);
+    };
+    let total = ids.len();
+    // Measured with no ids kept and the longest note the cut can give.
+    result.outcome.blast_radius = Some(Vec::new());
+    result.blast_radius_truncated = Some(true);
+    result.blast_radius_total = Some(total);
+    result.notes.insert(0, radius_cut(total));
+    let mut used = match serialize(&result, "serializing the retract result") {
+        Ok(json) => json.len(),
+        Err(e) => return err_result(&e, vec![]),
+    };
+    let mut kept = Vec::new();
+    for id in ids {
+        // The id's quotes and the comma before the next element.
+        let add = escaped_len(&id) + 3;
+        if used + add > MAX_RESULT_BYTES {
+            break;
+        }
+        used += add;
+        kept.push(id);
+    }
+    result.notes[0] = radius_cut(total - kept.len());
+    result.outcome.blast_radius = Some(kept);
+    ok_result(&result)
 }
 
 /// The body of a failed tool result.
@@ -460,6 +571,107 @@ mod tests {
     use super::*;
     use gecko_runtime::FailureKind;
     use serde_json::json;
+
+    fn retracted(radius: Option<Vec<String>>, error: Option<&str>) -> RetractOutcome {
+        RetractOutcome {
+            database: "d".into(),
+            actor: "system".into(),
+            run_id: "r".into(),
+            id: "mem/bel/x".into(),
+            blast_radius: radius,
+            blast_radius_error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn an_oversized_blast_radius_is_truncated_not_an_error() {
+        let ids = lines(200_000, |i| format!("mem/bel/{i:026}"));
+        let result = retract_result(retracted(Some(ids), None), vec![]);
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let body = result.structured_content.clone().expect("structured");
+        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+        assert_eq!(body["blast_radius_truncated"], json!(true));
+        assert_eq!(body["blast_radius_total"], json!(200_000));
+        let kept = body["blast_radius"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 200_000, "{kept}");
+        let note = body["notes"][0].as_str().unwrap();
+        assert!(
+            note.contains("the retraction committed")
+                && note.contains(&format!(
+                    "{} blast-radius ids were left out",
+                    200_000 - kept
+                )),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn an_unread_blast_radius_is_success_with_a_note() {
+        let result = retract_result(retracted(None, Some("reading failed")), vec!["n".into()]);
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let body = result.structured_content.clone().expect("structured");
+        assert!(body["blast_radius"].is_null());
+        assert_eq!(body["blast_radius_error"], json!("reading failed"));
+        let notes = body["notes"].as_array().unwrap();
+        assert_eq!(notes[0], json!("n"));
+        assert!(
+            notes[1]
+                .as_str()
+                .unwrap()
+                .contains("the retraction committed; its blast radius could not be read")
+        );
+    }
+
+    #[test]
+    fn an_oversized_radius_error_is_cut_not_an_error() {
+        let huge = "x".repeat(2 * MAX_RESULT_BYTES);
+        let result = retract_result(retracted(None, Some(&huge)), vec![]);
+        assert_eq!(result.is_error, Some(false), "the retraction committed");
+        let body = result.structured_content.clone().expect("structured");
+        assert!(body.to_string().len() <= MAX_RESULT_BYTES);
+        assert!(body["blast_radius"].is_null());
+        let error = body["blast_radius_error"].as_str().unwrap();
+        assert!(!error.is_empty() && error.len() < huge.len());
+        assert!(
+            body["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().contains("was cut")),
+            "{}",
+            body["notes"]
+        );
+    }
+
+    #[test]
+    fn an_empty_radius_is_never_reported_as_cut() {
+        let huge_id = "i".repeat(2 * MAX_RESULT_BYTES);
+        let mut outcome = retracted(Some(vec![]), None);
+        outcome.id = huge_id;
+        let result = retract_result(outcome, vec![]);
+        let text = format!("{result:?}");
+        assert!(!text.contains("blast-radius ids were left out"));
+        assert!(!text.contains("blast_radius_truncated"));
+    }
+
+    #[test]
+    fn a_small_blast_radius_is_returned_whole_without_notes() {
+        let result = retract_result(retracted(Some(vec!["mem/bel/y".into()]), None), vec![]);
+        let body = result.structured_content.clone().expect("structured");
+        assert_eq!(body["blast_radius"], json!(["mem/bel/y"]));
+        assert!(body.get("notes").is_none() && body.get("blast_radius_truncated").is_none());
+    }
+
+    #[test]
+    fn noted_ok_result_flattens_and_skips_empty_notes() {
+        let plain = noted_ok_result(&json!({"id": "x"}), vec![]);
+        assert_eq!(plain.structured_content, Some(json!({"id": "x"})));
+        let noted = noted_ok_result(&json!({"id": "x"}), vec!["kept".into()]);
+        assert_eq!(
+            noted.structured_content,
+            Some(json!({"id": "x", "notes": ["kept"]}))
+        );
+    }
 
     fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
         (0..n).map(f).collect()

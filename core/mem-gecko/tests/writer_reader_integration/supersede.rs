@@ -559,3 +559,90 @@ async fn contest_and_contradicts() {
 
     fx.drop_db().await;
 }
+
+/// A supersede whose new belief is `llm`, inherited or explicit, must carry
+/// confidence below 1.0 (invariant 7), and writes nothing when it does not.
+#[tokio::test]
+async fn supersede_to_llm_refuses_confidence_one() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
+    let old = w
+        .assert_belief(
+            &ctx,
+            belief("guess", "agent-1", 0.5),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .unwrap();
+
+    for draft in [
+        belief("certain", "agent-1", 1.0),
+        belief_ent("certain", "agent-1", 1.0, Entrenchment::Llm),
+    ] {
+        let err = w
+            .supersede(
+                &ctx,
+                old.clone(),
+                draft,
+                "sure now",
+                SupersedeMode::Correction,
+            )
+            .await
+            .expect_err("an llm belief at confidence 1.0 is refused");
+        match err {
+            EpistemicError::InvalidInput(m) => assert!(m.contains("invariant 7"), "{m}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+    assert_eq!(supersessions_of(&fx, &old).await, 0);
+    fx.drop_db().await;
+}
+
+/// The invariant-7 guard holds for an actor whose first write is the supersede: a
+/// shared user-stated belief is not replaced by its llm-tier draft.
+#[tokio::test]
+async fn the_supersede_guard_holds_for_a_fresh_actor() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let held = w
+        .assert_belief(
+            &ctx_at("agent-1", at),
+            super::support::belief_vis(
+                "a human said so",
+                "agent-1",
+                0.9,
+                gecko_extension_api::Visibility::Shared,
+            ),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+
+    let err = w
+        .supersede(
+            &ctx_at("agent-fresh", at),
+            held.clone(),
+            belief_ent("an agent disagrees", "agent-fresh", 0.5, Entrenchment::Llm),
+            "disagree",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("a weaker tier cannot replace a user-stated belief");
+    assert!(
+        matches!(err, EpistemicError::EntrenchmentViolation(_)),
+        "{err:?}"
+    );
+    assert_eq!(supersessions_of(&fx, &held).await, 0);
+    let agents = fx
+        .raw_fetch(r#"match $a isa agent, has agent-id "agent-fresh"; fetch { "a": $a.agent-id };"#)
+        .await;
+    assert!(
+        agents.is_empty(),
+        "a refused supersede writes nothing: {agents:?}"
+    );
+    fx.drop_db().await;
+}

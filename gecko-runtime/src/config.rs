@@ -398,6 +398,7 @@ mode = "orchestrated"
 # The `gecko-mcp` server's tool policy. Absent, only `status`, `run` and `recall` are listed.
 # [mcp]
 # allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
+# allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on; not run, sync or recall
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one
 # max_concurrent_runs = 4    # runs beyond this wait for a permit
 "#

@@ -27,11 +27,17 @@ pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
-pub use gecko_extension_api::{ProvenanceSource, shown};
+pub use gecko_extension_api::{
+    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, shown,
+};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
+};
+pub use ops::memory::{
+    ContestOpts, ContestOutcome, DeriveOpts, DeriveOutcome, RememberOpts, RememberOutcome,
+    RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeOpts, SupersedeOutcome,
 };
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
@@ -39,6 +45,7 @@ pub use ops::query::{
 };
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
+pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
@@ -132,6 +139,14 @@ impl RuntimeInner {
             gecko_extension_api::EpistemicError::InvalidInput(message) => {
                 RuntimeError::InvalidInput {
                     field: "input".to_string(),
+                    message: match context {
+                        Some(context) => format!("{context}: {message}"),
+                        None => message,
+                    },
+                }
+            }
+            gecko_extension_api::EpistemicError::EntrenchmentViolation(message) => {
+                RuntimeError::EntrenchmentViolation {
                     message: match context {
                         Some(context) => format!("{context}: {message}"),
                         None => message,
@@ -332,6 +347,16 @@ impl GeckoRuntime {
         self.inner.resources.evict_index(database)
     }
 
+    /// How many reconciliations `database`'s open index handle has run, or `None`
+    /// when no handle is open. For tests that observe when the index reconciles.
+    #[doc(hidden)]
+    pub fn index_reconciles(&self, database: &str) -> Option<u64> {
+        self.inner
+            .resources
+            .cached_index(database)
+            .map(|open| open.reconcile_count())
+    }
+
     /// A handle onto the database `name`, reporting to this runtime's observer and
     /// acting as the configured `[identity] actor`.
     pub fn database(&self, name: impl Into<String>) -> Database {
@@ -528,6 +553,78 @@ pub(crate) mod tests {
             })
             .await,
         );
+        let session = db.mem_session();
+        let manual = || crate::ProvenanceSource::Manual;
+        assert_no_extension_error(
+            "remember",
+            session
+                .remember(crate::RememberOpts {
+                    text: "t".into(),
+                    event_time: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "derive",
+            session
+                .derive(crate::DeriveOpts {
+                    text: "t".into(),
+                    evidence: vec![],
+                    method: crate::DerivationMethod::LlmSynthesis,
+                    confidence: None,
+                    valid_from: None,
+                    valid_to: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "supersede",
+            session
+                .supersede(crate::SupersedeOpts {
+                    old: "o".into(),
+                    text: "t".into(),
+                    reason: None,
+                    confidence: None,
+                    valid_from: None,
+                    valid_to: None,
+                    mode: crate::SupersedeMode::WorldChange,
+                    entrenchment: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "contest",
+            session
+                .contest(crate::ContestOpts {
+                    claims: vec!["a".into(), "b".into()],
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "retract",
+            session
+                .retract(crate::RetractOpts {
+                    id: "a".into(),
+                    reason: None,
+                    max_entrenchment: None,
+                    source: manual(),
+                })
+                .await,
+        );
+        assert_no_extension_error(
+            "rests_on",
+            session
+                .rests_on(crate::RestsOnOpts {
+                    resting: "a".into(),
+                    assumptions: vec!["b".into()],
+                    source: manual(),
+                })
+                .await,
+        );
         assert_no_extension_error(
             "model_fetch",
             rt.model_fetch(Some("BAAI/bge@<revision>"), None).await,
@@ -686,6 +783,22 @@ pub(crate) mod tests {
             matches!(&err, RuntimeError::InvalidInput { message, .. } if message == "recalling: bad"),
             "the operation's context is kept: {err:?}"
         );
+    }
+
+    /// An invariant-7 refusal from the epistemic layer keeps its own code.
+    #[test]
+    fn epistemic_entrenchment_maps_to_its_code() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::EntrenchmentViolation("too weak".into()),
+            Some("superseding"),
+        );
+        assert_eq!(
+            err.to_envelope().code,
+            ErrorCode::EntrenchmentViolation,
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "superseding: too weak");
     }
 
     /// A graph read the runtime makes for itself is never the caller's input: an

@@ -8,13 +8,14 @@ use chrono::{DateTime, Utc};
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::sandbox::mem_host::DEFAULT_RECALL_MAX_CHUNKS;
 use gecko_extension_api::{
-    ActorId, ContextBudget, EpistemicReader, GraphStore, ProvenanceSource, RecallQuery, RunContext,
+    ContextBudget, EpistemicReader, GraphStore, ProvenanceSource, RecallQuery,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::build_epistemic_writer;
+use crate::ops::session::MemSession;
 
 /// The most chunks one recall may ask for. Recall over-fetches four times this
 /// from the index and gates each candidate with its own graph read, so the bound
@@ -95,6 +96,16 @@ impl Database {
     /// [`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index); the lock
     /// file stays on disk, as every lock file does.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
+        self.mem_session().recall(opts).await
+    }
+}
+
+impl MemSession {
+    /// Recalls as [`Database::recall`] does, in this session's run: an index-seeded
+    /// recall records its retrieval in the session's scratch, so a later derive in
+    /// the session citing a recalled belief links to it.
+    pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
+        let db = self.database();
         let max_chunks = opts
             .max_chunks
             .map_or(DEFAULT_RECALL_MAX_CHUNKS, NonZeroUsize::get);
@@ -120,11 +131,11 @@ impl Database {
             }
         };
 
-        let mut db = self.inner.router(&self.name);
-        let handle = db
+        let mut router = db.inner.router(&db.name);
+        let handle = router
             .graph_handle()
             .await
-            .map_err(|e| self.inner.db_error(e, Some("recalling")))?;
+            .map_err(|e| db.inner.db_error(e, Some("recalling")))?;
         let store: Arc<dyn GraphStore> = Arc::new(RouterGraphStore::from_handle(handle));
         // A temporal recall never consults the index (invariant 8), so it never
         // builds the embedder or opens the index file.
@@ -135,9 +146,10 @@ impl Database {
         } else {
             let (writer, run_index) = build_epistemic_writer(
                 store,
-                &self.inner,
+                &db.inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
-                &self.name,
+                &db.name,
+                crate::ops::Reconcile::Before,
             )
             .await?;
             // A writer with an index handle ranks by similarity; without one, recall
@@ -151,7 +163,7 @@ impl Database {
             (reader, run_index, ranking)
         };
 
-        let ctx = RunContext::new(ActorId::new(self.actor.as_str()), opts.source, Utc::now());
+        let ctx = self.context(opts.source);
         let query = RecallQuery {
             text,
             as_of: opts.as_of,
@@ -160,10 +172,10 @@ impl Database {
         let chunks = reader
             .recall(&ctx, query, ContextBudget { max_chunks })
             .await
-            .map_err(|e| self.inner.epistemic_error(e, Some("recalling")))?;
+            .map_err(|e| db.inner.epistemic_error(e, Some("recalling")))?;
         Ok(RecallOutcome {
-            database: self.name.clone(),
-            actor: self.actor.as_str().to_string(),
+            database: db.name.clone(),
+            actor: db.actor.as_str().to_string(),
             run_id: ctx.run_id.to_string(),
             ranking,
             chunks: chunks
