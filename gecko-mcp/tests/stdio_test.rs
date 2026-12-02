@@ -309,9 +309,12 @@ async fn each_policy_lists_its_tools_over_stdio() {
     });
     assert_eq!(
         tool_names(&open).await,
-        set(&["status", "run", "query", "sync"])
+        set(&["recall", "status", "run", "query", "sync"])
     );
-    assert_eq!(tool_names(&Rig::new()).await, set(&["status", "run"]));
+    assert_eq!(
+        tool_names(&Rig::new()).await,
+        set(&["recall", "status", "run"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

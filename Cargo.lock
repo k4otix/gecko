@@ -1792,6 +1792,7 @@ dependencies = [
 name = "gecko-mcp"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "gecko-runtime",
  "gecko-semantic-index",

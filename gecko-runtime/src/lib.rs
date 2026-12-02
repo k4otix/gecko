@@ -27,6 +27,7 @@ pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
+pub use gecko_extension_api::{ProvenanceSource, shown};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
@@ -36,6 +37,7 @@ pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
     QueryStreamSummary, TypeCategory,
 };
+pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
@@ -113,9 +115,11 @@ impl RuntimeInner {
         self.with_mode(RuntimeError::from_db(err, &self.address, context))
     }
 
-    /// Classifies an epistemic error, `context` naming the failing operation: a
-    /// lost graph server is [`RuntimeError::TypeDbUnreachable`] with the run mode's
-    /// hint, and anything else is a storage error.
+    /// Classifies an epistemic error from an operation on the caller's input,
+    /// `context` naming the failing operation: a lost graph server is
+    /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint, a refused
+    /// input is [`RuntimeError::InvalidInput`] on the field `input` (the epistemic
+    /// layer names no field), and anything else is a storage error.
     pub(crate) fn epistemic_error(
         &self,
         err: gecko_extension_api::EpistemicError,
@@ -125,10 +129,36 @@ impl RuntimeInner {
             gecko_extension_api::EpistemicError::Unreachable(message) => {
                 self.db_error(DbError::Unreachable(message), context)
             }
+            gecko_extension_api::EpistemicError::InvalidInput(message) => {
+                RuntimeError::InvalidInput {
+                    field: "input".to_string(),
+                    message: match context {
+                        Some(context) => format!("{context}: {message}"),
+                        None => message,
+                    },
+                }
+            }
             other => match context {
                 Some(context) => RuntimeError::storage(context, other),
                 None => crate::ops::storage_error(other),
             },
+        }
+    }
+
+    /// Classifies an epistemic error from a graph read the runtime makes for itself,
+    /// such as the index watermark or a reconciliation, `context` naming it: a lost
+    /// graph server is [`RuntimeError::TypeDbUnreachable`], and anything else,
+    /// a refused query included, is a storage error, never the caller's input.
+    pub(crate) fn graph_error(
+        &self,
+        err: gecko_extension_api::EpistemicError,
+        context: &str,
+    ) -> RuntimeError {
+        match err {
+            gecko_extension_api::EpistemicError::Unreachable(message) => {
+                self.db_error(DbError::Unreachable(message), Some(context))
+            }
+            other => RuntimeError::storage(context, other),
         }
     }
 
@@ -488,6 +518,17 @@ pub(crate) mod tests {
                 .await,
         );
         assert_no_extension_error(
+            "recall",
+            db.recall(crate::RecallOpts {
+                text: None,
+                as_of: Some(chrono::Utc::now()),
+                known_at: None,
+                max_chunks: None,
+                source: crate::ProvenanceSource::Manual,
+            })
+            .await,
+        );
+        assert_no_extension_error(
             "model_fetch",
             rt.model_fetch(Some("BAAI/bge@<revision>"), None).await,
         );
@@ -621,6 +662,51 @@ pub(crate) mod tests {
             "{message}"
         );
         assert!(rt.inner.lost_server(&store, "playbooks/x", "r1").is_none());
+    }
+
+    /// An `InvalidInput` from the epistemic layer is a refused input, not a storage
+    /// fault.
+    #[test]
+    fn an_epistemic_invalid_input_is_invalid_input() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::InvalidInput("bad".into()),
+            None,
+        );
+        assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, message } if field == "input" && message == "bad"),
+            "{err:?}"
+        );
+        let err = rt.inner.epistemic_error(
+            gecko_extension_api::EpistemicError::InvalidInput("bad".into()),
+            Some("recalling"),
+        );
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { message, .. } if message == "recalling: bad"),
+            "the operation's context is kept: {err:?}"
+        );
+    }
+
+    /// A graph read the runtime makes for itself is never the caller's input: an
+    /// `InvalidInput` from it is a storage error with its context.
+    #[test]
+    fn an_internal_read_refusal_is_a_storage_error() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let err = rt.inner.graph_error(
+            gecko_extension_api::EpistemicError::InvalidInput("not a fetch".into()),
+            "reading the index watermark",
+        );
+        assert_eq!(err.to_envelope().code, ErrorCode::StorageError, "{err:?}");
+        assert!(
+            err.to_string().contains("reading the index watermark"),
+            "{err}"
+        );
+        let lost = rt.inner.graph_error(
+            gecko_extension_api::EpistemicError::Unreachable("gone".into()),
+            "reading the index watermark",
+        );
+        assert_eq!(lost.to_envelope().code, ErrorCode::TypedbUnreachable);
     }
 
     /// A store over this runtime that recorded a lost server.

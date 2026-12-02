@@ -4,7 +4,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gecko_runtime::{DEFAULT_QUERY_LIMIT, Database, QueryOpts, RuntimeError, StatusOutcome};
+use gecko_runtime::{
+    DEFAULT_QUERY_LIMIT, Database, MAX_RECALL_CHUNKS, ProvenanceSource, QueryOpts, RecallOpts,
+    RuntimeError, StatusOutcome,
+};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -18,7 +21,8 @@ use tokio::sync::Semaphore;
 
 use crate::config::ToolPolicy;
 use crate::result::{
-    CollectingObserver, NoteKind, err_result, ok_result, query_result, run_result, sync_result,
+    CollectingObserver, NoteKind, err_result, ok_result, query_result, recall_result, run_result,
+    sync_result,
 };
 
 /// The most rows or documents one `query` call may ask for.
@@ -63,6 +67,47 @@ pub(crate) struct SyncInput {
     /// The absolute path to a bundle directory inside one of the server's configured
     /// sync roots.
     pub(crate) bundle_path: String,
+}
+
+/// The arguments of `recall`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallInput {
+    /// What to recall. Required unless as_of or known_at is given; it ranks the
+    /// result only when the semantic index is enabled, never a temporal recall.
+    #[serde(default)]
+    pub(crate) text: Option<String>,
+    /// RFC 3339 world time: recall what held then.
+    #[serde(default)]
+    pub(crate) as_of: Option<String>,
+    /// RFC 3339 recorded time: recall what the system believed then.
+    #[serde(default)]
+    pub(crate) known_at: Option<String>,
+    /// The most chunks to return; 8 by default, at most 100.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = MAX_RECALL_CHUNKS))]
+    pub(crate) max_chunks: Option<NonZeroUsize>,
+}
+
+/// Parses the RFC 3339 time `field`, refusing a malformed one by name without
+/// echoing a long value back.
+fn rfc3339(
+    field: &str,
+    value: Option<String>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, RuntimeError> {
+    value
+        .map(|raw| {
+            chrono::DateTime::parse_from_rfc3339(&raw)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .map_err(|e| RuntimeError::InvalidInput {
+                    field: field.to_string(),
+                    message: format!(
+                        "{field} must be an RFC 3339 time, got {}: {e}",
+                        gecko_runtime::shown(&Value::String(raw.clone()))
+                    ),
+                })
+        })
+        .transpose()
 }
 
 /// The `status` result: the database and its bundles by name, without the host
@@ -156,8 +201,9 @@ pub struct GeckoMcp {
 }
 
 impl GeckoMcp {
-    /// A server over `db` offering the tools `policy` enables: `status` and `run`
-    /// always, `query` when `allow_query`, `sync` when `sync_roots` is non-empty.
+    /// A server over `db` offering the tools `policy` enables: `status`, `run` and
+    /// `recall` always, `query` when `allow_query`, `sync` when `sync_roots` is
+    /// non-empty.
     pub fn new(db: Database, policy: ToolPolicy) -> GeckoMcp {
         let mut tool_router = Self::tool_router();
         if !policy.allow_query() {
@@ -184,7 +230,9 @@ impl GeckoMcp {
         let mut text = format!(
             "GECKO knowledge graph on the TypeDB database `{}`. `status` lists its synced \
              bundles; `run` executes a playbook concept by its id (e.g. `playbooks/hello_js`) \
-             in the WebAssembly sandbox.",
+             in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
+             text only when the semantic index is enabled (its `ranking` says how), or as of \
+             a past time.",
             self.db.name()
         );
         if self.policy.allow_query() {
@@ -262,6 +310,45 @@ impl GeckoMcp {
                 Err(e) => err_result(&e, obs.notes()),
             },
         )
+    }
+
+    /// Recalls beliefs. With the semantic index enabled, the beliefs most similar
+    /// to `text`; without it, the most recent and salient, whatever `text` says.
+    /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
+    /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
+    /// A similarity recall with at least one result is recorded in the graph when
+    /// retrieval recording is on.
+    #[tool(
+        input_schema = schema_for_type::<RecallInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn recall(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<RecallInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let times = rfc3339("as_of", input.as_of)
+            .and_then(|as_of| Ok((as_of, rfc3339("known_at", input.known_at)?)));
+        let (as_of, known_at) = match times {
+            Ok(times) => times,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = RecallOpts {
+            text: input.text,
+            as_of,
+            known_at,
+            max_chunks: input.max_chunks,
+            source: ProvenanceSource::Tool {
+                name: "recall".to_string(),
+            },
+        };
+        Ok(match self.db.recall(opts).await {
+            Ok(outcome) => recall_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Runs a TypeQL read query. It reads every actor's beliefs, bypassing

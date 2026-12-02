@@ -99,15 +99,18 @@ fn assert_invalid_arguments(result: &CallToolResult) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_policy_lists_status_and_run() {
+async fn the_default_policy_lists_recall_run_and_status() {
     let client = serve(policy()).await;
-    assert_eq!(names(&client).await, set(&["status", "run"]));
+    assert_eq!(names(&client).await, set(&["recall", "status", "run"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn allow_query_lists_query() {
     let client = serve(query_policy()).await;
-    assert_eq!(names(&client).await, set(&["status", "run", "query"]));
+    assert_eq!(
+        names(&client).await,
+        set(&["recall", "status", "run", "query"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -119,7 +122,10 @@ async fn sync_roots_list_sync() {
         4,
     ))
     .await;
-    assert_eq!(names(&client).await, set(&["status", "run", "sync"]));
+    assert_eq!(
+        names(&client).await,
+        set(&["recall", "status", "run", "sync"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -282,6 +288,124 @@ async fn a_limit_over_the_ceiling_is_a_tool_error() {
         error["message"].as_str().unwrap().contains("1000"),
         "{error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_refuses_a_forged_actor() {
+    let client = serve(policy()).await;
+    let result = call(&client, "recall", json!({"text": "x", "actor": "root"})).await;
+    let message = assert_invalid_arguments(&result);
+    assert!(message.contains("actor"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_refuses_zero_max_chunks() {
+    let client = serve(policy()).await;
+    let result = call(&client, "recall", json!({"text": "x", "max_chunks": 0})).await;
+    assert_invalid_arguments(&result);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_refuses_a_malformed_as_of() {
+    let client = serve(policy()).await;
+    let result = call(&client, "recall", json!({"as_of": "yesterday"})).await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "as_of", "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_huge_malformed_as_of_is_refused_without_echoing_it() {
+    let client = serve(policy()).await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    let result = call(&client, "recall", json!({ "as_of": huge })).await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "code");
+    assert_eq!(error["field"], "as_of");
+    let message = error["message"].as_str().expect("a message");
+    assert!(message.len() < 1024, "{} bytes", message.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recall_schema_carries_its_range() {
+    let client = serve(policy()).await;
+    let recall = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "recall")
+        .expect("recall is listed");
+    let schema = Value::Object((*recall.input_schema).clone());
+    let max_chunks = &schema["properties"]["max_chunks"];
+    assert_eq!(max_chunks["maximum"], json!(100), "{schema}");
+    assert_eq!(max_chunks["minimum"], json!(1), "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_annotations_say_it_may_write() {
+    let client = serve(policy()).await;
+    let recall = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "recall")
+        .expect("recall is listed");
+    let annotations = recall.annotations.expect("annotated");
+    assert_eq!(annotations.read_only_hint, Some(false));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    assert_eq!(annotations.idempotent_hint, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_does_not_wait_for_a_run_permit() {
+    let server = server(policy_with(false, Vec::new(), 1));
+    let _held = server
+        .run_permits()
+        .acquire_owned()
+        .await
+        .expect("the semaphore is open");
+    let client = connect(server).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(&client, "recall", json!({"text": ""})),
+    )
+    .await
+    .expect("recall takes no run permit");
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "text", "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_says_text_ranks_only_with_the_semantic_index() {
+    let client = serve(policy()).await;
+    let recall = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "recall")
+        .expect("recall is listed");
+    let description = recall.description.as_deref().expect("described");
+    assert!(description.contains("semantic index"), "{description}");
+    assert!(description.contains("ranking"), "{description}");
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("semantic index"), "{instructions}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recall_refuses_max_chunks_over_the_ceiling() {
+    let client = serve(policy()).await;
+    let result = call(&client, "recall", json!({"text": "x", "max_chunks": 101})).await;
+    let error = envelope(&result);
+    assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+    assert_eq!(error["field"], "max_chunks", "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instructions_mention_recall() {
+    let client = serve(policy()).await;
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("`recall`"), "{instructions}");
 }
 
 fn path_arg(path: &Path) -> Value {

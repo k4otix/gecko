@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use gecko_runtime::{
-    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RunOutcome,
-    RuntimeError, RuntimeEvent, SyncOkfOutcome,
+    ErrorEnvelope, ExecutionFailure, ExecutionOutcome, Observer, QueryOutcome, RecallOutcome,
+    RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
@@ -364,6 +364,27 @@ pub(crate) fn query_result(outcome: &QueryOutcome) -> CallToolResult {
     structured(json)
 }
 
+/// The tool result of a recall. A result whose JSON text exceeds
+/// [`MAX_RESULT_BYTES`] is refused as `INVALID_INPUT` on `max_chunks`, never cut.
+pub(crate) fn recall_result(outcome: &RecallOutcome) -> CallToolResult {
+    let json = match serialize(outcome, "serializing the recall result") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() > MAX_RESULT_BYTES {
+        let over = RuntimeError::InvalidInput {
+            field: "max_chunks".to_string(),
+            message: format!(
+                "the recall result is {} bytes, over the {MAX_RESULT_BYTES}-byte result \
+                 limit; lower max_chunks",
+                json.len()
+            ),
+        };
+        return err_result(&over, vec![]);
+    }
+    structured(json)
+}
+
 /// The bytes `c` takes inside a JSON string as `serde_json` writes it.
 fn escaped_char_len(c: char) -> usize {
     match c {
@@ -679,6 +700,44 @@ mod tests {
         let body = text(&result);
         assert_eq!(result.structured_content.as_ref(), Some(&body));
         assert_eq!(body["documents"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn an_oversized_recall_is_invalid_input_on_max_chunks() {
+        let chunk = gecko_runtime::RecallChunk {
+            id: "mem/bel/x".into(),
+            text: "x".repeat(20_000),
+            score: 0.5,
+        };
+        let outcome = gecko_runtime::RecallOutcome {
+            database: "d".into(),
+            actor: "a".into(),
+            run_id: "r".into(),
+            ranking: gecko_runtime::RecallRanking::Similarity,
+            chunks: vec![chunk; 100],
+        };
+        let size = serde_json::to_string(&outcome).unwrap().len();
+        assert!(size > MAX_RESULT_BYTES);
+        let result = recall_result(&outcome);
+        let error = &text(&result)["error"];
+        assert_eq!(error["code"], "INVALID_INPUT", "{error}");
+        assert_eq!(error["field"], "max_chunks", "{error}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains(&size.to_string()), "{message}");
+    }
+
+    #[test]
+    fn a_recall_within_the_budget_is_structured() {
+        let outcome = gecko_runtime::RecallOutcome {
+            database: "d".into(),
+            actor: "a".into(),
+            run_id: "r".into(),
+            ranking: gecko_runtime::RecallRanking::Time,
+            chunks: Vec::new(),
+        };
+        let result = recall_result(&outcome);
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(text(&result)["ranking"], json!("time"));
     }
 
     #[test]

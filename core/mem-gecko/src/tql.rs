@@ -894,6 +894,22 @@ pub(crate) fn enumerate_episodes_read() -> &'static str {
      fetch { \"id\": $eid, \"text\": $ttl, \"owner\": $aid, \"vf\": $et };"
 }
 
+/// The belief tier's watermark in one read: the counts of `belief-validity` rows,
+/// of closed rows, and of episodes other than retrieval-events, and the latest
+/// `recorded-from`, `recorded-to` and episode `ingest-time` (`null` when none).
+/// It always returns exactly one document.
+pub(crate) fn index_watermark_read() -> &'static str {
+    "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
+     with fun wm-closed() -> integer: match $v isa belief-validity, has recorded-to $rt; return count($v);
+     with fun wm-episodes() -> integer: match $e isa episode; not { $e isa retrieval-event; }; return count($e);
+     with fun wm-last-from() -> datetime: match $v isa belief-validity, has recorded-from $rf; return max($rf);
+     with fun wm-last-to() -> datetime: match $v isa belief-validity, has recorded-to $rt; return max($rt);
+     with fun wm-last-ingest() -> datetime: match $e isa episode, has ingest-time $it; not { $e isa retrieval-event; }; return max($it);
+     match let $one = 1;
+     fetch { \"rows\": wm-rows(), \"closed\": wm-closed(), \"episodes\": wm-episodes(),
+             \"last_from\": wm-last-from(), \"last_to\": wm-last-to(), \"last_ingest\": wm-last-ingest() };"
+}
+
 // ── Retrieval-provenance write path ───────────────────────────────────────────
 
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval
@@ -1099,7 +1115,7 @@ pub(crate) fn retrieval_score_read(m: &MemId, now: DateTime) -> Read {
     )
 }
 
-/// `select-for-context($agent, $now)`: each belief id, score and `last-access`.
+/// `select-for-context($agent, $now)`: each belief id, title, score and `last-access`.
 pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("aid", agent.0.clone());
@@ -1108,7 +1124,7 @@ pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
         "match $ag isa agent, has agent-id $aa; $aa == $aid;
                let $b, $score in select-for-context($ag, $now);
                $b has concept-id $bid;
-         fetch { \"id\": $bid, \"score\": $score, \"la\": $b.last-access };",
+         fetch { \"id\": $bid, \"title\": $b.title, \"score\": $score, \"la\": $b.last-access };",
     )
 }
 

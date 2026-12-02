@@ -1535,8 +1535,8 @@ const CLOSED_KNOWN: &str = "2025-12-01T00:00:00";
 /// A system time by which 32 of each 100 current rows of [`seed_many`] were recorded.
 const EARLY_KNOWN: &str = "2026-02-01T00:00:00";
 
-/// The shipped `believed-at`, `believed-as-of` and `knowledge-diff` over the same
-/// 10,000 beliefs, each with one current row and, for two thirds of them, one or two
+/// The shipped `believed-at`, `believed-as-of`, `knowledge-diff` and the index
+/// watermark over the same 10,000 beliefs, each with one current row and, for two thirds of them, one or two
 /// rows closed in system time, under the shipped core and mem schemas. Each read
 /// returns its expected row count; the times, best of three, are logged in
 /// `docs/refactor/TYPEDB-NOTES.md`. Run in release:
@@ -1604,6 +1604,29 @@ async fn shipped_two_axis_reads_over_10k_beliefs() {
         eprintln!("{name}: {took:?}, {rows} rows");
         assert_eq!(rows, *expected, "{name}");
     }
+    // The index watermark a long-lived runtime reads before every use of its index.
+    let store = std::sync::Arc::new(gecko_engine::db::RouterGraphStore::new(
+        std::sync::Arc::new(tokio::sync::Mutex::new(db.router())),
+    ));
+    let writer = mem_gecko::MemWriter::without_index(store);
+    let mut best = None;
+    let mut watermark = None;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        watermark = Some(writer.index_watermark().await.expect("watermark reads"));
+        let took = started.elapsed();
+        best = Some(best.map_or(took, |b: std::time::Duration| b.min(took)));
+    }
+    let watermark = watermark.expect("three reads");
+    eprintln!(
+        "index watermark: {:?}, {watermark:?}",
+        best.expect("three reads")
+    );
+    let closed_rows =
+        (0..BELIEFS).filter(|i| i % 3 >= 1).count() + (0..BELIEFS).filter(|i| i % 3 == 2).count();
+    assert_eq!(watermark.validity_rows as usize, BELIEFS + closed_rows);
+    assert_eq!(watermark.closed_validity_rows as usize, closed_rows);
+
     // Each knowledge-diff above has only one change kind, so its filter drops nothing.
     let (_, all) = best_of_three(
         &db,

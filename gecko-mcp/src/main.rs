@@ -67,7 +67,7 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
 
 /// The names of the tools `policy` exposes.
 fn tool_names(policy: &ToolPolicy) -> Vec<&'static str> {
-    let mut names = vec!["status", "run"];
+    let mut names = vec!["status", "run", "recall"];
     if policy.allow_query() {
         names.push("query");
     }
@@ -148,4 +148,16 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Eviction may wait on an index save under way, so it runs off the async workers.
     tokio::task::spawn_blocking(move || rt.evict_index(&db_name)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_startup_tool_list_names_every_listed_tool() {
+        let policy =
+            ToolPolicy::new(false, Vec::new(), std::num::NonZeroUsize::new(1).unwrap()).unwrap();
+        assert_eq!(tool_names(&policy), vec!["status", "run", "recall"]);
+    }
 }

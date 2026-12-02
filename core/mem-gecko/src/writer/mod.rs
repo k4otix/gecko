@@ -30,7 +30,7 @@ mod tests;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-pub use index::{IndexChanged, IndexDrift, IndexReconciliation};
+pub use index::{IndexChanged, IndexDrift, IndexReconciliation, IndexWatermark};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,

@@ -142,7 +142,7 @@ Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One 
 
 `--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. The actor comes from `gecko.toml` only.
 
-`status` and `run` are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
+`status`, `run` and `recall` are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
 
 ```toml
 [mcp]
@@ -151,11 +151,11 @@ sync_roots = []              # absolute folders; non-empty lists `sync` for bund
 max_concurrent_runs = 4      # runs beyond this wait for a permit
 ```
 
-`query` runs in a read transaction with a `limit` of at most 1000. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
+`recall` returns the beliefs visible to the configured actor: by `text` (through the semantic index when it is enabled, otherwise the most recent and salient), or, with an RFC 3339 `as_of` (world time) and/or `known_at` (recorded time), what was believed then, which `text` does not rank. `max_chunks` is 8 by default and at most 100. The result's `ranking` says how its beliefs were chosen: `similarity` to `text` (the semantic index), `salience` (no index; `text` is not read) or `time` (a temporal recall). It sees beliefs other processes wrote. With retrieval recording on, a `similarity` recall that returns at least one belief is recorded as a `retrieval-event` stamped with source `tool`; other recalls record nothing. `query` runs in a read transaction with a `limit` of at most 1000. `sync` takes an absolute `bundle_path` naming an existing bundle directory inside a `sync_roots` folder; the server's instructions list those folders, and every refusal carries the same message.
 
 Every configured path that decides a path the server uses must be absolute: the winning source of the cache root (`GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME` or `HOME`), `[semantic_index] dir`, `model_path` for the `candle` embedder, and `sync_roots`. `~` is not expanded.
 
-Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. Every result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a failed run still over it keeps the head of its failure message with a note; a query answer over it is `INVALID_INPUT` on `tql`; a sync keeps the leading warnings that fit and says how many it left out; an error leaves out oversized `error.details` and the notes that do not fit, each with a note saying so. A result still over the cap is an `INTERNAL` error naming its size.
+Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad arguments are `INVALID_INPUT` on `arguments`. A failed playbook returns its full run result with `isError: true`, and the logs in a result are the last 200 lines, within 32 KiB. Every result's JSON text is at most 1 MiB: a run over it comes back with `execution.output` set to `null` and a note naming its size (a successful run's writes are committed), and a failed run still over it keeps the head of its failure message with a note; a query answer over it is `INVALID_INPUT` on `tql`, and a recall over it `INVALID_INPUT` on `max_chunks`; a sync keeps the leading warnings that fit and says how many it left out; an error leaves out oversized `error.details` and the notes that do not fit, each with a note saying so. A result still over the cap is an `INTERNAL` error naming its size.
 
 **Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, `belief-validity` and the supersede and retract rules, the belief-edge registry and the semantic index, and can leave rows that a later `schema-init` upgrade refuses. Even its reads bypass `visible-to` and mint no `retrieval-event`.
 

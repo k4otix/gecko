@@ -25,3 +25,4 @@ mod recall;
 mod rests_on;
 mod retract;
 mod supersede;
+mod watermark;
