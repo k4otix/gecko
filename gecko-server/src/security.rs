@@ -32,7 +32,10 @@ impl HostAllow {
         let Some((name, port)) = host.rsplit_once(':') else {
             return false;
         };
-        let port_ok = port == self.port.to_string();
+        // Digits only, and no leading zero, so `07429` is refused.
+        let port_ok = port.bytes().all(|b| b.is_ascii_digit())
+            && (port == "0" || !port.starts_with('0'))
+            && port.parse::<u16>() == Ok(self.port);
         let name_ok = ["127.0.0.1", "localhost", "[::1]"]
             .iter()
             .any(|allowed| name.eq_ignore_ascii_case(allowed));
@@ -413,6 +416,9 @@ mod tests {
         assert!(!allow.allows("localhost.:8000"));
         assert!(!allow.allows(" localhost:8000"));
         assert!(!allow.allows("[0:0:0:0:0:0:0:1]:8000"));
+        assert!(!allow.allows("localhost:08000"));
+        assert!(!allow.allows("localhost:+8000"));
+        assert!(!allow.allows("localhost:"));
     }
 
     #[tokio::test]

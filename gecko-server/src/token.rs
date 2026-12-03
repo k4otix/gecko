@@ -81,7 +81,7 @@ pub fn resolve_token(
              GECKO_SERVER_TOKEN or [server] token_file",
         ));
     };
-    absolute_required(CACHE_FIELD, root)?;
+    check_cache_root(root)?;
     std::fs::create_dir_all(root).map_err(|e| {
         RuntimeError::config(
             Some(CACHE_FIELD),
@@ -102,6 +102,22 @@ pub fn resolve_token(
         None => create_token_file(&dir, &file)?,
     };
     Ok((token, TokenSource::Cached(file)))
+}
+
+/// Refuses a cache root that is not absolute or that holds a `..` component,
+/// before anything is created under it.
+pub fn check_cache_root(root: &Path) -> Result<(), RuntimeError> {
+    absolute_required(CACHE_FIELD, root)?;
+    if root.components().any(|c| c == Component::ParentDir) {
+        return Err(RuntimeError::config_message(
+            Some(CACHE_FIELD),
+            format!(
+                "the cache directory `{}` is refused: the path contains `..`",
+                root.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 const ENV_FIELD: &str = "GECKO_SERVER_TOKEN";
@@ -547,6 +563,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(config_field(e).as_deref(), Some("cache_dir"));
+    }
+
+    #[test]
+    fn a_cache_root_with_a_parent_component_is_refused_before_creating_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("a/../b");
+        let e = resolve_token(None, &ServerConfig::default(), Some(&root), 7429).unwrap_err();
+        assert!(e.to_string().contains("`..`"), "{e}");
+        assert_eq!(config_field(e).as_deref(), Some("cache_dir"));
+        assert!(!tmp.path().join("a").exists());
+        assert!(!tmp.path().join("b").exists());
     }
 
     #[cfg(unix)]

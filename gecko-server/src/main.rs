@@ -15,7 +15,7 @@ use gecko_runtime::policy::{absolute_required, validate_absolute_paths};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::state::AppState;
-use gecko_server::token::{BearerToken, TokenSource, resolve_token};
+use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
 use tracing_subscriber::EnvFilter;
 
 /// The environment variable that carries the bearer token.
@@ -145,7 +145,7 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
         let checked =
             validate_absolute_paths(&gecko, &PathEnv::from_process()).and_then(
                 |()| match cache_root(&gecko) {
-                    Ok(root) => absolute_required("cache_dir", &root).map(|()| Some(root)),
+                    Ok(root) => check_cache_root(&root).map(|()| Some(root)),
                     Err(_) => Ok(None),
                 },
             );

@@ -34,8 +34,21 @@ const READ_ERRORS: [&str; 7] = [
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
+/// Errors a blindness read can answer with: a cyber read's, plus `NOT_FOUND` while
+/// the database holds no sensor file or no ATT&CK detection strategies.
+const JUDGED_READ_ERRORS: [&str; 8] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFIG_ERROR",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 10] = [
+const WRITE_ERRORS: [&str; 11] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
@@ -43,6 +56,7 @@ const WRITE_ERRORS: [&str; 10] = [
     "CONFIG_ERROR",
     "CONFLICT",
     "NOT_FOUND",
+    "SCHEMA_ERROR",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
@@ -111,7 +125,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "cyberBlinded",
             summary: "The detection claims that are blind or unassessed on a declared platform",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &JUDGED_READ_ERRORS,
         },
         blinded,
     )
@@ -121,7 +135,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "cyberRecommendSources",
             summary: "The log sources to add, in order, to unblind the most claims",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &JUDGED_READ_ERRORS,
         },
         recommend_sources,
     )

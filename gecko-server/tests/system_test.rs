@@ -1,6 +1,5 @@
 //! The system and database routes of the real `app()` against live TypeDB
-//! (`localhost:1729`). Every database is a throwaway; the `gecko` database is only
-//! ever sent a DELETE the engine refuses.
+//! (`localhost:1729`). Every database is a throwaway; none is named `gecko`.
 
 mod common;
 

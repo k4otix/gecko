@@ -3055,7 +3055,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "413": {
             "content": {
@@ -3206,7 +3206,7 @@
                 }
               }
             },
-            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3448,7 +3448,7 @@
                 }
               }
             },
-            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3670,7 +3670,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "413": {
             "content": {

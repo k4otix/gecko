@@ -94,8 +94,9 @@ fn has_uppercase_scheme_or_host(origin: &str) -> bool {
 }
 
 /// Whether `text` is `scheme://host[:port]`: a scheme of ASCII letters, digits, `+`,
-/// `-` or `.` starting with a letter; a host with no whitespace, control character,
-/// `/`, `?`, `#` or `@` (an IPv6 host in brackets); and an optional decimal port.
+/// `-` or `.` starting with a letter; a host of visible ASCII other than `/`, `?`,
+/// `#`, `@`, `[` and `]` (an IPv6 host in brackets), since a browser sends an
+/// internationalized host as punycode; and an optional decimal port.
 fn is_origin(text: &str) -> bool {
     let Some((scheme, rest)) = text.split_once("://") else {
         return false;
@@ -132,9 +133,9 @@ fn is_origin(text: &str) -> bool {
         }
     };
     let host_ok = !host.is_empty()
-        && !host
+        && host
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'));
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '/' | '?' | '#' | '@' | '[' | ']'));
     let port_ok = port.is_none_or(|p| {
         !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
     });
@@ -240,6 +241,9 @@ mod tests {
             "http://local host",
             "http://[::1",
             "http://[::1]x",
+            "http://café:5173",
+            "http://host]",
+            "http://ho[st",
             "*",
         ] {
             let e = ServerConfig::parse(&format!("[server]\nallowed_origins = [\"{bad}\"]\n"), p())
