@@ -145,7 +145,11 @@ impl Schemas {
     fn into_components(mut self) -> BTreeMap<String, Value> {
         let mut components: BTreeMap<String, Value> =
             self.ser.take_definitions(true).into_iter().collect();
-        for (name, schema) in self.de.take_definitions(true) {
+        let requests: BTreeMap<String, Value> =
+            self.de.take_definitions(true).into_iter().collect();
+        refuse_renamed(&components);
+        refuse_renamed(&requests);
+        for (name, schema) in requests {
             match components.get(&name) {
                 Some(existing) if *existing != schema => panic!(
                     "schema `{name}` differs between requests and responses: \
@@ -157,7 +161,23 @@ impl Schemas {
                 }
             }
         }
+        refuse_renamed(&components);
         components
+    }
+}
+
+/// Panics when a generator renamed a type to dodge a name collision (`Name2` beside
+/// `Name`), because which type keeps the plain name would depend on registration
+/// order, and a client generated from the document would silently change meaning.
+fn refuse_renamed(definitions: &BTreeMap<String, Value>) {
+    for name in definitions.keys() {
+        let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        if base.len() < name.len() && !base.is_empty() && definitions.contains_key(base) {
+            panic!(
+                "schemas `{base}` and `{name}` are two types named `{base}`; \
+                 give one of them a distinct schema name"
+            );
+        }
     }
 }
 

@@ -491,6 +491,38 @@ mod tests {
         }
     }
 
+    mod other_response_side {
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        pub struct Same {
+            pub z: bool,
+        }
+    }
+
+    async fn other_same_out() -> ApiResult<other_response_side::Same> {
+        Ok(ApiJson(other_response_side::Same { z: true }))
+    }
+
+    #[test]
+    #[should_panic(expected = "schemas `Same` and `Same2`")]
+    fn same_named_types_on_one_side_panic() {
+        const A: Op = Op {
+            id: "same_a",
+            summary: "A",
+            tag: "t",
+            errors: &[],
+        };
+        const B: Op = Op {
+            id: "same_b",
+            summary: "B",
+            tag: "t",
+            errors: &[],
+        };
+        ApiRouter::new()
+            .get("/a", A, same_out)
+            .get("/b", B, other_same_out)
+            .finish();
+    }
+
     mod request_side {
         #[derive(serde::Deserialize, schemars::JsonSchema)]
         #[allow(dead_code)]
