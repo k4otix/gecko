@@ -12,14 +12,15 @@ use crate::locks::HoldGuard;
 use crate::openapi::ApiRouter;
 
 pub mod memory_read;
+pub mod memory_write;
 pub mod playbooks;
 pub mod query;
 pub mod system;
 
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
-    memory_read::routes(query::routes(playbooks::routes(system::routes(
-        ApiRouter::new(),
+    memory_write::routes(memory_read::routes(query::routes(playbooks::routes(
+        system::routes(ApiRouter::new()),
     ))))
 }
 

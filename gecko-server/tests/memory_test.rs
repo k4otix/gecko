@@ -1,12 +1,17 @@
-//! The belief read and recall routes against live TypeDB (`localhost:1729`), with
-//! beliefs derived through the runtime into a throwaway database.
+//! The memory read, recall and write routes against live TypeDB (`localhost:1729`),
+//! each test in its own throwaway database.
 
 mod common;
+
+use std::collections::HashSet;
 
 use axum::http::Method;
 use chrono::{SecondsFormat, Utc};
 use common::{created, indexed_runtime, runtime, send, state, state_with};
-use gecko_runtime::{ActorName, Database, DerivationMethod, DeriveOpts, ProvenanceSource};
+use gecko_runtime::config::IdentityConfig;
+use gecko_runtime::{
+    ActorName, Database, DerivationMethod, DeriveOpts, GeckoConfig, GeckoRuntime, ProvenanceSource,
+};
 use gecko_server::config::ServerConfig;
 use gecko_server::locks::{HoldKind, Holder};
 use gecko_server::state::AppState;
@@ -259,4 +264,383 @@ async fn recall_is_refused_during_an_exclusive_hold() {
 
     let (status, body) = recall(state, &name, "", json!({"as_of": now()})).await;
     assert_eq!(status, 200, "a temporal recall takes no hold: {body}");
+}
+
+async fn post(state: AppState, name: &str, tail: &str, body: Value) -> (u16, Value) {
+    send(
+        state,
+        Method::POST,
+        &format!("/api/v0/db/{name}/{tail}"),
+        Some(body),
+    )
+    .await
+}
+
+/// A runtime whose `[identity] actor` is `actor`.
+fn runtime_as(actor: &str) -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        identity: IdentityConfig {
+            actor: ActorName::try_from(actor.to_string()).unwrap(),
+        },
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(cfg, common::conn())
+}
+
+/// Posts `body` to `tail`, expecting `200`, and returns the outcome.
+async fn write(state: &AppState, name: &str, tail: &str, body: Value) -> Value {
+    let (status, out) = post(state.clone(), name, tail, body).await;
+    assert_eq!(status, 200, "{tail}: {out}");
+    out
+}
+
+/// One of each write, in an order that lets each use the ids before it; returns
+/// every outcome.
+async fn every_write(state: &AppState, name: &str) -> Vec<Value> {
+    let episode = write(state, name, "memory/episodes", json!({"text": "saw smoke"})).await;
+    let ep = episode["id"].as_str().unwrap().to_string();
+    let belief = write(
+        state,
+        name,
+        "memory/beliefs",
+        json!({"text": "there is a fire", "evidence": [ep], "method": "human-assertion"}),
+    )
+    .await;
+    let b1 = belief["id"].as_str().unwrap().to_string();
+    let other = write(
+        state,
+        name,
+        "memory/beliefs",
+        json!({"text": "there is no fire", "evidence": [], "method": "human-assertion",
+               "confidence": 0.4}),
+    )
+    .await;
+    let b2 = other["id"].as_str().unwrap().to_string();
+    let anomaly = write(
+        state,
+        name,
+        "memory/anomalies",
+        json!({"claims": [b1.clone(), b2.clone()]}),
+    )
+    .await;
+    let rests = write(
+        state,
+        name,
+        "memory/rests-on",
+        json!({"resting": b2.clone(), "assumptions": [b1.clone()]}),
+    )
+    .await;
+    let superseded = write(
+        state,
+        name,
+        &format!("memory/supersede?id={b1}"),
+        json!({"text": "the fire is out", "mode": "world-change", "reason": "rain"}),
+    )
+    .await;
+    let retracted = write(
+        state,
+        name,
+        &format!("memory/retract?id={b2}"),
+        json!({"reason": "wrong"}),
+    )
+    .await;
+    vec![
+        episode, belief, other, anomaly, rests, superseded, retracted,
+    ]
+}
+
+/// Every write route, with a body it accepts in shape.
+fn write_routes() -> [(&'static str, Value); 6] {
+    [
+        ("memory/episodes", json!({"text": "x"})),
+        (
+            "memory/beliefs",
+            json!({"text": "x", "evidence": [], "method": "human-assertion"}),
+        ),
+        (
+            "memory/supersede?id=mem/bel/x",
+            json!({"text": "x", "mode": "correction"}),
+        ),
+        ("memory/retract?id=mem/bel/x", json!({})),
+        ("memory/anomalies", json!({"claims": ["a", "b"]})),
+        (
+            "memory/rests-on",
+            json!({"resting": "a", "assumptions": ["b"]}),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_are_stamped_with_the_configured_actor_and_manual_source() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state_with(runtime_as("carol"), ServerConfig::default());
+    let outcomes = every_write(&state, &name).await;
+    for out in &outcomes {
+        assert_eq!(out["actor"], "carol", "{out}");
+        assert_eq!(out["database"], name.as_str(), "{out}");
+    }
+    let (episode, belief) = (&outcomes[0], &outcomes[1]);
+    let id = belief["id"].as_str().unwrap();
+
+    let (status, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
+    assert_eq!(status, 200, "{card}");
+    assert_eq!(card["owners"], json!(["carol"]));
+
+    let (status, prov) = get_as(&state, &name, &format!("memory/provenance?id={id}")).await;
+    assert_eq!(status, 200, "{prov}");
+    let origins = prov["origins"].as_array().unwrap();
+    for (memory, out) in [(id, belief), (episode["id"].as_str().unwrap(), episode)] {
+        let origin = origins
+            .iter()
+            .find(|o| o["memory"] == memory)
+            .unwrap_or_else(|| panic!("no origin for {memory}: {prov}"));
+        assert_eq!(origin["kind"], "manual", "{origin}");
+        assert_eq!(origin["origin"]["type"], "doc-run", "{origin}");
+        assert_eq!(origin["origin"]["run_id"], out["run_id"], "{origin}");
+    }
+
+    let retracted = outcomes.last().unwrap();
+    let (status, card) = get_as(
+        &state,
+        &name,
+        &format!("memory/belief?id={}", retracted["id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200, "{card}");
+    assert_eq!(card["retraction"]["retractor"], "carol", "{card}");
+    assert_eq!(card["retraction"]["run_id"], retracted["run_id"], "{card}");
+}
+
+async fn get_as(state: &AppState, name: &str, tail: &str) -> (u16, Value) {
+    send(
+        state.clone(),
+        Method::GET,
+        &format!("/api/v0/db/{name}/{tail}"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_write_gets_its_own_run_id() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let outcomes = every_write(&state, &name).await;
+    let runs: HashSet<&str> = outcomes
+        .iter()
+        .map(|o| o["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(runs.len(), outcomes.len(), "{outcomes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_body_naming_an_actor_is_refused() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let (status, body) = post(
+        state.clone(),
+        &name,
+        "memory/episodes",
+        json!({"text": "x", "actor": "eve"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON");
+
+    for (tail, mut body) in write_routes() {
+        for (field, value) in [("actor", "eve"), ("source", "tool")] {
+            let mut smuggled = body.clone();
+            smuggled[field] = json!(value);
+            let (status, out) = post(state.clone(), &name, tail, smuggled).await;
+            assert_eq!(status, 400, "{tail} {field}: {out}");
+            assert_eq!(out["error"]["code"], "INVALID_JSON", "{tail} {field}");
+        }
+        body["run_id"] = json!("01FORGED");
+        let (status, out) = post(state.clone(), &name, tail, body).await;
+        assert_eq!(status, 400, "{tail} run_id: {out}");
+    }
+    let listed = runtime()
+        .database(name.clone())
+        .belief_list(Default::default())
+        .await
+        .unwrap();
+    assert!(listed.page.beliefs.is_empty(), "nothing is written");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_as_on_a_write_is_refused() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    for (tail, body) in write_routes() {
+        let sep = if tail.contains('?') { '&' } else { '?' };
+        let tail = format!("{tail}{sep}view_as=alice");
+        let (status, out) = post(state.clone(), &name, &tail, body).await;
+        assert_eq!(status, 400, "{tail}: {out}");
+        assert_eq!(out["error"]["code"], "INVALID_INPUT", "{tail}");
+        assert_eq!(out["error"]["field"], "view_as", "{tail}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supersede_and_retract_need_an_id() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    for (route, body) in [
+        ("supersede", json!({"text": "x", "mode": "correction"})),
+        ("retract", json!({})),
+    ] {
+        for query in ["", "?id=", "?id=%20"] {
+            let tail = format!("memory/{route}{query}");
+            let (status, out) = post(state.clone(), &name, &tail, body.clone()).await;
+            assert_eq!(status, 400, "{tail}: {out}");
+            assert_eq!(out["error"]["code"], "INVALID_INPUT", "{tail}");
+            assert_eq!(out["error"]["field"], "id", "{tail}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_is_refused_during_an_exclusive_hold() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let _held = state
+        .locks
+        .try_exclusive(&name, Holder::request(HoldKind::SyncOkf))
+        .unwrap();
+    for (tail, body) in write_routes() {
+        let (status, out) = post(state.clone(), &name, tail, body).await;
+        assert_eq!(status, 409, "{tail}: {out}");
+        assert_eq!(out["error"]["code"], "CONFLICT", "{tail}");
+        assert_eq!(
+            out["error"]["details"]["holders"],
+            json!([{"kind": "sync_okf"}]),
+            "{tail}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_proceed_beside_a_shared_hold() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let _run = state
+        .locks
+        .try_shared(&name, Holder::job(HoldKind::PlaybookRun, "job-1".into()))
+        .unwrap();
+    every_write(&state, &name).await;
+    assert_eq!(
+        state.locks.holders(Some(&name)),
+        vec![Holder::job(HoldKind::PlaybookRun, "job-1".into())],
+        "each write releases its own hold"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retract_honours_max_entrenchment() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let belief = write(
+        &state,
+        &name,
+        "memory/beliefs",
+        json!({"text": "stated by a human", "evidence": [], "method": "human-assertion"}),
+    )
+    .await;
+    let id = belief["id"].as_str().unwrap();
+
+    let (status, out) = post(
+        state.clone(),
+        &name,
+        &format!("memory/retract?id={id}"),
+        json!({"max_entrenchment": "tool-derived"}),
+    )
+    .await;
+    assert_eq!(status, 409, "{out}");
+    assert_eq!(out["error"]["code"], "ENTRENCHMENT_VIOLATION");
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
+    assert_eq!(
+        card["state"], "asserted",
+        "a refused retraction writes nothing"
+    );
+
+    let out = write(
+        &state,
+        &name,
+        &format!("memory/retract?id={id}"),
+        json!({"max_entrenchment": "user-stated", "reason": "withdrawn"}),
+    )
+    .await;
+    assert_eq!(out["id"], id);
+    assert_eq!(out["blast_radius"], json!([]));
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
+    assert_eq!(card["state"], "retracted", "{card}");
+    assert_eq!(card["retraction"]["reason"], "withdrawn", "{card}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kebab_values_round_trip() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let belief = write(
+        &state,
+        &name,
+        "memory/beliefs",
+        json!({"text": "a scanner said so", "evidence": [], "method": "external-tool"}),
+    )
+    .await;
+    let id = belief["id"].as_str().unwrap();
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
+    assert_eq!(card["entrenchment"], "tool-derived", "{card}");
+
+    let (status, out) = post(
+        state.clone(),
+        &name,
+        "memory/beliefs",
+        json!({"text": "x", "evidence": [], "method": "ExternalTool"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "INVALID_JSON");
+
+    let (status, out) = post(
+        state.clone(),
+        &name,
+        &format!("memory/supersede?id={id}"),
+        json!({"text": "y", "mode": "Correction"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "INVALID_JSON");
+
+    let out = write(
+        &state,
+        &name,
+        &format!("memory/supersede?id={id}"),
+        json!({"text": "the scanner was wrong", "mode": "correction",
+               "entrenchment": "user-stated"}),
+    )
+    .await;
+    assert_eq!(out["mode"], "correction");
+    let new = out["id"].as_str().unwrap();
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={new}")).await;
+    assert_eq!(card["entrenchment"], "user-stated", "{card}");
+
+    let (status, out) = post(
+        state,
+        &name,
+        &format!("memory/retract?id={new}"),
+        json!({"max_entrenchment": "UserStated"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "INVALID_JSON");
 }
