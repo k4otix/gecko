@@ -369,15 +369,16 @@ and a cached handle (released by `GeckoRuntime::evict_index`); `gecko-server` ch
 database name and its existence before it opens a runtime handle, so an unknown name in a
 route is `404` and opens no index. Nothing caps the number of open index handles: each
 database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
-`GeckoRuntime::evict_index`. `gecko-server` answers synchronously, so a long operation
-(`sync`, `run`, `up`, `down`, model fetch) arrives as a job in a later release. If the client closes stdin while a `run` is in flight, the server
-waits up to five seconds for its reply and then shuts down without waiting for the run
-to finish: writes the run already committed stay in TypeDB, and the index catches up
-at the next reconcile. `sync` re-checks only the last component of the canonical
-bundle path, confirming it is still a directory and not a symlink, just before the
-parse. An intermediate directory swapped for a symlink is not caught, and the bundle
-directory itself can still be swapped between that re-check and the parse `sync_okf`
-runs on the blocking pool; either can redirect the parse outside the sync roots.
+`GeckoRuntime::evict_index`. `gecko-server` answers synchronously and serves no
+long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If the
+client closes stdin while a `run` is in flight, the server waits up to five seconds for
+its reply and then shuts down without waiting for the run to finish: writes the run
+already committed stay in TypeDB, and the index catches up at the next reconcile. `sync`
+re-checks only the last component of the canonical bundle path, confirming it is still a
+directory and not a symlink, just before the parse. An intermediate directory swapped
+for a symlink is not caught, and the bundle directory itself can still be swapped
+between that re-check and the parse `sync_okf` runs on the blocking pool; either can
+redirect the parse outside the sync roots.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a
