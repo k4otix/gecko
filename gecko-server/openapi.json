@@ -8236,7 +8236,7 @@
                 }
               }
             },
-            "description": "INTERNAL, IO_ERROR"
+            "description": "INTERNAL"
           },
           "503": {
             "content": {

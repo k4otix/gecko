@@ -428,4 +428,29 @@ mod cyber {
             other => panic!("expected a sensor sync, got {other:?}"),
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_sensor_bundle_name_is_refused_before_a_job() {
+        let root = tempfile::tempdir().unwrap();
+        let sensors = file(root.path(), "sensors.yaml", SENSORS);
+        let guard = created().await;
+        let state = rooted(cyber_runtime(), root.path());
+        for bad in ["", "a b", "x/y"] {
+            let (status, body) = send(
+                state.clone(),
+                Method::POST,
+                &format!("/api/v0/db/{}/cyber/sync-sensors", guard.0),
+                Some(json!({ "path": path(&sensors), "bundle_name": bad })),
+            )
+            .await;
+            assert_eq!(status, 400, "{bad:?}: {body}");
+            assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+            assert_eq!(body["error"]["field"], "bundle_name", "{body}");
+        }
+        assert!(
+            state.jobs.list(None, None).is_empty(),
+            "no job was recorded"
+        );
+        assert!(state.locks.holders(None).is_empty(), "no hold was taken");
+    }
 }

@@ -47,12 +47,37 @@ pub fn validate_database_name(raw: &str) -> Result<String, RuntimeError> {
     }
 }
 
+/// Refuses a blank STIX bundle name, naming the field `bundle_name`.
+pub fn validate_stix_bundle_name(name: &str) -> Result<(), RuntimeError> {
+    if name.trim().is_empty() {
+        return Err(RuntimeError::InvalidInput {
+            field: "bundle_name".to_string(),
+            message: "the bundle name must not be empty".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Refuses a sensor bundle name that is not of the form `[A-Za-z0-9._-]+`, naming
+/// the field `bundle_name`.
+#[cfg(feature = "cyber")]
+pub fn validate_sensor_bundle_name(name: &str) -> Result<(), RuntimeError> {
+    if !cyber_gecko::sensors::is_valid_name(name) {
+        return Err(RuntimeError::InvalidInput {
+            field: "bundle_name".to_string(),
+            message: format!("the bundle name '{name}' is not of the form [A-Za-z0-9._-]+"),
+        });
+    }
+    Ok(())
+}
+
 /// The one message every path refused by [`AllowedRoots`] carries, so a refusal says
 /// nothing about what exists on disk.
 pub const PATH_REFUSED: &str =
     "the path is not an allowed directory or file under the configured roots";
 
-fn path_refused() -> RuntimeError {
+/// The uniform [`PATH_REFUSED`] refusal, naming the field `path`.
+pub fn path_refused() -> RuntimeError {
     RuntimeError::InvalidInput {
         field: "path".to_string(),
         message: PATH_REFUSED.to_string(),
@@ -191,6 +216,33 @@ impl CheckedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_bundle_name_refused(err: RuntimeError) {
+        match err {
+            RuntimeError::InvalidInput { field, message } => {
+                assert_eq!(field, "bundle_name");
+                assert!(!message.contains("--"), "names no CLI flag: {message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stix_bundle_names_must_not_be_blank() {
+        validate_stix_bundle_name("attack").unwrap();
+        for bad in ["", "  "] {
+            assert_bundle_name_refused(validate_stix_bundle_name(bad).unwrap_err());
+        }
+    }
+
+    #[cfg(feature = "cyber")]
+    #[test]
+    fn sensor_bundle_names_are_checked() {
+        validate_sensor_bundle_name("sensors.v-1_a").unwrap();
+        for bad in ["", "a b", "x/y"] {
+            assert_bundle_name_refused(validate_sensor_bundle_name(bad).unwrap_err());
+        }
+    }
 
     #[test]
     fn database_names_are_trimmed_and_checked() {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
-use gecko_runtime::policy::{CheckedDir, validate_database_name};
+use gecko_runtime::policy::{CheckedDir, path_refused, validate_database_name};
 use gecko_runtime::{GeckoRuntime, Observer, RuntimeError, bundle_name};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,11 +23,10 @@ use crate::state::AppState;
 const TAG: &str = "sync";
 
 /// Errors an OKF sync answers with before its job exists.
-const OKF_ERRORS: [&str; 7] = [
+const OKF_ERRORS: [&str; 6] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "FEATURE_DISABLED",
-    "IO_ERROR",
     "CONFLICT",
     "TOO_MANY_JOBS",
     "SHUTTING_DOWN",
@@ -128,16 +127,26 @@ pub(crate) async fn okf_sync_work(
         .map(JobResult::SyncOkf)
 }
 
+/// The database an OKF sync of `checked` writes to: `database` when given, else the
+/// name the bundle declares; either is validated. A bundle that can no longer be
+/// read is the uniform path refusal.
+async fn okf_database(checked: &CheckedDir, database: Option<String>) -> Result<String, ApiError> {
+    let name = match database {
+        Some(name) => name,
+        None => bundle_name(checked.path())
+            .await
+            .map_err(|_| path_refused())?,
+    };
+    Ok(validate_database_name(&name)?)
+}
+
 async fn sync_okf(
     _: SyncEnabled,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<OkfSyncBody>,
 ) -> Result<Accepted<JobRecord>, ApiError> {
     let checked = state.roots.check_dir(&body.path).await?;
-    let db = match body.database {
-        Some(name) => validate_database_name(&name)?,
-        None => validate_database_name(&bundle_name(checked.path()).await?)?,
-    };
+    let db = okf_database(&checked, body.database).await?;
     let rt = state.rt.clone();
     let name = db.clone();
     sync_job(&state, JobKind::SyncOkf, db, move |obs| {
@@ -153,7 +162,9 @@ mod cyber {
     use crate::db::{PlainDb, TargetDb};
     use crate::routes::cyber::CyberEnabled;
     use gecko_runtime::Database;
-    use gecko_runtime::policy::CheckedFile;
+    use gecko_runtime::policy::{
+        CheckedFile, validate_sensor_bundle_name, validate_stix_bundle_name,
+    };
 
     /// Errors a STIX sync answers with before its job exists.
     const STIX_ERRORS: [&str; 6] = [
@@ -261,6 +272,9 @@ mod cyber {
         ApiJson(body): ApiJson<StixSyncBody>,
     ) -> Result<Accepted<JobRecord>, ApiError> {
         let checked = state.roots.check_file(&body.path).await?;
+        if let Some(name) = &body.bundle_name {
+            validate_stix_bundle_name(name)?;
+        }
         let rt = state.rt.clone();
         let name = db.clone();
         sync_job(&state, JobKind::SyncStix, db, move |obs| {
@@ -276,6 +290,9 @@ mod cyber {
         ApiJson(body): ApiJson<SensorsSyncBody>,
     ) -> Result<Accepted<JobRecord>, ApiError> {
         let checked = state.roots.check_file(&body.path).await?;
+        if let Some(name) = &body.bundle_name {
+            validate_sensor_bundle_name(name)?;
+        }
         let name = db.name().to_string();
         sync_job(&state, JobKind::SyncSensors, name, move |obs| {
             sensors_sync_work(db, checked, body.bundle_name, obs)
@@ -493,5 +510,41 @@ mod tests {
             }
             other => panic!("expected the uniform path refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_bundle_unreadable_after_the_path_check_is_the_uniform_400() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("b");
+        std::fs::create_dir(&bundle).unwrap();
+        let roots = AllowedRoots::new("allowed_roots", &[root.path().to_path_buf()]).unwrap();
+        let checked = roots.check_dir(str_path(&bundle)).await.unwrap();
+        std::fs::remove_dir_all(&bundle).unwrap();
+        let err = okf_database(&checked, None).await.unwrap_err();
+        assert_eq!(err.field.as_deref(), Some("path"));
+        assert_eq!(err.message, PATH_REFUSED);
+    }
+
+    #[cfg(feature = "cyber")]
+    #[tokio::test]
+    async fn a_blank_stix_bundle_name_is_refused_before_a_job() {
+        let root = tempfile::tempdir().unwrap();
+        let stix = root.path().join("attack.json");
+        std::fs::write(&stix, "{}").unwrap();
+        let state = state(runtime(true), &[root.path().to_path_buf()]);
+        let (status, body) = post(
+            state.clone(),
+            "/api/v0/db/x/cyber/sync-stix",
+            json!({ "path": str_path(&stix), "bundle_name": "  " }),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+        assert_eq!(body["error"]["field"], "bundle_name", "{body}");
+        assert!(
+            state.jobs.list(None, None).is_empty(),
+            "no job was recorded"
+        );
+        assert!(state.locks.holders(None).is_empty(), "no hold was taken");
     }
 }
