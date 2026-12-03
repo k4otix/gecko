@@ -5,4 +5,5 @@
 pub mod config;
 pub mod error;
 pub mod extract;
+pub mod locks;
 pub mod token;
