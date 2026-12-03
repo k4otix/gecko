@@ -473,7 +473,7 @@ async fn retract_committed_reports_a_failed_radius_read() {
 
     store.fail_reads.store(true, Ordering::SeqCst);
     let report = w
-        .retract_committed(&ctx_at("agent-1", dt(at)), a.clone(), Some("wrong"))
+        .retract_committed(&ctx_at("agent-1", dt(at)), a.clone(), Some("wrong"), None)
         .await
         .expect("the retraction committed");
     assert!(report.radius.is_err(), "{:?}", report.radius);

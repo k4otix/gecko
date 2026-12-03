@@ -176,3 +176,41 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
         other => panic!("rows expected: {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_of_record_verdict_over_mcp_needs_an_agent_method() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_verdict_run");
+    seed(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let args = json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive" });
+
+    let result = call(
+        &client,
+        "run",
+        json!({ "concept_id": "playbooks/record_verdict", "args": args }),
+    )
+    .await;
+    let body = common::error_body(&result);
+    assert_eq!(body["execution"]["success"], false, "{body}");
+    let message = body["execution"]["failure"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("entrenchment violation"), "{body}");
+
+    let mut args = args;
+    args["method"] = json!("llm-synthesis");
+    let run = success(
+        &call(
+            &client,
+            "run",
+            json!({ "concept_id": "playbooks/record_verdict", "args": args }),
+        )
+        .await,
+    );
+    assert_eq!(run["execution"]["success"], true, "{run}");
+    client.cancel().await.expect("client closes");
+}

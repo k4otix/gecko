@@ -240,6 +240,7 @@ counts.
 | `logic_id` | string | The detection's concept id; it must exist in the graph. |
 | `verdict` | string | `true-positive`, `false-positive` or `benign-true`. |
 | `evidence` | string array | Optional memory ids, such as alert references, that back the verdict. |
+| `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
 
 The reply is `{ "belief_id", "logic_id", "verdict" }`.
 

@@ -429,6 +429,18 @@ async fn mem_values_are_forwarded_unconverted() {
 }
 
 #[tokio::test]
+async fn mem_supersede_passes_method_to_the_host() {
+    let (cb, calls) = recording(mem_reply);
+    let code = r#"mem.supersede("b", "t", "r", { method: "external-tool" })"#;
+    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
+    assert!(ok, "{err}");
+    assert_eq!(
+        calls.lock().unwrap()[0].2,
+        json!({ "old": "b", "text": "t", "reason": "r", "method": "external-tool" })
+    );
+}
+
+#[tokio::test]
 async fn mem_recall_requires_a_chunks_array() {
     for reply in [
         (|_: &str| Ok(json!({}))) as fn(&str) -> Result<Value, String>,

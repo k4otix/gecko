@@ -42,6 +42,7 @@ pub mod provenance;
 pub mod relation_syntax;
 pub mod semantic;
 pub mod validation;
+pub mod write_policy;
 
 pub use belief_edge::{
     AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, RoleDecl,
@@ -60,6 +61,7 @@ pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};
 pub use provenance::{ProvenanceSource, RunContext, RunScratch, SharedScratch};
 pub use semantic::{BeliefState, Embedder, Entrenchment, FilterMeta, SemanticIndex, Visibility};
+pub use write_policy::WritePolicy;
 
 /// Host-imported function definition exposed to sandboxed scripts.
 ///

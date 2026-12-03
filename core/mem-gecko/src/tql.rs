@@ -203,18 +203,7 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
 /// Entrenchment tier implied by a derivation method (invariant 7 flavour: how
 /// defeasible the resulting belief is).
 pub(crate) fn entrenchment_for(method: DerivationMethod) -> &'static str {
-    gecko_extension_api::Entrenchment::for_method(method).as_str()
-}
-
-/// Entrenchment strength for an entrenchment string read from the graph: **higher
-/// is more entrenched** (`axiom` = 4 … `llm` = 0), the @values order. An unknown or
-/// absent string ranks as the least entrenched (0) so it can never *block* a
-/// supersede — the invariant-7 guard only rejects an explicit downgrade. Delegates
-/// to [`Entrenchment::strength`] so the ranking has a single source of truth.
-pub(crate) fn entrenchment_rank(entrenchment: &str) -> u8 {
-    Entrenchment::from_str(entrenchment)
-        .map(|e| e.strength())
-        .unwrap_or(0)
+    Entrenchment::for_method(method).as_str()
 }
 
 /// Reads the stored `entrenchment` attribute of a belief `visible-to` `actor`, by

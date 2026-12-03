@@ -9,7 +9,7 @@ use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DateTime, DerivationMethod,
     Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
     GraphWrite, MemId, Outcome, RowCountMismatch, RunContext, SupersedeMode, Superseded,
-    Visibility,
+    Visibility, WritePolicy,
 };
 
 use super::index::not_ended;
@@ -58,14 +58,21 @@ impl MemWriter {
             .and_then(|e| Entrenchment::from_str(&e)))
     }
 
-    /// Retracts belief `id` and then reads its blast radius. An `Err` means nothing
-    /// was committed; a failed radius read after the commit is carried in the report.
+    /// Retracts belief `id` and then reads its blast radius. The stricter of `cap` and
+    /// the write policy's tier cap, when either is set, bounds the tier it may retract.
+    /// An `Err` means nothing was committed; a failed radius read after the commit is
+    /// carried in the report.
     pub async fn retract_committed(
         &self,
         ctx: &RunContext,
         id: MemId,
         reason: Option<&str>,
+        cap: Option<Entrenchment>,
     ) -> Result<RetractReport> {
+        if let Some(cap) = WritePolicy::stricter_cap(cap, self.write_policy.tier_cap()) {
+            let read = self.entrenchment_of(&id, &ctx.actor).await;
+            cap_verdict(&id, read, cap)?;
+        }
         let ops = tql::retraction_ops(ctx, &id, reason);
         if let Err(e) = self.graph.write(&ops).await {
             return match RowCountMismatch::from_error(&e) {
@@ -97,6 +104,49 @@ impl MemWriter {
                 ))
             });
         Ok(RetractReport { radius })
+    }
+
+    /// The checks a belief assertion passes before any graph I/O: the write policy's
+    /// method and tier caps, then the confidence, evidence and validity window.
+    pub(super) fn precheck_assert(
+        &self,
+        ctx: &RunContext,
+        draft: &BeliefDraft,
+        evidence: &[MemId],
+        method: DerivationMethod,
+    ) -> Result<()> {
+        if !self.write_policy.allows_method(method) {
+            let allowed: Vec<&str> = WritePolicy::AGENT_METHODS
+                .iter()
+                .map(DerivationMethod::as_str)
+                .collect();
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "an agent's belief cannot be derived by '{}'; it may claim {}",
+                method.as_str(),
+                allowed.join(", ")
+            )));
+        }
+        if let Some(tier) = draft.entrenchment {
+            self.check_tier(tier)?;
+        }
+        validate_confidence(draft.confidence, Some(method))?;
+        validate_evidence(evidence)?;
+        let vf = draft_valid_from(ctx, draft);
+        validate_window(vf, draft.valid_to)
+    }
+
+    /// Refuses writing a belief at `tier` above the write policy's tier cap.
+    fn check_tier(&self, tier: Entrenchment) -> Result<()> {
+        match self.write_policy.tier_cap() {
+            Some(cap) if tier.strength() > cap.strength() => {
+                Err(EpistemicError::EntrenchmentViolation(format!(
+                    "an agent cannot write a '{}' belief; its writes are at most '{}'",
+                    tier.as_str(),
+                    cap.as_str()
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Reads the stored `entrenchment` tier of a belief visible to `actor`
@@ -279,10 +329,8 @@ impl EpistemicWriter for MemWriter {
         evidence: &[MemId],
         method: DerivationMethod,
     ) -> Result<MemId> {
-        validate_confidence(b.confidence, Some(method))?;
-        validate_evidence(evidence)?;
+        self.precheck_assert(ctx, &b, evidence, method)?;
         let vf = draft_valid_from(ctx, &b);
-        validate_window(vf, b.valid_to)?;
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
@@ -332,16 +380,39 @@ impl EpistemicWriter for MemWriter {
         // draft carries one, else it INHERITS the old belief's tier (a revision
         // preserves entrenchment) — falling back to "inferred" only when the old tier
         // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
-        let old_entrenchment = self.read_entrenchment(&old, &ctx.actor).await?;
-        let new_entrenchment: &str = match new.entrenchment {
-            Some(e) => e.as_str(),
-            None => old_entrenchment.as_deref().unwrap_or("inferred"),
+        // Under a tier cap the new belief never inherits: its tier is resolved here, to
+        // its explicit tier or `llm`, and checked before anything is read.
+        let capped_tier = self
+            .write_policy
+            .tier_cap()
+            .map(|_| new.entrenchment.unwrap_or(Entrenchment::Llm));
+        if let Some(tier) = capped_tier {
+            self.check_tier(tier)?;
+            if tier == Entrenchment::Llm {
+                validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
+            }
+        }
+        let old_raw = self.read_entrenchment(&old, &ctx.actor).await?;
+        let old_tier = old_raw.as_deref().and_then(Entrenchment::from_str);
+        if capped_tier.is_some() && old_tier.is_none() {
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "cannot supersede {}: its entrenchment is not readable as this actor",
+                old.0
+            )));
+        }
+        // `None` inherits the old tier as stored, which can never rank below it.
+        let new_tier = capped_tier.or(new.entrenchment);
+        let new_entrenchment: &str = match new_tier {
+            Some(tier) => tier.as_str(),
+            None => old_raw.as_deref().unwrap_or("inferred"),
         };
-        if new_entrenchment == Entrenchment::Llm.as_str() {
+        // A capped tier's confidence was checked before the read.
+        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm.as_str() {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
-        if let Some(old_ent) = &old_entrenchment
-            && tql::entrenchment_rank(new_entrenchment) < tql::entrenchment_rank(old_ent)
+        // An unknown or absent old tier ranks least, so it never blocks a supersede.
+        if let (Some(tier), Some(old_ent)) = (new_tier, &old_raw)
+            && tier.strength() < old_tier.map_or(0, |t| t.strength())
         {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "a '{new_entrenchment}' belief cannot supersede a more-entrenched \
@@ -415,7 +486,7 @@ impl EpistemicWriter for MemWriter {
         id: MemId,
         reason: Option<&str>,
     ) -> Result<Vec<MemId>> {
-        self.retract_committed(ctx, id, reason).await?.radius
+        self.retract_committed(ctx, id, reason, None).await?.radius
     }
 
     async fn contest(&self, ctx: &RunContext, claims: &[MemId]) -> Result<AnomalyId> {
@@ -693,4 +764,29 @@ pub(super) fn validate_confidence(
 /// A refusal's words as an `InvalidInput`; no refusal is `Ok`.
 fn refused(refusal: Option<String>) -> Result<()> {
     refusal.map_or(Ok(()), |m| Err(EpistemicError::InvalidInput(m)))
+}
+
+/// The retract cap's verdict on the tier `read` returned for belief `id`: within
+/// `cap` is allowed; above it, or a tier the actor cannot read, is an invariant-7
+/// refusal; a failed read is returned as it is.
+pub(super) fn cap_verdict(
+    id: &MemId,
+    read: Result<Option<Entrenchment>>,
+    cap: Entrenchment,
+) -> Result<()> {
+    match read? {
+        None => Err(EpistemicError::EntrenchmentViolation(format!(
+            "cannot retract {}: its entrenchment is not readable as this actor",
+            id.0
+        ))),
+        Some(tier) if tier.strength() > cap.strength() => {
+            Err(EpistemicError::EntrenchmentViolation(format!(
+                "cannot retract {}: it is '{}', above '{}'",
+                id.0,
+                tier.as_str(),
+                cap.as_str()
+            )))
+        }
+        Some(_) => Ok(()),
+    }
 }

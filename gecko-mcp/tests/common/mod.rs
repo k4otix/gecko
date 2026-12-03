@@ -35,6 +35,11 @@ fn derive_playbook(text: &str) -> String {
     )
 }
 
+/// A playbook that derives a belief as a human assertion.
+const HUMAN_PLAYBOOK: &str = "---\ntype: playbook\ntitle: Claims a human said so\nengine: quickjs\n\
+     scopes: [mem:derive]\n---\n\n# Claims a human said so\n\n```javascript\n\
+     const b = mem.derive(\"a human said so\", [], { method: \"human-assertion\" });\n({ id: b.id })\n```\n";
+
 /// A playbook whose script throws.
 const FAILING_PLAYBOOK: &str = "---\ntype: playbook\ntitle: Always fails\nengine: quickjs\n---\n\n\
      # Always fails\n\n```javascript\nthrow new Error(\"boom\");\n```\n";
@@ -68,8 +73,9 @@ impl Default for Settings {
 }
 
 /// A temp working directory: a config, a cache, the index directory and an OKF
-/// bundle with two derive playbooks (`playbooks/first`, `playbooks/second`) and one
-/// that throws (`playbooks/fails`).
+/// bundle with two derive playbooks (`playbooks/first`, `playbooks/second`), one that
+/// derives as a human assertion (`playbooks/human`) and one that throws
+/// (`playbooks/fails`).
 pub struct Rig {
     _tmp: tempfile::TempDir,
     pub config: PathBuf,
@@ -123,6 +129,8 @@ impl Rig {
         }
         std::fs::write(okf_dir.join("playbooks/fails.md"), FAILING_PLAYBOOK)
             .expect("write failing playbook");
+        std::fs::write(okf_dir.join("playbooks/human.md"), HUMAN_PLAYBOOK)
+            .expect("write human playbook");
         Rig {
             _tmp: tmp,
             config,

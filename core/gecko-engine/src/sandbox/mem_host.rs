@@ -293,8 +293,8 @@ pub struct SupersedeRequest {
 }
 
 impl SupersedeRequest {
-    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (the old
-    /// belief's tier when `None`); an `llm` tier at confidence 1.0 is refused.
+    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (chosen by the
+    /// writer's policy when `None`); an `llm` tier at confidence 1.0 is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,
@@ -422,6 +422,7 @@ fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
             "valid_from",
             "valid_to",
             "mode",
+            "method",
         ],
         MemHostFn::Contest => &["claims"],
         MemHostFn::Retract => &["id", "reason"],
@@ -590,6 +591,11 @@ fn required_mem_ids(payload: &Value, key: &str) -> Input<Vec<MemId>> {
 
 /// Parses the optional `method` field; absent is [`DerivationMethod::LlmSynthesis`].
 fn derivation_method(p: &Value) -> Input<DerivationMethod> {
+    Ok(opt_derivation_method(p)?.unwrap_or(DerivationMethod::LlmSynthesis))
+}
+
+/// Parses the optional `method` field; absent or `null` is `None`.
+fn opt_derivation_method(p: &Value) -> Input<Option<DerivationMethod>> {
     let accepted = || {
         DerivationMethod::ALL
             .iter()
@@ -598,10 +604,11 @@ fn derivation_method(p: &Value) -> Input<DerivationMethod> {
             .join(", ")
     };
     match present(p, "method") {
-        None => Ok(DerivationMethod::LlmSynthesis),
+        None => Ok(None),
         Some(v) => v
             .as_str()
             .and_then(DerivationMethod::from_str)
+            .map(Some)
             .ok_or_else(|| {
                 MemInputError::new(
                     "method",
@@ -649,7 +656,8 @@ pub fn parse_derive(p: &Value) -> Input<DeriveRequest> {
     DeriveRequest::new(text, evidence, method, confidence, valid_from, valid_to)
 }
 
-/// Parses a `mem.supersede` payload; the sandbox never sets the new tier.
+/// Parses a `mem.supersede` payload. A `method` sets the new belief's tier; without
+/// one the writer decides it.
 pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     check_payload(MemHostFn::Supersede, p)?;
     let old = MemId::new(req_str(p, "old")?);
@@ -659,8 +667,16 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let valid_to = opt_rfc3339(p, "valid_to")?;
     let reason = opt_str(p, "reason")?.map(str::to_string);
     let mode = supersede_mode(p)?;
+    let method = opt_derivation_method(p)?;
     SupersedeRequest::new(
-        old, text, reason, confidence, valid_from, valid_to, mode, None,
+        old,
+        text,
+        reason,
+        confidence,
+        valid_from,
+        valid_to,
+        mode,
+        method.map(Entrenchment::for_method),
     )
 }
 
@@ -1877,6 +1893,47 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.field, "valid_to");
+    }
+
+    #[test]
+    fn supersede_method_sets_the_tier() {
+        for (method, tier) in [
+            ("external-tool", Entrenchment::ToolDerived),
+            ("human-assertion", Entrenchment::UserStated),
+            ("llm-synthesis", Entrenchment::Llm),
+        ] {
+            let req = parse_supersede(&json!({"old": "o", "text": "t", "method": method}))
+                .expect("parsed");
+            assert_eq!(req.entrenchment, Some(tier), "{method}");
+        }
+    }
+
+    #[test]
+    fn supersede_without_or_with_null_method_leaves_the_tier_unset() {
+        for p in [
+            json!({"old": "o", "text": "t"}),
+            json!({"old": "o", "text": "t", "method": null}),
+        ] {
+            assert_eq!(parse_supersede(&p).expect("parsed").entrenchment, None);
+        }
+    }
+
+    #[test]
+    fn supersede_refuses_an_unknown_method() {
+        for bad in [json!("guess"), json!(7)] {
+            let e = parse_supersede(&json!({"old": "o", "text": "t", "method": bad})).unwrap_err();
+            assert_eq!(e.field, "method");
+            assert!(e.message.contains("llm-synthesis"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn supersede_llm_method_at_full_confidence_is_refused() {
+        let e = parse_supersede(
+            &json!({"old": "o", "text": "t", "method": "llm-synthesis", "confidence": 1.0}),
+        )
+        .unwrap_err();
+        assert_eq!(e.field, "confidence");
     }
 
     #[test]

@@ -60,7 +60,12 @@ async fn playbooks_then_playbook_then_run_over_stdio() {
         .collect();
     assert_eq!(
         ids,
-        ["playbooks/fails", "playbooks/first", "playbooks/second"],
+        [
+            "playbooks/fails",
+            "playbooks/first",
+            "playbooks/human",
+            "playbooks/second"
+        ],
         "{list}"
     );
     for row in rows {
@@ -104,6 +109,25 @@ async fn a_failing_playbook_is_an_error_with_its_outcome() {
     assert!(body["run_id"].is_string(), "{body}");
     assert!(body["execution"]["failure"]["kind"].is_string(), "{body}");
     assert_eq!(body["execution"]["success"], false, "{body}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_cannot_write_a_human_assertion() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_human");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let result = call(&client, "run", json!({"concept_id": "playbooks/human"})).await;
+    let body = error_body(&result);
+    assert_eq!(body["execution"]["success"], false, "{body}");
+    let message = body["execution"]["failure"]["message"]
+        .as_str()
+        .expect("a failure message");
+    assert!(message.contains("entrenchment violation"), "{body}");
+    let beliefs = success(&call(&client, "beliefs", json!({})).await);
+    assert_eq!(beliefs["beliefs"], json!([]), "{beliefs}");
     client.cancel().await.expect("client closes");
 }
 

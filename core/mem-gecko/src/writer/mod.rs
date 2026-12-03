@@ -35,7 +35,7 @@ pub use index::{IndexChanged, IndexDrift, IndexReconciliation, IndexWatermark};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,
-    SystemClock, WriteClock,
+    SystemClock, WriteClock, WritePolicy,
 };
 use serde_json::Value;
 
@@ -74,6 +74,8 @@ pub struct MemWriter {
     /// What "now" reads for index reconciliation and for a batch the store returned
     /// no stamp for; recorded times in the graph come from the store's stamper.
     clock: Arc<dyn WriteClock>,
+    /// The belief writes this writer's caller may make.
+    write_policy: WritePolicy,
 }
 
 impl MemWriter {
@@ -93,6 +95,7 @@ impl MemWriter {
             index_drift: Arc::new(IndexDrift::default()),
             index_changed: Arc::new(IndexChanged::default()),
             clock: Arc::new(SystemClock),
+            write_policy: WritePolicy::Unrestricted,
         }
     }
 
@@ -141,6 +144,18 @@ impl MemWriter {
     pub fn with_retrieval_provenance(mut self, on: bool) -> Self {
         self.record_retrieval_provenance = on;
         self
+    }
+
+    /// This writer under `policy` as well as its current one: a policy only tightens,
+    /// so an [`Agent`](WritePolicy::Agent) writer is never widened again.
+    pub fn with_write_policy(mut self, policy: WritePolicy) -> Self {
+        self.write_policy = self.write_policy.tighten(policy);
+        self
+    }
+
+    /// The belief writes this writer's caller may make.
+    pub fn write_policy(&self) -> WritePolicy {
+        self.write_policy
     }
 
     /// Sets the belief-edge registry the bound edge writers check requests against.

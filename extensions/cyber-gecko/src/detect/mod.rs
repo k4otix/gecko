@@ -172,8 +172,8 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
     .map_err(|e| e.to_string())
 }
 
-/// `disposition`'s sandbox arguments, recorded as a human assertion: a playbook
-/// records the verdict of the operator who chose to run it.
+/// `disposition`'s sandbox arguments. Without a `method` the verdict is a human
+/// assertion: a playbook records the verdict of the operator who chose to run it.
 fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
     let raw_verdict = req_str(args, "verdict")?;
@@ -185,10 +185,29 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
     DispositionRequest::new(
         logic_id,
         verdict,
-        DerivationMethod::HumanAssertion,
+        opt_method(args)?.unwrap_or(DerivationMethod::HumanAssertion),
         mem_ids(args, "evidence")?,
     )
     .map_err(|e| e.to_string())
+}
+
+/// The optional `method` argument: absent or `null` is `None`; anything but a known
+/// method's name is refused.
+fn opt_method(args: &Value) -> Result<Option<DerivationMethod>, String> {
+    let Some(value) = args.get("method").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .and_then(DerivationMethod::from_str)
+        .map(Some)
+        .ok_or_else(|| {
+            let names: Vec<&str> = DerivationMethod::ALL.iter().map(|m| m.as_str()).collect();
+            format!(
+                "argument 'method' must be one of {names:?}, got {}",
+                gecko_extension_api::shown(value)
+            )
+        })
 }
 
 /// `precision`'s sandbox arguments; `logic_id` is checked before `window`.
@@ -1596,6 +1615,37 @@ mod tests {
             "method": "human-assertion", "confidence": 1.5, "evidence": "ev1" }))
         .expect_err("two faults");
         assert!(err.starts_with("confidence"), "{err}");
+    }
+
+    #[test]
+    fn disposition_defaults_to_human_assertion() {
+        for args in [
+            json!({ "logic_id": "d", "verdict": "true-positive" }),
+            json!({ "logic_id": "d", "verdict": "true-positive", "method": null }),
+        ] {
+            let req = disposition_request(&args).expect("valid");
+            assert_eq!(req.method, DerivationMethod::HumanAssertion);
+        }
+    }
+
+    #[test]
+    fn disposition_takes_an_explicit_method() {
+        let req = disposition_request(
+            &json!({ "logic_id": "d", "verdict": "true-positive", "method": "llm-synthesis" }),
+        )
+        .expect("valid");
+        assert_eq!(req.method, DerivationMethod::LlmSynthesis);
+    }
+
+    #[test]
+    fn disposition_refuses_a_bad_method() {
+        for bad in [json!(""), json!("nope"), json!(3)] {
+            let err = disposition_request(
+                &json!({ "logic_id": "d", "verdict": "true-positive", "method": bad }),
+            )
+            .expect_err("refused");
+            assert!(err.contains("method"), "{err}");
+        }
     }
 
     #[tokio::test]

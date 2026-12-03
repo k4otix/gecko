@@ -12,6 +12,7 @@ use gecko_runtime::{
     ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
     MAX_RECALL_CHUNKS, MemSession, ProvenanceSource, QueryOpts, RecallOpts, RememberOpts,
     RestsOnOpts, RetractOpts, RuntimeError, StatusOutcome, SupersedeMode, SupersedeOpts,
+    WritePolicy,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -90,15 +91,8 @@ pub fn offered_tools(policy: &ToolPolicy, cyber: bool) -> Vec<&'static str> {
     names
 }
 
-/// The derivation methods an agent over MCP may claim: not a human's assertion, and
-/// not a provable or host-run derivation its tool call cannot back.
-const MCP_METHODS: [DerivationMethod; 2] = [
-    DerivationMethod::LlmSynthesis,
-    DerivationMethod::ExternalTool,
-];
-
-/// The most entrenched tier an agent over MCP may retract.
-const MCP_RETRACT_CAP: Entrenchment = Entrenchment::ToolDerived;
+/// The derivation methods an agent over MCP may claim.
+const MCP_METHODS: [DerivationMethod; 2] = WritePolicy::AGENT_METHODS;
 
 /// The most rows or documents one `query` call may ask for.
 pub(crate) const MAX_MCP_QUERY_LIMIT: NonZeroUsize =
@@ -574,6 +568,9 @@ impl GeckoMcp {
     /// and the config's cyber selection, which it reads without assembling any
     /// extension or connecting. It starts the session's run.
     pub fn new(db: Database, policy: ToolPolicy) -> GeckoMcp {
+        // Every belief this server causes is an agent's: its own write tools and every
+        // run it starts are held to the agent write policy.
+        let db = db.with_write_policy(WritePolicy::Agent);
         let offered: Arc<[&'static str]> = offered_tools(&policy, db.cyber_enabled()).into();
         let mut tool_router = Self::tool_router();
         #[cfg(feature = "cyber")]
@@ -615,7 +612,11 @@ impl GeckoMcp {
              text only when the semantic index is enabled (its `ranking` says how), or as of \
              a past time. `beliefs` lists the beliefs you can see, `belief` opens one, \
              `provenance` shows why it is believed, and `blast_radius` previews what \
-             retracting it would undermine.",
+             retracting it would undermine. Every belief written here, by a tool or by a \
+             playbook `run` starts, is an agent's: it may claim only `llm-synthesis` or \
+             `external-tool`, and may not write, replace or retract a belief above the \
+             `tool-derived` tier; a refused write inside a run fails that call in the \
+             playbook.",
             self.db.name()
         );
         if self.policy.allow_query() {
@@ -627,8 +628,8 @@ impl GeckoMcp {
                  `supersede` replaces a belief; `contest` opens an anomaly over beliefs that \
                  cannot all hold; `retract` withdraws a belief; `rests_on` records what a \
                  belief assumes. They write as one run for this session, and a belief derived \
-                 from evidence this session recalled is linked to that recall. An agent may \
-                 not claim, replace or retract a human-stated belief: `contest` it instead.",
+                 from evidence this session recalled is linked to that recall. To dispute a \
+                 human-stated belief, `contest` it.",
             );
         }
         if self.offered.contains(&CYBER_READ_TOOLS[0]) {
@@ -734,7 +735,9 @@ impl GeckoMcp {
     }
 
     /// Runs a playbook concept in the sandbox and returns its run id, output and
-    /// logs. A run may write beliefs to the graph.
+    /// logs. A run may write beliefs to the graph, held to the agent entrenchment
+    /// policy: a write claiming `human-assertion`, or above the `tool-derived` tier,
+    /// fails that call in the playbook.
     #[tool(
         input_schema = schema_for_type::<RunInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
@@ -1128,7 +1131,7 @@ impl GeckoMcp {
         let opts = RetractOpts {
             id: input.id,
             reason: input.reason,
-            max_entrenchment: Some(MCP_RETRACT_CAP),
+            max_entrenchment: WritePolicy::Agent.tier_cap(),
             source: tool("retract"),
         };
         Ok(

@@ -13,6 +13,11 @@ Records the analyst's `verdict` on an alert from the detection `logic_id`. The v
 one of `true-positive`, `false-positive` or `benign-true`. `evidence`, if given, lists
 memory ids that back the verdict.
 
+`method`, if given, says how the verdict was reached; without it the verdict is recorded as
+`human-assertion`, the analyst's own. Over MCP an agent's run may record only
+`llm-synthesis` or `external-tool`, so an agent passes one of those; `human-assertion` is
+refused there.
+
 `assumes`, if given, lists the beliefs the verdict takes for granted, usually the claim
 that the detection works. Withdrawing one of them then reports this verdict in its blast
 radius. `assumes` must be a non-empty list of distinct ids; anything else is refused before
@@ -21,7 +26,7 @@ only after the verdict is recorded: the run fails, but the verdict stands, and t
 names its `belief_id` so it can be withdrawn or kept.
 
 ```javascript
-const { logic_id, verdict, evidence, assumes } = gecko.args;
+const { logic_id, verdict, evidence, method, assumes } = gecko.args;
 if (assumes !== undefined) {
   if (!Array.isArray(assumes) || assumes.length === 0) {
     throw new TypeError("assumes must be a non-empty array of belief ids");
@@ -35,7 +40,7 @@ if (assumes !== undefined) {
     }
   });
 }
-const recorded = gecko.callExtension("cyber-gecko", "disposition", { logic_id, verdict, evidence });
+const recorded = gecko.callExtension("cyber-gecko", "disposition", { logic_id, verdict, evidence, method });
 if (assumes !== undefined) {
   try {
     mem.restsOn(recorded.belief_id, assumes);
