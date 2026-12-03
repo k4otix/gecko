@@ -86,7 +86,7 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
 - Modify: `core/mem-gecko/src/writer/mod.rs` (field, builder, accessor)
 - Modify: `core/mem-gecko/src/writer/beliefs.rs` (`assert_belief`, `supersede`, `retract_committed`, `retract`, new helpers, `cap_verdict`)
 - Modify: `core/mem-gecko/src/writer/edges.rs` (`assert_belief_with_edges`)
-- Modify: `gecko-runtime/src/ops/memory.rs` (delete `cap_verdict`; call-site for the new `retract_committed` signature, behaviour unchanged until Task 3)
+- Modify: `gecko-runtime/src/ops/memory.rs` (delete `cap_verdict` and its tests; `MemSession::retract` drops its own pre-read and passes `opts.max_entrenchment` as `retract_committed`'s `cap` — same behaviour for today's callers, one tier read)
 - Modify: `core/mem-gecko/tests/writer_reader_integration/retract.rs:476` (pass `None`)
 - Test: `core/mem-gecko/src/writer/tests.rs`
 
@@ -96,7 +96,7 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
   - `MemWriter::with_write_policy(self, p: WritePolicy) -> Self` (tightens) and `MemWriter::write_policy(&self) -> WritePolicy`.
   - `MemWriter::retract_committed(&self, ctx, id: MemId, reason: Option<&str>, cap: Option<Entrenchment>) -> Result<RetractReport>` — effective cap `WritePolicy::stricter_cap(cap, self.write_policy.tier_cap())`; when `Some`, reads `entrenchment_of` and applies `cap_verdict` before writing.
   - `pub fn cap_verdict(id: &MemId, read: Result<Option<Entrenchment>>, cap: Entrenchment) -> Result<()>` moved verbatim (with its tests) from `gecko-runtime/src/ops/memory.rs` into `beliefs.rs`.
-  - A private pre-check `fn precheck_assert(&self, ctx, draft: &BeliefDraft, evidence, method) -> Result<()>` run first by both assert paths: policy (`allows_method`, explicit `draft.entrenchment` above `tier_cap`), then today's `validate_confidence`/`validate_evidence`/window checks.
+  - A private pre-check `fn precheck_assert(&self, ctx, draft: &BeliefDraft, evidence, method) -> Result<()>`: policy (`allows_method`, explicit `draft.entrenchment` above `tier_cap`), then today's `validate_confidence`/`validate_evidence`/window checks. `assert_belief` runs it first; the edge path runs it right after `validate_edge` (keeping today's error precedence) and before `live_check`.
 
 - [ ] **Step 1: Write the failing tests** (stub `RecordingGraphStore`; "no store call" = the
   recorder saw no read and no write). Under `Agent`:
@@ -105,7 +105,7 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
     `EntrenchmentViolation`, message names the method and `llm-synthesis, external-tool`; no store call.
   - `agent_assert_refuses_an_explicit_tier_above_tool_derived` — `UserStated`, `Axiom`; no store call.
   - `agent_edge_write_refuses_human_assertion_before_live_check` — via `edge_writer_for`; no store call.
-  - `agent_supersede_without_a_tier_writes_llm` — old is `llm`; the inserted belief carries `entrenchment "llm"`.
+  - `agent_supersede_without_a_tier_writes_llm` — old is `llm`; the inserted belief carries `entrenchment "llm"`. (This and `unrestricted_supersede_still_inherits` use `SupersedeMode::Correction`: the stub returns one `read_reply` to every read, and a world change also reads `current_rows`, which needs `vf`.)
   - `agent_supersede_refuses_an_explicit_user_stated_tier_before_io`.
   - `agent_supersede_refuses_full_confidence_without_a_tier_before_io` (confidence 1.0, no tier).
   - `agent_supersede_of_an_unreadable_old_tier_is_refused` — read returns no row → `EntrenchmentViolation` containing `"not readable as this actor"`; no write.
@@ -113,10 +113,10 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
   - `agent_supersede_of_a_user_stated_belief_is_refused` — old `"user-stated"`, no tier given; no write.
   - `agent_supersede_propagates_unreachable` — read fails `Unreachable` → same variant.
   - `agent_retract_above_tool_derived_is_refused` — old `"user-stated"`; no write.
-  - `caller_cap_and_policy_cap_take_the_stricter` — `Agent` + `Some(Llm)` refuses a `tool-derived` target; `Unrestricted` + `None` reads nothing and retracts.
+  - `caller_cap_and_policy_cap_take_the_stricter` — `Agent` + `Some(Llm)` refuses a `tool-derived` target; `Unrestricted` + `None` makes no read before the write and retracts (the blast-radius read after the commit is expected).
   - `unrestricted_supersede_still_inherits` — old `"user-stated"`, no tier → inserted `"user-stated"`.
   - `with_write_policy_only_tightens` — `Agent` then `Unrestricted` → `Agent`.
-- [ ] **Step 2:** `cargo test -p mem-gecko --lib writer::tests::agent_ writer::tests::caller_cap writer::tests::unrestricted_supersede writer::tests::with_write_policy` → FAIL (compile).
+- [ ] **Step 2:** `cargo nextest run -p mem-gecko --lib -E 'test(agent_) | test(caller_cap) | test(unrestricted_supersede) | test(with_write_policy)'` → FAIL (compile).
 - [ ] **Step 3:** Implement. `supersede` under `Agent`: compute the new tier (`draft.entrenchment.unwrap_or(Llm)`), refuse above `tier_cap`, run the `llm` confidence check, *then* read; parse the read with `Entrenchment::from_str`, refusing `None`/unparsable with
   `"cannot supersede {id}: its entrenchment is not readable as this actor"`; the existing rank guard follows. `Unrestricted` keeps today's code path exactly. `EpistemicWriter::retract` passes `cap: None`.
 - [ ] **Step 4:** Re-run the new tests → PASS; then `cargo nextest run -p mem-gecko -p gecko-runtime --lib --no-default-features` → all PASS.
@@ -128,7 +128,7 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
 - Modify: `gecko-runtime/src/lib.rs` (`Database` field, `with_write_policy`, `write_policy`, re-export `WritePolicy`; handle-scoping tests in the existing `#[cfg(test)]` module)
 - Modify: `gecko-runtime/src/ops/mod.rs` (`build_epistemic_writer`, `build_host_bridge` gain `policy: WritePolicy`; in-file test call sites pass `WritePolicy::Unrestricted`)
 - Modify: `gecko-runtime/src/ops/run.rs` (pass `self.write_policy`)
-- Modify: `gecko-runtime/src/ops/memory.rs` (`indexed_writer`, `cyber_writer` pass the handle's policy; `retract` passes `opts.max_entrenchment` to `retract_committed` and drops its own pre-read), `gecko-runtime/src/ops/recall.rs`, `gecko-runtime/src/ops/resources.rs:1380` (pass the policy / `Unrestricted`)
+- Modify: `gecko-runtime/src/ops/memory.rs` (`indexed_writer`, `cyber_writer` pass the handle's policy), `gecko-runtime/src/ops/recall.rs`, `gecko-runtime/src/ops/resources.rs:1380` (pass the policy / `Unrestricted`)
 - Test: `gecko-runtime/tests/memory_test.rs`
 
 **Interfaces:**
@@ -167,7 +167,7 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
     `supersede_without_or_with_null_method_leaves_the_tier_unset` (absent and `null` → `None`);
     `supersede_refuses_an_unknown_method` (`"guess"`, `7` → field `method`);
     `supersede_llm_method_at_full_confidence_is_refused`.
-  - wasm_tests: `mem_supersede_passes_method_to_the_host` — guest `mem.supersede("b","t","r",{method:"external-tool"})` against the `ProbeWriter` rig records `entrenchment: Some(ToolDerived)`.
+  - wasm_tests: `mem_supersede_passes_method_to_the_host` — guest `mem.supersede("b","t","r",{method:"external-tool"})` against the `recording` rig; the recorded `("mem","supersede")` payload carries `"method": "external-tool"` (the tier mapping is pinned by `supersede_method_sets_the_tier`).
   - cyber: `disposition_defaults_to_human_assertion` (absent and `null`);
     `disposition_takes_an_explicit_method` (`"llm-synthesis"`);
     `disposition_refuses_a_bad_method` (`""`, `"nope"`, `3` → `Err` mentioning `method`).
@@ -181,7 +181,8 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
 
 **Files:**
 - Modify: `gecko-mcp/src/server.rs` (`GeckoMcp::new`, `MCP_METHODS`/`MCP_RETRACT_CAP` → `WritePolicy::AGENT_METHODS`/`WritePolicy::Agent.tier_cap()`, `instructions()`, `run` tool description)
-- Test: `gecko-mcp/tests/server_test.rs` (instructions/description text), `gecko-mcp/tests/writes_test.rs`
+- Modify: `gecko-mcp/tests/common/mod.rs` (`Rig` writes one more playbook, `playbooks/human`, deriving with `method: "human-assertion"`)
+- Test: `gecko-mcp/tests/server_test.rs` (instructions/description text), `gecko-mcp/tests/stdio_test.rs`
 
 **Interfaces:**
 - Consumes: Task 3 (`Database::with_write_policy`, `gecko_runtime::WritePolicy`).
@@ -190,10 +191,10 @@ handle; every writer the handle builds carries it. `GeckoMcp::new` scopes its ha
   - `server_test.rs`: `instructions_state_the_agent_tier_rule_under_every_policy` — with
     `allow_writes` off, the instructions contain `llm-synthesis` and `run`;
     `the_run_tool_says_its_writes_are_capped` — the `run` description contains `entrenchment`.
-  - `writes_test.rs`: `a_run_cannot_write_a_human_assertion` — a bundle playbook calling
-    `mem.derive("x", { method: "human-assertion" })`, run through `call(…, "run", …)` →
-    `error_body` has `execution.success == false` and a failure message containing
-    `entrenchment violation`; `beliefs` lists none.
+  - `stdio_test.rs`: `a_run_cannot_write_a_human_assertion` — `run` of `playbooks/human` →
+    `error_body` has `execution.success == false` and `execution.failure.message` containing
+    `entrenchment violation` (shape as `stdio_test.rs:102-106`); no `user-stated` belief exists.
+    Existing tests listing the Rig's playbooks are updated for the added one.
     Existing `writes_test.rs` tests stay unchanged and green (field-level `INVALID_INPUT` on `method`).
 - [ ] **Step 2:** `cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber -E 'test(agent_tier) | test(capped) | test(human_assertion)' --test-threads=1` → FAIL.
 - [ ] **Step 3:** Implement: `let db = db.with_write_policy(WritePolicy::Agent);` first in `GeckoMcp::new`; the agent rule sentence moves out of the `allow_writes` branch and names `run`; `run`'s description adds that a run's belief writes are capped the same way and a refused write fails that call in the playbook.
