@@ -761,6 +761,29 @@ lands in the `llm` or `tool-derived` tier.
   cyber tools; the first cyber call reports it as `CONFIG_ERROR` on
   `extensions.enabled`, as `run` does.
 
+## `gecko-server` jobs are in memory and cannot be cancelled
+
+- **Jobs live in the server process.** The `JobStore` keeps each job's record and its last
+  1,000 events in memory, finished jobs for one hour (at most 128). A restart loses every
+  job, and a client that held a job id gets `404`.
+- **There is no cancel route.** A job runs to its end or to the shutdown deadline.
+- **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so
+  the stream of a running playbook shows state changes and no log lines until the result.
+- **Shutdown abandons what is still running.** The server waits 10 s for running jobs,
+  then ends every stream and exits; a job still running at the deadline is abandoned, and
+  its work may be left half done (a sync commits per transaction, as it does on a failure).
+- **A job that hangs keeps its holds until the server restarts.** Its `DbLocks` holds and
+  its permit are released only when its work returns.
+- **Aborting abandoned work is asynchronous.** When a job's task is dropped or cancelled,
+  its work is aborted afterwards, not at once, and work already inside `spawn_blocking`
+  cannot be aborted: it runs to its end.
+- **A resume can start later than asked.** `Last-Event-ID` pointing at events already
+  trimmed from the 1,000-event buffer resumes at the oldest event kept; the stream does not
+  say how many were lost.
+- **A queued run can take a permit late in the grace period.** A playbook run waiting for
+  a `max_concurrent_runs` permit may get one just before the shutdown deadline, start, and
+  then be abandoned.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

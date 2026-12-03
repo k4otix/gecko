@@ -182,6 +182,28 @@ port = 7429
 token_file = "/abs/path/to/token"
 allowed_origins = []         # exact `scheme://host[:port]`; none by default, so browsers are refused
 allow_query = false          # true enables the admin read-only TypeQL route
+allowed_roots = []           # absolute directories sync routes may read; empty refuses every sync
+max_concurrent_runs = 4      # playbook runs executing at once; the rest wait queued
+```
+
+`--allow-root <dir>` (repeatable) adds to `allowed_roots`. With none configured every sync route is `403 FEATURE_DISABLED`; with some, a path outside them (or one that does not exist) is one uniform `400 INVALID_INPUT`.
+
+### Jobs
+
+TypeDB up/down, model fetch, OKF/STIX/sensor syncs and playbook runs are jobs. The route answers `202` with a `JobRecord`; `GET /api/v0/jobs` lists jobs (filter by `database` and `status`) and `GET /api/v0/jobs/{id}` reads one. Jobs are kept in memory: finished jobs for one hour (at most 128), at most 16 active at a time (`429 TOO_MANY_JOBS`). There is no cancel route. See `docs/refactor/KNOWN-LIMITATIONS.md`.
+
+`GET /api/v0/jobs/{id}/events` streams the job as SSE: `progress`, `state`, then one terminal `result` or `error` frame, after which the stream ends. Each frame carries an `id`; reconnect with `Last-Event-ID` to resume without gaps or repeats. A browser `EventSource` cannot send an `Authorization` header and the token is never accepted in a query string, so read the stream with `fetch()`:
+
+```js
+const res = await fetch(`http://127.0.0.1:7429/api/v0/jobs/${id}/events`, {
+  headers: { Authorization: `Bearer ${token}`, "Last-Event-ID": lastId ?? "" },
+});
+const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+for (;;) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  // parse `id:`, `event:` and `data:` lines from value
+}
 ```
 
 The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
