@@ -40,10 +40,9 @@ impl WritePolicy {
 
     /// The stricter of this policy and `other`.
     pub fn tighten(self, other: WritePolicy) -> WritePolicy {
-        if self == Self::Agent || other == Self::Agent {
-            Self::Agent
-        } else {
-            Self::Unrestricted
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted) => Self::Unrestricted,
+            (Self::Agent, _) | (_, Self::Agent) => Self::Agent,
         }
     }
 

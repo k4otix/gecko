@@ -351,6 +351,11 @@ async fn a_layer_edge_write_is_held_to_the_handle_policy() {
     assert!(!refused.execution.success(), "{refused:?}");
     let message = &refused.execution.failure().expect("a failure").message;
     assert!(message.contains("entrenchment violation"), "{message}");
+    let listed = db
+        .belief_list(gecko_runtime::BeliefListOpts::default())
+        .await
+        .expect("list");
+    assert!(listed.page.beliefs.is_empty(), "{:?}", listed.page.beliefs);
 
     let written = db.run_playbook("playbooks/layer", None).await.expect("run");
     assert!(written.execution.success(), "{written:?}");

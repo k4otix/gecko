@@ -380,39 +380,39 @@ impl EpistemicWriter for MemWriter {
         // draft carries one, else it INHERITS the old belief's tier (a revision
         // preserves entrenchment) — falling back to "inferred" only when the old tier
         // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
-        // Under a tier cap the new belief never inherits: it takes its explicit tier,
-        // or `llm`, and is checked before anything is read.
-        let capped = self.write_policy.tier_cap().is_some();
-        if capped {
-            let tier = new.entrenchment.unwrap_or(Entrenchment::Llm);
+        // Under a tier cap the new belief never inherits: its tier is resolved here, to
+        // its explicit tier or `llm`, and checked before anything is read.
+        let capped_tier = self
+            .write_policy
+            .tier_cap()
+            .map(|_| new.entrenchment.unwrap_or(Entrenchment::Llm));
+        if let Some(tier) = capped_tier {
             self.check_tier(tier)?;
             if tier == Entrenchment::Llm {
                 validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
             }
         }
-        let old_entrenchment = self.read_entrenchment(&old, &ctx.actor).await?;
-        if capped
-            && old_entrenchment
-                .as_deref()
-                .and_then(Entrenchment::from_str)
-                .is_none()
-        {
+        let old_raw = self.read_entrenchment(&old, &ctx.actor).await?;
+        let old_tier = old_raw.as_deref().and_then(Entrenchment::from_str);
+        if capped_tier.is_some() && old_tier.is_none() {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "cannot supersede {}: its entrenchment is not readable as this actor",
                 old.0
             )));
         }
-        let new_entrenchment: &str = match (new.entrenchment, capped) {
-            (Some(e), _) => e.as_str(),
-            (None, true) => Entrenchment::Llm.as_str(),
-            (None, false) => old_entrenchment.as_deref().unwrap_or("inferred"),
+        // `None` inherits the old tier as stored, which can never rank below it.
+        let new_tier = capped_tier.or(new.entrenchment);
+        let new_entrenchment: &str = match new_tier {
+            Some(tier) => tier.as_str(),
+            None => old_raw.as_deref().unwrap_or("inferred"),
         };
-        // A capped write had its `llm` confidence checked before the read.
-        if !capped && new_entrenchment == Entrenchment::Llm.as_str() {
+        // A capped tier's confidence was checked before the read.
+        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm.as_str() {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
-        if let Some(old_ent) = &old_entrenchment
-            && tql::entrenchment_rank(new_entrenchment) < tql::entrenchment_rank(old_ent)
+        // An unknown or absent old tier ranks least, so it never blocks a supersede.
+        if let (Some(tier), Some(old_ent)) = (new_tier, &old_raw)
+            && tier.strength() < old_tier.map_or(0, |t| t.strength())
         {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "a '{new_entrenchment}' belief cannot supersede a more-entrenched \

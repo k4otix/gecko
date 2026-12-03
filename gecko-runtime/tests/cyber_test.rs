@@ -761,7 +761,11 @@ async fn agent_playbook_supersedes_its_own_tool_derived_belief_with_external_too
         json!({ "old": mine, "method": "external-tool" }),
     )
     .await;
-    assert!(outcome.execution.success(), "{:?}", outcome.execution);
+    let revised = belief_id(&outcome);
+    assert_eq!(
+        entrenchment(&agent, &revised).await,
+        Some(Entrenchment::ToolDerived)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

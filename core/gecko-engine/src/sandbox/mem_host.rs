@@ -668,12 +668,6 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let reason = opt_str(p, "reason")?.map(str::to_string);
     let mode = supersede_mode(p)?;
     let method = opt_derivation_method(p)?;
-    if let Some(method) = method {
-        writer_rule(
-            "confidence",
-            validation::confidence_refusal(confidence, Some(method)),
-        )?;
-    }
     SupersedeRequest::new(
         old,
         text,

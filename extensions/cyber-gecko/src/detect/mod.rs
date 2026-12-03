@@ -203,7 +203,10 @@ fn opt_method(args: &Value) -> Result<Option<DerivationMethod>, String> {
         .map(Some)
         .ok_or_else(|| {
             let names: Vec<&str> = DerivationMethod::ALL.iter().map(|m| m.as_str()).collect();
-            format!("argument 'method' must be one of {names:?}, got {value}")
+            format!(
+                "argument 'method' must be one of {names:?}, got {}",
+                gecko_extension_api::shown(value)
+            )
         })
 }
 
