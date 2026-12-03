@@ -18,6 +18,9 @@ use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, resolve_token};
 use tracing_subscriber::EnvFilter;
 
+/// The environment variable that carries the bearer token.
+const TOKEN_VAR: &str = "GECKO_SERVER_TOKEN";
+
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// How long in-flight requests may run on once a shutdown signal arrives.
@@ -30,7 +33,10 @@ const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 #[command(
     name = "gecko-server",
     about = "A localhost HTTP API over GECKO",
-    version
+    version,
+    after_help = "Environment:\n  GECKO_SERVER_TOKEN  The bearer token clients present; overrides \
+                  `[server] token_file` and the cached token file. It is read only from the \
+                  environment, never from the command line."
 )]
 struct Cli {
     /// Path to gecko.toml. Required: there is no default-path fallback.
@@ -71,16 +77,6 @@ struct Cli {
     /// missing, and exit.
     #[arg(long)]
     print_token: bool,
-
-    /// The bearer token clients present; overrides `[server] token_file` and the
-    /// cached token file.
-    #[arg(
-        long = "token",
-        env = "GECKO_SERVER_TOKEN",
-        hide_env_values = true,
-        hide = true
-    )]
-    token: Option<String>,
 }
 
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
@@ -167,9 +163,23 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
     })
 }
 
+/// `GECKO_SERVER_TOKEN`, read only from the environment so the token never appears
+/// in the process's arguments; a value that is not UTF-8 is refused.
+fn env_token() -> Result<Option<String>, RuntimeError> {
+    match std::env::var_os(TOKEN_VAR) {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            RuntimeError::config_message(
+                Some(TOKEN_VAR),
+                format!("{TOKEN_VAR} is refused: it is not valid UTF-8"),
+            )
+        }),
+    }
+}
+
 /// Resolves the token off the async workers, since it may read or create a file.
-async fn token(cli: &Cli, loaded: &Loaded) -> Result<(BearerToken, TokenSource), BoxError> {
-    let env = cli.token.clone();
+async fn token(loaded: &Loaded) -> Result<(BearerToken, TokenSource), BoxError> {
+    let env = env_token()?;
     let server = loaded.server.clone();
     let root = loaded.cache_root.clone();
     let port = loaded.port;
@@ -191,7 +201,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
             )
             .into());
         }
-        let (token, _) = token(&cli, &loaded).await?;
+        let (token, _) = token(&loaded).await?;
         print_token(&token);
         return Ok(());
     }
@@ -201,7 +211,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
             .await
             .map_err(|e| format!("cannot bind 127.0.0.1:{}: {e}", loaded.port))?;
     let bound_port = listener.local_addr()?.port();
-    let (token, source) = token(&cli, &loaded).await?;
+    let (token, source) = token(&loaded).await?;
 
     let conn = ConnectionOpts {
         address: cli.address.clone(),

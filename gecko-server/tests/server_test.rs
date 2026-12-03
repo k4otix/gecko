@@ -351,3 +351,56 @@ fn a_relative_cache_dir_fails_startup() {
     assert!(stderr.contains("cache_dir"), "{stderr}");
     assert!(!setup.dir.path().join("relative").exists());
 }
+
+/// Runs `cmd` to completion, killing it if it runs past 30 s; its status and stderr.
+fn run_bounded(mut cmd: Command) -> (ExitStatus, String) {
+    let mut child = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gecko-server");
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("gecko-server still running after 30 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (status, reader.join().unwrap())
+}
+
+#[test]
+fn a_token_on_the_command_line_is_refused() {
+    let setup = Setup::new(false, "");
+    let (status, stderr) = run_bounded(setup.command(&["--port", "0", "--token", TOKEN], None));
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("--token"), "{stderr}");
+    assert!(!stderr.contains("listening"), "{stderr}");
+}
+
+#[test]
+fn a_non_utf8_token_variable_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let setup = Setup::new(false, "");
+    let mut cmd = setup.command(&["--port", "0"], None);
+    cmd.env(
+        "GECKO_SERVER_TOKEN",
+        std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']),
+    );
+    let (status, stderr) = run_bounded(cmd);
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains("GECKO_SERVER_TOKEN"), "{stderr}");
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+}
