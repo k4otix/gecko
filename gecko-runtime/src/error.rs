@@ -47,6 +47,33 @@ pub enum ErrorCode {
     Internal,
 }
 
+impl ErrorCode {
+    /// The HTTP status a server answers with for this error class.
+    pub fn http_status(self) -> u16 {
+        match self {
+            ErrorCode::InvalidInput | ErrorCode::InvalidTimeout | ErrorCode::QueryError => 400,
+            ErrorCode::ReservedDatabase => 403,
+            ErrorCode::NotFound | ErrorCode::DatabaseNotFound => 404,
+            ErrorCode::ConceptRetired
+            | ErrorCode::ConceptIdCollision
+            | ErrorCode::BeliefTierWrite
+            | ErrorCode::EntrenchmentViolation
+            | ErrorCode::TypeChangeReferenced
+            | ErrorCode::TypeChangeShared => 409,
+            ErrorCode::NotExecutable => 422,
+            ErrorCode::TypedbAuthFailed => 502,
+            ErrorCode::TypedbUnreachable => 503,
+            ErrorCode::ConfigError
+            | ErrorCode::SchemaError
+            | ErrorCode::TypedbConnectionConfig
+            | ErrorCode::OrchestratorError
+            | ErrorCode::StorageError
+            | ErrorCode::IoError
+            | ErrorCode::Internal => 500,
+        }
+    }
+}
+
 /// The wire form of a [`RuntimeError`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ErrorEnvelope {
@@ -1008,6 +1035,38 @@ mod tests {
                 assert_eq!(message, "contest requires at least two claims");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_error_code_has_its_http_status() {
+        use ErrorCode::*;
+        let table = [
+            (InvalidInput, 400),
+            (InvalidTimeout, 400),
+            (QueryError, 400),
+            (ReservedDatabase, 403),
+            (NotFound, 404),
+            (DatabaseNotFound, 404),
+            (ConceptRetired, 409),
+            (ConceptIdCollision, 409),
+            (BeliefTierWrite, 409),
+            (EntrenchmentViolation, 409),
+            (TypeChangeReferenced, 409),
+            (TypeChangeShared, 409),
+            (NotExecutable, 422),
+            (TypedbAuthFailed, 502),
+            (TypedbUnreachable, 503),
+            (ConfigError, 500),
+            (SchemaError, 500),
+            (TypedbConnectionConfig, 500),
+            (OrchestratorError, 500),
+            (StorageError, 500),
+            (IoError, 500),
+            (Internal, 500),
+        ];
+        for (code, status) in table {
+            assert_eq!(code.http_status(), status, "{code:?}");
         }
     }
 
