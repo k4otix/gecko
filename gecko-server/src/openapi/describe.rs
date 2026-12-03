@@ -147,6 +147,7 @@ impl_describe_handler!(A1);
 impl_describe_handler!(A1, A2);
 impl_describe_handler!(A1, A2, A3);
 impl_describe_handler!(A1, A2, A3, A4);
+impl_describe_handler!(A1, A2, A3, A4, A5);
 
 #[cfg(test)]
 mod tests {

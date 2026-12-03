@@ -41,6 +41,7 @@ use crate::routes::memory_write::{
     AnomalyBody, BeliefBody, EpisodeBody, RestsOnBody, RetractBody, SupersedeBody,
 };
 use crate::routes::query::QueryBody;
+use crate::routes::sync::{OkfSyncBody, SensorsSyncBody, StixSyncBody};
 use crate::routes::system::Health;
 use crate::{openapi, registered_routes};
 
@@ -1590,6 +1591,21 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "evidence": ["e-1"],
             }),
             deserializes::<DispositionBody>,
+        ),
+        (
+            "OkfSyncBody",
+            json!({"path": "/abs/bundle", "database": "ops"}),
+            deserializes::<OkfSyncBody>,
+        ),
+        (
+            "StixSyncBody",
+            json!({"path": "/abs/attack.json", "bundle_name": "attack"}),
+            deserializes::<StixSyncBody>,
+        ),
+        (
+            "SensorsSyncBody",
+            json!({"path": "/abs/sensors.yaml", "bundle_name": "sensors"}),
+            deserializes::<SensorsSyncBody>,
         ),
     ]
 }
