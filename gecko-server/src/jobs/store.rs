@@ -4,11 +4,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use gecko_runtime::{ErrorEnvelope, RuntimeEventView};
+use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
 use tokio::sync::broadcast;
 
 use super::model::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
-use crate::error::{ApiError, ServerErrorCode};
+use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
 
 /// The most events a job's buffer keeps; the terminal frame is never trimmed.
 pub const BUFFER_CAPACITY: usize = 1_000;
@@ -112,6 +112,14 @@ impl JobStore {
                 ServerErrorCode::TooManyJobs,
                 format!("at most {MAX_ACTIVE_JOBS} jobs may be queued or running at once"),
             ));
+        }
+        if inner.jobs.contains_key(&id) {
+            return Err(ApiError {
+                code: ApiErrorCode::Runtime(ErrorCode::Internal),
+                field: None,
+                message: format!("job {id} already exists"),
+                details: None,
+            });
         }
         inner.created += 1;
         let job = Job {
@@ -277,7 +285,7 @@ impl JobHandle {
             let coalesce = matches!(event, RuntimeEventView::ModelFileProgress { .. });
             if coalesce
                 && let Some(old) = job.latest_progress.take()
-                && let Some(pos) = job.buffer.iter().position(|e| e.seq == old)
+                && let Some(pos) = job.buffer.iter().rposition(|e| e.seq == old)
             {
                 job.buffer.remove(pos);
             }
@@ -289,7 +297,8 @@ impl JobHandle {
     }
 
     /// Writes the job's outcome into its record and emits the terminal frame. Ignored
-    /// once the job has finished.
+    /// once the job has finished. Success comes only after [`JobHandle::running`]; a
+    /// job may fail while still queued, and then has no `started_at`.
     pub fn finish(&self, outcome: Result<JobResult, ErrorEnvelope>) {
         self.with_job(|job, now| {
             let (created_at, started_at) = match job.record.state {
@@ -300,6 +309,11 @@ impl JobHandle {
                 } => (created_at, Some(started_at)),
                 JobState::Succeeded { .. } | JobState::Failed { .. } => return,
             };
+            debug_assert!(
+                outcome.is_err() || started_at.is_some(),
+                "job {} succeeded without running",
+                job.record.id
+            );
             job.record.state = match outcome {
                 Ok(result) => JobState::Succeeded {
                     created_at,
@@ -338,11 +352,10 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use chrono::TimeZone;
-    use gecko_runtime::{ErrorCode, ModelFetchOutcome, ModelFetchStatus};
+    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus};
     use tokio::sync::broadcast::error::TryRecvError;
 
     use super::*;
-    use crate::error::ApiErrorCode;
 
     fn log(i: usize) -> RuntimeEventView {
         RuntimeEventView::BundleWarning {
@@ -572,20 +585,62 @@ mod tests {
         let store = JobStore::default();
         let h = start(&store, JobKind::ModelFetch, None);
         h.running();
-        let first = store.subscribe(&h.id(), None).unwrap();
-        let second = store.subscribe(&h.id(), None).unwrap();
+        let subs = [
+            store.subscribe(&h.id(), None).unwrap(),
+            store.subscribe(&h.id(), None).unwrap(),
+        ];
         for i in 0..2_000 {
             h.progress(log(i));
         }
+        // Both overflow while the job runs, and resubscribe from what they sent.
+        let resubscribed: Vec<(u64, broadcast::Receiver<JobEvent>)> = subs
+            .into_iter()
+            .map(|sub| {
+                let mut last_sent = sub.backlog.last().unwrap().seq;
+                let mut rx = sub.live.unwrap();
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Lagged(_))));
+                let again = store.subscribe(&h.id(), Some(last_sent)).unwrap();
+                for event in &again.backlog {
+                    assert!(event.seq > last_sent);
+                    last_sent = event.seq;
+                }
+                assert_eq!(last_sent, 2_001);
+                (last_sent, again.live.expect("the job is still running"))
+            })
+            .collect();
+        h.progress(log(2_000));
         h.finish(ok());
-        for sub in [first, second] {
-            let mut rx = sub.live.unwrap();
-            assert!(matches!(rx.try_recv(), Err(TryRecvError::Lagged(_))));
-            let events = follow(&store, &h.id(), Some(sub.backlog.last().unwrap().seq));
-            let last = events.last().unwrap();
-            assert_eq!(last.seq, 2_002);
-            assert!(matches!(last.frame, JobFrame::Result { .. }));
+        for (mut last_sent, mut rx) in resubscribed {
+            let terminal = loop {
+                let event = rx.try_recv().expect("live events up to the terminal frame");
+                if event.seq <= last_sent {
+                    continue;
+                }
+                assert_eq!(event.seq, last_sent + 1);
+                last_sent = event.seq;
+                if event.is_terminal() {
+                    break event;
+                }
+            };
+            assert_eq!(terminal.seq, 2_003);
+            assert!(matches!(terminal.frame, JobFrame::Result { .. }));
         }
+    }
+
+    #[test]
+    fn a_duplicate_job_id_is_refused_and_keeps_the_first_job() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, Some("a"));
+        h.running();
+        let err = store
+            .create(h.id(), JobKind::SyncStix, Some("b".into()))
+            .err()
+            .expect("refused");
+        assert_eq!(err.code, ApiErrorCode::Runtime(ErrorCode::Internal));
+        let record = store.get(&h.id()).unwrap();
+        assert_eq!(record.kind, JobKind::SyncOkf);
+        assert_eq!(record.status(), JobStatus::Running);
+        assert_eq!(store.active_count(), 1);
     }
 
     #[test]
@@ -678,9 +733,11 @@ mod tests {
     fn finished_jobs_expire_after_an_hour() {
         let (store, now) = manual_clock();
         let old = start(&store, JobKind::SyncOkf, None);
+        old.running();
         old.finish(ok());
         advance(&now, TimeDelta::minutes(30));
         let recent = start(&store, JobKind::SyncOkf, None);
+        recent.running();
         recent.finish(ok());
         advance(&now, TimeDelta::minutes(31));
         assert!(
@@ -720,7 +777,9 @@ mod tests {
         let running = start(&store, JobKind::SyncOkf, Some("db"));
         running.running();
         for _ in 0..MAX_FINISHED_JOBS + 5 {
-            start(&store, JobKind::SyncOkf, None).finish(ok());
+            let done = start(&store, JobKind::SyncOkf, None);
+            done.running();
+            done.finish(ok());
         }
         advance(&now, TimeDelta::hours(5));
         start(&store, JobKind::SyncOkf, None);
