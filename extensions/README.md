@@ -88,7 +88,10 @@ extension's `name()`, not its `enabled` key; the two differ for the built-ins
 (`cyber` activates `cyber-gecko`). The S3 scope gate refuses an ungranted call before any layer sees it, and a server
 lost through `ctx.graph` is reported with the run as `TYPEDB_UNREACHABLE`. A layer
 never receives mem's writer; `edge_writer_for` gives it the writer bound to the edges
-an extension's schema declares.
+an extension's schema declares. That writer carries the run's write policy: in a run an MCP
+server starts, a belief derived by any method but `llm-synthesis` or `external-tool`, or
+written above `tool-derived`, is refused with an `EntrenchmentViolation` before anything
+is written, so a layer reports it to the playbook as the call's error.
 
 ## The schema fragment
 

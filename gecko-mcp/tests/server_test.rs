@@ -270,7 +270,10 @@ async fn instructions_state_the_agent_tier_rule_under_every_policy() {
     let info = client.peer_info().expect("the server introduced itself");
     let instructions = info.instructions.as_deref().expect("instructions");
     assert!(instructions.contains("llm-synthesis"), "{instructions}");
-    assert!(instructions.contains("`run`"), "{instructions}");
+    assert!(
+        instructions.contains("by a tool or by a playbook `run` starts"),
+        "{instructions}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

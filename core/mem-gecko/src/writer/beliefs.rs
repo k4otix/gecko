@@ -407,7 +407,8 @@ impl EpistemicWriter for MemWriter {
             (None, true) => Entrenchment::Llm.as_str(),
             (None, false) => old_entrenchment.as_deref().unwrap_or("inferred"),
         };
-        if new_entrenchment == Entrenchment::Llm.as_str() {
+        // A capped write had its `llm` confidence checked before the read.
+        if !capped && new_entrenchment == Entrenchment::Llm.as_str() {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
         if let Some(old_ent) = &old_entrenchment

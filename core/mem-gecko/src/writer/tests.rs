@@ -2748,7 +2748,11 @@ mod write_policy {
             confidence: Some(1.0),
             ..belief()
         };
-        supersede(&agent(&s), draft).await.expect_err("refused");
+        let err = supersede(&agent(&s), draft).await.expect_err("refused");
+        match err {
+            EpistemicError::InvalidInput(m) => assert!(m.contains("invariant 7"), "{m}"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
         untouched(&s);
     }
 
