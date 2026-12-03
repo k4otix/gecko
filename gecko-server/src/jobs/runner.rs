@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use gecko_runtime::{ErrorCode, ErrorEnvelope, Observer, RuntimeError};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
 
 use super::model::{JobId, JobKind, JobRecord, JobResult};
 use super::observer::JobObserver;
@@ -67,6 +68,7 @@ where
         handle,
         holds,
         permit: None,
+        work: None,
         finished: false,
     };
     let Some(record) = state.jobs.get(&id) else {
@@ -100,7 +102,9 @@ where
     run.handle.running();
     let id = run.handle.id();
     let observer: Arc<dyn Observer> = Arc::new(JobObserver(run.handle.clone()));
-    let outcome = match tokio::spawn(async move { work(observer).await }).await {
+    let task = tokio::spawn(async move { work(observer).await });
+    run.work = Some(task.abort_handle());
+    let outcome = match task.await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(error)) => Err(error.to_envelope()),
         Err(error) if error.is_panic() => {
@@ -127,11 +131,14 @@ fn internal(message: &str) -> ErrorEnvelope {
 /// A started job's handle with the holds and permit it keeps until it finishes.
 ///
 /// Dropped without [`Finisher::finish`], as when the job's task is cancelled, it
-/// fails the job, so no job stays active forever.
+/// aborts the job's work and fails the job, so no job stays active forever and no
+/// work outlives the holds it ran under.
 struct Finisher {
     handle: JobHandle,
     holds: Vec<HoldGuard>,
     permit: Option<OwnedSemaphorePermit>,
+    /// The task running the job's work, once it has started.
+    work: Option<AbortHandle>,
     finished: bool,
 }
 
@@ -149,6 +156,9 @@ impl Finisher {
 impl Drop for Finisher {
     fn drop(&mut self) {
         if !self.finished {
+            if let Some(work) = self.work.take() {
+                work.abort();
+            }
             self.finish(Err(internal("the job was abandoned before it finished")));
         }
     }
@@ -493,6 +503,98 @@ mod tests {
         );
         assert!(state.locks.holders(Some(DB)).is_empty());
         assert!(state.jobs.get(&id).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_permit_semaphore_fails_the_queued_job() {
+        let state = state();
+        let runs = Arc::new(Semaphore::new(0));
+        let mut plan = sync_plan(&state);
+        plan.permit = Some(runs.clone());
+        let id = plan.id;
+        start_job(&state, plan, |_| async { Ok(outcome()) }).unwrap();
+        runs.close();
+        let (events, holders) = follow(&state, id).await;
+        assert!(holders.is_empty());
+        let record = terminal_record(&events);
+        assert_eq!(failure(record).code, gecko_runtime::ErrorCode::Internal);
+        match &record.state {
+            JobState::Failed { started_at, .. } => assert!(started_at.is_none()),
+            other => panic!("expected failed, got {other:?}"),
+        }
+        assert_eq!(state.jobs.active_count(), 0);
+    }
+
+    /// A finisher over a fresh job on [`DB`] holding the plan's holds.
+    fn finisher(state: &AppState) -> (JobId, Finisher) {
+        let plan = sync_plan(state);
+        let handle = state
+            .jobs
+            .create(plan.id, plan.kind, plan.database)
+            .unwrap();
+        let run = Finisher {
+            handle,
+            holds: plan.holds,
+            permit: None,
+            work: None,
+            finished: false,
+        };
+        (plan.id, run)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finisher_dropped_unfinished_fails_the_job_and_releases_its_holds() {
+        let state = state();
+        let (id, run) = finisher(&state);
+        assert_eq!(state.locks.holders(Some(DB)).len(), 1);
+        drop(run);
+        assert!(state.locks.holders(Some(DB)).is_empty());
+        let record = state.jobs.get(&id).unwrap();
+        assert_eq!(failure(&record).code, gecko_runtime::ErrorCode::Internal);
+        match &record.state {
+            JobState::Failed { started_at, .. } => assert!(started_at.is_none()),
+            other => panic!("expected failed, got {other:?}"),
+        }
+        assert_eq!(state.jobs.active_count(), 0);
+    }
+
+    /// Signals when the future holding it is dropped.
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_job_task_aborts_its_work() {
+        let state = state();
+        let (id, run) = finisher(&state);
+        let started = Arc::new(Notify::new());
+        let signal_started = started.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let outer = tokio::spawn(run_job(run, None, move |_| async move {
+            let _signal = DropSignal(Some(dropped_tx));
+            signal_started.notify_one();
+            std::future::pending::<()>().await;
+            Ok(outcome())
+        }));
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("the work starts");
+        outer.abort();
+        assert!(outer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(10), dropped_rx)
+            .await
+            .expect("the work is aborted")
+            .unwrap();
+        assert!(state.locks.holders(Some(DB)).is_empty());
+        let record = state.jobs.get(&id).unwrap();
+        assert_eq!(failure(&record).code, gecko_runtime::ErrorCode::Internal);
+        assert_eq!(state.jobs.active_count(), 0);
     }
 
     #[tokio::test]

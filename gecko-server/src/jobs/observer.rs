@@ -8,7 +8,7 @@ use super::store::JobHandle;
 ///
 /// It never blocks: each event is one short critical section of the job store and a
 /// non-blocking broadcast, so it is safe on async workers and blocking threads alike.
-pub struct JobObserver(pub JobHandle);
+pub struct JobObserver(pub(crate) JobHandle);
 
 impl Observer for JobObserver {
     fn event(&self, event: RuntimeEvent) {
