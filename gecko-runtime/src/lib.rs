@@ -47,7 +47,7 @@ pub use mem_gecko::reads::{
     Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
     SurfacedView,
 };
-pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
     DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,

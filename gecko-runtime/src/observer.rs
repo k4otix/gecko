@@ -6,10 +6,14 @@
 
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use gecko_engine::syncer::bundle::SyncResult;
 
 /// What kind of source a bundle is parsed from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub enum BundleKind {
     /// An OKF documentation bundle.
     Okf,
@@ -107,6 +111,202 @@ pub enum RuntimeEvent {
     },
 }
 
+/// A serializable view of a [`RuntimeEvent`], tagged by `name`, for clients that
+/// receive progress over the wire. Each variant mirrors the event variant of the
+/// same name; paths are rendered as strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "name", rename_all = "snake_case")]
+pub enum RuntimeEventView {
+    /// See [`RuntimeEvent::BringingUpTypeDb`].
+    BringingUpTypeDb { version: String, address: String },
+    /// See [`RuntimeEvent::DownloadingTypeDb`].
+    DownloadingTypeDb {
+        version: String,
+        archive: String,
+        url: String,
+    },
+    /// See [`RuntimeEvent::ParsingBundle`].
+    ParsingBundle { kind: BundleKind, path: String },
+    /// See [`RuntimeEvent::BundleConceptsFound`].
+    BundleConceptsFound {
+        kind: BundleKind,
+        count: usize,
+        bundle_name: String,
+        database: String,
+    },
+    /// See [`RuntimeEvent::StixLinking`].
+    StixLinking { typed: usize, requirements: usize },
+    /// See [`RuntimeEvent::BundleWarning`].
+    BundleWarning { message: String },
+    /// See [`RuntimeEvent::SyncCompleted`].
+    SyncCompleted { result: SyncResult },
+    /// See [`RuntimeEvent::SensorNotice`].
+    SensorNotice { message: String },
+    /// See [`RuntimeEvent::FetchingModel`].
+    FetchingModel {
+        model_id: String,
+        dest: String,
+        mirror: Option<String>,
+        source: String,
+    },
+    /// See [`RuntimeEvent::FetchingModelFile`].
+    FetchingModelFile { filename: String, url: String },
+    /// See [`RuntimeEvent::ModelFileProgress`]; `total` is null when the server
+    /// announced no size.
+    ModelFileProgress {
+        filename: String,
+        received: u64,
+        total: Option<u64>,
+    },
+    /// See [`RuntimeEvent::ModelFileVerified`].
+    ModelFileVerified { filename: String },
+    /// See [`RuntimeEvent::ModelFileHashed`].
+    ModelFileHashed { filename: String, sha256: String },
+    /// See [`RuntimeEvent::ModelFetchEnded`].
+    ModelFetchEnded,
+    /// See [`RuntimeEvent::DatabaseDropped`].
+    DatabaseDropped { database: String },
+    /// See [`RuntimeEvent::IndexRemoved`].
+    IndexRemoved { path: String },
+    /// See [`RuntimeEvent::IndexWarning`].
+    IndexWarning { message: String },
+    /// See [`RuntimeEvent::IndexNotSaved`].
+    IndexNotSaved { database: String, reason: String },
+    /// See [`RuntimeEvent::ExecutingPlaybook`].
+    ExecutingPlaybook { concept_id: String },
+    /// See [`RuntimeEvent::PlaybookResolved`].
+    PlaybookResolved {
+        concept_id: String,
+        extensions: Vec<String>,
+        engine: String,
+    },
+    /// See [`RuntimeEvent::PlaybookLog`].
+    PlaybookLog { line: String },
+    /// See [`RuntimeEvent::PlaybookLogsTruncated`].
+    PlaybookLogsTruncated {
+        limit_bytes: usize,
+        limit_lines: usize,
+    },
+}
+
+impl From<&RuntimeEvent> for RuntimeEventView {
+    fn from(event: &RuntimeEvent) -> Self {
+        use RuntimeEvent as E;
+        match event {
+            E::BringingUpTypeDb { version, address } => Self::BringingUpTypeDb {
+                version: version.clone(),
+                address: address.clone(),
+            },
+            E::DownloadingTypeDb {
+                version,
+                archive,
+                url,
+            } => Self::DownloadingTypeDb {
+                version: version.clone(),
+                archive: archive.display().to_string(),
+                url: url.clone(),
+            },
+            E::ParsingBundle { kind, path } => Self::ParsingBundle {
+                kind: *kind,
+                path: path.display().to_string(),
+            },
+            E::BundleConceptsFound {
+                kind,
+                count,
+                bundle_name,
+                database,
+            } => Self::BundleConceptsFound {
+                kind: *kind,
+                count: *count,
+                bundle_name: bundle_name.clone(),
+                database: database.clone(),
+            },
+            E::StixLinking {
+                typed,
+                requirements,
+            } => Self::StixLinking {
+                typed: *typed,
+                requirements: *requirements,
+            },
+            E::BundleWarning { message } => Self::BundleWarning {
+                message: message.clone(),
+            },
+            E::SyncCompleted { result } => Self::SyncCompleted {
+                result: result.clone(),
+            },
+            E::SensorNotice { message } => Self::SensorNotice {
+                message: message.clone(),
+            },
+            E::FetchingModel {
+                model_id,
+                dest,
+                mirror,
+                source,
+            } => Self::FetchingModel {
+                model_id: model_id.clone(),
+                dest: dest.display().to_string(),
+                mirror: mirror.clone(),
+                source: source.clone(),
+            },
+            E::FetchingModelFile { filename, url } => Self::FetchingModelFile {
+                filename: filename.clone(),
+                url: url.clone(),
+            },
+            E::ModelFileProgress {
+                filename,
+                received,
+                total,
+            } => Self::ModelFileProgress {
+                filename: filename.clone(),
+                received: *received,
+                total: *total,
+            },
+            E::ModelFileVerified { filename } => Self::ModelFileVerified {
+                filename: filename.clone(),
+            },
+            E::ModelFileHashed { filename, sha256 } => Self::ModelFileHashed {
+                filename: filename.clone(),
+                sha256: sha256.clone(),
+            },
+            E::ModelFetchEnded => Self::ModelFetchEnded,
+            E::DatabaseDropped { database } => Self::DatabaseDropped {
+                database: database.clone(),
+            },
+            E::IndexRemoved { path } => Self::IndexRemoved {
+                path: path.display().to_string(),
+            },
+            E::IndexWarning { message } => Self::IndexWarning {
+                message: message.clone(),
+            },
+            E::IndexNotSaved { database, reason } => Self::IndexNotSaved {
+                database: database.clone(),
+                reason: reason.clone(),
+            },
+            E::ExecutingPlaybook { concept_id } => Self::ExecutingPlaybook {
+                concept_id: concept_id.clone(),
+            },
+            E::PlaybookResolved {
+                concept_id,
+                extensions,
+                engine,
+            } => Self::PlaybookResolved {
+                concept_id: concept_id.clone(),
+                extensions: extensions.clone(),
+                engine: engine.clone(),
+            },
+            E::PlaybookLog { line } => Self::PlaybookLog { line: line.clone() },
+            E::PlaybookLogsTruncated {
+                limit_bytes,
+                limit_lines,
+            } => Self::PlaybookLogsTruncated {
+                limit_bytes: *limit_bytes,
+                limit_lines: *limit_lines,
+            },
+        }
+    }
+}
+
 /// A sink for [`RuntimeEvent`]s.
 pub trait Observer: Send + Sync {
     /// Receives one event.
@@ -180,5 +380,35 @@ mod tests {
         let seen = recording.0.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].contains("BundleWarning"));
+    }
+
+    #[test]
+    fn runtime_event_views_serialize_tagged() {
+        let json = |e: RuntimeEvent| serde_json::to_value(RuntimeEventView::from(&e)).unwrap();
+        assert_eq!(
+            json(RuntimeEvent::ParsingBundle {
+                kind: BundleKind::Okf,
+                path: "/a/b".into(),
+            }),
+            serde_json::json!({"name": "parsing_bundle", "kind": "okf", "path": "/a/b"})
+        );
+        assert_eq!(
+            json(RuntimeEvent::ModelFileProgress {
+                filename: "f".into(),
+                received: 3,
+                total: None,
+            }),
+            serde_json::json!({
+                "name": "model_file_progress", "filename": "f", "received": 3, "total": null
+            })
+        );
+        assert_eq!(
+            json(RuntimeEvent::PlaybookLog { line: "hi".into() }),
+            serde_json::json!({"name": "playbook_log", "line": "hi"})
+        );
+        assert_eq!(
+            json(RuntimeEvent::ModelFetchEnded),
+            serde_json::json!({"name": "model_fetch_ended"})
+        );
     }
 }
