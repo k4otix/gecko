@@ -413,6 +413,8 @@ mode = "orchestrated"
 # token_file = "/abs/path"   # optional; an absolute file readable by its owner alone
 # allowed_origins = []       # browser origins that may call, as scheme://host[:port]
 # allow_query = false        # true serves the admin TypeQL route
+# allowed_roots = []         # absolute folders; non-empty serves the sync routes for bundle directories inside one
+# max_concurrent_runs = 4    # playbook runs beyond this wait for a permit
 "#
 }
 

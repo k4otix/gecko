@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use gecko_runtime::GeckoRuntime;
 use gecko_runtime::doctor::DoctorOpts;
+use gecko_runtime::policy::AllowedRoots;
+use tokio::sync::Semaphore;
 
 use crate::config::ServerConfig;
 use crate::locks::DbLocks;
@@ -19,6 +21,10 @@ pub struct AppState {
     pub host: HostAllow,
     pub locks: DbLocks,
     pub doctor: Arc<DoctorOpts>,
+    /// The directories sync routes may read from; empty disables those routes.
+    pub roots: Arc<AllowedRoots>,
+    /// Permits for concurrent playbook runs.
+    pub runs: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -31,6 +37,7 @@ impl AppState {
         bound_port: u16,
         doctor: DoctorOpts,
     ) -> AppState {
+        let runs = Arc::new(Semaphore::new(cfg.max_concurrent_runs.get()));
         AppState {
             rt,
             cfg: Arc::new(cfg),
@@ -38,6 +45,14 @@ impl AppState {
             host: HostAllow::new(bound_port),
             locks: DbLocks::default(),
             doctor: Arc::new(doctor),
+            roots: Arc::new(AllowedRoots::default()),
+            runs,
         }
+    }
+
+    /// This state with `roots` as the directories sync routes may read from.
+    pub fn with_roots(mut self, roots: AllowedRoots) -> AppState {
+        self.roots = Arc::new(roots);
+        self
     }
 }

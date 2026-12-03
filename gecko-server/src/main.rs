@@ -11,9 +11,9 @@ use std::time::Duration;
 use clap::Parser;
 use gecko_runtime::config::{PathEnv, cache_root};
 use gecko_runtime::doctor::DoctorOpts;
-use gecko_runtime::policy::{absolute_required, validate_absolute_paths};
+use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
-use gecko_server::config::ServerConfig;
+use gecko_server::config::{ServerConfig, merged_roots};
 use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
 use tracing_subscriber::EnvFilter;
@@ -77,6 +77,11 @@ struct Cli {
     /// missing, and exit.
     #[arg(long)]
     print_token: bool,
+
+    /// A directory sync routes may read bundles from; repeatable, added to
+    /// `[server] allowed_roots`. Must be absolute.
+    #[arg(long = "allow-root", value_name = "DIR")]
+    allow_root: Vec<PathBuf>,
 }
 
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
@@ -126,6 +131,7 @@ struct Loaded {
     server: ServerConfig,
     cache_root: Option<PathBuf>,
     port: u16,
+    roots: AllowedRoots,
 }
 
 /// Reads gecko.toml and runs the startup path checks: every configured path must be
@@ -141,7 +147,18 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
     let server = ServerConfig::parse(&text, &cli.config)?;
     // The checks read the environment and may touch the filesystem, so they run off
     // the async workers.
-    let (gecko, root) = tokio::task::spawn_blocking(move || {
+    let flag_roots = cli.allow_root.clone();
+    let cfg_roots = server.allowed_roots.clone();
+    let (gecko, root, roots) = tokio::task::spawn_blocking(move || {
+        let roots = flag_roots
+            .iter()
+            .try_for_each(|r| absolute_required("--allow-root", r))
+            .and_then(|()| {
+                AllowedRoots::new(
+                    "server.allowed_roots",
+                    &merged_roots(&cfg_roots, &flag_roots),
+                )
+            });
         let checked =
             validate_absolute_paths(&gecko, &PathEnv::from_process()).and_then(
                 |()| match cache_root(&gecko) {
@@ -149,17 +166,19 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
                     Err(_) => Ok(None),
                 },
             );
-        (gecko, checked)
+        (gecko, checked, roots)
     })
     .await
     .map_err(|e| RuntimeError::internal("checking the startup configuration", e))?;
     let cache_root = root?;
+    let roots = roots?;
     let port = cli.port.unwrap_or(server.port);
     Ok(Loaded {
         gecko,
         server,
         cache_root,
         port,
+        roots,
     })
 }
 
@@ -225,7 +244,8 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         only: None,
     };
     let rt = GeckoRuntime::new(loaded.gecko, conn);
-    let state = AppState::new(rt.clone(), loaded.server, token, bound_port, doctor);
+    let state = AppState::new(rt.clone(), loaded.server, token, bound_port, doctor)
+        .with_roots(loaded.roots);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {
