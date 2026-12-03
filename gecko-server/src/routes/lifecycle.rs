@@ -54,22 +54,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
 }
 
 /// The lifecycle hold `up` takes.
+#[doc(hidden)]
 pub fn hold_up(locks: &DbLocks, holder: Holder) -> Result<HoldGuard, Conflict> {
     locks.try_lifecycle(LifecycleScope::Up, holder)
 }
 
 /// The lifecycle hold `down` takes.
+#[doc(hidden)]
 pub fn hold_down(locks: &DbLocks, holder: Holder) -> Result<HoldGuard, Conflict> {
     locks.try_lifecycle(LifecycleScope::Down, holder)
 }
 
 /// The named hold a model fetch takes.
+#[doc(hidden)]
 pub fn hold_model(locks: &DbLocks, holder: Holder) -> Result<HoldGuard, Conflict> {
     locks.try_named("model", holder)
 }
 
 /// Starts a database-less job of `kind`: mints its id, takes its hold in that id's
 /// name with `take_hold` (a conflict is `409` and no job exists), then starts `work`.
+#[doc(hidden)]
 pub fn lifecycle_job<F, Fut>(
     state: &AppState,
     kind: JobKind,
