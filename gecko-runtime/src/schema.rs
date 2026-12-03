@@ -71,6 +71,11 @@ mod tests {
     #[test]
     fn doctor_report_has_a_schema() {
         let schema = schema_of::<DoctorReport>();
-        assert!(!properties(&schema).is_empty());
+        let props = properties(&schema);
+        let required = required(&schema);
+        for field in ["ok", "checks"] {
+            assert!(props.contains_key(field), "{field} not in {props:?}");
+            assert!(required.contains(&field), "{field} not in {required:?}");
+        }
     }
 }

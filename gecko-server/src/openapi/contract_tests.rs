@@ -45,10 +45,19 @@ const COMPONENTS_PATH: &str = "#/components/schemas/";
 fn committed_openapi_matches_the_code() {
     let generated = openapi().to_pretty_json();
     if std::env::var_os("UPDATE_OPENAPI").is_some_and(|v| v == "1") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "UPDATE_OPENAPI=1 rewrites openapi.json instead of checking it, so CI \
+             refuses it; run `just openapi` locally and commit the result"
+        );
         std::fs::write(OPENAPI_PATH, &generated).expect("write openapi.json");
         return;
     }
-    let committed = std::fs::read_to_string(OPENAPI_PATH).unwrap_or_default();
+    let committed = match std::fs::read_to_string(OPENAPI_PATH) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("cannot read {OPENAPI_PATH}: {e}"),
+    };
     assert!(
         committed == generated,
         "gecko-server/openapi.json is out of date with the code; run `just openapi` \
@@ -988,6 +997,10 @@ fn fixtures() -> Vec<(&'static str, Value)> {
 
     // Playbook runs.
     for execution in executions() {
+        if let Some(failure) = execution.failure() {
+            add("ExecutionFailure", v(failure.clone()));
+            add("FailureKind", v(failure.kind));
+        }
         add("ExecutionOutcome", v(execution.clone()));
         add(
             "RunOutcome",
@@ -1050,35 +1063,49 @@ fn reachable(
     }
 }
 
+/// Whether `schema` is a bare string, integer, number or boolean with no enumeration
+/// or alternatives, which any value of that type satisfies.
+fn plain_scalar(schema: &Value) -> bool {
+    let scalar = matches!(
+        schema["type"].as_str(),
+        Some("string" | "integer" | "number" | "boolean")
+    );
+    scalar
+        && ["enum", "oneOf", "anyOf", "const"]
+            .iter()
+            .all(|key| schema.get(key).is_none())
+}
+
 #[test]
 fn every_response_schema_has_a_fixture() {
     let doc = openapi();
     let doc = doc.as_json();
-    let components = doc["components"]["schemas"].as_object().unwrap();
+    let all = self::components();
     let mut reached = BTreeSet::new();
     for item in doc["paths"].as_object().unwrap().values() {
         for op in item.as_object().unwrap().values() {
             for (status, response) in op["responses"].as_object().unwrap() {
                 if status.starts_with('2') {
-                    reachable(response, components, &mut reached);
+                    reachable(response, &all, &mut reached);
                 }
             }
         }
+    }
+    for name in ["RunOutcome", "ExecutionOutcome"] {
+        reachable(
+            &json!({"$ref": format!("{COMPONENTS_PATH}{name}")}),
+            &all,
+            &mut reached,
+        );
     }
     assert!(!reached.is_empty());
     let named: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
     let missing: Vec<&String> = reached
         .iter()
-        .filter(|name| {
-            let schema = &components[name.as_str()];
-            let object = schema["type"] == "object" || schema.get("oneOf").is_some();
-            let enumeration = schema.get("enum").is_some();
-            (object || enumeration) && !named.contains(name.as_str())
-        })
+        .filter(|name| !plain_scalar(&all[name.as_str()]) && !named.contains(name.as_str()))
         .collect();
     assert!(missing.is_empty(), "no fixture for {missing:?}");
 
-    let all = self::components();
     let unknown: Vec<&&str> = named.iter().filter(|n| !all.contains_key(**n)).collect();
     assert!(
         unknown.is_empty(),
@@ -1319,4 +1346,43 @@ fn the_validator_refuses_what_the_wire_never_sends() {
     let execution = &components["ExecutionOutcome"];
     let required = execution["required"].as_array().unwrap();
     assert!(required.contains(&json!("success")), "{execution}");
+}
+
+#[test]
+fn optional_kebab_enums_keep_their_wire_shape() {
+    let doc = openapi();
+    let schemas = &doc.as_json()["components"]["schemas"];
+    let kebab = json!(["axiom", "user-stated", "tool-derived", "inferred", "llm"]);
+    let mut nullable = kebab.as_array().unwrap().clone();
+    nullable.push(Value::Null);
+
+    let row = &schemas["BeliefRow"];
+    assert!(
+        row["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("entrenchment")),
+        "{row}"
+    );
+    let entrenchment = &row["properties"]["entrenchment"];
+    assert_eq!(
+        entrenchment["type"],
+        json!(["string", "null"]),
+        "{entrenchment}"
+    );
+    assert_eq!(
+        entrenchment["enum"],
+        Value::Array(nullable),
+        "{entrenchment}"
+    );
+
+    let check = &schemas["CheckResult"];
+    assert!(
+        !check["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fix")),
+        "{check}"
+    );
+    assert_eq!(check["properties"]["fix"]["type"], "string", "{check}");
 }
