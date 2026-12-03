@@ -237,6 +237,8 @@ async fn sync_in_one_transaction(
     extension_writes: &[GraphWrite],
     belief_tier_root: &str,
 ) -> Result<SyncResult, DbError> {
+    // One instant stamps the bundle's `synced-at` and any retirement in this sync.
+    let now = Utc::now();
     // Refuse an out-of-range timeout before opening the transaction.
     if let Some((concept_id, value)) = manifest.concepts.iter().find_map(|c| {
         c.timeout_ms
@@ -356,7 +358,7 @@ async fn sync_in_one_transaction(
     }
 
     // 4. Ensure the bundle entity and its metadata.
-    upsert_bundle(&tx, manifest, has_okf_version, has_okf_license).await?;
+    upsert_bundle(&tx, manifest, has_okf_version, has_okf_license, now).await?;
 
     // 5. Garbage-collect orphans: retire those this bundle owns alone that a
     //    belief edge references (unless already retired), delete the rest it owns
@@ -378,7 +380,7 @@ async fn sync_in_one_transaction(
         .collect();
     if !retire_ids.is_empty() {
         let required = required_attributes(&schema)?;
-        retire_concepts(&tx, &retire_ids, &surface, &required, Utc::now()).await?;
+        retire_concepts(&tx, &retire_ids, &surface, &required, now).await?;
     }
     delete_concepts_gc(&tx, &delete_ids, &surface).await?;
     // Retyped concepts go the same way, to be inserted under their new type in 6.
@@ -499,12 +501,14 @@ async fn run_rows(
 /// `description`, `okf-version` and `okf-license` with the values the bundle declares
 /// now. `has_okf_version` and `has_okf_license` say whether the schema defines those
 /// attributes; without one, its delete is skipped, and a bundle that declares the
-/// value fails the sync on the insert.
+/// value fails the sync on the insert. It also replaces `synced-at` with `now`, so
+/// every sync leaves exactly one stamp.
 async fn upsert_bundle(
     tx: &Transaction,
     manifest: &OkfBundle,
     has_okf_version: bool,
     has_okf_license: bool,
+    now: DateTime<Utc>,
 ) -> Result<(), DbError> {
     run_rows(
         tx,
@@ -537,6 +541,26 @@ async fn upsert_bundle(
     ] {
         replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref(), defined).await?;
     }
+
+    run_rows(
+        tx,
+        "given $name: string; \
+         match $b isa bundle, has bundle-name $bn; $bn == $name; \
+               $b has synced-at $v; \
+         delete has $v of $b;",
+        &["name"],
+        vec![vec![str_entry(&manifest.bundle_name)]],
+    )
+    .await?;
+    run_rows(
+        tx,
+        "given $name: string, $v: datetime; \
+         match $b isa bundle, has bundle-name $bn; $bn == $name; \
+         insert $b has synced-at == $v;",
+        &["name", "v"],
+        vec![vec![str_entry(&manifest.bundle_name), dt_entry(&now)]],
+    )
+    .await?;
     Ok(())
 }
 
