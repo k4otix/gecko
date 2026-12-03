@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::document::{Operation, ParamIn, Schemas};
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
+use crate::jobs::Accepted;
 use crate::state::AppState;
 
 /// A handler argument that documents what it reads from the request.
@@ -114,6 +115,13 @@ impl<T: JsonSchema> DescribeOutput for Result<ApiJson<T>, ApiError> {
     fn describe(op: &mut Operation, schemas: &mut Schemas) {
         let schema = schemas.response::<T>();
         op.set_response(200, "OK", "application/json", schema);
+    }
+}
+
+impl<T: JsonSchema> DescribeOutput for Result<Accepted<T>, ApiError> {
+    fn describe(op: &mut Operation, schemas: &mut Schemas) {
+        let schema = schemas.response::<T>();
+        op.set_response(202, "Accepted", "application/json", schema);
     }
 }
 
@@ -228,6 +236,36 @@ mod tests {
         let mut builder = DocBuilder::default();
         let mut op = Operation::default();
         <ApiQuery<EitherQuery> as DescribeInput>::describe(&mut op, builder.schemas());
+    }
+
+    #[test]
+    fn an_accepted_job_documents_202_with_its_record() {
+        let mut builder = DocBuilder::default();
+        let mut op = Operation::default();
+        <Result<Accepted<crate::jobs::JobRecord>, ApiError> as DescribeOutput>::describe(
+            &mut op,
+            builder.schemas(),
+        );
+        builder.add(
+            &Method::POST,
+            "/t",
+            Op {
+                id: "t",
+                summary: "t",
+                tag: "t",
+                errors: &[],
+            },
+            op,
+        );
+        let doc = builder.finish();
+        let responses = &doc.as_json()["paths"]["/t"]["post"]["responses"];
+        assert_eq!(
+            responses["202"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/JobRecord"}),
+            "{responses}"
+        );
+        assert!(responses.get("200").is_none(), "{responses}");
+        assert!(doc.as_json()["components"]["schemas"]["JobRecord"].is_object());
     }
 
     #[test]
