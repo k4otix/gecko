@@ -1,6 +1,8 @@
 //! The typed route registry: one call adds an axum route and its OpenAPI operation,
 //! with the request and response types read from the handler's signature.
 
+#[cfg(all(test, feature = "cyber"))]
+mod contract_tests;
 mod describe;
 mod document;
 

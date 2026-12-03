@@ -55,6 +55,10 @@ test-model: up
 # everything (slow; pulls the model)
 test-all: test test-it test-model
 
+# regenerate gecko-server/openapi.json, the contract gecko-studio generates its types from
+openapi:
+    UPDATE_OPENAPI=1 cargo test -p gecko-server --no-default-features --features cyber --lib contract_tests
+
 # ---------- run / orchestrate ----------
 
 # start the orchestrated TypeDB (idempotent: no-op if already running)
