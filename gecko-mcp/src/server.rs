@@ -1,9 +1,9 @@
 //! The MCP server: the tools over one [`Database`], filtered by a [`ToolPolicy`].
 
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gecko_runtime::policy::{AllowedRoots, CheckedDir};
 use gecko_runtime::{
     ActorName, BeliefListOpts, BeliefState, MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE,
     MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES, PlaybookListOpts, ProvenanceOpts, Visibility,
@@ -508,38 +508,20 @@ fn refused() -> RuntimeError {
     }
 }
 
-/// Canonicalizes an absolute `raw` and accepts it only as a directory under one of the
-/// canonical `roots`. Every refusal carries the same message, so the answer says
-/// nothing about what exists on disk.
+/// Accepts an absolute `raw` only as a directory under one of `roots`. Every refusal
+/// carries the same message, so the answer says nothing about what exists on disk.
 pub(crate) async fn check_bundle_path(
-    roots: &[PathBuf],
+    roots: &AllowedRoots,
     raw: &str,
-) -> Result<PathBuf, RuntimeError> {
-    if !Path::new(raw).is_absolute() {
-        return Err(refused());
-    }
-    let canonical = tokio::fs::canonicalize(raw).await.map_err(|_| refused())?;
-    let is_dir = tokio::fs::metadata(&canonical)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if is_dir && roots.iter().any(|root| canonical.starts_with(root)) {
-        Ok(canonical)
-    } else {
-        Err(refused())
-    }
+) -> Result<CheckedDir, RuntimeError> {
+    roots.check_dir(raw).await.map_err(|_| refused())
 }
 
-/// Confirms, just before a sync reads it, that the last component of the `canonical`
-/// path [`check_bundle_path`] accepted is still a directory and not a symlink; a
-/// refusal carries the same message. It checks only that leaf: an intermediate
-/// component swapped for a symlink is not caught, and the leaf itself can still be
-/// swapped between this check and the parse `sync_okf` runs on the blocking pool.
-pub(crate) async fn recheck_bundle_dir(canonical: &Path) -> Result<(), RuntimeError> {
-    match tokio::fs::symlink_metadata(canonical).await {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
-        _ => Err(refused()),
-    }
+/// Confirms, just before a sync reads it, that the directory [`check_bundle_path`]
+/// accepted is still a directory and not a symlink (see [`CheckedDir::recheck`]); a
+/// refusal carries the same message.
+pub(crate) async fn recheck_bundle_dir(checked: &CheckedDir) -> Result<(), RuntimeError> {
+    checked.recheck().await.map_err(|_| refused())
 }
 
 /// An MCP server over one GECKO database. Each `run`, `sync` and index-touching
@@ -942,17 +924,17 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let canonical = match check_bundle_path(self.policy.sync_roots(), &input.bundle_path).await
+        let checked = match check_bundle_path(self.policy.allowed_roots(), &input.bundle_path).await
         {
-            Ok(path) => path,
+            Ok(checked) => checked,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let obs = CollectingObserver::new(NoteKind::Sync);
         let db = self.db.with_observer(obs.clone());
-        if let Err(e) = recheck_bundle_dir(&canonical).await {
+        if let Err(e) = recheck_bundle_dir(&checked).await {
             return Ok(err_result(&e, vec![]));
         }
-        Ok(match db.sync_okf(&canonical).await {
+        Ok(match db.sync_okf(checked.path()).await {
             Ok(outcome) => sync_result(outcome),
             Err(e) => err_result(&e, obs.notes()),
         })
@@ -1181,6 +1163,7 @@ impl ServerHandler for GeckoMcp {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     fn tool_policy(allow_writes: bool) -> ToolPolicy {
         ToolPolicy::new(
@@ -1329,25 +1312,27 @@ mod tests {
         assert!(input.args.is_none());
     }
 
+    fn roots(root: &Path) -> AllowedRoots {
+        AllowedRoots::new("roots", &[root.to_path_buf()]).unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bundle_inside_a_root_is_accepted_canonically() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
         let raw = root.join("b/../b");
-        let path = check_bundle_path(std::slice::from_ref(&root), raw.to_str().unwrap())
+        let path = check_bundle_path(&roots(&root), raw.to_str().unwrap())
             .await
             .unwrap();
-        assert_eq!(path, root.join("b"));
+        assert_eq!(path.path(), root.join("b"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_relative_path_is_refused_not_resolved() {
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert!(cwd.join("src").is_dir(), "tests run from the package root");
-        let err = check_bundle_path(std::slice::from_ref(&cwd), "src")
-            .await
-            .unwrap_err();
+        let err = check_bundle_path(&roots(&cwd), "src").await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 
@@ -1356,12 +1341,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("f"), "x").unwrap();
-        let err = check_bundle_path(
-            std::slice::from_ref(&root),
-            root.join("f").to_str().unwrap(),
-        )
-        .await
-        .unwrap_err();
+        let err = check_bundle_path(&roots(&root), root.join("f").to_str().unwrap())
+            .await
+            .unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 
@@ -1370,12 +1352,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
-        let path = check_bundle_path(
-            std::slice::from_ref(&root),
-            root.join("b").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
+        let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
+            .await
+            .unwrap();
         recheck_bundle_dir(&path).await.unwrap();
     }
 
@@ -1386,14 +1365,11 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
-        let path = check_bundle_path(
-            std::slice::from_ref(&root),
-            root.join("b").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        std::fs::remove_dir(&path).unwrap();
-        std::os::unix::fs::symlink(outside.path(), &path).unwrap();
+        let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::remove_dir(path.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), path.path()).unwrap();
         let err = recheck_bundle_dir(&path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
@@ -1403,13 +1379,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
-        let path = check_bundle_path(
-            std::slice::from_ref(&root),
-            root.join("b").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        std::fs::remove_dir(&path).unwrap();
+        let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::remove_dir(path.path()).unwrap();
         let err = recheck_bundle_dir(&path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }

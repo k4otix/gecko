@@ -1,6 +1,6 @@
 //! Startup checks shared by the hosts that serve a runtime.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::RuntimeError;
 use crate::config::{GeckoConfig, PathEnv, path_sources};
@@ -44,6 +44,147 @@ pub fn validate_database_name(raw: &str) -> Result<String, RuntimeError> {
             message: message.to_string(),
         }),
         None => Ok(name.to_string()),
+    }
+}
+
+/// The one message every path refused by [`AllowedRoots`] carries, so a refusal says
+/// nothing about what exists on disk.
+pub const PATH_REFUSED: &str =
+    "the path is not an allowed directory or file under the configured roots";
+
+fn path_refused() -> RuntimeError {
+    RuntimeError::InvalidInput {
+        field: "path".to_string(),
+        message: PATH_REFUSED.to_string(),
+    }
+}
+
+/// Canonical directories a caller-supplied path must lie under; empty allows nothing.
+#[derive(Debug, Clone, Default)]
+pub struct AllowedRoots(Vec<PathBuf>);
+
+/// A canonical directory [`AllowedRoots::check_dir`] accepted.
+#[derive(Debug, Clone)]
+pub struct CheckedDir(PathBuf);
+
+/// A canonical regular file [`AllowedRoots::check_file`] accepted.
+#[derive(Debug, Clone)]
+pub struct CheckedFile(PathBuf);
+
+impl AllowedRoots {
+    /// Canonicalizes `roots`, each of which must be an absolute path to an existing
+    /// directory; a refusal is a configuration error naming `field`. Reads the
+    /// filesystem, so async code calls it off the async workers.
+    pub fn new(field: &str, roots: &[PathBuf]) -> Result<Self, RuntimeError> {
+        let mut canonical_roots = Vec::with_capacity(roots.len());
+        for root in roots {
+            absolute_required(field, root)?;
+            let canonical = std::fs::canonicalize(root).map_err(|e| {
+                RuntimeError::config(
+                    Some(field),
+                    &format!("{field} entry `{}` is unusable", root.display()),
+                    e,
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(RuntimeError::config_message(
+                    Some(field),
+                    format!("{field} entry `{}` is not a directory", root.display()),
+                ));
+            }
+            canonical_roots.push(canonical);
+        }
+        Ok(AllowedRoots(canonical_roots))
+    }
+
+    /// Whether no root is configured, so every path is refused.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The canonical roots.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// Canonicalizes an absolute `raw` and returns it if it lies under a root and
+    /// `wanted` accepts its metadata; every refusal is [`PATH_REFUSED`].
+    async fn check(
+        &self,
+        raw: &str,
+        wanted: fn(&std::fs::Metadata) -> bool,
+    ) -> Result<PathBuf, RuntimeError> {
+        if !Path::new(raw).is_absolute() {
+            return Err(path_refused());
+        }
+        let canonical = tokio::fs::canonicalize(raw)
+            .await
+            .map_err(|_| path_refused())?;
+        let kind_ok = tokio::fs::metadata(&canonical)
+            .await
+            .map(|m| wanted(&m))
+            .unwrap_or(false);
+        if kind_ok && self.0.iter().any(|root| canonical.starts_with(root)) {
+            Ok(canonical)
+        } else {
+            Err(path_refused())
+        }
+    }
+
+    /// Accepts an absolute `raw` only as a directory under one of the roots.
+    pub async fn check_dir(&self, raw: &str) -> Result<CheckedDir, RuntimeError> {
+        self.check(raw, std::fs::Metadata::is_dir)
+            .await
+            .map(CheckedDir)
+    }
+
+    /// Accepts an absolute `raw` only as a regular file under one of the roots.
+    pub async fn check_file(&self, raw: &str) -> Result<CheckedFile, RuntimeError> {
+        self.check(raw, std::fs::Metadata::is_file)
+            .await
+            .map(CheckedFile)
+    }
+}
+
+/// Refuses `path` unless its last component is, without following a symlink, of the
+/// kind `wanted` accepts.
+async fn recheck_leaf(
+    path: &Path,
+    wanted: fn(&std::fs::Metadata) -> bool,
+) -> Result<(), RuntimeError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if wanted(&meta) && !meta.file_type().is_symlink() => Ok(()),
+        _ => Err(path_refused()),
+    }
+}
+
+impl CheckedDir {
+    /// The canonical directory.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Confirms, just before the directory is read, that its last component is still
+    /// a directory and not a symlink; a refusal is [`PATH_REFUSED`]. An intermediate
+    /// component swapped for a symlink is not caught, and the leaf can still be
+    /// swapped between this check and the read.
+    pub async fn recheck(&self) -> Result<(), RuntimeError> {
+        recheck_leaf(&self.0, std::fs::Metadata::is_dir).await
+    }
+}
+
+impl CheckedFile {
+    /// The canonical file.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Confirms, just before the file is read, that its last component is still a
+    /// regular file and not a symlink; a refusal is [`PATH_REFUSED`]. An intermediate
+    /// component swapped for a symlink is not caught, and the leaf can still be
+    /// swapped between this check and the read.
+    pub async fn recheck(&self) -> Result<(), RuntimeError> {
+        recheck_leaf(&self.0, std::fs::Metadata::is_file).await
     }
 }
 
@@ -111,5 +252,187 @@ mod tests {
         let cfg = indexed(Some("/abs/index"), Some("/abs/models/bge"));
         validate_absolute_paths(&cfg, &env).expect("absolute paths pass");
         validate_absolute_paths(&GeckoConfig::default(), &env).expect("no paths pass");
+    }
+
+    fn root() -> (tempfile::TempDir, AllowedRoots) {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = AllowedRoots::new("roots", &[dir.path().to_path_buf()]).unwrap();
+        (dir, roots)
+    }
+
+    fn assert_refused(e: RuntimeError) {
+        match e {
+            RuntimeError::InvalidInput { field, message } => {
+                assert_eq!(field, "path");
+                assert_eq!(message, PATH_REFUSED);
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    fn s(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn dir_under_root_is_accepted() {
+        let (dir, roots) = root();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let checked = roots
+            .check_dir(s(&dir.path().join("b/../b")))
+            .await
+            .unwrap();
+        assert_eq!(
+            checked.path(),
+            std::fs::canonicalize(dir.path().join("b")).unwrap()
+        );
+        checked.recheck().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_under_root_is_accepted_by_check_file_only() {
+        let (dir, roots) = root();
+        let file = dir.path().join("f.json");
+        std::fs::write(&file, "{}").unwrap();
+        let checked = roots.check_file(s(&file)).await.unwrap();
+        assert_eq!(checked.path(), std::fs::canonicalize(&file).unwrap());
+        checked.recheck().await.unwrap();
+        assert_refused(roots.check_dir(s(&file)).await.unwrap_err());
+        assert_refused(roots.check_file(s(dir.path())).await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn outside_root_is_refused() {
+        let (_dir, roots) = root();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("f"), "x").unwrap();
+        assert_refused(roots.check_dir(s(outside.path())).await.unwrap_err());
+        assert_refused(
+            roots
+                .check_file(s(&outside.path().join("f")))
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escaping_root_is_refused() {
+        let (dir, roots) = root();
+        let outside = tempfile::tempdir().unwrap();
+        let link = dir.path().join("escape");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        assert_refused(roots.check_dir(s(&link)).await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn relative_is_refused() {
+        let cwd = std::env::current_dir().unwrap();
+        let roots = AllowedRoots::new("roots", std::slice::from_ref(&cwd)).unwrap();
+        assert!(cwd.join("src").is_dir(), "tests run from the package root");
+        assert_refused(roots.check_dir("src").await.unwrap_err());
+        assert_refused(roots.check_file("Cargo.toml").await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn missing_is_refused() {
+        let (dir, roots) = root();
+        let missing = dir.path().join("nope");
+        assert_refused(roots.check_dir(s(&missing)).await.unwrap_err());
+        assert_refused(roots.check_file(s(&missing)).await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn every_refusal_has_the_same_message() {
+        let (dir, roots) = root();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), "x").unwrap();
+        let errors = [
+            roots.check_dir("relative").await.unwrap_err(),
+            roots
+                .check_dir(s(&dir.path().join("nope")))
+                .await
+                .unwrap_err(),
+            roots.check_dir(s(&dir.path().join("f"))).await.unwrap_err(),
+            roots.check_dir(s(outside.path())).await.unwrap_err(),
+            AllowedRoots::default()
+                .check_dir(s(dir.path()))
+                .await
+                .unwrap_err(),
+        ];
+        for e in errors {
+            assert_eq!(e.to_envelope().message, PATH_REFUSED);
+            assert_refused(e);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recheck_catches_a_leaf_swapped_for_a_symlink() {
+        let (dir, roots) = root();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let checked = roots.check_dir(s(&dir.path().join("b"))).await.unwrap();
+        std::fs::remove_dir(checked.path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), checked.path()).unwrap();
+        assert_refused(checked.recheck().await.unwrap_err());
+
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        let checked = roots.check_file(s(&file)).await.unwrap();
+        std::fs::remove_file(checked.path()).unwrap();
+        std::fs::write(outside.path().join("g"), "y").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("g"), checked.path()).unwrap();
+        assert_refused(checked.recheck().await.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn recheck_catches_a_removed_leaf() {
+        let (dir, roots) = root();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let checked = roots.check_dir(s(&dir.path().join("b"))).await.unwrap();
+        std::fs::remove_dir(checked.path()).unwrap();
+        assert_refused(checked.recheck().await.unwrap_err());
+
+        std::fs::write(dir.path().join("f"), "x").unwrap();
+        let checked = roots.check_file(s(&dir.path().join("f"))).await.unwrap();
+        std::fs::remove_file(checked.path()).unwrap();
+        assert_refused(checked.recheck().await.unwrap_err());
+    }
+
+    #[test]
+    fn new_refuses_a_relative_root() {
+        match AllowedRoots::new("server.allowed_roots", &[PathBuf::from("bundles")]).unwrap_err() {
+            RuntimeError::Config { field, .. } => {
+                assert_eq!(field.as_deref(), Some("server.allowed_roots"))
+            }
+            other => panic!("expected Config, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn new_keeps_the_io_error_of_a_missing_root_and_refuses_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = AllowedRoots::new("roots", &[dir.path().join("nope")]).unwrap_err();
+        assert!(matches!(&e, RuntimeError::Config { field: Some(f), .. } if f == "roots"));
+        let source = std::error::Error::source(&e).expect("a source");
+        assert!(source.downcast_ref::<std::io::Error>().is_some());
+
+        std::fs::write(dir.path().join("f"), "x").unwrap();
+        let e = AllowedRoots::new("roots", &[dir.path().join("f")]).unwrap_err();
+        assert!(matches!(&e, RuntimeError::Config { field: Some(f), .. } if f == "roots"));
+    }
+
+    #[test]
+    fn default_roots_are_empty() {
+        let roots = AllowedRoots::default();
+        assert!(roots.is_empty());
+        assert!(roots.roots().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !AllowedRoots::new("roots", &[dir.path().to_path_buf()])
+                .unwrap()
+                .is_empty()
+        );
     }
 }

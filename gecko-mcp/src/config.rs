@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gecko_runtime::RuntimeError;
 use gecko_runtime::config::{GeckoConfig, PathEnv};
-use gecko_runtime::policy::{absolute_required, validate_absolute_paths};
+use gecko_runtime::policy::{AllowedRoots, validate_absolute_paths};
 use serde::Deserialize;
 
 const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
@@ -72,7 +72,7 @@ impl McpConfig {
 pub struct ToolPolicy {
     allow_query: bool,
     allow_writes: bool,
-    sync_roots: Vec<PathBuf>,
+    sync_roots: AllowedRoots,
     max_concurrent_runs: NonZeroUsize,
 }
 
@@ -86,28 +86,11 @@ impl ToolPolicy {
         sync_roots: Vec<PathBuf>,
         max_concurrent_runs: NonZeroUsize,
     ) -> Result<ToolPolicy, RuntimeError> {
-        let mut canonical_roots = Vec::with_capacity(sync_roots.len());
-        for root in &sync_roots {
-            absolute_required("mcp.sync_roots", root)?;
-            let canonical = std::fs::canonicalize(root).map_err(|e| {
-                RuntimeError::config(
-                    Some("mcp.sync_roots"),
-                    &format!("sync root `{}` is unusable", root.display()),
-                    e,
-                )
-            })?;
-            if !canonical.is_dir() {
-                return Err(RuntimeError::config_message(
-                    Some("mcp.sync_roots"),
-                    format!("sync root `{}` is not a directory", root.display()),
-                ));
-            }
-            canonical_roots.push(canonical);
-        }
+        let sync_roots = AllowedRoots::new("mcp.sync_roots", &sync_roots)?;
         Ok(ToolPolicy {
             allow_query,
             allow_writes,
-            sync_roots: canonical_roots,
+            sync_roots,
             max_concurrent_runs,
         })
     }
@@ -124,6 +107,11 @@ impl ToolPolicy {
 
     /// The canonical directories `sync` may read from; empty disables `sync`.
     pub fn sync_roots(&self) -> &[PathBuf] {
+        self.sync_roots.roots()
+    }
+
+    /// The roots a `sync` bundle path is checked against.
+    pub fn allowed_roots(&self) -> &AllowedRoots {
         &self.sync_roots
     }
 
