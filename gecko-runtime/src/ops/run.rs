@@ -259,6 +259,21 @@ fn args_over_limit(args: &Map<String, Json>) -> Result<bool, RuntimeError> {
     }
 }
 
+/// Refuses `args` that serialize for the guest to more than [`MAX_RUN_ARGS_LEN`]
+/// bytes, as [`RuntimeError::InvalidInput`] on `args`.
+pub fn check_run_args(args: &Map<String, Json>) -> Result<(), RuntimeError> {
+    if args_over_limit(args)? {
+        return Err(RuntimeError::InvalidInput {
+            field: "args".to_string(),
+            message: format!(
+                "args serialize to more than {MAX_RUN_ARGS_LEN} bytes; the limit is \
+                 {MAX_RUN_ARGS_LEN}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Turns the sandbox's result into an [`ExecutionOutcome`].
 fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
     let failure = result
@@ -519,16 +534,8 @@ impl Database {
         concept_id: &str,
         args: Option<&Map<String, Json>>,
     ) -> Result<RunOutcome, RuntimeError> {
-        if let Some(args) = args
-            && args_over_limit(args)?
-        {
-            return Err(RuntimeError::InvalidInput {
-                field: "args".to_string(),
-                message: format!(
-                    "args serialize to more than {MAX_RUN_ARGS_LEN} bytes; the limit is \
-                     {MAX_RUN_ARGS_LEN}"
-                ),
-            });
+        if let Some(args) = args {
+            check_run_args(args)?;
         }
         require_multi_thread_runtime()?;
         let extensions = self.inner.extensions()?;
@@ -1065,6 +1072,21 @@ mod tests {
         let mut big = Map::new();
         big.insert("blob".into(), json!("x".repeat(MAX_RUN_ARGS_LEN)));
         assert!(args_over_limit(&big).unwrap());
+    }
+
+    #[test]
+    fn check_run_args_refuses_only_args_over_the_limit() {
+        let small: Map<String, Json> = serde_json::from_str(r#"{"a":1}"#).unwrap();
+        check_run_args(&small).unwrap();
+        let mut big = Map::new();
+        big.insert("blob".into(), json!("x".repeat(MAX_RUN_ARGS_LEN)));
+        let err = check_run_args(&big).unwrap_err();
+        assert!(is_args_input(&err), "{err}");
+        assert!(
+            err.to_string()
+                .ends_with(&format!("the limit is {MAX_RUN_ARGS_LEN}")),
+            "{err}"
+        );
     }
 
     /// The borrowed serialization pins the wire shape: field order, `failure`

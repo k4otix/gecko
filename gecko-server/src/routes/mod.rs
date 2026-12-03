@@ -19,14 +19,15 @@ pub mod memory_read;
 pub mod memory_write;
 pub mod playbooks;
 pub mod query;
+pub mod run;
 pub mod sync;
 pub mod system;
 
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
-    let r = sync::routes(lifecycle::routes(jobs::routes(memory_write::routes(
-        memory_read::routes(query::routes(playbooks::routes(system::routes(
-            ApiRouter::new(),
+    let r = run::routes(sync::routes(lifecycle::routes(jobs::routes(
+        memory_write::routes(memory_read::routes(query::routes(playbooks::routes(
+            system::routes(ApiRouter::new()),
         )))),
     ))));
     #[cfg(feature = "cyber")]

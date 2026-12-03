@@ -30,7 +30,6 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::DocBuilder;
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
@@ -41,6 +40,7 @@ use crate::routes::memory_write::{
     AnomalyBody, BeliefBody, EpisodeBody, RestsOnBody, RetractBody, SupersedeBody,
 };
 use crate::routes::query::QueryBody;
+use crate::routes::run::RunBody;
 use crate::routes::sync::{OkfSyncBody, SensorsSyncBody, StixSyncBody};
 use crate::routes::system::Health;
 use crate::{openapi, registered_routes};
@@ -72,29 +72,12 @@ fn committed_openapi_matches_the_code() {
     );
 }
 
-/// The document's components plus those of the response types of playbook runs,
-/// which no route serves (`RunOutcome` and `ExecutionOutcome`), generated with the same
-/// settings, each object schema closed. A name both define must have one schema.
+/// The document's components, each object schema closed.
 fn components() -> serde_json::Map<String, Value> {
     let mut all = openapi().as_json()["components"]["schemas"]
         .as_object()
         .expect("components.schemas is an object")
         .clone();
-    let mut extra = DocBuilder::default();
-    extra.schemas().response::<RunOutcome>();
-    extra.schemas().response::<ExecutionOutcome>();
-    let extra = extra.finish();
-    for (name, schema) in extra.as_json()["components"]["schemas"]
-        .as_object()
-        .expect("components.schemas is an object")
-    {
-        match all.get(name) {
-            Some(existing) => assert_eq!(existing, schema, "schema `{name}` differs"),
-            None => {
-                all.insert(name.clone(), schema.clone());
-            }
-        }
-    }
     for schema in all.values_mut() {
         close(schema);
     }
@@ -1478,13 +1461,6 @@ fn every_response_schema_has_a_fixture() {
             }
         }
     }
-    for name in ["RunOutcome", "ExecutionOutcome"] {
-        reachable(
-            &json!({"$ref": format!("{COMPONENTS_PATH}{name}")}),
-            &all,
-            &mut reached,
-        );
-    }
     assert!(!reached.is_empty());
     let named: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
     let missing: Vec<&String> = reached
@@ -1606,6 +1582,11 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             "SensorsSyncBody",
             json!({"path": "/abs/sensors.yaml", "bundle_name": "sensors"}),
             deserializes::<SensorsSyncBody>,
+        ),
+        (
+            "RunBody",
+            json!({"args": {"logic_id": "detections/x", "limit": 3}}),
+            deserializes::<RunBody>,
         ),
     ]
 }

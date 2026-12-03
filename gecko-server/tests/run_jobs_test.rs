@@ -1,0 +1,275 @@
+//! The playbook run route against live TypeDB (`localhost:1729`), each test running
+//! playbooks from a small bundle synced into its own throwaway database.
+
+mod common;
+
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::time::Duration;
+
+use axum::http::Method;
+use gecko_runtime::MAX_RUN_ARGS_LEN;
+use gecko_runtime::policy::AllowedRoots;
+use serde_json::{Value, json};
+
+use common::{Throwaway, runtime, send, state, throwaway_name};
+use gecko_server::config::ServerConfig;
+use gecko_server::jobs::{JobId, JobRecord, JobResult, JobState};
+use gecko_server::locks::{HoldKind, Holder};
+use gecko_server::state::AppState;
+
+/// How long a job may take to finish; generous, since it only bounds a hang.
+const END: Duration = Duration::from_secs(60);
+
+/// A playbook that answers with the argument `k` it was given.
+const ECHO: &str = "---\ntype: playbook\ntitle: echo\nengine: quickjs\n---\n\n# echo\n\n\
+                    ```javascript\n({ echoed: gecko.args.k })\n```\n";
+
+/// A playbook whose program throws.
+const FAIL: &str = "---\ntype: playbook\ntitle: fail\nengine: quickjs\n---\n\n# fail\n\n\
+                    ```javascript\nthrow new Error(\"boom\");\n```\n";
+
+/// A throwaway database holding the `playbooks/echo` and `playbooks/fail` playbooks.
+async fn synced() -> Throwaway {
+    let guard = Throwaway(throwaway_name());
+    let dir = tempfile::tempdir().unwrap();
+    let okf = dir.path();
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(
+        okf.join("bundle.json"),
+        json!({ "name": guard.0 }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(okf.join("playbooks/echo.md"), ECHO).unwrap();
+    std::fs::write(okf.join("playbooks/fail.md"), FAIL).unwrap();
+    runtime()
+        .database(guard.0.clone())
+        .sync_okf(okf)
+        .await
+        .expect("sync the playbooks");
+    guard
+}
+
+async fn run(state: &AppState, db: &str, id: &str, body: Value) -> (u16, Value) {
+    send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v0/db/{db}/playbooks/run?id={id}"),
+        Some(body),
+    )
+    .await
+}
+
+/// The job a `202` answered with.
+fn accepted(status: u16, body: &Value) -> JobId {
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["kind"], "playbook_run", "{body}");
+    body["id"]
+        .as_str()
+        .expect("a job id")
+        .parse()
+        .expect("a uuid")
+}
+
+/// Waits for job `id` to finish and returns its final record.
+async fn finished(state: &AppState, id: JobId) -> JobRecord {
+    let wait = async {
+        let mut rx = {
+            let sub = state.jobs.subscribe(&id, None).expect("the job exists");
+            if sub.backlog.last().is_some_and(|e| e.is_terminal()) {
+                return state.jobs.get(&id).expect("the job exists");
+            }
+            sub.live.expect("the job is active")
+        };
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.is_terminal() => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("the job's events closed early: {e}"),
+            }
+        }
+        state.jobs.get(&id).expect("the job exists")
+    };
+    tokio::time::timeout(END, wait)
+        .await
+        .expect("the job finishes")
+}
+
+/// The run outcome of a job that must have succeeded.
+fn run_outcome(record: JobRecord) -> gecko_runtime::RunOutcome {
+    match record.state {
+        JobState::Succeeded {
+            result: JobResult::PlaybookRun(outcome),
+            ..
+        } => outcome,
+        other => panic!("expected a succeeded run, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_job_returns_the_run_outcome() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let (status, body) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": "hi" } }),
+    )
+    .await;
+    let id = accepted(status, &body);
+    assert_eq!(body["database"], db.0.as_str(), "{body}");
+
+    let outcome = run_outcome(finished(&state, id).await);
+    assert_eq!(outcome.database, db.0);
+    assert_eq!(outcome.concept_id, "playbooks/echo");
+    assert!(outcome.execution.success(), "{:?}", outcome.execution);
+    assert_eq!(outcome.execution.output, json!({ "echoed": "hi" }));
+    assert!(state.locks.holders(None).is_empty(), "the hold is released");
+    assert_eq!(state.runs.available_permits(), 4, "the permit is returned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_program_is_a_succeeded_job() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let (status, body) = run(&state, &db.0, "playbooks/fail", json!({})).await;
+    let id = accepted(status, &body);
+
+    let outcome = run_outcome(finished(&state, id).await);
+    assert!(!outcome.execution.success(), "{:?}", outcome.execution);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_args_are_refused_before_a_job_exists() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let body = json!({ "args": { "blob": "x".repeat(MAX_RUN_ARGS_LEN) } });
+    let (status, answer) = run(&state, &db.0, "playbooks/echo", body).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["error"]["code"], "INVALID_INPUT", "{answer}");
+    assert_eq!(answer["error"]["field"], "args", "{answer}");
+    assert!(
+        state.jobs.list(None, None).is_empty(),
+        "no job was recorded"
+    );
+    assert!(state.locks.holders(None).is_empty(), "no hold was taken");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_runs_on_one_database_proceed_together() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let (s1, b1) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": 1 } }),
+    )
+    .await;
+    let (s2, b2) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": 2 } }),
+    )
+    .await;
+    let first = accepted(s1, &b1);
+    let second = accepted(s2, &b2);
+
+    let one = run_outcome(finished(&state, first).await);
+    let two = run_outcome(finished(&state, second).await);
+    assert_eq!(one.execution.output, json!({ "echoed": 1 }));
+    assert_eq!(two.execution.output, json!({ "echoed": 2 }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_beyond_the_permits_stay_queued() {
+    let db = synced().await;
+    let state = state(ServerConfig {
+        max_concurrent_runs: NonZeroUsize::new(1).unwrap(),
+        ..ServerConfig::default()
+    });
+    let taken = state.runs.clone().acquire_owned().await.unwrap();
+
+    let (status, body) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": 1 } }),
+    )
+    .await;
+    let id = accepted(status, &body);
+    // Give the job's task the chance to start if it wrongly skipped the permit.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let record = state.jobs.get(&id).expect("the job exists");
+    assert!(
+        matches!(record.state, JobState::Queued { .. }),
+        "{:?}",
+        record.state
+    );
+    let holders = state.locks.holders(Some(&db.0));
+    assert_eq!(
+        holders,
+        vec![Holder::job(HoldKind::PlaybookRun, id.to_string())],
+        "a queued run already holds its database"
+    );
+
+    drop(taken);
+    let outcome = run_outcome(finished(&state, id).await);
+    assert_eq!(outcome.execution.output, json!({ "echoed": 1 }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_during_a_run_is_409() {
+    let db = synced().await;
+    let root = tempfile::tempdir().unwrap();
+    let bundle = root.path().join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("bundle.json"),
+        json!({ "name": db.0 }).to_string(),
+    )
+    .unwrap();
+    let roots = AllowedRoots::new("allowed_roots", &[root.path().to_path_buf()]).unwrap();
+    let state = state(ServerConfig {
+        max_concurrent_runs: NonZeroUsize::new(1).unwrap(),
+        ..ServerConfig::default()
+    })
+    .with_roots(roots);
+    // Hold the one permit so the run keeps its database hold until released.
+    let taken = state.runs.clone().acquire_owned().await.unwrap();
+
+    let (status, body) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": 1 } }),
+    )
+    .await;
+    let id = accepted(status, &body);
+    let (status, answer) = send(
+        state.clone(),
+        Method::POST,
+        "/api/v0/sync/okf",
+        Some(json!({ "path": path_str(&bundle) })),
+    )
+    .await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"]["code"], "CONFLICT", "{answer}");
+    assert_eq!(
+        answer["error"]["details"]["holders"],
+        json!([Holder::job(HoldKind::PlaybookRun, id.to_string())]),
+        "{answer}"
+    );
+    assert_eq!(state.jobs.list(None, None).len(), 1, "only the run exists");
+
+    drop(taken);
+    run_outcome(finished(&state, id).await);
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
