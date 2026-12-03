@@ -1,0 +1,43 @@
+[package]
+name = "gecko-server"
+description = "A localhost HTTP API over gecko-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cyber", "real-embedder"]
+cyber = ["gecko-runtime/cyber"]
+real-embedder = ["gecko-runtime/real-embedder"]
+
+[dependencies]
+gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate", "schema"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+schemars = { workspace = true, features = ["chrono04"] }
+serde_urlencoded = "0.7"
+form_urlencoded = "1"
+serde_path_to_error = "0.1"
+subtle = "2"
+getrandom = "0.3"
+uuid = { workspace = true, features = ["v4", "serde"] }
+chrono = { workspace = true }
+tracing = { workspace = true }
+futures-util = "0.3"
+clap = { workspace = true, features = ["derive", "env"] }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+jsonschema = { version = "0.30", default-features = false }
+ureq = "3"
+http-body-util = "0.1"

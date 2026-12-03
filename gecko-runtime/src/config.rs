@@ -336,7 +336,7 @@ impl GeckoConfig {
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
 pub use paths::{
-    PathEnv, PathSource, cache_dir, index_dir, index_file, index_lock_file, model_path,
+    PathEnv, PathSource, cache_dir, cache_root, index_dir, index_file, index_lock_file, model_path,
     path_sources,
 };
 pub(crate) use paths::{guest_cache_dir, model_dir_for, validate_model_id};
@@ -405,6 +405,14 @@ mode = "orchestrated"
 # allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on, and cyber_claim and cyber_disposition when cyber is enabled; not run, sync or recall
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one
 # max_concurrent_runs = 4    # runs beyond this wait for a permit
+
+# The `gecko-server` HTTP API, bound on 127.0.0.1 only. Its bearer token comes from
+# GECKO_SERVER_TOKEN, else `token_file`, else `<cache root>/server/<port>.token`.
+# [server]
+# port = 7429
+# token_file = "/abs/path"   # optional; an absolute file readable by its owner alone
+# allowed_origins = []       # browser origins that may call, as scheme://host[:port]
+# allow_query = false        # true serves the admin TypeQL route
 "#
 }
 
