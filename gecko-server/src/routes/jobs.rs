@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore};
-use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, ParamIn, Schemas};
+use crate::openapi::{ApiRouter, DescribeInput, DescribeOutput, Op, Operation, ParamIn, Schemas};
 use crate::state::AppState;
 
 const TAG: &str = "jobs";
@@ -92,10 +92,10 @@ impl DescribeInput for LastEventId {
             ParamIn::Header,
             false,
             json!({
-                "type": "integer",
-                "minimum": 0,
-                "description": "Resume after this event's seq. A value that is not a \
-                                seq the job has reached replays from the start.",
+                "type": "string",
+                "description": "Resume after the event with this seq. Any value is \
+                                accepted: one that is not a number, or is beyond the \
+                                job's last seq, replays from the start.",
             }),
         );
     }
@@ -104,6 +104,13 @@ impl DescribeInput for LastEventId {
 /// A job's events as `text/event-stream`: each frame's `id` is its seq, its `event`
 /// its type and its `data` the [`JobEvent`].
 pub struct JobEventStream(Sse<KeepAliveStream<BoxStream<'static, Result<Event, axum::Error>>>>);
+
+impl DescribeOutput for Result<JobEventStream, ApiError> {
+    fn describe(op: &mut Operation, schemas: &mut Schemas) {
+        let schema = schemas.response::<JobEvent>();
+        op.set_response(200, "OK", "text/event-stream", schema);
+    }
+}
 
 impl IntoResponse for JobEventStream {
     fn into_response(self) -> Response {
@@ -203,8 +210,9 @@ fn sse_frame(event: &JobEvent) -> Result<Event, axum::Error> {
 struct Cursor {
     store: JobStore,
     id: JobId,
-    /// The client's `Last-Event-ID`, the resume point until a frame is sent.
-    resume: Option<u64>,
+    /// Where the first subscription started, as the store applied the client's
+    /// `Last-Event-ID`; the resume point until a frame is sent.
+    resume: u64,
     last_sent: Option<u64>,
     backlog: VecDeque<JobEvent>,
     live: Option<broadcast::Receiver<JobEvent>>,
@@ -231,7 +239,7 @@ impl Cursor {
     fn resubscribe(&mut self) -> bool {
         match self
             .store
-            .subscribe(&self.id, self.last_sent.or(self.resume))
+            .subscribe(&self.id, Some(self.last_sent.unwrap_or(self.resume)))
         {
             Some(sub) => {
                 self.backlog = sub.backlog.into();
@@ -288,7 +296,7 @@ pub fn job_events(
     let cursor = Cursor {
         store,
         id,
-        resume: after,
+        resume: sub.after,
         last_sent: None,
         backlog: sub.backlog.into(),
         live: sub.live,
@@ -370,6 +378,44 @@ mod tests {
         }
         handle.finish(Ok(result()));
         assert_eq!(seqs(stream).await, (3..=52).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_last_event_id_on_a_queued_job_that_lags_skips_nothing() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        let stream = job_events(
+            store.clone(),
+            handle.id(),
+            Some(5),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        handle.running();
+        for n in 0..49 {
+            warn(&handle, n);
+        }
+        handle.finish(Ok(result()));
+        assert_eq!(seqs(stream).await, (1..=51).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_stream_parked_on_its_channel_ends_when_shutdown_is_signalled() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        let shutdown = CancellationToken::new();
+        let mut stream =
+            Box::pin(job_events(store.clone(), handle.id(), None, shutdown.clone()).unwrap());
+        assert_eq!(stream.next().await.map(|e| e.seq), Some(1));
+        let mut next = stream.next();
+        assert!(
+            futures_util::poll!(&mut next).is_pending(),
+            "the stream waits on its live channel"
+        );
+        shutdown.cancel();
+        assert!(next.await.is_none());
+        assert!(store.get(&handle.id()).unwrap().state.is_active());
     }
 
     #[tokio::test]

@@ -10,8 +10,7 @@ use serde_json::Value;
 use super::document::{Operation, ParamIn, Schemas};
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
-use crate::jobs::{Accepted, JobEvent};
-use crate::routes::jobs::JobEventStream;
+use crate::jobs::Accepted;
 use crate::state::AppState;
 
 /// A handler argument that documents what it reads from the request.
@@ -123,13 +122,6 @@ impl<T: JsonSchema> DescribeOutput for Result<Accepted<T>, ApiError> {
     fn describe(op: &mut Operation, schemas: &mut Schemas) {
         let schema = schemas.response::<T>();
         op.set_response(202, "Accepted", "application/json", schema);
-    }
-}
-
-impl DescribeOutput for Result<JobEventStream, ApiError> {
-    fn describe(op: &mut Operation, schemas: &mut Schemas) {
-        let schema = schemas.response::<JobEvent>();
-        op.set_response(200, "OK", "text/event-stream", schema);
     }
 }
 

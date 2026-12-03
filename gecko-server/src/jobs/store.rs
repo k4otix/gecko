@@ -32,6 +32,9 @@ pub struct JobStore {
 /// What a subscriber starts from: the buffered events after its cursor, then the live
 /// channel unless the job has already finished.
 pub struct Subscription {
+    /// The cursor the backlog starts after: the requested one, or 0 when that was
+    /// beyond the job's last seq and the backlog replays from the start.
+    pub after: u64,
     pub backlog: Vec<JobEvent>,
     pub live: Option<broadcast::Receiver<JobEvent>>,
 }
@@ -180,7 +183,11 @@ impl JobStore {
         if live.is_none() && !backlog.last().is_some_and(JobEvent::is_terminal) {
             backlog.extend(job.buffer.back().filter(|e| e.is_terminal()).cloned());
         }
-        Some(Subscription { backlog, live })
+        Some(Subscription {
+            after,
+            backlog,
+            live,
+        })
     }
 
     /// Refuses every later [`JobStore::create`].

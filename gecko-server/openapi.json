@@ -7631,13 +7631,12 @@
             }
           },
           {
-            "description": "Resume after this event's seq. A value that is not a seq the job has reached replays from the start.",
+            "description": "Resume after the event with this seq. Any value is accepted: one that is not a number, or is beyond the job's last seq, replays from the start.",
             "in": "header",
             "name": "Last-Event-ID",
             "required": false,
             "schema": {
-              "minimum": 0,
-              "type": "integer"
+              "type": "string"
             }
           }
         ],
