@@ -257,6 +257,12 @@ fn an_unknown_database_opens_no_index_lock() {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["error"]["code"], "DATABASE_NOT_FOUND", "{db}");
     }
+    let (status, body) = post(
+        &server,
+        "/api/v0/db/a%2Fb/memory/recall",
+        &json!({"text": "anything"}),
+    );
+    assert!(matches!(status, 400 | 404), "a%2Fb: {status} {body}");
     let locks = files_ending(&setup.cache(), ".hnsw.lock");
     assert!(locks.is_empty(), "lock files: {locks:?}");
 }
@@ -292,6 +298,8 @@ async fn sigterm_saves_open_indexes() {
         log.join("\n")
     );
 
+    // Exit 0 and the release line prove eviction ran; the file and lock checks
+    // below are sanity checks, since the process exiting releases its lock anyway.
     let index = setup.cache().join("index").join(format!("{name}.hnsw"));
     assert!(index.is_file(), "{} missing", index.display());
     let lock = std::fs::OpenOptions::new()
@@ -310,61 +318,65 @@ async fn sigterm_saves_open_indexes() {
 #[test]
 fn print_token_prints_the_port_token() {
     let setup = Setup::new(false, "[server]\nport = 7491\n");
-    let out = setup
-        .command(&["--print-token"], None)
-        .output()
-        .expect("run --print-token");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let printed = String::from_utf8(out.stdout).unwrap();
-    let printed = printed.trim();
+    let out = run_bounded(setup.command(&["--print-token"], None));
+    assert!(out.status.success(), "{}", out.stderr);
+    let printed = out.stdout.trim();
     assert_eq!(printed.len(), 64, "{printed}");
     assert!(printed.bytes().all(|b| b.is_ascii_hexdigit()), "{printed}");
     let file = std::fs::read_to_string(setup.cache().join("server").join("7491.token")).unwrap();
     assert_eq!(file.trim(), printed);
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).contains(printed),
-        "the token reached stderr"
-    );
+    assert!(!out.stderr.contains(printed), "the token reached stderr");
 
-    let out = setup
-        .command(&["--print-token", "--port", "0"], None)
-        .output()
-        .expect("run --print-token --port 0");
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    let out = run_bounded(setup.command(&["--print-token", "--port", "0"], None));
+    assert!(!out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+}
+
+#[test]
+fn print_token_prints_the_environment_token_and_writes_no_file() {
+    let setup = Setup::new(false, "[server]\nport = 7492\n");
+    let out = run_bounded(setup.command(&["--print-token"], Some(TOKEN)));
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), TOKEN);
+    let tokens = files_ending(&setup.cache(), ".token");
+    assert!(tokens.is_empty(), "token files: {tokens:?}");
 }
 
 #[test]
 fn a_relative_cache_dir_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
     let setup = Setup::write(dir, "relative/cache", false, "");
-    let out = setup
-        .command(&["--port", "0"], Some(TOKEN))
-        .output()
-        .expect("run gecko-server");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
+    let Run { status, stderr, .. } = run_bounded(setup.command(&["--port", "0"], Some(TOKEN)));
+    assert!(!status.success(), "{stderr}");
     assert!(stderr.contains("cache_dir"), "{stderr}");
     assert!(!setup.dir.path().join("relative").exists());
 }
 
-/// Runs `cmd` to completion, killing it if it runs past 30 s; its status and stderr.
-fn run_bounded(mut cmd: Command) -> (ExitStatus, String) {
+/// What a bounded run of the binary left behind.
+struct Run {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+/// Reads `pipe` to its end on its own thread.
+fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = pipe.read_to_string(&mut text);
+        text
+    })
+}
+
+/// Runs `cmd` to completion, killing it if it runs past 30 s.
+fn run_bounded(mut cmd: Command) -> Run {
     let mut child = cmd
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn gecko-server");
-    let mut stderr = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -377,13 +389,18 @@ fn run_bounded(mut cmd: Command) -> (ExitStatus, String) {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    (status, reader.join().unwrap())
+    Run {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
 }
 
 #[test]
 fn a_token_on_the_command_line_is_refused() {
     let setup = Setup::new(false, "");
-    let (status, stderr) = run_bounded(setup.command(&["--port", "0", "--token", TOKEN], None));
+    let Run { status, stderr, .. } =
+        run_bounded(setup.command(&["--port", "0", "--token", TOKEN], None));
     assert!(!status.success(), "{stderr}");
     assert!(stderr.contains("--token"), "{stderr}");
     assert!(!stderr.contains("listening"), "{stderr}");
@@ -399,7 +416,7 @@ fn a_non_utf8_token_variable_is_refused() {
         "GECKO_SERVER_TOKEN",
         std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']),
     );
-    let (status, stderr) = run_bounded(cmd);
+    let Run { status, stderr, .. } = run_bounded(cmd);
     assert!(!status.success(), "{stderr}");
     assert!(stderr.contains("GECKO_SERVER_TOKEN"), "{stderr}");
     assert!(stderr.contains("UTF-8"), "{stderr}");

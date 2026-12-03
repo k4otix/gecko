@@ -11,6 +11,7 @@ use common::{created, indexed_runtime, runtime, send, state, state_with};
 use gecko_runtime::config::IdentityConfig;
 use gecko_runtime::{
     ActorName, Database, DerivationMethod, DeriveOpts, GeckoConfig, GeckoRuntime, ProvenanceSource,
+    QueryOpts,
 };
 use gecko_server::config::ServerConfig;
 use gecko_server::locks::{HoldKind, Holder};
@@ -75,7 +76,9 @@ fn now() -> String {
 async fn belief_reads_round_trip() {
     let guard = created().await;
     let name = guard.0.clone();
-    let id = derive(&runtime().database(name.clone()), "the sky is blue").await;
+    let db = runtime().database(name.clone());
+    let id = derive(&db, "the sky is blue").await;
+    let other = derive(&db, "the grass is green").await;
 
     let (status, body) = get(&name, "memory/beliefs").await;
     assert_eq!(status, 200, "{body}");
@@ -85,12 +88,33 @@ async fn belief_reads_round_trip() {
 
     let filtered = format!(
         "memory/beliefs?state=asserted&visibility=private&entrenchment=user-stated\
-         &contested=false&owner=system&limit=5&known_at={}",
-        now()
+         &contested=false&owner=system&limit=5&as_of={at}&known_at={at}",
+        at = now()
     );
     let (status, body) = get(&name, &filtered).await;
     assert_eq!(status, 200, "{body}");
     assert!(ids(&body["beliefs"]).contains(&id.as_str()), "{body}");
+
+    let (status, first) = get(&name, "memory/beliefs?limit=1").await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["beliefs"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first["has_more"], true, "{first}");
+    let cursor: String =
+        form_urlencoded::byte_serialize(first["next_cursor"].as_str().unwrap().as_bytes())
+            .collect();
+    let (status, second) = get(&name, &format!("memory/beliefs?limit=1&cursor={cursor}")).await;
+    assert_eq!(status, 200, "{second}");
+    let mut paged = ids(&first["beliefs"]);
+    paged.extend(ids(&second["beliefs"]));
+    paged.sort_unstable();
+    let mut both = vec![id.as_str(), other.as_str()];
+    both.sort_unstable();
+    assert_eq!(paged, both, "the two pages hold both beliefs once");
+
+    let (status, body) = get(&name, "memory/beliefs?as_of=2026-01-01T00:00:00+00:00").await;
+    assert_eq!(status, 400, "an unencoded '+' decodes to a space: {body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    assert_eq!(body["error"]["field"], "as_of");
 
     let (status, body) = get(&name, "memory/beliefs?state=retracted").await;
     assert_eq!(status, 200, "{body}");
@@ -266,6 +290,43 @@ async fn recall_is_refused_during_an_exclusive_hold() {
     assert_eq!(status, 200, "a temporal recall takes no hold: {body}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_flight_recall_refuses_an_exclusive_request() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let _recall = state
+        .locks
+        .try_shared(&name, Holder::request(HoldKind::Recall))
+        .unwrap();
+    let (status, body) = send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v0/databases/{name}/schema-init"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "CONFLICT");
+    assert_eq!(
+        body["error"]["details"]["holders"],
+        json!([{"kind": "recall"}])
+    );
+}
+
+/// How many memory items `name` holds.
+async fn memory_items(name: &str) -> usize {
+    let out = runtime()
+        .database(name.to_string())
+        .query("match $m isa memory-item; select $m;", QueryOpts::default())
+        .await
+        .expect("count memory items");
+    serde_json::to_value(out).unwrap()["rows"]
+        .as_array()
+        .expect("rows")
+        .len()
+}
+
 async fn post(state: AppState, name: &str, tail: &str, body: Value) -> (u16, Value) {
     send(
         state,
@@ -400,6 +461,19 @@ async fn writes_are_stamped_with_the_configured_actor_and_manual_source() {
         assert_eq!(origin["origin"]["run_id"], out["run_id"], "{origin}");
     }
 
+    let superseded = &outcomes[5];
+    let new = superseded["id"].as_str().unwrap();
+    let (status, prov) = get_as(&state, &name, &format!("memory/provenance?id={new}")).await;
+    assert_eq!(status, 200, "{prov}");
+    let origin = prov["origins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["memory"] == new)
+        .unwrap_or_else(|| panic!("no origin for {new}: {prov}"));
+    assert_eq!(origin["kind"], "manual", "{origin}");
+    assert_eq!(origin["origin"]["run_id"], superseded["run_id"], "{origin}");
+
     let retracted = outcomes.last().unwrap();
     let (status, card) = get_as(
         &state,
@@ -461,6 +535,7 @@ async fn a_write_body_naming_an_actor_is_refused() {
         body["run_id"] = json!("01FORGED");
         let (status, out) = post(state.clone(), &name, tail, body).await;
         assert_eq!(status, 400, "{tail} run_id: {out}");
+        assert_eq!(out["error"]["code"], "INVALID_JSON", "{tail} run_id");
     }
     let listed = runtime()
         .database(name.clone())
@@ -523,6 +598,7 @@ async fn a_write_is_refused_during_an_exclusive_hold() {
             "{tail}"
         );
     }
+    assert_eq!(memory_items(&name).await, 0, "nothing is written");
 }
 
 #[tokio::test(flavor = "multi_thread")]

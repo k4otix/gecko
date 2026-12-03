@@ -251,12 +251,12 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
     tokio::pin!(serve);
     tokio::select! {
         served = &mut serve => served?,
-        _ = fired_rx => {
+        Ok(()) = fired_rx => {
             tracing::info!("gecko-server shutting down");
             match tokio::time::timeout(DRAIN_LIMIT, &mut serve).await {
                 Ok(served) => served?,
                 Err(_) => tracing::warn!(
-                    "in-flight requests did not finish within {} s; closing them",
+                    "in-flight requests did not finish within {} s; abandoning them",
                     DRAIN_LIMIT.as_secs()
                 ),
             }
