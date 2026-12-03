@@ -114,6 +114,7 @@ pub struct RestsOnOpts {
 
 /// What a `remember` wrote.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RememberOutcome {
     /// The database written.
     pub database: String,
@@ -127,6 +128,7 @@ pub struct RememberOutcome {
 
 /// What a `derive` wrote.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeriveOutcome {
     /// The database written.
     pub database: String,
@@ -140,6 +142,7 @@ pub struct DeriveOutcome {
 
 /// What a `supersede` wrote.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SupersedeOutcome {
     /// The database written.
     pub database: String,
@@ -155,6 +158,7 @@ pub struct SupersedeOutcome {
 
 /// What a `contest` wrote.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContestOutcome {
     /// The database written.
     pub database: String,
@@ -168,6 +172,7 @@ pub struct ContestOutcome {
 
 /// What a `retract` did. The retraction committed whenever this is returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RetractOutcome {
     /// The database written.
     pub database: String,
@@ -187,6 +192,7 @@ pub struct RetractOutcome {
 
 /// What a `rests_on` wrote.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RestsOnOutcome {
     /// The database written.
     pub database: String,

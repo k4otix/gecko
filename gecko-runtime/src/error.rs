@@ -20,6 +20,7 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 /// Stable machine-readable error classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum ErrorCode {
@@ -76,6 +77,7 @@ impl ErrorCode {
 
 /// The wire form of a [`RuntimeError`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ErrorEnvelope {
     pub code: ErrorCode,
     /// The input or config field the error is about, when there is one.

@@ -40,6 +40,7 @@ pub struct RecallOpts {
 
 /// One recalled memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecallChunk {
     /// The memory item's id.
     pub id: String,
@@ -51,6 +52,7 @@ pub struct RecallChunk {
 
 /// How a recall's chunks were chosen and ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecallRanking {
     /// By similarity to the recall's text, through the semantic index.
@@ -65,6 +67,7 @@ pub enum RecallRanking {
 
 /// What a recall returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecallOutcome {
     /// The database recalled from.
     pub database: String,

@@ -18,6 +18,15 @@ cyber = ["dep:cyber-gecko"]
 # Forwards to gecko-semantic-index's `real-embedder`: compiles the candle-backed
 # embedder.
 real-embedder = ["gecko-semantic-index/real-embedder"]
+# JSON Schema derives on the response types, for the HTTP server's OpenAPI document.
+# Forwarded weakly to cyber-gecko, so it never turns `cyber` on.
+schema = [
+    "dep:schemars",
+    "gecko-engine/schema",
+    "mem-gecko/schema",
+    "gecko-extension-api/schema",
+    "cyber-gecko?/schema",
+]
 
 [dependencies]
 gecko-engine = { path = "../core/gecko-engine" }
@@ -36,6 +45,7 @@ thiserror = { workspace = true }
 typedb-driver = { workspace = true }
 futures-util = "0.3.32"
 chrono = { workspace = true }
+schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 # TypeDB orchestration: a blocking HTTP client, archive extraction and POSIX
 # signals.

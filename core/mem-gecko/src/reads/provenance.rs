@@ -24,6 +24,7 @@ pub struct ProvenanceBounds {
 
 /// The provenance of one belief, as one actor sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProvenanceView {
     pub root: String,
     pub nodes: Vec<ProvNode>,
@@ -37,17 +38,23 @@ pub struct ProvenanceView {
 
 /// One memory item in the DAG.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProvNode {
     pub id: String,
     pub kind: NodeKind,
     pub text: Option<String>,
     #[serde(default, with = "kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabBeliefState>")
+    )]
     pub state: Option<BeliefState>,
     pub holds_now: Option<bool>,
 }
 
 /// What a provenance node is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum NodeKind {
     Belief,
@@ -57,16 +64,22 @@ pub enum NodeKind {
 
 /// One derivation: `derived` drew on `sources` (those the actor can see).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DerivationEdge {
     pub derived: String,
     pub sources: Vec<String>,
     #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabDerivationMethod")
+    )]
     pub method: DerivationMethod,
     pub confidence: Option<f64>,
 }
 
 /// Where a node came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OriginLink {
     pub memory: String,
     pub origin: Origin,
@@ -76,6 +89,7 @@ pub struct OriginLink {
 
 /// An origin of a memory item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Origin {
     DocRun { run_id: String },
@@ -85,6 +99,7 @@ pub enum Origin {
 
 /// A recall that informed a belief, trimmed to what the actor can see.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RetrievalView {
     pub synthesized: String,
     pub method: Option<String>,
@@ -95,6 +110,7 @@ pub struct RetrievalView {
 
 /// One visible item a recall surfaced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SurfacedView {
     pub id: String,
     pub similarity: Option<f64>,

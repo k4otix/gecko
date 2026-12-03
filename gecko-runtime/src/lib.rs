@@ -20,6 +20,8 @@ pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
 pub mod policy;
+#[cfg(feature = "schema")]
+pub mod schema;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
 pub use config::{ActorName, ActorNameError, GeckoConfig};
@@ -82,6 +84,10 @@ pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
 pub use ops::watermark::Watermark;
+#[cfg(feature = "schema")]
+pub use schema::{
+    KebabBeliefState, KebabDerivationMethod, KebabEntrenchment, KebabVisibility, kebab,
+};
 
 /// The activated extensions, in registration (schema-application) order.
 pub(crate) type Extensions = Arc<[Box<dyn GeckoExtension>]>;

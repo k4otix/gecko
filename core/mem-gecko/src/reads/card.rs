@@ -16,6 +16,7 @@ use gecko_extension_api::EpistemicError;
 
 /// One belief and everything linked to it that the actor can see.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefCardView {
     #[serde(flatten)]
     pub row: BeliefRow,
@@ -37,6 +38,7 @@ pub struct BeliefCardView {
 
 /// One interval of a belief's bitemporal history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IntervalView {
     pub valid_from: DateTime,
     pub valid_to: Option<DateTime>,
@@ -46,6 +48,7 @@ pub struct IntervalView {
 
 /// The other side of a supersession.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SupersessionLink {
     pub id: String,
     pub reason: Option<String>,
@@ -54,6 +57,7 @@ pub struct SupersessionLink {
 
 /// A contradiction over the belief, by its visible other claims.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContradictionView {
     pub peers: Vec<String>,
     pub created_at: Option<DateTime>,
@@ -61,6 +65,7 @@ pub struct ContradictionView {
 
 /// Who withdrew the belief, when, why and in which run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RetractionView {
     pub at: DateTime,
     pub reason: Option<String>,

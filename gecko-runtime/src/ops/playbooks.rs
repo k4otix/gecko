@@ -62,6 +62,7 @@ impl ConceptAttrs {
 /// omitted otherwise; deserializing refuses both at once and a `timeout_ms` outside
 /// `1..=MAX_TIMEOUT_MS`, so `Valid` holds only an in-range value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(try_from = "TimeoutRecord", into = "TimeoutRecord")]
 pub enum PlaybookTimeout {
     Default,
@@ -71,6 +72,7 @@ pub enum PlaybookTimeout {
 
 /// The wire form of [`PlaybookTimeout`].
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 struct TimeoutRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
@@ -163,6 +165,7 @@ pub struct PlaybookListOpts {
 
 /// One playbook: a concept `run` accepts, and what an agent needs to choose it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlaybookSummary {
     pub concept_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +185,7 @@ pub struct PlaybookSummary {
 
 /// One page of the playbook list, in `concept_id` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlaybookListOutcome {
     pub database: String,
     pub playbooks: Vec<PlaybookSummary>,
@@ -193,6 +197,7 @@ pub struct PlaybookListOutcome {
 /// One playbook with its markdown body: the prose and the code that say what
 /// `gecko.args` it reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlaybookDetail {
     pub database: String,
     #[serde(flatten)]

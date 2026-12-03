@@ -13,6 +13,7 @@ const STATUS_QUERY: &str =
 
 /// One synced bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BundleStatus {
     pub name: String,
     /// The path the bundle was synced from, when one was recorded.
@@ -22,6 +23,7 @@ pub struct BundleStatus {
 
 /// The result of `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StatusOutcome {
     pub database: String,
     pub bundles: Vec<BundleStatus>,

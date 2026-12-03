@@ -211,6 +211,7 @@ impl Default for SemanticIndexConfig {
 
 /// How GECKO obtains the TypeDB server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum TypedbMode {
     /// GECKO downloads/manages the TypeDB server itself. This is the

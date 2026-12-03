@@ -33,6 +33,7 @@ pub struct ClaimOpts {
 
 /// A committed claim, stamped with the session's run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClaimOutcome {
     pub database: String,
     pub actor: String,
@@ -55,6 +56,7 @@ pub struct DispositionOpts {
 
 /// A committed verdict, stamped with the session's run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DispositionOutcome {
     pub database: String,
     pub actor: String,
@@ -131,6 +133,7 @@ impl MemSession {
 
 /// The live techniques no claim holding now detects, in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CoverageGapsOutcome {
     pub database: String,
     #[serde(flatten)]
@@ -139,6 +142,7 @@ pub struct CoverageGapsOutcome {
 
 /// The claims holding now that are blind or unassessed, in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlindedOutcome {
     pub database: String,
     #[serde(flatten)]
@@ -147,6 +151,7 @@ pub struct BlindedOutcome {
 
 /// The log sources to add to unblind claims, in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceRecommendationOutcome {
     pub database: String,
     #[serde(flatten)]
@@ -155,6 +160,7 @@ pub struct SourceRecommendationOutcome {
 
 /// A detection's precision, in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PrecisionOutcome {
     pub database: String,
     #[serde(flatten)]

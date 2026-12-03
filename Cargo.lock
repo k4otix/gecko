@@ -1087,6 +1087,7 @@ dependencies = [
  "chrono",
  "gecko-extension-api",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1762,6 +1763,7 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "regex",
+ "schemars",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1783,6 +1785,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1823,6 +1826,7 @@ dependencies = [
  "gecko-semantic-index",
  "libc",
  "mem-gecko",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2790,6 +2794,7 @@ dependencies = [
  "gecko-extension-api",
  "gecko-semantic-index",
  "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3950,6 +3955,7 @@ version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
+ "chrono",
  "dyn-clone",
  "ref-cast",
  "schemars_derive",

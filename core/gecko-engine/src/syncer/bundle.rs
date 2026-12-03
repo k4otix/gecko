@@ -60,6 +60,7 @@ use crate::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 
 /// Results of a bundle sync operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SyncResult {
     pub concepts_inserted: usize,
     pub concepts_updated: usize,

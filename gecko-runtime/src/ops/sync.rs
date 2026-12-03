@@ -22,6 +22,7 @@ pub const STIX_DEFAULT_BUNDLE_NAME: &str = "stix-sync";
 
 /// The result of syncing an OKF bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SyncOkfOutcome {
     pub database: String,
     pub bundle_name: String,
@@ -33,6 +34,7 @@ pub struct SyncOkfOutcome {
 
 /// The result of syncing a STIX bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SyncStixOutcome {
     pub database: String,
     pub bundle_name: String,
@@ -44,6 +46,7 @@ pub struct SyncStixOutcome {
 
 /// The result of syncing a sensor file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SyncSensorsOutcome {
     pub database: String,
     pub bundle_name: String,

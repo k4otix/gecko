@@ -10,6 +10,7 @@ use crate::error::RuntimeError;
 
 /// A change token over the knowledge in a database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Watermark {
     pub database: String,
     /// Lowercase hex SHA-256 of the knowledge counts and latest stamps; two reads

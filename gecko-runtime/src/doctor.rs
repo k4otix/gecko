@@ -58,6 +58,7 @@ impl DoctorCheck {
 
 /// Outcome of a single precondition check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Precondition satisfied.
@@ -70,6 +71,7 @@ pub enum Status {
 
 /// The result of one precondition check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckResult {
     /// Stable check identifier (matches [`DoctorCheck::as_str`]).
     pub name: String,
@@ -123,6 +125,7 @@ pub struct DoctorOpts {
 
 /// The outcome of a doctor run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DoctorReport {
     /// False iff any check is [`Status::Fail`].
     pub ok: bool,
