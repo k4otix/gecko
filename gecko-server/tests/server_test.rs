@@ -1,0 +1,353 @@
+//! The `gecko-server` binary over real sockets against live TypeDB
+//! (`localhost:1729`): startup checks, the Host check, the token, and graceful
+//! shutdown. Every database is a throwaway.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use common::created;
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_gecko-server");
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const LISTENING: &str = "gecko-server listening on 127.0.0.1:";
+
+/// A `gecko.toml` in a temp directory whose cache root is `<dir>/cache`.
+struct Setup {
+    dir: tempfile::TempDir,
+}
+
+impl Setup {
+    /// A config with the stub-embedder semantic index `enabled` or not, plus `extra`.
+    fn new(index: bool, extra: &str) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        Setup::write(dir, &cache.display().to_string(), index, extra)
+    }
+
+    fn write(dir: tempfile::TempDir, cache_dir: &str, index: bool, extra: &str) -> Setup {
+        let text = format!(
+            "cache_dir = \"{cache_dir}\"\n\n[typedb]\nendpoint = \"127.0.0.1:1729\"\n\n\
+             [semantic_index]\nenabled = {index}\nembedder = \"stub\"\n\n{extra}"
+        );
+        std::fs::write(dir.path().join("gecko.toml"), text).unwrap();
+        Setup { dir }
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.path().join("gecko.toml")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.path().join("cache")
+    }
+
+    /// The binary with this config, a clean environment for the variables that
+    /// steer it, and `RUST_LOG=info` so the listening line is logged.
+    fn command(&self, args: &[&str], token: Option<&str>) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--config")
+            .arg(self.config())
+            .args(args)
+            .current_dir(self.dir.path())
+            .env_remove("GECKO_CACHE_DIR")
+            .env_remove("GECKO_SERVER_TOKEN")
+            .env_remove("GECKO_TYPEDB_PASSWORD")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null());
+        if let Some(token) = token {
+            cmd.env("GECKO_SERVER_TOKEN", token);
+        }
+        cmd
+    }
+}
+
+/// A running server, killed when dropped so a failing test leaves no process.
+struct Server {
+    child: Child,
+    port: u16,
+    log: mpsc::Receiver<String>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    /// Starts the server on an ephemeral port with the test token and waits for its
+    /// listening line.
+    fn start(setup: &Setup) -> Server {
+        let mut child = setup
+            .command(&["--port", "0"], Some(TOKEN))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gecko-server");
+        let stderr = child.stderr.take().unwrap();
+        let (tx, log) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut server = Server {
+            child,
+            port: 0,
+            log,
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = Vec::new();
+        while server.port == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match server.log.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(rest) = line.split(LISTENING).nth(1) {
+                        let digits: String =
+                            rest.chars().take_while(char::is_ascii_digit).collect();
+                        server.port = digits.parse().expect("listening port");
+                    }
+                    seen.push(line);
+                }
+                Err(_) => panic!("no listening line; stderr so far:\n{}", seen.join("\n")),
+            }
+        }
+        assert!(
+            !seen.iter().any(|l| l.contains(TOKEN)),
+            "the token was logged:\n{}",
+            seen.join("\n")
+        );
+        server
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// Sends SIGTERM and waits up to `limit` for the exit.
+    fn terminate(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        // SAFETY: `kill` takes a pid and a signal number and touches no memory.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// A GET with the test token; status and body.
+fn get(server: &Server, path: &str) -> (u16, String) {
+    let mut res = agent()
+        .get(server.url(path))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .expect("GET");
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    (res.status().as_u16(), body)
+}
+
+/// A JSON POST with the test token; status and body.
+fn post(server: &Server, path: &str, body: &Value) -> (u16, String) {
+    let mut res = agent()
+        .post(server.url(path))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .expect("POST");
+    let body = res.body_mut().read_to_string().unwrap_or_default();
+    (res.status().as_u16(), body)
+}
+
+/// A raw HTTP/1.1 GET that names `host` in its `Host` header; the status code.
+fn get_with_host(port: u16, path: &str, host: &str) -> u16 {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response.split_whitespace().nth(1).expect("status line");
+    status.parse().unwrap()
+}
+
+/// Every file under `dir` whose name ends with `suffix`.
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.map_while(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_ending(&path, suffix));
+        } else if path.to_string_lossy().ends_with(suffix) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn serves_with_an_ephemeral_port_and_checks_host() {
+    let setup = Setup::new(false, "");
+    let server = Server::start(&setup);
+    assert_ne!(server.port, 0);
+
+    let (status, body) = get(&server, "/api/v0/health");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        get_with_host(server.port, "/api/v0/health", "evil.example"),
+        403
+    );
+    assert_eq!(
+        get_with_host(
+            server.port,
+            "/api/v0/health",
+            &format!("localhost:{}", server.port)
+        ),
+        200
+    );
+    assert!(
+        !setup.cache().join("server").exists(),
+        "an ephemeral port wrote under the cache root"
+    );
+}
+
+#[test]
+fn an_unknown_database_opens_no_index_lock() {
+    let setup = Setup::new(true, "");
+    let server = Server::start(&setup);
+    for db in ["no%20such%20db", "a%252Fb"] {
+        let (status, body) = post(
+            &server,
+            &format!("/api/v0/db/{db}/memory/recall"),
+            &json!({"text": "anything"}),
+        );
+        assert_eq!(status, 404, "{db}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "DATABASE_NOT_FOUND", "{db}");
+    }
+    let locks = files_ending(&setup.cache(), ".hnsw.lock");
+    assert!(locks.is_empty(), "lock files: {locks:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_saves_open_indexes() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let setup = Setup::new(true, "");
+    let mut server = Server::start(&setup);
+
+    let (status, body) = post(
+        &server,
+        &format!("/api/v0/db/{name}/memory/beliefs"),
+        &json!({"text": "the sky is blue", "evidence": [], "method": "human-assertion"}),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let status = server
+        .terminate(Duration::from_secs(10))
+        .expect("the server did not exit within 10 s of SIGTERM");
+    // The process has exited, so its stderr reaches end of file and the reader
+    // thread hangs up once every line is through.
+    let mut log = Vec::new();
+    while let Ok(line) = server.log.recv_timeout(Duration::from_secs(5)) {
+        log.push(line);
+    }
+    assert!(status.success(), "{status:?}; stderr:\n{}", log.join("\n"));
+    assert!(
+        log.iter()
+            .any(|l| l.contains(&format!("released the semantic index of `{name}`"))),
+        "no index release logged:\n{}",
+        log.join("\n")
+    );
+
+    let index = setup.cache().join("index").join(format!("{name}.hnsw"));
+    assert!(index.is_file(), "{} missing", index.display());
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            setup
+                .cache()
+                .join("index")
+                .join(format!("{name}.hnsw.lock")),
+        )
+        .expect("lock file");
+    lock.try_lock().expect("the index lock is still held");
+}
+
+#[test]
+fn print_token_prints_the_port_token() {
+    let setup = Setup::new(false, "[server]\nport = 7491\n");
+    let out = setup
+        .command(&["--print-token"], None)
+        .output()
+        .expect("run --print-token");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let printed = printed.trim();
+    assert_eq!(printed.len(), 64, "{printed}");
+    assert!(printed.bytes().all(|b| b.is_ascii_hexdigit()), "{printed}");
+    let file = std::fs::read_to_string(setup.cache().join("server").join("7491.token")).unwrap();
+    assert_eq!(file.trim(), printed);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(printed),
+        "the token reached stderr"
+    );
+
+    let out = setup
+        .command(&["--print-token", "--port", "0"], None)
+        .output()
+        .expect("run --print-token --port 0");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn a_relative_cache_dir_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let setup = Setup::write(dir, "relative/cache", false, "");
+    let out = setup
+        .command(&["--port", "0"], Some(TOKEN))
+        .output()
+        .expect("run gecko-server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("cache_dir"), "{stderr}");
+    assert!(!setup.dir.path().join("relative").exists());
+}

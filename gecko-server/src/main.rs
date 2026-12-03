@@ -1,0 +1,298 @@
+//! `gecko-server`: serves the GECKO HTTP API on 127.0.0.1. Logs and startup errors go
+//! to stderr; stdout carries only the token `--print-token` asks for.
+#![deny(clippy::print_stdout)]
+
+use std::error::Error;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+use gecko_runtime::config::{PathEnv, cache_root};
+use gecko_runtime::doctor::DoctorOpts;
+use gecko_runtime::policy::{absolute_required, validate_absolute_paths};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
+use gecko_server::config::ServerConfig;
+use gecko_server::state::AppState;
+use gecko_server::token::{BearerToken, TokenSource, resolve_token};
+use tracing_subscriber::EnvFilter;
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+/// How long in-flight requests may run on once a shutdown signal arrives.
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long blocking-pool work left behind may delay the exit.
+const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Parser)]
+#[command(
+    name = "gecko-server",
+    about = "A localhost HTTP API over GECKO",
+    version
+)]
+struct Cli {
+    /// Path to gecko.toml. Required: there is no default-path fallback.
+    #[arg(long)]
+    config: PathBuf,
+
+    /// The port bound on 127.0.0.1; 0 picks a free one. When unset, `[server] port`
+    /// in gecko.toml is used.
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// TypeDB server address. When unset, `[typedb] endpoint` in gecko.toml is used.
+    #[arg(long)]
+    address: Option<String>,
+
+    /// TypeDB username
+    #[arg(long, default_value = "admin")]
+    username: String,
+
+    /// TypeDB password
+    #[arg(
+        long,
+        env = "GECKO_TYPEDB_PASSWORD",
+        hide_env_values = true,
+        default_value = "password"
+    )]
+    password: String,
+
+    /// Enable TLS for TypeDB Cloud connections
+    #[arg(long)]
+    tls: bool,
+
+    /// Absolute path to a CA certificate for TLS; needs `--tls`
+    #[arg(long, requires = "tls")]
+    ca_cert: Option<PathBuf>,
+
+    /// Print the bearer token for the configured port, creating its file when
+    /// missing, and exit.
+    #[arg(long)]
+    print_token: bool,
+
+    /// The bearer token clients present; overrides `[server] token_file` and the
+    /// cached token file.
+    #[arg(
+        long = "token",
+        env = "GECKO_SERVER_TOKEN",
+        hide_env_values = true,
+        hide = true
+    )]
+    token: Option<String>,
+}
+
+/// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
+fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
+    if tls {
+        TlsMode::Enabled {
+            ca_cert: ca_cert.map(Path::to_path_buf),
+        }
+    } else {
+        TlsMode::Disabled
+    }
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("gecko-server: cannot start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(run(cli));
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_LIMIT);
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("gecko-server: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The configuration both modes start from.
+struct Loaded {
+    gecko: GeckoConfig,
+    server: ServerConfig,
+    cache_root: Option<PathBuf>,
+    port: u16,
+}
+
+/// Reads gecko.toml and runs the startup path checks: every configured path must be
+/// absolute, and so must the cache root, whether or not the semantic index is on.
+async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
+    if let Some(ca_cert) = &cli.ca_cert {
+        absolute_required("--ca-cert", ca_cert)?;
+    }
+    let text = tokio::fs::read_to_string(&cli.config)
+        .await
+        .map_err(|e| format!("cannot read config {}: {e}", cli.config.display()))?;
+    let gecko = GeckoConfig::parse(&text, &cli.config)?;
+    let server = ServerConfig::parse(&text, &cli.config)?;
+    // The checks read the environment and may touch the filesystem, so they run off
+    // the async workers.
+    let (gecko, root) = tokio::task::spawn_blocking(move || {
+        let checked =
+            validate_absolute_paths(&gecko, &PathEnv::from_process()).and_then(
+                |()| match cache_root(&gecko) {
+                    Ok(root) => absolute_required("cache_dir", &root).map(|()| Some(root)),
+                    Err(_) => Ok(None),
+                },
+            );
+        (gecko, checked)
+    })
+    .await
+    .map_err(|e| RuntimeError::internal("checking the startup configuration", e))?;
+    let cache_root = root?;
+    let port = cli.port.unwrap_or(server.port);
+    Ok(Loaded {
+        gecko,
+        server,
+        cache_root,
+        port,
+    })
+}
+
+/// Resolves the token off the async workers, since it may read or create a file.
+async fn token(cli: &Cli, loaded: &Loaded) -> Result<(BearerToken, TokenSource), BoxError> {
+    let env = cli.token.clone();
+    let server = loaded.server.clone();
+    let root = loaded.cache_root.clone();
+    let port = loaded.port;
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_token(env.as_deref(), &server, root.as_deref(), port)
+    })
+    .await
+    .map_err(|e| RuntimeError::internal("resolving the server token", e))??;
+    Ok(resolved)
+}
+
+async fn run(cli: Cli) -> Result<(), BoxError> {
+    let loaded = load(&cli).await?;
+    if cli.print_token {
+        if loaded.port == 0 {
+            return Err(RuntimeError::config_message(
+                Some("--port"),
+                "--print-token needs a fixed port; port 0 has no lasting token",
+            )
+            .into());
+        }
+        let (token, _) = token(&cli, &loaded).await?;
+        print_token(&token);
+        return Ok(());
+    }
+
+    let listener =
+        tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, loaded.port)))
+            .await
+            .map_err(|e| format!("cannot bind 127.0.0.1:{}: {e}", loaded.port))?;
+    let bound_port = listener.local_addr()?.port();
+    let (token, source) = token(&cli, &loaded).await?;
+
+    let conn = ConnectionOpts {
+        address: cli.address.clone(),
+        username: cli.username.clone(),
+        password: cli.password.clone(),
+        tls: tls_mode(cli.tls, cli.ca_cert.as_deref()),
+    };
+    let doctor = DoctorOpts {
+        config_path: cli.config.clone(),
+        conn: conn.clone(),
+        only: None,
+    };
+    let rt = GeckoRuntime::new(loaded.gecko, conn);
+    let state = AppState::new(rt.clone(), loaded.server, token, bound_port, doctor);
+
+    tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
+    match &source {
+        TokenSource::Env => tracing::info!("bearer token from the environment"),
+        TokenSource::File(path) => {
+            tracing::info!("bearer token from {}", path.display());
+        }
+        TokenSource::Cached(path) => {
+            tracing::info!("bearer token from {}", path.display());
+        }
+        TokenSource::Ephemeral => {
+            tracing::info!("bearer token generated in memory for this ephemeral port");
+        }
+    }
+
+    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(listener, gecko_server::app(state))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = fired_tx.send(());
+        })
+        .into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        served = &mut serve => served?,
+        _ = fired_rx => {
+            tracing::info!("gecko-server shutting down");
+            match tokio::time::timeout(DRAIN_LIMIT, &mut serve).await {
+                Ok(served) => served?,
+                Err(_) => tracing::warn!(
+                    "in-flight requests did not finish within {} s; closing them",
+                    DRAIN_LIMIT.as_secs()
+                ),
+            }
+        }
+    }
+
+    for (db, outcome) in rt.evict_all_indexes().await {
+        match outcome {
+            Ok(true) => tracing::info!("released the semantic index of `{db}`"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("could not release the semantic index of `{db}`: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Resolves on ctrl-c or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("cannot listen for ctrl-c: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+/// Writes the token to stdout for `--print-token`.
+#[allow(clippy::print_stdout)]
+fn print_token(token: &BearerToken) {
+    println!("{}", token.reveal());
+}
