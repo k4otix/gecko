@@ -273,6 +273,7 @@ impl MemSession {
             mem_gecko::BeliefEdgeRegistry::default(),
             &db.name,
             Reconcile::Skip,
+            db.write_policy,
         )
         .await
     }
@@ -302,6 +303,7 @@ impl MemSession {
             belief_edges,
             &db.name,
             Reconcile::Skip,
+            db.write_policy,
         )
         .await?;
         let edges = crate::ops::cyber_bridge_handles(&writer)?;

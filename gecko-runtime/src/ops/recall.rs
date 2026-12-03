@@ -150,6 +150,7 @@ impl MemSession {
                 mem_gecko::BeliefEdgeRegistry::default(),
                 &db.name,
                 crate::ops::Reconcile::Before,
+                db.write_policy,
             )
             .await?;
             // A writer with an index handle ranks by similarity; without one, recall

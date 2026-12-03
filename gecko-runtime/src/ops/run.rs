@@ -542,6 +542,7 @@ impl Database {
             Arc::clone(&store),
             &self.name,
             extensions,
+            self.write_policy,
         )
         .await
         .map_err(|e| self.inner.with_mode(e))?;

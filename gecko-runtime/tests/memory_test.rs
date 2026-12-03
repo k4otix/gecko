@@ -13,7 +13,7 @@ use gecko_runtime::{
     ActorName, ConnectionOpts, ContestOpts, Database, DerivationMethod, DeriveOpts, Entrenchment,
     ErrorCode, GeckoConfig, GeckoRuntime, MemSession, Observer, ProvenanceSource, QueryOpts,
     QueryPayload, RecallOpts, RememberOpts, RestsOnOpts, RetractOpts, RuntimeEvent, SupersedeMode,
-    SupersedeOpts,
+    SupersedeOpts, WritePolicy,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -625,4 +625,82 @@ async fn a_refused_retract_by_a_fresh_actor_writes_nothing() {
         0
     );
     assert_eq!(state(s.database(), &held).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_handle_retract_without_a_cap_is_capped_at_tool_derived() {
+    let name = unique("gecko_mem_agentcap");
+    let _cleanup = Cleanup(name.clone());
+    let idx = tempfile::tempdir().unwrap();
+    let rt = runtime(idx.path(), None);
+    let s = session(&rt, &name).await;
+    let held = derive(
+        &s,
+        "a human said so",
+        vec![],
+        DerivationMethod::HumanAssertion,
+    )
+    .await;
+    let agent = s
+        .database()
+        .with_write_policy(WritePolicy::Agent)
+        .mem_session();
+    let err = agent.retract(retract_opts(&held, None)).await.unwrap_err();
+    assert_eq!(
+        err.to_envelope().code,
+        ErrorCode::EntrenchmentViolation,
+        "{err}"
+    );
+    assert_eq!(state(s.database(), &held).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_cap_tightens_an_agent_handle() {
+    let name = unique("gecko_mem_agenttight");
+    let _cleanup = Cleanup(name.clone());
+    let idx = tempfile::tempdir().unwrap();
+    let rt = runtime(idx.path(), None);
+    let s = session(&rt, &name).await;
+    let tool_derived = derive(&s, "a tool said so", vec![], DerivationMethod::ExternalTool).await;
+    let agent = s
+        .database()
+        .with_write_policy(WritePolicy::Agent)
+        .mem_session();
+    let err = agent
+        .retract(retract_opts(&tool_derived, Some(Entrenchment::Llm)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_envelope().code,
+        ErrorCode::EntrenchmentViolation,
+        "{err}"
+    );
+    assert_eq!(state(s.database(), &tool_derived).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_handle_derive_refuses_human_assertion() {
+    let name = unique("gecko_mem_agenthuman");
+    let _cleanup = Cleanup(name.clone());
+    let idx = tempfile::tempdir().unwrap();
+    let rt = runtime(idx.path(), None);
+    let s = session(&rt, &name).await;
+    let agent = s
+        .database()
+        .with_write_policy(WritePolicy::Agent)
+        .mem_session();
+    let err = agent
+        .derive(derive_opts(
+            "a human said so",
+            vec![],
+            DerivationMethod::HumanAssertion,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_envelope().code,
+        ErrorCode::EntrenchmentViolation,
+        "{err}"
+    );
+    assert_eq!(rows(s.database(), "match $b isa belief;").await, 0);
 }

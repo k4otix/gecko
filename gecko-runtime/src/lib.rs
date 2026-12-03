@@ -36,7 +36,7 @@ pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::{BeliefState, Visibility};
 pub use gecko_extension_api::{
-    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, shown,
+    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, WritePolicy, shown,
 };
 pub use mem_gecko::reads::{
     BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
@@ -424,6 +424,7 @@ impl GeckoRuntime {
             name: name.into(),
             actor: self.inner.cfg.identity.actor.clone(),
             observer: Arc::clone(&self.observer),
+            write_policy: WritePolicy::Unrestricted,
         }
     }
 }
@@ -436,6 +437,8 @@ pub struct Database {
     /// The actor this handle's runs are stamped with.
     pub(crate) actor: ActorName,
     pub(crate) observer: Arc<dyn Observer>,
+    /// The belief writes this handle's runs and sessions may make.
+    pub(crate) write_policy: WritePolicy,
 }
 
 impl Database {
@@ -473,6 +476,21 @@ impl Database {
             actor,
             ..self.clone()
         }
+    }
+
+    /// This handle under `policy` as well as its current write policy. It only
+    /// tightens: an [`Agent`](WritePolicy::Agent) handle stays one whatever is passed
+    /// later, so a scoped handle can be handed on without being widened.
+    pub fn with_write_policy(&self, policy: WritePolicy) -> Self {
+        Database {
+            write_policy: self.write_policy.tighten(policy),
+            ..self.clone()
+        }
+    }
+
+    /// The belief writes this handle's runs and sessions may make.
+    pub fn write_policy(&self) -> WritePolicy {
+        self.write_policy
     }
 
     /// This handle reporting to `observer` instead.
@@ -570,6 +588,37 @@ pub(crate) mod tests {
             .with_observer(Arc::clone(&observer))
             .with_actor(actor("human:tester"));
         assert!(Arc::ptr_eq(&db.observer, &observer));
+    }
+
+    #[test]
+    fn an_agent_handle_cannot_be_widened() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        assert_eq!(rt.database("d").write_policy(), WritePolicy::Unrestricted);
+        let db = rt
+            .database("d")
+            .with_write_policy(WritePolicy::Agent)
+            .with_write_policy(WritePolicy::Unrestricted);
+        assert_eq!(db.write_policy(), WritePolicy::Agent);
+    }
+
+    #[test]
+    fn actor_and_observer_keep_the_write_policy() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let observer: Arc<dyn Observer> = Arc::new(NoopObserver);
+        let before = rt
+            .database("d")
+            .with_actor(actor("human:tester"))
+            .with_observer(Arc::clone(&observer))
+            .with_write_policy(WritePolicy::Agent);
+        let after = rt
+            .database("d")
+            .with_write_policy(WritePolicy::Agent)
+            .with_observer(Arc::clone(&observer))
+            .with_actor(actor("human:tester"));
+        for db in [before, after] {
+            assert_eq!(db.write_policy(), WritePolicy::Agent);
+            assert_eq!(db.actor().as_str(), "human:tester");
+        }
     }
 
     #[test]

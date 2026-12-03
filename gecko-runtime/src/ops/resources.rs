@@ -1383,6 +1383,7 @@ mod tests {
                 mem_gecko::BeliefEdgeRegistry::default(),
                 "d",
                 crate::ops::Reconcile::Before,
+                gecko_extension_api::WritePolicy::Unrestricted,
             )
             .await
             .map(|(writer, _)| writer)

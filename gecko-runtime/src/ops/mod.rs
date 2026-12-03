@@ -195,12 +195,17 @@ pub(crate) async fn build_epistemic_writer(
     edges: mem_gecko::BeliefEdgeRegistry,
     database: &str,
     reconcile: Reconcile,
+    policy: gecko_extension_api::WritePolicy,
 ) -> Result<(Arc<mem_gecko::MemWriter>, Option<RunIndex>), RuntimeError> {
     let cfg = &inner.cfg;
     let sic = &cfg.semantic_index;
     if !sic.enabled {
         return Ok((
-            Arc::new(mem_gecko::MemWriter::without_index(store).with_belief_edges(edges)),
+            Arc::new(
+                mem_gecko::MemWriter::without_index(store)
+                    .with_belief_edges(edges)
+                    .with_write_policy(policy),
+            ),
             None,
         ));
     }
@@ -225,6 +230,7 @@ pub(crate) async fn build_epistemic_writer(
     let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index))
         .with_retrieval_provenance(sic.record_provenance())
         .with_belief_edges(edges)
+        .with_write_policy(policy)
         .with_index_drift(Arc::clone(&open.drift))
         .with_index_changed(Arc::clone(&changed));
     let run_index = RunIndex {
@@ -346,11 +352,19 @@ pub(crate) async fn build_host_bridge(
     store: Arc<RouterGraphStore>,
     database: &str,
     extensions: Arc<[Box<dyn GeckoExtension>]>,
+    policy: gecko_extension_api::WritePolicy,
 ) -> Result<(ExtensionCallback, Option<RunIndex>), RuntimeError> {
     // A bad extension declaration fails the run before anything executes.
     let edges = inner.belief_edges()?;
-    let (mem_writer, run_index) =
-        build_epistemic_writer(store.clone(), inner, edges, database, Reconcile::Before).await?;
+    let (mem_writer, run_index) = build_epistemic_writer(
+        store.clone(),
+        inner,
+        edges,
+        database,
+        Reconcile::Before,
+        policy,
+    )
+    .await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
     // the same object (shared per-run scratch). See docs/refactor/KNOWN-LIMITATIONS.md.
@@ -784,6 +798,7 @@ mod tests {
                 mem_gecko::BeliefEdgeRegistry::default(),
                 "d",
                 Reconcile::Before,
+                gecko_extension_api::WritePolicy::Unrestricted,
             )
             .await
             .map(|(writer, _)| writer)
@@ -900,6 +915,7 @@ mod tests {
             mem_gecko::BeliefEdgeRegistry::default(),
             "d",
             Reconcile::Before,
+            gecko_extension_api::WritePolicy::Unrestricted,
         )
         .await
         .map(|(writer, _)| writer)
@@ -1139,9 +1155,16 @@ mod tests {
             chrono::Utc::now(),
         );
         let extensions = rt.inner.extensions()?;
-        build_host_bridge(&run_ctx, &rt.inner, store, "bridge-rig", extensions)
-            .await
-            .map(|(callback, _)| callback)
+        build_host_bridge(
+            &run_ctx,
+            &rt.inner,
+            store,
+            "bridge-rig",
+            extensions,
+            gecko_extension_api::WritePolicy::Unrestricted,
+        )
+        .await
+        .map(|(callback, _)| callback)
     }
 
     #[tokio::test(flavor = "multi_thread")]
