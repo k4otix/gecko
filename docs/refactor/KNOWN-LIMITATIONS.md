@@ -608,7 +608,8 @@ private replacement. Either removes the belief from its original owner's recall.
 `gecko-mcp` offers `remember`, `derive`, `supersede`, `contest`, `retract` and `rests_on`
 only when `[mcp] allow_writes = true`; an absent `[mcp]` table leaves them off. The switch
 does not affect `run` (gated per playbook by its `scopes`), `sync` (gated by
-`sync_roots`) or `recall`.
+`sync_roots`) or `recall`: `run` stays listed without it, and the beliefs a run writes
+are held to the agent policy below.
 
 - **One MCP session is one run.** `recall` and the writes share one `MemSession`: one
   `run_id`, one retrieval scratch, and each call stamped at its own time. The run has no
@@ -622,14 +623,25 @@ does not affect `run` (gated per playbook by its `scopes`), `sync` (gated by
   retrieval is.
 - **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
   still held that surfaced one of its evidence ids, and not to older ones.
-- **An agent cannot claim or override a human's belief.** Over MCP, `derive` and
-  `supersede` accept only `llm-synthesis` (the default) and `external-tool`; a supersede
-  gives the new belief the tier of its method instead of inheriting the old one's, so
+- **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
+  database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
+  enforces on every belief its tools and its `run`s write. A belief may claim only
+  `llm-synthesis` (the default) and `external-tool`; a supersede gives the new belief the
+  tier of its method (`llm` when it names none) instead of inheriting the old one's, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
-  and so is replacing a `tool-derived` belief with the default method. `retract` refuses
-  a belief above `tool-derived`, and one whose tier the actor cannot read, with the same
-  code. `contest` is the agent's way to dispute such a belief. Playbooks keep the general
-  rules: any method, and a supersede that inherits the old tier.
+  and so is replacing a `tool-derived` belief with the default method, or a belief whose
+  tier the actor cannot read. `retract` refuses a belief above `tool-derived`, and one
+  whose tier the actor cannot read, with the same code. `contest` is the agent's way to
+  dispute such a belief. Inside a run a refused write fails that call: the playbook sees
+  an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
+  any other unscoped handle keep the general rules: any method, and a supersede that
+  inherits the old tier.
+- **`mem.supersede` in an MCP run checks the tier, not the method.** A supersede stores
+  the new belief's tier and no derivation method, so under the agent policy
+  `mem.supersede(…, { method })` refuses a method only by the tier it maps to:
+  `type-join`, `cardinality`, `functional-dependency` and `type-db-function` map to
+  `tool-derived` and are accepted, while MCP's own `supersede` refuses them by name. The
+  stored belief is the same as an `external-tool` supersede.
 - **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
   `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
   MCP each call has its own time, so the old belief stays valid until the supersede;
@@ -719,11 +731,11 @@ lands in the `llm` or `tool-derived` tier.
   the same way if that is not enough. When the second list alone is over the limit it is
   cut first, so a short main list stays whole. Enterprise ATT&CK fits well under the
   limit.
-- **MCP `run` can still write `user-stated` beliefs.** `run` is listed without
-  `allow_writes`, and a playbook chooses its own methods: the sample `record_verdict`
-  calls cyber's `disposition`, which stamps `human-assertion`, and `claim_detection`
-  passes the caller's `method` through. A run's context does not say whether an agent
-  started it. Ledger row N25 owns closing this.
+- **The sample verdict playbook needs a `method` over MCP.** `record_verdict` records
+  `human-assertion` unless it is given `method`, and a run an MCP agent starts may not
+  write that tier, so over MCP it is run with `"method": "llm-synthesis"` or
+  `"external-tool"`; without one the run fails with an entrenchment violation and records
+  nothing. `claim_detection` and `withdraw_claim` are held to the same policy.
 - **Cyber enabled on a database without the cyber schema.** `cyber_claim` fails with
   `STORAGE_ERROR` (its existence check reads a type the database lacks),
   `cyber_disposition` with `INVALID_INPUT` naming the `alert-disposition` edge, and the
