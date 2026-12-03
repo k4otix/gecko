@@ -10,6 +10,9 @@ use crate::writer::{count_field, max_field};
 /// A fingerprint of the knowledge in a database: the belief tier the semantic index
 /// is built from, the contradiction and dependency edges, and the synced bundles.
 /// Runs, retrieval events, surfaced edges and agent nodes are not part of it.
+///
+/// A retraction moves it because an asserted belief always has at least one open
+/// validity row, so retracting closes one and raises `closed_validity_rows`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnowledgeWatermark {
     /// `belief-validity` rows.

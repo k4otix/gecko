@@ -1407,6 +1407,33 @@ mod tests {
         assert!(fresh.path.exists(), "the fresh handle persists");
     }
 
+    /// Evicting off the async thread a slot whose index is still opening reports
+    /// that nothing opened, and the open that settles afterwards detaches itself.
+    #[tokio::test]
+    async fn evicting_an_opening_slot_off_thread_reports_nothing_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+
+        let slot = res.slot("d");
+        assert!(
+            !res.evict_index_off_thread("d").await.unwrap(),
+            "nothing had opened yet"
+        );
+        let path = dir.path().join("d.hnsw");
+        let opened = Arc::new(handle(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
+        slot.set(Arc::clone(&opened))
+            .ok()
+            .expect("the open completes");
+        res.settle("d", &slot, &opened).await;
+        upsert(&opened.index, "x");
+        assert!(!path.exists(), "the settled handle is detached");
+    }
+
     /// Two runs' writers on one runtime share its embedder and the database's index.
     /// The unreachable store fails each one at the graph reconciliation, after both
     /// are in hand.

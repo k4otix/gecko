@@ -161,6 +161,27 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         .id;
     t = moved(&db, &t, "supersede").await;
 
+    let d = s
+        .derive(derive("host c is compromised", vec![a.clone()]))
+        .await
+        .expect("derive")
+        .id;
+    t = moved(&db, &t, "a third derive").await;
+    s.supersede(SupersedeOpts {
+        old: d,
+        text: "host b was compromised until the rebuild".into(),
+        reason: Some("world changed".into()),
+        confidence: Some(0.6),
+        valid_from: None,
+        valid_to: None,
+        mode: SupersedeMode::WorldChange,
+        entrenchment: Some(Entrenchment::Llm),
+        source: tool("supersede"),
+    })
+    .await
+    .expect("a world-change supersede");
+    t = moved(&db, &t, "a world-change supersede").await;
+
     s.contest(ContestOpts {
         claims: vec![sup.clone(), c.clone()],
         source: tool("contest"),
@@ -200,6 +221,10 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
         db.sync_stix(&stix, None).await.expect("sync ATT&CK");
         t = moved(&db, &t, "a STIX sync").await;
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync the sensor file");
+        t = moved(&db, &t, "a sensors sync").await;
         db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
             .await
             .expect("sync the sample detections");
