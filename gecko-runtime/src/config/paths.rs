@@ -177,6 +177,13 @@ fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     )
 }
 
+/// The directory for the sandbox guest's compile cache, `<cache root>/wasmtime`, by
+/// the [`cache_dir`] precedence; `None` when no source resolves the root. Does no
+/// I/O: wasmtime creates the directory, and treats a relative one as unusable.
+pub(crate) fn guest_cache_dir(cfg: &GeckoConfig) -> Option<PathBuf> {
+    cache_root(cfg).ok().map(|root| root.join("wasmtime"))
+}
+
 /// Checks that `model_id` is `<model>@<revision>` and safe to use both as a
 /// directory strictly below the models directory and as segments of a download
 /// URL. The model is one or more `/`-separated names and the revision is one

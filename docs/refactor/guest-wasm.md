@@ -67,6 +67,19 @@ follows:
 - **Output over 10 MiB** fails the run with `guest output exceeded the 10 MiB limit`.
 - **Any other JSON** is the run's successful output, even when it has an `error` field.
 
+## Compiling the guest on the host
+
+The host compiles `quickjs.wasm` to native code with Cranelift once per process:
+every `WasmExecutor` shares that one compiled module, its engine, and the one
+thread that advances the engine's epoch for timeouts. The compile goes through
+wasmtime's compile cache in `<cache root>/wasmtime/`, so a machine compiles a given
+guest once and later processes load it from disk. `GECKO_WASMTIME_CACHE_DIR`
+overrides that directory; the repository's `.cargo/config.toml` points it at
+`target/wasmtime-cache` so every test process shares one compile. The cache is
+best-effort: one that cannot open (a relative path, say) is logged and the guest
+compiles in memory. wasmtime keys each entry by the module bytes, its own version
+and the engine configuration, so a rebuilt guest or a wasmtime bump compiles anew.
+
 ## Why it is prebuilt and out of CI
 
 CI never rebuilds the guest (`--exclude js-sandbox` everywhere) — it consumes the

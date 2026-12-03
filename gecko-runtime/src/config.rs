@@ -36,7 +36,8 @@ pub struct GeckoConfig {
     #[serde(default)]
     pub identity: IdentityConfig,
     /// Optional override for the GECKO cache root — where all RUNTIME assets
-    /// (the ~1.3GB model, the HNSW index, and a downloaded TypeDB) live.
+    /// (the ~1.3GB model, the HNSW index, a downloaded TypeDB, and the compiled
+    /// sandbox guest) live.
     /// This is a runtime asset location OUTSIDE the build tree; see
     /// [`cache_dir`] for the full precedence. Absent ⇒ `XDG_CACHE_HOME/gecko`
     /// (fallback `~/.cache/gecko`), overridable by the `GECKO_CACHE_DIR` env.
@@ -337,7 +338,7 @@ pub use paths::{
     PathEnv, PathSource, cache_dir, index_dir, index_file, index_lock_file, model_path,
     path_sources,
 };
-pub(crate) use paths::{model_dir_for, validate_model_id};
+pub(crate) use paths::{guest_cache_dir, model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
 /// struct defaults above so it round-trips through [`GeckoConfig::load`].
@@ -354,7 +355,8 @@ pub fn default_gecko_toml() -> &'static str {
 enabled = []
 
 # The GECKO cache root — where all RUNTIME assets live (the ~1.3GB embedding
-# model, the HNSW index, and a downloaded TypeDB). Kept OUTSIDE the repo.
+# model, the HNSW index, a downloaded TypeDB, and the compiled sandbox guest).
+# Kept OUTSIDE the repo.
 # Precedence: GECKO_CACHE_DIR env > this key > XDG_CACHE_HOME/gecko > ~/.cache/gecko.
 # cache_dir = "/path/to/cache"
 

@@ -1,0 +1,5 @@
+[env]
+# Test and dev processes share one compiled sandbox guest (wasmtime's compile
+# cache) instead of each compiling it; see `COMPILE_CACHE_ENV` in
+# core/gecko-engine/src/sandbox/wasm_executor.rs.
+GECKO_WASMTIME_CACHE_DIR = { value = "target/wasmtime-cache", relative = true }

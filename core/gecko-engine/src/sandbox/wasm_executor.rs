@@ -15,6 +15,7 @@
 //! default-deny and gated by the concept's granted `scopes` (S3).
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,7 +23,8 @@ use std::time::Duration;
 use anyhow::Result;
 use uuid::Uuid;
 use wasmtime::{
-    Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline,
+    Cache, CacheConfig, Caller, Config, Engine, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, UpdateDeadline,
 };
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
@@ -274,44 +276,17 @@ struct ExecutorCtx {
     stop: Option<Arc<AtomicBool>>,
 }
 
-pub struct WasmExecutor {
-    engine: Engine,
-    module: Module,
-    /// Signals the epoch ticker thread to shut down when the executor is dropped.
-    shutdown: Arc<AtomicBool>,
-}
+/// The environment variable naming a directory for the guest's compile cache. It
+/// takes precedence over the directory a caller passes, so separate processes (a
+/// CI job's test processes, say) can share one compiled guest.
+pub const COMPILE_CACHE_ENV: &str = "GECKO_WASMTIME_CACHE_DIR";
 
-impl WasmExecutor {
-    /// An executor running the embedded JavaScript guest.
-    pub fn new() -> Result<Self> {
-        Self::with_module(QUICKJS_WASM)
-    }
+/// Advances an engine's epoch every [`EPOCH_TICK_MS`] on a background thread, which
+/// exits once the ticker is dropped.
+struct Ticker(Arc<AtomicBool>);
 
-    /// An executor running the guest module `wasm`, which exports `_start`.
-    fn with_module(wasm: &[u8]) -> Result<Self> {
-        // A compute-only execution environment. Host capabilities (MCP/API/DB) are
-        // I/O-bound, so the host bridge and guest calls run on the async path
-        // (`instantiate_async`/`call_async`/`func_wrap_async`). Async support is
-        // always on, so no explicit `async_support` toggle is needed.
-        let mut config = Config::new();
-
-        // Trim features we do not need; keep bulk memory / multi-value (used by
-        // the QuickJS guest and multi-return host imports).
-        config.wasm_simd(false);
-        config.wasm_relaxed_simd(false);
-        config.wasm_bulk_memory(true);
-        config.wasm_multi_value(true);
-
-        // Epoch interruption backs the execution timeout.
-        config.epoch_interruption(true);
-
-        let engine = Engine::new(&config)?;
-
-        // Compile the module once; reused across executions. Compiled before the
-        // ticker starts so a compile failure leaves no thread behind.
-        let module = Module::from_binary(&engine, wasm)?;
-
-        // Background thread advances the epoch every tick; exits on Drop.
+impl Ticker {
+    fn start(engine: &Engine) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_shutdown = Arc::clone(&shutdown);
         let ticker_engine = engine.clone();
@@ -321,11 +296,112 @@ impl WasmExecutor {
                 ticker_engine.increment_epoch();
             }
         });
+        Ticker(shutdown)
+    }
+}
 
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A compiled guest module, its engine, and the one ticker advancing that engine's
+/// epoch. Clones share all three.
+#[derive(Clone)]
+struct Guest {
+    engine: Engine,
+    module: Module,
+    _ticker: Arc<Ticker>,
+}
+
+/// The embedded guest, compiled once per process and shared by every executor.
+static EMBEDDED_GUEST: std::sync::Mutex<Option<Guest>> = std::sync::Mutex::new(None);
+
+/// Compiles `wasm` on a new engine, through the wasmtime cache in `cache_dir` when
+/// one is given and opens, and starts the engine's ticker.
+fn compile(wasm: &[u8], cache_dir: Option<&Path>) -> Result<Guest> {
+    // A compute-only execution environment. Host capabilities (MCP/API/DB) are
+    // I/O-bound, so the host bridge and guest calls run on the async path
+    // (`instantiate_async`/`call_async`/`func_wrap_async`). Async support is
+    // always on, so no explicit `async_support` toggle is needed.
+    let mut config = Config::new();
+
+    // Trim features we do not need; keep bulk memory / multi-value (used by
+    // the QuickJS guest and multi-return host imports).
+    config.wasm_simd(false);
+    config.wasm_relaxed_simd(false);
+    config.wasm_bulk_memory(true);
+    config.wasm_multi_value(true);
+
+    // Epoch interruption backs the execution timeout.
+    config.epoch_interruption(true);
+
+    if let Some(dir) = cache_dir {
+        let mut cache_config = CacheConfig::new();
+        cache_config.with_directory(dir);
+        match Cache::new(cache_config) {
+            Ok(cache) => {
+                config.cache(Some(cache));
+            }
+            Err(e) => tracing::warn!(
+                "guest compile cache {} unavailable, compiling in memory: {e:#}",
+                dir.display()
+            ),
+        }
+    }
+
+    let engine = Engine::new(&config)?;
+
+    // Compiled before the ticker starts so a compile failure leaves no thread behind.
+    let module = Module::from_binary(&engine, wasm)?;
+    let ticker = Arc::new(Ticker::start(&engine));
+    Ok(Guest {
+        engine,
+        module,
+        _ticker: ticker,
+    })
+}
+
+pub struct WasmExecutor {
+    guest: Guest,
+}
+
+impl WasmExecutor {
+    /// An executor running the embedded JavaScript guest, compiled without a disk
+    /// cache unless [`COMPILE_CACHE_ENV`] names one.
+    pub fn new() -> Result<Self> {
+        Self::with_compile_cache(None)
+    }
+
+    /// An executor running the embedded JavaScript guest. The guest is compiled once
+    /// per process, by the first call; that compile reads and fills the wasmtime
+    /// cache in [`COMPILE_CACHE_ENV`]'s directory, else in `cache_dir`, and a later
+    /// call's `cache_dir` has no effect. The cache is
+    /// best-effort: one that cannot open is logged and the guest compiles in memory.
+    pub fn with_compile_cache(cache_dir: Option<&Path>) -> Result<Self> {
+        let mut shared = EMBEDDED_GUEST.lock().unwrap_or_else(|e| e.into_inner());
+        let guest = match shared.as_ref() {
+            Some(guest) => guest.clone(),
+            None => {
+                let env_dir = std::env::var_os(COMPILE_CACHE_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let dir = env_dir.as_deref().or(cache_dir);
+                let guest = compile(QUICKJS_WASM, dir)?;
+                *shared = Some(guest.clone());
+                guest
+            }
+        };
+        Ok(Self { guest })
+    }
+
+    /// An executor running the guest module `wasm`, which exports `_start`, on an
+    /// engine of its own.
+    #[cfg(test)]
+    fn with_module(wasm: &[u8]) -> Result<Self> {
         Ok(Self {
-            engine,
-            module,
-            shutdown,
+            guest: compile(wasm, None)?,
         })
     }
 
@@ -417,7 +493,7 @@ impl WasmExecutor {
             pending_reply: None,
             stop: stop.cloned(),
         };
-        let mut store = Store::new(&self.engine, ctx);
+        let mut store = Store::new(&self.guest.engine, ctx);
         store.limiter(|ctx| &mut ctx.limits);
 
         // At every epoch tick the guest yields its worker to the runtime, so a guest
@@ -439,7 +515,7 @@ impl WasmExecutor {
         });
 
         // 3. Link WASI Preview 1 (async) imports.
-        let mut linker: Linker<ExecutorCtx> = Linker::new(&self.engine);
+        let mut linker: Linker<ExecutorCtx> = Linker::new(&self.guest.engine);
         if let Err(e) = wasmtime_wasi::p1::add_to_linker_async(&mut linker, |ctx| &mut ctx.wasi) {
             return fail(FailureKind::Setup, format!("Failed to link WASI: {e}"));
         }
@@ -550,7 +626,10 @@ impl WasmExecutor {
         }
 
         // 5. Instantiate and run `_start` on the async path.
-        let instance = match linker.instantiate_async(&mut store, &self.module).await {
+        let instance = match linker
+            .instantiate_async(&mut store, &self.guest.module)
+            .await
+        {
             Ok(i) => i,
             Err(e) => {
                 return fail(
@@ -595,12 +674,6 @@ impl WasmExecutor {
         };
         let (logs, truncated) = stderr.logs();
         result.with_logs(logs, truncated)
-    }
-}
-
-impl Drop for WasmExecutor {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
@@ -902,6 +975,50 @@ gecko.callExtension("t", "f", {});
         let invalid = evaluate_with(&silent, "", None).await;
         assert_eq!(invalid.failure_kind(), Some(FailureKind::InvalidOutput));
         assert_eq!(invalid.error(), Some("guest wrote no output"));
+    }
+
+    #[test]
+    fn executors_share_one_compiled_guest() {
+        let a = WasmExecutor::new().unwrap();
+        let b = WasmExecutor::with_compile_cache(Some(Path::new("/nonexistent"))).unwrap();
+        assert!(Engine::same(&a.guest.engine, &b.guest.engine));
+        assert!(Arc::ptr_eq(&a.guest._ticker, &b.guest._ticker));
+    }
+
+    #[test]
+    fn a_compile_fills_its_cache_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("wasmtime");
+        compile(SILENT_MODULE, Some(&cache)).unwrap();
+        let entries = walk(&cache);
+        assert!(
+            !entries.is_empty(),
+            "nothing cached under {}",
+            cache.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_cache_directory_compiles_in_memory() {
+        let relative = compile(SILENT_MODULE, Some(Path::new("relative/cache"))).unwrap();
+        assert!(!Path::new("relative").exists());
+        let silent = WasmExecutor { guest: relative };
+        let r = evaluate_with(&silent, "", None).await;
+        assert_eq!(r.failure_kind(), Some(FailureKind::InvalidOutput));
+    }
+
+    /// Every file below `dir`.
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
     }
 
     /// Spawns a task that counts the ticks of a 5 ms interval: it can only count while
