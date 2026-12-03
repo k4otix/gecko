@@ -1,0 +1,43 @@
+//! The state every handler and security layer shares.
+
+use std::sync::Arc;
+
+use gecko_runtime::GeckoRuntime;
+use gecko_runtime::doctor::DoctorOpts;
+
+use crate::config::ServerConfig;
+use crate::locks::DbLocks;
+use crate::security::HostAllow;
+use crate::token::BearerToken;
+
+/// The server's shared state. Cloning it is cheap.
+#[derive(Clone)]
+pub struct AppState {
+    pub rt: GeckoRuntime,
+    pub cfg: Arc<ServerConfig>,
+    pub token: Arc<BearerToken>,
+    pub host: HostAllow,
+    pub locks: DbLocks,
+    pub doctor: Arc<DoctorOpts>,
+}
+
+impl AppState {
+    /// State over `rt` whose Host check accepts `bound_port`, the port the listener
+    /// actually bound.
+    pub fn new(
+        rt: GeckoRuntime,
+        cfg: ServerConfig,
+        token: BearerToken,
+        bound_port: u16,
+        doctor: DoctorOpts,
+    ) -> AppState {
+        AppState {
+            rt,
+            cfg: Arc::new(cfg),
+            token: Arc::new(token),
+            host: HostAllow::new(bound_port),
+            locks: DbLocks::default(),
+            doctor: Arc::new(doctor),
+        }
+    }
+}
