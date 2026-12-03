@@ -1280,8 +1280,8 @@ fn the_validator_refuses_what_the_wire_never_sends() {
         .find(|(n, _)| *n == "BeliefRow")
         .unwrap()
         .1;
-    let validator = validator(&components, "BeliefRow");
-    assert!(errors(&validator, row).is_empty());
+    let row_check = validator(&components, "BeliefRow");
+    assert!(errors(&row_check, row).is_empty());
     for (key, bad) in [
         ("state", json!("Asserted")),
         ("recorded_from", json!("yesterday")),
@@ -1289,31 +1289,32 @@ fn the_validator_refuses_what_the_wire_never_sends() {
     ] {
         let mut wrong = row.clone();
         wrong[key] = bad;
-        assert!(!errors(&validator, &wrong).is_empty(), "{key}: {wrong}");
+        assert!(!errors(&row_check, &wrong).is_empty(), "{key}: {wrong}");
     }
-    let mut undeclared = row.clone();
-    undeclared["owner"] = json!("alice");
-    assert!(!errors(&validator, &undeclared).is_empty(), "{undeclared}");
+    let mut missing = row.as_object().unwrap().clone();
+    missing.remove("owners");
+    assert!(!errors(&row_check, &Value::Object(missing)).is_empty());
+
     for (name, key) in [
+        ("BeliefRow", "owner"),
         ("ExecutionOutcome", "failures"),
         ("PlaybookSummary", "timeout"),
         ("QueryOutcome", "row"),
         ("ConceptValue", "label_"),
     ] {
         let (_, fixture) = fixtures().into_iter().find(|(n, _)| *n == name).unwrap();
-        let check = self::validator(&components, name);
+        let check = validator(&components, name);
         assert!(errors(&check, &fixture).is_empty(), "{name}");
         let mut extra = fixture.clone();
         extra[key] = json!("x");
+        let refused = errors(&check, &extra);
         assert!(
-            !errors(&validator, &extra).is_empty(),
-            "{name}.{key}: {extra}"
+            refused.len() == 1
+                && refused[0].contains("Unevaluated properties")
+                && refused[0].contains(&format!("'{key}'")),
+            "{name}.{key} must be refused only as undeclared: {refused:?}"
         );
     }
-
-    let mut missing = row.as_object().unwrap().clone();
-    missing.remove("owners");
-    assert!(!errors(&validator, &Value::Object(missing)).is_empty());
 
     let execution = &components["ExecutionOutcome"];
     let required = execution["required"].as_array().unwrap();
