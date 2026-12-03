@@ -166,6 +166,26 @@ Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad 
 
 **Do not point `typedb-mcp` at a GECKO database.** Its writes bypass host-stamped identity, `belief-validity` and the supersede and retract rules, the belief-edge registry and the semantic index, and can leave rows that a later `schema-init` upgrade refuses. Even its reads bypass `visible-to` and mint no `retrieval-event`.
 
+## HTTP server
+
+`gecko-server` serves the runtime's synchronous operations as a JSON API under `/api/v0`, bound to `127.0.0.1` only (port `7429` by default). Build it with `cargo build -p gecko-server`, then start it:
+
+```bash
+GECKO_SERVER_TOKEN=... gecko-server --config /abs/gecko.toml [--port 7429]
+```
+
+`--address`, `--username`, `--password`, `--tls` and `--ca-cert` reach TypeDB as they do for `gecko-mcp`. Every request needs `Authorization: Bearer <token>` and an allowed `Host`. The token is read from the `GECKO_SERVER_TOKEN` environment variable, never from an argument; otherwise from `[server] token_file`, otherwise from `<cache root>/server/<port>.token`, which the server creates with mode `0600`. `gecko-server --config /abs/gecko.toml --print-token` prints the token and exits.
+
+```toml
+[server]
+port = 7429
+token_file = "/abs/path/to/token"
+allowed_origins = []         # exact `scheme://host[:port]`; none by default, so browsers are refused
+allow_query = false          # true enables the admin read-only TypeQL route
+```
+
+The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
+
 ## Epistemic Memory & Semantic Retrieval
 
 The `mem` substrate is always compiled and always active — no feature flag, no rebuild. Playbooks reach it through an ergonomic sandbox namespace, each call **capability-gated** (see Security Model):

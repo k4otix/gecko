@@ -365,8 +365,12 @@ not fetched) fails with its typed error rather than falling back to results not 
 to its text; a temporal `recall` (`as_of`/`known_at`) never opens the index and still
 works. With the index enabled, a present-state `recall` on a database that does not
 exist opens and locks `<db>.hnsw` before its first graph read fails, leaving a lock file
-and a cached handle (released by `GeckoRuntime::evict_index`); a host serving many
-databases by name should check the name first. If the client closes stdin while a `run` is in flight, the server
+and a cached handle (released by `GeckoRuntime::evict_index`); `gecko-server` checks a
+database name and its existence before it opens a runtime handle, so an unknown name in a
+route is `404` and opens no index. Nothing caps the number of open index handles: each
+database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
+`GeckoRuntime::evict_index`. `gecko-server` answers synchronously, so a long operation
+(`sync`, `run`, `up`, `down`, model fetch) arrives as a job in a later release. If the client closes stdin while a `run` is in flight, the server
 waits up to five seconds for its reply and then shuts down without waiting for the run
 to finish: writes the run already committed stay in TypeDB, and the index catches up
 at the next reconcile. `sync` re-checks only the last component of the canonical
