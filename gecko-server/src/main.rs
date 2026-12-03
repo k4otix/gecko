@@ -301,6 +301,8 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
                 Some(served) => served?,
                 None => match tokio::time::timeout(DRAIN_LIMIT, &mut serve).await {
                     Ok(served) => served?,
+                    // Matched, as absent, by
+                    // `sigterm_with_an_open_stream_exits_within_the_deadline`.
                     Err(_) => tracing::warn!(
                         "in-flight requests did not finish within {} s; abandoning them",
                         DRAIN_LIMIT.as_secs()
@@ -339,10 +341,16 @@ async fn drain_jobs(jobs: &JobStore) {
         }
     })
     .await;
-    match finished {
-        Ok(()) => tracing::info!("every running job finished"),
-        Err(_) => {
-            let left = jobs.active_count();
+    let left = match finished {
+        Ok(()) => 0,
+        Err(_) => jobs.active_count(),
+    };
+    match left {
+        // Matched by `sigterm_waits_for_a_short_running_job` in tests/server_test.rs.
+        0 => tracing::info!("every running job finished"),
+        left => {
+            // Matched by `sigterm_with_an_open_stream_exits_within_the_deadline` in
+            // tests/server_test.rs.
             tracing::warn!(
                 "{} still running after {} s; abandoning {}",
                 jobs_phrase(left),

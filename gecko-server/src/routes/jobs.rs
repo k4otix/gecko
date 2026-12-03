@@ -217,6 +217,8 @@ struct Cursor {
     backlog: VecDeque<JobEvent>,
     live: Option<broadcast::Receiver<JobEvent>>,
     shutdown: CancellationToken,
+    /// Set once the shutdown is seen: the backlog is all that is left to send.
+    closing: bool,
     done: bool,
 }
 
@@ -250,19 +252,23 @@ impl Cursor {
         }
     }
 
-    /// The job's terminal frame when it finished before the shutdown and this stream
-    /// has not sent it yet; the stream ends after it either way.
-    fn terminal_at_shutdown(&mut self) -> Option<JobEvent> {
-        self.done = true;
+    /// Switches the stream to closing once the shutdown is signalled: when the job has
+    /// finished, its unsent frames through the terminal one become the backlog, with
+    /// no live channel; otherwise `false`, and the stream ends.
+    fn close_at_shutdown(&mut self) -> bool {
+        self.closing = true;
         self.live = None;
         let after = self.last_sent.unwrap_or(self.resume);
-        let terminal = self
-            .store
-            .subscribe(&self.id, Some(after))?
-            .backlog
-            .into_iter()
-            .find(JobEvent::is_terminal)?;
-        self.admit(&terminal)?.then_some(terminal)
+        match self.store.subscribe(&self.id, Some(after)) {
+            Some(sub) if sub.backlog.iter().any(JobEvent::is_terminal) => {
+                self.backlog = sub.backlog.into();
+                true
+            }
+            _ => {
+                self.done = true;
+                false
+            }
+        }
     }
 
     async fn next(&mut self) -> Option<JobEvent> {
@@ -270,8 +276,8 @@ impl Cursor {
             if self.done {
                 return None;
             }
-            if self.shutdown.is_cancelled() {
-                return self.terminal_at_shutdown();
+            if !self.closing && self.shutdown.is_cancelled() && !self.close_at_shutdown() {
+                return None;
             }
             let event = match self.backlog.pop_front() {
                 Some(event) => event,
@@ -279,7 +285,12 @@ impl Cursor {
                     let live = self.live.as_mut()?;
                     let received = tokio::select! {
                         biased;
-                        _ = self.shutdown.cancelled() => return self.terminal_at_shutdown(),
+                        _ = self.shutdown.cancelled() => {
+                            if self.close_at_shutdown() {
+                                continue;
+                            }
+                            return None;
+                        }
                         received = live.recv() => received,
                     };
                     match received {
@@ -303,8 +314,8 @@ impl Cursor {
 
 /// The events of job `id` after `after`: the buffered ones, then the live ones, ending
 /// with the job's terminal frame, when the job is evicted, or when `shutdown` is
-/// cancelled (after the terminal frame of a job that had finished by then, if it was
-/// not yet sent). `None` when the store does not hold the job.
+/// cancelled (after the unsent frames of a job that had finished by then, through its
+/// terminal frame). `None` when the store does not hold the job.
 pub fn job_events(
     store: JobStore,
     id: JobId,
@@ -320,6 +331,7 @@ pub fn job_events(
         backlog: sub.backlog.into(),
         live: sub.live,
         shutdown,
+        closing: false,
         done: false,
     };
     Some(stream::unfold(cursor, |mut cursor| async move {
@@ -463,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_job_finished_before_the_shutdown_still_sends_its_terminal_frame() {
+    async fn a_job_finished_before_the_shutdown_still_sends_its_unsent_frames() {
         let store = JobStore::new(4);
         let handle = job(&store);
         handle.running();
@@ -477,9 +489,22 @@ mod tests {
         let rest: Vec<u64> = stream.map(|e| e.seq).collect().await;
         assert_eq!(
             rest,
-            [3],
-            "the terminal frame is sent, then the stream ends"
+            [2, 3],
+            "the unsent frames through the terminal one are sent, then the stream ends"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_opened_after_the_shutdown_replays_a_finished_job() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        warn(&handle, 0);
+        handle.finish(Ok(result()));
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let stream = job_events(store.clone(), handle.id(), None, shutdown).unwrap();
+        assert_eq!(seqs(stream).await, [1, 2, 3]);
     }
 
     #[tokio::test]
