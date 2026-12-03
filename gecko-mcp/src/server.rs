@@ -708,7 +708,7 @@ impl GeckoMcp {
             cursor: input.cursor,
         };
         Ok(match self.db.playbook_list(opts).await {
-            Ok(outcome) => playbooks_result(&outcome),
+            Ok(outcome) => playbooks_result(outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }

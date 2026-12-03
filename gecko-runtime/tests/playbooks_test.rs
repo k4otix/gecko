@@ -295,7 +295,7 @@ async fn guards_yield_one_row_per_concept() {
 }
 
 /// `run` takes a concept's first non-blank program, whatever order its blocks are
-/// stored in.
+/// stored in, and the listing shows that concept.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blank_first_code_block_still_runs() {
     let (_tmp, name, _cleanup, db) = rig_db("gecko_pb_blank_first").await;
@@ -305,6 +305,8 @@ async fn a_blank_first_code_block_still_runs() {
         .await
         .expect("the concept runs");
     assert!(run.execution.success(), "{run:?}");
+    let listed = listed_ids(&db.playbook_list(page(None, 50, None)).await.expect("list"));
+    assert!(listed.contains(&"t/blank_first".to_string()), "{listed:?}");
 }
 
 /// Two synced bundles plus raw-written edge cases:
@@ -612,11 +614,49 @@ async fn playbook_without_a_body_opens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn playbook_matches_the_id_literally() {
-    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_literal").await;
+    let (_tmp, name, _cleanup, db) = two_bundle_rig("gecko_pb_literal").await;
     for id in ["playbooks/.*", "playbooks/a\"b", "playbooks/a1 "] {
         assert!(
             matches!(db.playbook(id).await, Err(RuntimeError::NotFound { .. })),
             "{id:?}"
         );
     }
+    // An id made of metacharacters opens exactly itself, and paging walks past it.
+    let odd = "odd/.*\"[x";
+    insert_concept(&name, odd, &["1"]).await;
+    assert_eq!(
+        db.playbook(odd).await.expect("open").playbook.concept_id,
+        odd
+    );
+    let first = db
+        .playbook_list(page(None, 1, Some("loose/x")))
+        .await
+        .expect("page");
+    assert_eq!(listed_ids(&first), [odd]);
+    let rest = db
+        .playbook_list(page(None, 50, first.next_cursor.as_deref()))
+        .await
+        .expect("next page");
+    assert_eq!(
+        listed_ids(&rest),
+        ["playbooks/a1", "playbooks/a2", "playbooks/b1"]
+    );
+}
+
+/// A failure of the reads' own query is an internal error, never a query error the
+/// caller did not send: here, a database with no concept type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_playbook_query_is_internal() {
+    let name = unique("gecko_pb_noschema");
+    let _cleanup = Cleanup(name.clone());
+    shared()
+        .router(&name)
+        .ensure_database()
+        .await
+        .expect("an empty database");
+    let db = runtime().database(&name);
+    let list = db.playbook_list(page(None, 5, None)).await.unwrap_err();
+    assert!(matches!(list, RuntimeError::Internal { .. }), "{list:?}");
+    let one = db.playbook("playbooks/x").await.unwrap_err();
+    assert!(matches!(one, RuntimeError::Internal { .. }), "{one:?}");
 }

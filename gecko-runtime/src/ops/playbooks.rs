@@ -27,7 +27,7 @@ pub const MAX_PLAYBOOK_PAGE: usize = 200;
 #[doc(hidden)]
 pub const NON_BLANK: &str = r#""\\S""#;
 
-/// Which of the concept attributes added after the first schema this database
+/// Which of `retired-at`, `timeout-ms` and `okf-status` this database's schema
 /// defines. A query names one only when it is defined: TypeDB refuses an unknown
 /// label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +267,12 @@ pub(crate) fn summary(doc: &Json) -> Result<PlaybookSummary, RuntimeError> {
     })
 }
 
+/// A refusal of a playbook read's own query: an internal error, since the caller
+/// sent no query.
+fn refused_read(err: typedb_driver::Error) -> RuntimeError {
+    RuntimeError::internal("the playbook read query failed", err)
+}
+
 /// `values` bound to `vars` as one `given` row, with its preamble; none when no
 /// value is bound.
 fn given_row(
@@ -341,7 +347,7 @@ impl Database {
             summary_fetch(attrs, "")
         );
 
-        let open = self.open_query_on(db, &tql, given).await?;
+        let open = self.open_query_on(db, &tql, given, refused_read).await?;
         if !open.answer.is_document_stream() {
             return Err(RuntimeError::Internal {
                 message: "the playbook list query returned no document stream".to_string(),
@@ -396,7 +402,7 @@ impl Database {
         );
         let (_, given) = given_row(vec!["id"], vec![concept_id.to_string()])?;
 
-        let open = self.open_query_on(db, &tql, given).await?;
+        let open = self.open_query_on(db, &tql, given, refused_read).await?;
         if !open.answer.is_document_stream() {
             return Err(RuntimeError::Internal {
                 message: "the playbook query returned no document stream".to_string(),
@@ -655,6 +661,27 @@ mod tests {
         assert_shape(
             &detail(None),
             json!({ "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [] }),
+        );
+        let timed = |timeout| PlaybookDetail {
+            playbook: PlaybookSummary {
+                timeout,
+                ..row("playbooks/a")
+            },
+            ..detail(None)
+        };
+        assert_shape(
+            &timed(PlaybookTimeout::Valid(500)),
+            json!({
+                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "timeout_ms": 500
+            }),
+        );
+        assert_shape(
+            &timed(PlaybookTimeout::Invalid("bad".into())),
+            json!({
+                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "timeout_error": "bad"
+            }),
         );
     }
 
