@@ -58,7 +58,7 @@ fn committed_openapi_matches_the_code() {
 
 /// The document's components plus those of the response types no N26a route
 /// serves yet (`RunOutcome` and `ExecutionOutcome`), generated with the same
-/// settings. A name both define must have one schema.
+/// settings, each object schema closed. A name both define must have one schema.
 fn components() -> serde_json::Map<String, Value> {
     let mut all = openapi().as_json()["components"]["schemas"]
         .as_object()
@@ -79,7 +79,30 @@ fn components() -> serde_json::Map<String, Value> {
             }
         }
     }
+    for schema in all.values_mut() {
+        close(schema);
+    }
     all
+}
+
+/// Adds `unevaluatedProperties: false` to an object schema that leaves undeclared
+/// keys open, so a serialized key the schema does not name fails validation. It
+/// composes with `oneOf` and flattened properties: keys a matching branch declares
+/// count as evaluated.
+fn close(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+    let branch_declares = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(|b| b.get("properties").is_some()))
+    };
+    let object =
+        map.contains_key("properties") || branch_declares("oneOf") || branch_declares("anyOf");
+    if object && !map.contains_key("additionalProperties") {
+        map.insert("unevaluatedProperties".into(), Value::Bool(false));
+    }
 }
 
 /// A validator for the component `name`, draft 2020-12, formats checked, with no
@@ -1268,6 +1291,26 @@ fn the_validator_refuses_what_the_wire_never_sends() {
         wrong[key] = bad;
         assert!(!errors(&validator, &wrong).is_empty(), "{key}: {wrong}");
     }
+    let mut undeclared = row.clone();
+    undeclared["owner"] = json!("alice");
+    assert!(!errors(&validator, &undeclared).is_empty(), "{undeclared}");
+    for (name, key) in [
+        ("ExecutionOutcome", "failures"),
+        ("PlaybookSummary", "timeout"),
+        ("QueryOutcome", "row"),
+        ("ConceptValue", "label_"),
+    ] {
+        let (_, fixture) = fixtures().into_iter().find(|(n, _)| *n == name).unwrap();
+        let check = self::validator(&components, name);
+        assert!(errors(&check, &fixture).is_empty(), "{name}");
+        let mut extra = fixture.clone();
+        extra[key] = json!("x");
+        assert!(
+            !errors(&validator, &extra).is_empty(),
+            "{name}.{key}: {extra}"
+        );
+    }
+
     let mut missing = row.as_object().unwrap().clone();
     missing.remove("owners");
     assert!(!errors(&validator, &Value::Object(missing)).is_empty());
