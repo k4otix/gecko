@@ -1226,6 +1226,34 @@ mod edges {
             );
         }
     }
+
+    #[tokio::test]
+    async fn agent_edge_write_refuses_human_assertion_before_live_check() {
+        use gecko_extension_api::WritePolicy;
+        let store = passing_store();
+        let w = Arc::new(
+            MemWriter::without_index(store.clone())
+                .with_belief_edges(registry())
+                .with_write_policy(WritePolicy::Agent),
+        );
+        let h = w.edge_writer_for("probe-ext").unwrap();
+        let err = h
+            .assert_belief_with_edges(
+                &ctx(),
+                belief(),
+                &[],
+                DerivationMethod::HumanAssertion,
+                &[probe_edge("c/a", "t/1", "yes")],
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(err, EpistemicError::EntrenchmentViolation(_)),
+            "{err:?}"
+        );
+        assert_eq!(*store.reads.lock().unwrap(), 0);
+        assert!(store.write_calls.lock().unwrap().is_empty());
+    }
 }
 
 /// An index with a configurable model id that either lists its ids or manages
@@ -2583,5 +2611,291 @@ fn a_window_must_end_after_it_starts() {
             super::beliefs::validate_window(t, Some(vt)),
             Err(EpistemicError::InvalidInput(_))
         ));
+    }
+}
+
+mod write_policy {
+    use super::*;
+    use gecko_extension_api::{Entrenchment, GraphValue, Superseded, WritePolicy};
+    use serde_json::json;
+
+    fn store(read_reply: Vec<Value>) -> Arc<RecordingGraphStore> {
+        Arc::new(RecordingGraphStore {
+            read_reply,
+            ..Default::default()
+        })
+    }
+
+    fn tier(e: &str) -> Vec<Value> {
+        vec![json!({ "e": e })]
+    }
+
+    fn agent(store: &Arc<RecordingGraphStore>) -> MemWriter {
+        MemWriter::without_index(store.clone()).with_write_policy(WritePolicy::Agent)
+    }
+
+    fn violation(err: EpistemicError) -> String {
+        match err {
+            EpistemicError::EntrenchmentViolation(m) => m,
+            other => panic!("expected EntrenchmentViolation, got {other:?}"),
+        }
+    }
+
+    fn untouched(store: &RecordingGraphStore) {
+        assert_eq!(*store.reads.lock().unwrap(), 0, "no read");
+        assert!(store.write_calls.lock().unwrap().is_empty(), "no write");
+    }
+
+    fn nothing_written(store: &RecordingGraphStore) {
+        assert!(store.write_calls.lock().unwrap().is_empty(), "no write");
+    }
+
+    /// Whether any written op carries the string value `v`.
+    fn wrote(store: &RecordingGraphStore, v: &str) -> bool {
+        store.writes.lock().unwrap().iter().any(|op| {
+            op.rows
+                .iter()
+                .flatten()
+                .any(|x| matches!(x, GraphValue::String(s) if s == v))
+        })
+    }
+
+    fn tiered(e: Entrenchment) -> BeliefDraft {
+        BeliefDraft {
+            entrenchment: Some(e),
+            ..belief()
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_assert_refuses_a_human_or_provable_method_before_io() {
+        use DerivationMethod::*;
+        for m in [
+            HumanAssertion,
+            TypeJoin,
+            Cardinality,
+            FunctionalDependency,
+            TypeDbFunction,
+        ] {
+            let s = store(vec![]);
+            let err = agent(&s)
+                .assert_belief(&ctx(), belief(), &[], m)
+                .await
+                .expect_err("refused");
+            let msg = violation(err);
+            assert!(msg.contains(m.as_str()), "{msg}");
+            assert!(msg.contains("llm-synthesis, external-tool"), "{msg}");
+            untouched(&s);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_assert_accepts_llm_and_external_tool() {
+        for m in WritePolicy::AGENT_METHODS {
+            let s = store(vec![]);
+            agent(&s)
+                .assert_belief(&ctx(), belief(), &[], m)
+                .await
+                .expect("allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_assert_refuses_an_explicit_tier_above_tool_derived() {
+        for e in [Entrenchment::UserStated, Entrenchment::Axiom] {
+            let s = store(vec![]);
+            let err = agent(&s)
+                .assert_belief(&ctx(), tiered(e), &[], DerivationMethod::ExternalTool)
+                .await
+                .expect_err("refused");
+            assert!(violation(err).contains(e.as_str()));
+            untouched(&s);
+        }
+    }
+
+    async fn supersede(w: &MemWriter, draft: BeliefDraft) -> Result<Superseded> {
+        w.supersede(
+            &ctx(),
+            MemId::new("mem/bel/OLD"),
+            draft,
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_without_a_tier_writes_llm() {
+        let s = store(tier("llm"));
+        supersede(&agent(&s), belief()).await.expect("allowed");
+        assert!(wrote(&s, "llm"));
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_refuses_an_explicit_user_stated_tier_before_io() {
+        let s = store(tier("user-stated"));
+        let err = supersede(&agent(&s), tiered(Entrenchment::UserStated))
+            .await
+            .expect_err("refused");
+        violation(err);
+        untouched(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_refuses_full_confidence_without_a_tier_before_io() {
+        let s = store(tier("llm"));
+        let draft = BeliefDraft {
+            confidence: Some(1.0),
+            ..belief()
+        };
+        supersede(&agent(&s), draft).await.expect_err("refused");
+        untouched(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_of_an_unreadable_old_tier_is_refused() {
+        let s = store(vec![]);
+        let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        assert!(violation(err).contains("not readable as this actor"));
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_of_an_unknown_old_tier_is_refused() {
+        let s = store(tier("bogus"));
+        let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        assert!(violation(err).contains("not readable as this actor"));
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_of_a_user_stated_belief_is_refused() {
+        let s = store(tier("user-stated"));
+        let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        violation(err);
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_propagates_unreachable() {
+        let s = Arc::new(RecordingGraphStore {
+            unreachable_read: true,
+            ..Default::default()
+        });
+        let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn unrestricted_supersede_still_inherits() {
+        let s = store(tier("user-stated"));
+        let w = MemWriter::without_index(s.clone());
+        supersede(&w, belief()).await.expect("allowed");
+        assert!(wrote(&s, "user-stated"));
+    }
+
+    #[tokio::test]
+    async fn agent_retract_above_tool_derived_is_refused() {
+        let s = store(tier("user-stated"));
+        let err = agent(&s)
+            .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
+            .await
+            .expect_err("refused");
+        violation(err);
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn caller_cap_and_policy_cap_take_the_stricter() {
+        let s = store(tier("tool-derived"));
+        let err = agent(&s)
+            .retract_committed(
+                &ctx(),
+                MemId::new("mem/bel/OLD"),
+                None,
+                Some(Entrenchment::Llm),
+            )
+            .await
+            .expect_err("refused");
+        violation(err);
+        nothing_written(&s);
+
+        let s = store(tier("tool-derived"));
+        agent(&s)
+            .retract_committed(&ctx(), MemId::new("mem/bel/OLD"), None, None)
+            .await
+            .expect("within the agent cap");
+
+        // Unrestricted with no cap reads nothing before the write: its one read is
+        // the blast radius after the commit.
+        let s = store(vec![]);
+        MemWriter::without_index(s.clone())
+            .retract_committed(&ctx(), MemId::new("mem/bel/OLD"), None, None)
+            .await
+            .expect("uncapped");
+        assert_eq!(*s.reads.lock().unwrap(), 1);
+        assert!(!s.write_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_write_policy_only_tightens() {
+        let w = MemWriter::without_index(store(vec![]))
+            .with_write_policy(WritePolicy::Agent)
+            .with_write_policy(WritePolicy::Unrestricted);
+        assert_eq!(w.write_policy(), WritePolicy::Agent);
+    }
+}
+
+mod cap_verdict {
+    use super::super::beliefs::cap_verdict;
+    use super::*;
+    use gecko_extension_api::Entrenchment;
+
+    fn id() -> MemId {
+        MemId::new("mem/bel/x")
+    }
+
+    #[test]
+    fn cap_verdict_passes_a_failed_read_through() {
+        let read = Err(EpistemicError::Unreachable("down".into()));
+        match cap_verdict(&id(), read, Entrenchment::ToolDerived) {
+            Err(EpistemicError::Unreachable(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cap_verdict_refuses_an_unreadable_tier() {
+        match cap_verdict(&id(), Ok(None), Entrenchment::ToolDerived) {
+            Err(EpistemicError::EntrenchmentViolation(m)) => {
+                assert!(
+                    m.contains("its entrenchment is not readable as this actor"),
+                    "{m}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cap_verdict_refuses_above_and_allows_within() {
+        let cap = Entrenchment::ToolDerived;
+        for above in [Entrenchment::UserStated, Entrenchment::Axiom] {
+            assert!(matches!(
+                cap_verdict(&id(), Ok(Some(above)), cap),
+                Err(EpistemicError::EntrenchmentViolation(_))
+            ));
+        }
+        for within in [
+            Entrenchment::ToolDerived,
+            Entrenchment::Inferred,
+            Entrenchment::Llm,
+        ] {
+            assert!(
+                cap_verdict(&id(), Ok(Some(within)), cap).is_ok(),
+                "{within:?}"
+            );
+        }
     }
 }

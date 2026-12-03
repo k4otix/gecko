@@ -12,7 +12,7 @@ use gecko_engine::sandbox::mem_host::{
     execute_supersede,
 };
 use gecko_extension_api::{
-    ActorId, DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
+    DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
     SupersedeMode,
 };
 use mem_gecko::{MemWriter, RetractReport};
@@ -216,31 +216,6 @@ fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
     ids.into_iter().map(MemId::new).collect()
 }
 
-/// The retract cap's verdict on the tier `read` returned for belief `id`: within
-/// `cap` is allowed; above it, or a tier the actor cannot read, is an invariant-7
-/// refusal; a failed read is returned as it is.
-pub(crate) fn cap_verdict(
-    id: &MemId,
-    read: Result<Option<Entrenchment>, EpistemicError>,
-    cap: Entrenchment,
-) -> Result<(), EpistemicError> {
-    match read? {
-        None => Err(EpistemicError::EntrenchmentViolation(format!(
-            "cannot retract {}: its entrenchment is not readable as this actor",
-            id.0
-        ))),
-        Some(tier) if tier.strength() > cap.strength() => {
-            Err(EpistemicError::EntrenchmentViolation(format!(
-                "cannot retract {}: it is '{}', above '{}'",
-                id.0,
-                tier.as_str(),
-                cap.as_str()
-            )))
-        }
-        Some(_) => Ok(()),
-    }
-}
-
 /// The outcome of a committed retraction; a failed radius read is reported beside
 /// it, never as an error.
 pub(crate) fn retract_outcome(
@@ -441,14 +416,9 @@ impl MemSession {
         non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
         let (writer, run_index) = self.indexed_writer("retracting").await?;
-        if let Some(cap) = opts.max_entrenchment {
-            let actor = ActorId::new(self.database().actor.as_str());
-            let read = writer.entrenchment_of(req.id(), &actor).await;
-            cap_verdict(req.id(), read, cap).map_err(|e| self.epistemic(e, "retracting"))?;
-        }
         let ctx = self.context(opts.source);
         let result = writer
-            .retract_committed(&ctx, req.id().clone(), req.reason())
+            .retract_committed(&ctx, req.id().clone(), req.reason(), opts.max_entrenchment)
             .await;
         self.report(&run_index);
         let report = result.map_err(|e| self.epistemic(e, "retracting"))?;
@@ -484,49 +454,6 @@ mod tests {
 
     fn id() -> MemId {
         MemId::new("mem/bel/x")
-    }
-
-    #[test]
-    fn cap_verdict_passes_a_failed_read_through() {
-        let read = Err(EpistemicError::Unreachable("down".into()));
-        match cap_verdict(&id(), read, Entrenchment::ToolDerived) {
-            Err(EpistemicError::Unreachable(_)) => {}
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn cap_verdict_refuses_an_unreadable_tier() {
-        match cap_verdict(&id(), Ok(None), Entrenchment::ToolDerived) {
-            Err(EpistemicError::EntrenchmentViolation(m)) => {
-                assert!(
-                    m.contains("its entrenchment is not readable as this actor"),
-                    "{m}"
-                )
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn cap_verdict_refuses_above_and_allows_within() {
-        let cap = Entrenchment::ToolDerived;
-        for above in [Entrenchment::UserStated, Entrenchment::Axiom] {
-            assert!(matches!(
-                cap_verdict(&id(), Ok(Some(above)), cap),
-                Err(EpistemicError::EntrenchmentViolation(_))
-            ));
-        }
-        for within in [
-            Entrenchment::ToolDerived,
-            Entrenchment::Inferred,
-            Entrenchment::Llm,
-        ] {
-            assert!(
-                cap_verdict(&id(), Ok(Some(within)), cap).is_ok(),
-                "{within:?}"
-            );
-        }
     }
 
     fn stamp() -> (String, String, String) {
