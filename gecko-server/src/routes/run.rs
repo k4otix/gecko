@@ -48,7 +48,8 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         Op {
             id: "runPlaybook",
             summary: "Run a playbook in the sandbox, as a job; a program that fails is a \
-                      succeeded job whose execution reports the failure",
+                      succeeded job whose execution reports the failure, and an unknown \
+                      playbook id is a failed job with `NOT_FOUND`, not a 404",
             tag: TAG,
             errors: &RUN_ERRORS,
         },

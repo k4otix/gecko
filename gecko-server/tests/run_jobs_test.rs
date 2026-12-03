@@ -200,10 +200,14 @@ async fn runs_beyond_the_permits_stay_queued() {
     )
     .await;
     let id = accepted(status, &body);
-    // Give the job's task the chance to start if it wrongly skipped the permit.
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
+    // Proving the job has not started needs real time for its task to run, were it
+    // to skip the permit; the release below is what gates the rest.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        state.runs.available_permits(),
+        0,
+        "the test holds the permit"
+    );
     let record = state.jobs.get(&id).expect("the job exists");
     assert!(
         matches!(record.state, JobState::Queued { .. }),

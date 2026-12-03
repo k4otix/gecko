@@ -438,11 +438,14 @@ mod tests {
             Ok(outcome())
         })
         .unwrap();
-        // Give the job's task the chance to start if it wrongly skipped the permit.
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(state.jobs.get(&id).unwrap().status(), JobStatus::Queued);
+        // Proving the job has not started needs real time for its task to run, were
+        // it to skip the permit; the release below is what gates the rest.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(runs.available_permits(), 0, "the test holds the permit");
+        assert!(
+            matches!(state.jobs.get(&id).unwrap().state, JobState::Queued { .. }),
+            "the job has not started"
+        );
         let mut rx = state.jobs.subscribe(&id, None).unwrap().live.unwrap();
         drop(taken);
         let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
