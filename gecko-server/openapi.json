@@ -52,10 +52,7 @@
           },
           "field": {
             "description": "The input or config field the error is about, when there is one.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "message": {
             "type": "string"
@@ -584,10 +581,7 @@
             "type": "string"
           },
           "replaced_by": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "retired_technique": {
             "type": "string"
@@ -652,10 +646,7 @@
           },
           "path": {
             "description": "The path the bundle was synced from, when one was recorded.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -672,10 +663,7 @@
           },
           "fix": {
             "description": "Optional one-line remediation, printed for non-Ok results.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "name": {
             "description": "Stable check identifier (matches [`DoctorCheck::as_str`]).",
@@ -1492,10 +1480,7 @@
         "description": "One playbook with its markdown body: the prose and the code that say what\n`gecko.args` it reads.",
         "properties": {
           "body": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "bundles": {
             "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
@@ -1511,17 +1496,11 @@
             "type": "string"
           },
           "description": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "okf_status": {
             "description": "Its OKF lifecycle status as written; absent means stable.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
@@ -1531,24 +1510,15 @@
             "type": "array"
           },
           "timeout_error": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "timeout_ms": {
             "format": "uint64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -1604,17 +1574,11 @@
             "type": "string"
           },
           "description": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "okf_status": {
             "description": "Its OKF lifecycle status as written; absent means stable.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
@@ -1624,24 +1588,15 @@
             "type": "array"
           },
           "timeout_error": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "timeout_ms": {
             "format": "uint64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "title": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -2143,10 +2098,7 @@
           },
           "blast_radius_error": {
             "description": "Why the blast radius could not be read.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "database": {
             "description": "The database written.",
@@ -2643,14 +2595,7 @@
             "type": "string"
           },
           "sub_techniques": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SubTechniqueCount"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "$ref": "#/components/schemas/SubTechniqueCount",
             "description": "How many of its live sub-techniques are claimed; absent when it has none."
           },
           "tactics": {
@@ -3545,20 +3490,20 @@
             }
           },
           {
+            "description": "The detection logic's concept id.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The detection logic's concept id.",
               "type": "string"
             }
           },
           {
+            "description": "The trailing window, in whole seconds, whose verdicts count.",
             "in": "query",
             "name": "window",
             "required": true,
             "schema": {
-              "description": "The trailing window, in whole seconds, whose verdicts count.",
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
@@ -3918,20 +3863,20 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
             "in": "query",
             "name": "view_as",
             "required": false,
             "schema": {
-              "description": "Read as this actor instead of the configured one.",
               "type": "string"
             }
           },
           {
+            "description": "The record's identifier.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The record's identifier.",
               "type": "string"
             }
           }
@@ -4047,48 +3992,48 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
             "in": "query",
             "name": "view_as",
             "required": false,
             "schema": {
-              "description": "Read as this actor instead of the configured one.",
               "type": "string"
             }
           },
           {
+            "description": "World time, RFC 3339: beliefs that held then.",
             "in": "query",
             "name": "as_of",
             "required": false,
             "schema": {
-              "description": "World time, RFC 3339: beliefs that held then.",
               "format": "date-time",
               "type": "string"
             }
           },
           {
+            "description": "`true`: a contradiction over the belief has another claim the actor can see.",
             "in": "query",
             "name": "contested",
             "required": false,
             "schema": {
-              "description": "`true`: a contradiction over the belief has another claim the actor can see.",
               "type": "boolean"
             }
           },
           {
+            "description": "The `next_cursor` of the previous page.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
-              "description": "The `next_cursor` of the previous page.",
               "type": "string"
             }
           },
           {
+            "description": "The belief's entrenchment tier.",
             "in": "query",
             "name": "entrenchment",
             "required": false,
             "schema": {
-              "description": "The belief's entrenchment tier.",
               "enum": [
                 "axiom",
                 "user-stated",
@@ -4100,41 +4045,41 @@
             }
           },
           {
+            "description": "Recorded time, RFC 3339: beliefs as the system knew them then.",
             "in": "query",
             "name": "known_at",
             "required": false,
             "schema": {
-              "description": "Recorded time, RFC 3339: beliefs as the system knew them then.",
               "format": "date-time",
               "type": "string"
             }
           },
           {
+            "description": "The page size, at most 100; the runtime's default when absent.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
-              "description": "The page size, at most 100; the runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
               "type": "integer"
             }
           },
           {
+            "description": "Beliefs this actor owns; visibility still applies.",
             "in": "query",
             "name": "owner",
             "required": false,
             "schema": {
-              "description": "Beliefs this actor owns; visibility still applies.",
               "type": "string"
             }
           },
           {
+            "description": "The belief's lineage state.",
             "in": "query",
             "name": "state",
             "required": false,
             "schema": {
-              "description": "The belief's lineage state.",
               "enum": [
                 "asserted",
                 "retracted",
@@ -4145,11 +4090,11 @@
             }
           },
           {
+            "description": "The belief's visibility; `private` also matches a belief with none recorded.",
             "in": "query",
             "name": "visibility",
             "required": false,
             "schema": {
-              "description": "The belief's visibility; `private` also matches a belief with none recorded.",
               "enum": [
                 "private",
                 "team",
@@ -4399,20 +4344,20 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
             "in": "query",
             "name": "view_as",
             "required": false,
             "schema": {
-              "description": "Read as this actor instead of the configured one.",
               "type": "string"
             }
           },
           {
+            "description": "The record's identifier.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The record's identifier.",
               "type": "string"
             }
           }
@@ -4659,40 +4604,40 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
             "in": "query",
             "name": "view_as",
             "required": false,
             "schema": {
-              "description": "Read as this actor instead of the configured one.",
               "type": "string"
             }
           },
           {
+            "description": "The belief's id.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The belief's id.",
               "type": "string"
             }
           },
           {
+            "description": "Derivation hops, at most 32; 0 is the belief alone. The runtime's default\nwhen absent.",
             "in": "query",
             "name": "max_depth",
             "required": false,
             "schema": {
-              "description": "Derivation hops, at most 32; 0 is the belief alone. The runtime's default\nwhen absent.",
               "format": "uint",
               "minimum": 0,
               "type": "integer"
             }
           },
           {
+            "description": "Nodes, counting the belief, at most 500. The runtime's default when absent.",
             "in": "query",
             "name": "max_nodes",
             "required": false,
             "schema": {
-              "description": "Nodes, counting the belief, at most 500. The runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
               "type": "integer"
@@ -4810,11 +4755,11 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
             "in": "query",
             "name": "view_as",
             "required": false,
             "schema": {
-              "description": "Read as this actor instead of the configured one.",
               "type": "string"
             }
           }
@@ -5081,11 +5026,11 @@
             }
           },
           {
+            "description": "The record's identifier.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The record's identifier.",
               "type": "string"
             }
           }
@@ -5221,11 +5166,11 @@
             }
           },
           {
+            "description": "The record's identifier.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The record's identifier.",
               "type": "string"
             }
           }
@@ -5361,11 +5306,11 @@
             }
           },
           {
+            "description": "The record's identifier.",
             "in": "query",
             "name": "id",
             "required": true,
             "schema": {
-              "description": "The record's identifier.",
               "type": "string"
             }
           }
@@ -5501,29 +5446,29 @@
             }
           },
           {
+            "description": "Only the playbooks this bundle contains.",
             "in": "query",
             "name": "bundle",
             "required": false,
             "schema": {
-              "description": "Only the playbooks this bundle contains.",
               "type": "string"
             }
           },
           {
+            "description": "The `next_cursor` of the previous page.",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
-              "description": "The `next_cursor` of the previous page.",
               "type": "string"
             }
           },
           {
+            "description": "The page size; the runtime's default when absent.",
             "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
-              "description": "The page size; the runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
               "type": "integer"

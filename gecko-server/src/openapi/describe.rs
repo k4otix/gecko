@@ -41,6 +41,14 @@ impl<T: JsonSchema> DescribeInput for ApiJson<T> {
 impl<T: JsonSchema> DescribeInput for ApiQuery<T> {
     fn describe(op: &mut Operation, schemas: &mut Schemas) {
         let schema = schemas.request_inline::<T>();
+        for key in ["anyOf", "oneOf", "allOf"] {
+            assert!(
+                schema.get(key).is_none(),
+                "query type `{}` has a top-level `{key}`, so its parameters cannot be \
+                 listed one by one; make it a plain struct with named fields",
+                T::schema_name()
+            );
+        }
         let required: Vec<&str> = schema
             .get("required")
             .and_then(Value::as_array)
@@ -69,7 +77,7 @@ impl<T: JsonSchema> DescribeInput for ApiQuery<T> {
 
 /// `schema` without its null arm, since a query string cannot carry null; an
 /// optional parameter's optionality is its `required: false`.
-fn without_null(mut schema: Value) -> Value {
+pub(super) fn without_null(mut schema: Value) -> Value {
     let Some(obj) = schema.as_object_mut() else {
         return schema;
     };
@@ -185,10 +193,10 @@ mod tests {
         let params = query_parameters();
         let tier = parameter(&params, "tier");
         assert_eq!(tier["required"], false);
+        assert_eq!(tier["description"], "A tier.");
         assert_eq!(
             tier["schema"],
             json!({
-                "description": "A tier.",
                 "type": "string",
                 "enum": ["axiom", "user-stated", "tool-derived", "inferred", "llm"],
             }),
@@ -196,11 +204,30 @@ mod tests {
         );
         let name = parameter(&params, "name");
         assert_eq!(name["required"], false);
-        assert_eq!(
-            name["schema"],
-            json!({"description": "A name.", "type": "string"}),
-            "{name}"
-        );
+        assert_eq!(name["description"], "A name.");
+        assert_eq!(name["schema"], json!({"type": "string"}), "{name}");
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct Base {
+        a: Option<String>,
+    }
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    #[serde(untagged)]
+    enum EitherQuery {
+        One(Base),
+        Two { b: Option<String> },
+    }
+
+    #[test]
+    #[should_panic(expected = "query type `EitherQuery` has a top-level `anyOf`")]
+    fn a_query_type_with_alternatives_panics() {
+        let mut builder = DocBuilder::default();
+        let mut op = Operation::default();
+        <ApiQuery<EitherQuery> as DescribeInput>::describe(&mut op, builder.schemas());
     }
 
     #[test]

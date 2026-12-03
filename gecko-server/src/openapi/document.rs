@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Value, json};
 
+use super::describe::without_null;
 use crate::error::{ApiErrorBody, ServerErrorCode};
 
 /// Where the JSON Schema references of every generated type point.
@@ -63,14 +64,33 @@ pub struct Operation {
 }
 
 impl Operation {
-    /// Documents a parameter named `name` read from `location`.
-    pub fn add_parameter(&mut self, name: &str, location: ParamIn, required: bool, schema: Value) {
-        self.parameters.push(json!({
+    /// Documents a parameter named `name` read from `location`. The schema's `title`
+    /// and `description` move to the parameter's own `description`, where clients
+    /// and documentation tools read it.
+    pub fn add_parameter(
+        &mut self,
+        name: &str,
+        location: ParamIn,
+        required: bool,
+        mut schema: Value,
+    ) {
+        let mut parameter = json!({
             "name": name,
             "in": location.as_str(),
             "required": required,
-            "schema": schema,
-        }));
+        });
+        if let Some(obj) = schema.as_object_mut() {
+            let text: Vec<String> = ["title", "description"]
+                .into_iter()
+                .filter_map(|key| obj.remove(key))
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if !text.is_empty() {
+                parameter["description"] = json!(text.join("\n\n"));
+            }
+        }
+        parameter["schema"] = schema;
+        self.parameters.push(parameter);
     }
 
     /// Documents the required request body. An operation has at most one.
@@ -143,8 +163,15 @@ impl Schemas {
     /// Every generated type, keyed by name. A name both generators produced must have
     /// the same schema in each, else this panics naming it.
     fn into_components(mut self) -> BTreeMap<String, Value> {
-        let mut components: BTreeMap<String, Value> =
-            self.ser.take_definitions(true).into_iter().collect();
+        let mut components: BTreeMap<String, Value> = self
+            .ser
+            .take_definitions(true)
+            .into_iter()
+            .map(|(name, mut schema)| {
+                absent_not_null(&mut schema);
+                (name, schema)
+            })
+            .collect();
         let requests: BTreeMap<String, Value> =
             self.de.take_definitions(true).into_iter().collect();
         refuse_renamed(&components);
@@ -163,6 +190,40 @@ impl Schemas {
         }
         refuse_renamed(&components);
         components
+    }
+}
+
+/// Strips the null arm from every optional property of every object in a response
+/// `schema`, nested ones included. The serialize contract leaves a property out of
+/// `required` only when it is skipped when empty, so on the wire it is absent, never
+/// null; a required property keeps its null arm.
+fn absent_not_null(schema: &mut Value) {
+    match schema {
+        Value::Object(obj) => {
+            let required: BTreeSet<String> = obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(Value::Object(properties)) = obj.get_mut("properties") {
+                for (name, property) in properties.iter_mut() {
+                    if !required.contains(name) {
+                        *property = without_null(std::mem::take(property));
+                    }
+                }
+            }
+            for value in obj.values_mut() {
+                absent_not_null(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(absent_not_null),
+        _ => {}
     }
 }
 
@@ -207,7 +268,24 @@ impl DocBuilder {
 
     /// Adds `operation` at `method` `path`, with its error responses. An unknown
     /// error name, a status documented twice or a repeated method and path panics.
+    /// A `{param}` placeholder in `path` without an `in: path` parameter, or the
+    /// reverse, panics too.
     pub fn add(&mut self, method: &Method, path: &'static str, op: Op, mut operation: Operation) {
+        let placeholders: BTreeSet<&str> = path
+            .split('/')
+            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
+            .collect();
+        let documented: BTreeSet<&str> = operation
+            .parameters
+            .iter()
+            .filter(|p| p["in"] == "path")
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(
+            placeholders == documented,
+            "{method} {path}: path placeholders {placeholders:?} differ from its documented \
+             path parameters {documented:?}"
+        );
         let mut by_status: BTreeMap<u16, BTreeSet<&str>> = BTreeMap::new();
         for name in op.errors.iter().chain(EVERY_OPERATION_ERRORS) {
             let status = error_status(name).unwrap_or_else(|| {
@@ -278,5 +356,125 @@ impl OpenApi {
             serde_json::to_string_pretty(&self.0).expect("a JSON value always serializes");
         text.push('\n');
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Serialize, JsonSchema)]
+    struct Reply {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        absent: Option<String>,
+        nullable: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nested: Option<Inner>,
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct Inner {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    #[allow(dead_code)]
+    struct Ask {
+        #[serde(default)]
+        maybe: Option<String>,
+    }
+
+    fn components_of(builder: impl FnOnce(&mut DocBuilder)) -> Value {
+        let mut doc = DocBuilder::default();
+        builder(&mut doc);
+        doc.finish().as_json()["components"]["schemas"].clone()
+    }
+
+    #[test]
+    fn optional_response_properties_are_not_nullable() {
+        let components = components_of(|doc| {
+            doc.schemas().response::<Reply>();
+        });
+        let reply = &components["Reply"]["properties"];
+        assert_eq!(reply["absent"], json!({"type": "string"}), "{reply}");
+        assert_eq!(reply["nullable"], json!({"type": ["string", "null"]}));
+        assert_eq!(
+            reply["nested"],
+            json!({"$ref": "#/components/schemas/Inner"})
+        );
+        assert_eq!(
+            components["Inner"]["properties"]["count"]["type"],
+            json!("integer")
+        );
+    }
+
+    #[test]
+    fn optional_request_properties_stay_nullable() {
+        let components = components_of(|doc| {
+            doc.schemas().request::<Ask>();
+        });
+        let maybe = &components["Ask"]["properties"]["maybe"];
+        assert_eq!(maybe["type"], json!(["string", "null"]), "{maybe}");
+    }
+
+    fn add_with_path_params(path: &'static str, params: &[&str]) {
+        let mut op = Operation::default();
+        for name in params {
+            op.add_parameter(name, ParamIn::Path, true, json!({"type": "string"}));
+        }
+        DocBuilder::default().add(
+            &Method::GET,
+            path,
+            Op {
+                id: "t",
+                summary: "t",
+                tag: "t",
+                errors: &[],
+            },
+            op,
+        );
+    }
+
+    #[test]
+    fn path_placeholders_match_path_parameters() {
+        add_with_path_params("/dbs/{db}/things/{id}", &["db", "id"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "/dbs/{db}/things/{id}")]
+    fn a_placeholder_without_a_parameter_panics() {
+        add_with_path_params("/dbs/{db}/things/{id}", &["db"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "/dbs/{db}")]
+    fn a_path_parameter_without_a_placeholder_panics() {
+        add_with_path_params("/dbs/{db}", &["db", "id"]);
+    }
+
+    #[test]
+    fn a_parameter_description_moves_out_of_its_schema() {
+        let mut op = Operation::default();
+        op.add_parameter(
+            "q",
+            ParamIn::Query,
+            false,
+            json!({"title": "Q.", "description": "More.", "type": "string"}),
+        );
+        assert_eq!(
+            op.parameters[0],
+            json!({
+                "name": "q",
+                "in": "query",
+                "required": false,
+                "description": "Q.\n\nMore.",
+                "schema": {"type": "string"},
+            })
+        );
     }
 }
