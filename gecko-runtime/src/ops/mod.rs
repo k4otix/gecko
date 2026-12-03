@@ -24,6 +24,7 @@ pub mod beliefs;
 pub mod cyber;
 pub mod lifecycle;
 pub mod memory;
+pub mod playbooks;
 pub mod query;
 pub mod recall;
 pub(crate) mod resources;
@@ -31,6 +32,28 @@ pub mod run;
 pub mod session;
 pub mod status;
 pub mod sync;
+
+/// Refuses a blank `value` in `field`.
+pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), RuntimeError> {
+    if value.trim().is_empty() {
+        return Err(RuntimeError::InvalidInput {
+            field: field.to_string(),
+            message: format!("{field} must not be blank"),
+        });
+    }
+    Ok(())
+}
+
+/// Refuses `value` in `field` above `max`.
+pub(crate) fn at_most(field: &str, value: usize, max: usize) -> Result<(), RuntimeError> {
+    if value > max {
+        return Err(RuntimeError::InvalidInput {
+            field: field.to_string(),
+            message: format!("{field} is {value}, over the limit of {max}"),
+        });
+    }
+    Ok(())
+}
 
 /// Runs blocking work off the async runtime. `what` names the work in the error a
 /// panic in it becomes.

@@ -166,3 +166,13 @@ owed-work ledger on 2026-11-24.
   `$rel links ($role: $p); $p isa! $pt; let $pl = label($pt);` for players by exact type.
   Two `links` constraints on one relation match different role players, so the belief
   matched by the first is not repeated by the second. Observed on 3.15.0, 2026-12-02.
+- **`like` is an unanchored, Unicode-aware regex search** (3.15.0). `$cb like "\\S"` (the
+  TypeQL string holds `\S`) matches a value with any non-whitespace character anywhere, and
+  treats form feed and no-break space as whitespace, as `str::trim` does: a block of
+  `"\n\nx = 1\n"` matches, one of `"   \n\t "`, `"\u{000C}"` or `"\u{00A0}"` does not. The
+  playbook listing uses it as its `NON_BLANK` guard
+  (`gecko-runtime/tests/playbooks_test.rs::non_blank_like_matches_what_trim_keeps`).
+- **An existence guard keeps a multi-valued match to one row** (3.15.0). With
+  `not { not { $c has code-block $cb; $cb like …; }; }` and bundle names projected by a fetch
+  list subquery, a concept with two code blocks and two bundles yields one document, both
+  with and without a `given` preamble (`guards_yield_one_row_per_concept`).

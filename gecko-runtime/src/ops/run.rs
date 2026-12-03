@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use gecko_engine::db::RouterGraphStore;
-use gecko_engine::db::required::defines_attribute;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
@@ -18,6 +17,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
+use crate::ops::playbooks::{ConceptAttrs, check_retired, first_program};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 
@@ -295,15 +295,15 @@ struct FetchedPlaybook {
     timeout_ms: Option<u64>,
 }
 
-/// Fetches a concept's code block, engine, granted scopes and timeout. Refuses a
+/// Fetches a concept's program, engine, granted scopes and timeout. Refuses a
 /// concept that does not exist, is retired, has no program, or stores a
 /// `timeout-ms` outside `1..=MAX_TIMEOUT_MS`.
 ///
 /// Concept IDs are exact bundle-relative paths (unique across the bundles of one
-/// database), and each concept has exactly one executable program (its
-/// engine-matched code fences were concatenated at parse time), so there is no
-/// ambiguity to resolve. `code` and `scopes` are list projections to tolerate the
-/// 0-or-1 / 0-or-N cardinalities.
+/// database). A sync stores one program per concept (its engine-matched code
+/// fences concatenated); the program run is the first stored `code-block` that is
+/// not all whitespace. `code` and `scopes` are list projections to tolerate the
+/// 0-or-N cardinalities.
 async fn fetch_playbook(
     inner: &RuntimeInner,
     db: &mut TypeDbRouter,
@@ -312,16 +312,13 @@ async fn fetch_playbook(
     let db_err = |e, context| inner.db_error(e, Some(context));
     // A database whose schema lacks `retired-at` has no retired concept, and one
     // lacking `timeout-ms` stores no timeout, so each projection is omitted there.
-    let schema = db
-        .database_schema()
-        .await
-        .map_err(|e| db_err(e, "Failed to read schema"))?;
-    let retired_projection = if defines_attribute(&schema, "retired-at") {
+    let attrs = ConceptAttrs::read(inner, db).await?;
+    let retired_projection = if attrs.retired_at {
         r#","retired": [ $c.retired-at ]"#
     } else {
         ""
     };
-    let timeout_projection = if defines_attribute(&schema, "timeout-ms") {
+    let timeout_projection = if attrs.timeout_ms {
         r#","timeout": [ $c.timeout-ms ]"#
     } else {
         ""
@@ -375,33 +372,9 @@ async fn fetch_playbook(
         });
     };
 
-    // `retired` is a list projection: non-empty once a sync has retired the concept.
-    if let Some(since) = json
-        .get("retired")
-        .and_then(Json::as_array)
-        .and_then(|arr| arr.first())
-    {
-        let Some(since) = since.as_str() else {
-            return Err(RuntimeError::Internal {
-                message: format!("concept `{concept_id}` has a non-string `retired-at`: {since}"),
-                source: None,
-            });
-        };
-        return Err(RuntimeError::ConceptRetired {
-            concept_id: concept_id.to_string(),
-            since: since.to_string(),
-        });
-    }
+    check_retired(concept_id, json.get("retired"))?;
 
-    // `code` is a list projection: zero elements if the concept has no program.
-    let code_block = json
-        .get("code")
-        .and_then(Json::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Json::as_str)
-        .unwrap_or("")
-        .to_string();
-    if code_block.trim().is_empty() {
+    let Some(code_block) = first_program(json.get("code")) else {
         return Err(RuntimeError::NotExecutable {
             concept_id: concept_id.to_string(),
             message: format!(
@@ -409,7 +382,7 @@ async fn fetch_playbook(
                  (no code fence matching its engine)."
             ),
         });
-    }
+    };
 
     // The engine token is informational: every concept runs in the one WASM
     // boundary.
@@ -443,7 +416,10 @@ async fn fetch_playbook(
 /// Reads a playbook's stored `timeout-ms` from its list projection: none is `None`,
 /// and one integer in `1..=MAX_TIMEOUT_MS` is the timeout. Anything else is
 /// [`RuntimeError::InvalidTimeout`].
-fn stored_timeout(concept_id: &str, projected: Option<&Json>) -> Result<Option<u64>, RuntimeError> {
+pub(crate) fn stored_timeout(
+    concept_id: &str,
+    projected: Option<&Json>,
+) -> Result<Option<u64>, RuntimeError> {
     let invalid = |value: &Json, message: String| RuntimeError::InvalidTimeout {
         concept_id: concept_id.to_string(),
         value: value.clone(),

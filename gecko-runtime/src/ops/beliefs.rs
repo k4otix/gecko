@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::Database;
 use crate::config::ActorName;
 use crate::error::RuntimeError;
+use crate::ops::{at_most, non_blank};
 
 /// The most beliefs one list page may ask for.
 pub const MAX_BELIEF_PAGE: usize = 100;
@@ -97,28 +98,6 @@ pub struct BlastRadiusPreview {
     pub actor: String,
     #[serde(flatten)]
     pub preview: BlastPreviewView,
-}
-
-/// Refuses a blank `value` in `field`.
-fn non_blank(field: &str, value: &str) -> Result<(), RuntimeError> {
-    if value.trim().is_empty() {
-        return Err(RuntimeError::InvalidInput {
-            field: field.to_string(),
-            message: format!("{field} must not be blank"),
-        });
-    }
-    Ok(())
-}
-
-/// Refuses `value` in `field` above `max`.
-fn at_most(field: &str, value: usize, max: usize) -> Result<(), RuntimeError> {
-    if value > max {
-        return Err(RuntimeError::InvalidInput {
-            field: field.to_string(),
-            message: format!("{field} is {value}, over the limit of {max}"),
-        });
-    }
-    Ok(())
 }
 
 /// The one answer for an id the actor cannot open, whatever the reason.

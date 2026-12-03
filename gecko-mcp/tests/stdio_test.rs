@@ -44,6 +44,55 @@ async fn status_and_run_work_over_stdio() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn playbooks_then_playbook_then_run_over_stdio() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_stdio_playbooks");
+    setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let list = success(&call(&client, "playbooks", json!({})).await);
+    assert_eq!(list["database"], db.name.as_str(), "{list}");
+    assert!(list.get("actor").is_none(), "{list}");
+    let rows = list["playbooks"].as_array().expect("playbooks");
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|p| p["concept_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        ["playbooks/fails", "playbooks/first", "playbooks/second"],
+        "{list}"
+    );
+    for row in rows {
+        assert_eq!(row["bundles"], json!(["mcp-rig"]), "{list}");
+    }
+    assert_eq!(list["has_more"], false, "{list}");
+
+    let one = success(
+        &call(
+            &client,
+            "playbook",
+            json!({"concept_id": "playbooks/first"}),
+        )
+        .await,
+    );
+    assert_eq!(one["concept_id"], "playbooks/first", "{one}");
+    assert!(
+        one["body"].as_str().is_some_and(|b| b.contains("```")),
+        "{one}"
+    );
+
+    let missing = call(&client, "playbook", json!({"concept_id": "nope"})).await;
+    assert_eq!(error_code(&missing), "NOT_FOUND");
+    let too_many = call(&client, "playbooks", json!({"limit": 201})).await;
+    assert_eq!(error_code(&too_many), "INVALID_INPUT");
+
+    let run = success(&call(&client, "run", json!({"concept_id": ids[1]})).await);
+    assert_eq!(run["execution"]["success"], true, "{run}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failing_playbook_is_an_error_with_its_outcome() {
     let rig = Rig::new();
     let db = TestDb::new("mcp_fails");
@@ -374,6 +423,8 @@ async fn each_policy_lists_its_tools_over_stdio() {
             "recall",
             "status",
             "run",
+            "playbooks",
+            "playbook",
             "beliefs",
             "belief",
             "provenance",
@@ -388,6 +439,8 @@ async fn each_policy_lists_its_tools_over_stdio() {
             "recall",
             "status",
             "run",
+            "playbooks",
+            "playbook",
             "beliefs",
             "belief",
             "provenance",

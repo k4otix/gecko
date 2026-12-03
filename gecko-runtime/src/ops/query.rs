@@ -11,6 +11,7 @@ use typedb_driver::Transaction;
 use typedb_driver::answer::concept_document::{ConceptDocumentHeader, Leaf, Node};
 use typedb_driver::answer::{ConceptDocument, ConceptRow, QueryAnswer};
 use typedb_driver::concept::{Attribute, Concept, Value};
+use typedb_driver::given::GivenRows;
 
 use crate::Database;
 use crate::error::RuntimeError;
@@ -371,15 +372,29 @@ pub(crate) struct OpenQuery {
 impl Database {
     /// Opens a read transaction and runs `tql` in it.
     pub(crate) async fn open_query(&self, tql: &str) -> Result<OpenQuery, RuntimeError> {
-        let mut db = self.inner.router(&self.name);
+        self.open_query_on(self.inner.router(&self.name), tql, None, query_error)
+            .await
+    }
+
+    /// Opens a read transaction over `db` and runs `tql` in it, with `given` bound
+    /// to its `given` preamble when there is one. A refusal that is not a lost
+    /// connection is `refused`'s error.
+    pub(crate) async fn open_query_on(
+        &self,
+        mut db: TypeDbRouter,
+        tql: &str,
+        given: Option<GivenRows>,
+        refused: fn(typedb_driver::Error) -> RuntimeError,
+    ) -> Result<OpenQuery, RuntimeError> {
         let tx = db.begin_read().await.map_err(|e| {
             self.inner
                 .db_error(e, Some("Failed to begin read transaction"))
         })?;
-        let answer = tx
-            .query(tql)
-            .await
-            .map_err(|e| self.inner.request_error(&db, None, e, query_error))?;
+        let answer = match given {
+            None => tx.query(tql).await,
+            Some(given) => tx.query_with_rows(tql, given).await,
+        }
+        .map_err(|e| self.inner.request_error(&db, None, e, refused))?;
         Ok(OpenQuery {
             answer,
             _tx: tx,

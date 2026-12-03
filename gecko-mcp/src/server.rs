@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gecko_runtime::{
-    ActorName, BeliefListOpts, BeliefState, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
-    MAX_PROVENANCE_NODES, ProvenanceOpts, Visibility,
+    ActorName, BeliefListOpts, BeliefState, MAX_BELIEF_PAGE, MAX_PLAYBOOK_PAGE,
+    MAX_PROVENANCE_DEPTH, MAX_PROVENANCE_NODES, PlaybookListOpts, ProvenanceOpts, Visibility,
 };
 use gecko_runtime::{
     ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
@@ -30,12 +30,20 @@ mod cyber;
 use crate::config::ToolPolicy;
 use crate::result::{
     CollectingObserver, NoteKind, belief_result, beliefs_result, blast_radius_result, err_result,
-    noted_ok_result, ok_result, provenance_result, query_result, recall_result, retract_result,
-    run_result, sync_result,
+    noted_ok_result, ok_result, playbook_result, playbooks_result, provenance_result, query_result,
+    recall_result, retract_result, run_result, sync_result,
 };
 
-/// The belief read tools, always offered.
-pub const READ_TOOLS: [&str; 4] = ["beliefs", "belief", "provenance", "blast_radius"];
+/// The read tools every policy offers beside `status`, `run` and `recall`: the
+/// playbook and belief reads.
+pub const READ_TOOLS: [&str; 6] = [
+    "playbooks",
+    "playbook",
+    "beliefs",
+    "belief",
+    "provenance",
+    "blast_radius",
+];
 
 /// The memory write tools `[mcp] allow_writes` offers.
 pub const WRITE_TOOLS: [&str; 6] = [
@@ -113,6 +121,30 @@ pub(crate) struct RunInput {
     /// Arguments handed to the playbook as `gecko.args`.
     #[serde(default)]
     pub(crate) args: Option<Map<String, Value>>,
+}
+
+/// The arguments of `playbooks`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybooksInput {
+    /// Only the playbooks this bundle contains, by the name `status` lists.
+    #[serde(default)]
+    pub(crate) bundle: Option<String>,
+    /// The page size; 50 by default, at most 200.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = MAX_PLAYBOOK_PAGE))]
+    pub(crate) limit: Option<NonZeroUsize>,
+    /// The next_cursor of the previous page.
+    #[serde(default)]
+    pub(crate) cursor: Option<String>,
+}
+
+/// The arguments of `playbook`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybookInput {
+    /// The playbook's concept id, as `playbooks` lists it (e.g. `playbooks/hello_js`).
+    pub(crate) concept_id: String,
 }
 
 /// The arguments of `query`.
@@ -577,8 +609,9 @@ impl GeckoMcp {
     fn instructions(&self) -> String {
         let mut text = format!(
             "GECKO knowledge graph on the TypeDB database `{}`. `status` lists its synced \
-             bundles; `run` executes a playbook concept by its id (e.g. `playbooks/hello_js`) \
-             in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
+             bundles; `playbooks` lists the playbooks `run` accepts and `playbook` shows one, \
+             with the arguments it reads from `gecko.args`; `run` executes a playbook by \
+             its id (e.g. `playbooks/hello_js`) in the WebAssembly sandbox; `recall` retrieves beliefs, by similarity to its \
              text only when the semantic index is enabled (its `ranking` says how), or as of \
              a past time. `beliefs` lists the beliefs you can see, `belief` opens one, \
              `provenance` shows why it is believed, and `blast_radius` previews what \
@@ -650,6 +683,52 @@ impl GeckoMcp {
         }
         Ok(match self.db.status().await {
             Ok(outcome) => ok_result(&McpStatus::from(outcome)),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Lists the playbooks `run` accepts, by concept id, a page at a time: each
+    /// with its title, description, bundles, granted scopes and timeout. A
+    /// `timeout_error` means `run` refuses it until its file is fixed.
+    #[tool(
+        input_schema = schema_for_type::<PlaybooksInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn playbooks(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<PlaybooksInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let opts = PlaybookListOpts {
+            bundle: input.bundle,
+            limit: input.limit,
+            cursor: input.cursor,
+        };
+        Ok(match self.db.playbook_list(opts).await {
+            Ok(outcome) => playbooks_result(outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
+    }
+
+    /// Opens one playbook: its summary and markdown body, which says what it does
+    /// and the arguments it reads from `gecko.args`.
+    #[tool(
+        input_schema = schema_for_type::<PlaybookInput>(),
+        annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
+    )]
+    async fn playbook(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<PlaybookInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        Ok(match self.db.playbook(&input.concept_id).await {
+            Ok(outcome) => playbook_result(outcome),
             Err(e) => err_result(&e, vec![]),
         })
     }
@@ -1110,10 +1189,12 @@ mod tests {
         .unwrap()
     }
 
-    const BASE: [&str; 7] = [
+    const BASE: [&str; 9] = [
         "status",
         "run",
         "recall",
+        "playbooks",
+        "playbook",
         "beliefs",
         "belief",
         "provenance",
@@ -1146,6 +1227,21 @@ mod tests {
 
     fn object(value: Value) -> JsonObject {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn playbooks_input_refuses_unknown_fields() {
+        let err = parse_input::<PlaybooksInput>(object(serde_json::json!({ "prefix": "p" })))
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "arguments"),
+            "{err:?}"
+        );
+        let err = parse_input::<PlaybookInput>(object(serde_json::json!({
+            "concept_id": "p", "extra": 1
+        })))
+        .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err:?}");
     }
 
     #[test]

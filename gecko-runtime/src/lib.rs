@@ -63,6 +63,12 @@ pub use ops::memory::{
     ContestOpts, ContestOutcome, DeriveOpts, DeriveOutcome, RememberOpts, RememberOutcome,
     RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeOpts, SupersedeOutcome,
 };
+#[doc(hidden)]
+pub use ops::playbooks::NON_BLANK;
+pub use ops::playbooks::{
+    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_PAGE, PlaybookDetail, PlaybookListOpts,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
+};
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
     QueryStreamSummary, TypeCategory,
@@ -619,6 +625,11 @@ pub(crate) mod tests {
         assert_no_extension_error("drop_database", rt.drop_database("x").await);
         let db = rt.database("x");
         assert_no_extension_error("status", db.status().await);
+        assert_no_extension_error(
+            "playbook_list",
+            db.playbook_list(crate::PlaybookListOpts::default()).await,
+        );
+        assert_no_extension_error("playbook", db.playbook("x").await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())
