@@ -19,6 +19,7 @@ pub mod error;
 pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
+pub mod policy;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
 pub use config::{ActorName, ActorNameError, GeckoConfig};
@@ -406,6 +407,19 @@ impl GeckoRuntime {
     /// wait for an index save already under way.
     pub fn evict_index(&self, database: &str) -> bool {
         self.inner.resources.evict_index(database)
+    }
+
+    /// Evicts every index handle this runtime holds, one after another, waiting out
+    /// any save under way, and returns each database's outcome: `Ok(true)` when a
+    /// handle was open. A host calls it at shutdown so no index file is left locked.
+    pub async fn evict_all_indexes(&self) -> Vec<(String, Result<bool, RuntimeError>)> {
+        let resources = &self.inner.resources;
+        let mut outcomes = Vec::new();
+        for name in resources.open_index_names() {
+            let outcome = resources.evict_index_off_thread(&name).await;
+            outcomes.push((name, outcome));
+        }
+        outcomes
     }
 
     /// How many reconciliations `database`'s open index handle has run, or `None`

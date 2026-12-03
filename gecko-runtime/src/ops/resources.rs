@@ -561,6 +561,11 @@ impl RunResources {
         slot.and_then(|slot| slot.get().cloned())
     }
 
+    /// The databases this runtime holds an index slot for, open or opening.
+    pub(crate) fn open_index_names(&self) -> Vec<String> {
+        self.cache().keys().cloned().collect()
+    }
+
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IndexSlot>> {
         self.indexes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1244,6 +1249,27 @@ mod tests {
             assert!(err.to_string().contains("unknown semantic_index.embedder"));
         }
         assert!(rt.inner.resources.is_untouched());
+    }
+
+    #[tokio::test]
+    async fn evict_all_indexes_evicts_every_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        res.index(&inner.cfg, "a", &embedder).await.unwrap();
+        res.index(&inner.cfg, "b", &embedder).await.unwrap();
+        assert!(rt.index_reconciles("a").is_some());
+
+        let mut evicted = rt.evict_all_indexes().await;
+        evicted.sort_by(|x, y| x.0.cmp(&y.0));
+        let names: Vec<_> = evicted.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        for (name, outcome) in &evicted {
+            assert!(matches!(outcome, Ok(true)), "{name}: {outcome:?}");
+        }
+        assert_eq!(rt.index_reconciles("a"), None);
+        assert_eq!(rt.index_reconciles("b"), None);
     }
 
     #[tokio::test]
