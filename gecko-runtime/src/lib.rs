@@ -63,6 +63,8 @@ pub use ops::memory::{
     ContestOpts, ContestOutcome, DeriveOpts, DeriveOutcome, RememberOpts, RememberOutcome,
     RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeOpts, SupersedeOutcome,
 };
+#[doc(hidden)]
+pub use ops::playbooks::NON_BLANK;
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
     QueryStreamSummary, TypeCategory,

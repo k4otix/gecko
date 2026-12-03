@@ -24,6 +24,7 @@ pub mod beliefs;
 pub mod cyber;
 pub mod lifecycle;
 pub mod memory;
+pub mod playbooks;
 pub mod query;
 pub mod recall;
 pub(crate) mod resources;
