@@ -166,15 +166,31 @@ pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
 
 /// Resolves the cache root by the [`cache_dir`] precedence without creating it.
 fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
-    let env_override = std::env::var("GECKO_CACHE_DIR").ok();
-    let xdg = std::env::var("XDG_CACHE_HOME").ok();
-    let home = std::env::var("HOME").ok();
+    cache_root_in(cfg, &PathEnv::from_process())
+}
+
+/// [`cache_root`] with the environment variables in `env`.
+fn cache_root_in(cfg: &GeckoConfig, env: &PathEnv) -> Result<PathBuf, RuntimeError> {
     resolve_cache_dir(
-        env_override.as_deref(),
+        env.gecko_cache_dir.as_deref(),
         cfg.cache_dir.as_deref(),
-        xdg.as_deref(),
-        home.as_deref(),
+        env.xdg_cache_home.as_deref(),
+        env.home.as_deref(),
     )
+}
+
+/// The directory for the sandbox guest's compile cache, `<cache root>/wasmtime`, by
+/// the [`cache_dir`] precedence; `None` when no source resolves the root. Does no
+/// I/O: the sandbox executor checks the directory, and creates it, before it uses it.
+pub(crate) fn guest_cache_dir(cfg: &GeckoConfig) -> Option<PathBuf> {
+    guest_cache_dir_in(cfg, &PathEnv::from_process())
+}
+
+/// [`guest_cache_dir`] with the environment variables in `env`.
+fn guest_cache_dir_in(cfg: &GeckoConfig, env: &PathEnv) -> Option<PathBuf> {
+    cache_root_in(cfg, env)
+        .ok()
+        .map(|root| root.join("wasmtime"))
 }
 
 /// Checks that `model_id` is `<model>@<revision>` and safe to use both as a
@@ -661,6 +677,39 @@ mod tests {
             path_sources(&cfg, &env).unwrap(),
             vec![src("GECKO_CACHE_DIR", "rel/cache")]
         );
+    }
+
+    #[test]
+    fn the_guest_cache_follows_the_cache_root_and_does_no_io() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = index_cfg("stub", None);
+        let missing = root.path().join("from-config");
+        cfg.cache_dir = Some(missing.display().to_string());
+        let home = PathEnv {
+            home: Some("/home/u".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            guest_cache_dir_in(&cfg, &home),
+            Some(missing.join("wasmtime"))
+        );
+        assert!(!missing.exists(), "resolving the directory created it");
+
+        let env = PathEnv {
+            gecko_cache_dir: Some("/from-env".to_string()),
+            ..home.clone()
+        };
+        assert_eq!(
+            guest_cache_dir_in(&cfg, &env),
+            Some(PathBuf::from("/from-env/wasmtime"))
+        );
+
+        cfg.cache_dir = None;
+        assert_eq!(
+            guest_cache_dir_in(&cfg, &home),
+            Some(PathBuf::from("/home/u/.cache/gecko/wasmtime"))
+        );
+        assert_eq!(guest_cache_dir_in(&cfg, &PathEnv::default()), None);
     }
 
     #[test]

@@ -344,6 +344,7 @@ impl GeckoRuntime {
             password,
             tls,
         }));
+        let resources = ops::resources::RunResources::new(&cfg);
         GeckoRuntime {
             inner: Arc::new(RuntimeInner {
                 cfg,
@@ -354,7 +355,7 @@ impl GeckoRuntime {
                 key_hints: OnceLock::new(),
                 #[cfg(test)]
                 edge_checks: Default::default(),
-                resources: ops::resources::RunResources::default(),
+                resources,
                 custom_extensions,
                 bridge_layers,
             }),

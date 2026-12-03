@@ -593,7 +593,7 @@ async fn fetch_stored_concepts(
                      try { $ct isa containment, links (container: $b, member: $c);
                            $b has bundle-name $bn; };
                fetch { "id": $id, "hash": $c.file-hash, "retired": $c.retired-at,
-                       "bundle": $bn };"#,
+                       "bundle": $bn? };"#,
         )
         .await
         .map_err(|e| classify(e, DbError::Query))?;

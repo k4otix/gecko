@@ -237,6 +237,19 @@ pub(crate) struct RunResources {
 }
 
 impl RunResources {
+    /// The run resources of a runtime configured by `cfg`: its sandbox compiles the
+    /// guest through the compile cache under the cache root.
+    pub(crate) fn new(cfg: &GeckoConfig) -> Self {
+        let sandbox = match crate::config::guest_cache_dir(cfg) {
+            Some(dir) => SandboxPool::with_compile_cache(dir),
+            None => SandboxPool::new(),
+        };
+        RunResources {
+            sandbox,
+            ..Default::default()
+        }
+    }
+
     /// The embedder `[semantic_index] embedder` selects, built on the first call. A
     /// failed build is not kept, so the next call tries again.
     pub(crate) async fn embedder(&self, cfg: &GeckoConfig) -> Result<BuiltEmbedder, RuntimeError> {

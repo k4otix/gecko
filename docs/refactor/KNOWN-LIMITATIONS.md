@@ -402,6 +402,16 @@ Recall never returns a stale extra, because the authoritative `gate` filters it.
 long-lived host that reconciliation is the next use after the watermark moves or an
 index update fails.
 
+## The sandbox guest's compile cache
+
+The host loads the compiled guest from `<cache root>/wasmtime/` (or
+`GECKO_WASMTIME_CACHE_DIR`) without re-checking it, so anyone who can write that
+directory can run native code as the user. The host refuses a directory that is a
+symlink, is not owned by the effective user, or is writable by group or others, and
+compiles in memory instead. It checks only that last directory: a parent that someone
+else can write, or a parent swapped for a symlink, is not caught. Keep the cache under
+a directory only you can write to (the default, under `~/.cache`, is).
+
 ## A long-lived host's async workers
 
 A process that keeps a `GeckoRuntime` across runs shares one Tokio runtime between
