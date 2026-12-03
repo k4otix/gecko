@@ -8,6 +8,7 @@ use gecko_runtime::policy::AllowedRoots;
 use tokio::sync::Semaphore;
 
 use crate::config::ServerConfig;
+use crate::jobs::JobStore;
 use crate::locks::DbLocks;
 use crate::security::HostAllow;
 use crate::token::BearerToken;
@@ -25,6 +26,8 @@ pub struct AppState {
     pub roots: Arc<AllowedRoots>,
     /// Permits for concurrent playbook runs.
     pub runs: Arc<Semaphore>,
+    /// Every job the server holds, active and recently finished.
+    pub jobs: JobStore,
 }
 
 impl AppState {
@@ -47,6 +50,7 @@ impl AppState {
             doctor: Arc::new(doctor),
             roots: Arc::new(AllowedRoots::default()),
             runs,
+            jobs: JobStore::default(),
         }
     }
 

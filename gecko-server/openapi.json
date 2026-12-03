@@ -2216,6 +2216,7 @@
           "PAYLOAD_TOO_LARGE",
           "CONFLICT",
           "TOO_MANY_JOBS",
+          "SHUTTING_DOWN",
           "METHOD_NOT_ALLOWED",
           "ROUTE_NOT_FOUND"
         ],
