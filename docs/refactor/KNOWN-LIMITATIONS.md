@@ -673,6 +673,23 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   declaration names (cyber's, and those of extensions registered on the builder). An
   edge whose other player is a memory item the actor cannot see is left out whole.
 
+## Playbook discovery over MCP
+
+`playbooks` lists the concepts `run` accepts and `playbook` opens one with its body
+(design: [`2026-12-02-playbook-discovery-design.md`](../superpowers/specs/2026-12-02-playbook-discovery-design.md)).
+
+- **A playbook's arguments are prose.** There is no machine-readable argument schema in
+  OKF frontmatter: what a playbook reads from `gecko.args` is described in its markdown
+  body and visible in its code, which `playbook` returns. An agent reads it; nothing
+  checks `args` against it before `run`.
+- **The list filters by bundle only.** There is no prefix or text filter; a database with
+  many playbooks is paged (`limit` at most 200).
+- **A listed playbook can still be refused.** One whose stored `timeout-ms` `run` refuses
+  is listed with `timeout_error`, and `run` refuses it until its file is edited and its
+  bundle re-synced (a re-sync skips an unchanged file).
+- **A deprecated or draft playbook is listed and runs.** `okf_status` says so; nothing
+  gates `run` on it.
+
 ## Cyber detection over MCP
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
