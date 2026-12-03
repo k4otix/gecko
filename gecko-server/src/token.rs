@@ -46,7 +46,8 @@ pub enum TokenSource {
 
 /// Resolves the token: `env`, else `cfg.token_file`, else a fresh in-memory token
 /// when `configured_port` is 0, else the cached `<cache_root>/server/<port>.token`,
-/// created when missing. Does file I/O, so async callers run it off the async workers.
+/// created, with any missing cache root, when missing. Does file I/O, so async
+/// callers run it off the async workers.
 pub fn resolve_token(
     env: Option<&str>,
     cfg: &ServerConfig,
@@ -79,6 +80,13 @@ pub fn resolve_token(
         ));
     };
     absolute_required(CACHE_FIELD, root)?;
+    std::fs::create_dir_all(root).map_err(|e| {
+        RuntimeError::config(
+            Some(CACHE_FIELD),
+            &format!("the cache directory `{}` cannot be created", root.display()),
+            e,
+        )
+    })?;
     let dir = root.join("server");
     check_server_dir(&dir).map_err(|why| {
         RuntimeError::config_message(
@@ -485,6 +493,20 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(config_field(e).as_deref(), Some("cache_dir"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_cache_root_is_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("a/b");
+        let (token, source) =
+            resolve_token(None, &ServerConfig::default(), Some(&root), 7429).unwrap();
+        let file = root.join("server/7429.token");
+        assert_eq!(source, TokenSource::Cached(file.clone()));
+        assert_eq!(mode(&root.join("server")), 0o700);
+        assert_eq!(mode(&file), 0o600);
+        assert!(token.matches(std::fs::read_to_string(&file).unwrap().as_bytes()));
     }
 
     #[cfg(unix)]
