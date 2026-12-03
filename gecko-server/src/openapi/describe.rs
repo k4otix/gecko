@@ -57,9 +57,49 @@ impl<T: JsonSchema> DescribeInput for ApiQuery<T> {
             });
         for (name, property) in properties {
             let is_required = required.contains(&name.as_str());
-            op.add_parameter(name, ParamIn::Query, is_required, property.clone());
+            op.add_parameter(
+                name,
+                ParamIn::Query,
+                is_required,
+                without_null(property.clone()),
+            );
         }
     }
+}
+
+/// `schema` without its null arm, since a query string cannot carry null; an
+/// optional parameter's optionality is its `required: false`.
+fn without_null(mut schema: Value) -> Value {
+    let Some(obj) = schema.as_object_mut() else {
+        return schema;
+    };
+    if obj.get("default") == Some(&Value::Null) {
+        obj.remove("default");
+    }
+    if let Some(Value::Array(types)) = obj.get_mut("type") {
+        types.retain(|t| t != "null");
+        if let [only] = types.as_slice() {
+            let only = only.clone();
+            obj.insert("type".into(), only);
+        }
+    }
+    if let Some(Value::Array(values)) = obj.get_mut("enum") {
+        values.retain(|v| !v.is_null());
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(Value::Array(arms)) = obj.get_mut(key) else {
+            continue;
+        };
+        arms.retain(|arm| arm != &serde_json::json!({"type": "null"}));
+        if let [Value::Object(only)] = arms.as_slice() {
+            let only = only.clone();
+            obj.remove(key);
+            for (k, v) in only {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
+    schema
 }
 
 impl<T: JsonSchema> DescribeOutput for Result<ApiJson<T>, ApiError> {
@@ -91,3 +131,87 @@ impl_describe_handler!(A1);
 impl_describe_handler!(A1, A2);
 impl_describe_handler!(A1, A2, A3);
 impl_describe_handler!(A1, A2, A3, A4);
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use gecko_runtime::KebabEntrenchment;
+    use schemars::JsonSchema;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::openapi::document::{DocBuilder, Op};
+
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct OptionalQuery {
+        /// A tier.
+        tier: Option<KebabEntrenchment>,
+        /// A name.
+        name: Option<String>,
+    }
+
+    fn query_parameters() -> Vec<Value> {
+        let mut builder = DocBuilder::default();
+        let mut op = Operation::default();
+        <ApiQuery<OptionalQuery> as DescribeInput>::describe(&mut op, builder.schemas());
+        builder.add(
+            &Method::GET,
+            "/t",
+            Op {
+                id: "t",
+                summary: "t",
+                tag: "t",
+                errors: &[],
+            },
+            op,
+        );
+        builder.finish().as_json()["paths"]["/t"]["get"]["parameters"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn parameter(params: &[Value], name: &str) -> Value {
+        params
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("no parameter {name}"))
+            .clone()
+    }
+
+    #[test]
+    fn optional_query_parameters_are_not_nullable() {
+        let params = query_parameters();
+        let tier = parameter(&params, "tier");
+        assert_eq!(tier["required"], false);
+        assert_eq!(
+            tier["schema"],
+            json!({
+                "description": "A tier.",
+                "type": "string",
+                "enum": ["axiom", "user-stated", "tool-derived", "inferred", "llm"],
+            }),
+            "{tier}"
+        );
+        let name = parameter(&params, "name");
+        assert_eq!(name["required"], false);
+        assert_eq!(
+            name["schema"],
+            json!({"description": "A name.", "type": "string"}),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn without_null_collapses_a_nullable_reference() {
+        let schema = json!({
+            "description": "d",
+            "anyOf": [{"$ref": "#/components/schemas/X"}, {"type": "null"}],
+        });
+        assert_eq!(
+            without_null(schema),
+            json!({"description": "d", "$ref": "#/components/schemas/X"})
+        );
+    }
+}

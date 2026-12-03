@@ -23,21 +23,23 @@ use crate::state::AppState;
 const TAG: &str = "cyber";
 
 /// Errors a cyber read can answer with.
-const READ_ERRORS: [&str; 6] = [
+const READ_ERRORS: [&str; 7] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
     "FEATURE_DISABLED",
+    "CONFIG_ERROR",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 9] = [
+const WRITE_ERRORS: [&str; 10] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
     "FEATURE_DISABLED",
+    "CONFIG_ERROR",
     "CONFLICT",
     "NOT_FOUND",
     "STORAGE_ERROR",

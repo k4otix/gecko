@@ -40,8 +40,9 @@ impl HostAllow {
     }
 }
 
-/// Wraps `router`, which must already carry its fallback, in the security layers.
-/// Outermost first: a `Content-Length` over [`MAX_BODY_BYTES`] is
+/// Wraps `router` in the security layers. Add every route and fallback before
+/// calling: anything added to the returned router is not wrapped, so it is served
+/// unauthenticated. Outermost first: a `Content-Length` over [`MAX_BODY_BYTES`] is
 /// `413 PAYLOAD_TOO_LARGE`; a `Host` outside [`HostAllow`] is `403 FORBIDDEN_HOST`;
 /// an `Origin` outside `allowed_origins` is `403 FORBIDDEN_ORIGIN` and an `OPTIONS`
 /// request that is not a CORS preflight is `405 METHOD_NOT_ALLOWED`; CORS answers

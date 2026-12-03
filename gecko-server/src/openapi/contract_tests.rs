@@ -56,8 +56,8 @@ fn committed_openapi_matches_the_code() {
     );
 }
 
-/// The document's components plus those of the response types no N26a route
-/// serves yet (`RunOutcome` and `ExecutionOutcome`), generated with the same
+/// The document's components plus those of the response types of playbook runs,
+/// which no route serves (`RunOutcome` and `ExecutionOutcome`), generated with the same
 /// settings, each object schema closed. A name both define must have one schema.
 fn components() -> serde_json::Map<String, Value> {
     let mut all = openapi().as_json()["components"]["schemas"]
@@ -986,7 +986,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         );
     }
 
-    // Playbook runs, served from N26b on.
+    // Playbook runs.
     for execution in executions() {
         add("ExecutionOutcome", v(execution.clone()));
         add(

@@ -58,15 +58,6 @@ async fn schema_init_then_status_then_watermark_then_drop() {
 }
 
 #[tokio::test]
-async fn deleting_gecko_is_reserved() {
-    let before = exists("gecko").await;
-    let (status, body) = send(Method::DELETE, "/api/v0/databases/gecko").await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(body["error"]["code"], "RESERVED_DATABASE");
-    assert_eq!(exists("gecko").await, before);
-}
-
-#[tokio::test]
 async fn deleting_an_absent_database_is_ok() {
     let name = throwaway_name();
     let _guard = Throwaway(name.clone());

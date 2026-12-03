@@ -2797,7 +2797,7 @@
                 }
               }
             },
-            "description": "INTERNAL, TYPEDB_CONNECTION_CONFIG"
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -2908,7 +2908,7 @@
                 }
               }
             },
-            "description": "INTERNAL, TYPEDB_CONNECTION_CONFIG"
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3019,7 +3019,7 @@
                 }
               }
             },
-            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3130,7 +3130,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3261,7 +3261,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3372,7 +3372,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3503,7 +3503,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3634,7 +3634,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -3745,7 +3745,7 @@
                 }
               }
             },
-            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -4062,10 +4062,7 @@
             "schema": {
               "description": "World time, RFC 3339: beliefs that held then.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4074,10 +4071,7 @@
             "required": false,
             "schema": {
               "description": "`true`: a contradiction over the belief has another claim the actor can see.",
-              "type": [
-                "boolean",
-                "null"
-              ]
+              "type": "boolean"
             }
           },
           {
@@ -4086,10 +4080,7 @@
             "required": false,
             "schema": {
               "description": "The `next_cursor` of the previous page.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4097,20 +4088,15 @@
             "name": "entrenchment",
             "required": false,
             "schema": {
-              "default": null,
               "description": "The belief's entrenchment tier.",
               "enum": [
                 "axiom",
                 "user-stated",
                 "tool-derived",
                 "inferred",
-                "llm",
-                null
+                "llm"
               ],
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4120,10 +4106,7 @@
             "schema": {
               "description": "Recorded time, RFC 3339: beliefs as the system knew them then.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4134,10 +4117,7 @@
               "description": "The page size, at most 100; the runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           {
@@ -4146,10 +4126,7 @@
             "required": false,
             "schema": {
               "description": "Beliefs this actor owns; visibility still applies.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4157,19 +4134,14 @@
             "name": "state",
             "required": false,
             "schema": {
-              "default": null,
               "description": "The belief's lineage state.",
               "enum": [
                 "asserted",
                 "retracted",
                 "superseded",
-                "contested",
-                null
+                "contested"
               ],
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -4177,18 +4149,13 @@
             "name": "visibility",
             "required": false,
             "schema": {
-              "default": null,
               "description": "The belief's visibility; `private` also matches a belief with none recorded.",
               "enum": [
                 "private",
                 "team",
-                "shared",
-                null
+                "shared"
               ],
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -4717,10 +4684,7 @@
               "description": "Derivation hops, at most 32; 0 is the belief alone. The runtime's default\nwhen absent.",
               "format": "uint",
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           },
           {
@@ -4731,10 +4695,7 @@
               "description": "Nodes, counting the belief, at most 500. The runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           }
         ],
@@ -5545,10 +5506,7 @@
             "required": false,
             "schema": {
               "description": "Only the playbooks this bundle contains.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -5557,10 +5515,7 @@
             "required": false,
             "schema": {
               "description": "The `next_cursor` of the previous page.",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
@@ -5571,10 +5526,7 @@
               "description": "The page size; the runtime's default when absent.",
               "format": "uint",
               "minimum": 1,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           }
         ],
@@ -5829,7 +5781,7 @@
                 }
               }
             },
-            "description": "INVALID_INPUT"
+            "description": "INVALID_INPUT, QUERY_ERROR"
           },
           "401": {
             "content": {
@@ -5879,7 +5831,7 @@
                 }
               }
             },
-            "description": "INTERNAL, TYPEDB_CONNECTION_CONFIG"
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {
@@ -5990,7 +5942,7 @@
                 }
               }
             },
-            "description": "INTERNAL, TYPEDB_CONNECTION_CONFIG"
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
           },
           "502": {
             "content": {

@@ -17,7 +17,41 @@ use crate::state::AppState;
 const TAG: &str = "system";
 
 /// Errors any route that reaches TypeDB can answer with.
-const TYPEDB_ERRORS: [&str; 2] = ["TYPEDB_AUTH_FAILED", "TYPEDB_CONNECTION_CONFIG"];
+const TYPEDB_ERRORS: [&str; 3] = [
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// `route`'s own errors followed by [`TYPEDB_ERRORS`]; `M` must be their total.
+const fn with_typedb_errors<const N: usize, const M: usize>(
+    route: [&'static str; N],
+) -> [&'static str; M] {
+    assert!(M == N + TYPEDB_ERRORS.len());
+    let mut out = [""; M];
+    let mut i = 0;
+    while i < N {
+        out[i] = route[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < TYPEDB_ERRORS.len() {
+        out[N + j] = TYPEDB_ERRORS[j];
+        j += 1;
+    }
+    out
+}
+
+const SCHEMA_INIT_ERRORS: [&str; 7] =
+    with_typedb_errors(["INVALID_INPUT", "CONFLICT", "CONFIG_ERROR", "SCHEMA_ERROR"]);
+
+const DROP_ERRORS: [&str; 6] =
+    with_typedb_errors(["INVALID_INPUT", "CONFLICT", "RESERVED_DATABASE"]);
+
+const STATUS_ERRORS: [&str; 6] =
+    with_typedb_errors(["INVALID_INPUT", "DATABASE_NOT_FOUND", "QUERY_ERROR"]);
+
+const WATERMARK_ERRORS: [&str; 5] = with_typedb_errors(["INVALID_INPUT", "DATABASE_NOT_FOUND"]);
 
 /// What the server is and how it is configured, read without reaching TypeDB.
 #[derive(Serialize, JsonSchema)]
@@ -77,14 +111,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "schemaInit",
             summary: "Create the database if absent and apply the core and extension schemas",
             tag: TAG,
-            errors: &[
-                "INVALID_INPUT",
-                "CONFLICT",
-                "CONFIG_ERROR",
-                "SCHEMA_ERROR",
-                "TYPEDB_AUTH_FAILED",
-                "TYPEDB_CONNECTION_CONFIG",
-            ],
+            errors: &SCHEMA_INIT_ERRORS,
         },
         schema_init,
     )
@@ -94,13 +121,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "dropDatabase",
             summary: "Delete the database and its index file; deleting an absent one is a no-op",
             tag: TAG,
-            errors: &[
-                "INVALID_INPUT",
-                "CONFLICT",
-                "RESERVED_DATABASE",
-                "TYPEDB_AUTH_FAILED",
-                "TYPEDB_CONNECTION_CONFIG",
-            ],
+            errors: &DROP_ERRORS,
         },
         drop_database,
     )
@@ -110,12 +131,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "status",
             summary: "The bundles synced into the database",
             tag: TAG,
-            errors: &[
-                "INVALID_INPUT",
-                "DATABASE_NOT_FOUND",
-                "TYPEDB_AUTH_FAILED",
-                "TYPEDB_CONNECTION_CONFIG",
-            ],
+            errors: &STATUS_ERRORS,
         },
         status,
     )
@@ -125,12 +141,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "watermark",
             summary: "An opaque token that changes exactly when the database's knowledge changes",
             tag: TAG,
-            errors: &[
-                "INVALID_INPUT",
-                "DATABASE_NOT_FOUND",
-                "TYPEDB_AUTH_FAILED",
-                "TYPEDB_CONNECTION_CONFIG",
-            ],
+            errors: &WATERMARK_ERRORS,
         },
         watermark,
     )
@@ -348,6 +359,17 @@ mod tests {
             a.body
         );
         assert!(state.locks.holders(Some("free_db")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_gecko_is_reserved_before_any_connection() {
+        let a = send(state(), authed(Method::DELETE, "/api/v0/databases/gecko")).await;
+        assert_eq!(
+            (a.status, code(&a)),
+            (403, "RESERVED_DATABASE"),
+            "{}",
+            a.body
+        );
     }
 
     #[tokio::test]
