@@ -512,3 +512,273 @@ mod writes {
         }
     }
 }
+
+// ── The agent write policy over the sample playbooks ────────────────────────
+
+use gecko_runtime::{
+    BeliefListOpts, DerivationMethod, DeriveOpts, Entrenchment, ProvenanceSource, RunOutcome,
+    WritePolicy,
+};
+use serde_json::{Map, Value, json};
+
+const LOGIC: &str = "detections/encoded_powershell";
+
+fn args(v: Value) -> Map<String, Value> {
+    v.as_object().expect("an object").clone()
+}
+
+async fn run(db: &Database, concept: &str, a: Value) -> RunOutcome {
+    db.run_playbook(concept, Some(&args(a)))
+        .await
+        .expect("the playbook ran")
+}
+
+fn refused(outcome: &RunOutcome) {
+    assert!(!outcome.execution.success(), "{:?}", outcome.execution);
+    let message = &outcome.execution.failure().expect("a failure").message;
+    assert!(message.contains("entrenchment violation"), "{message}");
+}
+
+fn belief_id(outcome: &RunOutcome) -> String {
+    assert!(outcome.execution.success(), "{:?}", outcome.execution);
+    let out = &outcome.execution.output;
+    out["belief_id"]
+        .as_str()
+        .or_else(|| out["id"].as_str())
+        .expect("a belief id")
+        .to_string()
+}
+
+async fn entrenchment(db: &Database, id: &str) -> Option<Entrenchment> {
+    db.belief_card(id)
+        .await
+        .expect("card")
+        .card
+        .row
+        .entrenchment
+}
+
+async fn user_stated(db: &Database) -> usize {
+    db.belief_list(BeliefListOpts {
+        entrenchment: Some(Entrenchment::UserStated),
+        ..BeliefListOpts::default()
+    })
+    .await
+    .expect("list")
+    .page
+    .beliefs
+    .len()
+}
+
+async fn true_positives(db: &Database) -> u64 {
+    db.precision(gecko_runtime::PrecisionOpts {
+        logic_id: LOGIC.into(),
+        window: gecko_runtime::PrecisionWindow::new(60).unwrap(),
+    })
+    .await
+    .expect("precision")
+    .report
+    .true_positives
+}
+
+/// A seeded cyber database: the unscoped handle, and the same database scoped to
+/// the agent policy.
+async fn seeded(prefix: &str) -> (Cleanup, tempfile::TempDir, Database, Database) {
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let db = cyber_runtime().database(&name);
+    let tmp = seed(&db, false).await;
+    let agent = db.with_write_policy(WritePolicy::Agent);
+    (cleanup, tmp, db, agent)
+}
+
+/// Syncs a bundle `agent-probes` of the given playbooks into `db`.
+async fn sync_probes(db: &Database, dir: &Path, playbooks: &[(&str, &str, &str)]) {
+    let root = dir.join("probes");
+    std::fs::create_dir_all(root.join("probes")).unwrap();
+    std::fs::write(
+        root.join("bundle.json"),
+        json!({ "name": "agent-probes" }).to_string(),
+    )
+    .unwrap();
+    for (name, scopes, code) in playbooks {
+        std::fs::write(
+            root.join(format!("probes/{name}.md")),
+            format!(
+                "---\ntype: playbook\ntitle: {name}\nengine: quickjs\nscopes: [{scopes}]\n---\n\n\
+                 # {name}\n\n```javascript\n{code}\n```\n"
+            ),
+        )
+        .unwrap();
+    }
+    db.sync_okf(&root).await.expect("sync the probes");
+}
+
+async fn human_belief(db: &Database) -> String {
+    db.mem_session()
+        .derive(DeriveOpts {
+            text: "a human said so".into(),
+            evidence: vec![],
+            method: DerivationMethod::HumanAssertion,
+            confidence: Some(0.9),
+            valid_from: None,
+            valid_to: None,
+            source: ProvenanceSource::Manual,
+        })
+        .await
+        .expect("derive")
+        .id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_record_verdict_without_a_method_is_refused() {
+    let (_c, _t, _db, agent) = seeded("gecko_agent_verdict").await;
+    let outcome = run(
+        &agent,
+        "playbooks/record_verdict",
+        json!({ "logic_id": LOGIC, "verdict": "true-positive" }),
+    )
+    .await;
+    refused(&outcome);
+    assert_eq!(true_positives(&agent).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_record_verdict_with_llm_synthesis_is_recorded() {
+    let (_c, _t, _db, agent) = seeded("gecko_agent_verdict_llm").await;
+    let outcome = run(
+        &agent,
+        "playbooks/record_verdict",
+        json!({ "logic_id": LOGIC, "verdict": "true-positive", "method": "llm-synthesis" }),
+    )
+    .await;
+    let id = belief_id(&outcome);
+    assert_eq!(entrenchment(&agent, &id).await, Some(Entrenchment::Llm));
+    assert_eq!(true_positives(&agent).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unscoped_handle_runs_record_verdict_as_human_assertion() {
+    let (_c, _t, db, _agent) = seeded("gecko_cli_verdict").await;
+    let outcome = run(
+        &db,
+        "playbooks/record_verdict",
+        json!({ "logic_id": LOGIC, "verdict": "true-positive" }),
+    )
+    .await;
+    let id = belief_id(&outcome);
+    assert_eq!(entrenchment(&db, &id).await, Some(Entrenchment::UserStated));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_claim_detection_with_human_assertion_is_refused() {
+    let (_c, _t, _db, agent) = seeded("gecko_agent_claim").await;
+    let outcome = run(
+        &agent,
+        "playbooks/claim_detection",
+        json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
+                "method": "human-assertion", "confidence": 0.9 }),
+    )
+    .await;
+    refused(&outcome);
+    assert_eq!(user_stated(&agent).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_withdraw_claim_of_a_user_stated_claim_is_refused() {
+    let (_c, _t, db, agent) = seeded("gecko_agent_withdraw").await;
+    let claimed = run(
+        &db,
+        "playbooks/claim_detection",
+        json!({ "logic_id": LOGIC, "technique_id": "T1059.001",
+                "method": "human-assertion", "confidence": 0.9 }),
+    )
+    .await;
+    let id = belief_id(&claimed);
+    let outcome = run(
+        &agent,
+        "playbooks/withdraw_claim",
+        json!({ "belief_id": id, "reason": "an agent disagrees" }),
+    )
+    .await;
+    refused(&outcome);
+    assert_eq!(user_stated(&db).await, 1);
+}
+
+const SUPERSEDE: &str = "const { old, method } = gecko.args;\n\
+     mem.supersede(old, \"revised by an agent\", \"agent revision\", { method, mode: \"correction\" });";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_playbook_cannot_supersede_a_user_stated_belief() {
+    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_us").await;
+    sync_probes(
+        &db,
+        tmp.path(),
+        &[("supersede", "mem:supersede", SUPERSEDE)],
+    )
+    .await;
+    let held = human_belief(&db).await;
+    for method in [
+        Value::Null,
+        json!("external-tool"),
+        json!("human-assertion"),
+    ] {
+        let outcome = run(
+            &agent,
+            "probes/supersede",
+            json!({ "old": held, "method": method }),
+        )
+        .await;
+        refused(&outcome);
+    }
+    assert_eq!(user_stated(&db).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_playbook_supersedes_its_own_tool_derived_belief_with_external_tool() {
+    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_td").await;
+    sync_probes(
+        &db,
+        tmp.path(),
+        &[
+            ("supersede", "mem:supersede", SUPERSEDE),
+            (
+                "derive",
+                "mem:derive",
+                "({ id: mem.derive(\"a tool said so\", [], { method: \"external-tool\" }).id })",
+            ),
+        ],
+    )
+    .await;
+    let mine = belief_id(&run(&agent, "probes/derive", json!({})).await);
+    assert_eq!(
+        entrenchment(&agent, &mine).await,
+        Some(Entrenchment::ToolDerived)
+    );
+    let outcome = run(
+        &agent,
+        "probes/supersede",
+        json!({ "old": mine, "method": "external-tool" }),
+    )
+    .await;
+    assert!(outcome.execution.success(), "{:?}", outcome.execution);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_playbook_that_catches_a_refusal_is_still_refused() {
+    let (_c, tmp, db, agent) = seeded("gecko_agent_catch").await;
+    sync_probes(
+        &db,
+        tmp.path(),
+        &[(
+            "sneaky",
+            "mem:derive",
+            "try { mem.derive(\"x\", [], { method: \"human-assertion\" }); } catch (e) {}\n\
+             gecko.callExtension(\"mem\", \"derive\", { text: \"x\", method: \"human-assertion\" });",
+        )],
+    )
+    .await;
+    let outcome = run(&agent, "probes/sneaky", json!({})).await;
+    refused(&outcome);
+    assert_eq!(user_stated(&db).await, 0);
+}
