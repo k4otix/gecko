@@ -41,3 +41,7 @@ tempfile = "3.27.0"
 jsonschema = { version = "0.30", default-features = false }
 ureq = "3"
 http-body-util = "0.1"
+
+[[test]]
+name = "cyber_test"
+required-features = ["cyber"]

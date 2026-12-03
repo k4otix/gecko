@@ -1,0 +1,244 @@
+//! The cyber detection routes. Reads take no `view_as` and consult no actor; the
+//! two writes run as the configured actor with a `manual` source in a fresh memory
+//! session, under a shared hold on the database. Every route is `403
+//! FEATURE_DISABLED` unless the config enables the cyber extension.
+
+use axum::extract::State;
+use gecko_runtime::{
+    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
+    DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, PrecisionOpts,
+    PrecisionOutcome, PrecisionWindow, ProvenanceSource, SourceRecommendationOutcome, kebab,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::db::{PlainDb, WriteDb};
+use crate::error::{ApiError, ServerErrorCode};
+use crate::extract::{ApiJson, ApiQuery, ApiResult};
+use crate::locks::{HoldGuard, HoldKind, Holder};
+use crate::openapi::{ApiRouter, Op};
+use crate::routes::run_held;
+use crate::state::AppState;
+
+const TAG: &str = "cyber";
+
+/// Errors a cyber read can answer with.
+const READ_ERRORS: [&str; 6] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "FEATURE_DISABLED",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a cyber write can answer with.
+const WRITE_ERRORS: [&str; 9] = [
+    "INVALID_INPUT",
+    "INVALID_JSON",
+    "DATABASE_NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFLICT",
+    "NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// The detection whose precision is read, and the window that bounds the verdicts.
+#[derive(Deserialize, JsonSchema)]
+pub struct PrecisionQuery {
+    /// The detection logic's concept id.
+    pub id: String,
+    /// The trailing window, in whole seconds, whose verdicts count.
+    pub window: u64,
+}
+
+/// A claim that a detection logic detects a technique.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimBody {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The ATT&CK id of the technique it detects.
+    pub technique_id: String,
+    /// How the claim was established.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// How sure the writer is, in `[0, 1]`.
+    pub confidence: f64,
+    /// The memory ids the claim is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// A verdict on a detection's alert.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionBody {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The verdict.
+    pub verdict: DetectionVerdict,
+    /// How the verdict was reached.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// The memory ids the verdict is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Adds the cyber routes to `r`.
+pub fn routes(r: ApiRouter) -> ApiRouter {
+    r.get(
+        "/api/v0/db/{db}/cyber/coverage-gaps",
+        Op {
+            id: "cyberCoverageGaps",
+            summary: "The live techniques no detection claim covers, and coverage by tactic",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        coverage_gaps,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/blinded",
+        Op {
+            id: "cyberBlinded",
+            summary: "The detection claims that are blind or unassessed on a declared platform",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        blinded,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/recommend-sources",
+        Op {
+            id: "cyberRecommendSources",
+            summary: "The log sources to add, in order, to unblind the most claims",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        recommend_sources,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/precision",
+        Op {
+            id: "cyberPrecision",
+            summary: "A detection's true-positive precision over a trailing window",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        precision,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/claim",
+        Op {
+            id: "cyberClaim",
+            summary: "Claim that a detection logic detects a technique",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        claim,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/disposition",
+        Op {
+            id: "cyberDisposition",
+            summary: "Record a verdict on a detection's alert",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        disposition,
+    )
+}
+
+/// `403 FEATURE_DISABLED` unless the config enables the cyber extension.
+fn require_enabled(db: &gecko_runtime::Database) -> Result<(), ApiError> {
+    if db.cyber_enabled() {
+        return Ok(());
+    }
+    Err(ApiError::server(
+        ServerErrorCode::FeatureDisabled,
+        "the cyber extension is not enabled; list it under [extensions] enabled",
+    ))
+}
+
+/// A shared cyber-write hold on `db`, or `409 CONFLICT`.
+fn hold(state: &AppState, db: &WriteDb) -> Result<HoldGuard, ApiError> {
+    state
+        .locks
+        .try_shared(db.0.name(), Holder::request(HoldKind::CyberWrite))
+        .map_err(ApiError::from)
+}
+
+async fn coverage_gaps(PlainDb(db): PlainDb) -> ApiResult<CoverageGapsOutcome> {
+    require_enabled(&db)?;
+    Ok(ApiJson(db.coverage_gaps().await?))
+}
+
+async fn blinded(PlainDb(db): PlainDb) -> ApiResult<BlindedOutcome> {
+    require_enabled(&db)?;
+    Ok(ApiJson(db.blinded().await?))
+}
+
+async fn recommend_sources(PlainDb(db): PlainDb) -> ApiResult<SourceRecommendationOutcome> {
+    require_enabled(&db)?;
+    Ok(ApiJson(db.recommend_sources().await?))
+}
+
+async fn precision(
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<PrecisionQuery>,
+) -> ApiResult<PrecisionOutcome> {
+    require_enabled(&db)?;
+    let logic_id = q.id.trim();
+    if logic_id.is_empty() {
+        return Err(ApiError::invalid_input("id", "id must not be blank"));
+    }
+    let window = PrecisionWindow::new(q.window)
+        .map_err(|e| ApiError::invalid_input("window", e.to_string()))?;
+    let opts = PrecisionOpts {
+        logic_id: logic_id.to_string(),
+        window,
+    };
+    Ok(ApiJson(db.precision(opts).await?))
+}
+
+async fn claim(
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<ClaimBody>,
+) -> ApiResult<ClaimOutcome> {
+    require_enabled(&db.0)?;
+    let guard = hold(&state, &db)?;
+    let opts = ClaimOpts {
+        logic_id: body.logic_id,
+        technique_id: body.technique_id,
+        method: body.method,
+        confidence: body.confidence,
+        evidence: body.evidence,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.claim(opts).await }).await
+}
+
+async fn disposition(
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<DispositionBody>,
+) -> ApiResult<DispositionOutcome> {
+    require_enabled(&db.0)?;
+    let guard = hold(&state, &db)?;
+    let opts = DispositionOpts {
+        logic_id: body.logic_id,
+        verdict: body.verdict,
+        method: body.method,
+        evidence: body.evidence,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.disposition(opts).await }).await
+}

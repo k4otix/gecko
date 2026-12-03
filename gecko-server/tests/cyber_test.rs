@@ -1,0 +1,231 @@
+//! The cyber routes against live TypeDB (`localhost:1729`), over the sample
+//! detections and a small ATT&CK bundle, each test in its own throwaway database.
+
+mod common;
+#[path = "../../gecko-bin/tests/common/walkthrough.rs"]
+mod walkthrough;
+
+use std::path::{Path, PathBuf};
+
+use axum::http::Method;
+use common::{Throwaway, conn, created, send, state, state_with, throwaway_name};
+use gecko_runtime::config::ExtSel;
+use gecko_runtime::{GeckoConfig, GeckoRuntime};
+use gecko_server::config::ServerConfig;
+use gecko_server::locks::{HoldKind, Holder};
+use serde_json::{Value, json};
+
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
+}
+
+fn cyber_runtime() -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        extensions: ExtSel {
+            enabled: vec!["cyber".to_string()],
+        },
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(cfg, conn())
+}
+
+/// A database holding ATT&CK, the sample sensors and the sample detections.
+async fn seeded() -> Throwaway {
+    let guard = Throwaway(throwaway_name());
+    let db = cyber_runtime().database(guard.0.clone());
+    db.schema_init(None).await.expect("schema with cyber");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stix = tmp.path().join("attack.json");
+    std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
+    db.sync_stix(&stix, None).await.expect("sync ATT&CK");
+    db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+        .await
+        .expect("sync sensors");
+    db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+        .await
+        .expect("sync the sample detections");
+    guard
+}
+
+async fn cyber(method: Method, name: &str, tail: &str, body: Option<Value>) -> (u16, Value) {
+    send(
+        state_with(cyber_runtime(), ServerConfig::default()),
+        method,
+        &format!("/api/v0/db/{name}/cyber/{tail}"),
+        body,
+    )
+    .await
+}
+
+fn undetected(report: &Value) -> Vec<&str> {
+    report["undetected_techniques"]
+        .as_array()
+        .expect("undetected_techniques")
+        .iter()
+        .filter_map(|t| t["attack_id"].as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coverage_gaps_reads() {
+    let db = seeded().await;
+    let (status, gaps) = cyber(Method::GET, &db.0, "coverage-gaps", None).await;
+    assert_eq!(status, 200, "{gaps}");
+    assert_eq!(gaps["database"], db.0.as_str());
+    assert!(undetected(&gaps).contains(&"T1059.001"), "{gaps}");
+    let (status, blinded) = cyber(Method::GET, &db.0, "blinded", None).await;
+    assert_eq!(status, 200, "{blinded}");
+    let (status, steps) = cyber(Method::GET, &db.0, "recommend-sources", None).await;
+    assert_eq!(status, 200, "{steps}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claim_then_disposition_round_trip() {
+    let db = seeded().await;
+    let logic = "detections/encoded_powershell";
+    let (status, claim) = cyber(
+        Method::POST,
+        &db.0,
+        "claim",
+        Some(json!({
+            "logic_id": logic,
+            "technique_id": "T1059.001",
+            "method": "external-tool",
+            "confidence": 0.8,
+            "evidence": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{claim}");
+    assert!(claim["run_id"].is_string(), "{claim}");
+
+    let (_, gaps) = cyber(Method::GET, &db.0, "coverage-gaps", None).await;
+    assert!(!undetected(&gaps).contains(&"T1059.001"), "{gaps}");
+
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": logic,
+            "verdict": "true-positive",
+            "method": "external-tool",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+    assert_eq!(verdict["verdict"], "true-positive");
+
+    let (status, precision) = cyber(
+        Method::GET,
+        &db.0,
+        &format!("precision?id={logic}&window=86400"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{precision}");
+    assert_eq!(precision["precision"], json!(1.0), "{precision}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyber_write_is_refused_while_the_database_is_held_exclusively() {
+    let db = seeded().await;
+    let st = state_with(cyber_runtime(), ServerConfig::default());
+    let _hold = st
+        .locks
+        .try_exclusive(&db.0, Holder::request(HoldKind::MemoryWrite))
+        .expect("exclusive hold");
+    let (status, body) = send(
+        st,
+        Method::POST,
+        &format!("/api/v0/db/{}/cyber/disposition", db.0),
+        Some(json!({"logic_id": "detections/x", "verdict": "true-positive", "method": "external-tool"})),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyber_body_naming_an_actor_is_refused() {
+    let db = seeded().await;
+    let (status, body) = cyber(
+        Method::POST,
+        &db.0,
+        "claim",
+        Some(json!({
+            "logic_id": "detections/encoded_powershell",
+            "technique_id": "T1059.001",
+            "method": "external-tool",
+            "confidence": 0.8,
+            "actor": "mallory",
+        })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
+    let db = created().await;
+    for tail in [
+        "coverage-gaps",
+        "blinded",
+        "recommend-sources",
+        "precision?id=x&window=60",
+    ] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            Method::GET,
+            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+    for (tail, body) in [
+        (
+            "claim",
+            json!({"logic_id": "a", "technique_id": "T1", "method": "external-tool", "confidence": 0.5}),
+        ),
+        (
+            "disposition",
+            json!({"logic_id": "a", "verdict": "true-positive", "method": "external-tool"}),
+        ),
+    ] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            Method::POST,
+            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, 403, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+    let (status, body) = send(
+        state(ServerConfig::default()),
+        Method::GET,
+        "/api/v0/db/no_such_database_here/cyber/blinded",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_refuses_a_bad_window() {
+    let db = seeded().await;
+    for q in [
+        "id=detections/x&window=0",
+        "id=detections/x&window=99999999999999",
+    ] {
+        let (status, body) = cyber(Method::GET, &db.0, &format!("precision?{q}"), None).await;
+        assert_eq!(status, 400, "{q}: {body}");
+        assert_eq!(body["error"]["field"], "window", "{body}");
+    }
+    let (status, body) = cyber(Method::GET, &db.0, "precision?id=%20&window=60", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "id", "{body}");
+}
