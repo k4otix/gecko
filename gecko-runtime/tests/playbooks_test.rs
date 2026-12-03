@@ -3,16 +3,18 @@
 //! Each test uses a throwaway database; the real `gecko` database is never reached.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_engine::db::run_graph_writes;
+use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
-    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, QueryOpts, QueryPayload,
+    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookListOpts,
+    PlaybookListOutcome, PlaybookTimeout, QueryOpts, QueryPayload, RuntimeError,
 };
 use serde_json::Value as Json;
 use typedb_driver::concept::Value;
@@ -290,4 +292,259 @@ async fn guards_yield_one_row_per_concept() {
             BTreeSet::from(["playbooks/p".into(), "t/two".into()])
         );
     }
+}
+
+/// `run` takes a concept's first non-blank program, whatever order its blocks are
+/// stored in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_first_code_block_still_runs() {
+    let (_tmp, name, _cleanup, db) = rig_db("gecko_pb_blank_first").await;
+    insert_concept(&name, "t/blank_first", &["  ", "({ ok: true })"]).await;
+    let run = db
+        .run_playbook("t/blank_first", None)
+        .await
+        .expect("the concept runs");
+    assert!(run.execution.success(), "{run:?}");
+}
+
+/// Two synced bundles plus raw-written edge cases:
+/// - `alpha`: `playbooks/a1` (scoped, timed, deprecated, a second program),
+///   `playbooks/a2` (also in `beta`), `notes/plain` (no program);
+/// - `beta`: `playbooks/b1` (an over-ceiling stored timeout);
+/// - uncontained: `old/r` (retired), `blank/w` (whitespace-only program),
+///   `loose/x` (runnable, no body).
+async fn two_bundle_rig(prefix: &str) -> (tempfile::TempDir, String, Cleanup, Database) {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    let alpha = write_bundle(
+        tmp.path(),
+        "alpha",
+        &[
+            (
+                "a1",
+                "scopes: [mem:recall]\ntimeout-ms: 500\nstatus: deprecated\n",
+                "1",
+            ),
+            ("a2", "", "2"),
+        ],
+    );
+    std::fs::create_dir_all(alpha.join("notes")).unwrap();
+    std::fs::write(
+        alpha.join("notes/plain.md"),
+        "---\ntype: note\ntitle: plain\n---\n\n# plain\n\nNo program here.\n",
+    )
+    .unwrap();
+    db.sync_okf(&alpha).await.expect("sync alpha");
+    let beta = write_bundle(tmp.path(), "beta", &[("b1", "", "3")]);
+    db.sync_okf(&beta).await.expect("sync beta");
+
+    insert_concept(&name, "old/r", &["1"]).await;
+    raw_write(
+        &name,
+        "given $id: string; match $c isa concept, has concept-id $cid; $cid == $id; \
+         insert $c has retired-at 2026-01-01T00:00:00;",
+        &["id"],
+        vec!["old/r".into()],
+    )
+    .await;
+    insert_concept(&name, "blank/w", &["   \n"]).await;
+    insert_concept(&name, "loose/x", &["4"]).await;
+    contain(&name, "beta", "playbooks/a2").await;
+    raw_write(
+        &name,
+        "given $id: string, $code: string; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+         insert $c has code-block == $code;",
+        &["id", "code"],
+        vec!["playbooks/a1".into(), "5".into()],
+    )
+    .await;
+    raw_write(
+        &name,
+        "given $id: string, $t: integer; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+         insert $c has timeout-ms == $t;",
+        &["id", "t"],
+        vec!["playbooks/b1".into(), GraphValue::Long(700_000)],
+    )
+    .await;
+    (tmp, name, cleanup, db)
+}
+
+fn page(bundle: Option<&str>, limit: usize, cursor: Option<&str>) -> PlaybookListOpts {
+    PlaybookListOpts {
+        bundle: bundle.map(str::to_string),
+        limit: NonZeroUsize::new(limit),
+        cursor: cursor.map(str::to_string),
+    }
+}
+
+fn listed_ids(outcome: &PlaybookListOutcome) -> Vec<String> {
+    outcome
+        .playbooks
+        .iter()
+        .map(|p| p.concept_id.clone())
+        .collect()
+}
+
+/// Every concept is listed exactly when `run` accepts it: `run` refuses an unlisted
+/// one as not found, retired or not executable, and nothing listed that way.
+async fn assert_listing_matches_run(db: &Database) {
+    let all = ids(&read(
+        db,
+        r#"match $c isa concept, has concept-id $id; fetch { "id": $id };"#,
+    )
+    .await);
+    let listed: BTreeSet<String> =
+        listed_ids(&db.playbook_list(page(None, 200, None)).await.expect("list"))
+            .into_iter()
+            .collect();
+    for id in all {
+        let refused = matches!(
+            db.run_playbook(&id, None).await,
+            Err(RuntimeError::NotFound { .. }
+                | RuntimeError::ConceptRetired { .. }
+                | RuntimeError::NotExecutable { .. })
+        );
+        assert_eq!(
+            listed.contains(&id),
+            !refused,
+            "`{id}`: listed {} but run refused it: {refused}",
+            listed.contains(&id)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_exactly_what_run_accepts() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_list").await;
+    assert_listing_matches_run(&db).await;
+
+    let out = db.playbook_list(page(None, 50, None)).await.expect("list");
+    assert_eq!(
+        listed_ids(&out),
+        ["loose/x", "playbooks/a1", "playbooks/a2", "playbooks/b1"]
+    );
+    assert!(!out.has_more);
+    assert_eq!(out.next_cursor, None);
+    let row = |id: &str| out.playbooks.iter().find(|p| p.concept_id == id).unwrap();
+    let a1 = row("playbooks/a1");
+    assert_eq!(a1.scopes, ["mem:recall"]);
+    assert_eq!(a1.timeout, PlaybookTimeout::Valid(500));
+    assert_eq!(a1.okf_status.as_deref(), Some("deprecated"));
+    assert_eq!(a1.title.as_deref(), Some("a1"));
+    assert_eq!(row("playbooks/a2").bundles, ["alpha", "beta"]);
+    assert!(row("loose/x").bundles.is_empty());
+    assert!(
+        matches!(&row("playbooks/b1").timeout, PlaybookTimeout::Invalid(m) if m.contains("timeout-ms")),
+        "{:?}",
+        row("playbooks/b1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sample_bundle_lists_what_run_accepts() {
+    let name = unique("gecko_pb_sample");
+    let _cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sample-bundle");
+    db.sync_okf(&sample).await.expect("sync the sample bundle");
+    assert_listing_matches_run(&db).await;
+    let listed = listed_ids(&db.playbook_list(page(None, 50, None)).await.expect("list"));
+    assert!(
+        listed.contains(&"playbooks/hello_js".to_string()),
+        "{listed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paging_with_limit_one_walks_every_playbook_once() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_paging").await;
+    let all = listed_ids(&db.playbook_list(page(None, 50, None)).await.expect("list"));
+    let mut walked = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let out = db
+            .playbook_list(page(None, 1, cursor.as_deref()))
+            .await
+            .expect("page");
+        assert_eq!(out.playbooks.len(), 1, "{out:?}");
+        walked.extend(listed_ids(&out));
+        if !out.has_more {
+            assert_eq!(out.next_cursor, None);
+            break;
+        }
+        cursor = Some(out.next_cursor.expect("a cursor while more follow"));
+    }
+    assert_eq!(walked, all);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bundle_filters_by_containment() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_bundle").await;
+    let out = db
+        .playbook_list(page(Some("beta"), 50, None))
+        .await
+        .expect("list");
+    assert_eq!(listed_ids(&out), ["playbooks/a2", "playbooks/b1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_bundle_lists_nothing() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_nobundle").await;
+    let out = db
+        .playbook_list(page(Some("nope"), 50, None))
+        .await
+        .expect("list");
+    assert!(out.playbooks.is_empty() && !out.has_more, "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_past_a_deleted_concept_continues() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_cursor").await;
+    let out = db
+        .playbook_list(page(None, 50, Some("playbooks/a15")))
+        .await
+        .expect("list");
+    assert_eq!(listed_ids(&out), ["playbooks/a2", "playbooks/b1"]);
+}
+
+/// `CORE_SCHEMA` without `retired-at`, `timeout-ms` and `okf-status`: a database
+/// synced before they existed.
+fn legacy_schema() -> String {
+    let gone = ["retired-at", "timeout-ms", "okf-status"];
+    let schema: String = CORE_SCHEMA
+        .lines()
+        .filter(|l| {
+            let l = l.trim_start();
+            !gone.iter().any(|a| {
+                l.starts_with(&format!("attribute {a} ")) || l.starts_with(&format!("owns {a} "))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for a in gone {
+        assert!(!schema.contains(a), "the legacy schema still names {a}");
+    }
+    schema
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_on_a_schema_without_the_newer_attributes() {
+    let name = unique("gecko_pb_legacy");
+    let _cleanup = Cleanup(name.clone());
+    let mut router = shared().router(&name);
+    router
+        .apply_schema(&legacy_schema())
+        .await
+        .expect("legacy schema");
+    insert_concept(&name, "playbooks/legacy", &["1"]).await;
+
+    let db = runtime().database(&name);
+    let out = db.playbook_list(page(None, 50, None)).await.expect("list");
+    assert_eq!(listed_ids(&out), ["playbooks/legacy"]);
+    assert_eq!(out.playbooks[0].timeout, PlaybookTimeout::Default);
+    assert_eq!(out.playbooks[0].okf_status, None);
 }

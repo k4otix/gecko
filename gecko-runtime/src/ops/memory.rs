@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
 use crate::ops::session::MemSession;
-use crate::ops::{Reconcile, RunIndex, build_epistemic_writer};
+use crate::ops::{Reconcile, RunIndex, build_epistemic_writer, non_blank};
 
 /// An episode to remember.
 #[derive(Debug, Clone)]
@@ -196,17 +196,6 @@ pub struct RestsOnOutcome {
     pub resting: String,
     /// What it rests on.
     pub assumptions: Vec<String>,
-}
-
-/// Refuses blank `text` in `field`.
-fn non_blank(field: &str, text: &str) -> Result<(), RuntimeError> {
-    if text.trim().is_empty() {
-        return Err(RuntimeError::InvalidInput {
-            field: field.to_string(),
-            message: format!("{field} must not be blank"),
-        });
-    }
-    Ok(())
 }
 
 /// Refuses an empty id in `field`.
