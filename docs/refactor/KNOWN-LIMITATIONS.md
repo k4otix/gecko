@@ -367,7 +367,9 @@ works. With the index enabled, a present-state `recall` on a database that does 
 exist opens and locks `<db>.hnsw` before its first graph read fails, leaving a lock file
 and a cached handle (released by `GeckoRuntime::evict_index`); `gecko-server` checks a
 database name and its existence before it opens a runtime handle, so an unknown name in a
-route is `404` and opens no index. Nothing caps the number of open index handles: each
+route is `404` and opens no index. A `DELETE` of a database that lands between a write's
+existence check and its hold makes that write fail with `500 STORAGE_ERROR` rather than
+`404` (rare with one user). Nothing caps the number of open index handles: each
 database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
 `GeckoRuntime::evict_index`. `gecko-server` answers synchronously and serves no
 long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If the

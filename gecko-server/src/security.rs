@@ -46,10 +46,11 @@ impl HostAllow {
 /// `413 PAYLOAD_TOO_LARGE`; a `Host` outside [`HostAllow`] is `403 FORBIDDEN_HOST`;
 /// an `Origin` outside `allowed_origins`, or more than one `Origin`, is
 /// `403 FORBIDDEN_ORIGIN` and an `OPTIONS` request that is not a CORS preflight is
-/// `405 METHOD_NOT_ALLOWED`; CORS answers preflights from an allowed origin and labels responses for it; every other
-/// request without the bearer token is `401 UNAUTHORIZED`, whatever its path. The
-/// `413` and `FORBIDDEN_HOST` answers come from layers outside CORS, so they carry
-/// no CORS headers.
+/// `405 METHOD_NOT_ALLOWED`; CORS answers preflights from an allowed origin and
+/// labels responses for it; every other request without the bearer token is `401
+/// UNAUTHORIZED`, whatever its path. The `413`, `FORBIDDEN_HOST` and
+/// `FORBIDDEN_ORIGIN` answers and the non-preflight `OPTIONS` `405` come from layers
+/// outside CORS, so they carry no CORS headers.
 pub fn secure(router: Router, state: &AppState) -> Router {
     router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
