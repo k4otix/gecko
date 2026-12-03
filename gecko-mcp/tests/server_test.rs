@@ -265,6 +265,27 @@ async fn sync_names_its_roots_and_asks_for_an_absolute_path() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn instructions_state_the_agent_tier_rule_under_every_policy() {
+    let client = serve(policy()).await;
+    let info = client.peer_info().expect("the server introduced itself");
+    let instructions = info.instructions.as_deref().expect("instructions");
+    assert!(instructions.contains("llm-synthesis"), "{instructions}");
+    assert!(instructions.contains("`run`"), "{instructions}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_tool_says_its_writes_are_capped() {
+    let client = serve(policy()).await;
+    let run = tools(&client)
+        .await
+        .into_iter()
+        .find(|t| t.name == "run")
+        .expect("run is listed");
+    let described = run.description.as_deref().unwrap_or_default();
+    assert!(described.contains("entrenchment"), "{described}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_instructions_name_no_roots_without_sync() {
     let client = serve(policy()).await;
     let info = client.peer_info().expect("the server introduced itself");
