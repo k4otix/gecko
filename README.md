@@ -190,9 +190,9 @@ max_concurrent_runs = 4      # playbook runs executing at once; the rest wait qu
 
 ### Jobs
 
-TypeDB up/down, model fetch, OKF/STIX/sensor syncs and playbook runs are jobs. The route answers `202` with a `JobRecord`; `GET /api/v0/jobs` lists jobs (filter by `database` and `status`) and `GET /api/v0/jobs/{id}` reads one. Jobs are kept in memory: finished jobs for one hour (at most 128), at most 16 active at a time (`429 TOO_MANY_JOBS`). There is no cancel route. See `docs/refactor/KNOWN-LIMITATIONS.md`.
+TypeDB up/down, model fetch, OKF/STIX/sensor syncs and playbook runs are jobs. The route answers `202` with a `JobRecord`; `GET /api/v0/jobs` lists jobs (filter by `database` and `status`) and `GET /api/v0/jobs/{id}` reads one. Jobs are kept in memory, at most 16 active at a time (`429 TOO_MANY_JOBS`). A finished job is kept for at least one hour; finished jobs are evicted when a new job is created, oldest first, once they are older than an hour, more than 128, or their results and errors exceed 256 MiB of JSON in all. Active jobs are never evicted. There is no cancel route. See `docs/refactor/KNOWN-LIMITATIONS.md`.
 
-`GET /api/v0/jobs/{id}/events` streams the job as SSE: `progress`, `state`, then one terminal `result` or `error` frame, after which the stream ends. Each frame carries an `id`; reconnect with `Last-Event-ID` to resume without gaps or repeats. A browser `EventSource` cannot send an `Authorization` header and the token is never accepted in a query string, so read the stream with `fetch()`:
+`GET /api/v0/jobs/{id}/events` streams the job as SSE: `progress`, `state`, then one terminal `result` or `error` frame, after which the stream ends. Each frame carries an `id`; reconnect with `Last-Event-ID` to resume without gaps or repeats, with two exceptions. A finished job always replays its terminal frame, even when `Last-Event-ID` is that frame's own id, so stop reconnecting once a `result` or `error` frame arrives. Model-file progress is coalesced to the latest frame, so ids increase but are not contiguous. A browser `EventSource` cannot send an `Authorization` header and the token is never accepted in a query string, so read the stream with `fetch()`:
 
 ```js
 const res = await fetch(`http://127.0.0.1:7429/api/v0/jobs/${id}/events`, {
@@ -202,7 +202,8 @@ const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
 for (;;) {
   const { value, done } = await reader.read();
   if (done) break;
-  // parse `id:`, `event:` and `data:` lines from value
+  // buffer value; frames are separated by a blank line, and each frame's
+  // `id:`, `event:` and `data:` lines may arrive split across reads
 }
 ```
 

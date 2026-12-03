@@ -764,8 +764,16 @@ lands in the `llm` or `tool-derived` tier.
 ## `gecko-server` jobs are in memory and cannot be cancelled
 
 - **Jobs live in the server process.** The `JobStore` keeps each job's record and its last
-  1,000 events in memory, finished jobs for one hour (at most 128). A restart loses every
-  job, and a client that held a job id gets `404`.
+  1,000 events in memory. A restart loses every job, and a client that held a job id gets
+  `404`.
+- **Finished jobs are kept for at least one hour, bounded by count and size.** Eviction
+  runs only when a new job is created: it removes, oldest first, finished jobs older than
+  an hour, then beyond 128, then beyond 256 MiB of results and errors in all (each
+  measured as its serialized JSON size). A finished job may stay longer than an hour
+  while no job is created, and large results can evict older finished jobs sooner than an
+  hour. Active jobs are never evicted. The size bound counts results and errors, not
+  the up to 1,000 buffered progress frames per job. `GET /api/v0/jobs` returns every
+  matching record with its full result or error.
 - **There is no cancel route.** A job runs to its end or to the shutdown deadline.
 - **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so
   the stream of a running playbook shows state changes and no log lines until the result.
