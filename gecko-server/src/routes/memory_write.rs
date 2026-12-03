@@ -258,7 +258,7 @@ async fn supersede(
     ApiQuery(q): ApiQuery<IdQuery>,
     ApiJson(body): ApiJson<SupersedeBody>,
 ) -> ApiResult<SupersedeOutcome> {
-    let old = required_id(&q)?.to_string();
+    let old = required_id(&q.id)?.to_string();
     let guard = hold(&state, &db)?;
     let opts = SupersedeOpts {
         old,
@@ -281,7 +281,7 @@ async fn retract(
     ApiQuery(q): ApiQuery<IdQuery>,
     ApiJson(body): ApiJson<RetractBody>,
 ) -> ApiResult<RetractOutcome> {
-    let id = required_id(&q)?.to_string();
+    let id = required_id(&q.id)?.to_string();
     let guard = hold(&state, &db)?;
     let opts = RetractOpts {
         id,

@@ -75,8 +75,14 @@ async fn coverage_gaps_reads() {
     assert!(undetected(&gaps).contains(&"T1059.001"), "{gaps}");
     let (status, blinded) = cyber(Method::GET, &db.0, "blinded", None).await;
     assert_eq!(status, 200, "{blinded}");
+    assert_eq!(blinded["database"], db.0.as_str());
+    assert!(blinded["blinded_detections"].is_array(), "{blinded}");
+    assert!(blinded["stale_sensor_components"].is_array(), "{blinded}");
     let (status, steps) = cyber(Method::GET, &db.0, "recommend-sources", None).await;
     assert_eq!(status, 200, "{steps}");
+    assert_eq!(steps["database"], db.0.as_str());
+    assert!(steps["steps"].is_array(), "{steps}");
+    assert!(steps["unfixable"].is_array(), "{steps}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -204,13 +210,32 @@ async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
         assert_eq!(status, 403, "{tail}: {body}");
         assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
     }
-    let (status, body) = send(
-        state(ServerConfig::default()),
-        Method::GET,
-        "/api/v0/db/no_such_database_here/cyber/blinded",
-        None,
-    )
-    .await;
+    let unknown = throwaway_name();
+    for (method, tail, body) in [
+        (Method::GET, "blinded", None),
+        (Method::GET, "precision?id=x&window=60", None),
+        (
+            Method::POST,
+            "claim",
+            Some(
+                json!({"logic_id": "a", "technique_id": "T1", "method": "external-tool", "confidence": 0.5}),
+            ),
+        ),
+    ] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            method,
+            &format!("/api/v0/db/{unknown}/cyber/{tail}"),
+            body,
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "a disabled route on an unknown database: {tail}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+    let (status, body) = cyber(Method::GET, &unknown, "blinded", None).await;
     assert_eq!(status, 404, "{body}");
 }
 
@@ -220,6 +245,7 @@ async fn precision_refuses_a_bad_window() {
     for q in [
         "id=detections/x&window=0",
         "id=detections/x&window=99999999999999",
+        "id=detections/x&window=abc",
     ] {
         let (status, body) = cyber(Method::GET, &db.0, &format!("precision?{q}"), None).await;
         assert_eq!(status, 400, "{q}: {body}");

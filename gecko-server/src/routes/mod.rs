@@ -36,10 +36,10 @@ pub struct IdQuery {
     pub id: String,
 }
 
-/// The query's `id`, trimmed; a blank one is `400 INVALID_INPUT`.
-pub fn required_id(q: &IdQuery) -> Result<&str, ApiError> {
-    let id = q.id.trim();
-    if id.is_empty() {
+/// `id` exactly as given, since the runtime looks ids up verbatim; a blank one is
+/// `400 INVALID_INPUT`.
+pub fn required_id(id: &str) -> Result<&str, ApiError> {
+    if id.trim().is_empty() {
         return Err(ApiError::invalid_input("id", "id must not be blank"));
     }
     Ok(id)

@@ -1753,7 +1753,7 @@
         "description": "A read-only TypeQL query.",
         "properties": {
           "limit": {
-            "description": "The most rows or documents to return; at most 1,000, which is also the\ndefault.",
+            "description": "The most rows or documents to return; at most 1,000, which is also the\ndefault. Zero returns none and reports `truncated` if any matched.",
             "format": "uint",
             "minimum": 0,
             "type": [

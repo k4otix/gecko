@@ -311,6 +311,11 @@ impl RuntimeInner {
     }
 }
 
+/// Whether this build has the cyber extension and `cfg` enables it.
+fn cyber_selected(cfg: &GeckoConfig) -> bool {
+    cfg!(feature = "cyber") && cfg.extensions.enabled.iter().any(|e| e == "cyber")
+}
+
 /// A handle onto one GECKO configuration and TypeDB server. Cloning it is cheap.
 /// Construction does no I/O, opens no connection and assembles no extension.
 #[derive(Clone)]
@@ -382,6 +387,12 @@ impl GeckoRuntime {
     /// The configuration the runtime was built with.
     pub fn config(&self) -> &GeckoConfig {
         &self.inner.cfg
+    }
+
+    /// Whether this build has the cyber extension and the config enables it. Reads
+    /// the config only: it assembles no extension and opens no connection.
+    pub fn cyber_enabled(&self) -> bool {
+        cyber_selected(&self.inner.cfg)
     }
 
     /// The TypeDB server address in use.
@@ -467,14 +478,7 @@ impl Database {
     /// Whether this build has the cyber extension and the config enables it. Reads
     /// the config only: it assembles no extension and opens no connection.
     pub fn cyber_enabled(&self) -> bool {
-        cfg!(feature = "cyber")
-            && self
-                .inner
-                .cfg
-                .extensions
-                .enabled
-                .iter()
-                .any(|e| e == "cyber")
+        cyber_selected(&self.inner.cfg)
     }
 
     /// The database name.
@@ -579,10 +583,12 @@ pub(crate) mod tests {
         };
         let rt = runtime_at("127.0.0.1:1", with(&["cyber", "nope"]));
         assert_eq!(rt.database("d").cyber_enabled(), cfg!(feature = "cyber"));
+        assert_eq!(rt.cyber_enabled(), cfg!(feature = "cyber"));
         assert!(rt.inner.extensions.get().is_none(), "nothing assembled");
         assert!(rt.inner.resources.is_untouched(), "nothing connected");
         let rt = runtime_at("127.0.0.1:1", with(&[]));
         assert!(!rt.database("d").cyber_enabled());
+        assert!(!rt.cyber_enabled());
     }
 
     #[test]

@@ -50,7 +50,7 @@ async fn target(TargetDb(name): TargetDb) -> ApiResult<Value> {
 }
 
 async fn with_id(db: ReadDb, ApiQuery(q): ApiQuery<IdQuery>) -> Result<ApiJson<Value>, ApiError> {
-    let id = required_id(&q)?;
+    let id = required_id(&q.id)?;
     Ok(ApiJson(
         json!({ "database": db.db.name(), "id": id, "viewAs": db.view_as.map(|a| a.to_string()) }),
     ))
@@ -164,6 +164,9 @@ async fn id_and_view_as_share_the_query_string() {
         (body["id"].as_str(), body["viewAs"].as_str()),
         (Some("x"), Some("bob"))
     );
+    let (status, body) = get_json(&format!("/id/{}?id=%20abc", db.0)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["id"], " abc", "an id is passed on untrimmed");
     for uri in [format!("/id/{}", db.0), format!("/id/{}?id=%20", db.0)] {
         let (status, body) = get_json(&uri).await;
         assert_eq!(status, 400, "{uri}");

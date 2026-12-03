@@ -3,7 +3,8 @@
 //! session, under a shared hold on the database. Every route is `403
 //! FEATURE_DISABLED` unless the config enables the cyber extension.
 
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use gecko_runtime::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
     DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, PrecisionOpts,
@@ -16,8 +17,8 @@ use crate::db::{PlainDb, WriteDb};
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
-use crate::openapi::{ApiRouter, Op};
-use crate::routes::run_held;
+use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, Schemas};
+use crate::routes::{required_id, run_held};
 use crate::state::AppState;
 
 const TAG: &str = "cyber";
@@ -156,15 +157,30 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
     )
 }
 
-/// `403 FEATURE_DISABLED` unless the config enables the cyber extension.
-fn require_enabled(db: &gecko_runtime::Database) -> Result<(), ApiError> {
-    if db.cyber_enabled() {
-        return Ok(());
+/// Admits a request only when the config enables the cyber extension, else `403
+/// FEATURE_DISABLED`. It reads the config alone, so it runs before the database is
+/// checked.
+pub struct CyberEnabled;
+
+impl FromRequestParts<AppState> for CyberEnabled {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if state.rt.cyber_enabled() {
+            return Ok(CyberEnabled);
+        }
+        Err(ApiError::server(
+            ServerErrorCode::FeatureDisabled,
+            "the cyber extension is not enabled; list it under [extensions] enabled",
+        ))
     }
-    Err(ApiError::server(
-        ServerErrorCode::FeatureDisabled,
-        "the cyber extension is not enabled; list it under [extensions] enabled",
-    ))
+}
+
+impl DescribeInput for CyberEnabled {
+    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
 }
 
 /// A shared cyber-write hold on `db`, or `409 CONFLICT`.
@@ -175,30 +191,27 @@ fn hold(state: &AppState, db: &WriteDb) -> Result<HoldGuard, ApiError> {
         .map_err(ApiError::from)
 }
 
-async fn coverage_gaps(PlainDb(db): PlainDb) -> ApiResult<CoverageGapsOutcome> {
-    require_enabled(&db)?;
+async fn coverage_gaps(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<CoverageGapsOutcome> {
     Ok(ApiJson(db.coverage_gaps().await?))
 }
 
-async fn blinded(PlainDb(db): PlainDb) -> ApiResult<BlindedOutcome> {
-    require_enabled(&db)?;
+async fn blinded(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<BlindedOutcome> {
     Ok(ApiJson(db.blinded().await?))
 }
 
-async fn recommend_sources(PlainDb(db): PlainDb) -> ApiResult<SourceRecommendationOutcome> {
-    require_enabled(&db)?;
+async fn recommend_sources(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+) -> ApiResult<SourceRecommendationOutcome> {
     Ok(ApiJson(db.recommend_sources().await?))
 }
 
 async fn precision(
+    _: CyberEnabled,
     PlainDb(db): PlainDb,
     ApiQuery(q): ApiQuery<PrecisionQuery>,
 ) -> ApiResult<PrecisionOutcome> {
-    require_enabled(&db)?;
-    let logic_id = q.id.trim();
-    if logic_id.is_empty() {
-        return Err(ApiError::invalid_input("id", "id must not be blank"));
-    }
+    let logic_id = required_id(&q.id)?;
     let window = PrecisionWindow::new(q.window)
         .map_err(|e| ApiError::invalid_input("window", e.to_string()))?;
     let opts = PrecisionOpts {
@@ -209,11 +222,11 @@ async fn precision(
 }
 
 async fn claim(
+    _: CyberEnabled,
     State(state): State<AppState>,
     db: WriteDb,
     ApiJson(body): ApiJson<ClaimBody>,
 ) -> ApiResult<ClaimOutcome> {
-    require_enabled(&db.0)?;
     let guard = hold(&state, &db)?;
     let opts = ClaimOpts {
         logic_id: body.logic_id,
@@ -228,11 +241,11 @@ async fn claim(
 }
 
 async fn disposition(
+    _: CyberEnabled,
     State(state): State<AppState>,
     db: WriteDb,
     ApiJson(body): ApiJson<DispositionBody>,
 ) -> ApiResult<DispositionOutcome> {
-    require_enabled(&db.0)?;
     let guard = hold(&state, &db)?;
     let opts = DispositionOpts {
         logic_id: body.logic_id,

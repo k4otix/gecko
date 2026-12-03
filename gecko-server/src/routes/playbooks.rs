@@ -76,5 +76,5 @@ async fn list(
 }
 
 async fn get(PlainDb(db): PlainDb, ApiQuery(q): ApiQuery<IdQuery>) -> ApiResult<PlaybookDetail> {
-    Ok(ApiJson(db.playbook(required_id(&q)?).await?))
+    Ok(ApiJson(db.playbook(required_id(&q.id)?).await?))
 }

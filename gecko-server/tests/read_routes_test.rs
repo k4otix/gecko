@@ -98,6 +98,29 @@ async fn a_missing_or_blank_playbook_id_is_invalid_input() {
 }
 
 #[tokio::test]
+async fn bad_playbook_list_parameters_are_invalid_input() {
+    let (name, _guard) = synced().await;
+    for (tail, field) in [
+        ("playbooks?limit=0", "limit"),
+        ("playbooks?limit=abc", "limit"),
+        ("playbooks?cursor=", "cursor"),
+    ] {
+        let (status, body) = get(&name, tail).await;
+        assert_eq!(status, 400, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{tail}");
+        assert_eq!(body["error"]["field"], field, "{tail}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_playbook_id_is_looked_up_untrimmed() {
+    let (name, _guard) = synced().await;
+    let (status, body) = get(&name, "playbook?id=%20playbooks/hello_js").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
+}
+
+#[tokio::test]
 async fn an_unknown_playbook_is_404() {
     let (name, _guard) = synced().await;
     let (status, body) = get(&name, "playbook?id=playbooks/nope").await;
@@ -129,7 +152,37 @@ async fn query_reads_when_enabled_and_honours_limit() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["database"], name.as_str());
+    assert_eq!(body["kind"], "rows", "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 1, "{body}");
     assert_eq!(body["truncated"], true, "{body}");
+}
+
+#[tokio::test]
+async fn query_with_a_zero_limit_returns_no_rows_and_reports_truncation() {
+    let (name, _guard) = synced().await;
+    let (status, body) = query(
+        query_enabled(),
+        &name,
+        json!({"tql": "match $c isa concept; select $c;", "limit": 0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "rows", "{body}");
+    assert_eq!(body["rows"], json!([]), "{body}");
+    assert_eq!(body["truncated"], true, "{body}");
+}
+
+#[tokio::test]
+async fn a_disabled_query_on_an_unknown_database_is_403() {
+    let name = throwaway_name();
+    let (status, body) = query(
+        ServerConfig::default(),
+        &name,
+        json!({"tql": "match $c isa concept; select $c;"}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "FEATURE_DISABLED");
 }
 
 #[tokio::test]

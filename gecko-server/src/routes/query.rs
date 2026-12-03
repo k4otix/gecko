@@ -1,6 +1,7 @@
 //! The admin TypeQL query route.
 
-use axum::extract::State;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use gecko_runtime::{DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use crate::db::PlainDb;
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiResult};
-use crate::openapi::{ApiRouter, Op};
+use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, Schemas};
 use crate::state::AppState;
 
 /// A read-only TypeQL query.
@@ -18,7 +19,7 @@ pub struct QueryBody {
     /// The TypeQL to run in a read transaction.
     pub tql: String,
     /// The most rows or documents to return; at most 1,000, which is also the
-    /// default.
+    /// default. Zero returns none and reports `truncated` if any matched.
     pub limit: Option<usize>,
 }
 
@@ -45,17 +46,36 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
     )
 }
 
+/// Admits a request only when `allow_query` is on, else `403 FEATURE_DISABLED`.
+/// It reads the server config alone, so it runs before the database is checked.
+pub struct QueryEnabled;
+
+impl FromRequestParts<AppState> for QueryEnabled {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if state.cfg.allow_query {
+            return Ok(QueryEnabled);
+        }
+        Err(ApiError::server(
+            ServerErrorCode::FeatureDisabled,
+            "the admin query route is disabled; set allow_query in the server config",
+        ))
+    }
+}
+
+impl DescribeInput for QueryEnabled {
+    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
+}
+
 async fn query(
-    State(state): State<AppState>,
+    _: QueryEnabled,
     PlainDb(db): PlainDb,
     ApiJson(body): ApiJson<QueryBody>,
 ) -> ApiResult<QueryOutcome> {
-    if !state.cfg.allow_query {
-        return Err(ApiError::server(
-            ServerErrorCode::FeatureDisabled,
-            "the admin query route is disabled; set allow_query in the server config",
-        ));
-    }
     if body.limit.is_some_and(|n| n > DEFAULT_QUERY_LIMIT) {
         return Err(ApiError::invalid_input(
             "limit",

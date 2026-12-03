@@ -194,14 +194,14 @@ async fn belief_card(
     ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<IdQuery>,
 ) -> ApiResult<BeliefCard> {
-    Ok(ApiJson(db.belief_card(required_id(&q)?).await?))
+    Ok(ApiJson(db.belief_card(required_id(&q.id)?).await?))
 }
 
 async fn provenance(
     ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<ProvenanceQuery>,
 ) -> ApiResult<ProvenanceOutcome> {
-    let id = required_id(&IdQuery { id: q.id })?.to_string();
+    let id = required_id(&q.id)?.to_string();
     let opts = ProvenanceOpts {
         id,
         max_depth: q.max_depth,
@@ -214,7 +214,7 @@ async fn blast_radius(
     ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<IdQuery>,
 ) -> ApiResult<BlastRadiusPreview> {
-    Ok(ApiJson(db.blast_radius_preview(required_id(&q)?).await?))
+    Ok(ApiJson(db.blast_radius_preview(required_id(&q.id)?).await?))
 }
 
 async fn recall(

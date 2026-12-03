@@ -205,6 +205,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Method, Request, header};
+    use gecko_runtime::config::ExtSel;
     use gecko_runtime::doctor::{DoctorCheck, DoctorOpts};
     use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
     use http_body_util::BodyExt;
@@ -222,13 +223,19 @@ mod tests {
 
     /// State over a runtime whose TypeDB address nothing listens on.
     fn state() -> AppState {
+        state_over(GeckoConfig::default())
+    }
+
+    /// State over a runtime built from `gecko_cfg` whose TypeDB address nothing
+    /// listens on.
+    fn state_over(gecko_cfg: GeckoConfig) -> AppState {
         let conn = ConnectionOpts {
             address: Some("127.0.0.1:1".into()),
             username: "admin".into(),
             password: "password".into(),
             tls: TlsMode::Disabled,
         };
-        let rt = GeckoRuntime::new(GeckoConfig::default(), conn.clone());
+        let rt = GeckoRuntime::new(gecko_cfg, conn.clone());
         let cfg = ServerConfig {
             allowed_origins: vec![STUDIO.to_string()],
             ..ServerConfig::default()
@@ -289,6 +296,22 @@ mod tests {
         assert_eq!(a.body["embedder"], "stub");
         assert_eq!(a.body["actor"], "system");
         assert_eq!(a.body["allow_query"], false);
+    }
+
+    #[tokio::test]
+    async fn health_answers_with_an_unknown_extension_enabled() {
+        let gecko_cfg = GeckoConfig {
+            extensions: ExtSel {
+                enabled: vec!["no-such-extension".to_string()],
+            },
+            ..GeckoConfig::default()
+        };
+        let a = send(state_over(gecko_cfg), authed(Method::GET, "/api/v0/health")).await;
+        assert_eq!(a.status, 200, "{}", a.body);
+        assert_eq!(
+            a.body["extensions"],
+            serde_json::json!(["no-such-extension"])
+        );
     }
 
     #[tokio::test]
@@ -431,6 +454,7 @@ mod tests {
     #[test]
     fn the_registered_routes_are_the_system_routes() {
         let routes = crate::registered_routes();
+        let doc = crate::openapi();
         for (method, path) in [
             (Method::GET, "/api/v0/health"),
             (Method::GET, "/api/v0/doctor"),
@@ -444,7 +468,6 @@ mod tests {
                 routes.iter().any(|(m, p)| *m == method && *p == path),
                 "{method} {path}"
             );
-            let doc = crate::openapi();
             let op = &doc.as_json()["paths"][path][method.as_str().to_ascii_lowercase()];
             assert!(op["operationId"].is_string(), "{method} {path}");
         }
