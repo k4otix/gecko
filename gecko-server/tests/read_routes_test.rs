@@ -162,33 +162,26 @@ async fn query_body_refuses_unknown_fields() {
 #[tokio::test]
 async fn query_cannot_write() {
     let (name, _guard) = synced().await;
-    let count = || async {
-        let (status, body) = get(&name, "playbooks").await;
-        assert_eq!(status, 200, "{body}");
-        body["playbooks"].as_array().unwrap().len()
-    };
-    let before = count().await;
+    let probe =
+        json!({"tql": "match $c isa concept, has concept-id \"playbooks/smuggled\"; select $c;"});
+    let rows = |body: &Value| body["rows"].as_array().unwrap().len();
+
+    let (status, before) = query(query_enabled(), &name, probe.clone()).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(before["kind"], "rows", "{before}");
+    assert_eq!(rows(&before), 0);
+
     let (status, body) = query(
         query_enabled(),
         &name,
         json!({"tql": "insert $c isa concept, has concept-id \"playbooks/smuggled\";"}),
     )
     .await;
-    assert!(status >= 400, "{body}");
-    assert!(body["error"]["code"].is_string(), "{body}");
-    assert_eq!(count().await, before);
-    let (_, body) = query(
-        query_enabled(),
-        &name,
-        json!({"tql": "match $c isa concept, has concept-id \"playbooks/smuggled\"; select $c;"}),
-    )
-    .await;
-    assert_eq!(
-        body["payload"]["rows"]
-            .as_array()
-            .map(Vec::len)
-            .unwrap_or(0),
-        0,
-        "{body}"
-    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "QUERY_ERROR", "{body}");
+
+    let (status, after) = query(query_enabled(), &name, probe).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after["kind"], "rows", "{after}");
+    assert_eq!(rows(&after), 0, "{after}");
 }

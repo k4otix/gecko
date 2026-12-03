@@ -1,8 +1,6 @@
 //! Helpers shared by the live-TypeDB route tests: the real `app()` over
 //! `localhost:1729` and throwaway databases that delete themselves.
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 
 use axum::body::Body;
@@ -17,7 +15,9 @@ use gecko_server::config::ServerConfig;
 use gecko_server::state::AppState;
 use gecko_server::token::resolve_token;
 
+#[allow(dead_code)]
 pub const PORT: u16 = 7435;
+#[allow(dead_code)]
 pub const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 pub fn conn() -> ConnectionOpts {
@@ -33,17 +33,25 @@ pub fn runtime() -> GeckoRuntime {
     GeckoRuntime::new(GeckoConfig::default(), conn())
 }
 
+/// State on the shared test port.
+#[allow(dead_code)]
 pub fn state(cfg: ServerConfig) -> AppState {
+    state_on(PORT, cfg)
+}
+
+/// State whose Host check accepts `port`.
+pub fn state_on(port: u16, cfg: ServerConfig) -> AppState {
     let (token, _) = resolve_token(Some(TOKEN), &cfg, None, 0).unwrap();
     let doctor = DoctorOpts {
         config_path: PathBuf::from("/nonexistent/gecko.toml"),
         conn: conn(),
         only: None,
     };
-    AppState::new(runtime(), cfg, token, PORT, doctor)
+    AppState::new(runtime(), cfg, token, port, doctor)
 }
 
 /// Sends `body` (JSON when present) to the real app and returns status and JSON.
+#[allow(dead_code)]
 pub async fn send(
     state: AppState,
     method: Method,
@@ -74,6 +82,7 @@ pub async fn send(
     )
 }
 
+#[allow(dead_code)]
 pub fn throwaway_name() -> String {
     format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple())
 }
@@ -93,4 +102,28 @@ impl Drop for Throwaway {
         })
         .join();
     }
+}
+
+/// Whether the server lists a database called `name`.
+#[allow(dead_code)]
+pub async fn exists(name: &str) -> bool {
+    runtime()
+        .databases()
+        .await
+        .expect("list databases")
+        .databases
+        .iter()
+        .any(|d| d == name)
+}
+
+/// A throwaway database with the schema applied.
+#[allow(dead_code)]
+pub async fn created() -> Throwaway {
+    let guard = Throwaway(throwaway_name());
+    runtime()
+        .database(guard.0.clone())
+        .schema_init(None)
+        .await
+        .expect("schema init");
+    guard
 }

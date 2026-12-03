@@ -1,82 +1,29 @@
 //! The database extractors against live TypeDB (`localhost:1729`) through dummy
 //! routes. Every database is a throwaway; the real `gecko` database is never reached.
 
-use std::path::PathBuf;
+mod common;
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, header};
 use axum::routing::get;
-use gecko_runtime::doctor::DoctorOpts;
-use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use common::{conn, created, throwaway_name};
 use gecko_server::config::ServerConfig;
 use gecko_server::db::{PlainDb, ReadDb, TargetDb, WriteDb};
 use gecko_server::error::ApiError;
 use gecko_server::extract::{ApiJson, ApiQuery, ApiResult, fallback, method_not_allowed};
 use gecko_server::routes::{IdQuery, required_id};
 use gecko_server::state::AppState;
-use gecko_server::token::resolve_token;
 
-const LIVE: &str = "127.0.0.1:1729";
 const PORT: u16 = 7432;
 
-fn conn() -> ConnectionOpts {
-    ConnectionOpts {
-        address: Some(LIVE.into()),
-        username: "admin".into(),
-        password: "password".into(),
-        tls: TlsMode::Disabled,
-    }
-}
-
-fn runtime() -> GeckoRuntime {
-    GeckoRuntime::new(GeckoConfig::default(), conn())
-}
-
 fn state() -> AppState {
-    let cfg = ServerConfig::default();
-    let (token, _) =
-        resolve_token(Some("0123456789abcdef0123456789abcdef"), &cfg, None, 0).unwrap();
-    let doctor = DoctorOpts {
-        config_path: PathBuf::from("/nonexistent/gecko.toml"),
-        conn: conn(),
-        only: None,
-    };
-    AppState::new(runtime(), cfg, token, PORT, doctor)
-}
-
-/// A database created for one test and deleted when the guard drops.
-struct Throwaway(String);
-
-impl Throwaway {
-    async fn create() -> Throwaway {
-        let name = format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple());
-        let guard = Throwaway(name.clone());
-        runtime()
-            .database(name)
-            .schema_init(None)
-            .await
-            .expect("schema init");
-        guard
-    }
-}
-
-impl Drop for Throwaway {
-    fn drop(&mut self) {
-        let name = self.0.clone();
-        let _ = std::thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .expect("runtime")
-                .block_on(async {
-                    let _ = runtime().drop_database(&name).await;
-                });
-        })
-        .join();
-    }
+    common::state_on(PORT, ServerConfig::default())
 }
 
 async fn read(db: ReadDb) -> ApiResult<Value> {
@@ -141,7 +88,7 @@ fn code(body: &Value) -> &str {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_database_is_404_for_read_plain_and_write() {
-    let name = format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple());
+    let name = throwaway_name();
     for route in ["read", "plain", "write"] {
         let (status, body) = get_json(&format!("/{route}/{name}")).await;
         assert_eq!(status, 404, "{route}");
@@ -161,7 +108,7 @@ async fn blank_database_is_400() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_database_is_served() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     let (status, body) = get_json(&format!("/plain/{}", db.0)).await;
     assert_eq!(
         (status, body["database"].as_str()),
@@ -176,7 +123,7 @@ async fn existing_database_is_served() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn view_as_is_applied() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     let (status, body) = get_json(&format!("/read/{}?view_as=bob", db.0)).await;
     assert_eq!(status, 200);
     assert_eq!(body["actor"], "bob");
@@ -188,7 +135,7 @@ async fn view_as_is_applied() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn view_as_must_be_a_valid_actor() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     for bad in ["", "%20", "a%00b"] {
         let (status, body) = get_json(&format!("/read/{}?view_as={bad}", db.0)).await;
         assert_eq!(status, 400, "{bad:?}");
@@ -199,7 +146,7 @@ async fn view_as_must_be_a_valid_actor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn view_as_is_refused_by_plain_write_and_target() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     for route in ["plain", "write", "target"] {
         let (status, body) = get_json(&format!("/{route}/{}?view_as=bob", db.0)).await;
         assert_eq!(status, 400, "{route}");
@@ -210,7 +157,7 @@ async fn view_as_is_refused_by_plain_write_and_target() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn id_and_view_as_share_the_query_string() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     let (status, body) = get_json(&format!("/id/{}?id=x&view_as=bob", db.0)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -226,7 +173,7 @@ async fn id_and_view_as_share_the_query_string() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn target_db_accepts_an_absent_database() {
-    let name = format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple());
+    let name = throwaway_name();
     let (status, body) = get_json(&format!("/target/{name}")).await;
     assert_eq!(
         (status, body["database"].as_str()),
@@ -236,7 +183,7 @@ async fn target_db_accepts_an_absent_database() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_is_trimmed_before_it_is_used() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     let (status, body) = get_json(&format!("/plain/%20{}%20", db.0)).await;
     assert_eq!(
         (status, body["database"].as_str()),
@@ -264,7 +211,7 @@ async fn unreachable_typedb_is_503() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repeated_view_as_is_refused() {
-    let db = Throwaway::create().await;
+    let db = created().await;
     let (status, body) = get_json(&format!("/read/{}?view_as=alice&view_as=bob", db.0)).await;
     assert_eq!(status, 400);
     assert_eq!(code(&body), "INVALID_INPUT");
