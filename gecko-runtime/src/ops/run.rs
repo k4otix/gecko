@@ -17,7 +17,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
-use crate::ops::playbooks::{ConceptAttrs, first_program};
+use crate::ops::playbooks::{ConceptAttrs, check_retired, first_program};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 
@@ -372,23 +372,7 @@ async fn fetch_playbook(
         });
     };
 
-    // `retired` is a list projection: non-empty once a sync has retired the concept.
-    if let Some(since) = json
-        .get("retired")
-        .and_then(Json::as_array)
-        .and_then(|arr| arr.first())
-    {
-        let Some(since) = since.as_str() else {
-            return Err(RuntimeError::Internal {
-                message: format!("concept `{concept_id}` has a non-string `retired-at`: {since}"),
-                source: None,
-            });
-        };
-        return Err(RuntimeError::ConceptRetired {
-            concept_id: concept_id.to_string(),
-            since: since.to_string(),
-        });
-    }
+    check_retired(concept_id, json.get("retired"))?;
 
     let Some(code_block) = first_program(json.get("code")) else {
         return Err(RuntimeError::NotExecutable {

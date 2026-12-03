@@ -255,37 +255,56 @@ fn description_cut(concept_id: &str) -> String {
     )
 }
 
+/// The bytes one more string takes in a JSON array that already holds one: its
+/// escaped text, its quotes and a comma.
+fn json_item_len(text: &str) -> usize {
+    escaped_len(text) + 3
+}
+
+/// The `INVALID_INPUT` on `limit` for a first playbook too large to list.
+fn row_too_large(concept_id: &str, why: &str) -> CallToolResult {
+    let over = RuntimeError::InvalidInput {
+        field: "limit".to_string(),
+        message: format!(
+            "playbook `{concept_id}` is over the {MAX_RESULT_BYTES}-byte result limit {why}; \
+             page past it with it as the cursor"
+        ),
+    };
+    err_result(&over, vec![])
+}
+
 /// A playbook-list page; one whose result would exceed [`MAX_RESULT_BYTES`] keeps
 /// the leading playbooks that fit, with `has_more`, a `next_cursor` after the last
 /// one kept, and a note. When not even the first fits, its description is cut; a
 /// first playbook still over the limit without one is `INVALID_INPUT` on `limit`,
 /// naming it.
+///
+/// Each playbook is measured with its own id as the cursor and, for the first, its
+/// own description note, so nothing is charged for a playbook left out.
 pub(crate) fn playbooks_result(outcome: PlaybookListOutcome) -> CallToolResult {
     let what = "serializing the playbook list";
     let json = match serialize(&outcome, what) {
         Ok(json) => json,
         Err(e) => return err_result(&e, vec![]),
     };
-    if json.len() <= MAX_RESULT_BYTES || outcome.playbooks.is_empty() {
+    if json.len() <= MAX_RESULT_BYTES {
+        return structured(json);
+    }
+    if outcome.playbooks.is_empty() {
         return bounded(&outcome, "playbook list", "limit", "lower limit");
     }
+    let had_more = outcome.has_more;
     let mut result = McpPlaybooksResult {
         outcome,
         notes: Vec::new(),
     };
     let rows = std::mem::take(&mut result.outcome.playbooks);
     let total = rows.len();
-    // Measured with none kept, the longest cursor and the longest notes the cut can
-    // give.
-    let longest = rows
-        .iter()
-        .map(|r| r.concept_id.as_str())
-        .max_by_key(|id| id.len())
-        .unwrap_or_default()
-        .to_string();
+    // The envelope with no playbook, the longer `has_more`, an empty cursor and the
+    // longest page note the cut can give. A row adds itself, a comma and its id.
     result.outcome.has_more = true;
-    result.outcome.next_cursor = Some(longest.clone());
-    result.notes = vec![page_cut(total), description_cut(&longest)];
+    result.outcome.next_cursor = Some(String::new());
+    result.notes = vec![page_cut(total)];
     let mut used = match serialize(&result, what) {
         Ok(json) => json.len(),
         Err(e) => return err_result(&e, vec![]),
@@ -293,40 +312,41 @@ pub(crate) fn playbooks_result(outcome: PlaybookListOutcome) -> CallToolResult {
     let mut kept = Vec::new();
     let mut cut_description = None;
     for mut row in rows {
-        let add = match serialize(&row, "serializing a playbook") {
+        let row_len = match serialize(&row, "serializing a playbook") {
             Ok(json) => json.len() + 1,
             Err(e) => return err_result(&e, vec![]),
         };
-        if used + add <= MAX_RESULT_BYTES {
-            used += add;
+        let cursor = escaped_len(&row.concept_id);
+        if used + row_len + cursor <= MAX_RESULT_BYTES {
+            used += row_len;
             kept.push(row);
             continue;
         }
         if kept.is_empty() {
-            let description = row.description.take().unwrap_or_default();
+            let Some(description) = row.description.take().filter(|d| !d.is_empty()) else {
+                return row_too_large(&row.concept_id, "and has no description to cut");
+            };
             row.description = Some(String::new());
             let bare = match serialize(&row, "serializing a playbook") {
                 Ok(json) => json.len() + 1,
                 Err(e) => return err_result(&e, vec![]),
             };
-            if used + bare > MAX_RESULT_BYTES {
-                let over = RuntimeError::InvalidInput {
-                    field: "limit".to_string(),
-                    message: format!(
-                        "playbook `{}` is over the {MAX_RESULT_BYTES}-byte result limit even \
-                         without its description; page past it with it as the cursor",
-                        row.concept_id
-                    ),
-                };
-                return err_result(&over, vec![]);
-            }
-            row.description = Some(cut_head(description, MAX_RESULT_BYTES - used - bare));
+            let note = json_item_len(&description_cut(&row.concept_id));
+            let Some(budget) = MAX_RESULT_BYTES.checked_sub(used + bare + cursor + note) else {
+                return row_too_large(&row.concept_id, "even without its description");
+            };
+            row.description = Some(cut_head(description, budget));
             cut_description = Some(row.concept_id.clone());
             kept.push(row);
         }
         break;
     }
-    result.outcome.next_cursor = kept.last().map(|r| r.concept_id.clone());
+    let has_more = had_more || kept.len() < total;
+    result.outcome.has_more = has_more;
+    result.outcome.next_cursor = kept
+        .last()
+        .filter(|_| has_more)
+        .map(|r| r.concept_id.clone());
     result.notes.clear();
     if kept.len() < total {
         result.notes.push(page_cut(total - kept.len()));
@@ -382,12 +402,8 @@ pub(crate) fn playbook_result(outcome: PlaybookDetail) -> CallToolResult {
         Some(body) if !body.is_empty() => body,
         _ => return playbook_too_large(json.len(), "and has no body to cut"),
     };
-    result.outcome.body = Some(String::new());
-    let bare = match serialize(&result, "serializing the playbook") {
-        Ok(json) => json.len(),
-        Err(e) => return err_result(&e, vec![]),
-    };
     // Measured with an empty body, the flag and the note.
+    result.outcome.body = Some(String::new());
     result.body_truncated = Some(true);
     result.notes.push(format!(
         "the body was cut to fit the {MAX_RESULT_BYTES}-byte result limit"
@@ -397,7 +413,7 @@ pub(crate) fn playbook_result(outcome: PlaybookDetail) -> CallToolResult {
         Err(e) => return err_result(&e, vec![]),
     };
     if used > MAX_RESULT_BYTES {
-        return playbook_too_large(bare, "even with its body cut");
+        return playbook_too_large(used, "with its body cut to nothing and the note saying so");
     }
     result.outcome.body = Some(cut_head(body, MAX_RESULT_BYTES - used));
     ok_result(&result)
@@ -1034,7 +1050,7 @@ mod tests {
             let none = invalid_message(&playbook_result(detail(huge.clone(), None)));
             assert!(none.contains("has no body to cut"), "{none}");
             let cut = invalid_message(&playbook_result(detail(huge, Some("# A".into()))));
-            assert!(cut.contains("even with its body cut"), "{cut}");
+            assert!(cut.contains("with its body cut to nothing"), "{cut}");
             let size: usize = cut
                 .split_whitespace()
                 .find_map(|w| w.parse().ok())
@@ -1045,7 +1061,83 @@ mod tests {
             ))
             .unwrap()
             .len();
-            assert_eq!(size, bare, "{cut}");
+            assert!(size >= bare, "{cut}");
+        }
+
+        /// A playbook that fits with an empty body but not with the truncation flag
+        /// and note is reported at a size over the limit, never under it.
+        #[test]
+        fn the_too_large_size_is_over_the_limit() {
+            let envelope = serde_json::to_string(&detail(Some(String::new()), Some(String::new())))
+                .unwrap()
+                .len();
+            let description = "d".repeat(MAX_RESULT_BYTES - 10 - envelope);
+            let bare =
+                serde_json::to_string(&detail(Some(description.clone()), Some(String::new())))
+                    .unwrap()
+                    .len();
+            assert!(bare <= MAX_RESULT_BYTES, "{bare}");
+            let cut = invalid_message(&playbook_result(detail(
+                Some(description),
+                Some("# A".repeat(100)),
+            )));
+            let size: usize = cut
+                .split_whitespace()
+                .find_map(|w| w.parse().ok())
+                .expect("a size");
+            assert!(size > MAX_RESULT_BYTES, "{cut}");
+        }
+
+        #[test]
+        fn a_lone_oversized_last_row_claims_no_more() {
+            let body = ok_body(&playbooks_result(rows(1, MAX_RESULT_BYTES + 10)));
+            assert_eq!(body["playbooks"].as_array().unwrap().len(), 1, "{body}");
+            assert_eq!(body["has_more"], false);
+            assert_eq!(body["next_cursor"], Value::Null);
+            let notes = body["notes"].as_array().unwrap();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].as_str().unwrap().contains("description"));
+        }
+
+        /// A page whose first id escapes long in JSON is charged for that id as its
+        /// cursor, and the result still fits.
+        #[test]
+        fn a_kept_rows_escaped_cursor_is_charged() {
+            let mut page = rows(2, 0);
+            page.playbooks[0].concept_id = "\u{1}".repeat(30_000);
+            page.playbooks[0].description = Some("d".repeat(750_000));
+            page.playbooks[1].concept_id = "a".repeat(40_000);
+            page.playbooks[1].description = Some("d".repeat(200_000));
+            let body = ok_body(&playbooks_result(page));
+            assert_eq!(
+                body["playbooks"].as_array().unwrap().len(),
+                1,
+                "{}",
+                body["notes"]
+            );
+            assert_eq!(body["next_cursor"], "\u{1}".repeat(30_000));
+            assert_eq!(body["has_more"], true);
+        }
+
+        /// A small first playbook is kept whole, whatever the length of an id later
+        /// on the page.
+        #[test]
+        fn a_small_first_row_is_not_charged_for_a_later_long_id() {
+            let mut page = rows(3, 0);
+            page.playbooks[0].concept_id = "a".into();
+            page.playbooks[0].description = Some("d".repeat(100));
+            page.playbooks[1].concept_id = "b".repeat(600_000);
+            page.playbooks[2].description = Some("d".repeat(500_000));
+            let body = ok_body(&playbooks_result(page));
+            let kept = body["playbooks"].as_array().unwrap();
+            assert_eq!(kept[0]["concept_id"], "a", "{}", body["notes"]);
+            assert_eq!(kept[0]["description"], "d".repeat(100));
+            assert!(
+                !body["notes"].to_string().contains("description"),
+                "{}",
+                body["notes"]
+            );
+            assert_eq!(body["has_more"], true);
         }
 
         fn rows(n: usize, description_len: usize) -> PlaybookListOutcome {

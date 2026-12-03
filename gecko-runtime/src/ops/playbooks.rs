@@ -117,6 +117,27 @@ pub(crate) fn playbook_timeout(concept_id: &str, projected: Option<&Json>) -> Pl
     }
 }
 
+/// Refuses a concept whose `retired-at` list projection is non-empty: a sync
+/// retired it. A value that is not a string is an internal error.
+pub(crate) fn check_retired(
+    concept_id: &str,
+    projected: Option<&Json>,
+) -> Result<(), RuntimeError> {
+    let Some(since) = projected.and_then(Json::as_array).and_then(|a| a.first()) else {
+        return Ok(());
+    };
+    let Some(since) = since.as_str() else {
+        return Err(RuntimeError::Internal {
+            message: format!("concept `{concept_id}` has a non-string `retired-at`: {since}"),
+            source: None,
+        });
+    };
+    Err(RuntimeError::ConceptRetired {
+        concept_id: concept_id.to_string(),
+        since: since.to_string(),
+    })
+}
+
 /// The first program in a `code-block` list projection with a character `trim`
 /// keeps: the one `run` executes.
 pub(crate) fn first_program(projected: Option<&Json>) -> Option<String> {
@@ -302,6 +323,17 @@ fn given_row(
 }
 
 impl Database {
+    /// A failed playbook read over `db`: a lost connection as such, anything else
+    /// an internal error, since the caller sent no query.
+    pub(crate) fn playbook_read_error(
+        &self,
+        db: &TypeDbRouter,
+        err: typedb_driver::Error,
+    ) -> RuntimeError {
+        self.inner
+            .request_error(db, Some("reading playbooks"), err, refused_read)
+    }
+
     /// One page of the concepts `run` accepts: not retired, with a program that is
     /// not all whitespace, in `concept_id` order.
     pub async fn playbook_list(
@@ -358,10 +390,7 @@ impl Database {
         let read = drain_limited(
             open.answer.into_documents(),
             Some(limit),
-            |e| {
-                self.inner
-                    .stream_error(&open.db, "error reading playbook document stream", e)
-            },
+            |e| self.playbook_read_error(&open.db, e),
             |doc| {
                 playbooks.push(summary(&document_json(doc)?)?);
                 Ok(())
@@ -413,10 +442,7 @@ impl Database {
         drain_limited(
             open.answer.into_documents(),
             Some(1),
-            |e| {
-                self.inner
-                    .stream_error(&open.db, "error reading playbook document stream", e)
-            },
+            |e| self.playbook_read_error(&open.db, e),
             |d| {
                 doc = Some(document_json(d)?);
                 Ok(())
@@ -430,18 +456,7 @@ impl Database {
                 message: format!("Playbook '{concept_id}' not found."),
             });
         };
-        if let Some(since) = doc
-            .get("retired")
-            .and_then(Json::as_array)
-            .and_then(|a| a.first())
-        {
-            return Err(RuntimeError::ConceptRetired {
-                concept_id: concept_id.to_string(),
-                since: since
-                    .as_str()
-                    .map_or_else(|| since.to_string(), str::to_string),
-            });
-        }
+        check_retired(concept_id, doc.get("retired"))?;
         if first_program(doc.get("code")).is_none() {
             return Err(RuntimeError::NotExecutable {
                 concept_id: concept_id.to_string(),
@@ -702,5 +717,34 @@ mod tests {
             crate::ErrorCode::TypedbUnreachable,
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn check_retired_reads_since_or_refuses_a_non_string() {
+        assert!(check_retired("pb/x", None).is_ok());
+        assert!(check_retired("pb/x", Some(&json!([]))).is_ok());
+        match check_retired("pb/x", Some(&json!(["2026-01-01T00:00:00"]))) {
+            Err(RuntimeError::ConceptRetired { concept_id, since }) => {
+                assert_eq!(
+                    (concept_id.as_str(), since.as_str()),
+                    ("pb/x", "2026-01-01T00:00:00")
+                )
+            }
+            other => panic!("expected ConceptRetired, got {other:?}"),
+        }
+        assert!(matches!(
+            check_retired("pb/x", Some(&json!([5]))),
+            Err(RuntimeError::Internal { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_playbook_read_is_internal() {
+        let db =
+            crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default()).database("x");
+        let router = db.inner.router("x");
+        let err = db.playbook_read_error(&router, typedb_driver::Error::Other("boom".into()));
+        assert!(matches!(err, RuntimeError::Internal { .. }), "{err:?}");
+        assert!(err.to_string().contains("boom"), "{err}");
     }
 }
