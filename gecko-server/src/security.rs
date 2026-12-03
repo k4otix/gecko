@@ -44,10 +44,12 @@ impl HostAllow {
 /// calling: anything added to the returned router is not wrapped, so it is served
 /// unauthenticated. Outermost first: a `Content-Length` over [`MAX_BODY_BYTES`] is
 /// `413 PAYLOAD_TOO_LARGE`; a `Host` outside [`HostAllow`] is `403 FORBIDDEN_HOST`;
-/// an `Origin` outside `allowed_origins` is `403 FORBIDDEN_ORIGIN` and an `OPTIONS`
-/// request that is not a CORS preflight is `405 METHOD_NOT_ALLOWED`; CORS answers
-/// preflights from an allowed origin and labels responses for it; every other
-/// request without the bearer token is `401 UNAUTHORIZED`, whatever its path.
+/// an `Origin` outside `allowed_origins`, or more than one `Origin`, is
+/// `403 FORBIDDEN_ORIGIN` and an `OPTIONS` request that is not a CORS preflight is
+/// `405 METHOD_NOT_ALLOWED`; CORS answers preflights from an allowed origin and labels responses for it; every other
+/// request without the bearer token is `401 UNAUTHORIZED`, whatever its path. The
+/// `413` and `FORBIDDEN_HOST` answers come from layers outside CORS, so they carry
+/// no CORS headers.
 pub fn secure(router: Router, state: &AppState) -> Router {
     router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -130,7 +132,15 @@ fn host_allowed(allow: &HostAllow, req: &Request) -> bool {
 }
 
 async fn require_origin(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let origin = req.headers().get(header::ORIGIN);
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    if origins.next().is_some() {
+        return ApiError::server(
+            ServerErrorCode::ForbiddenOrigin,
+            "a request may carry at most one Origin header",
+        )
+        .into_response();
+    }
     if let Some(origin) = origin {
         let listed = state
             .cfg
@@ -465,6 +475,69 @@ mod tests {
             assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_ORIGIN"), "{origin}");
             assert!(a.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn two_origin_headers_are_403() {
+        for second in [STUDIO, "http://evil.example"] {
+            let a = send(
+                authed(Method::GET, "/api/v0/thing")
+                    .header(header::ORIGIN, STUDIO)
+                    .header(header::ORIGIN, second)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_ORIGIN"), "{second}");
+            assert!(a.headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn absolute_form_uri_with_foreign_authority_is_403() {
+        let a = send(
+            authed(Method::GET, "http://evil.example/api/v0/thing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_HOST"));
+    }
+
+    #[tokio::test]
+    async fn two_host_headers_are_403() {
+        let a = send(
+            authed(Method::GET, "/api/v0/thing")
+                .header(header::HOST, format!("127.0.0.1:{PORT}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((a.status, code(&a)), (403, "FORBIDDEN_HOST"));
+    }
+
+    #[tokio::test]
+    async fn lowercase_bearer_scheme_passes() {
+        let a = send(
+            req(Method::GET, "/api/v0/thing")
+                .header(header::AUTHORIZATION, format!("bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(a.status, 200);
+    }
+
+    #[tokio::test]
+    async fn two_authorization_headers_are_401() {
+        let a = send(
+            authed(Method::GET, "/api/v0/thing")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((a.status, code(&a)), (401, "UNAUTHORIZED"));
     }
 
     fn preflight(path: &str, origin: &str) -> Request<Body> {

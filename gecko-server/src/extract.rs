@@ -4,9 +4,10 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use gecko_runtime::RuntimeError;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -33,6 +34,8 @@ where
     }
 }
 
+/// A body without a JSON `Content-Type`, which axum rejects as `415`, is reported
+/// as `400 INVALID_JSON` like any other unreadable body (design §5.4).
 fn json_rejection(rejection: &JsonRejection) -> ApiError {
     let code = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         ServerErrorCode::PayloadTooLarge
@@ -43,8 +46,26 @@ fn json_rejection(rejection: &JsonRejection) -> ApiError {
 }
 
 impl<T: Serialize> IntoResponse for ApiJson<T> {
+    /// A body that fails to serialize is answered with the `500 INTERNAL` envelope.
     fn into_response(self) -> Response {
-        Json(self.0).into_response()
+        match serde_json::to_vec(&self.0) {
+            Ok(bytes) => (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "could not serialize a response body");
+                ApiError::from(RuntimeError::internal(
+                    "could not serialize the response body",
+                    e,
+                ))
+                .into_response()
+            }
+        }
     }
 }
 
@@ -76,12 +97,7 @@ fn query_error(err: &serde_path_to_error::Error<serde_urlencoded::de::Error>) ->
     } else {
         missing_field_name(&message)
     };
-    ApiError {
-        code: crate::error::ApiErrorCode::Runtime(gecko_runtime::ErrorCode::InvalidInput),
-        field,
-        message,
-        details: None,
-    }
+    ApiError::invalid_input_at(field, message)
 }
 
 /// The name in serde's "missing field `x`" message, and nothing else.
@@ -126,10 +142,17 @@ mod tests {
 
     #[derive(Deserialize)]
     struct Q {
-        #[allow(dead_code)]
         id: String,
-        #[allow(dead_code)]
         n: Option<u32>,
+    }
+
+    /// A body whose serialization always fails.
+    struct Unserializable;
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("refuses to serialize"))
+        }
     }
 
     fn app() -> Router {
@@ -138,7 +161,13 @@ mod tests {
                 "/item",
                 post(|ApiJson(i): ApiJson<Item>| async move { ApiJson(i) }),
             )
-            .route("/q", get(|ApiQuery(_q): ApiQuery<Q>| async { "ok" }))
+            .route(
+                "/q",
+                get(|ApiQuery(q): ApiQuery<Q>| async move {
+                    ApiJson(json!({"id": q.id, "n": q.n}))
+                }),
+            )
+            .route("/broken", get(|| async { ApiJson(Unserializable) }))
             .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
             .fallback(fallback)
             .method_not_allowed_fallback(method_not_allowed)
@@ -193,6 +222,36 @@ mod tests {
         let (status, body) = send(post_json(body, "application/json")).await;
         assert_eq!(status, 413);
         assert_eq!(body["error"]["code"], "PAYLOAD_TOO_LARGE");
+    }
+
+    #[tokio::test]
+    async fn query_values_are_extracted() {
+        let (status, body) = send(Request::get("/q?id=a&n=7").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, body), (200, json!({"id": "a", "n": 7})));
+        let (status, body) = send(Request::get("/q?id=b").body(Body::empty()).unwrap()).await;
+        assert_eq!((status, body), (200, json!({"id": "b", "n": null})));
+    }
+
+    #[tokio::test]
+    async fn json_response_has_json_content_type() {
+        let res = app()
+            .oneshot(Request::get("/q?id=a").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+    }
+
+    #[tokio::test]
+    async fn unserializable_response_is_internal_envelope() {
+        let res = app()
+            .oneshot(Request::get("/broken").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 500);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "INTERNAL");
     }
 
     #[tokio::test]

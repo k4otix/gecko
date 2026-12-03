@@ -67,6 +67,15 @@ impl ServerConfig {
                     ),
                 ));
             }
+            if has_uppercase_scheme_or_host(origin) {
+                return Err(RuntimeError::config_message(
+                    Some("server.allowed_origins"),
+                    format!(
+                        "server.allowed_origins entry `{origin}` has an uppercase scheme or \
+                         host; browsers send origins in lowercase, so it could never match"
+                    ),
+                ));
+            }
         }
         Ok(cfg)
     }
@@ -76,6 +85,12 @@ impl ServerConfig {
 struct Document {
     #[serde(default)]
     server: ServerConfig,
+}
+
+/// Whether the scheme or host of an origin [`is_origin`] admits holds an uppercase
+/// ASCII letter; its port, the only other part, is digits.
+fn has_uppercase_scheme_or_host(origin: &str) -> bool {
+    origin.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// Whether `text` is `scheme://host[:port]`: a scheme of ASCII letters, digits, `+`,
@@ -185,6 +200,25 @@ mod tests {
                 config_field(e).as_deref(),
                 Some("server.token_file"),
                 "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_refuses_uppercase_origin() {
+        for bad in [
+            "HTTP://localhost",
+            "http://LocalHost:5173",
+            "Https://studio.example",
+            "http://[::FFFF:7f00:1]",
+        ] {
+            let e = ServerConfig::parse(&format!("[server]\nallowed_origins = [\"{bad}\"]\n"), p())
+                .unwrap_err();
+            assert!(e.to_string().contains("lowercase"), "{bad}: {e}");
+            assert_eq!(
+                config_field(e).as_deref(),
+                Some("server.allowed_origins"),
+                "{bad}"
             );
         }
     }

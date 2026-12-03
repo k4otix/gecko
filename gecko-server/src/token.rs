@@ -1,5 +1,6 @@
 //! The bearer token every `/api/v0` request presents, and where it comes from.
 
+use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -26,6 +27,7 @@ impl BearerToken {
     }
 
     /// The token's text, for `--print-token` alone; never log it.
+    #[doc(hidden)]
     pub fn reveal(&self) -> &str {
         &self.0
     }
@@ -109,15 +111,16 @@ const CACHE_FIELD: &str = "cache_dir";
 /// The longest token file read; a token is far shorter.
 const MAX_TOKEN_FILE_LEN: u64 = 4096;
 
-/// `text` trimmed, refused when blank or holding a control character. The reason
+/// `text` trimmed, refused when blank or holding any byte outside visible ASCII
+/// (`0x21..=0x7E`), which an `Authorization` header could not carry. The reason
 /// names neither the token nor any part of it.
 fn checked_token(text: &str) -> Result<BearerToken, &'static str> {
     let text = text.trim();
     if text.is_empty() {
         return Err("it is blank");
     }
-    if text.chars().any(char::is_control) {
-        return Err("it contains a control character");
+    if !text.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err("it contains a character outside visible ASCII");
     }
     Ok(BearerToken(text.to_string()))
 }
@@ -131,7 +134,7 @@ fn generate() -> Result<BearerToken, RuntimeError> {
     })?;
     let mut hex = String::with_capacity(64);
     for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
+        write!(hex, "{b:02x}").expect("writing to a String cannot fail");
     }
     Ok(BearerToken(hex))
 }
@@ -396,6 +399,57 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn non_visible_ascii_token_is_refused() {
+        for bad in ["ab cd", "ab\u{e9}cd", "ab\u{a0}cd", "ab\u{2028}cd"] {
+            let e = resolve_token(Some(bad), &ServerConfig::default(), None, 7429).unwrap_err();
+            assert!(
+                !e.to_string().contains("ab"),
+                "the message names the token: {e}"
+            );
+            assert!(e.to_string().contains("visible ASCII"), "{e}");
+            assert_eq!(
+                config_field(e).as_deref(),
+                Some("GECKO_SERVER_TOKEN"),
+                "{bad:?}"
+            );
+        }
+        let (token, _) =
+            resolve_token(Some("!~AZaz09-._"), &ServerConfig::default(), None, 7429).unwrap();
+        assert!(token.matches(b"!~AZaz09-._"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_creators_share_one_token() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("server");
+        check_server_dir(&dir).unwrap();
+        let file = dir.join("7429.token");
+        let barrier = Arc::new(Barrier::new(2));
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, file, barrier) = (dir.clone(), file.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    create_token_file(&dir, &file).unwrap()
+                })
+            })
+            .collect();
+        let tokens: Vec<BearerToken> = racers.into_iter().map(|t| t.join().unwrap()).collect();
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        for token in &tokens {
+            assert!(token.matches(on_disk.as_bytes()));
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["7429.token"], "no temp file is left behind");
     }
 
     #[cfg(unix)]

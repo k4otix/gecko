@@ -26,6 +26,26 @@ pub enum HoldKind {
     Recall,
 }
 
+impl HoldKind {
+    /// The kind's wire name, as it serializes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HoldKind::SyncOkf => "sync_okf",
+            HoldKind::SyncStix => "sync_stix",
+            HoldKind::SyncSensors => "sync_sensors",
+            HoldKind::PlaybookRun => "playbook_run",
+            HoldKind::TypedbUp => "typedb_up",
+            HoldKind::TypedbDown => "typedb_down",
+            HoldKind::ModelFetch => "model_fetch",
+            HoldKind::SchemaInit => "schema_init",
+            HoldKind::DropDatabase => "drop_database",
+            HoldKind::MemoryWrite => "memory_write",
+            HoldKind::CyberWrite => "cyber_write",
+            HoldKind::Recall => "recall",
+        }
+    }
+}
+
 /// Who holds a lock: a synchronous request, or a job with an id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Holder {
@@ -65,7 +85,7 @@ pub struct Conflict {
 impl From<Conflict> for ApiError {
     fn from(c: Conflict) -> Self {
         let message = match c.holders.first() {
-            Some(h) => format!("busy: {:?} is holding the resource", h.kind),
+            Some(h) => format!("busy: {} is holding the resource", h.kind.as_str()),
             None => "busy: the resource is held".to_string(),
         };
         let mut e = ApiError::server(ServerErrorCode::Conflict, message);
@@ -205,6 +225,8 @@ impl DbLocks {
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
+
     use super::*;
     use crate::error::ApiErrorCode;
 
@@ -335,7 +357,33 @@ mod tests {
             .unwrap_err()
             .into();
         assert_eq!(e.code, ApiErrorCode::Server(ServerErrorCode::Conflict));
-        assert!(e.message.contains("SyncStix"));
-        assert_eq!(e.details.unwrap()["holders"][0]["job_id"], "j1");
+        assert!(
+            e.message.contains(HoldKind::SyncStix.as_str()),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.details.as_ref().unwrap()["holders"][0]["job_id"], "j1");
+        assert_eq!(e.into_response().status(), 409);
+    }
+
+    #[test]
+    fn as_str_is_the_wire_name() {
+        use HoldKind::*;
+        for kind in [
+            SyncOkf,
+            SyncStix,
+            SyncSensors,
+            PlaybookRun,
+            TypedbUp,
+            TypedbDown,
+            ModelFetch,
+            SchemaInit,
+            DropDatabase,
+            MemoryWrite,
+            CyberWrite,
+            Recall,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
     }
 }

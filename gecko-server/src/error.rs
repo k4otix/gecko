@@ -25,6 +25,20 @@ pub enum ServerErrorCode {
 }
 
 impl ServerErrorCode {
+    /// Every class, in declaration order.
+    pub const ALL: [ServerErrorCode; 10] = [
+        ServerErrorCode::Unauthorized,
+        ServerErrorCode::ForbiddenHost,
+        ServerErrorCode::ForbiddenOrigin,
+        ServerErrorCode::FeatureDisabled,
+        ServerErrorCode::InvalidJson,
+        ServerErrorCode::PayloadTooLarge,
+        ServerErrorCode::Conflict,
+        ServerErrorCode::TooManyJobs,
+        ServerErrorCode::MethodNotAllowed,
+        ServerErrorCode::RouteNotFound,
+    ];
+
     /// The HTTP status this class is answered with.
     pub fn http_status(self) -> u16 {
         match self {
@@ -100,9 +114,14 @@ impl ApiError {
 
     /// A `400 INVALID_INPUT` naming the offending `field`.
     pub fn invalid_input(field: impl Into<String>, message: impl Into<String>) -> Self {
+        ApiError::invalid_input_at(Some(field.into()), message)
+    }
+
+    /// A `400 INVALID_INPUT` naming the offending field when one is known.
+    pub fn invalid_input_at(field: Option<String>, message: impl Into<String>) -> Self {
         ApiError {
             code: ApiErrorCode::Runtime(ErrorCode::InvalidInput),
-            field: Some(field.into()),
+            field,
             message: message.into(),
             details: None,
         }
@@ -176,25 +195,47 @@ mod tests {
         );
     }
 
+    /// The status and wire name each class must have; the match fails to compile
+    /// when a variant is added, so a new class is never left unchecked.
+    fn expected(code: ServerErrorCode) -> (u16, &'static str) {
+        use ServerErrorCode::*;
+        match code {
+            Unauthorized => (401, "UNAUTHORIZED"),
+            ForbiddenHost => (403, "FORBIDDEN_HOST"),
+            ForbiddenOrigin => (403, "FORBIDDEN_ORIGIN"),
+            FeatureDisabled => (403, "FEATURE_DISABLED"),
+            InvalidJson => (400, "INVALID_JSON"),
+            PayloadTooLarge => (413, "PAYLOAD_TOO_LARGE"),
+            Conflict => (409, "CONFLICT"),
+            TooManyJobs => (429, "TOO_MANY_JOBS"),
+            MethodNotAllowed => (405, "METHOD_NOT_ALLOWED"),
+            RouteNotFound => (404, "ROUTE_NOT_FOUND"),
+        }
+    }
+
     #[tokio::test]
     async fn server_codes_have_their_status() {
-        use ServerErrorCode::*;
-        let all = [
-            (Unauthorized, 401, "UNAUTHORIZED"),
-            (ForbiddenHost, 403, "FORBIDDEN_HOST"),
-            (ForbiddenOrigin, 403, "FORBIDDEN_ORIGIN"),
-            (FeatureDisabled, 403, "FEATURE_DISABLED"),
-            (InvalidJson, 400, "INVALID_JSON"),
-            (PayloadTooLarge, 413, "PAYLOAD_TOO_LARGE"),
-            (Conflict, 409, "CONFLICT"),
-            (TooManyJobs, 429, "TOO_MANY_JOBS"),
-            (MethodNotAllowed, 405, "METHOD_NOT_ALLOWED"),
-            (RouteNotFound, 404, "ROUTE_NOT_FOUND"),
-        ];
-        for (code, status, name) in all {
+        for code in ServerErrorCode::ALL {
             let (got, body) = render(ApiError::server(code, "m")).await;
+            let (status, name) = expected(code);
             assert_eq!((got, body["error"]["code"].as_str()), (status, Some(name)));
         }
+    }
+
+    #[test]
+    fn all_lists_every_class_once() {
+        let schema = serde_json::to_value(schemars::schema_for!(ServerErrorCode)).unwrap();
+        let declared: Vec<&str> = schema["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no enum in {schema}"))
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let listed: Vec<&str> = ServerErrorCode::ALL
+            .iter()
+            .map(|&c| expected(c).1)
+            .collect();
+        assert_eq!(listed, declared);
     }
 
     #[tokio::test]
