@@ -261,3 +261,12 @@ async fn unreachable_typedb_is_503() {
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status().as_u16(), 503);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_view_as_is_refused() {
+    let db = Throwaway::create().await;
+    let (status, body) = get_json(&format!("/read/{}?view_as=alice&view_as=bob", db.0)).await;
+    assert_eq!(status, 400);
+    assert_eq!(code(&body), "INVALID_INPUT");
+    assert_eq!(body["error"]["field"], "view_as");
+}

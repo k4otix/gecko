@@ -38,12 +38,18 @@ async fn existing(state: &AppState, name: &str) -> Result<(), ApiError> {
 /// The `view_as` query value, if the query string has one.
 fn view_as(parts: &Parts) -> Result<Option<ActorName>, ApiError> {
     let query = parts.uri.query().unwrap_or("");
-    let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let Some((_, raw)) = pairs.into_iter().find(|(k, _)| k == VIEW_AS) else {
+    let mut values = form_urlencoded::parse(query.as_bytes())
+        .filter(|(k, _)| k == VIEW_AS)
+        .map(|(_, v)| v.into_owned());
+    let Some(raw) = values.next() else {
         return Ok(None);
     };
+    if values.next().is_some() {
+        return Err(ApiError::invalid_input(
+            VIEW_AS,
+            "view_as must be given at most once",
+        ));
+    }
     ActorName::try_from(raw)
         .map(Some)
         .map_err(|e| ApiError::invalid_input(VIEW_AS, e.to_string()))
