@@ -411,4 +411,40 @@ mod tests {
             serde_json::json!({"name": "model_fetch_ended"})
         );
     }
+
+    #[test]
+    fn sync_and_path_event_views_round_trip() {
+        let result = SyncResult {
+            concepts_inserted: 2,
+            links_attempted: 5,
+            ..SyncResult::default()
+        };
+        let cases = [
+            (
+                RuntimeEvent::SyncCompleted {
+                    result: result.clone(),
+                },
+                serde_json::json!({
+                    "name": "sync_completed",
+                    "result": serde_json::to_value(&result).unwrap(),
+                }),
+            ),
+            (
+                RuntimeEvent::IndexRemoved {
+                    path: PathBuf::from("/data/db.hnsw"),
+                },
+                serde_json::json!({"name": "index_removed", "path": "/data/db.hnsw"}),
+            ),
+        ];
+        for (event, wire) in cases {
+            let view = RuntimeEventView::from(&event);
+            assert_eq!(serde_json::to_value(&view).unwrap(), wire);
+            let back: RuntimeEventView = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, view);
+        }
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["concepts_inserted"],
+            2
+        );
+    }
 }

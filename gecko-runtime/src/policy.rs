@@ -367,6 +367,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_sibling_sharing_the_root_name_as_a_prefix_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        let sibling = parent.path().join("root-x");
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::create_dir_all(sibling.join("b")).unwrap();
+        std::fs::write(sibling.join("f.json"), "{}").unwrap();
+        let roots = AllowedRoots::new("roots", std::slice::from_ref(&root)).unwrap();
+        roots.check_dir(s(&root.join("b"))).await.unwrap();
+        assert_refused(roots.check_dir(s(&sibling)).await.unwrap_err());
+        assert_refused(roots.check_dir(s(&sibling.join("b"))).await.unwrap_err());
+        assert_refused(
+            roots
+                .check_file(s(&sibling.join("f.json")))
+                .await
+                .unwrap_err(),
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn symlink_escaping_root_is_refused() {

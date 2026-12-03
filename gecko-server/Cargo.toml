@@ -30,7 +30,7 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 chrono = { workspace = true }
 tracing = { workspace = true }
 futures-util = "0.3"
-tokio-util = { version = "0.7", features = [] }
+tokio-util = "0.7"
 clap = { workspace = true, features = ["derive", "env"] }
 tracing-subscriber = { workspace = true }
 

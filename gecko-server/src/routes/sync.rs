@@ -13,6 +13,7 @@ use gecko_runtime::{GeckoRuntime, Observer, RuntimeError, bundle_name};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::db::NoViewAs;
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::ApiJson;
 use crate::jobs::{Accepted, JobId, JobKind, JobPlan, JobRecord, JobResult, start_job};
@@ -142,6 +143,7 @@ async fn okf_database(checked: &CheckedDir, database: Option<String>) -> Result<
 
 async fn sync_okf(
     _: SyncEnabled,
+    _: NoViewAs,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<OkfSyncBody>,
 ) -> Result<Accepted<JobRecord>, ApiError> {
@@ -461,6 +463,29 @@ mod tests {
         }
         assert!(state.jobs.list(None, None).is_empty());
         assert!(state.locks.holders(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_okf_sync_refuses_view_as() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("b");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(bundle.join("bundle.json"), r#"{"name":"viewed"}"#).unwrap();
+        let state = state(runtime(false), &[root.path().to_path_buf()]);
+        let (status, body) = post(
+            state.clone(),
+            "/api/v0/sync/okf?view_as=bob",
+            json!({ "path": str_path(&bundle) }),
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+        assert_eq!(body["error"]["field"], "view_as", "{body}");
+        assert!(
+            state.jobs.list(None, None).is_empty(),
+            "no job was recorded"
+        );
+        assert!(state.locks.holders(None).is_empty(), "no hold was taken");
     }
 
     #[tokio::test]

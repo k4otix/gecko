@@ -130,9 +130,10 @@ fn internal(message: &str) -> ErrorEnvelope {
 
 /// A started job's handle with the holds and permit it keeps until it finishes.
 ///
-/// Dropped without [`Finisher::finish`], as when the job's task is cancelled, it
-/// aborts the job's work and fails the job, so no job stays active forever and no
-/// work outlives the holds it ran under.
+/// Dropped without [`Finisher::finish`], as when the job's task is cancelled, it asks
+/// the job's work to abort, releases the holds and permit, and fails the job, so no
+/// job stays active forever. The abort is asynchronous and cannot stop work inside
+/// `spawn_blocking` or `block_in_place`, which may run on after the holds are gone.
 struct Finisher {
     handle: JobHandle,
     holds: Vec<HoldGuard>,

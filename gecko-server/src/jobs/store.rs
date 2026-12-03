@@ -10,13 +10,18 @@ use tokio::sync::broadcast;
 use super::model::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
 
-/// The most events a job's buffer keeps; the terminal frame is never trimmed.
+/// The most events a job's stream replays, its terminal frame included; the terminal
+/// frame is never trimmed.
 pub const BUFFER_CAPACITY: usize = 1_000;
 /// The most jobs that may be queued or running at once.
 pub const MAX_ACTIVE_JOBS: usize = 16;
 /// The most finished jobs kept.
 pub const MAX_FINISHED_JOBS: usize = 128;
-/// How long a finished job is kept.
+/// The most bytes of finished jobs' results and errors kept, each measured as its
+/// serialized JSON size.
+pub const MAX_FINISHED_BYTES: usize = 256 * 1024 * 1024;
+/// How long a finished job is kept at least; it is removed when a later job is
+/// created.
 pub const FINISHED_RETENTION: TimeDelta = TimeDelta::hours(1);
 /// The live channel capacity per job before a slow receiver lags.
 pub const DEFAULT_BROADCAST_CAPACITY: usize = 256;
@@ -49,6 +54,7 @@ pub struct JobHandle {
 struct Inner {
     clock: Clock,
     broadcast_capacity: usize,
+    max_finished_bytes: usize,
     draining: bool,
     created: u64,
     jobs: HashMap<JobId, Job>,
@@ -58,7 +64,11 @@ struct Job {
     ordinal: u64,
     record: JobRecord,
     last_seq: u64,
+    /// The events before the terminal frame. A finished job's terminal frame is built
+    /// from its record, so the outcome is kept once.
     buffer: VecDeque<JobEvent>,
+    /// The serialized size of the job's result or error; 0 while it is active.
+    result_bytes: usize,
     latest_progress: Option<u64>,
     tx: broadcast::Sender<JobEvent>,
 }
@@ -85,11 +95,18 @@ impl JobStore {
             inner: Arc::new(Mutex::new(Inner {
                 clock,
                 broadcast_capacity,
+                max_finished_bytes: MAX_FINISHED_BYTES,
                 draining: false,
                 created: 0,
                 jobs: HashMap::new(),
             })),
         }
+    }
+
+    /// The same store, keeping at most `max` bytes of finished results and errors.
+    pub fn with_finished_bytes(self, max: usize) -> Self {
+        self.lock().max_finished_bytes = max;
+        self
     }
 
     /// Registers a queued job, after evicting expired and surplus finished jobs.
@@ -135,6 +152,7 @@ impl JobStore {
             },
             last_seq: 0,
             buffer: VecDeque::new(),
+            result_bytes: 0,
             latest_progress: None,
             tx: broadcast::channel(inner.broadcast_capacity).0,
         };
@@ -166,9 +184,9 @@ impl JobStore {
     /// The job's buffered events after `after`, and its live channel while it runs.
     ///
     /// An `after` beyond the job's last seq replays from the start. A finished job's
-    /// backlog always ends with its terminal frame and has no live channel; a running
-    /// job's channel is subscribed before the buffer is copied, so nothing falls
-    /// between the two.
+    /// backlog always ends with its terminal frame, built from its record, and has no
+    /// live channel; a running job's channel is subscribed before the buffer is
+    /// copied, so nothing falls between the two.
     pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<Subscription> {
         let inner = self.lock();
         let job = inner.jobs.get(id)?;
@@ -180,9 +198,7 @@ impl JobStore {
             .filter(|event| event.seq > after)
             .cloned()
             .collect();
-        if live.is_none() && !backlog.last().is_some_and(JobEvent::is_terminal) {
-            backlog.extend(job.buffer.back().filter(|e| e.is_terminal()).cloned());
-        }
+        backlog.extend(job.terminal());
         Some(Subscription {
             after,
             backlog,
@@ -214,7 +230,8 @@ impl Inner {
     }
 
     /// Removes finished jobs older than [`FINISHED_RETENTION`], then the oldest
-    /// finished jobs beyond [`MAX_FINISHED_JOBS`]. Active jobs are never removed.
+    /// finished jobs beyond [`MAX_FINISHED_JOBS`] or the byte budget. Active jobs are
+    /// never removed.
     fn evict(&mut self, now: DateTime<Utc>) {
         self.jobs.retain(|_, job| {
             job.record
@@ -222,44 +239,87 @@ impl Inner {
                 .finished_at()
                 .is_none_or(|finished| now - finished <= FINISHED_RETENTION)
         });
-        let mut finished: Vec<(DateTime<Utc>, u64, JobId)> = self
+        let mut finished: Vec<(DateTime<Utc>, u64, JobId, usize)> = self
             .jobs
             .values()
             .filter_map(|job| {
                 let at = job.record.state.finished_at()?;
-                Some((at, job.ordinal, job.record.id))
+                Some((at, job.ordinal, job.record.id, job.result_bytes))
             })
             .collect();
-        if finished.len() > MAX_FINISHED_JOBS {
-            finished.sort_by_key(|&(at, ordinal, _)| (at, ordinal));
-            let surplus = finished.len() - MAX_FINISHED_JOBS;
-            for (_, _, id) in finished.into_iter().take(surplus) {
-                self.jobs.remove(&id);
+        finished.sort_by_key(|&(at, ordinal, _, _)| (at, ordinal));
+        let mut count = finished.len();
+        let mut bytes: usize = finished.iter().map(|&(_, _, _, b)| b).sum();
+        for (_, _, id, size) in finished {
+            if count <= MAX_FINISHED_JOBS && bytes <= self.max_finished_bytes {
+                break;
             }
+            self.jobs.remove(&id);
+            count -= 1;
+            bytes -= size;
         }
     }
 }
 
 impl Job {
     /// Numbers `frame`, buffers it and broadcasts it; the caller holds the store's lock,
-    /// so live events leave in seq order.
+    /// so live events leave in seq order. A terminal frame is broadcast but not
+    /// buffered: [`Job::terminal`] rebuilds it from the record.
     fn emit(&mut self, frame: JobFrame) {
         self.last_seq += 1;
         let event = JobEvent {
             seq: self.last_seq,
             frame,
         };
-        self.buffer.push_back(event.clone());
-        while self.buffer.len() > BUFFER_CAPACITY {
+        let capacity = if event.is_terminal() {
+            BUFFER_CAPACITY - 1
+        } else {
+            self.buffer.push_back(event.clone());
+            BUFFER_CAPACITY
+        };
+        while self.buffer.len() > capacity {
             if let Some(dropped) = self.buffer.pop_front()
                 && self.latest_progress == Some(dropped.seq)
             {
                 self.latest_progress = None;
             }
         }
-        // No receivers is not an error: the buffer still has the event.
+        // No receivers is not an error: the buffer or the record still has the event.
         let _ = self.tx.send(event);
     }
+
+    /// A finished job's terminal frame, built from its record; it is the job's last
+    /// seq.
+    fn terminal(&self) -> Option<JobEvent> {
+        let record = self.record.clone();
+        let frame = match self.record.state {
+            JobState::Queued { .. } | JobState::Running { .. } => return None,
+            JobState::Succeeded { .. } => JobFrame::Result { record },
+            JobState::Failed { .. } => JobFrame::Error { record },
+        };
+        Some(JobEvent {
+            seq: self.last_seq,
+            frame,
+        })
+    }
+}
+
+/// The serialized JSON size of `value`, counted without building the JSON.
+fn serialized_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Serializing these runtime types to a writer that never fails cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 impl JobHandle {
@@ -321,6 +381,10 @@ impl JobHandle {
                 "job {} succeeded without running",
                 job.record.id
             );
+            job.result_bytes = match &outcome {
+                Ok(result) => serialized_len(result),
+                Err(error) => serialized_len(error),
+            };
             job.record.state = match outcome {
                 Ok(result) => JobState::Succeeded {
                     created_at,
@@ -335,11 +399,9 @@ impl JobHandle {
                     error,
                 },
             };
-            let record = job.record.clone();
-            job.emit(match record.state {
-                JobState::Succeeded { .. } => JobFrame::Result { record },
-                _ => JobFrame::Error { record },
-            });
+            if let Some(terminal) = job.terminal() {
+                job.emit(terminal.frame);
+            }
         });
     }
 
@@ -796,6 +858,90 @@ mod tests {
             JobStatus::Running
         );
         assert!(store.list(None, Some(JobStatus::Succeeded)).is_empty());
+    }
+
+    /// The serialized size of the result [`ok`] finishes a job with.
+    fn ok_bytes() -> usize {
+        serde_json::to_vec(&ok().unwrap()).unwrap().len()
+    }
+
+    fn finished_job(store: &JobStore, now: &StdMutex<DateTime<Utc>>) -> JobId {
+        advance(now, TimeDelta::seconds(1));
+        let h = start(store, JobKind::SyncOkf, None);
+        h.running();
+        h.finish(ok());
+        h.id()
+    }
+
+    #[test]
+    fn finished_jobs_beyond_the_byte_budget_are_evicted_oldest_first() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(2 * ok_bytes() + ok_bytes() / 2);
+        let ids: Vec<JobId> = (0..3).map(|_| finished_job(&store, &now)).collect();
+        assert!(
+            ids.iter().all(|id| store.get(id).is_some()),
+            "eviction runs only on create"
+        );
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&ids[0]).is_none(), "the oldest is evicted");
+        assert!(store.get(&ids[1]).is_some());
+        assert!(store.get(&ids[2]).is_some());
+    }
+
+    #[test]
+    fn a_failed_job_counts_its_error_against_the_byte_budget() {
+        let (store, now) = manual_clock();
+        let error_bytes = serde_json::to_vec(&failed().unwrap_err()).unwrap().len();
+        let store = store.with_finished_bytes(error_bytes);
+        advance(&now, TimeDelta::seconds(1));
+        let first = start(&store, JobKind::ModelFetch, None);
+        first.finish(failed());
+        advance(&now, TimeDelta::seconds(1));
+        let second = start(&store, JobKind::ModelFetch, None);
+        second.finish(failed());
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&first.id()).is_none());
+        assert!(store.get(&second.id()).is_some());
+    }
+
+    #[test]
+    fn active_jobs_are_never_evicted_for_the_byte_budget() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(0);
+        let queued = start(&store, JobKind::PlaybookRun, Some("db"));
+        let running = start(&store, JobKind::SyncOkf, Some("db"));
+        running.running();
+        let done: Vec<JobId> = (0..3).map(|_| finished_job(&store, &now)).collect();
+        start(&store, JobKind::SyncOkf, None);
+        assert!(done.iter().all(|id| store.get(id).is_none()));
+        assert_eq!(store.get(&queued.id()).unwrap().status(), JobStatus::Queued);
+        assert_eq!(
+            store.get(&running.id()).unwrap().status(),
+            JobStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_finished_job_keeps_its_outcome_once() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        h.finish(ok());
+        let inner = store.lock();
+        let job = &inner.jobs[&h.id()];
+        assert!(
+            job.buffer.iter().all(|e| !e.is_terminal()),
+            "the buffer holds no copy of the outcome"
+        );
+        assert_eq!(job.result_bytes, ok_bytes());
+        drop(inner);
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(seqs(&backlog), vec![1, 2, 3]);
+        match &backlog[2].frame {
+            JobFrame::Result { record } => assert_eq!(Some(record), store.get(&h.id()).as_ref()),
+            other => panic!("expected a result frame, got {other:?}"),
+        }
     }
 
     #[test]
