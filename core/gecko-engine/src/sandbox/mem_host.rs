@@ -293,8 +293,8 @@ pub struct SupersedeRequest {
 }
 
 impl SupersedeRequest {
-    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (the old
-    /// belief's tier when `None`); an `llm` tier at confidence 1.0 is refused.
+    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (chosen by the
+    /// writer's policy when `None`); an `llm` tier at confidence 1.0 is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,

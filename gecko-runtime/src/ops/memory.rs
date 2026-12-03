@@ -69,8 +69,9 @@ pub struct SupersedeOpts {
     pub valid_to: Option<DateTime<Utc>>,
     /// A change in the world, or a correction of the old belief.
     pub mode: SupersedeMode,
-    /// The new belief's tier; the old belief's when `None`. A tier below the old
-    /// one is refused (invariant 7).
+    /// The new belief's tier. When `None` it is the old belief's on an unrestricted
+    /// handle and `llm` on an agent handle. A tier below the old one is refused
+    /// (invariant 7).
     pub entrenchment: Option<Entrenchment>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
@@ -92,8 +93,9 @@ pub struct RetractOpts {
     pub id: String,
     /// Why.
     pub reason: Option<String>,
-    /// The most entrenched tier the caller may retract. A belief above it, or one
-    /// whose tier the actor cannot read, is refused with nothing written.
+    /// The most entrenched tier the caller may retract; an agent handle caps at
+    /// `tool-derived` whatever is passed. A belief above the cap, or one whose tier
+    /// the actor cannot read, is refused with nothing written.
     pub max_entrenchment: Option<Entrenchment>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
@@ -413,7 +415,8 @@ impl MemSession {
         })
     }
 
-    /// Withdraws a belief, within `max_entrenchment` when it is set.
+    /// Withdraws a belief, within the stricter of `max_entrenchment` and the handle's
+    /// write policy.
     pub async fn retract(&self, opts: RetractOpts) -> Result<RetractOutcome, RuntimeError> {
         non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
