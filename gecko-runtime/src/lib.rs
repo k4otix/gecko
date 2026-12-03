@@ -80,6 +80,7 @@ pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
 };
+pub use ops::watermark::Watermark;
 
 /// The activated extensions, in registration (schema-application) order.
 pub(crate) type Extensions = Arc<[Box<dyn GeckoExtension>]>;
@@ -696,6 +697,7 @@ pub(crate) mod tests {
             })
             .await,
         );
+        assert_no_extension_error("watermark", db.watermark().await);
         let session = db.mem_session();
         let manual = || crate::ProvenanceSource::Manual;
         assert_no_extension_error(

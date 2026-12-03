@@ -917,6 +917,27 @@ pub(crate) fn index_watermark_read() -> &'static str {
              \"last_from\": wm-last-from(), \"last_to\": wm-last-to(), \"last_ingest\": wm-last-ingest() };"
 }
 
+/// The knowledge watermark in one read: the index watermark's six measures and the
+/// counts of `anomaly`, `rests-on` and `bundle` and the latest bundle `synced-at`
+/// (`null` when none). It always returns exactly one document.
+pub(crate) fn knowledge_watermark_read() -> &'static str {
+    "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
+     with fun wm-closed() -> integer: match $v isa belief-validity, has recorded-to $rt; return count($v);
+     with fun wm-episodes() -> integer: match $e isa episode; not { $e isa retrieval-event; }; return count($e);
+     with fun wm-last-from() -> datetime?: match $v isa belief-validity, has recorded-from $rf; return max($rf);
+     with fun wm-last-to() -> datetime?: match $v isa belief-validity, has recorded-to $rt; return max($rt);
+     with fun wm-last-ingest() -> datetime?: match $e isa episode, has ingest-time $it; not { $e isa retrieval-event; }; return max($it);
+     with fun wm-anomalies() -> integer: match $a isa anomaly; return count($a);
+     with fun wm-rests-on() -> integer: match $r isa rests-on; return count($r);
+     with fun wm-bundles() -> integer: match $b isa bundle; return count($b);
+     with fun wm-last-sync() -> datetime?: match $b isa bundle, has synced-at $sa; return max($sa);
+     match let $one = 1;
+     fetch { \"rows\": wm-rows(), \"closed\": wm-closed(), \"episodes\": wm-episodes(),
+             \"last_from\": wm-last-from(), \"last_to\": wm-last-to(), \"last_ingest\": wm-last-ingest(),
+             \"anomalies\": wm-anomalies(), \"rests_on\": wm-rests-on(), \"bundles\": wm-bundles(),
+             \"last_sync\": wm-last-sync() };"
+}
+
 // ── Retrieval-provenance write path ───────────────────────────────────────────
 
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval

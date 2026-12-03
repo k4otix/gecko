@@ -123,7 +123,7 @@ impl Database {
             .map_err(|e| self.inner.db_error(e, Some(doing)))
     }
 
-    fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
+    pub(crate) fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
         self.inner.graph_error(err, doing)
     }
 

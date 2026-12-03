@@ -12,7 +12,7 @@ use gecko_extension_api::{
 use serde_json::Value;
 use tracing::warn;
 
-use super::{MemWriter, Result, dt_field, parse_dt, str_field};
+use super::{MemWriter, Result, count_field, dt_field, max_field, str_field};
 use crate::tql;
 
 /// What a startup reconciliation changed in the index.
@@ -575,30 +575,6 @@ async fn on_blocking_pool(
             warn!(error = %e, "semantic index: {what} task failed");
             1
         }
-    }
-}
-
-/// The count `key` of the watermark document; a missing or non-count value is a
-/// storage error, never zero.
-fn count_field(d: &Value, key: &str) -> Result<u64> {
-    d.get(key).and_then(Value::as_u64).ok_or_else(|| {
-        EpistemicError::Storage(format!("the index watermark lacks a count `{key}`: {d}"))
-    })
-}
-
-/// The latest datetime `key` of the watermark document: `null` when no row has
-/// one, and a storage error when it is missing or unreadable.
-fn max_field(d: &Value, key: &str) -> Result<Option<DateTime>> {
-    match d.get(key) {
-        Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => parse_dt(s).map(Some).ok_or_else(|| {
-            EpistemicError::Storage(format!(
-                "the index watermark's `{key}` is not a datetime: {s}"
-            ))
-        }),
-        _ => Err(EpistemicError::Storage(format!(
-            "the index watermark lacks a datetime `{key}`: {d}"
-        ))),
     }
 }
 
