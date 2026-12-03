@@ -3,4 +3,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod config;
+pub mod error;
+pub mod extract;
 pub mod token;
