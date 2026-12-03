@@ -1,0 +1,96 @@
+//! Helpers shared by the live-TypeDB route tests: the real `app()` over
+//! `localhost:1729` and throwaway databases that delete themselves.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::http::{Method, Request, header};
+use gecko_runtime::doctor::DoctorOpts;
+use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tower::ServiceExt;
+
+use gecko_server::config::ServerConfig;
+use gecko_server::state::AppState;
+use gecko_server::token::resolve_token;
+
+pub const PORT: u16 = 7435;
+pub const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+pub fn conn() -> ConnectionOpts {
+    ConnectionOpts {
+        address: Some("127.0.0.1:1729".into()),
+        username: "admin".into(),
+        password: "password".into(),
+        tls: TlsMode::Disabled,
+    }
+}
+
+pub fn runtime() -> GeckoRuntime {
+    GeckoRuntime::new(GeckoConfig::default(), conn())
+}
+
+pub fn state(cfg: ServerConfig) -> AppState {
+    let (token, _) = resolve_token(Some(TOKEN), &cfg, None, 0).unwrap();
+    let doctor = DoctorOpts {
+        config_path: PathBuf::from("/nonexistent/gecko.toml"),
+        conn: conn(),
+        only: None,
+    };
+    AppState::new(runtime(), cfg, token, PORT, doctor)
+}
+
+/// Sends `body` (JSON when present) to the real app and returns status and JSON.
+pub async fn send(
+    state: AppState,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"));
+    let body = match body {
+        Some(json) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(json.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = gecko_server::app(state)
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+pub fn throwaway_name() -> String {
+    format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Deletes the named throwaway database when dropped.
+pub struct Throwaway(pub String);
+
+impl Drop for Throwaway {
+    fn drop(&mut self) {
+        let name = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .expect("runtime")
+                .block_on(async {
+                    let _ = runtime().drop_database(&name).await;
+                });
+        })
+        .join();
+    }
+}

@@ -6,11 +6,13 @@ use serde::Deserialize;
 use crate::error::ApiError;
 use crate::openapi::ApiRouter;
 
+pub mod playbooks;
+pub mod query;
 pub mod system;
 
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
-    system::routes(ApiRouter::new())
+    query::routes(playbooks::routes(system::routes(ApiRouter::new())))
 }
 
 /// The `id` query parameter of a route addressing one record.
