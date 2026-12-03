@@ -169,6 +169,17 @@ pub struct PlaybookListOutcome {
     pub next_cursor: Option<String>,
 }
 
+/// One playbook with its markdown body: the prose and the code that say what
+/// `gecko.args` it reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybookDetail {
+    pub database: String,
+    #[serde(flatten)]
+    pub playbook: PlaybookSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
 /// The guard keeping a concept with a runnable program, once however many it has.
 fn executable_guard() -> String {
     format!("not {{ not {{ $c has code-block $cb; $cb like {NON_BLANK}; }}; }};\n")
@@ -363,6 +374,83 @@ impl Database {
             next_cursor,
         })
     }
+
+    /// The playbook `concept_id` with its body. Refuses it as `run` does when it
+    /// does not exist, is retired or has no program; a stored timeout `run` would
+    /// refuse is reported in its `timeout`, not as an error.
+    pub async fn playbook(&self, concept_id: &str) -> Result<PlaybookDetail, RuntimeError> {
+        non_blank("concept_id", concept_id)?;
+        let mut db = self.inner.router(&self.name);
+        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
+        let retired = if attrs.retired_at {
+            r#", "retired": [ $c.retired-at ]"#
+        } else {
+            ""
+        };
+        let tql = format!(
+            "given $id: string;\nmatch $c isa concept, has concept-id $cid; $cid == $id;\n{}",
+            summary_fetch(
+                attrs,
+                &format!(r#", "body": $c.body, "code": [ $c.code-block ]{retired}"#)
+            )
+        );
+        let (_, given) = given_row(vec!["id"], vec![concept_id.to_string()])?;
+
+        let open = self.open_query_on(db, &tql, given).await?;
+        if !open.answer.is_document_stream() {
+            return Err(RuntimeError::Internal {
+                message: "the playbook query returned no document stream".to_string(),
+                source: None,
+            });
+        }
+        let mut doc: Option<Json> = None;
+        drain_limited(
+            open.answer.into_documents(),
+            Some(1),
+            |e| {
+                self.inner
+                    .stream_error(&open.db, "error reading playbook document stream", e)
+            },
+            |d| {
+                doc = Some(document_json(d)?);
+                Ok(())
+            },
+        )
+        .await?;
+        let Some(doc) = doc else {
+            return Err(RuntimeError::NotFound {
+                resource: "concept".to_string(),
+                id: concept_id.to_string(),
+                message: format!("Playbook '{concept_id}' not found."),
+            });
+        };
+        if let Some(since) = doc
+            .get("retired")
+            .and_then(Json::as_array)
+            .and_then(|a| a.first())
+        {
+            return Err(RuntimeError::ConceptRetired {
+                concept_id: concept_id.to_string(),
+                since: since
+                    .as_str()
+                    .map_or_else(|| since.to_string(), str::to_string),
+            });
+        }
+        if first_program(doc.get("code")).is_none() {
+            return Err(RuntimeError::NotExecutable {
+                concept_id: concept_id.to_string(),
+                message: format!(
+                    "Playbook '{concept_id}' has no executable program \
+                     (no code fence matching its engine)."
+                ),
+            });
+        }
+        Ok(PlaybookDetail {
+            database: self.name.clone(),
+            playbook: summary(&doc)?,
+            body: optional_str(&doc, "body")?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +631,45 @@ mod tests {
             .playbook_list(opts(None, MAX_PLAYBOOK_PAGE, None))
             .await
             .unwrap_err();
+        assert_eq!(
+            err.to_envelope().code,
+            crate::ErrorCode::TypedbUnreachable,
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn detail_shape() {
+        let detail = |body: Option<&str>| PlaybookDetail {
+            database: "db".into(),
+            playbook: row("playbooks/a"),
+            body: body.map(str::to_string),
+        };
+        assert_shape(
+            &detail(Some("# A")),
+            json!({
+                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "body": "# A"
+            }),
+        );
+        assert_shape(
+            &detail(None),
+            json!({ "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [] }),
+        );
+    }
+
+    #[tokio::test]
+    async fn playbook_refuses_a_blank_id_before_io() {
+        let db =
+            crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default()).database("x");
+        assert!(
+            matches!(
+                db.playbook(" ").await,
+                Err(RuntimeError::InvalidInput { ref field, .. }) if field == "concept_id"
+            ),
+            "blank id"
+        );
+        let err = db.playbook("playbooks/a").await.unwrap_err();
         assert_eq!(
             err.to_envelope().code,
             crate::ErrorCode::TypedbUnreachable,

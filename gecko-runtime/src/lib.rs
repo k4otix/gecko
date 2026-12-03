@@ -66,8 +66,8 @@ pub use ops::memory::{
 #[doc(hidden)]
 pub use ops::playbooks::NON_BLANK;
 pub use ops::playbooks::{
-    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_PAGE, PlaybookListOpts, PlaybookListOutcome,
-    PlaybookSummary, PlaybookTimeout,
+    DEFAULT_PLAYBOOK_PAGE, MAX_PLAYBOOK_PAGE, PlaybookDetail, PlaybookListOpts,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout,
 };
 pub use ops::query::{
     ConceptValue, DEFAULT_QUERY_LIMIT, QueryOpts, QueryOutcome, QueryPayload, QueryStreamItem,
@@ -629,6 +629,7 @@ pub(crate) mod tests {
             "playbook_list",
             db.playbook_list(crate::PlaybookListOpts::default()).await,
         );
+        assert_no_extension_error("playbook", db.playbook("x").await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

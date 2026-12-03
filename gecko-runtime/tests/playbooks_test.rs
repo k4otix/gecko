@@ -547,4 +547,76 @@ async fn lists_on_a_schema_without_the_newer_attributes() {
     assert_eq!(listed_ids(&out), ["playbooks/legacy"]);
     assert_eq!(out.playbooks[0].timeout, PlaybookTimeout::Default);
     assert_eq!(out.playbooks[0].okf_status, None);
+    let detail = db.playbook("playbooks/legacy").await.expect("open");
+    assert_eq!(detail.playbook.timeout, PlaybookTimeout::Default);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playbook_returns_the_body() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_body").await;
+    let detail = db.playbook("playbooks/a1").await.expect("open");
+    assert_eq!(detail.playbook.concept_id, "playbooks/a1");
+    assert_eq!(detail.playbook.timeout, PlaybookTimeout::Valid(500));
+    let body = detail.body.expect("a body");
+    assert!(
+        body.contains("# a1") && body.contains("```javascript"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playbook_refuses_what_run_refuses() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_refuse").await;
+    assert!(
+        matches!(
+            db.playbook("nope/x").await,
+            Err(RuntimeError::NotFound { .. })
+        ),
+        "unknown id"
+    );
+    assert!(
+        matches!(
+            db.playbook("old/r").await,
+            Err(RuntimeError::ConceptRetired { .. })
+        ),
+        "retired"
+    );
+    for id in ["notes/plain", "blank/w"] {
+        assert!(
+            matches!(
+                db.playbook(id).await,
+                Err(RuntimeError::NotExecutable { .. })
+            ),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playbook_reports_a_bad_timeout_without_failing() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_badtimeout").await;
+    let detail = db.playbook("playbooks/b1").await.expect("open");
+    assert!(
+        matches!(&detail.playbook.timeout, PlaybookTimeout::Invalid(m) if m.contains("timeout-ms")),
+        "{detail:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playbook_without_a_body_opens() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_nobody").await;
+    let detail = db.playbook("loose/x").await.expect("open");
+    assert_eq!(detail.body, None);
+    assert!(detail.playbook.bundles.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playbook_matches_the_id_literally() {
+    let (_tmp, _name, _cleanup, db) = two_bundle_rig("gecko_pb_literal").await;
+    for id in ["playbooks/.*", "playbooks/a\"b", "playbooks/a1 "] {
+        assert!(
+            matches!(db.playbook(id).await, Err(RuntimeError::NotFound { .. })),
+            "{id:?}"
+        );
+    }
 }
