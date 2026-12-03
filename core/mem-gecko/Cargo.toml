@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# JSON Schema derives on the response types, for the HTTP server's OpenAPI document.
+schema = ["dep:schemars", "gecko-extension-api/schema"]
+
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
 serde.workspace = true
@@ -17,6 +21,7 @@ futures-util = "0.3"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [dev-dependencies]
 # Live schema-acceptance integration tests reuse the engine's TypeDB router to

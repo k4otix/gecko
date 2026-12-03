@@ -9,6 +9,8 @@ repository.workspace = true
 [features]
 default = []
 integration = []  # Gate integration tests requiring live TypeDB
+# JSON Schema derives on the response types, for the HTTP server's OpenAPI document.
+schema = ["dep:schemars"]
 
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
@@ -30,6 +32,7 @@ tracing = { workspace = true }
 futures-util = "0.3.32"
 wasmtime = "51.0.0"
 wasmtime-wasi = "51.0.0"
+schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -19,6 +19,9 @@ pub mod error;
 pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
+pub mod policy;
+#[cfg(feature = "schema")]
+pub mod schema;
 
 pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
 pub use config::{ActorName, ActorNameError, GeckoConfig};
@@ -79,6 +82,11 @@ pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{
     PreparedOkfSync, STIX_DEFAULT_BUNDLE_NAME, SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome,
+};
+pub use ops::watermark::Watermark;
+#[cfg(feature = "schema")]
+pub use schema::{
+    KebabBeliefState, KebabDerivationMethod, KebabEntrenchment, KebabVisibility, kebab,
 };
 
 /// The activated extensions, in registration (schema-application) order.
@@ -303,6 +311,11 @@ impl RuntimeInner {
     }
 }
 
+/// Whether this build has the cyber extension and `cfg` enables it.
+fn cyber_selected(cfg: &GeckoConfig) -> bool {
+    cfg!(feature = "cyber") && cfg.extensions.enabled.iter().any(|e| e == "cyber")
+}
+
 /// A handle onto one GECKO configuration and TypeDB server. Cloning it is cheap.
 /// Construction does no I/O, opens no connection and assembles no extension.
 #[derive(Clone)]
@@ -376,6 +389,12 @@ impl GeckoRuntime {
         &self.inner.cfg
     }
 
+    /// Whether this build has the cyber extension and the config enables it. Reads
+    /// the config only: it assembles no extension and opens no connection.
+    pub fn cyber_enabled(&self) -> bool {
+        cyber_selected(&self.inner.cfg)
+    }
+
     /// The TypeDB server address in use.
     pub fn effective_address(&self) -> &str {
         &self.inner.address
@@ -405,6 +424,19 @@ impl GeckoRuntime {
     /// wait for an index save already under way.
     pub fn evict_index(&self, database: &str) -> bool {
         self.inner.resources.evict_index(database)
+    }
+
+    /// Evicts every index handle this runtime holds, one after another, waiting out
+    /// any save under way, and returns each database's outcome: `Ok(true)` when a
+    /// handle was open. A host calls it at shutdown so no index file is left locked.
+    pub async fn evict_all_indexes(&self) -> Vec<(String, Result<bool, RuntimeError>)> {
+        let resources = &self.inner.resources;
+        let mut outcomes = Vec::new();
+        for name in resources.open_index_names() {
+            let outcome = resources.evict_index_off_thread(&name).await;
+            outcomes.push((name, outcome));
+        }
+        outcomes
     }
 
     /// How many reconciliations `database`'s open index handle has run, or `None`
@@ -446,14 +478,7 @@ impl Database {
     /// Whether this build has the cyber extension and the config enables it. Reads
     /// the config only: it assembles no extension and opens no connection.
     pub fn cyber_enabled(&self) -> bool {
-        cfg!(feature = "cyber")
-            && self
-                .inner
-                .cfg
-                .extensions
-                .enabled
-                .iter()
-                .any(|e| e == "cyber")
+        cyber_selected(&self.inner.cfg)
     }
 
     /// The database name.
@@ -558,10 +583,12 @@ pub(crate) mod tests {
         };
         let rt = runtime_at("127.0.0.1:1", with(&["cyber", "nope"]));
         assert_eq!(rt.database("d").cyber_enabled(), cfg!(feature = "cyber"));
+        assert_eq!(rt.cyber_enabled(), cfg!(feature = "cyber"));
         assert!(rt.inner.extensions.get().is_none(), "nothing assembled");
         assert!(rt.inner.resources.is_untouched(), "nothing connected");
         let rt = runtime_at("127.0.0.1:1", with(&[]));
         assert!(!rt.database("d").cyber_enabled());
+        assert!(!rt.cyber_enabled());
     }
 
     #[test]
@@ -696,6 +723,7 @@ pub(crate) mod tests {
             })
             .await,
         );
+        assert_no_extension_error("watermark", db.watermark().await);
         let session = db.mem_session();
         let manual = || crate::ProvenanceSource::Manual;
         assert_no_extension_error(

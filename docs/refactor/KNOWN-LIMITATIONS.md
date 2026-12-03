@@ -365,15 +365,22 @@ not fetched) fails with its typed error rather than falling back to results not 
 to its text; a temporal `recall` (`as_of`/`known_at`) never opens the index and still
 works. With the index enabled, a present-state `recall` on a database that does not
 exist opens and locks `<db>.hnsw` before its first graph read fails, leaving a lock file
-and a cached handle (released by `GeckoRuntime::evict_index`); a host serving many
-databases by name should check the name first. If the client closes stdin while a `run` is in flight, the server
-waits up to five seconds for its reply and then shuts down without waiting for the run
-to finish: writes the run already committed stay in TypeDB, and the index catches up
-at the next reconcile. `sync` re-checks only the last component of the canonical
-bundle path, confirming it is still a directory and not a symlink, just before the
-parse. An intermediate directory swapped for a symlink is not caught, and the bundle
-directory itself can still be swapped between that re-check and the parse `sync_okf`
-runs on the blocking pool; either can redirect the parse outside the sync roots.
+and a cached handle (released by `GeckoRuntime::evict_index`); `gecko-server` checks a
+database name and its existence before it opens a runtime handle, so an unknown name in a
+route is `404` and opens no index. A `DELETE` of a database that lands between a write's
+existence check and its hold makes that write fail with `500 STORAGE_ERROR` rather than
+`404` (rare with one user). Nothing caps the number of open index handles: each
+database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
+`GeckoRuntime::evict_index`. `gecko-server` answers synchronously and serves no
+long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If the
+client closes stdin while a `run` is in flight, the server waits up to five seconds for
+its reply and then shuts down without waiting for the run to finish: writes the run
+already committed stay in TypeDB, and the index catches up at the next reconcile. `sync`
+re-checks only the last component of the canonical bundle path, confirming it is still a
+directory and not a symlink, just before the parse. An intermediate directory swapped
+for a symlink is not caught, and the bundle directory itself can still be swapped
+between that re-check and the parse `sync_okf` runs on the blocking pool; either can
+redirect the parse outside the sync roots.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a

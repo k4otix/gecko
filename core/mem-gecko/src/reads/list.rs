@@ -58,18 +58,31 @@ impl Default for BeliefQuery {
 
 /// One belief in a list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefRow {
     pub id: String,
     /// The belief's `title`.
     pub text: Option<String>,
     #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabBeliefState")
+    )]
     pub state: BeliefState,
     /// Whether a currently believed interval holds at the scope's time.
     pub holds_now: bool,
     pub confidence: Option<f64>,
     #[serde(default, with = "kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
     pub entrenchment: Option<Entrenchment>,
     #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+    )]
     pub visibility: Visibility,
     pub owners: Vec<String>,
     /// Whether a contradiction over it has another claim visible to the actor.
@@ -81,6 +94,7 @@ pub struct BeliefRow {
 
 /// One page of the list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefPage {
     pub beliefs: Vec<BeliefRow>,
     pub has_more: bool,

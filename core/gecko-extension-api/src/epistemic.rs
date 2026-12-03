@@ -22,6 +22,7 @@ type Result<T> = std::result::Result<T, EpistemicError>;
 /// How a belief was derived. Governs the provable/probabilistic grading of
 /// invariant 7 and mirrors the schema's `derivation-method @values(...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DerivationMethod {
     /// Type-enforced join. **Provable.**
     TypeJoin,
@@ -132,6 +133,7 @@ pub struct BeliefDraft {
 
 /// How a supersede relates the new belief to the old one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum SupersedeMode {
     /// The world changed at the new belief's `valid_from` (default `occurred_at`):

@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# JSON Schema derives on the response types, for the HTTP server's OpenAPI document.
+schema = ["dep:schemars", "gecko-extension-api/schema"]
+
 [dependencies]
 gecko-extension-api = { path = "../../core/gecko-extension-api" }
 chrono.workspace = true
@@ -15,6 +19,7 @@ serde_yaml.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
 tokio.workspace = true
+schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [dev-dependencies]
 async-trait = "0.1"

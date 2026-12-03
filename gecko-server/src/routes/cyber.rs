@@ -1,0 +1,273 @@
+//! The cyber detection routes. Reads take no `view_as` and consult no actor; the
+//! two writes run as the configured actor with a `manual` source in a fresh memory
+//! session, under a shared hold on the database. Every route is `403
+//! FEATURE_DISABLED` unless the config enables the cyber extension.
+
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
+use gecko_runtime::{
+    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
+    DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, PrecisionOpts,
+    PrecisionOutcome, PrecisionWindow, ProvenanceSource, SourceRecommendationOutcome, kebab,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::db::{PlainDb, WriteDb};
+use crate::error::{ApiError, ServerErrorCode};
+use crate::extract::{ApiJson, ApiQuery, ApiResult};
+use crate::locks::{HoldGuard, HoldKind, Holder};
+use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, Schemas};
+use crate::routes::{required_id, run_held};
+use crate::state::AppState;
+
+const TAG: &str = "cyber";
+
+/// Errors a cyber read can answer with.
+const READ_ERRORS: [&str; 7] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFIG_ERROR",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a blindness read can answer with: a cyber read's, plus `NOT_FOUND` while
+/// the database holds no sensor file or no ATT&CK detection strategies.
+const JUDGED_READ_ERRORS: [&str; 8] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFIG_ERROR",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a cyber write can answer with.
+const WRITE_ERRORS: [&str; 11] = [
+    "INVALID_INPUT",
+    "INVALID_JSON",
+    "DATABASE_NOT_FOUND",
+    "FEATURE_DISABLED",
+    "CONFIG_ERROR",
+    "CONFLICT",
+    "NOT_FOUND",
+    "SCHEMA_ERROR",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// The detection whose precision is read, and the window that bounds the verdicts.
+#[derive(Deserialize, JsonSchema)]
+pub struct PrecisionQuery {
+    /// The detection logic's concept id.
+    pub id: String,
+    /// The trailing window, in whole seconds, whose verdicts count.
+    pub window: u64,
+}
+
+/// A claim that a detection logic detects a technique.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimBody {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The ATT&CK id of the technique it detects.
+    pub technique_id: String,
+    /// How the claim was established.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// How sure the writer is, in `[0, 1]`.
+    pub confidence: f64,
+    /// The memory ids the claim is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// A verdict on a detection's alert.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispositionBody {
+    /// The detection logic's concept id.
+    pub logic_id: String,
+    /// The verdict.
+    pub verdict: DetectionVerdict,
+    /// How the verdict was reached.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// The memory ids the verdict is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Adds the cyber routes to `r`.
+pub fn routes(r: ApiRouter) -> ApiRouter {
+    r.get(
+        "/api/v0/db/{db}/cyber/coverage-gaps",
+        Op {
+            id: "cyberCoverageGaps",
+            summary: "The live techniques no detection claim covers, and coverage by tactic",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        coverage_gaps,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/blinded",
+        Op {
+            id: "cyberBlinded",
+            summary: "The detection claims that are blind or unassessed on a declared platform",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        blinded,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/recommend-sources",
+        Op {
+            id: "cyberRecommendSources",
+            summary: "The log sources to add, in order, to unblind the most claims",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        recommend_sources,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/precision",
+        Op {
+            id: "cyberPrecision",
+            summary: "A detection's true-positive precision over a trailing window",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        precision,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/claim",
+        Op {
+            id: "cyberClaim",
+            summary: "Claim that a detection logic detects a technique",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        claim,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/disposition",
+        Op {
+            id: "cyberDisposition",
+            summary: "Record a verdict on a detection's alert",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        disposition,
+    )
+}
+
+/// Admits a request only when the config enables the cyber extension, else `403
+/// FEATURE_DISABLED`. It reads the config alone, so it runs before the database is
+/// checked.
+pub struct CyberEnabled;
+
+impl FromRequestParts<AppState> for CyberEnabled {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        _parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if state.rt.cyber_enabled() {
+            return Ok(CyberEnabled);
+        }
+        Err(ApiError::server(
+            ServerErrorCode::FeatureDisabled,
+            "the cyber extension is not enabled; list it under [extensions] enabled",
+        ))
+    }
+}
+
+impl DescribeInput for CyberEnabled {
+    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
+}
+
+/// A shared cyber-write hold on `db`, or `409 CONFLICT`.
+fn hold(state: &AppState, db: &WriteDb) -> Result<HoldGuard, ApiError> {
+    state
+        .locks
+        .try_shared(db.0.name(), Holder::request(HoldKind::CyberWrite))
+        .map_err(ApiError::from)
+}
+
+async fn coverage_gaps(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<CoverageGapsOutcome> {
+    Ok(ApiJson(db.coverage_gaps().await?))
+}
+
+async fn blinded(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<BlindedOutcome> {
+    Ok(ApiJson(db.blinded().await?))
+}
+
+async fn recommend_sources(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+) -> ApiResult<SourceRecommendationOutcome> {
+    Ok(ApiJson(db.recommend_sources().await?))
+}
+
+async fn precision(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<PrecisionQuery>,
+) -> ApiResult<PrecisionOutcome> {
+    let logic_id = required_id(&q.id)?;
+    let window = PrecisionWindow::new(q.window)
+        .map_err(|e| ApiError::invalid_input("window", e.to_string()))?;
+    let opts = PrecisionOpts {
+        logic_id: logic_id.to_string(),
+        window,
+    };
+    Ok(ApiJson(db.precision(opts).await?))
+}
+
+async fn claim(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<ClaimBody>,
+) -> ApiResult<ClaimOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = ClaimOpts {
+        logic_id: body.logic_id,
+        technique_id: body.technique_id,
+        method: body.method,
+        confidence: body.confidence,
+        evidence: body.evidence,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.claim(opts).await }).await
+}
+
+async fn disposition(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<DispositionBody>,
+) -> ApiResult<DispositionOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = DispositionOpts {
+        logic_id: body.logic_id,
+        verdict: body.verdict,
+        method: body.method,
+        evidence: body.evidence,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.disposition(opts).await }).await
+}

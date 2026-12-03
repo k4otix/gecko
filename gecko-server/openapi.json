@@ -1,0 +1,6072 @@
+{
+  "components": {
+    "schemas": {
+      "AnomalyBody": {
+        "additionalProperties": false,
+        "description": "Claims that cannot all hold.",
+        "properties": {
+          "claims": {
+            "description": "At least two distinct belief ids.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "claims"
+        ],
+        "type": "object"
+      },
+      "ApiErrorBody": {
+        "description": "The wire form of every error response: `{\"error\": {...}}`.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiErrorDetail"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ApiErrorCode": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          {
+            "$ref": "#/components/schemas/ServerErrorCode"
+          }
+        ],
+        "description": "A runtime or server error class; both serialize as their bare string."
+      },
+      "ApiErrorDetail": {
+        "description": "The envelope's inner object.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ApiErrorCode"
+          },
+          "details": {
+            "description": "Structured data the message alone would lose."
+          },
+          "field": {
+            "description": "The input or config field the error is about, when there is one.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "BeliefBody": {
+        "additionalProperties": false,
+        "description": "A belief to derive.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "evidence": {
+            "default": [],
+            "description": "The memory ids it is derived from, each named once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How it was derived; it sets the belief's entrenchment tier.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief.",
+            "type": "string"
+          },
+          "valid_from": {
+            "description": "When it starts to hold, RFC 3339; the time of the request when absent.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_to": {
+            "description": "When it stops holding, RFC 3339.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "text",
+          "method"
+        ],
+        "type": "object"
+      },
+      "BeliefCard": {
+        "description": "One belief and everything linked to it the actor can see.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "contradictions": {
+            "description": "The contradictions over it with at least one other visible claim.",
+            "items": {
+              "$ref": "#/components/schemas/ContradictionView"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "domain_edges": {
+            "items": {
+              "$ref": "#/components/schemas/DomainEdge"
+            },
+            "type": "array"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "intervals": {
+            "description": "Every `belief-validity` row, by `(recorded_from, valid_from)`.",
+            "items": {
+              "$ref": "#/components/schemas/IntervalView"
+            },
+            "type": "array"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rests_on": {
+            "description": "The memory items it rests on.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "retraction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetractionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retrieval_provenance": {
+            "description": "The write-once summary of how retrieval informed it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "superseded_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SupersessionLink"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The belief that replaced it."
+          },
+          "supersedes": {
+            "description": "The beliefs it replaced.",
+            "items": {
+              "$ref": "#/components/schemas/SupersessionLink"
+            },
+            "type": "array"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from",
+          "retrieval_provenance",
+          "intervals",
+          "supersedes",
+          "superseded_by",
+          "rests_on",
+          "contradictions",
+          "retraction",
+          "domain_edges"
+        ],
+        "type": "object"
+      },
+      "BeliefListOutcome": {
+        "description": "One page of the belief list.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "beliefs": {
+            "items": {
+              "$ref": "#/components/schemas/BeliefRow"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor for the next page, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "beliefs",
+          "has_more",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "BeliefRow": {
+        "description": "One belief in a list.",
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from"
+        ],
+        "type": "object"
+      },
+      "BlastDependent": {
+        "description": "A belief the retraction would undermine.",
+        "properties": {
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "entrenchment",
+          "visibility",
+          "owners"
+        ],
+        "type": "object"
+      },
+      "BlastRadiusPreview": {
+        "description": "What retracting a belief would undermine.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "dependents": {
+            "description": "Sorted by id.",
+            "items": {
+              "$ref": "#/components/schemas/BlastDependent"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/components/schemas/BlastTarget"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "target",
+          "dependents"
+        ],
+        "type": "object"
+      },
+      "BlastTarget": {
+        "description": "The belief the preview is for; its state says whether `retract` would refuse.",
+        "properties": {
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "holds_now",
+          "entrenchment"
+        ],
+        "type": "object"
+      },
+      "BlindAnalytic": {
+        "description": "One live analytic on a blind platform that cannot run.",
+        "properties": {
+          "analytic": {
+            "description": "The analytic's ATT&CK id, if it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing": {
+            "items": {
+              "$ref": "#/components/schemas/MissingLogSource"
+            },
+            "type": "array"
+          },
+          "no_log_sources": {
+            "description": "True when the analytic names no live log source.",
+            "type": "boolean"
+          },
+          "platform": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "analytic",
+          "no_log_sources",
+          "missing"
+        ],
+        "type": "object"
+      },
+      "BlindedDetection": {
+        "description": "One claim with a blind or unassessed platform.",
+        "properties": {
+          "blind_platforms": {
+            "items": {
+              "$ref": "#/components/schemas/BlindAnalytic"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "replaced_by": {
+            "type": "string"
+          },
+          "retired_technique": {
+            "type": "string"
+          },
+          "technique": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique_concept_id": {
+            "type": "string"
+          },
+          "unassessed_platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "technique",
+          "technique_concept_id",
+          "blind_platforms",
+          "unassessed_platforms"
+        ],
+        "type": "object"
+      },
+      "BlindedOutcome": {
+        "description": "The claims holding now that are blind or unassessed, in one database.",
+        "properties": {
+          "blinded_detections": {
+            "items": {
+              "$ref": "#/components/schemas/BlindedDetection"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "stale_sensor_components": {
+            "description": "Sensor fallback components that match no live data component.",
+            "items": {
+              "$ref": "#/components/schemas/StaleComponent"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "blinded_detections",
+          "stale_sensor_components"
+        ],
+        "type": "object"
+      },
+      "BundleStatus": {
+        "description": "One synced bundle.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The path the bundle was synced from, when one was recorded.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CheckResult": {
+        "description": "The result of one precondition check.",
+        "properties": {
+          "detail": {
+            "description": "Human-readable detail of what was found.",
+            "type": "string"
+          },
+          "fix": {
+            "description": "Optional one-line remediation, printed for non-Ok results.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Stable check identifier (matches [`DoctorCheck::as_str`]).",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status",
+            "description": "Ok / Warn / Fail."
+          }
+        },
+        "required": [
+          "name",
+          "status",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "ClaimBody": {
+        "additionalProperties": false,
+        "description": "A claim that a detection logic detects a technique.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": "number"
+          },
+          "evidence": {
+            "default": [],
+            "description": "The memory ids the claim is derived from, each named once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "logic_id": {
+            "description": "The detection logic's concept id.",
+            "type": "string"
+          },
+          "method": {
+            "description": "How the claim was established.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "technique_id": {
+            "description": "The ATT&CK id of the technique it detects.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "logic_id",
+          "technique_id",
+          "method",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "ClaimOutcome": {
+        "description": "A committed claim, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "technique_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "logic_id",
+          "technique_id"
+        ],
+        "type": "object"
+      },
+      "ClaimRef": {
+        "description": "A claim, named by its logic and technique.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "technique": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique_concept_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "technique",
+          "technique_concept_id"
+        ],
+        "type": "object"
+      },
+      "ConceptValue": {
+        "description": "A concept bound in a query row, encoded structurally.",
+        "oneOf": [
+          {
+            "properties": {
+              "iid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "entity",
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "type",
+              "iid"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "iid": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "relation",
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "type",
+              "iid"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "attribute",
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "value": true
+            },
+            "required": [
+              "kind",
+              "type",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "value",
+                "type": "string"
+              },
+              "value": true
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "category": {
+                "$ref": "#/components/schemas/TypeCategory"
+              },
+              "kind": {
+                "const": "type",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "category",
+              "label"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ContestOutcome": {
+        "description": "What a `contest` wrote.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "anomaly": {
+            "description": "The anomaly opened over the claims.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "anomaly"
+        ],
+        "type": "object"
+      },
+      "ContradictionView": {
+        "description": "A contradiction over the belief, by its visible other claims.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "peers",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CoverageGapsOutcome": {
+        "description": "The live techniques no claim holding now detects, in one database.",
+        "properties": {
+          "by_tactic": {
+            "items": {
+              "$ref": "#/components/schemas/TacticCoverage"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "undetected_techniques": {
+            "items": {
+              "$ref": "#/components/schemas/UndetectedTechnique"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "undetected_techniques",
+          "by_tactic"
+        ],
+        "type": "object"
+      },
+      "DatabasesOutcome": {
+        "description": "The databases on the server.",
+        "properties": {
+          "databases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "databases"
+        ],
+        "type": "object"
+      },
+      "DerivationEdge": {
+        "description": "One derivation: `derived` drew on `sources` (those the actor can see).",
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "derived": {
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "derived",
+          "sources",
+          "method",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "DeriveOutcome": {
+        "description": "What a `derive` wrote.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The new belief.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id"
+        ],
+        "type": "object"
+      },
+      "DetectionVerdict": {
+        "description": "An analyst's verdict on a detection, matching the schema's\n`detection-verdict @values(...)`.",
+        "enum": [
+          "true-positive",
+          "false-positive",
+          "benign-true"
+        ],
+        "type": "string"
+      },
+      "DispositionBody": {
+        "additionalProperties": false,
+        "description": "A verdict on a detection's alert.",
+        "properties": {
+          "evidence": {
+            "default": [],
+            "description": "The memory ids the verdict is derived from, each named once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "logic_id": {
+            "description": "The detection logic's concept id.",
+            "type": "string"
+          },
+          "method": {
+            "description": "How the verdict was reached.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DetectionVerdict",
+            "description": "The verdict."
+          }
+        },
+        "required": [
+          "logic_id",
+          "verdict",
+          "method"
+        ],
+        "type": "object"
+      },
+      "DispositionOutcome": {
+        "description": "A committed verdict, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DetectionVerdict"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "logic_id",
+          "verdict"
+        ],
+        "type": "object"
+      },
+      "DoctorReport": {
+        "description": "The outcome of a doctor run.",
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/CheckResult"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "description": "False iff any check is [`Status::Fail`].",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "DomainEdge": {
+        "description": "One relation instance the belief plays a role in.",
+        "properties": {
+          "attrs": {
+            "additionalProperties": true,
+            "description": "Every attribute the relation owns.",
+            "type": "object"
+          },
+          "belief_role": {
+            "description": "The role the belief plays.",
+            "type": "string"
+          },
+          "players": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/DomainEdgePlayer"
+              },
+              "type": "array"
+            },
+            "description": "The other players, by role.",
+            "type": "object"
+          },
+          "relation": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "relation",
+          "belief_role",
+          "attrs",
+          "players"
+        ],
+        "type": "object"
+      },
+      "DomainEdgePlayer": {
+        "description": "One other player of a domain edge, by its identifying fields only.",
+        "properties": {
+          "fields": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type_label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type_label",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "DropOutcome": {
+        "description": "The result of dropping a database.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "index_removed": {
+            "description": "Whether the database's index file was found and removed.",
+            "type": "boolean"
+          },
+          "warnings": {
+            "description": "Index cleanup that failed. The index is rebuildable, so the drop stands.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "index_removed",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "EpisodeBody": {
+        "additionalProperties": false,
+        "description": "An episode to remember.",
+        "properties": {
+          "event_time": {
+            "description": "When it happened, RFC 3339; the time of the request when absent.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "What happened.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "ErrorCode": {
+        "description": "Stable machine-readable error classes.",
+        "enum": [
+          "INVALID_INPUT",
+          "CONFIG_ERROR",
+          "NOT_FOUND",
+          "DATABASE_NOT_FOUND",
+          "RESERVED_DATABASE",
+          "CONCEPT_RETIRED",
+          "NOT_EXECUTABLE",
+          "CONCEPT_ID_COLLISION",
+          "BELIEF_TIER_WRITE",
+          "ENTRENCHMENT_VIOLATION",
+          "TYPE_CHANGE_REFERENCED",
+          "TYPE_CHANGE_SHARED",
+          "INVALID_TIMEOUT",
+          "SCHEMA_ERROR",
+          "TYPEDB_UNREACHABLE",
+          "TYPEDB_AUTH_FAILED",
+          "TYPEDB_CONNECTION_CONFIG",
+          "ORCHESTRATOR_ERROR",
+          "QUERY_ERROR",
+          "STORAGE_ERROR",
+          "IO_ERROR",
+          "INTERNAL"
+        ],
+        "type": "string"
+      },
+      "Health": {
+        "description": "What the server is and how it is configured, read without reaching TypeDB.",
+        "properties": {
+          "actor": {
+            "description": "The `[identity] actor` writes are stamped with.",
+            "type": "string"
+          },
+          "allow_query": {
+            "description": "Whether the admin TypeQL route is served.",
+            "type": "boolean"
+          },
+          "cyber_compiled": {
+            "description": "Whether this build includes the cyber extension.",
+            "type": "boolean"
+          },
+          "embedder": {
+            "description": "The configured embedder: `stub` or `candle`.",
+            "type": "string"
+          },
+          "extensions": {
+            "description": "The extensions `[extensions] enabled` activates; the `mem` substrate is\nalways on and not listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "semantic_index_enabled": {
+            "description": "Whether the semantic index is enabled.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "The server's version.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "extensions",
+          "cyber_compiled",
+          "semantic_index_enabled",
+          "embedder",
+          "actor",
+          "allow_query"
+        ],
+        "type": "object"
+      },
+      "IntervalView": {
+        "description": "One interval of a belief's bitemporal history.",
+        "properties": {
+          "recorded_from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "recorded_to": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "valid_to": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "valid_from",
+          "valid_to",
+          "recorded_from",
+          "recorded_to"
+        ],
+        "type": "object"
+      },
+      "LogSourceToAdd": {
+        "description": "A log source to collect.",
+        "properties": {
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "type": "string"
+          },
+          "log_source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "log_source",
+          "key",
+          "channels"
+        ],
+        "type": "object"
+      },
+      "MissingLogSource": {
+        "description": "An uncovered log source of a blind analytic and the data components it serves.",
+        "properties": {
+          "data_components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "log_source": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "log_source",
+          "data_components"
+        ],
+        "type": "object"
+      },
+      "NodeKind": {
+        "description": "What a provenance node is.",
+        "enum": [
+          "belief",
+          "episode",
+          "anomaly"
+        ],
+        "type": "string"
+      },
+      "Origin": {
+        "description": "An origin of a memory item.",
+        "oneOf": [
+          {
+            "properties": {
+              "run_id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "doc-run",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "concept_id": {
+                "type": "string"
+              },
+              "type": {
+                "const": "concept",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "concept_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "target_url": {
+                "type": "string"
+              },
+              "type": {
+                "const": "external-resource",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "target_url"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "OriginLink": {
+        "description": "Where a node came from.",
+        "properties": {
+          "kind": {
+            "description": "The `origin-kind` tag, an open set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory": {
+            "type": "string"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/Origin"
+          }
+        },
+        "required": [
+          "memory",
+          "origin",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PlaybookDetail": {
+        "description": "One playbook with its markdown body: the prose and the code that say what\n`gecko.args` it reads.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_error": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "concept_id",
+          "bundles",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "PlaybookListOutcome": {
+        "description": "One page of the playbook list, in `concept_id` order.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor for the next page, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "playbooks": {
+            "items": {
+              "$ref": "#/components/schemas/PlaybookSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "playbooks",
+          "has_more",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "PlaybookSummary": {
+        "description": "One playbook: a concept `run` accepts, and what an agent needs to choose it.",
+        "properties": {
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_error": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "bundles",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "PrecisionOutcome": {
+        "description": "A detection's precision, in one database.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "false_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "precision": {
+            "description": "`None` when the window holds no true or false positive.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "true_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "logic_id",
+          "window_seconds",
+          "true_positives",
+          "false_positives",
+          "precision"
+        ],
+        "type": "object"
+      },
+      "ProvNode": {
+        "description": "One memory item in the DAG.",
+        "properties": {
+          "holds_now": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NodeKind"
+          },
+          "state": {
+            "default": null,
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "text",
+          "state",
+          "holds_now"
+        ],
+        "type": "object"
+      },
+      "ProvenanceOutcome": {
+        "description": "Why a belief is believed.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "derivations": {
+            "items": {
+              "$ref": "#/components/schemas/DerivationEdge"
+            },
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/ProvNode"
+            },
+            "type": "array"
+          },
+          "origins": {
+            "items": {
+              "$ref": "#/components/schemas/OriginLink"
+            },
+            "type": "array"
+          },
+          "retrievals": {
+            "description": "The recalls that informed a belief in the DAG; episodic context, not evidence.",
+            "items": {
+              "$ref": "#/components/schemas/RetrievalView"
+            },
+            "type": "array"
+          },
+          "root": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "Whether the bounds left out a node the actor could see.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "root",
+          "nodes",
+          "derivations",
+          "origins",
+          "retrievals",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "QueryBody": {
+        "additionalProperties": false,
+        "description": "A read-only TypeQL query.",
+        "properties": {
+          "limit": {
+            "description": "The most rows or documents to return; at most 1,000, which is also the\ndefault. Zero returns none and reports `truncated` if any matched.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tql": {
+            "description": "The TypeQL to run in a read transaction.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tql"
+        ],
+        "type": "object"
+      },
+      "QueryOutcome": {
+        "description": "The result of a bounded [`Database::query`].",
+        "oneOf": [
+          {
+            "description": "The documents a `fetch` query returned.",
+            "properties": {
+              "documents": {
+                "items": true,
+                "type": "array"
+              },
+              "kind": {
+                "const": "documents",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "documents"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The rows a `match` query returned; a column a row leaves unbound is omitted.",
+            "properties": {
+              "kind": {
+                "const": "rows",
+                "type": "string"
+              },
+              "rows": {
+                "items": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/ConceptValue"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "rows"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The query returned no rows or documents, only success.",
+            "properties": {
+              "kind": {
+                "const": "ok",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "Whether the answer held more items than the limit let through.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "RecallBody": {
+        "additionalProperties": false,
+        "description": "What to recall. With neither `as_of` nor `known_at` it is a present-state\nrecall, which needs `text`, records its retrieval and refuses `view_as`; with\neither it is a temporal recall, which reads the beliefs held at that time and\nignores `text`.",
+        "properties": {
+          "as_of": {
+            "description": "World time, RFC 3339: recall what held then.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "known_at": {
+            "description": "Recorded time, RFC 3339: recall what the system believed then.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_chunks": {
+            "description": "The most chunks to return, at most 100; 8 when absent.",
+            "format": "uint",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "What to recall; required for a present-state recall.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RecallChunk": {
+        "description": "One recalled memory.",
+        "properties": {
+          "id": {
+            "description": "The memory item's id.",
+            "type": "string"
+          },
+          "score": {
+            "description": "The index similarity of a present-state recall; 0 otherwise.",
+            "format": "float",
+            "type": "number"
+          },
+          "text": {
+            "description": "Its text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "score"
+        ],
+        "type": "object"
+      },
+      "RecallOutcome": {
+        "description": "What a recall returned.",
+        "properties": {
+          "actor": {
+            "description": "The actor the recall ran as.",
+            "type": "string"
+          },
+          "chunks": {
+            "description": "The recalled memories, best first.",
+            "items": {
+              "$ref": "#/components/schemas/RecallChunk"
+            },
+            "type": "array"
+          },
+          "database": {
+            "description": "The database recalled from.",
+            "type": "string"
+          },
+          "ranking": {
+            "$ref": "#/components/schemas/RecallRanking",
+            "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
+          },
+          "run_id": {
+            "description": "The run id the recall was stamped with. A `doc-run` with this id exists only\nwhen the recall recorded its retrieval: an index-seeded recall with\nrecording on and at least one hit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "ranking",
+          "chunks"
+        ],
+        "type": "object"
+      },
+      "RecallRanking": {
+        "description": "How a recall's chunks were chosen and ordered.",
+        "oneOf": [
+          {
+            "const": "similarity",
+            "description": "By similarity to the recall's text, through the semantic index.",
+            "type": "string"
+          },
+          {
+            "const": "salience",
+            "description": "By recency and salience, without reading the text: the semantic index is\ndisabled.",
+            "type": "string"
+          },
+          {
+            "const": "time",
+            "description": "The beliefs held at the recall's time, newest interval first; the text is\nnot read.",
+            "type": "string"
+          }
+        ]
+      },
+      "RememberOutcome": {
+        "description": "What a `remember` wrote.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The new episode.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RestsOnBody": {
+        "additionalProperties": false,
+        "description": "The assumptions a belief rests on.",
+        "properties": {
+          "assumptions": {
+            "description": "What it rests on: at least one distinct id, none of them `resting`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resting": {
+            "description": "The belief that rests.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resting",
+          "assumptions"
+        ],
+        "type": "object"
+      },
+      "RestsOnOutcome": {
+        "description": "What a `rests_on` wrote.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "assumptions": {
+            "description": "What it rests on.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "resting": {
+            "description": "The belief that rests.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "resting",
+          "assumptions"
+        ],
+        "type": "object"
+      },
+      "RetractBody": {
+        "additionalProperties": false,
+        "description": "The retraction of the belief named by `?id=`.",
+        "properties": {
+          "max_entrenchment": {
+            "default": null,
+            "description": "The most entrenched tier to retract; a belief above it is refused with\nnothing written. No cap when absent.",
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it is withdrawn.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RetractOutcome": {
+        "description": "What a `retract` did. The retraction committed whenever this is returned.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "blast_radius": {
+            "description": "The visible current beliefs resting on it, or `null` when they could not be\nread after the retraction committed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "blast_radius_error": {
+            "description": "Why the blast radius could not be read.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The belief retracted.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id",
+          "blast_radius"
+        ],
+        "type": "object"
+      },
+      "RetractionView": {
+        "description": "Who withdrew the belief, when, why and in which run.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retractor": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "reason",
+          "retractor",
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "RetrievalView": {
+        "description": "A recall that informed a belief, trimmed to what the actor can see.",
+        "properties": {
+          "candidate_count": {
+            "description": "Shown only to the recall's owner, so nobody can count hidden items.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surfaced": {
+            "items": {
+              "$ref": "#/components/schemas/SurfacedView"
+            },
+            "type": "array"
+          },
+          "synthesized": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "synthesized",
+          "method",
+          "candidate_count",
+          "surfaced"
+        ],
+        "type": "object"
+      },
+      "SchemaInitOutcome": {
+        "description": "The result of `schema-init`.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "extensions": {
+            "description": "The extensions whose schemas were applied, in application order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "extensions"
+        ],
+        "type": "object"
+      },
+      "ServerErrorCode": {
+        "description": "Error classes only the HTTP layer produces.",
+        "enum": [
+          "UNAUTHORIZED",
+          "FORBIDDEN_HOST",
+          "FORBIDDEN_ORIGIN",
+          "FEATURE_DISABLED",
+          "INVALID_JSON",
+          "PAYLOAD_TOO_LARGE",
+          "CONFLICT",
+          "TOO_MANY_JOBS",
+          "METHOD_NOT_ALLOWED",
+          "ROUTE_NOT_FOUND"
+        ],
+        "type": "string"
+      },
+      "SourceRecommendationOutcome": {
+        "description": "The log sources to add to unblind claims, in one database.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/SourceStep"
+            },
+            "type": "array"
+          },
+          "unfixable": {
+            "items": {
+              "$ref": "#/components/schemas/UnfixableClaim"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "steps",
+          "unfixable"
+        ],
+        "type": "object"
+      },
+      "SourceStep": {
+        "description": "One step: log sources to add on a platform and the claims they unblind there.",
+        "properties": {
+          "add": {
+            "items": {
+              "$ref": "#/components/schemas/LogSourceToAdd"
+            },
+            "type": "array"
+          },
+          "cumulative_unblinded": {
+            "description": "The (claim, platform) pairs unblinded by this step and every step before it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "unblinds": {
+            "items": {
+              "$ref": "#/components/schemas/ClaimRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platform",
+          "add",
+          "unblinds",
+          "cumulative_unblinded"
+        ],
+        "type": "object"
+      },
+      "StaleComponent": {
+        "description": "A sensor's fallback component that matches no live data component.",
+        "properties": {
+          "component": {
+            "type": "string"
+          },
+          "sensor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sensor",
+          "component"
+        ],
+        "type": "object"
+      },
+      "Status": {
+        "description": "Outcome of a single precondition check.",
+        "oneOf": [
+          {
+            "const": "ok",
+            "description": "Precondition satisfied.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Not satisfied, but non-fatal (dev-fine / rebuildable / self-healing).",
+            "type": "string"
+          },
+          {
+            "const": "fail",
+            "description": "A hard precondition failure — makes the exit code non-zero.",
+            "type": "string"
+          }
+        ]
+      },
+      "StatusOutcome": {
+        "description": "The result of `status`.",
+        "properties": {
+          "bundles": {
+            "items": {
+              "$ref": "#/components/schemas/BundleStatus"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "bundles"
+        ],
+        "type": "object"
+      },
+      "SubTechniqueCount": {
+        "description": "A technique's claimed live sub-techniques, of its live sub-techniques.",
+        "properties": {
+          "claimed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "claimed",
+          "total"
+        ],
+        "type": "object"
+      },
+      "SupersedeBody": {
+        "additionalProperties": false,
+        "description": "A belief replacing the one named by `?id=`.",
+        "properties": {
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "description": "The new belief's tier, never below the old one's; the old one's when absent.",
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SupersedeMode",
+            "description": "`world-change`: the old belief held until the new one starts; `correction`:\nthe old belief never held."
+          },
+          "reason": {
+            "description": "Why the old belief is replaced.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The new belief.",
+            "type": "string"
+          },
+          "valid_from": {
+            "description": "When the new belief starts to hold, RFC 3339.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_to": {
+            "description": "When it stops holding, RFC 3339.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "text",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "SupersedeMode": {
+        "description": "How a supersede relates the new belief to the old one.",
+        "oneOf": [
+          {
+            "const": "world-change",
+            "description": "The world changed at the new belief's `valid_from` (default `occurred_at`):\nthe old belief keeps holding up to that instant.",
+            "type": "string"
+          },
+          {
+            "const": "correction",
+            "description": "The old belief was wrong for its whole window; the new belief replaces it.",
+            "type": "string"
+          }
+        ]
+      },
+      "SupersedeOutcome": {
+        "description": "What a `supersede` wrote.",
+        "properties": {
+          "actor": {
+            "description": "The actor the write ran as.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The new belief.",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SupersedeMode",
+            "description": "The mode applied: `world-change` or `correction`."
+          },
+          "run_id": {
+            "description": "The run the write is stamped with.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "id",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "SupersessionLink": {
+        "description": "The other side of a supersession.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "reason",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "SurfacedView": {
+        "description": "One visible item a recall surfaced.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "similarity": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "was_used": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "similarity",
+          "was_used"
+        ],
+        "type": "object"
+      },
+      "TacticCoverage": {
+        "description": "One live tactic's live techniques and its gaps.",
+        "properties": {
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "live": {
+            "description": "How many live techniques it has.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "shortname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "techniques": {
+            "description": "Those gaps, by ATT&CK id (concept id for a technique without one).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "undetected": {
+            "description": "How many of them no claim detects.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attack_id",
+          "concept_id",
+          "shortname",
+          "name",
+          "live",
+          "undetected",
+          "techniques"
+        ],
+        "type": "object"
+      },
+      "TypeCategory": {
+        "description": "The category of a type concept.",
+        "enum": [
+          "entity",
+          "relation",
+          "attribute",
+          "role"
+        ],
+        "type": "string"
+      },
+      "UndetectedTechnique": {
+        "description": "A live technique with no claim holding now.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "sub_techniques": {
+            "$ref": "#/components/schemas/SubTechniqueCount",
+            "description": "How many of its live sub-techniques are claimed; absent when it has none."
+          },
+          "tactics": {
+            "description": "The ATT&CK ids of its live tactics.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "tactics"
+        ],
+        "type": "object"
+      },
+      "UnfixableClaim": {
+        "description": "A claim's platform no log source can unblind, and why.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/UnfixableReason"
+          },
+          "technique": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique_concept_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "technique",
+          "technique_concept_id",
+          "platform",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "UnfixableReason": {
+        "description": "Why no log source can unblind a claim on a platform.",
+        "oneOf": [
+          {
+            "const": "no-requirements",
+            "description": "Every live analytic there names no live log source.",
+            "type": "string"
+          },
+          {
+            "const": "no-analytic",
+            "description": "ATT&CK gives no live analytic there.",
+            "type": "string"
+          }
+        ]
+      },
+      "Watermark": {
+        "description": "A change token over the knowledge in a database.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Lowercase hex SHA-256 of the knowledge counts and latest stamps; two reads\nwith equal tokens saw the same knowledge.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "token"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "gecko-server",
+    "version": "v0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v0/databases": {
+      "get": {
+        "operationId": "listDatabases",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabasesOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "List the databases on the TypeDB server",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/databases/{db}": {
+      "delete": {
+        "operationId": "dropDatabase",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN, RESERVED_DATABASE"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Delete the database and its index file; deleting an absent one is a no-op",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/databases/{db}/schema-init": {
+      "post": {
+        "operationId": "schemaInit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaInitOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Create the database if absent and apply the core and extension schemas",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/blinded": {
+      "get": {
+        "operationId": "cyberBlinded",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlindedOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The detection claims that are blind or unassessed on a declared platform",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/claim": {
+      "post": {
+        "operationId": "cyberClaim",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Claim that a detection logic detects a technique",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/coverage-gaps": {
+      "get": {
+        "operationId": "cyberCoverageGaps",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoverageGapsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The live techniques no detection claim covers, and coverage by tactic",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/disposition": {
+      "post": {
+        "operationId": "cyberDisposition",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispositionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispositionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Record a verdict on a detection's alert",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/precision": {
+      "get": {
+        "operationId": "cyberPrecision",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The detection logic's concept id.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The trailing window, in whole seconds, whose verdicts count.",
+            "in": "query",
+            "name": "window",
+            "required": true,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrecisionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "A detection's true-positive precision over a trailing window",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/recommend-sources": {
+      "get": {
+        "operationId": "cyberRecommendSources",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRecommendationOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The log sources to add, in order, to unblind the most claims",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/anomalies": {
+      "post": {
+        "operationId": "contestBeliefs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnomalyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ContestOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Open an anomaly over beliefs that cannot all hold",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/belief": {
+      "get": {
+        "operationId": "getBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeliefCard"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One belief's card: its row, validity intervals, supersessions and support",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/beliefs": {
+      "get": {
+        "operationId": "listBeliefs",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "World time, RFC 3339: beliefs that held then.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`true`: a contradiction over the belief has another claim the actor can see.",
+            "in": "query",
+            "name": "contested",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The belief's entrenchment tier.",
+            "in": "query",
+            "name": "entrenchment",
+            "required": false,
+            "schema": {
+              "enum": [
+                "axiom",
+                "user-stated",
+                "tool-derived",
+                "inferred",
+                "llm"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Recorded time, RFC 3339: beliefs as the system knew them then.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size, at most 100; the runtime's default when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Beliefs this actor owns; visibility still applies.",
+            "in": "query",
+            "name": "owner",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The belief's lineage state.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "asserted",
+                "retracted",
+                "superseded",
+                "contested"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The belief's visibility; `private` also matches a belief with none recorded.",
+            "in": "query",
+            "name": "visibility",
+            "required": false,
+            "schema": {
+              "enum": [
+                "private",
+                "team",
+                "shared"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeliefListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the beliefs the actor can see, newest first",
+        "tags": [
+          "memory"
+        ]
+      },
+      "post": {
+        "operationId": "deriveBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeliefBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeriveOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Derive a belief from evidence",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/blast-radius": {
+      "get": {
+        "operationId": "beliefBlastRadius",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlastRadiusPreview"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "What retracting a belief would undermine, without retracting it",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/episodes": {
+      "post": {
+        "operationId": "rememberEpisode",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EpisodeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RememberOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Record an episode",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/provenance": {
+      "get": {
+        "operationId": "beliefProvenance",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The belief's id.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Derivation hops, at most 32; 0 is the belief alone. The runtime's default\nwhen absent.",
+            "in": "query",
+            "name": "max_depth",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Nodes, counting the belief, at most 500. The runtime's default when absent.",
+            "in": "query",
+            "name": "max_nodes",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvenanceOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Why a belief is believed: its derivations, origins and retrievals",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/recall": {
+      "post": {
+        "operationId": "recall",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecallBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecallOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Recall memories by text, or as of a past time; stage the embedding model with the model fetch route first, since a cold model load can take seconds",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/rests-on": {
+      "post": {
+        "operationId": "restsOn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestsOnBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestsOnOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Record the assumptions a belief rests on",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/retract": {
+      "post": {
+        "operationId": "retractBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetractBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetractOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Withdraw a belief and list the current beliefs resting on it",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/supersede": {
+      "post": {
+        "operationId": "supersedeBelief",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupersedeOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Replace a belief with a new one",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/playbook": {
+      "get": {
+        "operationId": "getPlaybook",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybookDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONCEPT_RETIRED"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "NOT_EXECUTABLE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One playbook with its markdown body",
+        "tags": [
+          "playbooks"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/playbooks": {
+      "get": {
+        "operationId": "listPlaybooks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the playbooks this bundle contains.",
+            "in": "query",
+            "name": "bundle",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size; the runtime's default when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaybookListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the playbooks `run` accepts, in concept id order",
+        "tags": [
+          "playbooks"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/query": {
+      "post": {
+        "operationId": "query",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueryBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON, QUERY_ERROR"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Run a read-only TypeQL query; served only when `allow_query` is on",
+        "tags": [
+          "query"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/status": {
+      "get": {
+        "operationId": "status",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, QUERY_ERROR"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The bundles synced into the database",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/watermark": {
+      "get": {
+        "operationId": "watermark",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Watermark"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "An opaque token that changes exactly when the database's knowledge changes",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/doctor": {
+      "get": {
+        "operationId": "doctor",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoctorReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Run the environment checks",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/v0/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The server's version and configuration; needs no TypeDB",
+        "tags": [
+          "system"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "http://127.0.0.1:7429"
+    }
+  ]
+}

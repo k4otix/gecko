@@ -14,6 +14,7 @@ use crate::writer::required_str;
 
 /// One relation instance the belief plays a role in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DomainEdge {
     pub relation: String,
     /// The role the belief plays.
@@ -26,6 +27,7 @@ pub struct DomainEdge {
 
 /// One other player of a domain edge, by its identifying fields only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DomainEdgePlayer {
     pub type_label: String,
     pub fields: BTreeMap<String, serde_json::Value>,

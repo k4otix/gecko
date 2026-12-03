@@ -165,7 +165,7 @@ pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
 }
 
 /// Resolves the cache root by the [`cache_dir`] precedence without creating it.
-fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
+pub fn cache_root(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     cache_root_in(cfg, &PathEnv::from_process())
 }
 

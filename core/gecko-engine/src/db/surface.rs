@@ -35,6 +35,7 @@ pub struct BeliefTierSurface {
 
 /// One count a fingerprint records for a surface label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BeliefTierMeasure {
     /// Instances of the label, subtypes included.
@@ -57,6 +58,7 @@ impl fmt::Display for BeliefTierMeasure {
 
 /// A count that differs between two fingerprints of one surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefTierChange {
     pub label: String,
     pub measure: BeliefTierMeasure,

@@ -1,0 +1,309 @@
+//! The belief read routes and recall. Each reads as `view_as` when given, except a
+//! present-state recall, which records its retrieval and so runs only as the
+//! configured actor.
+
+use std::num::NonZeroUsize;
+
+use axum::extract::State;
+use chrono::{DateTime, Utc};
+use gecko_runtime::{
+    ActorName, BeliefCard, BeliefListOpts, BeliefListOutcome, BeliefState, BlastRadiusPreview,
+    Entrenchment, KebabBeliefState, KebabEntrenchment, KebabVisibility, ProvenanceOpts,
+    ProvenanceOutcome, ProvenanceSource, RecallOpts, RecallOutcome, Visibility, kebab,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use crate::db::ReadDb;
+use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiQuery, ApiResult};
+use crate::locks::{HoldKind, Holder};
+use crate::openapi::{ApiRouter, Op};
+use crate::routes::{IdQuery, required_id, run_held};
+use crate::state::AppState;
+
+const TAG: &str = "memory";
+
+/// Errors every belief read can answer with.
+const READ_ERRORS: [&str; 5] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a belief read addressing one id can answer with.
+const ID_READ_ERRORS: [&str; 6] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// What a belief list page asks for. Every filter is optional and they combine
+/// with AND.
+#[derive(Deserialize, JsonSchema)]
+pub struct BeliefListQuery {
+    /// The belief's lineage state.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabBeliefState>")]
+    pub state: Option<BeliefState>,
+    /// `true`: a contradiction over the belief has another claim the actor can see.
+    pub contested: Option<bool>,
+    /// The belief's entrenchment tier.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabEntrenchment>")]
+    pub entrenchment: Option<Entrenchment>,
+    /// Beliefs this actor owns; visibility still applies.
+    pub owner: Option<String>,
+    /// The belief's visibility; `private` also matches a belief with none recorded.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
+    /// World time, RFC 3339: beliefs that held then.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Recorded time, RFC 3339: beliefs as the system knew them then.
+    pub known_at: Option<DateTime<Utc>>,
+    /// The page size, at most 100; the runtime's default when absent.
+    pub limit: Option<NonZeroUsize>,
+    /// The `next_cursor` of the previous page.
+    pub cursor: Option<String>,
+}
+
+/// Whose provenance to walk, and how far.
+#[derive(Deserialize, JsonSchema)]
+pub struct ProvenanceQuery {
+    /// The belief's id.
+    pub id: String,
+    /// Derivation hops, at most 32; 0 is the belief alone. The runtime's default
+    /// when absent.
+    pub max_depth: Option<usize>,
+    /// Nodes, counting the belief, at most 500. The runtime's default when absent.
+    pub max_nodes: Option<NonZeroUsize>,
+}
+
+/// What to recall. With neither `as_of` nor `known_at` it is a present-state
+/// recall, which needs `text`, records its retrieval and refuses `view_as`; with
+/// either it is a temporal recall, which reads the beliefs held at that time and
+/// ignores `text`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecallBody {
+    /// What to recall; required for a present-state recall.
+    pub text: Option<String>,
+    /// World time, RFC 3339: recall what held then.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Recorded time, RFC 3339: recall what the system believed then.
+    pub known_at: Option<DateTime<Utc>>,
+    /// The most chunks to return, at most 100; 8 when absent.
+    pub max_chunks: Option<NonZeroUsize>,
+}
+
+/// Adds the belief read and recall routes to `r`.
+pub fn routes(r: ApiRouter) -> ApiRouter {
+    r.get(
+        "/api/v0/db/{db}/memory/beliefs",
+        Op {
+            id: "listBeliefs",
+            summary: "One page of the beliefs the actor can see, newest first",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        belief_list,
+    )
+    .get(
+        "/api/v0/db/{db}/memory/belief",
+        Op {
+            id: "getBelief",
+            summary: "One belief's card: its row, validity intervals, supersessions and support",
+            tag: TAG,
+            errors: &ID_READ_ERRORS,
+        },
+        belief_card,
+    )
+    .get(
+        "/api/v0/db/{db}/memory/provenance",
+        Op {
+            id: "beliefProvenance",
+            summary: "Why a belief is believed: its derivations, origins and retrievals",
+            tag: TAG,
+            errors: &ID_READ_ERRORS,
+        },
+        provenance,
+    )
+    .get(
+        "/api/v0/db/{db}/memory/blast-radius",
+        Op {
+            id: "beliefBlastRadius",
+            summary: "What retracting a belief would undermine, without retracting it",
+            tag: TAG,
+            errors: &ID_READ_ERRORS,
+        },
+        blast_radius,
+    )
+    .post(
+        "/api/v0/db/{db}/memory/recall",
+        Op {
+            id: "recall",
+            summary: "Recall memories by text, or as of a past time; stage the embedding \
+                      model with the model fetch route first, since a cold model load \
+                      can take seconds",
+            tag: TAG,
+            errors: &[
+                "INVALID_INPUT",
+                "INVALID_JSON",
+                "DATABASE_NOT_FOUND",
+                "CONFLICT",
+                "CONFIG_ERROR",
+                "STORAGE_ERROR",
+                "TYPEDB_AUTH_FAILED",
+                "TYPEDB_CONNECTION_CONFIG",
+            ],
+        },
+        recall,
+    )
+}
+
+async fn belief_list(
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<BeliefListQuery>,
+) -> ApiResult<BeliefListOutcome> {
+    let owner = q
+        .owner
+        .map(ActorName::try_from)
+        .transpose()
+        .map_err(|e| ApiError::invalid_input("owner", e.to_string()))?;
+    let opts = BeliefListOpts {
+        state: q.state,
+        contested: q.contested,
+        entrenchment: q.entrenchment,
+        owner,
+        visibility: q.visibility,
+        as_of: q.as_of,
+        known_at: q.known_at,
+        limit: q.limit,
+        cursor: q.cursor,
+    };
+    Ok(ApiJson(db.belief_list(opts).await?))
+}
+
+async fn belief_card(
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<IdQuery>,
+) -> ApiResult<BeliefCard> {
+    Ok(ApiJson(db.belief_card(required_id(&q.id)?).await?))
+}
+
+async fn provenance(
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<ProvenanceQuery>,
+) -> ApiResult<ProvenanceOutcome> {
+    let id = required_id(&q.id)?.to_string();
+    let opts = ProvenanceOpts {
+        id,
+        max_depth: q.max_depth,
+        max_nodes: q.max_nodes,
+    };
+    Ok(ApiJson(db.provenance(opts).await?))
+}
+
+async fn blast_radius(
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<IdQuery>,
+) -> ApiResult<BlastRadiusPreview> {
+    Ok(ApiJson(db.blast_radius_preview(required_id(&q.id)?).await?))
+}
+
+async fn recall(
+    State(state): State<AppState>,
+    ReadDb { db, view_as }: ReadDb,
+    ApiJson(body): ApiJson<RecallBody>,
+) -> ApiResult<RecallOutcome> {
+    let temporal = body.as_of.is_some() || body.known_at.is_some();
+    let opts = RecallOpts {
+        text: body.text,
+        as_of: body.as_of,
+        known_at: body.known_at,
+        max_chunks: body.max_chunks,
+        source: ProvenanceSource::Manual,
+    };
+    if temporal {
+        return Ok(ApiJson(db.recall(opts).await?));
+    }
+    if view_as.is_some() {
+        return Err(ApiError::invalid_input(
+            "view_as",
+            "a present-state recall records its retrieval as the configured actor and \
+             does not accept view_as; set as_of or known_at for a temporal recall",
+        ));
+    }
+    let guard = state
+        .locks
+        .try_shared(db.name(), Holder::request(HoldKind::Recall))?;
+    run_held(guard, async move { db.recall(opts).await }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    fn op(path: &str, method: &str) -> Value {
+        crate::openapi().as_json()["paths"][path][method].clone()
+    }
+
+    fn param<'a>(op: &'a Value, name: &str) -> &'a Value {
+        op["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("no parameter {name} in {op}"))
+    }
+
+    #[test]
+    fn the_belief_list_documents_its_filters_in_kebab_case() {
+        let list = op("/api/v0/db/{db}/memory/beliefs", "get");
+        for name in [
+            "view_as",
+            "state",
+            "contested",
+            "entrenchment",
+            "owner",
+            "visibility",
+            "as_of",
+            "known_at",
+            "limit",
+            "cursor",
+        ] {
+            assert_eq!(param(&list, name)["in"], "query", "{name}");
+        }
+        assert!(
+            param(&list, "entrenchment")["schema"]
+                .to_string()
+                .contains("user-stated"),
+            "{list}"
+        );
+    }
+
+    #[test]
+    fn the_memory_reads_accept_view_as_and_recall_takes_a_body() {
+        for path in [
+            "/api/v0/db/{db}/memory/belief",
+            "/api/v0/db/{db}/memory/provenance",
+            "/api/v0/db/{db}/memory/blast-radius",
+        ] {
+            let read = op(path, "get");
+            assert_eq!(param(&read, "id")["required"], true, "{path}");
+            assert_eq!(param(&read, "view_as")["required"], false, "{path}");
+        }
+        let recall = op("/api/v0/db/{db}/memory/recall", "post");
+        assert_eq!(param(&recall, "view_as")["required"], false);
+        assert_eq!(
+            recall["requestBody"]["content"]["application/json"]["schema"],
+            json!({"$ref": "#/components/schemas/RecallBody"})
+        );
+    }
+}

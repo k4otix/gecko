@@ -19,11 +19,15 @@ macro_rules! kebab_enum {
     ($(#[$meta:meta])* $name:ident { $( $variant:ident => $s:literal ),+ $(,)? }) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         pub enum $name {
             $( #[doc = $s] $variant ),+
         }
 
         impl $name {
+            /// Every variant, in declaration order.
+            pub const ALL: [Self; [$($s),+].len()] = [$(Self::$variant),+];
+
             /// The canonical kebab-case string — this is the contract the mem
             /// schema's `@values(...)` mirrors.
             pub fn as_str(&self) -> &'static str {

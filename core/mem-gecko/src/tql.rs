@@ -901,20 +901,50 @@ pub(crate) fn enumerate_episodes_read() -> &'static str {
      fetch { \"id\": $eid, \"text\": $ttl, \"owner\": $aid, \"vf\": $et };"
 }
 
-/// The belief tier's watermark in one read: the counts of `belief-validity` rows,
-/// of closed rows, and of episodes other than retrieval-events, and the latest
-/// `recorded-from`, `recorded-to` and episode `ingest-time` (`null` when none).
-/// It always returns exactly one document.
-pub(crate) fn index_watermark_read() -> &'static str {
-    "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
+/// The belief tier's six watermark measures as query-local functions: the counts
+/// of `belief-validity` rows, of closed rows, and of episodes other than
+/// retrieval-events, and the latest `recorded-from`, `recorded-to` and episode
+/// `ingest-time`. The index watermark and the knowledge watermark share them, so
+/// both count the same rows.
+macro_rules! belief_tier_measures {
+    () => {
+        "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
      with fun wm-closed() -> integer: match $v isa belief-validity, has recorded-to $rt; return count($v);
      with fun wm-episodes() -> integer: match $e isa episode; not { $e isa retrieval-event; }; return count($e);
      with fun wm-last-from() -> datetime?: match $v isa belief-validity, has recorded-from $rf; return max($rf);
      with fun wm-last-to() -> datetime?: match $v isa belief-validity, has recorded-to $rt; return max($rt);
      with fun wm-last-ingest() -> datetime?: match $e isa episode, has ingest-time $it; not { $e isa retrieval-event; }; return max($it);
-     match let $one = 1;
+     "
+    };
+}
+
+/// The belief tier's watermark in one read: its six measures (`null` for a latest
+/// stamp when there is none). It always returns exactly one document.
+pub(crate) fn index_watermark_read() -> &'static str {
+    concat!(
+        belief_tier_measures!(),
+        "match let $one = 1;
      fetch { \"rows\": wm-rows(), \"closed\": wm-closed(), \"episodes\": wm-episodes(),
              \"last_from\": wm-last-from(), \"last_to\": wm-last-to(), \"last_ingest\": wm-last-ingest() };"
+    )
+}
+
+/// The knowledge watermark in one read: the belief tier's six measures and the
+/// counts of `anomaly`, `rests-on` and `bundle` and the latest bundle `synced-at`
+/// (`null` when none). It always returns exactly one document.
+pub(crate) fn knowledge_watermark_read() -> &'static str {
+    concat!(
+        belief_tier_measures!(),
+        "with fun wm-anomalies() -> integer: match $a isa anomaly; return count($a);
+     with fun wm-rests-on() -> integer: match $r isa rests-on; return count($r);
+     with fun wm-bundles() -> integer: match $b isa bundle; return count($b);
+     with fun wm-last-sync() -> datetime?: match $b isa bundle, has synced-at $sa; return max($sa);
+     match let $one = 1;
+     fetch { \"rows\": wm-rows(), \"closed\": wm-closed(), \"episodes\": wm-episodes(),
+             \"last_from\": wm-last-from(), \"last_to\": wm-last-to(), \"last_ingest\": wm-last-ingest(),
+             \"anomalies\": wm-anomalies(), \"rests_on\": wm-rests-on(), \"bundles\": wm-bundles(),
+             \"last_sync\": wm-last-sync() };"
+    )
 }
 
 // ── Retrieval-provenance write path ───────────────────────────────────────────

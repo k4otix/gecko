@@ -32,6 +32,7 @@ pub mod run;
 pub mod session;
 pub mod status;
 pub mod sync;
+pub mod watermark;
 
 /// Refuses a blank `value` in `field`.
 pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), RuntimeError> {

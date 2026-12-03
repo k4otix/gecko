@@ -14,6 +14,7 @@ pub const MAX_WINDOW_SECONDS: u64 = 3_155_760_000;
 /// An analyst's verdict on a detection, matching the schema's
 /// `detection-verdict @values(...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum DetectionVerdict {
     TruePositive,

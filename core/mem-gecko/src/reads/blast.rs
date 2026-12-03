@@ -11,6 +11,7 @@ use crate::writer::required_str;
 
 /// The preview of retracting one belief.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlastPreviewView {
     pub target: BlastTarget,
     /// Sorted by id.
@@ -19,23 +20,41 @@ pub struct BlastPreviewView {
 
 /// The belief the preview is for; its state says whether `retract` would refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlastTarget {
     pub id: String,
     #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabBeliefState")
+    )]
     pub state: BeliefState,
     pub holds_now: bool,
     #[serde(default, with = "kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
     pub entrenchment: Option<Entrenchment>,
 }
 
 /// A belief the retraction would undermine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlastDependent {
     pub id: String,
     pub text: Option<String>,
     #[serde(default, with = "kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
     pub entrenchment: Option<Entrenchment>,
     #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+    )]
     pub visibility: Visibility,
     pub owners: Vec<String>,
 }

@@ -561,6 +561,11 @@ impl RunResources {
         slot.and_then(|slot| slot.get().cloned())
     }
 
+    /// The databases this runtime holds an index slot for, open or opening.
+    pub(crate) fn open_index_names(&self) -> Vec<String> {
+        self.cache().keys().cloned().collect()
+    }
+
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IndexSlot>> {
         self.indexes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1247,6 +1252,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evict_all_indexes_evicts_every_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let (inner, res) = (&rt.inner, &rt.inner.resources);
+        let (embedder, _) = res.embedder(&inner.cfg).await.unwrap();
+        res.index(&inner.cfg, "a", &embedder).await.unwrap();
+        res.index(&inner.cfg, "b", &embedder).await.unwrap();
+        assert!(rt.index_reconciles("a").is_some());
+
+        let mut evicted = rt.evict_all_indexes().await;
+        evicted.sort_by(|x, y| x.0.cmp(&y.0));
+        let names: Vec<_> = evicted.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        for (name, outcome) in &evicted {
+            assert!(matches!(outcome, Ok(true)), "{name}: {outcome:?}");
+        }
+        assert_eq!(rt.index_reconciles("a"), None);
+        assert_eq!(rt.index_reconciles("b"), None);
+    }
+
+    #[tokio::test]
     async fn each_database_index_is_opened_once_until_evicted() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
@@ -1379,6 +1405,33 @@ mod tests {
         assert!(Arc::ptr_eq(&cached, &fresh));
         upsert(&fresh.index, "y");
         assert!(fresh.path.exists(), "the fresh handle persists");
+    }
+
+    /// Evicting off the async thread a slot whose index is still opening reports
+    /// that nothing opened, and the open that settles afterwards detaches itself.
+    #[tokio::test]
+    async fn evicting_an_opening_slot_off_thread_reports_nothing_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_at("127.0.0.1:1", indexed(dir.path()));
+        let res = &rt.inner.resources;
+        let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(4));
+
+        let slot = res.slot("d");
+        assert!(
+            !res.evict_index_off_thread("d").await.unwrap(),
+            "nothing had opened yet"
+        );
+        let path = dir.path().join("d.hnsw");
+        let opened = Arc::new(handle(
+            path.clone(),
+            HnswIndex::open(&path, embedder.model_id(), 4).unwrap(),
+        ));
+        slot.set(Arc::clone(&opened))
+            .ok()
+            .expect("the open completes");
+        res.settle("d", &slot, &opened).await;
+        upsert(&opened.index, "x");
+        assert!(!path.exists(), "the settled handle is detached");
     }
 
     /// Two runs' writers on one runtime share its embedder and the database's index.

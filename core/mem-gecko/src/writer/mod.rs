@@ -222,6 +222,28 @@ pub(crate) fn parse_dt(s: &str) -> Option<DateTime> {
     None
 }
 
+/// The count `key` of the watermark document; a missing or non-count value is a
+/// storage error, never zero.
+pub(crate) fn count_field(d: &Value, key: &str) -> Result<u64> {
+    d.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| EpistemicError::Storage(format!("a watermark lacks a count `{key}`: {d}")))
+}
+
+/// The latest datetime `key` of the watermark document: `null` when no row has
+/// one, and a storage error when it is missing or unreadable.
+pub(crate) fn max_field(d: &Value, key: &str) -> Result<Option<DateTime>> {
+    match d.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => parse_dt(s).map(Some).ok_or_else(|| {
+            EpistemicError::Storage(format!("a watermark's `{key}` is not a datetime: {s}"))
+        }),
+        _ => Err(EpistemicError::Storage(format!(
+            "a watermark lacks a datetime `{key}`: {d}"
+        ))),
+    }
+}
+
 /// Collects the `"id"` field from each doc, de-duplicated, order-preserving. Borrows
 /// each id as `&str` for the seen-set and allocates only when pushing a new id.
 fn dedup_ids(docs: &[Value]) -> Vec<String> {

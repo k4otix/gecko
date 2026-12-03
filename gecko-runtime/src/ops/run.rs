@@ -23,6 +23,7 @@ use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 
 /// Why a sandboxed run failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExecutionFailure {
     pub kind: FailureKind,
     pub message: String,
@@ -35,6 +36,11 @@ pub struct ExecutionFailure {
 /// and, for a failure, `failure`; deserializing refuses a value whose `success`
 /// disagrees with its `failure`, and reads absent logs as none.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(with = "ExecutionOutcomeSchema")
+)]
 #[serde(try_from = "ExecutionOutcomeRecord")]
 pub struct ExecutionOutcome {
     pub output: Json,
@@ -117,6 +123,23 @@ struct ExecutionOutcomeView<'a> {
     failure: Option<&'a ExecutionFailure>,
 }
 
+/// The JSON Schema of an [`ExecutionOutcome`]: every field its `Serialize` writes,
+/// `failure` only for a failed run, with the defaults deserializing applies.
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[allow(dead_code, reason = "only its schema is used; it is never built")]
+struct ExecutionOutcomeSchema {
+    success: bool,
+    output: Json,
+    duration_ms: u64,
+    #[serde(default)]
+    logs: Vec<String>,
+    #[serde(default)]
+    logs_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<ExecutionFailure>,
+}
+
 impl Serialize for ExecutionOutcome {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         ExecutionOutcomeView {
@@ -155,6 +178,7 @@ impl TryFrom<ExecutionOutcomeRecord> for ExecutionOutcome {
 /// The result of `run`. A playbook that ran and failed is still an outcome, with
 /// `execution.success` false.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunOutcome {
     pub database: String,
     /// The host-minted id of this run, stamped on every belief it wrote.

@@ -30,6 +30,7 @@ pub struct InitOutcome {
 
 /// What `up` found or did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UpStatus {
     /// A server already answered at the address.
@@ -42,6 +43,7 @@ pub enum UpStatus {
 
 /// The result of `up`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpReport {
     pub mode: TypedbMode,
     pub address: String,
@@ -58,6 +60,7 @@ pub struct UpReport {
 
 /// What `down` found or did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DownStatus {
     /// No managed server was running.
@@ -70,6 +73,7 @@ pub enum DownStatus {
 
 /// The result of `down`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DownReport {
     pub mode: TypedbMode,
     pub address: String,
@@ -87,12 +91,14 @@ pub struct DownReport {
 
 /// The databases on the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatabasesOutcome {
     pub databases: Vec<String>,
 }
 
 /// The result of dropping a database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DropOutcome {
     pub database: String,
     /// Whether the database's index file was found and removed.
@@ -103,6 +109,7 @@ pub struct DropOutcome {
 
 /// Whether `model fetch` downloaded anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFetchStatus {
     /// Every required file was already staged.
@@ -113,6 +120,7 @@ pub enum ModelFetchStatus {
 
 /// The result of `model fetch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ModelFetchOutcome {
     pub model_id: String,
     /// The directory the model is staged in.
@@ -126,6 +134,7 @@ pub struct ModelFetchOutcome {
 
 /// The result of `schema-init`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SchemaInitOutcome {
     pub database: String,
     /// The extensions whose schemas were applied, in application order.

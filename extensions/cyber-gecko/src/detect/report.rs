@@ -6,6 +6,7 @@ use super::DetectionVerdict;
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClaimReply {
     pub belief_id: String,
     pub logic_id: String,
@@ -14,6 +15,7 @@ pub struct ClaimReply {
 
 /// A committed verdict on a detection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DispositionReply {
     pub belief_id: String,
     pub logic_id: String,
@@ -22,6 +24,7 @@ pub struct DispositionReply {
 
 /// The live techniques no claim holding now detects, and coverage by tactic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CoverageGaps {
     pub undetected_techniques: Vec<UndetectedTechnique>,
     pub by_tactic: Vec<TacticCoverage>,
@@ -29,6 +32,7 @@ pub struct CoverageGaps {
 
 /// A live technique with no claim holding now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UndetectedTechnique {
     pub concept_id: String,
     pub attack_id: Option<String>,
@@ -41,6 +45,7 @@ pub struct UndetectedTechnique {
 
 /// A technique's claimed live sub-techniques, of its live sub-techniques.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SubTechniqueCount {
     pub claimed: u64,
     pub total: u64,
@@ -48,6 +53,7 @@ pub struct SubTechniqueCount {
 
 /// One live tactic's live techniques and its gaps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TacticCoverage {
     pub attack_id: String,
     pub concept_id: String,
@@ -63,6 +69,7 @@ pub struct TacticCoverage {
 
 /// The claims holding now that are blind or unassessed on a declared platform.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Blinded {
     pub blinded_detections: Vec<BlindedDetection>,
     /// Sensor fallback components that match no live data component.
@@ -71,6 +78,7 @@ pub struct Blinded {
 
 /// One claim with a blind or unassessed platform.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlindedDetection {
     pub concept_id: String,
     pub technique: Option<String>,
@@ -84,6 +92,7 @@ pub struct BlindedDetection {
 
 /// The retired technique a claim names, and its live replacement if it has one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RetiredTechnique {
     pub retired_technique: String,
     pub replaced_by: Option<String>,
@@ -91,6 +100,7 @@ pub struct RetiredTechnique {
 
 /// One live analytic on a blind platform that cannot run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlindAnalytic {
     pub platform: String,
     /// The analytic's ATT&CK id, if it has one.
@@ -102,6 +112,7 @@ pub struct BlindAnalytic {
 
 /// An uncovered log source of a blind analytic and the data components it serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MissingLogSource {
     pub log_source: String,
     pub data_components: Vec<String>,
@@ -109,6 +120,7 @@ pub struct MissingLogSource {
 
 /// A sensor's fallback component that matches no live data component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StaleComponent {
     pub sensor: String,
     pub component: String,
@@ -116,6 +128,7 @@ pub struct StaleComponent {
 
 /// The log sources to add, in order, and the claims no log source can fix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceRecommendation {
     pub steps: Vec<SourceStep>,
     pub unfixable: Vec<UnfixableClaim>,
@@ -123,6 +136,7 @@ pub struct SourceRecommendation {
 
 /// One step: log sources to add on a platform and the claims they unblind there.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceStep {
     pub platform: String,
     pub add: Vec<LogSourceToAdd>,
@@ -133,6 +147,7 @@ pub struct SourceStep {
 
 /// A log source to collect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LogSourceToAdd {
     pub log_source: String,
     pub key: String,
@@ -141,6 +156,7 @@ pub struct LogSourceToAdd {
 
 /// A claim, named by its logic and technique.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClaimRef {
     pub concept_id: String,
     pub technique: Option<String>,
@@ -149,6 +165,7 @@ pub struct ClaimRef {
 
 /// A claim's platform no log source can unblind, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UnfixableClaim {
     #[serde(flatten)]
     pub claim: ClaimRef,
@@ -158,6 +175,7 @@ pub struct UnfixableClaim {
 
 /// Why no log source can unblind a claim on a platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum UnfixableReason {
     /// Every live analytic there names no live log source.
@@ -168,6 +186,7 @@ pub enum UnfixableReason {
 
 /// A detection's true-positive precision over a trailing window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Precision {
     pub logic_id: String,
     pub window_seconds: u64,

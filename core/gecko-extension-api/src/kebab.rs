@@ -4,6 +4,10 @@
 //! wire DTOs opt into the kebab-case form field by field with
 //! `#[serde(with = "gecko_extension_api::kebab")]`, or `kebab::option` for an
 //! `Option` field (which also needs `#[serde(default)]`).
+//!
+//! With the `schema` feature, each such field also takes its JSON Schema from the
+//! matching `KebabX` type: `#[schemars(with = "KebabBeliefState")]`, or
+//! `Option<KebabBeliefState>` for a `kebab::option` field.
 
 use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
@@ -74,6 +78,46 @@ kebab_via_inherent!(
     crate::Entrenchment,
     crate::Visibility,
     crate::DerivationMethod
+);
+
+/// Schema-only types: each describes its enum as the kebab-case string it is
+/// written as through this adapter.
+#[cfg(feature = "schema")]
+macro_rules! kebab_schema {
+    ($($(#[$meta:meta])* $name:ident => $t:ty),+ $(,)?) => {$(
+        $(#[$meta])*
+        pub struct $name;
+
+        impl schemars::JsonSchema for $name {
+            fn inline_schema() -> bool {
+                true
+            }
+
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "enum": <$t>::ALL.map(|v| v.as_str()),
+                })
+            }
+        }
+    )+};
+}
+
+#[cfg(feature = "schema")]
+kebab_schema!(
+    /// The schema of a [`BeliefState`](crate::BeliefState) written as its kebab-case string.
+    KebabBeliefState => crate::BeliefState,
+    /// The schema of an [`Entrenchment`](crate::Entrenchment) written as its kebab-case string.
+    KebabEntrenchment => crate::Entrenchment,
+    /// The schema of a [`Visibility`](crate::Visibility) written as its kebab-case string.
+    KebabVisibility => crate::Visibility,
+    /// The schema of a [`DerivationMethod`](crate::DerivationMethod) written as its
+    /// kebab-case string.
+    KebabDerivationMethod => crate::DerivationMethod,
 );
 
 #[cfg(test)]

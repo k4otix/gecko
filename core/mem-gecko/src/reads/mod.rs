@@ -20,6 +20,7 @@ mod card;
 mod edges;
 mod list;
 mod provenance;
+mod watermark;
 
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
 pub use card::{
@@ -31,6 +32,7 @@ pub use provenance::{
     DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,
     RetrievalView, SurfacedView, provenance,
 };
+pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 

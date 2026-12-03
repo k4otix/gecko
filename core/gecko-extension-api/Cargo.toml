@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# JSON Schema derives on the response types, for the HTTP server's OpenAPI document.
+schema = ["dep:schemars"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -13,6 +17,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 async-trait = "0.1"
 ulid = { version = "3", features = ["serde"] }
+schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
 [dev-dependencies]
 proptest.workspace = true

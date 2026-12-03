@@ -2286,3 +2286,53 @@ async fn an_external_resource_a_belief_links_stays() {
         "a belief still links it"
     );
 }
+
+/// Every `synced-at` stored on the database's bundles, as the graph renders them.
+async fn bundle_synced_at(db: &mut TypeDbRouter) -> Vec<chrono::DateTime<chrono::Utc>> {
+    let tx = db.begin_read().await.expect("Failed to begin read");
+    let answer = tx
+        .query("match $b isa bundle, has synced-at $t; fetch { \"t\": $t };")
+        .await
+        .expect("synced-at query failed");
+    let mut stamps = Vec::new();
+    let mut stream = answer.into_documents();
+    while let Some(doc) = stream.next().await {
+        let json = serde_json::to_value(doc.expect("synced-at document").into_json())
+            .expect("document json");
+        let text = json["t"].as_str().expect("t is a string");
+        let parsed = chrono::DateTime::parse_from_rfc3339(text)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&format!("{text}Z")))
+            .unwrap_or_else(|e| panic!("unparseable synced-at {text}: {e}"));
+        stamps.push(parsed.with_timezone(&chrono::Utc));
+    }
+    stamps
+}
+
+#[tokio::test]
+async fn a_sync_stamps_synced_at_and_a_resync_moves_it() {
+    let test_db = TestDb::new("gecko_test_sync_stamp");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+
+    let temp_dir = TempDir::new().unwrap();
+    create_test_bundle(temp_dir.path());
+    let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
+
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("first sync");
+    let first = bundle_synced_at(&mut db).await;
+    assert_eq!(first.len(), 1, "one synced-at after the first sync");
+
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+        .await
+        .expect("unchanged resync");
+    let second = bundle_synced_at(&mut db).await;
+    assert_eq!(second.len(), 1, "one synced-at after a resync");
+    assert!(
+        second[0] > first[0],
+        "{} must be after {}",
+        second[0],
+        first[0]
+    );
+}

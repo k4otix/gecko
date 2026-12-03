@@ -46,6 +46,7 @@ impl Default for QueryOpts {
 
 /// The category of a type concept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TypeCategory {
     Entity,
@@ -56,6 +57,7 @@ pub enum TypeCategory {
 
 /// A concept bound in a query row, encoded structurally.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConceptValue {
     Entity {
@@ -157,6 +159,7 @@ fn encode_struct_fields(fields: &HashMap<String, Option<Value>>) -> Json {
 
 /// What a query answered.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryPayload {
     /// The documents a `fetch` query returned.
@@ -171,6 +174,7 @@ pub enum QueryPayload {
 
 /// The result of a bounded [`Database::query`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct QueryOutcome {
     pub database: String,
     /// Whether the answer held more items than the limit let through.

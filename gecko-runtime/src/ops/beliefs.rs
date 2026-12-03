@@ -66,6 +66,7 @@ pub struct ProvenanceOpts {
 
 /// One page of the belief list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefListOutcome {
     pub database: String,
     pub actor: String,
@@ -75,6 +76,7 @@ pub struct BeliefListOutcome {
 
 /// One belief and everything linked to it the actor can see.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BeliefCard {
     pub database: String,
     pub actor: String,
@@ -84,6 +86,7 @@ pub struct BeliefCard {
 
 /// Why a belief is believed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProvenanceOutcome {
     pub database: String,
     pub actor: String,
@@ -93,6 +96,7 @@ pub struct ProvenanceOutcome {
 
 /// What retracting a belief would undermine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlastRadiusPreview {
     pub database: String,
     pub actor: String,
@@ -123,7 +127,7 @@ impl Database {
             .map_err(|e| self.inner.db_error(e, Some(doing)))
     }
 
-    fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
+    pub(crate) fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
         self.inner.graph_error(err, doing)
     }
 

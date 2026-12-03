@@ -1,0 +1,1388 @@
+//! The committed `openapi.json` contract: drift against the code, conformance of real
+//! serialized values to their schemas, and coverage of the served routes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
+use gecko_runtime::{
+    BeliefCard, BeliefCardView, BeliefListOutcome, BeliefPage, BeliefRow, BeliefState,
+    BlastDependent, BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded,
+    BlindedDetection, BlindedOutcome, BundleStatus, ClaimOutcome, ClaimRef, ClaimReply,
+    ConceptValue, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
+    DatabasesOutcome, DerivationEdge, DerivationMethod, DeriveOutcome, DetectionVerdict,
+    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DropOutcome, Entrenchment,
+    ExecutionFailure, ExecutionOutcome, FailureKind, IntervalView, LogSourceToAdd,
+    MissingLogSource, NodeKind, Origin, OriginLink, PlaybookDetail, PlaybookListOutcome,
+    PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, ProvNode, ProvenanceOutcome,
+    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
+    RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView,
+    RetrievalView, RunOutcome, RuntimeError, SchemaInitOutcome, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, TacticCoverage, TypeCategory,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, Visibility, Watermark,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::DocBuilder;
+use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
+use crate::locks::{Conflict, HoldKind, Holder};
+use crate::routes::cyber::{ClaimBody, DispositionBody};
+use crate::routes::memory_read::RecallBody;
+use crate::routes::memory_write::{
+    AnomalyBody, BeliefBody, EpisodeBody, RestsOnBody, RetractBody, SupersedeBody,
+};
+use crate::routes::query::QueryBody;
+use crate::routes::system::Health;
+use crate::{openapi, registered_routes};
+
+const OPENAPI_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json");
+const COMPONENTS_PATH: &str = "#/components/schemas/";
+
+#[test]
+fn committed_openapi_matches_the_code() {
+    let generated = openapi().to_pretty_json();
+    if std::env::var_os("UPDATE_OPENAPI").is_some_and(|v| v == "1") {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "UPDATE_OPENAPI=1 rewrites openapi.json instead of checking it, so CI \
+             refuses it; run `just openapi` locally and commit the result"
+        );
+        std::fs::write(OPENAPI_PATH, &generated).expect("write openapi.json");
+        return;
+    }
+    let committed = match std::fs::read_to_string(OPENAPI_PATH) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("cannot read {OPENAPI_PATH}: {e}"),
+    };
+    assert!(
+        committed == generated,
+        "gecko-server/openapi.json is out of date with the code; run `just openapi` \
+         and commit the result"
+    );
+}
+
+/// The document's components plus those of the response types of playbook runs,
+/// which no route serves (`RunOutcome` and `ExecutionOutcome`), generated with the same
+/// settings, each object schema closed. A name both define must have one schema.
+fn components() -> serde_json::Map<String, Value> {
+    let mut all = openapi().as_json()["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas is an object")
+        .clone();
+    let mut extra = DocBuilder::default();
+    extra.schemas().response::<RunOutcome>();
+    extra.schemas().response::<ExecutionOutcome>();
+    let extra = extra.finish();
+    for (name, schema) in extra.as_json()["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas is an object")
+    {
+        match all.get(name) {
+            Some(existing) => assert_eq!(existing, schema, "schema `{name}` differs"),
+            None => {
+                all.insert(name.clone(), schema.clone());
+            }
+        }
+    }
+    for schema in all.values_mut() {
+        close(schema);
+    }
+    all
+}
+
+/// Adds `unevaluatedProperties: false` to an object schema that leaves undeclared
+/// keys open, so a serialized key the schema does not name fails validation. It
+/// composes with `oneOf` and flattened properties: keys a matching branch declares
+/// count as evaluated.
+fn close(schema: &mut Value) {
+    let Some(map) = schema.as_object_mut() else {
+        return;
+    };
+    let branch_declares = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(|b| b.get("properties").is_some()))
+    };
+    let object =
+        map.contains_key("properties") || branch_declares("oneOf") || branch_declares("anyOf");
+    if object && !map.contains_key("additionalProperties") {
+        map.insert("unevaluatedProperties".into(), Value::Bool(false));
+    }
+}
+
+/// A validator for the component `name`, draft 2020-12, formats checked, with no
+/// remote reference resolution.
+fn validator(components: &serde_json::Map<String, Value>, name: &str) -> jsonschema::Validator {
+    assert!(components.contains_key(name), "no component named `{name}`");
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("{COMPONENTS_PATH}{name}"),
+        "components": { "schemas": components },
+    });
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .should_validate_formats(true)
+        .build(&schema)
+        .unwrap_or_else(|e| panic!("the schema of `{name}` does not compile: {e}"))
+}
+
+fn errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
+    validator
+        .iter_errors(value)
+        .map(|e| format!("{} at {}", e, e.instance_path))
+        .collect()
+}
+
+fn at(s: &str) -> DateTime<Utc> {
+    s.parse().expect("an RFC 3339 instant")
+}
+
+fn v<T: Serialize>(value: T) -> Value {
+    serde_json::to_value(value).expect("a fixture serializes")
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+fn envelope(e: ApiError) -> Value {
+    v(ApiErrorBody {
+        error: ApiErrorDetail {
+            code: e.code,
+            field: e.field,
+            message: e.message,
+            details: e.details,
+        },
+    })
+}
+
+fn playbook(concept: &str, timeout: PlaybookTimeout) -> PlaybookSummary {
+    PlaybookSummary {
+        concept_id: concept.to_string(),
+        title: Some("Hello".into()),
+        description: Some("Says hello".into()),
+        okf_status: Some("experimental".into()),
+        bundles: strings(&["hello"]),
+        scopes: strings(&["mem:derive", "mem:recall"]),
+        timeout,
+    }
+}
+
+fn playbooks() -> Vec<PlaybookSummary> {
+    vec![
+        playbook("playbooks/a", PlaybookTimeout::Default),
+        playbook("playbooks/b", PlaybookTimeout::Valid(30_000)),
+        playbook(
+            "playbooks/c",
+            PlaybookTimeout::Invalid("not a number".into()),
+        ),
+        PlaybookSummary {
+            title: None,
+            description: None,
+            okf_status: None,
+            bundles: Vec::new(),
+            scopes: Vec::new(),
+            ..playbook("playbooks/d", PlaybookTimeout::Default)
+        },
+    ]
+}
+
+fn belief_rows() -> Vec<BeliefRow> {
+    let row = |id: &str, state, entrenchment, visibility| BeliefRow {
+        id: id.to_string(),
+        text: Some("The sky is blue".into()),
+        state,
+        holds_now: true,
+        confidence: Some(0.75),
+        entrenchment,
+        visibility,
+        owners: strings(&["alice"]),
+        contested: false,
+        recorded_from: Some(at("2026-12-01T10:00:00Z")),
+    };
+    vec![
+        row(
+            "b-1",
+            BeliefState::Asserted,
+            Some(Entrenchment::Axiom),
+            Visibility::Private,
+        ),
+        row(
+            "b-2",
+            BeliefState::Retracted,
+            Some(Entrenchment::UserStated),
+            Visibility::Team,
+        ),
+        row(
+            "b-3",
+            BeliefState::Superseded,
+            Some(Entrenchment::ToolDerived),
+            Visibility::Shared,
+        ),
+        row(
+            "b-4",
+            BeliefState::Contested,
+            Some(Entrenchment::Inferred),
+            Visibility::Shared,
+        ),
+        row(
+            "b-5",
+            BeliefState::Asserted,
+            Some(Entrenchment::Llm),
+            Visibility::Shared,
+        ),
+        BeliefRow {
+            text: None,
+            confidence: None,
+            entrenchment: None,
+            recorded_from: None,
+            contested: true,
+            holds_now: false,
+            ..row("b-6", BeliefState::Asserted, None, Visibility::Private)
+        },
+    ]
+}
+
+fn interval() -> IntervalView {
+    IntervalView {
+        valid_from: at("2026-12-01T10:00:00Z"),
+        valid_to: Some(at("2026-12-02T10:00:00Z")),
+        recorded_from: at("2026-12-01T10:00:01Z"),
+        recorded_to: Some(at("2026-12-02T10:00:01Z")),
+    }
+}
+
+fn supersession() -> SupersessionLink {
+    SupersessionLink {
+        id: "b-0".into(),
+        reason: Some("corrected".into()),
+        created_at: at("2026-12-01T09:00:00Z"),
+    }
+}
+
+fn contradiction() -> ContradictionView {
+    ContradictionView {
+        peers: strings(&["b-9"]),
+        created_at: Some(at("2026-12-01T11:00:00Z")),
+    }
+}
+
+fn retraction() -> RetractionView {
+    RetractionView {
+        at: at("2026-12-02T10:00:00Z"),
+        reason: Some("wrong".into()),
+        retractor: "alice".into(),
+        run_id: "run-1".into(),
+    }
+}
+
+fn player() -> DomainEdgePlayer {
+    DomainEdgePlayer {
+        type_label: "technique".into(),
+        fields: BTreeMap::from([("attack-id".to_string(), json!("T1059"))]),
+    }
+}
+
+fn domain_edge() -> DomainEdge {
+    DomainEdge {
+        relation: "detects".into(),
+        belief_role: "claim".into(),
+        attrs: BTreeMap::from([("confidence".to_string(), json!(0.9))]),
+        players: BTreeMap::from([("technique".to_string(), vec![player()])]),
+    }
+}
+
+fn card() -> BeliefCardView {
+    BeliefCardView {
+        row: belief_rows().remove(0),
+        retrieval_provenance: Some("recalled 3, used 1".into()),
+        intervals: vec![interval()],
+        supersedes: vec![supersession()],
+        superseded_by: Some(supersession()),
+        rests_on: strings(&["b-7"]),
+        contradictions: vec![contradiction()],
+        retraction: Some(retraction()),
+        domain_edges: vec![domain_edge()],
+    }
+}
+
+fn blast_target() -> BlastTarget {
+    BlastTarget {
+        id: "b-1".into(),
+        state: BeliefState::Asserted,
+        holds_now: true,
+        entrenchment: Some(Entrenchment::Inferred),
+    }
+}
+
+fn blast_dependent() -> BlastDependent {
+    BlastDependent {
+        id: "b-2".into(),
+        text: Some("Rests on b-1".into()),
+        entrenchment: Some(Entrenchment::Llm),
+        visibility: Visibility::Team,
+        owners: strings(&["alice"]),
+    }
+}
+
+fn prov_nodes() -> Vec<ProvNode> {
+    vec![
+        ProvNode {
+            id: "b-1".into(),
+            kind: NodeKind::Belief,
+            text: Some("A belief".into()),
+            state: Some(BeliefState::Superseded),
+            holds_now: Some(false),
+        },
+        ProvNode {
+            id: "e-1".into(),
+            kind: NodeKind::Episode,
+            text: Some("An episode".into()),
+            state: None,
+            holds_now: None,
+        },
+        ProvNode {
+            id: "a-1".into(),
+            kind: NodeKind::Anomaly,
+            text: None,
+            state: None,
+            holds_now: None,
+        },
+    ]
+}
+
+fn derivation() -> DerivationEdge {
+    DerivationEdge {
+        derived: "b-1".into(),
+        sources: strings(&["e-1"]),
+        method: DerivationMethod::LlmSynthesis,
+        confidence: Some(0.5),
+    }
+}
+
+fn origins() -> Vec<Origin> {
+    vec![
+        Origin::DocRun {
+            run_id: "run-1".into(),
+        },
+        Origin::Concept {
+            concept_id: "playbooks/hello".into(),
+        },
+        Origin::ExternalResource {
+            target_url: "https://example.com/report".into(),
+        },
+    ]
+}
+
+fn origin_link() -> OriginLink {
+    OriginLink {
+        memory: "e-1".into(),
+        origin: origins().remove(0),
+        kind: Some("observed".into()),
+    }
+}
+
+fn surfaced() -> SurfacedView {
+    SurfacedView {
+        id: "e-1".into(),
+        similarity: Some(0.82),
+        was_used: Some(true),
+    }
+}
+
+fn retrieval() -> RetrievalView {
+    RetrievalView {
+        synthesized: "b-1".into(),
+        method: Some("hnsw".into()),
+        candidate_count: Some(12),
+        surfaced: vec![surfaced()],
+    }
+}
+
+fn chunk() -> RecallChunk {
+    RecallChunk {
+        id: "e-1".into(),
+        text: "An episode".into(),
+        score: 0.5,
+    }
+}
+
+fn concept_values() -> Vec<ConceptValue> {
+    vec![
+        ConceptValue::Entity {
+            type_label: "concept".into(),
+            iid: "0x1e00000000000000000000".into(),
+        },
+        ConceptValue::Relation {
+            type_label: "links-to".into(),
+            iid: "0x1f00000000000000000000".into(),
+        },
+        ConceptValue::Attribute {
+            type_label: "title".into(),
+            value: json!("Hello"),
+        },
+        ConceptValue::Value { value: json!(42) },
+        ConceptValue::Type {
+            category: TypeCategory::Entity,
+            label: "concept".into(),
+        },
+    ]
+}
+
+fn check(name: &str, status: Status) -> CheckResult {
+    CheckResult {
+        name: name.into(),
+        status,
+        detail: "checked".into(),
+        fix: Some("run `gecko up`".into()),
+    }
+}
+
+fn missing_log_source() -> MissingLogSource {
+    MissingLogSource {
+        log_source: "sysmon".into(),
+        data_components: strings(&["process-creation"]),
+    }
+}
+
+fn blind_analytic() -> BlindAnalytic {
+    BlindAnalytic {
+        platform: "windows".into(),
+        analytic: Some("AN0001".into()),
+        no_log_sources: false,
+        missing: vec![missing_log_source()],
+    }
+}
+
+fn blinded_detection() -> BlindedDetection {
+    BlindedDetection {
+        concept_id: "detections/x".into(),
+        technique: Some("T1059".into()),
+        technique_concept_id: "attack/T1059".into(),
+        blind_platforms: vec![blind_analytic()],
+        unassessed_platforms: strings(&["linux"]),
+        retired: Some(RetiredTechnique {
+            retired_technique: "T1086".into(),
+            replaced_by: Some("T1059.001".into()),
+        }),
+    }
+}
+
+fn stale_component() -> StaleComponent {
+    StaleComponent {
+        sensor: "edr".into(),
+        component: "old-component".into(),
+    }
+}
+
+fn sub_techniques() -> SubTechniqueCount {
+    SubTechniqueCount {
+        claimed: 1,
+        total: 3,
+    }
+}
+
+fn undetected() -> UndetectedTechnique {
+    UndetectedTechnique {
+        concept_id: "attack/T1059".into(),
+        attack_id: Some("T1059".into()),
+        sub_techniques: Some(sub_techniques()),
+        tactics: strings(&["TA0002"]),
+    }
+}
+
+fn tactic() -> TacticCoverage {
+    TacticCoverage {
+        attack_id: "TA0002".into(),
+        concept_id: "attack/TA0002".into(),
+        shortname: Some("execution".into()),
+        name: Some("Execution".into()),
+        live: 10,
+        undetected: 4,
+        techniques: strings(&["T1059"]),
+    }
+}
+
+fn claim_ref() -> ClaimRef {
+    ClaimRef {
+        concept_id: "detections/x".into(),
+        technique: Some("T1059".into()),
+        technique_concept_id: "attack/T1059".into(),
+    }
+}
+
+fn log_source_to_add() -> LogSourceToAdd {
+    LogSourceToAdd {
+        log_source: "sysmon".into(),
+        key: "sysmon:1".into(),
+        channels: strings(&["Microsoft-Windows-Sysmon/Operational"]),
+    }
+}
+
+fn source_step() -> SourceStep {
+    SourceStep {
+        platform: "windows".into(),
+        add: vec![log_source_to_add()],
+        unblinds: vec![claim_ref()],
+        cumulative_unblinded: 1,
+    }
+}
+
+fn unfixable(reason: UnfixableReason) -> UnfixableClaim {
+    UnfixableClaim {
+        claim: claim_ref(),
+        platform: "macos".into(),
+        reason,
+    }
+}
+
+fn executions() -> Vec<ExecutionOutcome> {
+    let failure = |kind| ExecutionFailure {
+        kind,
+        message: "it failed".into(),
+    };
+    vec![
+        ExecutionOutcome::succeeded(json!({"greeting": "hello"}), 12)
+            .with_logs(strings(&["hello"]), false),
+        ExecutionOutcome::failed(failure(FailureKind::Script), json!(null), 3)
+            .with_logs(strings(&["Uncaught Error"]), true),
+        ExecutionOutcome::failed(failure(FailureKind::Timeout), json!(null), 600_000),
+        ExecutionOutcome::failed(failure(FailureKind::OutputLimit), json!(null), 5),
+        ExecutionOutcome::failed(failure(FailureKind::Trap), json!(null), 5),
+        ExecutionOutcome::failed(failure(FailureKind::InvalidOutput), json!(null), 5),
+        ExecutionOutcome::failed(failure(FailureKind::Setup), json!(null), 0),
+    ]
+}
+
+/// Real values of every response type, serialized by serde, each under the name of
+/// the component schema it must satisfy. Every `Option` is filled somewhere, and
+/// enums appear in each variant.
+fn fixtures() -> Vec<(&'static str, Value)> {
+    let db = || "gecko_example".to_string();
+    let actor = || "alice".to_string();
+    let run = || "run-1".to_string();
+    let mut out: Vec<(&'static str, Value)> = Vec::new();
+    let mut add = |name: &'static str, value: Value| out.push((name, value));
+
+    // Errors: one runtime code, one server code and a conflict with holders.
+    add(
+        "ApiErrorBody",
+        envelope(RuntimeError::database_not_found("nope", "no such database").into()),
+    );
+    add(
+        "ApiErrorBody",
+        envelope(ApiError::server(ServerErrorCode::Unauthorized, "no token")),
+    );
+    add(
+        "ApiErrorBody",
+        envelope(
+            Conflict {
+                holders: vec![
+                    Holder::request(HoldKind::MemoryWrite),
+                    Holder::job(HoldKind::SyncStix, "job-1".into()),
+                ],
+            }
+            .into(),
+        ),
+    );
+
+    // System.
+    add(
+        "Health",
+        v(Health {
+            version: "0.1.0".into(),
+            extensions: strings(&["cyber"]),
+            cyber_compiled: true,
+            semantic_index_enabled: true,
+            embedder: "stub".into(),
+            actor: actor(),
+            allow_query: false,
+        }),
+    );
+    for status in [Status::Ok, Status::Warn, Status::Fail] {
+        add("Status", v(status));
+    }
+    add("CheckResult", v(check("config", Status::Ok)));
+    add(
+        "DoctorReport",
+        v(DoctorReport {
+            ok: false,
+            checks: vec![
+                check("config", Status::Ok),
+                check("typedb", Status::Warn),
+                check("model", Status::Fail),
+            ],
+        }),
+    );
+    add(
+        "DatabasesOutcome",
+        v(DatabasesOutcome {
+            databases: strings(&["a", "b"]),
+        }),
+    );
+    add(
+        "SchemaInitOutcome",
+        v(SchemaInitOutcome {
+            database: db(),
+            extensions: strings(&["mem", "cyber"]),
+        }),
+    );
+    add(
+        "DropOutcome",
+        v(DropOutcome {
+            database: db(),
+            index_removed: true,
+            warnings: strings(&["could not remove lock"]),
+        }),
+    );
+    let bundle = BundleStatus {
+        name: "hello".into(),
+        path: Some("/bundles/hello".into()),
+    };
+    add("BundleStatus", v(bundle.clone()));
+    add(
+        "StatusOutcome",
+        v(StatusOutcome {
+            database: db(),
+            bundles: vec![
+                bundle,
+                BundleStatus {
+                    name: "bare".into(),
+                    path: None,
+                },
+            ],
+        }),
+    );
+    add(
+        "Watermark",
+        v(Watermark {
+            database: db(),
+            token: "ab".repeat(32),
+        }),
+    );
+
+    // Playbooks.
+    for p in playbooks() {
+        add("PlaybookSummary", v(p));
+    }
+    add(
+        "PlaybookListOutcome",
+        v(PlaybookListOutcome {
+            database: db(),
+            playbooks: playbooks(),
+            has_more: true,
+            next_cursor: Some("playbooks/c".into()),
+        }),
+    );
+    for p in playbooks() {
+        add(
+            "PlaybookDetail",
+            v(PlaybookDetail {
+                database: db(),
+                playbook: p,
+                body: Some("# Hello".into()),
+            }),
+        );
+    }
+
+    // Query.
+    for c in concept_values() {
+        add("ConceptValue", v(c));
+    }
+    for t in [
+        TypeCategory::Entity,
+        TypeCategory::Relation,
+        TypeCategory::Attribute,
+        TypeCategory::Role,
+    ] {
+        add("TypeCategory", v(t));
+    }
+    let row: BTreeMap<String, ConceptValue> = concept_values()
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| (format!("x{i}"), c))
+        .collect();
+    for payload in [
+        QueryPayload::Documents {
+            documents: vec![json!({"title": "Hello"})],
+        },
+        QueryPayload::Rows { rows: vec![row] },
+        QueryPayload::Ok,
+    ] {
+        add(
+            "QueryOutcome",
+            v(QueryOutcome {
+                database: db(),
+                truncated: false,
+                payload,
+            }),
+        );
+    }
+
+    // Memory reads.
+    for r in belief_rows() {
+        add("BeliefRow", v(r));
+    }
+    add(
+        "BeliefListOutcome",
+        v(BeliefListOutcome {
+            database: db(),
+            actor: actor(),
+            page: BeliefPage {
+                beliefs: belief_rows(),
+                has_more: true,
+                next_cursor: Some("cursor".into()),
+            },
+        }),
+    );
+    add("IntervalView", v(interval()));
+    add("SupersessionLink", v(supersession()));
+    add("ContradictionView", v(contradiction()));
+    add("RetractionView", v(retraction()));
+    add("DomainEdgePlayer", v(player()));
+    add("DomainEdge", v(domain_edge()));
+    add(
+        "BeliefCard",
+        v(BeliefCard {
+            database: db(),
+            actor: actor(),
+            card: card(),
+        }),
+    );
+    add("BlastTarget", v(blast_target()));
+    add("BlastDependent", v(blast_dependent()));
+    add(
+        "BlastRadiusPreview",
+        v(BlastRadiusPreview {
+            database: db(),
+            actor: actor(),
+            preview: BlastPreviewView {
+                target: blast_target(),
+                dependents: vec![blast_dependent()],
+            },
+        }),
+    );
+    for kind in [NodeKind::Belief, NodeKind::Episode, NodeKind::Anomaly] {
+        add("NodeKind", v(kind));
+    }
+    for n in prov_nodes() {
+        add("ProvNode", v(n));
+    }
+    add("DerivationEdge", v(derivation()));
+    for o in origins() {
+        add("Origin", v(o));
+    }
+    add("OriginLink", v(origin_link()));
+    add("SurfacedView", v(surfaced()));
+    add("RetrievalView", v(retrieval()));
+    add(
+        "ProvenanceOutcome",
+        v(ProvenanceOutcome {
+            database: db(),
+            actor: actor(),
+            provenance: ProvenanceView {
+                root: "b-1".into(),
+                nodes: prov_nodes(),
+                derivations: vec![derivation()],
+                origins: vec![origin_link()],
+                retrievals: vec![retrieval()],
+                truncated: true,
+            },
+        }),
+    );
+    add("RecallChunk", v(chunk()));
+    for ranking in [
+        RecallRanking::Similarity,
+        RecallRanking::Salience,
+        RecallRanking::Time,
+    ] {
+        add("RecallRanking", v(ranking));
+        add(
+            "RecallOutcome",
+            v(RecallOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                ranking,
+                chunks: vec![chunk()],
+            }),
+        );
+    }
+
+    // Memory writes.
+    add(
+        "RememberOutcome",
+        v(RememberOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            id: "e-1".into(),
+        }),
+    );
+    add(
+        "DeriveOutcome",
+        v(DeriveOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            id: "b-1".into(),
+        }),
+    );
+    for mode in [SupersedeMode::WorldChange, SupersedeMode::Correction] {
+        add("SupersedeMode", v(mode));
+        add(
+            "SupersedeOutcome",
+            v(SupersedeOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                id: "b-2".into(),
+                mode,
+            }),
+        );
+    }
+    add(
+        "RetractOutcome",
+        v(RetractOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            id: "b-1".into(),
+            blast_radius: Some(strings(&["b-2"])),
+            blast_radius_error: None,
+        }),
+    );
+    add(
+        "RetractOutcome",
+        v(RetractOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            id: "b-1".into(),
+            blast_radius: None,
+            blast_radius_error: Some("the read failed".into()),
+        }),
+    );
+    add(
+        "ContestOutcome",
+        v(ContestOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            anomaly: "a-1".into(),
+        }),
+    );
+    add(
+        "RestsOnOutcome",
+        v(RestsOnOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            resting: "b-2".into(),
+            assumptions: strings(&["b-1"]),
+        }),
+    );
+
+    // Cyber.
+    add("MissingLogSource", v(missing_log_source()));
+    add("BlindAnalytic", v(blind_analytic()));
+    add("BlindedDetection", v(blinded_detection()));
+    add(
+        "BlindedDetection",
+        v(BlindedDetection {
+            technique: None,
+            retired: None,
+            ..blinded_detection()
+        }),
+    );
+    add("StaleComponent", v(stale_component()));
+    add(
+        "BlindedOutcome",
+        v(BlindedOutcome {
+            database: db(),
+            report: Blinded {
+                blinded_detections: vec![blinded_detection()],
+                stale_sensor_components: vec![stale_component()],
+            },
+        }),
+    );
+    add("SubTechniqueCount", v(sub_techniques()));
+    add("UndetectedTechnique", v(undetected()));
+    add(
+        "UndetectedTechnique",
+        v(UndetectedTechnique {
+            attack_id: None,
+            sub_techniques: None,
+            ..undetected()
+        }),
+    );
+    add("TacticCoverage", v(tactic()));
+    add(
+        "CoverageGapsOutcome",
+        v(CoverageGapsOutcome {
+            database: db(),
+            report: CoverageGaps {
+                undetected_techniques: vec![undetected()],
+                by_tactic: vec![tactic()],
+            },
+        }),
+    );
+    add("ClaimRef", v(claim_ref()));
+    add("LogSourceToAdd", v(log_source_to_add()));
+    add("SourceStep", v(source_step()));
+    for reason in [UnfixableReason::NoRequirements, UnfixableReason::NoAnalytic] {
+        add("UnfixableReason", v(reason));
+        add("UnfixableClaim", v(unfixable(reason)));
+    }
+    add(
+        "SourceRecommendationOutcome",
+        v(SourceRecommendationOutcome {
+            database: db(),
+            report: SourceRecommendation {
+                steps: vec![source_step()],
+                unfixable: vec![unfixable(UnfixableReason::NoAnalytic)],
+            },
+        }),
+    );
+    add(
+        "PrecisionOutcome",
+        v(PrecisionOutcome {
+            database: db(),
+            report: Precision {
+                logic_id: "detections/x".into(),
+                window_seconds: 86_400,
+                true_positives: 3,
+                false_positives: 1,
+                precision: Some(0.75),
+            },
+        }),
+    );
+    add(
+        "ClaimOutcome",
+        v(ClaimOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            reply: ClaimReply {
+                belief_id: "b-1".into(),
+                logic_id: "detections/x".into(),
+                technique_id: "T1059".into(),
+            },
+        }),
+    );
+    for verdict in [
+        DetectionVerdict::TruePositive,
+        DetectionVerdict::FalsePositive,
+        DetectionVerdict::BenignTrue,
+    ] {
+        add("DetectionVerdict", v(verdict));
+        add(
+            "DispositionOutcome",
+            v(DispositionOutcome {
+                database: db(),
+                actor: actor(),
+                run_id: run(),
+                reply: DispositionReply {
+                    belief_id: "b-1".into(),
+                    logic_id: "detections/x".into(),
+                    verdict,
+                },
+            }),
+        );
+    }
+
+    // Playbook runs.
+    for execution in executions() {
+        if let Some(failure) = execution.failure() {
+            add("ExecutionFailure", v(failure.clone()));
+            add("FailureKind", v(failure.kind));
+        }
+        add("ExecutionOutcome", v(execution.clone()));
+        add(
+            "RunOutcome",
+            v(RunOutcome {
+                database: db(),
+                run_id: run(),
+                actor: actor(),
+                concept_id: "playbooks/hello".into(),
+                extensions: strings(&["cyber"]),
+                execution,
+            }),
+        );
+    }
+
+    out
+}
+
+#[test]
+fn every_response_type_matches_its_schema() {
+    let components = components();
+    let mut failures = Vec::new();
+    for (name, value) in fixtures() {
+        let validator = validator(&components, name);
+        for e in errors(&validator, &value) {
+            failures.push(format!("{name}: {e}\n  value: {value}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The component names `schema` references, directly or through other components.
+fn reachable(
+    schema: &Value,
+    components: &serde_json::Map<String, Value>,
+    seen: &mut BTreeSet<String>,
+) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(target) = map.get("$ref").and_then(Value::as_str) {
+                let name = target
+                    .strip_prefix(COMPONENTS_PATH)
+                    .unwrap_or_else(|| panic!("a reference outside the components: {target}"));
+                if seen.insert(name.to_string()) {
+                    let component = components
+                        .get(name)
+                        .unwrap_or_else(|| panic!("a reference to a missing component: {name}"));
+                    reachable(component, components, seen);
+                }
+            }
+            for value in map.values() {
+                reachable(value, components, seen);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                reachable(item, components, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `schema` is a bare string, integer, number or boolean with no enumeration
+/// or alternatives, which any value of that type satisfies.
+fn plain_scalar(schema: &Value) -> bool {
+    let scalar = matches!(
+        schema["type"].as_str(),
+        Some("string" | "integer" | "number" | "boolean")
+    );
+    scalar
+        && ["enum", "oneOf", "anyOf", "const"]
+            .iter()
+            .all(|key| schema.get(key).is_none())
+}
+
+#[test]
+fn every_response_schema_has_a_fixture() {
+    let doc = openapi();
+    let doc = doc.as_json();
+    let all = self::components();
+    let mut reached = BTreeSet::new();
+    for item in doc["paths"].as_object().unwrap().values() {
+        for op in item.as_object().unwrap().values() {
+            for (status, response) in op["responses"].as_object().unwrap() {
+                if status.starts_with('2') {
+                    reachable(response, &all, &mut reached);
+                }
+            }
+        }
+    }
+    for name in ["RunOutcome", "ExecutionOutcome"] {
+        reachable(
+            &json!({"$ref": format!("{COMPONENTS_PATH}{name}")}),
+            &all,
+            &mut reached,
+        );
+    }
+    assert!(!reached.is_empty());
+    let named: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
+    let missing: Vec<&String> = reached
+        .iter()
+        .filter(|name| !plain_scalar(&all[name.as_str()]) && !named.contains(name.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "no fixture for {missing:?}");
+
+    let unknown: Vec<&&str> = named.iter().filter(|n| !all.contains_key(**n)).collect();
+    assert!(
+        unknown.is_empty(),
+        "fixtures name no component: {unknown:?}"
+    );
+}
+
+fn deserializes<T: DeserializeOwned>(value: &Value) -> Result<(), String> {
+    serde_json::from_value::<T>(value.clone())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+type Deserializes = fn(&Value) -> Result<(), String>;
+
+/// One example of every request body, with the deserializer of its Rust type.
+fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
+    vec![
+        (
+            "QueryBody",
+            json!({"tql": "match $c isa concept;", "limit": 10}),
+            deserializes::<QueryBody>,
+        ),
+        (
+            "RecallBody",
+            json!({
+                "text": "what changed",
+                "as_of": "2026-12-01T10:00:00Z",
+                "known_at": "2026-12-02T10:00:00Z",
+                "max_chunks": 5,
+            }),
+            deserializes::<RecallBody>,
+        ),
+        (
+            "EpisodeBody",
+            json!({"text": "saw a thing", "event_time": "2026-12-01T10:00:00Z"}),
+            deserializes::<EpisodeBody>,
+        ),
+        (
+            "BeliefBody",
+            json!({
+                "text": "a belief",
+                "evidence": ["e-1"],
+                "method": "human-assertion",
+                "confidence": 0.9,
+                "valid_from": "2026-12-01T10:00:00Z",
+                "valid_to": "2026-12-02T10:00:00Z",
+            }),
+            deserializes::<BeliefBody>,
+        ),
+        (
+            "SupersedeBody",
+            json!({
+                "text": "a better belief",
+                "reason": "corrected",
+                "confidence": 0.8,
+                "valid_from": "2026-12-01T10:00:00Z",
+                "valid_to": "2026-12-02T10:00:00Z",
+                "mode": "correction",
+                "entrenchment": "user-stated",
+            }),
+            deserializes::<SupersedeBody>,
+        ),
+        (
+            "RetractBody",
+            json!({"reason": "wrong", "max_entrenchment": "tool-derived"}),
+            deserializes::<RetractBody>,
+        ),
+        (
+            "AnomalyBody",
+            json!({"claims": ["b-1", "b-2"]}),
+            deserializes::<AnomalyBody>,
+        ),
+        (
+            "RestsOnBody",
+            json!({"resting": "b-2", "assumptions": ["b-1"]}),
+            deserializes::<RestsOnBody>,
+        ),
+        (
+            "ClaimBody",
+            json!({
+                "logic_id": "detections/x",
+                "technique_id": "T1059",
+                "method": "external-tool",
+                "confidence": 0.7,
+                "evidence": ["e-1"],
+            }),
+            deserializes::<ClaimBody>,
+        ),
+        (
+            "DispositionBody",
+            json!({
+                "logic_id": "detections/x",
+                "verdict": "false-positive",
+                "method": "human-assertion",
+                "evidence": ["e-1"],
+            }),
+            deserializes::<DispositionBody>,
+        ),
+    ]
+}
+
+#[test]
+fn every_request_example_validates_and_deserializes() {
+    let components = components();
+    let examples = request_examples();
+    let mut failures = Vec::new();
+    for (name, value, deserialize) in &examples {
+        let validator = validator(&components, name);
+        for e in errors(&validator, value) {
+            failures.push(format!("{name} schema: {e}"));
+        }
+        if let Err(e) = deserialize(value) {
+            failures.push(format!("{name} deserialize: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    let doc = openapi();
+    let mut bodies = BTreeSet::new();
+    for item in doc.as_json()["paths"].as_object().unwrap().values() {
+        for op in item.as_object().unwrap().values() {
+            if let Some(body) = op.get("requestBody") {
+                let target = body["content"]["application/json"]["schema"]["$ref"]
+                    .as_str()
+                    .expect("a request body references a component");
+                bodies.insert(target.trim_start_matches(COMPONENTS_PATH).to_string());
+            }
+        }
+    }
+    let covered: BTreeSet<String> = examples.iter().map(|(n, ..)| n.to_string()).collect();
+    assert_eq!(bodies, covered, "request bodies and examples differ");
+}
+
+#[test]
+fn required_fields_match_the_wire() {
+    let components = components();
+    let fixtures = fixtures();
+    for name in [
+        "ExecutionOutcome",
+        "RunOutcome",
+        "BeliefRow",
+        "PlaybookSummary",
+    ] {
+        let values: Vec<&Value> = fixtures
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, v)| v)
+            .collect();
+        assert!(!values.is_empty(), "no fixture for {name}");
+        let mut always: BTreeSet<&String> = values[0].as_object().unwrap().keys().collect();
+        for value in &values[1..] {
+            let keys: BTreeSet<&String> = value.as_object().unwrap().keys().collect();
+            always = always.intersection(&keys).copied().collect();
+        }
+        let required: BTreeSet<&str> = components[name]["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} has no required list"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let missing: Vec<&&String> = always
+            .iter()
+            .filter(|k| !required.contains(k.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{name}: always serialized but not required: {missing:?}"
+        );
+    }
+}
+
+#[test]
+fn every_route_the_app_serves_is_documented() {
+    let served: BTreeSet<(String, String)> = registered_routes()
+        .into_iter()
+        .map(|(m, p)| (m.as_str().to_ascii_lowercase(), p.to_string()))
+        .collect();
+    assert_eq!(served.len(), registered_routes().len(), "a route repeats");
+
+    let doc = openapi();
+    let mut documented = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for (path, item) in doc.as_json()["paths"].as_object().unwrap() {
+        for (method, op) in item.as_object().unwrap() {
+            documented.insert((method.clone(), path.clone()));
+            let id = op["operationId"].as_str().expect("an operationId");
+            assert!(ids.insert(id.to_string()), "operationId {id} repeats");
+        }
+    }
+    assert_eq!(served, documented);
+}
+
+#[test]
+fn the_validator_refuses_what_the_wire_never_sends() {
+    let components = components();
+    let row = &fixtures()
+        .into_iter()
+        .find(|(n, _)| *n == "BeliefRow")
+        .unwrap()
+        .1;
+    let row_check = validator(&components, "BeliefRow");
+    assert!(errors(&row_check, row).is_empty());
+    for (key, bad) in [
+        ("state", json!("Asserted")),
+        ("recorded_from", json!("yesterday")),
+        ("holds_now", json!(null)),
+    ] {
+        let mut wrong = row.clone();
+        wrong[key] = bad;
+        assert!(!errors(&row_check, &wrong).is_empty(), "{key}: {wrong}");
+    }
+    let mut missing = row.as_object().unwrap().clone();
+    missing.remove("owners");
+    assert!(!errors(&row_check, &Value::Object(missing)).is_empty());
+
+    for (name, key) in [
+        ("BeliefRow", "owner"),
+        ("ExecutionOutcome", "failures"),
+        ("PlaybookSummary", "timeout"),
+        ("QueryOutcome", "row"),
+        ("ConceptValue", "label_"),
+    ] {
+        let (_, fixture) = fixtures().into_iter().find(|(n, _)| *n == name).unwrap();
+        let check = validator(&components, name);
+        assert!(errors(&check, &fixture).is_empty(), "{name}");
+        let mut extra = fixture.clone();
+        extra[key] = json!("x");
+        let refused = errors(&check, &extra);
+        assert!(
+            refused.len() == 1
+                && refused[0].contains("Unevaluated properties")
+                && refused[0].contains(&format!("'{key}'")),
+            "{name}.{key} must be refused only as undeclared: {refused:?}"
+        );
+    }
+
+    let execution = &components["ExecutionOutcome"];
+    let required = execution["required"].as_array().unwrap();
+    assert!(required.contains(&json!("success")), "{execution}");
+}
+
+#[test]
+fn optional_kebab_enums_keep_their_wire_shape() {
+    let doc = openapi();
+    let schemas = &doc.as_json()["components"]["schemas"];
+    let kebab = json!(["axiom", "user-stated", "tool-derived", "inferred", "llm"]);
+    let mut nullable = kebab.as_array().unwrap().clone();
+    nullable.push(Value::Null);
+
+    let row = &schemas["BeliefRow"];
+    assert!(
+        row["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("entrenchment")),
+        "{row}"
+    );
+    let entrenchment = &row["properties"]["entrenchment"];
+    assert_eq!(
+        entrenchment["type"],
+        json!(["string", "null"]),
+        "{entrenchment}"
+    );
+    assert_eq!(
+        entrenchment["enum"],
+        Value::Array(nullable),
+        "{entrenchment}"
+    );
+
+    let check = &schemas["CheckResult"];
+    assert!(
+        !check["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fix")),
+        "{check}"
+    );
+    assert_eq!(check["properties"]["fix"]["type"], "string", "{check}");
+}
