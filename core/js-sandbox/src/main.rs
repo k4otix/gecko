@@ -253,7 +253,7 @@ fn mem_derive(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
 }
 
 /// `mem.supersede(old, text, reason?, opts?)` →
-/// `{ old, text, reason?, confidence?, valid_from?, valid_to?, mode? }`. The reply is
+/// `{ old, text, reason?, confidence?, valid_from?, valid_to?, mode?, method? }`. The reply is
 /// `{ id, mode }`, where `mode` is the supersede mode the host applied.
 fn mem_supersede(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let old = require_str_arg(args, 0, "old")?;
@@ -273,6 +273,7 @@ fn mem_supersede(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
             ("validFrom", "valid_from"),
             ("validTo", "valid_to"),
             ("mode", "mode"),
+            ("method", "method"),
         ],
         &mut payload,
         context,

@@ -12,7 +12,8 @@ tags: [cyber, detection]
 Asserts that the detection `logic_id` (a concept id in this bundle) detects the ATT&CK
 technique `technique_id` (an ATT&CK id such as `T1059.001`, not a concept id).
 
-- `method` says how you know it: `human-assertion`, `external-tool`, and so on.
+- `method` says how you know it: `human-assertion`, `external-tool`, and so on. Over MCP an
+  agent's run may claim only `llm-synthesis` or `external-tool`.
 - `confidence` is in `[0.0, 1.0]`.
 - `evidence`, optional, lists memory ids that back the claim.
 
