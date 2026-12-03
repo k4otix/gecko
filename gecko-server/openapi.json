@@ -638,6 +638,26 @@
         ],
         "type": "object"
       },
+      "BundleKind": {
+        "description": "What kind of source a bundle is parsed from.",
+        "oneOf": [
+          {
+            "const": "okf",
+            "description": "An OKF documentation bundle.",
+            "type": "string"
+          },
+          {
+            "const": "stix",
+            "description": "A STIX 2.1 bundle.",
+            "type": "string"
+          },
+          {
+            "const": "sensors",
+            "description": "A sensors file.",
+            "type": "string"
+          }
+        ]
+      },
       "BundleStatus": {
         "description": "One synced bundle.",
         "properties": {
@@ -1193,6 +1213,60 @@
         ],
         "type": "object"
       },
+      "DownReport": {
+        "description": "The result of `down`.",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "graceful": {
+            "description": "Whether the server stopped on SIGTERM, without SIGKILL.",
+            "type": "boolean"
+          },
+          "guidance": {
+            "description": "What the operator does instead, when the run mode is not orchestrated.",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TypedbMode"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/DownStatus"
+          },
+          "pid": {
+            "description": "The stopped server's process id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "mode",
+          "address",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "DownStatus": {
+        "description": "What `down` found or did.",
+        "oneOf": [
+          {
+            "const": "not_running",
+            "description": "No managed server was running.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "The managed server was stopped.",
+            "type": "string"
+          },
+          {
+            "const": "external_managed",
+            "description": "The run mode leaves the server to the operator.",
+            "type": "string"
+          }
+        ]
+      },
       "DropOutcome": {
         "description": "The result of dropping a database.",
         "properties": {
@@ -1267,6 +1341,116 @@
           "INTERNAL"
         ],
         "type": "string"
+      },
+      "ErrorEnvelope": {
+        "description": "The wire form of a [`RuntimeError`].",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "details": {
+            "description": "Structured data the message alone would lose."
+          },
+          "field": {
+            "description": "The input or config field the error is about, when there is one.",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ExecutionFailure": {
+        "description": "Why a sandboxed run failed.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/FailureKind"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ExecutionOutcome": {
+        "description": "The sandbox's verdict on a run: a success, or a failure with its kind and\nmessage.\n\nIt serializes as `success`, `output`, `duration_ms`, `logs`, `logs_truncated`\nand, for a failure, `failure`; deserializing refuses a value whose `success`\ndisagrees with its `failure`, and reads absent logs as none.",
+        "properties": {
+          "duration_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failure": {
+            "$ref": "#/components/schemas/ExecutionFailure"
+          },
+          "logs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "logs_truncated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "output": true,
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success",
+          "output",
+          "duration_ms",
+          "logs",
+          "logs_truncated"
+        ],
+        "type": "object"
+      },
+      "FailureKind": {
+        "description": "Why a sandboxed execution failed.",
+        "oneOf": [
+          {
+            "const": "script",
+            "description": "The guest ran and reported `\"success\": false`, or its script threw.",
+            "type": "string"
+          },
+          {
+            "const": "timeout",
+            "description": "The run hit its execution timeout.",
+            "type": "string"
+          },
+          {
+            "const": "output_limit",
+            "description": "The guest wrote more stdout than the output cap allows.",
+            "type": "string"
+          },
+          {
+            "const": "trap",
+            "description": "The guest trapped for a reason other than the timeout or output cap.",
+            "type": "string"
+          },
+          {
+            "const": "invalid_output",
+            "description": "The guest's stdout was empty or not JSON.",
+            "type": "string"
+          },
+          {
+            "const": "setup",
+            "description": "The host could not prepare the run: bad run settings, linking or\ninstantiation failed, or the engine did not initialize.",
+            "type": "string"
+          }
+        ]
       },
       "Health": {
         "description": "What the server is and how it is configured, read without reaching TypeDB.",
@@ -1348,6 +1532,372 @@
         ],
         "type": "object"
       },
+      "JobEvent": {
+        "description": "One frame of a job's event stream, numbered by its per-job `seq`.",
+        "oneOf": [
+          {
+            "description": "A runtime progress event.",
+            "properties": {
+              "event": {
+                "$ref": "#/components/schemas/RuntimeEventView"
+              },
+              "type": {
+                "const": "progress",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The job changed stage without finishing.",
+            "properties": {
+              "record": {
+                "$ref": "#/components/schemas/JobRecord"
+              },
+              "type": {
+                "const": "state",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "record"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The job succeeded; the stream's last frame.",
+            "properties": {
+              "record": {
+                "$ref": "#/components/schemas/JobRecord"
+              },
+              "type": {
+                "const": "result",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "record"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The job failed; the stream's last frame.",
+            "properties": {
+              "record": {
+                "$ref": "#/components/schemas/JobRecord"
+              },
+              "type": {
+                "const": "error",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "record"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ],
+        "type": "object"
+      },
+      "JobKind": {
+        "description": "The operation a job runs.",
+        "enum": [
+          "typedb_up",
+          "typedb_down",
+          "model_fetch",
+          "sync_okf",
+          "sync_stix",
+          "sync_sensors",
+          "playbook_run"
+        ],
+        "type": "string"
+      },
+      "JobList": {
+        "description": "The jobs the server holds, newest first.",
+        "properties": {
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/JobRecord"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "JobRecord": {
+        "description": "One job as the store holds it.",
+        "oneOf": [
+          {
+            "description": "Accepted and waiting to start.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "const": "queued",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Doing its work.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "created_at",
+              "started_at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Finished with a result.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "finished_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "result": {
+                "$ref": "#/components/schemas/JobResult"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "const": "succeeded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "created_at",
+              "started_at",
+              "finished_at",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Finished with an error; `started_at` is absent when it failed before starting.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "error": {
+                "$ref": "#/components/schemas/ErrorEnvelope"
+              },
+              "finished_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "created_at",
+              "finished_at",
+              "error"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "database": {
+            "description": "The database the job works on, when it works on one.",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/JobKind"
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "JobResult": {
+        "description": "What a successful job produced, tagged by its kind.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "typedb_up",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/UpReport"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "typedb_down",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/DownReport"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "model_fetch",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/ModelFetchOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "sync_okf",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/SyncOkfOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "sync_stix",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/SyncStixOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "sync_sensors",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/SyncSensorsOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "playbook_run",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/RunOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "JobStatus": {
+        "description": "A job's lifecycle stage, without the data each stage carries.",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed"
+        ],
+        "type": "string"
+      },
       "LogSourceToAdd": {
         "description": "A log source to collect.",
         "properties": {
@@ -1389,6 +1939,55 @@
           "data_components"
         ],
         "type": "object"
+      },
+      "ModelFetchOutcome": {
+        "description": "The result of `model fetch`.",
+        "properties": {
+          "dest": {
+            "description": "The directory the model is staged in.",
+            "type": "string"
+          },
+          "files": {
+            "description": "The files downloaded; empty on a cache hit.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ModelFetchStatus"
+          },
+          "source": {
+            "description": "The mirror or HuggingFace base URL the files come from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id",
+          "dest",
+          "source",
+          "outcome",
+          "files"
+        ],
+        "type": "object"
+      },
+      "ModelFetchStatus": {
+        "description": "Whether `model fetch` downloaded anything.",
+        "oneOf": [
+          {
+            "const": "cache_hit",
+            "description": "Every required file was already staged.",
+            "type": "string"
+          },
+          {
+            "const": "downloaded",
+            "description": "The files in `files` were downloaded.",
+            "type": "string"
+          }
+        ]
       },
       "NodeKind": {
         "description": "What a provenance node is.",
@@ -2185,6 +2784,517 @@
         ],
         "type": "object"
       },
+      "RunOutcome": {
+        "description": "The result of `run`. A playbook that ran and failed is still an outcome, with\n`execution.success` false.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "execution": {
+            "$ref": "#/components/schemas/ExecutionOutcome"
+          },
+          "extensions": {
+            "description": "The activated extensions, in registration order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "description": "The host-minted id of this run, stamped on every belief it wrote.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "run_id",
+          "actor",
+          "concept_id",
+          "extensions",
+          "execution"
+        ],
+        "type": "object"
+      },
+      "RuntimeEventView": {
+        "description": "A serializable view of a [`RuntimeEvent`], tagged by `name`, for clients that\nreceive progress over the wire. Each variant mirrors the event variant of the\nsame name; paths are rendered as strings.",
+        "oneOf": [
+          {
+            "description": "See [`RuntimeEvent::BringingUpTypeDb`].",
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "name": {
+                "const": "bringing_up_type_db",
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "address"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::DownloadingTypeDb`].",
+            "properties": {
+              "archive": {
+                "type": "string"
+              },
+              "name": {
+                "const": "downloading_type_db",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "archive",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ParsingBundle`].",
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/BundleKind"
+              },
+              "name": {
+                "const": "parsing_bundle",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::BundleConceptsFound`].",
+            "properties": {
+              "bundle_name": {
+                "type": "string"
+              },
+              "count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "database": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/BundleKind"
+              },
+              "name": {
+                "const": "bundle_concepts_found",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "count",
+              "bundle_name",
+              "database"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::StixLinking`].",
+            "properties": {
+              "name": {
+                "const": "stix_linking",
+                "type": "string"
+              },
+              "requirements": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "typed": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "typed",
+              "requirements"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::BundleWarning`].",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "name": {
+                "const": "bundle_warning",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::SyncCompleted`].",
+            "properties": {
+              "name": {
+                "const": "sync_completed",
+                "type": "string"
+              },
+              "result": {
+                "$ref": "#/components/schemas/SyncResult"
+              }
+            },
+            "required": [
+              "name",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::SensorNotice`].",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "name": {
+                "const": "sensor_notice",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::FetchingModel`].",
+            "properties": {
+              "dest": {
+                "type": "string"
+              },
+              "mirror": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "model_id": {
+                "type": "string"
+              },
+              "name": {
+                "const": "fetching_model",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "model_id",
+              "dest",
+              "mirror",
+              "source"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::FetchingModelFile`].",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "name": {
+                "const": "fetching_model_file",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "filename",
+              "url"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ModelFileProgress`]; `total` is null when the server\nannounced no size.",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "name": {
+                "const": "model_file_progress",
+                "type": "string"
+              },
+              "received": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "filename",
+              "received",
+              "total"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ModelFileVerified`].",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "name": {
+                "const": "model_file_verified",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "filename"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ModelFileHashed`].",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "name": {
+                "const": "model_file_hashed",
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "filename",
+              "sha256"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ModelFetchEnded`].",
+            "properties": {
+              "name": {
+                "const": "model_fetch_ended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::DatabaseDropped`].",
+            "properties": {
+              "database": {
+                "type": "string"
+              },
+              "name": {
+                "const": "database_dropped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "database"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::IndexRemoved`].",
+            "properties": {
+              "name": {
+                "const": "index_removed",
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "path"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::IndexWarning`].",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "name": {
+                "const": "index_warning",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::IndexNotSaved`].",
+            "properties": {
+              "database": {
+                "type": "string"
+              },
+              "name": {
+                "const": "index_not_saved",
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "database",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::ExecutingPlaybook`].",
+            "properties": {
+              "concept_id": {
+                "type": "string"
+              },
+              "name": {
+                "const": "executing_playbook",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "concept_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::PlaybookResolved`].",
+            "properties": {
+              "concept_id": {
+                "type": "string"
+              },
+              "engine": {
+                "type": "string"
+              },
+              "extensions": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "const": "playbook_resolved",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "concept_id",
+              "extensions",
+              "engine"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::PlaybookLog`].",
+            "properties": {
+              "line": {
+                "type": "string"
+              },
+              "name": {
+                "const": "playbook_log",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "line"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "See [`RuntimeEvent::PlaybookLogsTruncated`].",
+            "properties": {
+              "limit_bytes": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limit_lines": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "const": "playbook_logs_truncated",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "limit_bytes",
+              "limit_lines"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SchemaInitOutcome": {
         "description": "The result of `schema-init`.",
         "properties": {
@@ -2521,6 +3631,176 @@
         ],
         "type": "object"
       },
+      "SyncOkfOutcome": {
+        "description": "The result of syncing an OKF bundle.",
+        "properties": {
+          "bundle_name": {
+            "type": "string"
+          },
+          "concepts_found": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SyncResult"
+          },
+          "warnings": {
+            "description": "What the parser skipped or could not read.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "bundle_name",
+          "concepts_found",
+          "warnings",
+          "result"
+        ],
+        "type": "object"
+      },
+      "SyncResult": {
+        "description": "Results of a bundle sync operation.",
+        "properties": {
+          "citations_attempted": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_deleted": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_inserted": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_released": {
+            "description": "Concepts this bundle dropped that another bundle still contains: only this\nbundle's containment was removed.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_retired": {
+            "description": "Concepts this sync newly retired: dropped from the bundle while a belief\nedge references them. A concept already retired counts as neither retired\nnor deleted.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_skipped": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concepts_updated": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "links_attempted": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "supersessions_attempted": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "concepts_inserted",
+          "concepts_updated",
+          "concepts_skipped",
+          "concepts_deleted",
+          "concepts_released",
+          "concepts_retired",
+          "links_attempted",
+          "citations_attempted",
+          "supersessions_attempted"
+        ],
+        "type": "object"
+      },
+      "SyncSensorsOutcome": {
+        "description": "The result of syncing a sensor file.",
+        "properties": {
+          "bundle_name": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "notices": {
+            "description": "What the file declares that ATT&CK does not use.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SyncResult"
+          },
+          "sensors_found": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "bundle_name",
+          "sensors_found",
+          "result",
+          "notices"
+        ],
+        "type": "object"
+      },
+      "SyncStixOutcome": {
+        "description": "The result of syncing a STIX bundle.",
+        "properties": {
+          "analytic_requirements": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bundle_name": {
+            "type": "string"
+          },
+          "concepts_found": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SyncResult"
+          },
+          "typed_relations": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "bundle_name",
+          "concepts_found",
+          "typed_relations",
+          "analytic_requirements",
+          "result"
+        ],
+        "type": "object"
+      },
       "TacticCoverage": {
         "description": "One live tactic's live techniques and its gaps.",
         "properties": {
@@ -2582,6 +3862,26 @@
           "role"
         ],
         "type": "string"
+      },
+      "TypedbMode": {
+        "description": "How GECKO obtains the TypeDB server.",
+        "oneOf": [
+          {
+            "const": "orchestrated",
+            "description": "GECKO downloads/manages the TypeDB server itself. This is the\ndefault (best local UX — `gecko up` manages a pinned TypeDB child).",
+            "type": "string"
+          },
+          {
+            "const": "compose",
+            "description": "TypeDB is brought up via a bundled `docker compose` stack.",
+            "type": "string"
+          },
+          {
+            "const": "external",
+            "description": "GECKO connects to an externally-managed TypeDB at `endpoint`.",
+            "type": "string"
+          }
+        ]
       },
       "UndetectedTechnique": {
         "description": "A live technique with no claim holding now.",
@@ -2656,6 +3956,61 @@
           {
             "const": "no-analytic",
             "description": "ATT&CK gives no live analytic there.",
+            "type": "string"
+          }
+        ]
+      },
+      "UpReport": {
+        "description": "The result of `up`.",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "guidance": {
+            "description": "What the operator does instead, when the run mode is not orchestrated.",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/TypedbMode"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/UpStatus"
+          },
+          "pid": {
+            "description": "The started server's process id.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pinned_version": {
+            "description": "The TypeDB version GECKO orchestrates.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "address",
+          "pinned_version",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "UpStatus": {
+        "description": "What `up` found or did.",
+        "oneOf": [
+          {
+            "const": "already_running",
+            "description": "A server already answered at the address.",
+            "type": "string"
+          },
+          {
+            "const": "started",
+            "description": "A managed server was started and is ready.",
+            "type": "string"
+          },
+          {
+            "const": "external_managed",
+            "description": "The run mode leaves the server to the operator.",
             "type": "string"
           }
         ]
@@ -6056,6 +7411,321 @@
         "summary": "The server's version and configuration; needs no TypeDB",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v0/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "parameters": [
+          {
+            "description": "Only the jobs working on this database.",
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the jobs at this stage.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/JobStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The jobs the server holds, newest first",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v0/jobs/{id}": {
+      "get": {
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRecord"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One job's record",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/api/v0/jobs/{id}/events": {
+      "get": {
+        "operationId": "jobEvents",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Resume after this event's seq. A value that is not a seq the job has reached replays from the start.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobEvent"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "A job's events as server-sent events, ending with its outcome",
+        "tags": [
+          "jobs"
         ]
       }
     }

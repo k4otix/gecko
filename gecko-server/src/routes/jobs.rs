@@ -1,0 +1,410 @@
+//! Job listing, lookup and the per-job SSE event stream.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::response::sse::{Event, KeepAlive, KeepAliveStream, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use gecko_runtime::RuntimeError;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiQuery, ApiResult};
+use crate::jobs::{JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore};
+use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, ParamIn, Schemas};
+use crate::state::AppState;
+
+const TAG: &str = "jobs";
+
+/// The header a reconnecting `EventSource`-style client names its last seen event in.
+const LAST_EVENT_ID: &str = "last-event-id";
+
+/// The filters of a job list.
+#[derive(Deserialize, JsonSchema)]
+pub struct JobListQuery {
+    /// Only the jobs working on this database.
+    pub database: Option<String>,
+    /// Only the jobs at this stage.
+    pub status: Option<JobStatus>,
+}
+
+/// The jobs the server holds, newest first.
+#[derive(Serialize, JsonSchema)]
+pub struct JobList {
+    pub jobs: Vec<JobRecord>,
+}
+
+/// The `{id}` path segment, parsed as a job id; anything else is `400 INVALID_INPUT`.
+pub struct JobIdPath(pub JobId);
+
+impl FromRequestParts<AppState> for JobIdPath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let Path(raw) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|e| ApiError::invalid_input("id", e.body_text()))?;
+        raw.parse()
+            .map(JobIdPath)
+            .map_err(|_| ApiError::invalid_input("id", "id must be a job id (a UUID)"))
+    }
+}
+
+impl DescribeInput for JobIdPath {
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_parameter(
+            "id",
+            ParamIn::Path,
+            true,
+            json!({"type": "string", "format": "uuid"}),
+        );
+    }
+}
+
+/// The `Last-Event-ID` header as a seq. An absent or unparsable value is `None`, so a
+/// stale or foreign id replays from the start instead of failing.
+pub struct LastEventId(pub Option<u64>);
+
+impl<S: Send + Sync> FromRequestParts<S> for LastEventId {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        let seq = parts
+            .headers
+            .get(LAST_EVENT_ID)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok());
+        Ok(LastEventId(seq))
+    }
+}
+
+impl DescribeInput for LastEventId {
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_parameter(
+            "Last-Event-ID",
+            ParamIn::Header,
+            false,
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Resume after this event's seq. A value that is not a \
+                                seq the job has reached replays from the start.",
+            }),
+        );
+    }
+}
+
+/// A job's events as `text/event-stream`: each frame's `id` is its seq, its `event`
+/// its type and its `data` the [`JobEvent`].
+pub struct JobEventStream(Sse<KeepAliveStream<BoxStream<'static, Result<Event, axum::Error>>>>);
+
+impl IntoResponse for JobEventStream {
+    fn into_response(self) -> Response {
+        self.0.into_response()
+    }
+}
+
+/// Adds the job routes to `r`.
+pub fn routes(r: ApiRouter) -> ApiRouter {
+    r.get(
+        "/api/v0/jobs",
+        Op {
+            id: "listJobs",
+            summary: "The jobs the server holds, newest first",
+            tag: TAG,
+            errors: &["INVALID_INPUT"],
+        },
+        list,
+    )
+    .get(
+        "/api/v0/jobs/{id}",
+        Op {
+            id: "getJob",
+            summary: "One job's record",
+            tag: TAG,
+            errors: &["INVALID_INPUT", "NOT_FOUND"],
+        },
+        get,
+    )
+    .get(
+        "/api/v0/jobs/{id}/events",
+        Op {
+            id: "jobEvents",
+            summary: "A job's events as server-sent events, ending with its outcome",
+            tag: TAG,
+            errors: &["INVALID_INPUT", "NOT_FOUND"],
+        },
+        events,
+    )
+}
+
+async fn list(
+    State(state): State<AppState>,
+    ApiQuery(q): ApiQuery<JobListQuery>,
+) -> ApiResult<JobList> {
+    Ok(ApiJson(JobList {
+        jobs: state.jobs.list(q.database.as_deref(), q.status),
+    }))
+}
+
+async fn get(State(state): State<AppState>, JobIdPath(id): JobIdPath) -> ApiResult<JobRecord> {
+    state
+        .jobs
+        .get(&id)
+        .map(ApiJson)
+        .ok_or_else(|| not_found(id))
+}
+
+async fn events(
+    State(state): State<AppState>,
+    JobIdPath(id): JobIdPath,
+    LastEventId(after): LastEventId,
+) -> Result<JobEventStream, ApiError> {
+    let events = job_events(state.jobs.clone(), id, after, state.shutdown.clone())
+        .ok_or_else(|| not_found(id))?;
+    let frames = events.map(|event| sse_frame(&event));
+    Ok(JobEventStream(
+        Sse::new(frames.boxed()).keep_alive(KeepAlive::default()),
+    ))
+}
+
+fn not_found(id: JobId) -> ApiError {
+    RuntimeError::NotFound {
+        resource: "job".into(),
+        id: id.to_string(),
+        message: format!("no job {id}"),
+    }
+    .into()
+}
+
+/// `event` as an SSE frame; a frame that cannot be serialized fails the response body
+/// instead of sending something else under its id.
+fn sse_frame(event: &JobEvent) -> Result<Event, axum::Error> {
+    let name = match event.frame {
+        JobFrame::Progress { .. } => "progress",
+        JobFrame::State { .. } => "state",
+        JobFrame::Result { .. } => "result",
+        JobFrame::Error { .. } => "error",
+    };
+    Event::default()
+        .id(event.seq.to_string())
+        .event(name)
+        .json_data(event)
+}
+
+/// Where one subscriber's stream stands.
+struct Cursor {
+    store: JobStore,
+    id: JobId,
+    /// The client's `Last-Event-ID`, the resume point until a frame is sent.
+    resume: Option<u64>,
+    last_sent: Option<u64>,
+    backlog: VecDeque<JobEvent>,
+    live: Option<broadcast::Receiver<JobEvent>>,
+    shutdown: CancellationToken,
+    done: bool,
+}
+
+impl Cursor {
+    /// Whether to send `event`, or `None` to end the stream. A frame at or below the
+    /// last one sent is skipped; a terminal frame is sent unless already sent, and
+    /// ends the stream either way.
+    fn admit(&mut self, event: &JobEvent) -> Option<bool> {
+        let terminal = event.is_terminal();
+        if self.last_sent.is_some_and(|last| event.seq <= last) {
+            return (!terminal).then_some(false);
+        }
+        self.last_sent = Some(event.seq);
+        self.done = terminal;
+        Some(true)
+    }
+
+    /// Replaces the backlog and channel with a fresh subscription after the last
+    /// frame sent; `false` when the store no longer holds the job.
+    fn resubscribe(&mut self) -> bool {
+        match self
+            .store
+            .subscribe(&self.id, self.last_sent.or(self.resume))
+        {
+            Some(sub) => {
+                self.backlog = sub.backlog.into();
+                self.live = sub.live;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn next(&mut self) -> Option<JobEvent> {
+        loop {
+            if self.done || self.shutdown.is_cancelled() {
+                return None;
+            }
+            let event = match self.backlog.pop_front() {
+                Some(event) => event,
+                None => {
+                    let live = self.live.as_mut()?;
+                    let received = tokio::select! {
+                        biased;
+                        _ = self.shutdown.cancelled() => return None,
+                        received = live.recv() => received,
+                    };
+                    match received {
+                        Ok(event) => event,
+                        Err(RecvError::Closed) => return None,
+                        Err(RecvError::Lagged(_)) => {
+                            if !self.resubscribe() {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            if self.admit(&event)? {
+                return Some(event);
+            }
+        }
+    }
+}
+
+/// The events of job `id` after `after`: the buffered ones, then the live ones, ending
+/// with the job's terminal frame, when the job is evicted, or when `shutdown` is
+/// cancelled. `None` when the store does not hold the job.
+pub fn job_events(
+    store: JobStore,
+    id: JobId,
+    after: Option<u64>,
+    shutdown: CancellationToken,
+) -> Option<impl Stream<Item = JobEvent> + Send + 'static> {
+    let sub = store.subscribe(&id, after)?;
+    let cursor = Cursor {
+        store,
+        id,
+        resume: after,
+        last_sent: None,
+        backlog: sub.backlog.into(),
+        live: sub.live,
+        shutdown,
+        done: false,
+    };
+    Some(stream::unfold(cursor, |mut cursor| async move {
+        let event = cursor.next().await?;
+        Some((event, cursor))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use chrono::{TimeZone, Utc};
+    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus, RuntimeEventView};
+
+    use super::*;
+    use crate::jobs::{DEFAULT_BROADCAST_CAPACITY, JobHandle, JobKind, JobResult};
+
+    fn job(store: &JobStore) -> JobHandle {
+        store
+            .create(JobId::new(), JobKind::ModelFetch, None)
+            .unwrap()
+    }
+
+    fn warn(handle: &JobHandle, n: usize) {
+        handle.progress(RuntimeEventView::BundleWarning {
+            message: format!("warning {n}"),
+        });
+    }
+
+    fn result() -> JobResult {
+        JobResult::ModelFetch(ModelFetchOutcome {
+            model_id: "m".into(),
+            dest: "/models/m".into(),
+            source: "https://example.invalid".into(),
+            outcome: ModelFetchStatus::CacheHit,
+            files: Vec::new(),
+        })
+    }
+
+    async fn seqs(stream: impl Stream<Item = JobEvent>) -> Vec<u64> {
+        stream.map(|e| e.seq).collect().await
+    }
+
+    #[tokio::test]
+    async fn a_lagging_stream_resubscribes_without_gap_or_repeat() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        let stream =
+            job_events(store.clone(), handle.id(), None, CancellationToken::new()).unwrap();
+        for n in 0..50 {
+            warn(&handle, n);
+        }
+        handle.finish(Ok(result()));
+        assert_eq!(seqs(stream).await, (1..=52).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_stream_that_lags_before_sending_does_not_repeat() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        warn(&handle, 0);
+        let stream = job_events(
+            store.clone(),
+            handle.id(),
+            Some(2),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        for n in 1..50 {
+            warn(&handle, n);
+        }
+        handle.finish(Ok(result()));
+        assert_eq!(seqs(stream).await, (3..=52).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_when_its_job_is_evicted_while_it_lags() {
+        let now = Arc::new(AtomicI64::new(1_800_000_000));
+        let clock = now.clone();
+        let store = JobStore::with_clock(Arc::new(move || {
+            Utc.timestamp_opt(clock.load(Ordering::SeqCst), 0).unwrap()
+        }));
+        let handle = job(&store);
+        handle.running();
+        let stream =
+            job_events(store.clone(), handle.id(), None, CancellationToken::new()).unwrap();
+        for n in 0..(DEFAULT_BROADCAST_CAPACITY + 10) {
+            warn(&handle, n);
+        }
+        handle.finish(Ok(result()));
+        now.fetch_add(2 * 3600, Ordering::SeqCst);
+        job(&store);
+        assert!(
+            store.get(&handle.id()).is_none(),
+            "the finished job was evicted"
+        );
+        // The state frame was buffered; the lagged channel then finds no job.
+        assert_eq!(seqs(stream).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_at_once_when_shutdown_was_already_signalled() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let stream = job_events(store.clone(), handle.id(), None, shutdown).unwrap();
+        assert_eq!(seqs(stream).await, Vec::<u64>::new());
+    }
+}

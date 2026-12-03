@@ -6,6 +6,7 @@ use gecko_runtime::GeckoRuntime;
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::policy::AllowedRoots;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::ServerConfig;
 use crate::jobs::JobStore;
@@ -28,6 +29,9 @@ pub struct AppState {
     pub runs: Arc<Semaphore>,
     /// Every job the server holds, active and recently finished.
     pub jobs: JobStore,
+    /// Cancelled when the server stops waiting for running jobs; open event streams
+    /// end then.
+    pub shutdown: CancellationToken,
 }
 
 impl AppState {
@@ -51,6 +55,7 @@ impl AppState {
             roots: Arc::new(AllowedRoots::default()),
             runs,
             jobs: JobStore::default(),
+            shutdown: CancellationToken::new(),
         }
     }
 
