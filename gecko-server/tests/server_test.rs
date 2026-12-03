@@ -421,3 +421,156 @@ fn a_non_utf8_token_variable_is_refused() {
     assert!(stderr.contains("GECKO_SERVER_TOKEN"), "{stderr}");
     assert!(stderr.contains("UTF-8"), "{stderr}");
 }
+
+/// A playbook that spins until its `timeout-ms` stops it.
+fn spin_playbook(timeout_ms: u64) -> String {
+    format!(
+        "---\ntype: playbook\ntitle: spin\nengine: quickjs\ntimeout-ms: {timeout_ms}\n---\n\n\
+         # spin\n\n```javascript\nwhile (true) {{}}\n```\n"
+    )
+}
+
+/// A throwaway database holding `playbooks/spin`, which spins for `timeout_ms`.
+async fn synced_spin(timeout_ms: u64) -> common::Throwaway {
+    let guard = common::Throwaway(common::throwaway_name());
+    let dir = tempfile::tempdir().unwrap();
+    let okf = dir.path();
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(
+        okf.join("bundle.json"),
+        json!({ "name": guard.0 }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(okf.join("playbooks/spin.md"), spin_playbook(timeout_ms)).unwrap();
+    common::runtime()
+        .database(guard.0.clone())
+        .sync_okf(okf)
+        .await
+        .expect("sync the playbook");
+    guard
+}
+
+/// Starts a run of `playbooks/spin` in `db` and returns its job id.
+fn start_spin(server: &Server, db: &str) -> String {
+    let (status, body) = post(
+        server,
+        &format!("/api/v0/db/{db}/playbooks/run?id=playbooks/spin"),
+        &json!({}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    body["id"].as_str().expect("a job id").to_string()
+}
+
+/// Opens the event stream of job `id`; once this returns the connection is open, and
+/// the handle yields the whole body when the server ends it.
+fn open_events(server: &Server, id: &str) -> std::thread::JoinHandle<String> {
+    let res = agent()
+        .get(server.url(&format!("/api/v0/jobs/{id}/events")))
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .call()
+        .expect("GET events");
+    assert_eq!(res.status().as_u16(), 200);
+    let mut reader = res.into_body().into_reader();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = reader.read_to_string(&mut text);
+        text
+    })
+}
+
+/// The `(event, data)` pairs of an SSE body.
+fn sse_frames(body: &str) -> Vec<(String, Value)> {
+    body.split("\n\n")
+        .filter_map(|block| {
+            let mut event = None;
+            let mut data = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data = Some(serde_json::from_str(v.trim()).expect("JSON data"));
+                }
+            }
+            Some((event?, data?))
+        })
+        .collect()
+}
+
+/// Every stderr line of an exited server.
+fn exited_log(server: &Server) -> Vec<String> {
+    let mut log = Vec::new();
+    while let Ok(line) = server.log.recv_timeout(Duration::from_secs(5)) {
+        log.push(line);
+    }
+    log
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_waits_for_a_short_running_job() {
+    let db = synced_spin(1_000).await;
+    let setup = Setup::new(false, "");
+    let mut server = Server::start(&setup);
+    let id = start_spin(&server, &db.0);
+    let events = open_events(&server, &id);
+
+    let status = server
+        .terminate(Duration::from_secs(20))
+        .expect("the server did not exit within 20 s of SIGTERM");
+    let log = exited_log(&server);
+    assert!(status.success(), "{status:?}; stderr:\n{}", log.join("\n"));
+
+    let body = events.join().unwrap();
+    let frames = sse_frames(&body);
+    let (event, data) = frames.last().expect("a frame");
+    assert_eq!(event, "result", "{body}");
+    assert_eq!(data["record"]["status"], "succeeded", "{body}");
+    assert_eq!(data["record"]["id"], id.as_str(), "{body}");
+    assert!(
+        log.iter().any(|l| l.contains("every running job finished")),
+        "no drain logged:\n{}",
+        log.join("\n")
+    );
+    assert!(
+        !log.iter().any(|l| l.contains("abandoning")),
+        "{}",
+        log.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_with_an_open_stream_exits_within_the_deadline() {
+    let db = synced_spin(60_000).await;
+    let setup = Setup::new(false, "");
+    let mut server = Server::start(&setup);
+    let id = start_spin(&server, &db.0);
+    let events = open_events(&server, &id);
+
+    let status = server
+        .terminate(Duration::from_secs(20))
+        .expect("the server did not exit within 20 s of SIGTERM");
+    let log = exited_log(&server);
+    assert!(status.success(), "{status:?}; stderr:\n{}", log.join("\n"));
+
+    let body = events.join().unwrap();
+    assert!(
+        sse_frames(&body)
+            .iter()
+            .all(|(event, _)| event != "result" && event != "error"),
+        "the abandoned job sent a terminal frame: {body}"
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.contains("1 job still running after 10 s; abandoning it")),
+        "no abandonment logged:\n{}",
+        log.join("\n")
+    );
+    // Closing the streams lets the server stop at once, without waiting out the
+    // in-flight request limit.
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("in-flight requests did not finish")),
+        "{}",
+        log.join("\n")
+    );
+}

@@ -250,10 +250,28 @@ impl Cursor {
         }
     }
 
+    /// The job's terminal frame when it finished before the shutdown and this stream
+    /// has not sent it yet; the stream ends after it either way.
+    fn terminal_at_shutdown(&mut self) -> Option<JobEvent> {
+        self.done = true;
+        self.live = None;
+        let after = self.last_sent.unwrap_or(self.resume);
+        let terminal = self
+            .store
+            .subscribe(&self.id, Some(after))?
+            .backlog
+            .into_iter()
+            .find(JobEvent::is_terminal)?;
+        self.admit(&terminal)?.then_some(terminal)
+    }
+
     async fn next(&mut self) -> Option<JobEvent> {
         loop {
-            if self.done || self.shutdown.is_cancelled() {
+            if self.done {
                 return None;
+            }
+            if self.shutdown.is_cancelled() {
+                return self.terminal_at_shutdown();
             }
             let event = match self.backlog.pop_front() {
                 Some(event) => event,
@@ -261,7 +279,7 @@ impl Cursor {
                     let live = self.live.as_mut()?;
                     let received = tokio::select! {
                         biased;
-                        _ = self.shutdown.cancelled() => return None,
+                        _ = self.shutdown.cancelled() => return self.terminal_at_shutdown(),
                         received = live.recv() => received,
                     };
                     match received {
@@ -285,7 +303,8 @@ impl Cursor {
 
 /// The events of job `id` after `after`: the buffered ones, then the live ones, ending
 /// with the job's terminal frame, when the job is evicted, or when `shutdown` is
-/// cancelled. `None` when the store does not hold the job.
+/// cancelled (after the terminal frame of a job that had finished by then, if it was
+/// not yet sent). `None` when the store does not hold the job.
 pub fn job_events(
     store: JobStore,
     id: JobId,
@@ -441,6 +460,26 @@ mod tests {
         );
         // The state frame was buffered; the lagged channel then finds no job.
         assert_eq!(seqs(stream).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn a_job_finished_before_the_shutdown_still_sends_its_terminal_frame() {
+        let store = JobStore::new(4);
+        let handle = job(&store);
+        handle.running();
+        let shutdown = CancellationToken::new();
+        let mut stream =
+            Box::pin(job_events(store.clone(), handle.id(), None, shutdown.clone()).unwrap());
+        assert_eq!(stream.next().await.map(|e| e.seq), Some(1));
+        warn(&handle, 0);
+        handle.finish(Ok(result()));
+        shutdown.cancel();
+        let rest: Vec<u64> = stream.map(|e| e.seq).collect().await;
+        assert_eq!(
+            rest,
+            [3],
+            "the terminal frame is sent, then the stream ends"
+        );
     }
 
     #[tokio::test]
