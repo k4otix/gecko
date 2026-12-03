@@ -338,14 +338,12 @@ fn compile(wasm: &[u8], cache_dir: Option<&Path>) -> Result<Guest> {
     config.epoch_interruption(true);
 
     if let Some(dir) = cache_dir {
-        let mut cache_config = CacheConfig::new();
-        cache_config.with_directory(dir);
-        match Cache::new(cache_config) {
+        match open_cache(dir) {
             Ok(cache) => {
                 config.cache(Some(cache));
             }
             Err(e) => tracing::warn!(
-                "guest compile cache {} unavailable, compiling in memory: {e:#}",
+                "guest compile cache {} unavailable, compiling in memory: {e}",
                 dir.display()
             ),
         }
@@ -361,6 +359,69 @@ fn compile(wasm: &[u8], cache_dir: Option<&Path>) -> Result<Guest> {
         module,
         _ticker: ticker,
     })
+}
+
+/// The wasmtime compile cache in `dir`, after [`check_cache_dir`] accepts it.
+fn open_cache(dir: &Path) -> std::result::Result<Cache, String> {
+    check_cache_dir(dir)?;
+    let mut cache_config = CacheConfig::new();
+    cache_config.with_directory(dir);
+    Cache::new(cache_config).map_err(|e| format!("{e:#}"))
+}
+
+/// Accepts `dir` as a compile cache, creating it (mode `0o700` on Unix) when it is
+/// missing. The cache holds native code the host loads unchecked, so `dir` must be
+/// absolute and, on Unix, a real directory (not a symlink) owned by the effective
+/// user and writable by no one else.
+fn check_cache_dir(dir: &Path) -> std::result::Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("the path is not absolute".to_string());
+    }
+    if let Err(e) = std::fs::symlink_metadata(dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("cannot read it: {e}"));
+        }
+        create_private_dir(dir).map_err(|e| format!("cannot create it: {e}"))?;
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read it: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("it is a symlink".to_string());
+    }
+    if !meta.is_dir() {
+        return Err("it is not a directory".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` takes no arguments, cannot fail, and touches no memory.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "it is owned by uid {}, not the effective uid {euid}",
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "it is writable by group or others (mode {:o})",
+                meta.mode() & 0o777
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` and any missing parents, each with mode `0o700` on Unix whatever
+/// the umask.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 pub struct WasmExecutor {
@@ -1005,6 +1066,53 @@ gecko.callExtension("t", "f", {});
         let silent = WasmExecutor { guest: relative };
         let r = evaluate_with(&silent, "", None).await;
         assert_eq!(r.failure_kind(), Some(FailureKind::InvalidOutput));
+    }
+
+    #[test]
+    fn a_missing_cache_directory_is_created_private() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a").join("wasmtime");
+        check_cache_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for mode in [0o775, 0o757] {
+            let dir = root.path().join(format!("m{mode:o}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = check_cache_dir(&dir).unwrap_err();
+            assert!(err.contains("writable by group or others"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cache_directory_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        create_private_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(check_cache_dir(&link).unwrap_err(), "it is a symlink");
+    }
+
+    #[test]
+    fn a_file_is_not_a_cache_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(check_cache_dir(&file).unwrap_err(), "it is not a directory");
     }
 
     /// Every file below `dir`.

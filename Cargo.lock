@@ -1759,6 +1759,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "gecko-extension-api",
+ "libc",
  "pulldown-cmark",
  "regex",
  "serde",

@@ -75,8 +75,12 @@ thread that advances the engine's epoch for timeouts. The compile goes through
 wasmtime's compile cache in `<cache root>/wasmtime/`, so a machine compiles a given
 guest once and later processes load it from disk. `GECKO_WASMTIME_CACHE_DIR`
 overrides that directory; the repository's `.cargo/config.toml` points it at
-`target/wasmtime-cache` so every test process shares one compile. The cache is
-best-effort: one that cannot open (a relative path, say) is logged and the guest
+`target/wasmtime-cache` so every test process shares one compile. The host loads
+cached native code unchecked, so it uses a cache directory only when the path is
+absolute and, on Unix, a real directory (not a symlink) owned by the effective user
+and not writable by group or others; a missing one is created with mode `0o700`.
+Pre-create a shared one with `mkdir -m 700`, or let gecko create it. The cache is
+best-effort: a directory it refuses, or one that cannot open, is logged and the guest
 compiles in memory. wasmtime keys each entry by the module bytes, its own version
 and the engine configuration, so a rebuilt guest or a wasmtime bump compiles anew.
 
