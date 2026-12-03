@@ -1,12 +1,8 @@
 //! Server health, doctor, and the database lifecycle routes.
 
-use std::future::Future;
-
 use axum::extract::State;
 use gecko_runtime::doctor::{self, DoctorReport};
-use gecko_runtime::{
-    DatabasesOutcome, DropOutcome, RuntimeError, SchemaInitOutcome, StatusOutcome, Watermark,
-};
+use gecko_runtime::{DatabasesOutcome, DropOutcome, SchemaInitOutcome, StatusOutcome, Watermark};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -15,6 +11,7 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
 use crate::openapi::{ApiRouter, Op};
+use crate::routes::run_held;
 use crate::state::AppState;
 
 const TAG: &str = "system";
@@ -189,24 +186,6 @@ async fn watermark(PlainDb(db): PlainDb) -> ApiResult<Watermark> {
 /// The exclusive hold on `db` for a request of `kind`, or `409 CONFLICT`.
 fn hold(state: &AppState, db: &str, kind: HoldKind) -> Result<HoldGuard, ApiError> {
     Ok(state.locks.try_exclusive(db, Holder::request(kind))?)
-}
-
-/// Runs `work` to completion on its own task with `guard` held, so a dropped
-/// connection never cancels it half-way; the hold is released when `work` ends.
-async fn run_held<T, F>(guard: HoldGuard, work: F) -> ApiResult<T>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, RuntimeError>> + Send + 'static,
-{
-    let task = tokio::spawn(async move {
-        let outcome = work.await;
-        drop(guard);
-        outcome
-    });
-    match task.await {
-        Ok(outcome) => Ok(ApiJson(outcome?)),
-        Err(e) => Err(RuntimeError::internal("the request's task failed", e).into()),
-    }
 }
 
 #[cfg(test)]

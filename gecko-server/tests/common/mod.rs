@@ -1,10 +1,11 @@
 //! Helpers shared by the live-TypeDB route tests: the real `app()` over
 //! `localhost:1729` and throwaway databases that delete themselves.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Method, Request, header};
+use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
 use http_body_util::BodyExt;
@@ -41,13 +42,39 @@ pub fn state(cfg: ServerConfig) -> AppState {
 
 /// State whose Host check accepts `port`.
 pub fn state_on(port: u16, cfg: ServerConfig) -> AppState {
+    state_over(runtime(), port, cfg)
+}
+
+/// State over `rt` on the shared test port.
+#[allow(dead_code)]
+pub fn state_with(rt: GeckoRuntime, cfg: ServerConfig) -> AppState {
+    state_over(rt, PORT, cfg)
+}
+
+fn state_over(rt: GeckoRuntime, port: u16, cfg: ServerConfig) -> AppState {
     let (token, _) = resolve_token(Some(TOKEN), &cfg, None, 0).unwrap();
     let doctor = DoctorOpts {
         config_path: PathBuf::from("/nonexistent/gecko.toml"),
         conn: conn(),
         only: None,
     };
-    AppState::new(runtime(), cfg, token, port, doctor)
+    AppState::new(rt, cfg, token, port, doctor)
+}
+
+/// A runtime whose semantic index is enabled with the stub embedder and keeps its
+/// files in `dir`.
+#[allow(dead_code)]
+pub fn indexed_runtime(dir: &Path) -> GeckoRuntime {
+    let cfg = GeckoConfig {
+        semantic_index: SemanticIndexConfig {
+            enabled: true,
+            dir: Some(dir.display().to_string()),
+            embedder: "stub".to_string(),
+            ..SemanticIndexConfig::default()
+        },
+        ..GeckoConfig::default()
+    };
+    GeckoRuntime::new(cfg, conn())
 }
 
 /// Sends `body` (JSON when present) to the real app and returns status and JSON.

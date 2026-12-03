@@ -1,18 +1,26 @@
 //! The route handlers and the query types they share.
 
+use std::future::Future;
+
+use gecko_runtime::RuntimeError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::error::ApiError;
+use crate::extract::{ApiJson, ApiResult};
+use crate::locks::HoldGuard;
 use crate::openapi::ApiRouter;
 
+pub mod memory_read;
 pub mod playbooks;
 pub mod query;
 pub mod system;
 
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
-    query::routes(playbooks::routes(system::routes(ApiRouter::new())))
+    memory_read::routes(query::routes(playbooks::routes(system::routes(
+        ApiRouter::new(),
+    ))))
 }
 
 /// The `id` query parameter of a route addressing one record.
@@ -29,4 +37,22 @@ pub fn required_id(q: &IdQuery) -> Result<&str, ApiError> {
         return Err(ApiError::invalid_input("id", "id must not be blank"));
     }
     Ok(id)
+}
+
+/// Runs `work` to completion on its own task with `guard` held, so a dropped
+/// connection never cancels it half-way; the hold is released when `work` ends.
+pub(crate) async fn run_held<T, F>(guard: HoldGuard, work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, RuntimeError>> + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let outcome = work.await;
+        drop(guard);
+        outcome
+    });
+    match task.await {
+        Ok(outcome) => Ok(ApiJson(outcome?)),
+        Err(e) => Err(RuntimeError::internal("the request's task failed", e).into()),
+    }
 }
