@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use gecko_runtime::{
     BeliefCard, BeliefListOutcome, BlastRadiusPreview, ErrorEnvelope, ExecutionFailure,
-    ExecutionOutcome, Observer, ProvenanceOutcome, QueryOutcome, RecallOutcome, RetractOutcome,
-    RunOutcome, RuntimeError, RuntimeEvent, SyncOkfOutcome,
+    ExecutionOutcome, Observer, PlaybookDetail, PlaybookListOutcome, ProvenanceOutcome,
+    QueryOutcome, RecallOutcome, RetractOutcome, RunOutcome, RuntimeError, RuntimeEvent,
+    SyncOkfOutcome,
 };
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
@@ -222,6 +223,72 @@ pub(crate) fn belief_result(outcome: &BeliefCard) -> CallToolResult {
         "id",
         "the belief has too many links to show",
     )
+}
+
+/// A playbook-list page, or `INVALID_INPUT` on `limit` when it is over the result limit.
+pub(crate) fn playbooks_result(outcome: &PlaybookListOutcome) -> CallToolResult {
+    bounded(outcome, "playbook list", "limit", "lower limit")
+}
+
+/// A playbook with its body, cut to the result limit when one was needed, and the
+/// call's notes.
+#[derive(Serialize)]
+struct McpPlaybookResult {
+    #[serde(flatten)]
+    outcome: PlaybookDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+/// The `INVALID_INPUT` on `concept_id` for a playbook too large to return.
+fn playbook_too_large(size: usize) -> CallToolResult {
+    let over = RuntimeError::InvalidInput {
+        field: "concept_id".to_string(),
+        message: format!(
+            "the playbook is {size} bytes, over the {MAX_RESULT_BYTES}-byte result limit \
+             even without its body"
+        ),
+    };
+    err_result(&over, vec![])
+}
+
+/// A playbook; one whose result would exceed [`MAX_RESULT_BYTES`] keeps the head of
+/// its body that fits, with `body_truncated` and a note. One over the limit without
+/// its body is `INVALID_INPUT` on `concept_id`.
+pub(crate) fn playbook_result(outcome: PlaybookDetail) -> CallToolResult {
+    let mut result = McpPlaybookResult {
+        outcome,
+        body_truncated: None,
+        notes: Vec::new(),
+    };
+    let json = match serialize(&result, "serializing the playbook") {
+        Ok(json) => json,
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if json.len() <= MAX_RESULT_BYTES {
+        return structured(json);
+    }
+    let body = match result.outcome.body.take() {
+        Some(body) if !body.is_empty() => body,
+        _ => return playbook_too_large(json.len()),
+    };
+    // Measured with an empty body, the flag and the note.
+    result.outcome.body = Some(String::new());
+    result.body_truncated = Some(true);
+    result.notes.push(format!(
+        "the body was cut to fit the {MAX_RESULT_BYTES}-byte result limit"
+    ));
+    let used = match serialize(&result, "serializing the playbook") {
+        Ok(json) => json.len(),
+        Err(e) => return err_result(&e, vec![]),
+    };
+    if used > MAX_RESULT_BYTES {
+        return playbook_too_large(used);
+    }
+    result.outcome.body = Some(cut_head(body, MAX_RESULT_BYTES - used));
+    ok_result(&result)
 }
 
 /// A provenance DAG, or `INVALID_INPUT` on `max_nodes` when it is over the result limit.
@@ -753,6 +820,94 @@ mod tests {
     use super::*;
     use gecko_runtime::FailureKind;
     use serde_json::json;
+
+    mod playbook {
+        use super::*;
+        use gecko_runtime::{PlaybookSummary, PlaybookTimeout};
+
+        fn detail(description: Option<String>, body: Option<String>) -> PlaybookDetail {
+            PlaybookDetail {
+                database: "db".into(),
+                playbook: PlaybookSummary {
+                    concept_id: "playbooks/a".into(),
+                    title: None,
+                    description,
+                    okf_status: None,
+                    bundles: vec![],
+                    scopes: vec![],
+                    timeout: PlaybookTimeout::Default,
+                },
+                body,
+            }
+        }
+
+        fn ok_body(result: &CallToolResult) -> Value {
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            let body = result.structured_content.clone().expect("structured");
+            assert!(serde_json::to_string(&body).unwrap().len() <= MAX_RESULT_BYTES);
+            body
+        }
+
+        fn invalid_field(result: &CallToolResult) -> Value {
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            let body = text(result);
+            assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+            assert!(body.get("body_truncated").is_none(), "{body}");
+            body["error"]["field"].clone()
+        }
+
+        #[test]
+        fn a_small_playbook_is_returned_whole() {
+            let body = ok_body(&playbook_result(detail(None, Some("# A".into()))));
+            assert_eq!(body["body"], "# A");
+            assert!(body.get("body_truncated").is_none() && body.get("notes").is_none());
+        }
+
+        #[test]
+        fn an_oversized_body_is_cut_to_fit() {
+            let text = "x".repeat(MAX_RESULT_BYTES + 10);
+            let body = ok_body(&playbook_result(detail(None, Some(text))));
+            assert_eq!(body["body_truncated"], true);
+            assert_eq!(
+                body["notes"].as_array().unwrap().len(),
+                1,
+                "{}",
+                body["notes"]
+            );
+            let kept = body["body"].as_str().unwrap().len();
+            assert!(kept > MAX_RESULT_BYTES / 2, "{kept}");
+        }
+
+        #[test]
+        fn a_multibyte_body_is_cut_on_a_char_boundary() {
+            let text = "é".repeat(MAX_RESULT_BYTES);
+            let body = ok_body(&playbook_result(detail(None, Some(text))));
+            assert_eq!(body["body_truncated"], true);
+            assert!(body["body"].as_str().unwrap().chars().all(|c| c == 'é'));
+        }
+
+        #[test]
+        fn an_oversized_playbook_without_a_body_is_invalid_input() {
+            let huge = Some("d".repeat(MAX_RESULT_BYTES + 10));
+            assert_eq!(
+                invalid_field(&playbook_result(detail(huge.clone(), None))),
+                "concept_id"
+            );
+            assert_eq!(
+                invalid_field(&playbook_result(detail(huge, Some(String::new())))),
+                "concept_id"
+            );
+        }
+
+        #[test]
+        fn an_oversized_playbook_whose_cut_still_overflows_is_invalid_input() {
+            let huge = Some("d".repeat(MAX_RESULT_BYTES + 10));
+            assert_eq!(
+                invalid_field(&playbook_result(detail(huge, Some("# A".into())))),
+                "concept_id"
+            );
+        }
+    }
 
     #[cfg(feature = "cyber")]
     mod listed {

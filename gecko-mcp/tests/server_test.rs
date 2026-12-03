@@ -110,7 +110,14 @@ fn always(extra: &[&str]) -> BTreeSet<String> {
     names
 }
 
-const READS: [&str; 4] = ["beliefs", "belief", "provenance", "blast_radius"];
+const READS: [&str; 6] = [
+    "playbooks",
+    "playbook",
+    "beliefs",
+    "belief",
+    "provenance",
+    "blast_radius",
+];
 
 fn assert_invalid_arguments(result: &CallToolResult) -> String {
     let error = envelope(result);
