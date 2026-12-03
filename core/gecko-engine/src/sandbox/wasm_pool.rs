@@ -49,14 +49,16 @@ impl SandboxPool {
     /// Returns the WasmExecutor, building it (and compiling the module) off the
     /// async thread on the first successful call.
     async fn wasm_executor(&self) -> Result<&WasmExecutor, String> {
-        let init = self.init;
-        let cache_dir = self.cache_dir.clone();
         self.wasm
-            .get_or_try_init(|| async move {
-                info!("Initializing WebAssembly sandbox engine");
-                match tokio::task::spawn_blocking(move || init(cache_dir.as_deref())).await {
-                    Ok(built) => built,
-                    Err(e) => Err(e.to_string()),
+            .get_or_try_init(|| {
+                let init = self.init;
+                let cache_dir = self.cache_dir.clone();
+                async move {
+                    info!("Initializing WebAssembly sandbox engine");
+                    match tokio::task::spawn_blocking(move || init(cache_dir.as_deref())).await {
+                        Ok(built) => built,
+                        Err(e) => Err(e.to_string()),
+                    }
                 }
             })
             .await

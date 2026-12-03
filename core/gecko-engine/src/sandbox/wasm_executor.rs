@@ -15,7 +15,7 @@
 //! default-deny and gated by the concept's granted `scopes` (S3).
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -281,22 +281,25 @@ struct ExecutorCtx {
 /// CI job's test processes, say) can share one compiled guest.
 pub const COMPILE_CACHE_ENV: &str = "GECKO_WASMTIME_CACHE_DIR";
 
-/// Advances an engine's epoch every [`EPOCH_TICK_MS`] on a background thread, which
-/// exits once the ticker is dropped.
+/// Advances an engine's epoch every [`EPOCH_TICK_MS`] on a background thread named
+/// `gecko-wasm-epoch`, which exits once the ticker is dropped.
 struct Ticker(Arc<AtomicBool>);
 
 impl Ticker {
-    fn start(engine: &Engine) -> Self {
+    /// Starts the thread; fails when the OS cannot create it.
+    fn start(engine: &Engine) -> std::io::Result<Self> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_shutdown = Arc::clone(&shutdown);
         let ticker_engine = engine.clone();
-        std::thread::spawn(move || {
-            while !ticker_shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                ticker_engine.increment_epoch();
-            }
-        });
-        Ticker(shutdown)
+        std::thread::Builder::new()
+            .name("gecko-wasm-epoch".to_string())
+            .spawn(move || {
+                while !ticker_shutdown.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    ticker_engine.increment_epoch();
+                }
+            })?;
+        Ok(Ticker(shutdown))
     }
 }
 
@@ -353,7 +356,7 @@ fn compile(wasm: &[u8], cache_dir: Option<&Path>) -> Result<Guest> {
 
     // Compiled before the ticker starts so a compile failure leaves no thread behind.
     let module = Module::from_binary(&engine, wasm)?;
-    let ticker = Arc::new(Ticker::start(&engine));
+    let ticker = Arc::new(Ticker::start(&engine)?);
     Ok(Guest {
         engine,
         module,
@@ -363,27 +366,36 @@ fn compile(wasm: &[u8], cache_dir: Option<&Path>) -> Result<Guest> {
 
 /// The wasmtime compile cache in `dir`, after [`check_cache_dir`] accepts it.
 fn open_cache(dir: &Path) -> std::result::Result<Cache, String> {
-    check_cache_dir(dir)?;
+    let dir = check_cache_dir(dir)?;
     let mut cache_config = CacheConfig::new();
-    cache_config.with_directory(dir);
+    cache_config.with_directory(&dir);
     Cache::new(cache_config).map_err(|e| format!("{e:#}"))
 }
 
-/// Accepts `dir` as a compile cache, creating it (mode `0o700` on Unix) when it is
-/// missing. The cache holds native code the host loads unchecked, so `dir` must be
-/// absolute and, on Unix, a real directory (not a symlink) owned by the effective
-/// user and writable by no one else.
-fn check_cache_dir(dir: &Path) -> std::result::Result<(), String> {
+/// Accepts `dir` as a compile cache and returns the path to use: `dir` without a
+/// trailing `/` or `.` component, which would make `lstat` follow a symlink. A
+/// missing directory is created (mode `0o700` on Unix). The cache holds native code
+/// the host loads unchecked, so `dir` must be absolute, below the root and free of
+/// `..`, and, on Unix, a real directory (not a symlink) owned by the effective user
+/// and writable by no one else. Only the last component is checked, not its parents.
+fn check_cache_dir(dir: &Path) -> std::result::Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err("the path is not absolute".to_string());
     }
-    if let Err(e) = std::fs::symlink_metadata(dir) {
+    if dir.components().any(|c| c == Component::ParentDir) {
+        return Err("the path contains `..`".to_string());
+    }
+    let dir: PathBuf = dir.components().collect();
+    if dir.parent().is_none() {
+        return Err("the path is the filesystem root".to_string());
+    }
+    if let Err(e) = std::fs::symlink_metadata(&dir) {
         if e.kind() != std::io::ErrorKind::NotFound {
             return Err(format!("cannot read it: {e}"));
         }
-        create_private_dir(dir).map_err(|e| format!("cannot create it: {e}"))?;
+        create_private_dir(&dir).map_err(|e| format!("cannot create it: {e}"))?;
     }
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read it: {e}"))?;
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("cannot read it: {e}"))?;
     if meta.file_type().is_symlink() {
         return Err("it is a symlink".to_string());
     }
@@ -396,10 +408,7 @@ fn check_cache_dir(dir: &Path) -> std::result::Result<(), String> {
         // SAFETY: `geteuid` takes no arguments, cannot fail, and touches no memory.
         let euid = unsafe { libc::geteuid() };
         if meta.uid() != euid {
-            return Err(format!(
-                "it is owned by uid {}, not the effective uid {euid}",
-                meta.uid()
-            ));
+            return Err("it is not owned by the effective user".to_string());
         }
         if meta.mode() & 0o022 != 0 {
             return Err(format!(
@@ -408,11 +417,11 @@ fn check_cache_dir(dir: &Path) -> std::result::Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(dir)
 }
 
-/// Creates `dir` and any missing parents, each with mode `0o700` on Unix whatever
-/// the umask.
+/// Creates `dir` and any missing parents, each with mode `0o700` on Unix, which never
+/// grants group or other bits whatever the umask.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -1105,6 +1114,54 @@ gecko.callExtension("t", "f", {});
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(check_cache_dir(&link).unwrap_err(), "it is a symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cache_directory_with_a_trailing_slash_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        create_private_dir(&real).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for raw in [
+            format!("{}/", link.display()),
+            format!("{}/.", link.display()),
+        ] {
+            assert_eq!(
+                check_cache_dir(Path::new(&raw)).unwrap_err(),
+                "it is a symlink",
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cache_path_is_used_without_its_trailing_slash() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        let raw = format!("{}/", dir.display());
+        assert_eq!(check_cache_dir(Path::new(&raw)).unwrap(), dir);
+    }
+
+    #[test]
+    fn a_cache_path_with_a_parent_component_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a").join("..").join("b");
+        assert_eq!(check_cache_dir(&dir).unwrap_err(), "the path contains `..`");
+        assert!(!root.path().join("b").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_filesystem_root_is_not_a_cache_directory() {
+        for raw in ["/", "/."] {
+            assert_eq!(
+                check_cache_dir(Path::new(raw)).unwrap_err(),
+                "the path is the filesystem root",
+                "{raw}"
+            );
+        }
     }
 
     #[test]

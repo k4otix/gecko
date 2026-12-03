@@ -77,8 +77,11 @@ guest once and later processes load it from disk. `GECKO_WASMTIME_CACHE_DIR`
 overrides that directory; the repository's `.cargo/config.toml` points it at
 `target/wasmtime-cache` so every test process shares one compile. The host loads
 cached native code unchecked, so it uses a cache directory only when the path is
-absolute and, on Unix, a real directory (not a symlink) owned by the effective user
-and not writable by group or others; a missing one is created with mode `0o700`.
+absolute, below the root and free of `..`, and, on Unix, a real directory (not a
+symlink) owned by the effective user and not writable by group or others; a missing
+one is created with mode `0o700`. A trailing `/` or `/.` is dropped before the check,
+because it would make the symlink test follow the link. Only the directory itself is
+checked, not its parents: keep it under a directory only you can write to.
 Pre-create a shared one with `mkdir -m 700`, or let gecko create it. The cache is
 best-effort: a directory it refuses, or one that cannot open, is logged and the guest
 compiles in memory. wasmtime keys each entry by the module bytes, its own version
