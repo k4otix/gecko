@@ -108,6 +108,12 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
         "@doc(\"Groups two or more mutually inconsistent claims under an anomaly hub.\")",
         "undefine @doc from contradiction;",
     ),
+    // `doc-run` came to stand for every run that writes memory, not only playbook runs.
+    before(
+        "mem/doc-run-doc",
+        "@doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\")",
+        "undefine @doc from doc-run;",
+    ),
     // A belief's legacy window becomes `belief-validity` rows, recovered from the
     // ending edges' `created-at` (legacy writers stamped `valid-from` at recording
     // time). Each class runs while the belief has no row yet, superseded first, so

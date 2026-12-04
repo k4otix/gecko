@@ -656,7 +656,7 @@ fn tightened_mem() -> String {
 /// mem's migrations ahead of the tightened fragment: a one-player cleanup, then the
 /// `redefine` of `belief`'s explicit valid-from card. The shipped belief-field
 /// migrations are left out: this probe carries its own valid-from `redefine`, its
-/// fragment keeps belief's and contradiction's old `@doc`s and an unranged
+/// fragment keeps belief's, contradiction's and doc-run's old `@doc`s and an unranged
 /// similarity score, and its belief keeps its window, so no interval migration
 /// applies.
 fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
@@ -673,6 +673,7 @@ fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
                         | "mem/similarity-score-clamp-low"
                         | "mem/belief-interval-doc"
                         | "mem/contradiction-created-at-doc"
+                        | "mem/doc-run-doc"
                 )
         })
         .collect();
@@ -1128,7 +1129,7 @@ const CUT_LEFTOVERS: &[&str] = &[
     "entity concept | plays divergence-precedence:exception-scope",
     "entity divergence-exception | plays divergence-precedence:exception-belief",
     "entity divergence-exception | sub belief @doc(\"A reified disposition belief recording that one belief takes precedence over another for a scoped member, carrying the ranking evidence as provenance.\")",
-    "entity doc-run @doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\") | plays consolidation-step:run",
+    "entity doc-run @doc(\"One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded.\") | plays consolidation-step:run",
     "entity memory-item @abstract | owns consolidation-state @card(0..1)",
     "entity memory-item @abstract | plays consolidation-step:affected",
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | owns spec-dialect @card(0..1)",
@@ -1137,7 +1138,7 @@ const CUT_LEFTOVERS: &[&str] = &[
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | plays scoped:population",
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | plays population-member:owning-population",
     "entity concept | plays contextualizes:context-target",
-    "entity doc-run @doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\") | plays execution:run",
+    "entity doc-run @doc(\"One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded.\") | plays execution:run",
     "entity episode | plays execution:episode-step",
     "entity episode | plays tool-invocation:invocation-episode",
     "entity intention | owns deadline @card(0..1)",
