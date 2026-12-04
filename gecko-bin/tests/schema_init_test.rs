@@ -504,8 +504,8 @@ const NEW_CYBER_RELATIONS: &str = r#"define
 "#;
 
 /// The mem types today's writer writes that the pre-tightening release never
-/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals
-/// and a contradiction's `created-at`.
+/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals,
+/// a contradiction's `created-at`, and the run facts on `doc-run`.
 const NEW_MEM_INTERVAL_TYPES: &str = r#"define
   attribute recorded-from value datetime;
   attribute recorded-to value datetime;
@@ -517,6 +517,12 @@ const NEW_MEM_INTERVAL_TYPES: &str = r#"define
       owns recorded-from @card(1),
       owns recorded-to @card(0..1);
   contradiction owns created-at @card(0..1);
+  attribute run-actor @doc("The actor a run wrote memory as."), value string;
+  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;
+  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
+  attribute run-tool @doc("A tool an MCP session called during the run."), value string;
+  doc-run owns run-actor @card(0..1), owns run-kind @card(0..1),
+      owns run-concept @card(0..1), owns run-tool @card(0..);
 "#;
 
 /// [`NEW_MEM_INTERVAL_TYPES`] spells its attributes and its `belief-validity` relation as
@@ -536,6 +542,10 @@ fn the_interval_types_match_the_shipped_mem_schema() {
         "  attribute recorded-from value datetime;",
         "  attribute recorded-to value datetime;",
         relation,
+        r#"  attribute run-actor @doc("The actor a run wrote memory as."), value string;"#,
+        r#"  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;"#,
+        r#"  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;"#,
+        r#"  attribute run-tool @doc("A tool an MCP session called during the run."), value string;"#,
     ] {
         assert!(shipped.contains(text), "not shipped as spelled:\n{text}");
     }

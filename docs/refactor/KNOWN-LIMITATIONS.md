@@ -804,11 +804,39 @@ lands in the `llm` or `tool-derived` tier.
   derived by a playbook run to its `doc-run`, not to the playbook concept, so it is not in
   `linked_beliefs`. Today only extension belief edges (cyber's detection claims and
   dispositions) put beliefs there; on a database without such an extension the list is empty
-  for every concept.
+  for every concept. A playbook's runs, and the beliefs they wrote, are listed by
+  `GET /runs?concept_id=<id>`.
 - **An unmigrated memory schema gives an empty list with a note.** A memory schema older than
   the server returns `linked_beliefs: []` and a `linked_beliefs_note` naming `schema-init` or
   a sync as the fix; the rest of the concept is returned. A database with no memory schema at
   all returns `linked_beliefs: []` with no note.
+
+## Run reads
+
+- **Memory writes need the run facts in the schema.** Every memory write, present-state
+  recall included, records its run's actor, kind, concept and tool on `doc-run`. On a
+  database whose memory schema predates those attributes, every such write fails with
+  TypeDB's storage error until `gecko schema-init` (or a sync, which applies the schema
+  first) runs, over HTTP, MCP and in playbooks alike. The reads keep working there, with a
+  note (`a_pre_run_facts_schema_reads_with_the_note`).
+- **Runs written before the run facts show none.** Their `actor`, `kind` and `concept_id` are
+  `null` and their `tools` empty, nothing is inferred from their items, and no `actor`,
+  `kind` or `concept_id` filter matches them
+  (`filtered_paging_is_complete_and_skips_unrecorded_runs`).
+- **Only runs that wrote memory have a page.** A `doc-run` is created by a run's first memory
+  write, so a read-only or failed-before-writing playbook run, a read-only MCP session and a
+  temporal recall have none, and `GET /runs/{run_id}` answers `404` for them.
+- **Run outcomes are not stored.** Duration, args, `console.log` output, the result and the
+  error of a playbook run live only in the server's job record, for about an hour.
+- **`started_at` is the run id's mint time.** It is read from the ULID: for an MCP session
+  that is when the session opened, which can be long before its writes.
+- **Run ids that are not ULIDs sort first.** The list orders by id, newest first; a
+  lowercase fixture id such as `legacy-run` sorts above every ULID and has no `started_at`
+  (`a_non_ulid_run_id_lists_first_with_no_started_at`).
+- **A run page section holds 100 items.** Each section says `has_more` past that; the counts
+  on a `/runs` row are not capped. There is no paging within a section.
+- **`record_prediction` records no run.** It is on no production path (ledger M2), so it
+  writes no `doc-run` and no run facts.
 
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
