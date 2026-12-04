@@ -556,7 +556,7 @@ async fn sigterm_waits_for_a_short_running_job() {
 
     let status = server
         .terminate(Duration::from_secs(30))
-        .expect("the server did not exit within 20 s of SIGTERM");
+        .expect("the server did not exit within 30 s of SIGTERM");
     let log = exited_log(&server);
     assert!(status.success(), "{status:?}; stderr:\n{}", log.join("\n"));
 
