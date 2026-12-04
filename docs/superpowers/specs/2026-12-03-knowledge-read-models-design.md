@@ -209,9 +209,11 @@ Every list is sorted so the same graph gives the same bytes.
 The beliefs linked to a concept are those at the other end of a relation the concept plays a
 role in, where that relation is on the belief-tier surface (`belief_tier_surface`,
 `core/gecko-engine/src/db/surface.rs`, rooted at the substrate's root type, as sync uses it
-to decide what to retire). That covers mem's own `source-link` and every extension's declared
-belief edge (cyber's detection claims and dispositions, an embedded extension's own), with no
-list of edge names in the read.
+to decide what to retire). The read follows any surface relation, with no list of edge names
+in it: mem's own `source-link` as well as every extension's declared belief edge (cyber's
+detection claims and dispositions, an embedded extension's own). mem's writers link a memory
+to its `doc-run`, not to a concept, so in practice the linked beliefs today come from
+extension edges.
 
 The other end of such a relation can be any memory item: a belief, an episode (through
 `source-link`) or an anomaly. `linked_beliefs` holds **beliefs only**, as its name says;
