@@ -83,7 +83,7 @@ fn capped(keys: Option<&BTreeSet<String>>) -> (Vec<String>, bool) {
 }
 
 /// A run's facts with nothing recorded.
-fn bare_facts(run_id: &str) -> RunFacts {
+pub(super) fn bare_facts(run_id: &str) -> RunFacts {
     RunFacts {
         run_id: run_id.to_string(),
         started_at: started_at(run_id),

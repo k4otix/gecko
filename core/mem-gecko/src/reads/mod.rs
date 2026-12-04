@@ -36,9 +36,9 @@ pub use provenance::{
     RetrievalView, SurfacedView, provenance,
 };
 pub use runs::{
-    ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
-    RunRestsOn, RunRetraction, RunRetrieval, RunSchema, RunSupersession, RunView, Section,
-    run_page,
+    ConceptStatus, DEFAULT_RUN_PAGE, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction,
+    RunCounts, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetraction, RunRetrieval,
+    RunRow, RunSchema, RunSupersession, RunView, Section, run_list, run_page,
 };
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 

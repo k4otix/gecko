@@ -12,9 +12,11 @@ use super::edges::DomainEdge;
 use super::list::BeliefRow;
 use super::provenance::SurfacedView;
 
+mod list;
 mod page;
 mod sections;
 
+pub use list::{DEFAULT_RUN_PAGE, RunCounts, RunPage, RunQuery, RunRow, run_list};
 pub use page::run_page;
 
 /// The most items one section of a run page holds.

@@ -512,3 +512,196 @@ async fn a_rests_on_with_only_hidden_assumptions_is_not_shown() {
     assert_eq!(page.rests_on.items[0].assumptions, vec![team2.0]);
     fx.drop_db().await;
 }
+
+async fn list_as(fx: &Fixture, actor: &str, q: &reads::RunQuery) -> reads::RunPage {
+    let handle = fx.shared.lock().await.graph_handle().await.unwrap();
+    let reader = TransactionReader::open(handle).await.unwrap();
+    let actor = ActorId::new(actor);
+    let scope = ReadScope::new(&reader, &actor, dt(NOW));
+    reads::run_list(&scope, q, FULL).await.unwrap()
+}
+
+fn query(limit: usize) -> reads::RunQuery {
+    reads::RunQuery {
+        limit: std::num::NonZeroUsize::new(limit).unwrap(),
+        ..reads::RunQuery::default()
+    }
+}
+
+fn run_ids(page: &reads::RunPage) -> Vec<String> {
+    page.runs.iter().map(|r| r.facts.run_id.clone()).collect()
+}
+
+/// Every page of `q`, following `next_cursor`.
+async fn walk(fx: &Fixture, actor: &str, mut q: reads::RunQuery) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let page = list_as(fx, actor, &q).await;
+        out.extend(run_ids(&page));
+        match page.next_cursor {
+            Some(c) => q.cursor = Some(c),
+            None => {
+                assert!(!page.has_more);
+                return out;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn runs_list_newest_first_with_counts() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let mut runs = Vec::new();
+    for n in 1..=3 {
+        let run = ctx_at("agent-1", dt(AT));
+        for i in 0..n {
+            assert_in(&w, &run, &format!("r{n}b{i}"), "agent-1", Visibility::Team).await;
+        }
+        observe_in(&w, &run, "ep").await;
+        runs.push(run);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let page = list_as(&fx, "agent-2", &query(25)).await;
+    let want: Vec<String> = runs.iter().rev().map(|r| r.run_id.to_string()).collect();
+    assert_eq!(run_ids(&page), want);
+    assert!(!page.has_more);
+    assert_eq!(page.next_cursor, None);
+    for row in &page.runs {
+        let view = page_with(&fx, "agent-2", &row.facts.run_id, FULL)
+            .await
+            .unwrap();
+        assert_eq!(row.counts.beliefs as usize, view.beliefs.items.len());
+        assert_eq!(row.counts.episodes, 0, "the episodes are private");
+        assert_eq!(row.facts.actor.as_deref(), Some("agent-1"));
+        assert!(row.facts.started_at.is_some());
+    }
+    assert_eq!(page.runs[0].counts.beliefs, 3);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let mut by_actor: std::collections::HashMap<&str, Vec<String>> = Default::default();
+    let mut tools = Vec::new();
+    for i in 0..7 {
+        let actor = if i % 2 == 0 { "agent-1" } else { "agent-2" };
+        let source = if i % 3 == 0 {
+            ProvenanceSource::Tool {
+                name: "remember".into(),
+            }
+        } else {
+            ProvenanceSource::Manual
+        };
+        let is_tool = matches!(source, ProvenanceSource::Tool { .. });
+        let run = RunContext::new(ActorId::new(actor), source, dt(AT));
+        assert_in(&w, &run, &format!("b{i}"), actor, Visibility::Team).await;
+        by_actor
+            .entry(actor)
+            .or_default()
+            .push(run.run_id.to_string());
+        if is_tool {
+            tools.push(run.run_id.to_string());
+        }
+    }
+    let unrecorded = ctx_at("agent-1", dt(AT));
+    assert_in(&w, &unrecorded, "old run", "agent-1", Visibility::Team).await;
+    fx.raw_write(&format!(
+        "match $r isa doc-run, has run-id \"{}\", has run-actor $a, has run-kind $k;
+         delete has $a of $r; has $k of $r;",
+        unrecorded.run_id
+    ))
+    .await;
+    let desc_of = |v: &Vec<String>| desc(v.clone());
+
+    let mut q = query(2);
+    q.actor = Some(ActorId::new("agent-1"));
+    assert_eq!(walk(&fx, "reader", q).await, desc_of(&by_actor["agent-1"]));
+    let mut q = query(2);
+    q.kind = Some("tool".into());
+    assert_eq!(walk(&fx, "reader", q).await, desc_of(&tools));
+    let mut q = query(2);
+    q.concept_id = Some("playbooks/none".into());
+    assert!(walk(&fx, "reader", q).await.is_empty());
+
+    let all = walk(&fx, "reader", query(3)).await;
+    assert_eq!(all.len(), 8, "every run once: {all:?}");
+    assert!(all.contains(&unrecorded.run_id.to_string()));
+    let page = list_as(&fx, "reader", &query(25)).await;
+    let old = page
+        .runs
+        .iter()
+        .find(|r| r.facts.run_id == unrecorded.run_id.to_string())
+        .unwrap();
+    assert_eq!(
+        (old.facts.actor.as_deref(), old.facts.kind.as_deref()),
+        (None, None)
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_non_ulid_run_id_lists_first_with_no_started_at() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = assert_in(
+        &w,
+        &ctx_at("agent-1", dt(AT)),
+        "x",
+        "agent-1",
+        Visibility::Team,
+    )
+    .await;
+    fx.raw_write(&format!(
+        "match $b isa belief, has concept-id \"{}\";
+         insert $r isa doc-run, has run-id \"legacy-run\";
+                source-link (memory: $b, origin: $r);",
+        b.0
+    ))
+    .await;
+    let page = list_as(&fx, "agent-1", &query(25)).await;
+    assert_eq!(page.runs[0].facts.run_id, "legacy-run");
+    assert_eq!(page.runs[0].facts.started_at, None);
+    assert_eq!(page.runs.len(), 2);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn hidden_runs_are_not_listed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let run = ctx_at("agent-1", dt(AT));
+    assert_in(&w, &run, "secret", "agent-1", Visibility::Private).await;
+    assert!(list_as(&fx, "agent-2", &query(25)).await.runs.is_empty());
+    assert_eq!(
+        run_ids(&list_as(&fx, "agent-1", &query(25)).await),
+        vec![run.run_id.to_string()]
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn paging_scans_past_a_batch_of_hidden_runs() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let shown = ctx_at("agent-1", dt(AT));
+    assert_in(&w, &shown, "team", "agent-1", Visibility::Team).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    for i in 0..101 {
+        let hidden = ctx_at("agent-1", dt(AT));
+        assert_in(
+            &w,
+            &hidden,
+            &format!("p{i}"),
+            "agent-1",
+            Visibility::Private,
+        )
+        .await;
+    }
+    let page = list_as(&fx, "agent-2", &query(1)).await;
+    assert_eq!(run_ids(&page), vec![shown.run_id.to_string()]);
+    assert!(!page.has_more);
+    fx.drop_db().await;
+}
