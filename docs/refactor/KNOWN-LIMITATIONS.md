@@ -791,6 +791,16 @@ lands in the `llm` or `tool-derived` tier.
   a `max_concurrent_runs` permit may get one just before the shutdown deadline, start, and
   then be abandoned.
 
+## Knowledge reads
+
+- **`GET /schema` is unparsed TypeQL text.** It carries the `@doc` notes inline; there is no
+  structured form of types, attributes, roles or functions.
+- **A concept's linked beliefs are capped at 100 and list beliefs only.** Episodes and
+  anomalies linked to a concept are not listed there.
+- **An unmigrated memory schema gives an empty list with a note.** A memory schema older than
+  the server returns `linked_beliefs: []` and a `linked_beliefs_note` naming `schema-init` or
+  a sync as the fix; the rest of the concept is returned.
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is
