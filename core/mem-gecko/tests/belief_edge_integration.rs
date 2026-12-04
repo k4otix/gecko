@@ -933,6 +933,56 @@ mod card_edges {
     }
 
     #[tokio::test]
+    async fn a_run_page_carries_each_beliefs_domain_edges() {
+        let fx = Fixture::new().await;
+        let w = MemWriter::without_index(Arc::new(fx.store()));
+        let ctx = run_ctx();
+        let mut beliefs = Vec::new();
+        for text in ["first claim", "second claim"] {
+            beliefs.push(
+                w.assert_belief(&ctx, draft(text), &[], DerivationMethod::HumanAssertion)
+                    .await
+                    .unwrap(),
+            );
+        }
+        link(&fx, &beliefs[0], SUBJECT_AND_TARGET).await;
+        link(
+            &fx,
+            &beliefs[1],
+            r#"$s isa concept, has concept-id "s2";
+               $t isa probe-target, has concept-id "t2", has probe-ref "R2";
+               probe-link (probe-claim: $b, probe-subject: $s, probe-object: $t),
+                 has probe-verdict "no";"#,
+        )
+        .await;
+
+        let hints = [hint("probe-link", "probe-object", "probe-ref")];
+        let handle = fx.shared.lock().await.graph_handle().await.unwrap();
+        let reader = TransactionReader::open(handle).await.unwrap();
+        let actor = ActorId::new("agent-1");
+        let scope = ReadScope::new(&reader, &actor, chrono::Utc::now()).with_key_hints(&hints);
+        let schema = reads::RunSchema {
+            facts: true,
+            retired_at: true,
+        };
+        let page = reads::run_page(&scope, &ctx.run_id.to_string(), schema)
+            .await
+            .unwrap()
+            .expect("the run is visible to its author");
+        assert_eq!(page.beliefs.items.len(), 2);
+        for b in &page.beliefs.items {
+            let card = card(&fx, "agent-1", &MemId(b.row.id.clone()), &hints)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(b.domain_edges.len(), 1, "{}", b.row.id);
+            assert_eq!(b.domain_edges, card.domain_edges, "{}", b.row.id);
+        }
+
+        fx.drop_db().await;
+    }
+
+    #[tokio::test]
     async fn card_key_hint_adds_the_declared_key() {
         let fx = Fixture::new().await;
         let (_w, b) = claim(&fx).await;

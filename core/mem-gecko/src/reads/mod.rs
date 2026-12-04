@@ -21,6 +21,7 @@ mod edges;
 mod linked;
 mod list;
 mod provenance;
+mod runs;
 mod watermark;
 
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
@@ -33,6 +34,11 @@ pub use list::{BeliefPage, BeliefQuery, BeliefRow, DEFAULT_PAGE, belief_list};
 pub use provenance::{
     DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,
     RetrievalView, SurfacedView, provenance,
+};
+pub use runs::{
+    ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
+    RunRestsOn, RunRetraction, RunRetrieval, RunSchema, RunSupersession, RunView, Section,
+    run_page,
 };
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 

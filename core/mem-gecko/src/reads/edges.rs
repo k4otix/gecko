@@ -76,6 +76,35 @@ static MEM_RELATIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
 /// Edges are found from the belief's relation instances, never by naming a relation
 /// type, so an abstract relation, or a role only a subtype plays, cannot fail the read.
 pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<DomainEdge>> {
+    edges_with(scope, id, &mut EdgeCache::default()).await
+}
+
+/// The domain edges of each belief in `ids`, keyed by id; the schema reads they share
+/// run once for the batch.
+pub(crate) async fn domain_edges_many(
+    scope: &ReadScope<'_>,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<DomainEdge>>> {
+    let mut cache = EdgeCache::default();
+    let mut out = HashMap::new();
+    for id in ids {
+        out.insert(id.clone(), edges_with(scope, id, &mut cache).await?);
+    }
+    Ok(out)
+}
+
+/// The schema reads every edge lookup of one view shares, each made at most once.
+#[derive(Default)]
+struct EdgeCache {
+    owns: Option<HashMap<String, HashSet<String>>>,
+    memory_types: Option<HashSet<String>>,
+}
+
+async fn edges_with(
+    scope: &ReadScope<'_>,
+    id: &str,
+    cache: &mut EdgeCache,
+) -> Result<Vec<DomainEdge>> {
     // A hint with a label that is not a TypeQL identifier never enters a query; it is
     // skipped, so one bad declaration cannot stop every card from opening.
     let hints: Vec<&KeyHint> = scope
@@ -110,8 +139,10 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
             })
         })
         .collect();
-    let owns = ownership(scope).await?;
-    let mut memory_types = None;
+    if cache.owns.is_none() {
+        cache.owns = Some(ownership(scope).await?);
+    }
+    let owns = cache.owns.as_ref().expect("filled above");
     // Keyed by (belief role, player role, player type), then instance iid.
     let mut players: HashMap<(String, String, String), BTreeMap<String, Vec<DomainEdgePlayer>>> =
         HashMap::new();
@@ -122,7 +153,7 @@ pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<
             &hints,
             (relation, belief_role, role, ty),
             owns.get(ty),
-            &mut memory_types,
+            &mut cache.memory_types,
         )
         .await?;
         let entry = players
