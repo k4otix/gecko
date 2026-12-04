@@ -36,6 +36,7 @@ fn job(state: &AppState, database: Option<&str>) -> JobHandle {
             database.map(str::to_string),
         )
         .unwrap()
+        .0
 }
 
 fn result() -> JobResult {

@@ -45,11 +45,13 @@ fn json_rejection(rejection: &JsonRejection) -> ApiError {
     ApiError::server(code, rejection.body_text())
 }
 
-impl<T: Serialize> IntoResponse for ApiJson<T> {
-    /// A body that fails to serialize is answered with the `500 INTERNAL` envelope.
-    fn into_response(self) -> Response {
+impl<T: Serialize> ApiJson<T> {
+    /// The JSON response with `status`; a body that fails to serialize is still the
+    /// `500 INTERNAL` envelope.
+    pub fn into_response_with_status(self, status: StatusCode) -> Response {
         match serde_json::to_vec(&self.0) {
             Ok(bytes) => (
+                status,
                 [(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -66,6 +68,13 @@ impl<T: Serialize> IntoResponse for ApiJson<T> {
                 .into_response()
             }
         }
+    }
+}
+
+impl<T: Serialize> IntoResponse for ApiJson<T> {
+    /// A body that fails to serialize is answered with the `500 INTERNAL` envelope.
+    fn into_response(self) -> Response {
+        self.into_response_with_status(StatusCode::OK)
     }
 }
 

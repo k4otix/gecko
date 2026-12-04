@@ -13,7 +13,7 @@ use tokio::task::AbortHandle;
 use super::model::{JobId, JobKind, JobRecord, JobResult};
 use super::observer::JobObserver;
 use super::store::JobHandle;
-use crate::error::{ApiError, ApiErrorCode};
+use crate::error::ApiError;
 use crate::extract::ApiJson;
 use crate::locks::HoldGuard;
 use crate::state::AppState;
@@ -39,7 +39,7 @@ pub struct Accepted<T>(pub T);
 
 impl<T: Serialize> IntoResponse for Accepted<T> {
     fn into_response(self) -> Response {
-        (StatusCode::ACCEPTED, ApiJson(self.0)).into_response()
+        ApiJson(self.0).into_response_with_status(StatusCode::ACCEPTED)
     }
 }
 
@@ -63,21 +63,13 @@ where
         holds,
         permit,
     } = plan;
-    let handle = state.jobs.create(id, kind, database)?;
+    let (handle, record) = state.jobs.create(id, kind, database)?;
     let run = Finisher {
         handle,
         holds,
         permit: None,
         work: None,
         finished: false,
-    };
-    let Some(record) = state.jobs.get(&id) else {
-        return Err(ApiError {
-            code: ApiErrorCode::Runtime(ErrorCode::Internal),
-            field: None,
-            message: format!("job {id} vanished as it was created"),
-            details: None,
-        });
     };
     tokio::spawn(run_job(run, permit, work));
     Ok(record)
@@ -503,7 +495,7 @@ mod tests {
         let err = start_job(&state, plan, |_| async { Ok(outcome()) }).expect_err("refused");
         assert_eq!(
             err.code,
-            ApiErrorCode::Server(crate::error::ServerErrorCode::ShuttingDown)
+            crate::error::ApiErrorCode::Server(crate::error::ServerErrorCode::ShuttingDown)
         );
         assert!(state.locks.holders(Some(DB)).is_empty());
         assert!(state.jobs.get(&id).is_none());
@@ -532,7 +524,7 @@ mod tests {
     /// A finisher over a fresh job on [`DB`] holding the plan's holds.
     fn finisher(state: &AppState) -> (JobId, Finisher) {
         let plan = sync_plan(state);
-        let handle = state
+        let (handle, _) = state
             .jobs
             .create(plan.id, plan.kind, plan.database)
             .unwrap();
@@ -599,6 +591,24 @@ mod tests {
         let record = state.jobs.get(&id).unwrap();
         assert_eq!(failure(&record).code, gecko_runtime::ErrorCode::Internal);
         assert_eq!(state.jobs.active_count(), 0);
+    }
+
+    /// A value whose serialization always fails.
+    struct Unserializable;
+
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("refused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_keeps_a_serialization_failure_at_500() {
+        let response = Accepted(Unserializable).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "INTERNAL", "{body}");
     }
 
     #[tokio::test]

@@ -30,9 +30,6 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 /// How long queued and running jobs may run on once a shutdown signal arrives.
 const JOB_GRACE: Duration = Duration::from_secs(10);
 
-/// How often the shutdown checks whether the jobs have finished.
-const JOB_POLL: Duration = Duration::from_millis(50);
-
 /// How long blocking-pool work left behind may delay the exit.
 const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
@@ -334,13 +331,7 @@ async fn drain_jobs(jobs: &JobStore) {
         JOB_GRACE.as_secs(),
         jobs_phrase(running)
     );
-    let finished = tokio::time::timeout(JOB_GRACE, async {
-        let mut tick = tokio::time::interval(JOB_POLL);
-        while jobs.active_count() > 0 {
-            tick.tick().await;
-        }
-    })
-    .await;
+    let finished = tokio::time::timeout(JOB_GRACE, jobs.wait_idle()).await;
     let left = match finished {
         Ok(()) => 0,
         Err(_) => jobs.active_count(),

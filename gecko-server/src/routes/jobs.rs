@@ -355,6 +355,7 @@ mod tests {
         store
             .create(JobId::new(), JobKind::ModelFetch, None)
             .unwrap()
+            .0
     }
 
     fn warn(handle: &JobHandle, n: usize) {

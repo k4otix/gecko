@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 use super::model::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
@@ -32,6 +32,8 @@ type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Clone)]
 pub struct JobStore {
     inner: Arc<Mutex<Inner>>,
+    /// Woken when a finish leaves no job queued or running.
+    idle: Arc<Notify>,
 }
 
 /// What a subscriber starts from: the buffered events after its cursor, then the live
@@ -70,7 +72,9 @@ struct Job {
     /// The serialized size of the job's result or error; 0 while it is active.
     result_bytes: usize,
     latest_progress: Option<u64>,
-    tx: broadcast::Sender<JobEvent>,
+    /// The live channel while the job is active; dropped as it finishes, so its
+    /// receivers see the terminal frame and then the channel close.
+    tx: Option<broadcast::Sender<JobEvent>>,
 }
 
 impl Default for JobStore {
@@ -80,7 +84,8 @@ impl Default for JobStore {
 }
 
 impl JobStore {
-    /// An empty store whose live channels hold `broadcast_capacity` events.
+    /// An empty store whose live channels hold `broadcast_capacity` events, at least
+    /// one.
     pub fn new(broadcast_capacity: usize) -> Self {
         JobStore::build(broadcast_capacity, Arc::new(Utc::now))
     }
@@ -94,12 +99,13 @@ impl JobStore {
         JobStore {
             inner: Arc::new(Mutex::new(Inner {
                 clock,
-                broadcast_capacity,
+                broadcast_capacity: broadcast_capacity.max(1),
                 max_finished_bytes: MAX_FINISHED_BYTES,
                 draining: false,
                 created: 0,
                 jobs: HashMap::new(),
             })),
+            idle: Arc::new(Notify::new()),
         }
     }
 
@@ -109,15 +115,16 @@ impl JobStore {
         self
     }
 
-    /// Registers a queued job, after evicting expired and surplus finished jobs.
-    /// Refused with `503 SHUTTING_DOWN` while draining and `429 TOO_MANY_JOBS` when
-    /// [`MAX_ACTIVE_JOBS`] are already queued or running.
+    /// Registers a queued job, after evicting expired and surplus finished jobs, and
+    /// returns its handle and queued record. Refused with `503 SHUTTING_DOWN` while
+    /// draining and `429 TOO_MANY_JOBS` when [`MAX_ACTIVE_JOBS`] are already queued or
+    /// running.
     pub fn create(
         &self,
         id: JobId,
         kind: JobKind,
         database: Option<String>,
-    ) -> Result<JobHandle, ApiError> {
+    ) -> Result<(JobHandle, JobRecord), ApiError> {
         let mut inner = self.lock();
         if inner.draining {
             return Err(ApiError::server(
@@ -154,13 +161,15 @@ impl JobStore {
             buffer: VecDeque::new(),
             result_bytes: 0,
             latest_progress: None,
-            tx: broadcast::channel(inner.broadcast_capacity).0,
+            tx: Some(broadcast::channel(inner.broadcast_capacity).0),
         };
+        let record = job.record.clone();
         inner.jobs.insert(id, job);
-        Ok(JobHandle {
+        let handle = JobHandle {
             store: self.clone(),
             id,
-        })
+        };
+        Ok((handle, record))
     }
 
     /// The job's record, if the store holds it.
@@ -191,7 +200,7 @@ impl JobStore {
         let inner = self.lock();
         let job = inner.jobs.get(id)?;
         let after = after.filter(|&a| a <= job.last_seq).unwrap_or(0);
-        let live = job.record.state.is_active().then(|| job.tx.subscribe());
+        let live = job.tx.as_ref().map(broadcast::Sender::subscribe);
         let mut backlog: Vec<JobEvent> = job
             .buffer
             .iter()
@@ -214,6 +223,21 @@ impl JobStore {
     /// How many jobs are queued or running.
     pub fn active_count(&self) -> usize {
         self.lock().active_count()
+    }
+
+    /// Resolves once no job is queued or running: at once when none is, otherwise
+    /// when the last active job finishes.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a finish between the two still wakes it.
+            notified.as_mut().enable();
+            if self.active_count() == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -249,22 +273,25 @@ impl Inner {
             .collect();
         finished.sort_by_key(|&(at, ordinal, _, _)| (at, ordinal));
         let mut count = finished.len();
-        let mut bytes: usize = finished.iter().map(|&(_, _, _, b)| b).sum();
+        let mut bytes = finished
+            .iter()
+            .fold(0usize, |sum, &(_, _, _, b)| sum.saturating_add(b));
         for (_, _, id, size) in finished {
             if count <= MAX_FINISHED_JOBS && bytes <= self.max_finished_bytes {
                 break;
             }
             self.jobs.remove(&id);
             count -= 1;
-            bytes -= size;
+            bytes = bytes.saturating_sub(size);
         }
     }
 }
 
 impl Job {
     /// Numbers `frame`, buffers it and broadcasts it; the caller holds the store's lock,
-    /// so live events leave in seq order. A terminal frame is broadcast but not
-    /// buffered: [`Job::terminal`] rebuilds it from the record.
+    /// so live events leave in seq order. A terminal frame is not buffered, since
+    /// [`Job::terminal`] rebuilds it from the record: it is sent only when the live
+    /// channel has receivers, and the channel is then dropped.
     fn emit(&mut self, frame: JobFrame) {
         self.last_seq += 1;
         let event = JobEvent {
@@ -285,7 +312,15 @@ impl Job {
             }
         }
         // No receivers is not an error: the buffer or the record still has the event.
-        let _ = self.tx.send(event);
+        if event.is_terminal() {
+            if let Some(tx) = self.tx.take()
+                && tx.receiver_count() > 0
+            {
+                let _ = tx.send(event);
+            }
+        } else if let Some(tx) = &self.tx {
+            let _ = tx.send(event);
+        }
     }
 
     /// A finished job's terminal frame, built from its record; it is the job's last
@@ -365,44 +400,55 @@ impl JobHandle {
 
     /// Writes the job's outcome into its record and emits the terminal frame. Ignored
     /// once the job has finished. Success comes only after [`JobHandle::running`]; a
-    /// job may fail while still queued, and then has no `started_at`.
+    /// job may fail while still queued, and then has no `started_at`. The outcome is
+    /// measured before the store is locked, and a finish that leaves no job active
+    /// wakes [`JobStore::wait_idle`].
     pub fn finish(&self, outcome: Result<JobResult, ErrorEnvelope>) {
-        self.with_job(|job, now| {
-            let (created_at, started_at) = match job.record.state {
-                JobState::Queued { created_at } => (created_at, None),
-                JobState::Running {
-                    created_at,
-                    started_at,
-                } => (created_at, Some(started_at)),
-                JobState::Succeeded { .. } | JobState::Failed { .. } => return,
-            };
-            debug_assert!(
-                outcome.is_err() || started_at.is_some(),
-                "job {} succeeded without running",
-                job.record.id
-            );
-            job.result_bytes = match &outcome {
-                Ok(result) => serialized_len(result),
-                Err(error) => serialized_len(error),
-            };
-            job.record.state = match outcome {
-                Ok(result) => JobState::Succeeded {
-                    created_at,
-                    started_at: started_at.unwrap_or(now),
-                    finished_at: now,
-                    result,
-                },
-                Err(error) => JobState::Failed {
-                    created_at,
-                    started_at,
-                    finished_at: now,
-                    error,
-                },
-            };
-            if let Some(terminal) = job.terminal() {
-                job.emit(terminal.frame);
-            }
-        });
+        let result_bytes = match &outcome {
+            Ok(result) => serialized_len(result),
+            Err(error) => serialized_len(error),
+        };
+        let mut inner = self.store.lock();
+        let now = (inner.clock)();
+        let Some(job) = inner.jobs.get_mut(&self.id) else {
+            return;
+        };
+        let (created_at, started_at) = match job.record.state {
+            JobState::Queued { created_at } => (created_at, None),
+            JobState::Running {
+                created_at,
+                started_at,
+            } => (created_at, Some(started_at)),
+            JobState::Succeeded { .. } | JobState::Failed { .. } => return,
+        };
+        debug_assert!(
+            outcome.is_err() || started_at.is_some(),
+            "job {} succeeded without running",
+            job.record.id
+        );
+        job.result_bytes = result_bytes;
+        job.record.state = match outcome {
+            Ok(result) => JobState::Succeeded {
+                created_at,
+                started_at: started_at.unwrap_or(now),
+                finished_at: now,
+                result,
+            },
+            Err(error) => JobState::Failed {
+                created_at,
+                started_at,
+                finished_at: now,
+                error,
+            },
+        };
+        if let Some(terminal) = job.terminal() {
+            job.emit(terminal.frame);
+        }
+        let idle = inner.active_count() == 0;
+        drop(inner);
+        if idle {
+            self.store.idle.notify_waiters();
+        }
     }
 
     /// Runs `f` on this job inside one critical section of the store, if the store
@@ -479,6 +525,7 @@ mod tests {
         store
             .create(JobId::new(), kind, database.map(str::to_owned))
             .unwrap()
+            .0
     }
 
     /// Follows a job's stream the way an SSE stream does, from events already sent:
@@ -974,6 +1021,85 @@ mod tests {
             JobState::Failed { started_at, .. } => assert!(started_at.is_none()),
             other => panic!("expected failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn finishing_with_a_live_subscriber_sends_the_terminal_frame_then_closes() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        let mut rx = store.subscribe(&h.id(), None).unwrap().live.unwrap();
+        h.finish(ok());
+        let event = rx.try_recv().expect("the terminal frame");
+        assert!(event.is_terminal());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+        assert!(
+            store.lock().jobs[&h.id()].tx.is_none(),
+            "the channel is dropped"
+        );
+    }
+
+    #[test]
+    fn a_zero_broadcast_capacity_is_raised_to_one() {
+        let store = JobStore::new(0);
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        h.finish(ok());
+        assert_eq!(
+            seqs(&store.subscribe(&h.id(), None).unwrap().backlog),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn finished_byte_sizes_that_overflow_still_evict() {
+        let (store, now) = manual_clock();
+        let ids: Vec<JobId> = (0..2).map(|_| finished_job(&store, &now)).collect();
+        for id in &ids {
+            store.lock().jobs.get_mut(id).unwrap().result_bytes = usize::MAX / 2 + 1;
+        }
+        start(&store, JobKind::SyncOkf, None);
+        assert!(ids.iter().all(|id| store.get(id).is_none()));
+    }
+
+    #[test]
+    fn create_returns_the_queued_record() {
+        let store = JobStore::default();
+        let id = JobId::new();
+        let (handle, record) = store
+            .create(id, JobKind::SyncOkf, Some("db".into()))
+            .unwrap();
+        assert_eq!(handle.id(), id);
+        assert_eq!(record.status(), JobStatus::Queued);
+        assert_eq!(Some(record), store.get(&id));
+    }
+
+    #[tokio::test]
+    async fn wait_idle_returns_at_once_when_no_job_is_active() {
+        let store = JobStore::default();
+        let done = start(&store, JobKind::SyncOkf, None);
+        done.finish(failed());
+        tokio::time::timeout(std::time::Duration::from_secs(1), store.wait_idle())
+            .await
+            .expect("idle at once");
+    }
+
+    #[tokio::test]
+    async fn wait_idle_returns_when_the_last_active_job_finishes() {
+        let store = JobStore::default();
+        let a = start(&store, JobKind::SyncOkf, None);
+        let b = start(&store, JobKind::PlaybookRun, Some("db"));
+        b.running();
+        let idle = store.wait_idle();
+        tokio::pin!(idle);
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        a.finish(failed());
+        assert!(futures_util::poll!(&mut idle).is_pending(), "b is running");
+        b.finish(ok());
+        tokio::time::timeout(std::time::Duration::from_secs(1), idle)
+            .await
+            .expect("idle once the last job finishes");
     }
 
     #[test]
