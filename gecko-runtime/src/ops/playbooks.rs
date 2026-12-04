@@ -12,10 +12,13 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::knowledge::ConceptAttrs;
+use crate::ops::knowledge::{ConceptAttrs, optional_str};
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
 use crate::ops::{at_most, non_blank};
+
+/// The noun naming a playbook document in a read error.
+const PLAYBOOK: &str = "playbook";
 
 /// The playbooks a page lists when no `limit` is given.
 pub const DEFAULT_PLAYBOOK_PAGE: usize = 50;
@@ -179,7 +182,7 @@ pub struct PlaybookDetail {
 }
 
 /// The guard keeping a concept with a runnable program, once however many it has.
-fn executable_guard() -> String {
+pub(crate) fn executable_guard() -> String {
     format!("not {{ not {{ $c has code-block $cb; $cb like {NON_BLANK}; }}; }};\n")
 }
 
@@ -208,27 +211,16 @@ fn summary_fetch(attrs: ConceptAttrs, extra: &str) -> String {
     )
 }
 
-/// `field` of `doc` as an optional string: absent or null is `None`.
-fn optional_str(doc: &Json, field: &str) -> Result<Option<String>, RuntimeError> {
-    match doc.get(field) {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::String(s)) => Ok(Some(s.clone())),
-        Some(other) => Err(RuntimeError::Internal {
-            message: format!("playbook field `{field}` is not a string: {other}"),
-            source: None,
-        }),
-    }
-}
-
-/// The strings of the list projection `field` of `doc`, each read by `item`,
-/// sorted and deduplicated.
-fn sorted_list(
+/// The strings of the list projection `field` of the `noun` document `doc`, each
+/// read by `item`, sorted and deduplicated.
+pub(crate) fn sorted_list(
     doc: &Json,
     field: &str,
+    noun: &str,
     item: impl Fn(&Json) -> Option<&str>,
 ) -> Result<Vec<String>, RuntimeError> {
     let malformed = || RuntimeError::Internal {
-        message: format!("playbook field `{field}` is malformed: {doc}"),
+        message: format!("{noun} field `{field}` is malformed: {doc}"),
         source: None,
     };
     let mut out = match doc.get(field) {
@@ -255,11 +247,13 @@ pub(crate) fn summary(doc: &Json) -> Result<PlaybookSummary, RuntimeError> {
         })?
         .to_string();
     Ok(PlaybookSummary {
-        title: optional_str(doc, "title")?,
-        description: optional_str(doc, "description")?,
-        okf_status: optional_str(doc, "status")?,
-        bundles: sorted_list(doc, "bundles", |b| b.get("n").and_then(Json::as_str))?,
-        scopes: sorted_list(doc, "scopes", Json::as_str)?,
+        title: optional_str(doc, "title", PLAYBOOK)?,
+        description: optional_str(doc, "description", PLAYBOOK)?,
+        okf_status: optional_str(doc, "status", PLAYBOOK)?,
+        bundles: sorted_list(doc, "bundles", PLAYBOOK, |b| {
+            b.get("n").and_then(Json::as_str)
+        })?,
+        scopes: sorted_list(doc, "scopes", PLAYBOOK, Json::as_str)?,
         timeout: playbook_timeout(&concept_id, doc.get("timeout")),
         concept_id,
     })
@@ -271,31 +265,38 @@ fn refused_read(err: typedb_driver::Error) -> RuntimeError {
     RuntimeError::internal("the playbook read query failed", err)
 }
 
-/// `values` bound to `vars` as one `given` row, with its preamble; none when no
-/// value is bound.
-fn given_row(
-    vars: Vec<&str>,
-    values: Vec<String>,
+/// `bindings` bound as one `given` row, with its preamble declaring each variable's
+/// type; none when nothing is bound. A string or a datetime binds; any other value
+/// is an internal error.
+pub(crate) fn given_row(
+    bindings: Vec<(&str, Value)>,
 ) -> Result<(String, Option<GivenRows>), RuntimeError> {
-    if vars.is_empty() {
+    if bindings.is_empty() {
         return Ok((String::new(), None));
     }
-    let preamble = format!(
-        "given {};\n",
-        vars.iter()
-            .map(|v| format!("${v}: string"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let mut given = GivenRows::new(vars.iter().map(|v| v.to_string()).collect(), 1);
+    let mut decls = Vec::with_capacity(bindings.len());
+    for (var, value) in &bindings {
+        let ty = match value {
+            Value::String(_) => "string",
+            Value::Datetime(_) => "datetime",
+            other => {
+                return Err(RuntimeError::Internal {
+                    message: format!("cannot bind `${var}` to {other:?}"),
+                    source: None,
+                });
+            }
+        };
+        decls.push(format!("${var}: {ty}"));
+    }
+    let preamble = format!("given {};\n", decls.join(", "));
+    let (vars, values): (Vec<String>, Vec<GivenRowEntry>) = bindings
+        .into_iter()
+        .map(|(var, value)| (var.to_string(), GivenRowEntry::Value(value)))
+        .unzip();
+    let mut given = GivenRows::new(vars, 1);
     given
-        .push_row(
-            values
-                .into_iter()
-                .map(|v| GivenRowEntry::Value(Value::String(v)))
-                .collect(),
-        )
-        .map_err(|e| RuntimeError::internal("Failed to bind the playbook query values", e))?;
+        .push_row(values)
+        .map_err(|e| RuntimeError::internal("Failed to bind the query values", e))?;
     Ok((preamble, Some(given)))
 }
 
@@ -328,15 +329,13 @@ impl Database {
 
         let mut db = self.inner.router(&self.name);
         let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
-        let (mut vars, mut values, mut guards) = (Vec::new(), Vec::new(), String::new());
+        let (mut bindings, mut guards) = (Vec::new(), String::new());
         if let Some(cursor) = opts.cursor {
-            vars.push("cursor");
-            values.push(cursor);
+            bindings.push(("cursor", Value::String(cursor)));
             guards.push_str("$cid > $cursor;\n");
         }
         if let Some(bundle) = opts.bundle {
-            vars.push("bundle");
-            values.push(bundle);
+            bindings.push(("bundle", Value::String(bundle)));
             guards.push_str(
                 "not { not { $k isa containment, links (container: $b, member: $c); \
                  $b has bundle-name $bn; $bn == $bundle; }; };\n",
@@ -346,7 +345,7 @@ impl Database {
             guards.push_str("not { $c has retired-at $r; };\n");
         }
         guards.push_str(&executable_guard());
-        let (preamble, given) = given_row(vars, values)?;
+        let (preamble, given) = given_row(bindings)?;
         // `limit` is a validated integer; TypeQL takes it inline. One row past the
         // page says whether more follow.
         let tql = format!(
@@ -406,7 +405,7 @@ impl Database {
                 &format!(r#", "body": $c.body, "code": [ $c.code-block ]{retired}"#)
             )
         );
-        let (_, given) = given_row(vec!["id"], vec![concept_id.to_string()])?;
+        let (_, given) = given_row(vec![("id", Value::String(concept_id.to_string()))])?;
 
         let open = self.open_query_on(db, &tql, given, refused_read).await?;
         if !open.answer.is_document_stream() {
@@ -446,7 +445,7 @@ impl Database {
         Ok(PlaybookDetail {
             database: self.name.clone(),
             playbook: summary(&doc)?,
-            body: optional_str(&doc, "body")?,
+            body: optional_str(&doc, "body", PLAYBOOK)?,
         })
     }
 }

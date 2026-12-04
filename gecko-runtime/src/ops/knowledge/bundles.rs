@@ -6,7 +6,7 @@ use gecko_engine::db::router::TypeDbRouter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::{ConceptAttrs, datetime, read_schema};
+use super::{ConceptAttrs, datetime, optional_str, read_schema};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::query::{document_json, drain_limited};
@@ -90,22 +90,18 @@ fetch {{
     )
 }
 
-/// `field` of a bundle document as an optional string: absent or null is `None`.
-fn optional_str(doc: &Json, field: &str) -> Result<Option<String>, RuntimeError> {
+/// The noun naming a bundle document in a read error.
+const BUNDLE: &str = "bundle";
+
+/// The count `field` of a bundle document. An absent one is 0 when `absent_is_zero`
+/// (the query emits it only when its label is defined), an internal error otherwise.
+fn count(doc: &Json, field: &str, absent_is_zero: bool) -> Result<u64, RuntimeError> {
     match doc.get(field) {
-        None | Some(Json::Null) => Ok(None),
-        Some(Json::String(s)) => Ok(Some(s.clone())),
-        Some(other) => Err(RuntimeError::Internal {
-            message: format!("bundle field `{field}` is not a string: {other}"),
+        None if absent_is_zero => Ok(0),
+        None => Err(RuntimeError::Internal {
+            message: format!("bundle field `{field}` is missing: {doc}"),
             source: None,
         }),
-    }
-}
-
-/// The count `field` of a bundle document: absent is 0 (the label is not defined).
-fn count(doc: &Json, field: &str) -> Result<u64, RuntimeError> {
-    match doc.get(field) {
-        None => Ok(0),
         Some(v) => v.as_u64().ok_or_else(|| RuntimeError::Internal {
             message: format!("bundle field `{field}` is not a count: {v}"),
             source: None,
@@ -115,20 +111,20 @@ fn count(doc: &Json, field: &str) -> Result<u64, RuntimeError> {
 
 /// A document of [`bundles_query`] as a [`BundleInfo`].
 fn bundle_info(doc: &Json) -> Result<BundleInfo, RuntimeError> {
-    let name = optional_str(doc, "name")?.ok_or_else(|| RuntimeError::Internal {
+    let name = optional_str(doc, "name", BUNDLE)?.ok_or_else(|| RuntimeError::Internal {
         message: format!("bundle document without a name: {doc}"),
         source: None,
     })?;
     Ok(BundleInfo {
         name,
-        path: optional_str(doc, "path")?,
-        title: optional_str(doc, "title")?,
-        description: optional_str(doc, "description")?,
-        okf_version: optional_str(doc, "okf_version")?,
-        okf_license: optional_str(doc, "okf_license")?,
+        path: optional_str(doc, "path", BUNDLE)?,
+        title: optional_str(doc, "title", BUNDLE)?,
+        description: optional_str(doc, "description", BUNDLE)?,
+        okf_version: optional_str(doc, "okf_version", BUNDLE)?,
+        okf_license: optional_str(doc, "okf_license", BUNDLE)?,
         synced_at: datetime(doc, "synced_at")?,
-        live_concepts: count(doc, "live")?,
-        retired_concepts: count(doc, "retired")?,
+        live_concepts: count(doc, "live", false)?,
+        retired_concepts: count(doc, "retired", true)?,
     })
 }
 
@@ -228,8 +224,18 @@ mod tests {
         assert_eq!(info.title.as_deref(), Some("T"));
         assert_eq!((info.live_concepts, info.retired_concepts), (2, 1));
         assert!(info.synced_at.is_some() && info.path.is_none());
-        assert_eq!(count(&json!({}), "retired").unwrap(), 0);
-        for bad in [json!({ "live": 1 }), json!({ "name": "kb", "live": "x" })] {
+        assert_eq!(count(&json!({}), "retired", true).unwrap(), 0);
+        match bundle_info(&json!({ "name": "kb" })) {
+            Err(RuntimeError::Internal { message, .. }) => {
+                assert!(message.contains("`live`"), "{message}")
+            }
+            other => panic!("expected Internal naming `live`, got {other:?}"),
+        }
+        for bad in [
+            json!({ "live": 1 }),
+            json!({ "name": "kb", "live": "x" }),
+            json!({ "name": "kb", "retired": 1 }),
+        ] {
             assert!(
                 matches!(bundle_info(&bad), Err(RuntimeError::Internal { .. })),
                 "{bad}"

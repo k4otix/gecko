@@ -59,7 +59,10 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
     DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
 };
-pub use ops::knowledge::{BundleInfo, BundleListOutcome, SchemaOutcome};
+pub use ops::knowledge::{
+    BundleInfo, BundleListOutcome, ConceptListOpts, ConceptListOutcome, ConceptRow,
+    DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE, SchemaOutcome, TrustTierFilter,
+};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
@@ -713,6 +716,10 @@ pub(crate) mod tests {
         assert_no_extension_error("playbook", db.playbook("x").await);
         assert_no_extension_error("bundles", db.bundles().await);
         assert_no_extension_error("schema_text", db.schema_text().await);
+        assert_no_extension_error(
+            "concept_list",
+            db.concept_list(crate::ConceptListOpts::default()).await,
+        );
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

@@ -1,8 +1,13 @@
 //! Knowledge and schema reads.
 
 mod bundles;
+mod concepts;
 
 pub use bundles::{BundleInfo, BundleListOutcome, SchemaOutcome};
+pub use concepts::{
+    ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
+    TrustTierFilter,
+};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use gecko_engine::db::required::{defines_attribute, defines_entity, defines_relation, type_plays};
@@ -36,6 +41,23 @@ pub(crate) fn datetime(doc: &Json, field: &str) -> Result<Option<DateTime<Utc>>,
             .map(|naive| Some(naive.and_utc()))
             .map_err(|_| malformed(v)),
         Some(v) => Err(malformed(v)),
+    }
+}
+
+/// `field` of the fetched `noun` document `doc` as an optional string: absent or null
+/// is `None`; any other non-string is an internal error naming the field.
+pub(crate) fn optional_str(
+    doc: &Json,
+    field: &str,
+    noun: &str,
+) -> Result<Option<String>, RuntimeError> {
+    match doc.get(field) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(RuntimeError::Internal {
+            message: format!("{noun} field `{field}` is not a string: {other}"),
+            source: None,
+        }),
     }
 }
 
