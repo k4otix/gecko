@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
-use crate::jobs::{JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore};
+use crate::jobs::{JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore, JobSummary};
 use crate::openapi::{ApiRouter, DescribeInput, DescribeOutput, Op, Operation, ParamIn, Schemas};
 use crate::state::AppState;
 
@@ -35,10 +35,11 @@ pub struct JobListQuery {
     pub status: Option<JobStatus>,
 }
 
-/// The jobs the server holds, newest first.
+/// The jobs the server holds, newest first, each without its result or error; read
+/// one job for its outcome.
 #[derive(Serialize, JsonSchema)]
 pub struct JobList {
-    pub jobs: Vec<JobRecord>,
+    pub jobs: Vec<JobSummary>,
 }
 
 /// The `{id}` path segment, parsed as a job id; anything else is `400 INVALID_INPUT`.
@@ -124,7 +125,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/jobs",
         Op {
             id: "listJobs",
-            summary: "The jobs the server holds, newest first",
+            summary: "The jobs the server holds, newest first, without their results",
             tag: TAG,
             errors: &["INVALID_INPUT"],
         },

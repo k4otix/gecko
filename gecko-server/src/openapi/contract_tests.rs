@@ -1260,10 +1260,13 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
             )),
         );
     }
+    for r in &records {
+        add("JobSummary", v(r.summary()));
+    }
     add(
         "JobList",
         v(JobList {
-            jobs: records.to_vec(),
+            jobs: records.iter().map(JobRecord::summary).collect(),
         }),
     );
     add("JobList", v(JobList { jobs: Vec::new() }));

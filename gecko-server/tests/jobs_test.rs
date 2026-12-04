@@ -171,6 +171,20 @@ async fn lists_and_gets_jobs() {
         .collect();
     let (first_id, second_id) = (first.id().to_string(), second.id().to_string());
     assert_eq!(ids, [second_id.as_str(), first_id.as_str()], "newest first");
+    let done = &body["jobs"][1];
+    assert_eq!(done["status"], "succeeded", "{body}");
+    assert_eq!(done["database"], "alpha", "{body}");
+    for field in ["created_at", "started_at", "finished_at"] {
+        assert!(done[field].is_string(), "{field}: {body}");
+    }
+    assert!(
+        done.get("result").is_none(),
+        "a summary has no result: {body}"
+    );
+    let queued = &body["jobs"][0];
+    assert_eq!(queued["status"], "queued", "{body}");
+    assert!(queued.get("started_at").is_none(), "{body}");
+    assert!(queued.get("finished_at").is_none(), "{body}");
 
     let (status, body) = send(
         state.clone(),

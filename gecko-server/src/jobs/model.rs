@@ -110,6 +110,39 @@ impl JobRecord {
     pub fn status(&self) -> JobStatus {
         self.state.status()
     }
+
+    /// The record without its result or error.
+    pub fn summary(&self) -> JobSummary {
+        JobSummary {
+            id: self.id,
+            kind: self.kind,
+            database: self.database.clone(),
+            status: self.status(),
+            created_at: self.state.created_at(),
+            started_at: self.state.started_at(),
+            finished_at: self.state.finished_at(),
+        }
+    }
+}
+
+/// One job as the job list shows it: its stage and timestamps, without its result or
+/// error.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct JobSummary {
+    pub id: JobId,
+    pub kind: JobKind,
+    /// The database the job works on, when it works on one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    pub status: JobStatus,
+    pub created_at: DateTime<Utc>,
+    /// When the job started; absent while it is queued or when it failed before
+    /// starting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// When the job finished; absent while it is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 /// A job's lifecycle stage and the timestamps and outcome it has reached.
@@ -158,6 +191,17 @@ impl JobState {
             | JobState::Running { created_at, .. }
             | JobState::Succeeded { created_at, .. }
             | JobState::Failed { created_at, .. } => *created_at,
+        }
+    }
+
+    /// When the job started, if it has.
+    pub fn started_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            JobState::Queued { .. } => None,
+            JobState::Running { started_at, .. } | JobState::Succeeded { started_at, .. } => {
+                Some(*started_at)
+            }
+            JobState::Failed { started_at, .. } => *started_at,
         }
     }
 

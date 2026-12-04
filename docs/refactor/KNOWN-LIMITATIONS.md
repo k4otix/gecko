@@ -772,8 +772,7 @@ lands in the `llm` or `tool-derived` tier.
   measured as its serialized JSON size). A finished job may stay longer than an hour
   while no job is created, and large results can evict older finished jobs sooner than an
   hour. Active jobs are never evicted. The size bound counts results and errors, not
-  the up to 1,000 buffered progress frames per job. `GET /api/v0/jobs` returns every
-  matching record with its full result or error.
+  the up to 1,000 buffered progress frames per job.
 - **There is no cancel route.** A job runs to its end or to the shutdown deadline.
 - **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so
   the stream of a running playbook shows state changes and no log lines until the result.

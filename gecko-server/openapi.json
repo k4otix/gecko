@@ -1630,11 +1630,11 @@
         "type": "string"
       },
       "JobList": {
-        "description": "The jobs the server holds, newest first.",
+        "description": "The jobs the server holds, newest first, each without its result or error; read\none job for its outcome.",
         "properties": {
           "jobs": {
             "items": {
-              "$ref": "#/components/schemas/JobRecord"
+              "$ref": "#/components/schemas/JobSummary"
             },
             "type": "array"
           }
@@ -1897,6 +1897,46 @@
           "failed"
         ],
         "type": "string"
+      },
+      "JobSummary": {
+        "description": "One job as the job list shows it: its stage and timestamps, without its result or\nerror.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database the job works on, when it works on one.",
+            "type": "string"
+          },
+          "finished_at": {
+            "description": "When the job finished; absent while it is active.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/JobKind"
+          },
+          "started_at": {
+            "description": "When the job started; absent while it is queued or when it failed before\nstarting.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
       },
       "LogSourceToAdd": {
         "description": "A log source to collect.",
@@ -7999,7 +8039,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The jobs the server holds, newest first",
+        "summary": "The jobs the server holds, newest first, without their results",
         "tags": [
           "jobs"
         ]

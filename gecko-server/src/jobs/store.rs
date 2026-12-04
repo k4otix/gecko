@@ -7,7 +7,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
 use tokio::sync::{Notify, broadcast};
 
-use super::model::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
+use super::model::{
+    JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus, JobSummary,
+};
 use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
 
 /// The most events a job's stream replays, its terminal frame included; the terminal
@@ -177,8 +179,9 @@ impl JobStore {
         self.lock().jobs.get(id).map(|job| job.record.clone())
     }
 
-    /// The jobs matching both filters, newest first.
-    pub fn list(&self, database: Option<&str>, status: Option<JobStatus>) -> Vec<JobRecord> {
+    /// The summaries of the jobs matching both filters, newest first; no result or
+    /// error is copied.
+    pub fn list(&self, database: Option<&str>, status: Option<JobStatus>) -> Vec<JobSummary> {
         let inner = self.lock();
         let mut jobs: Vec<&Job> = inner
             .jobs
@@ -187,7 +190,7 @@ impl JobStore {
             .filter(|job| status.is_none_or(|s| job.record.status() == s))
             .collect();
         jobs.sort_by_key(|job| std::cmp::Reverse(job.ordinal));
-        jobs.into_iter().map(|job| job.record.clone()).collect()
+        jobs.into_iter().map(|job| job.record.summary()).collect()
     }
 
     /// The job's buffered events after `after`, and its live channel while it runs.
@@ -1002,7 +1005,7 @@ mod tests {
         c.finish(ok());
         let d = start(&store, JobKind::ModelFetch, None);
         d.finish(failed());
-        let ids = |records: Vec<JobRecord>| records.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let ids = |jobs: Vec<JobSummary>| jobs.into_iter().map(|j| j.id).collect::<Vec<_>>();
         assert_eq!(
             ids(store.list(None, None)),
             vec![d.id(), c.id(), b.id(), a.id()]

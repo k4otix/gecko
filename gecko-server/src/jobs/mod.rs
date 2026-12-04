@@ -5,7 +5,9 @@ pub mod observer;
 pub mod runner;
 pub mod store;
 
-pub use model::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
+pub use model::{
+    JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus, JobSummary,
+};
 pub use observer::JobObserver;
 pub use runner::{Accepted, JobPlan, start_job};
 pub use store::{
