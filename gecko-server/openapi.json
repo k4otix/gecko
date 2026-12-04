@@ -1287,6 +1287,23 @@
         ],
         "type": "object"
       },
+      "ConceptStatus": {
+        "description": "Whether the concept a playbook run executed is still in the graph.",
+        "oneOf": [
+          {
+            "enum": [
+              "live",
+              "retired"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "missing",
+            "description": "No concept with the run's concept id is in the graph.",
+            "type": "string"
+          }
+        ]
+      },
       "ConceptValue": {
         "description": "A concept bound in a query row, encoded structurally.",
         "oneOf": [
@@ -3426,6 +3443,122 @@
         ],
         "type": "object"
       },
+      "RunBelief": {
+        "description": "A belief the run wrote, with its domain edges.",
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "domain_edges": {
+            "items": {
+              "$ref": "#/components/schemas/DomainEdge"
+            },
+            "type": "array"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from",
+          "domain_edges"
+        ],
+        "type": "object"
+      },
+      "RunBeliefSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunBelief"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "RunBody": {
         "additionalProperties": false,
         "description": "A request to run a playbook.",
@@ -3439,6 +3572,255 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RunConcept": {
+        "description": "The concept a playbook run executed.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "retired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ConceptStatus"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "RunContradiction": {
+        "description": "A contradiction the run raised.",
+        "properties": {
+          "anomaly": {
+            "type": "string"
+          },
+          "claims": {
+            "description": "The visible claims, sorted; at least two.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "condition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "description": "Absent on a contradiction recorded before its time was kept.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "anomaly",
+          "condition",
+          "claims",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunContradictionSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunContradiction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunCounts": {
+        "description": "How many items of each section of a run the reader can see.",
+        "properties": {
+          "beliefs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "contradictions": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "episodes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rests_on": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retracted": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retrievals": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "beliefs",
+          "episodes",
+          "retrievals",
+          "superseded",
+          "retracted",
+          "rests_on",
+          "contradictions"
+        ],
+        "type": "object"
+      },
+      "RunDetail": {
+        "description": "One run's page.",
+        "properties": {
+          "actor": {
+            "description": "The actor the page is read as; the run's own actor is `run.actor`.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Set when the database's schema limits what the page can show.",
+            "type": "string"
+          },
+          "run": {
+            "$ref": "#/components/schemas/RunView"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run"
+        ],
+        "type": "object"
+      },
+      "RunEpisode": {
+        "description": "An episode the run observed.",
+        "properties": {
+          "event_time": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "ingest_time": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "event_time",
+          "ingest_time"
+        ],
+        "type": "object"
+      },
+      "RunEpisodeSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunEpisode"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunListOutcome": {
+        "description": "One page of the run list.",
+        "properties": {
+          "actor": {
+            "description": "The actor the list is read as.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor for the next page, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Set when the database's schema limits what the list can show.",
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "runs",
+          "has_more",
+          "next_cursor"
+        ],
         "type": "object"
       },
       "RunOutcome": {
@@ -3475,6 +3857,365 @@
           "concept_id",
           "extensions",
           "execution"
+        ],
+        "type": "object"
+      },
+      "RunRestsOn": {
+        "description": "A dependency the run declared.",
+        "properties": {
+          "assumptions": {
+            "description": "The visible assumptions, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "declarer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resting": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resting",
+          "assumptions",
+          "declarer",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunRestsOnSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunRestsOn"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunRetraction": {
+        "description": "A belief the run retracted.",
+        "properties": {
+          "belief": {
+            "$ref": "#/components/schemas/BeliefRow"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retractor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief",
+          "reason",
+          "retractor",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunRetractionSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunRetraction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunRetrieval": {
+        "description": "A recall the run made. Its id is never shown.",
+        "properties": {
+          "candidate_count": {
+            "description": "Shown to the retrieval's owner only.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "event_time": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "informed": {
+            "description": "The visible beliefs it informed, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surfaced": {
+            "description": "The visible items it surfaced, sorted by id.",
+            "items": {
+              "$ref": "#/components/schemas/SurfacedView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "event_time",
+          "method",
+          "candidate_count",
+          "surfaced",
+          "informed"
+        ],
+        "type": "object"
+      },
+      "RunRetrievalSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunRetrieval"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunRow": {
+        "description": "One run in the list.",
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "description": "The concept a playbook run executed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RunCounts"
+          },
+          "kind": {
+            "description": "The kind of run, as `origin-kind` names it; an open set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the run id was minted, read from the ULID; `None` for an id that is not\none. For an MCP session this is when the session opened.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tools": {
+            "description": "The tools an MCP session called, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "started_at",
+          "actor",
+          "kind",
+          "concept_id",
+          "tools",
+          "counts"
+        ],
+        "type": "object"
+      },
+      "RunSupersession": {
+        "description": "A belief one of the run's beliefs superseded.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "superseded": {
+            "$ref": "#/components/schemas/BeliefRow"
+          },
+          "superseded_by": {
+            "description": "The run's belief that replaced it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "superseded",
+          "superseded_by",
+          "reason",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunSupersessionSection": {
+        "description": "One section of a run page.",
+        "properties": {
+          "has_more": {
+            "description": "More items are visible than the section holds.",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RunSupersession"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "RunView": {
+        "description": "One run and everything it wrote that the reader can see.",
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "beliefs": {
+            "$ref": "#/components/schemas/RunBeliefSection"
+          },
+          "concept": {
+            "$ref": "#/components/schemas/RunConcept"
+          },
+          "concept_id": {
+            "description": "The concept a playbook run executed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contradictions": {
+            "$ref": "#/components/schemas/RunContradictionSection"
+          },
+          "episodes": {
+            "$ref": "#/components/schemas/RunEpisodeSection"
+          },
+          "kind": {
+            "description": "The kind of run, as `origin-kind` names it; an open set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rests_on": {
+            "$ref": "#/components/schemas/RunRestsOnSection"
+          },
+          "retracted": {
+            "$ref": "#/components/schemas/RunRetractionSection"
+          },
+          "retrievals": {
+            "$ref": "#/components/schemas/RunRetrievalSection"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the run id was minted, read from the ULID; `None` for an id that is not\none. For an MCP session this is when the session opened.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "superseded": {
+            "$ref": "#/components/schemas/RunSupersessionSection"
+          },
+          "tools": {
+            "description": "The tools an MCP session called, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_id",
+          "started_at",
+          "actor",
+          "kind",
+          "concept_id",
+          "tools",
+          "beliefs",
+          "episodes",
+          "retrievals",
+          "superseded",
+          "retracted",
+          "rests_on",
+          "contradictions"
         ],
         "type": "object"
       },
@@ -8643,6 +9384,302 @@
         "summary": "Run a read-only TypeQL query; served only when `allow_query` is on",
         "tags": [
           "query"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/runs": {
+      "get": {
+        "operationId": "listRuns",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Runs this actor ran.",
+            "in": "query",
+            "name": "actor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Playbook runs of this concept; must not be blank.",
+            "in": "query",
+            "name": "concept_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page; must not be blank.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Runs of this kind (`executable-doc`, `tool`, `manual`, `sync`, or another an\nadapter records); must not be blank.",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size, at most 100; 25 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the runs the actor can see, newest first, with what each wrote",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/runs/{run_id}": {
+      "get": {
+        "operationId": "getRun",
+        "parameters": [
+          {
+            "description": "The run's id, as a write reported it.",
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One run and everything it wrote to memory that the actor can see",
+        "tags": [
+          "runs"
         ]
       }
     },

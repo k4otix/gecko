@@ -7,6 +7,7 @@ use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use gecko_runtime::policy::validate_database_name;
 use gecko_runtime::{ActorName, Database, RuntimeError, WritePolicy};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::ApiError;
@@ -15,12 +16,18 @@ use crate::state::AppState;
 
 const VIEW_AS: &str = "view_as";
 
+/// The `{db}` path segment, matched by name so a route may carry other segments.
+#[derive(Deserialize)]
+struct DbPath {
+    db: String,
+}
+
 /// The validated `{db}` path segment.
 async fn database_name(parts: &mut Parts, state: &AppState) -> Result<String, ApiError> {
-    let Path(raw) = Path::<String>::from_request_parts(parts, state)
+    let Path(DbPath { db }) = Path::<DbPath>::from_request_parts(parts, state)
         .await
         .map_err(|e| ApiError::invalid_input("database", e.body_text()))?;
-    validate_database_name(&raw).map_err(ApiError::from)
+    validate_database_name(&db).map_err(ApiError::from)
 }
 
 /// `name`'s existence on the server, or `404 DATABASE_NOT_FOUND`.

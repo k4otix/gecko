@@ -98,7 +98,7 @@ fn not_found(id: &str) -> RuntimeError {
 }
 
 /// Refuses a run id that is blank, holds `/`, or is longer than [`MAX_RUN_ID_LEN`].
-fn valid_run_id(id: &str) -> Result<(), RuntimeError> {
+pub fn valid_run_id(id: &str) -> Result<(), RuntimeError> {
     let refuse = |message: &str| {
         Err(RuntimeError::InvalidInput {
             field: "run_id".to_string(),

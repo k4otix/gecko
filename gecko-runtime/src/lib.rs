@@ -92,6 +92,7 @@ pub use ops::run::{
 };
 pub use ops::runs::{
     DEFAULT_RUN_PAGE, MAX_RUN_ID_LEN, MAX_RUN_PAGE, RunDetail, RunListOpts, RunListOutcome,
+    valid_run_id,
 };
 pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};

@@ -51,6 +51,7 @@ pub struct RunFacts {
 /// One section of a run page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "{T}Section"))]
 pub struct Section<T> {
     pub items: Vec<T>,
     /// More items are visible than the section holds.
