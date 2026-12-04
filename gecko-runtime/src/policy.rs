@@ -132,6 +132,16 @@ impl AllowedRoots {
         &self.0
     }
 
+    /// These roots followed by those of `other` that are not already among them.
+    pub fn merge(mut self, other: AllowedRoots) -> AllowedRoots {
+        for root in other.0 {
+            if !self.0.contains(&root) {
+                self.0.push(root);
+            }
+        }
+        self
+    }
+
     /// Canonicalizes an absolute `raw` and returns it if it lies under a root and
     /// `wanted` accepts its metadata; every refusal is [`PATH_REFUSED`].
     async fn check(
@@ -304,6 +314,24 @@ mod tests {
         let cfg = indexed(Some("/abs/index"), Some("/abs/models/bge"));
         validate_absolute_paths(&cfg, &env).expect("absolute paths pass");
         validate_absolute_paths(&GeckoConfig::default(), &env).expect("no paths pass");
+    }
+
+    #[test]
+    fn merged_roots_keep_order_without_repeats() {
+        let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let paths: Vec<PathBuf> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
+        let first = AllowedRoots::new("first", &paths[..2]).unwrap();
+        let second = AllowedRoots::new("second", &[paths[2].clone(), paths[0].clone()]).unwrap();
+        let canonical: Vec<PathBuf> = [0, 1, 2]
+            .iter()
+            .map(|&i| std::fs::canonicalize(&paths[i]).unwrap())
+            .collect();
+        assert_eq!(first.merge(second).roots(), canonical);
+        assert!(
+            AllowedRoots::default()
+                .merge(AllowedRoots::default())
+                .is_empty()
+        );
     }
 
     fn root() -> (tempfile::TempDir, AllowedRoots) {

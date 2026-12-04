@@ -25,11 +25,15 @@ pub mod system;
 
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
-    let r = run::routes(sync::routes(lifecycle::routes(jobs::routes(
-        memory_write::routes(memory_read::routes(query::routes(playbooks::routes(
-            system::routes(ApiRouter::new()),
-        )))),
-    ))));
+    let r = system::routes(ApiRouter::new());
+    let r = playbooks::routes(r);
+    let r = query::routes(r);
+    let r = memory_read::routes(r);
+    let r = memory_write::routes(r);
+    let r = jobs::routes(r);
+    let r = lifecycle::routes(r);
+    let r = sync::routes(r);
+    let r = run::routes(r);
     #[cfg(feature = "cyber")]
     let r = cyber::routes(r);
     r

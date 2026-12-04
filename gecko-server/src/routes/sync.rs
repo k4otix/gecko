@@ -136,9 +136,20 @@ async fn okf_database(checked: &CheckedDir, database: Option<String>) -> Result<
         Some(name) => name,
         None => bundle_name(checked.path())
             .await
-            .map_err(|_| path_refused())?,
+            .map_err(bundle_read_refusal)?,
     };
     Ok(validate_database_name(&name)?)
+}
+
+/// A failed bundle-name read as the answer: a missing, unreadable or malformed bundle
+/// is the uniform path refusal, and any other failure keeps its own code.
+fn bundle_read_refusal(err: RuntimeError) -> ApiError {
+    match err {
+        RuntimeError::NotFound { .. }
+        | RuntimeError::Io { .. }
+        | RuntimeError::InvalidInput { .. } => path_refused().into(),
+        other => other.into(),
+    }
 }
 
 async fn sync_okf(
@@ -548,6 +559,48 @@ mod tests {
         let err = okf_database(&checked, None).await.unwrap_err();
         assert_eq!(err.field.as_deref(), Some("path"));
         assert_eq!(err.message, PATH_REFUSED);
+    }
+
+    #[test]
+    fn only_an_unreadable_bundle_is_the_uniform_path_refusal() {
+        let unreadable = [
+            RuntimeError::NotFound {
+                resource: "bundle".into(),
+                id: "/b".into(),
+                message: "gone".into(),
+            },
+            RuntimeError::io_message("unreadable"),
+            RuntimeError::InvalidInput {
+                field: "bundle_path".into(),
+                message: "not a bundle".into(),
+            },
+        ];
+        for err in unreadable {
+            let refused = bundle_read_refusal(err);
+            assert_eq!(refused.field.as_deref(), Some("path"));
+            assert_eq!(refused.message, PATH_REFUSED);
+        }
+        let internal = bundle_read_refusal(RuntimeError::internal(
+            "bundle read",
+            std::io::Error::other("the task panicked"),
+        ));
+        assert_eq!(
+            internal.code,
+            crate::error::ApiErrorCode::Runtime(gecko_runtime::ErrorCode::Internal)
+        );
+    }
+
+    #[tokio::test]
+    async fn view_as_without_roots_is_feature_disabled_first() {
+        let state = state(runtime(false), &[]);
+        let (status, body) = post(
+            state.clone(),
+            "/api/v0/sync/okf?view_as=bob",
+            json!({"path": "/anywhere"}),
+        )
+        .await;
+        assert_eq!(status, 403, "SyncEnabled runs before NoViewAs: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
     }
 
     #[cfg(feature = "cyber")]

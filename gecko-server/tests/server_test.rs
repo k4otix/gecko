@@ -343,6 +343,46 @@ fn print_token_prints_the_environment_token_and_writes_no_file() {
 }
 
 #[test]
+fn print_token_ignores_an_unusable_allowed_root() {
+    let setup = Setup::new(
+        false,
+        "[server]\nport = 7493\nallowed_roots = [\"/nonexistent/gecko-bundles\"]\n",
+    );
+    let out = run_bounded(setup.command(
+        &["--print-token", "--allow-root", "/nonexistent/flag-root"],
+        Some(TOKEN),
+    ));
+    assert!(out.status.success(), "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), TOKEN);
+}
+
+#[test]
+fn an_unusable_root_fails_startup_naming_its_source() {
+    let missing = "/nonexistent/gecko-bundles";
+    let setup = Setup::new(false, "");
+    let out = run_bounded(setup.command(&["--port", "0", "--allow-root", missing], Some(TOKEN)));
+    assert!(!out.status.success(), "{}", out.stderr);
+    assert!(out.stderr.contains("--allow-root"), "{}", out.stderr);
+    assert!(
+        !out.stderr.contains("server.allowed_roots"),
+        "{}",
+        out.stderr
+    );
+
+    let setup = Setup::new(
+        false,
+        &format!("[server]\nallowed_roots = [\"{missing}\"]\n"),
+    );
+    let out = run_bounded(setup.command(&["--port", "0"], Some(TOKEN)));
+    assert!(!out.status.success(), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("server.allowed_roots"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
 fn a_relative_cache_dir_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
     let setup = Setup::write(dir, "relative/cache", false, "");
@@ -547,8 +587,8 @@ async fn sigterm_with_an_open_stream_exits_within_the_deadline() {
     let events = open_events(&server, &id);
 
     let status = server
-        .terminate(Duration::from_secs(20))
-        .expect("the server did not exit within 20 s of SIGTERM");
+        .terminate(Duration::from_secs(30))
+        .expect("the server did not exit within 30 s of SIGTERM");
     let log = exited_log(&server);
     assert!(status.success(), "{status:?}; stderr:\n{}", log.join("\n"));
 

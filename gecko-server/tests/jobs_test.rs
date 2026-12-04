@@ -380,7 +380,16 @@ async fn events_need_the_bearer_token() {
         .body(Body::empty())
         .unwrap();
     let res = gecko_server::app(state.clone()).oneshot(req).await.unwrap();
-    assert_eq!(res.status().as_u16(), 401);
+    assert_eq!(res.status().as_u16(), 401, "no token");
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(events_path(&handle))
+        .header(header::HOST, format!("127.0.0.1:{PORT}"))
+        .header(header::AUTHORIZATION, "Bearer wrong-token")
+        .body(Body::empty())
+        .unwrap();
+    let res = gecko_server::app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 401, "a wrong token");
 }
 
 #[tokio::test]

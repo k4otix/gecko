@@ -13,7 +13,7 @@ use gecko_runtime::policy::AllowedRoots;
 use serde_json::{Value, json};
 
 use common::{Throwaway, runtime, send, state, throwaway_name};
-use gecko_server::config::ServerConfig;
+use gecko_server::config::{DEFAULT_MAX_CONCURRENT_RUNS, ServerConfig};
 use gecko_server::jobs::{JobId, JobRecord, JobResult, JobState};
 use gecko_server::locks::{HoldKind, Holder};
 use gecko_server::state::AppState;
@@ -126,7 +126,11 @@ async fn a_run_job_returns_the_run_outcome() {
     assert!(outcome.execution.success(), "{:?}", outcome.execution);
     assert_eq!(outcome.execution.output, json!({ "echoed": "hi" }));
     assert!(state.locks.holders(None).is_empty(), "the hold is released");
-    assert_eq!(state.runs.available_permits(), 4, "the permit is returned");
+    assert_eq!(
+        state.runs.available_permits(),
+        DEFAULT_MAX_CONCURRENT_RUNS,
+        "the permit is returned"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

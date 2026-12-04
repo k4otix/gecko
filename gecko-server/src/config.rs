@@ -101,18 +101,6 @@ impl ServerConfig {
     }
 }
 
-/// The roots `[server] allowed_roots` names followed by those `--allow-root` adds,
-/// without repeats.
-pub fn merged_roots(cfg: &[PathBuf], flags: &[PathBuf]) -> Vec<PathBuf> {
-    let mut merged: Vec<PathBuf> = Vec::with_capacity(cfg.len() + flags.len());
-    for root in cfg.iter().chain(flags) {
-        if !merged.contains(root) {
-            merged.push(root.clone());
-        }
-    }
-    merged
-}
-
 #[derive(Deserialize)]
 struct Document {
     #[serde(default)]
@@ -220,21 +208,7 @@ mod tests {
     fn max_concurrent_runs_zero_is_refused() {
         let e = ServerConfig::parse("[server]\nmax_concurrent_runs = 0\n", p()).unwrap_err();
         assert!(e.to_string().contains("max_concurrent_runs"), "{e}");
-    }
-
-    #[test]
-    fn allow_root_flag_appends() {
-        let cfg = [PathBuf::from("/a"), PathBuf::from("/b")];
-        let flags = [PathBuf::from("/c"), PathBuf::from("/a")];
-        assert_eq!(
-            merged_roots(&cfg, &flags),
-            [
-                PathBuf::from("/a"),
-                PathBuf::from("/b"),
-                PathBuf::from("/c")
-            ]
-        );
-        assert!(merged_roots(&[], &[]).is_empty());
+        assert_eq!(config_field(e).as_deref(), Some("server"));
     }
 
     #[test]
