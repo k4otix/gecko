@@ -204,6 +204,13 @@ open one `TransactionReader` per call and accept `view_as` as the belief reads d
 - Order and paging: `run-id` descending with `$rid < $cursor`, as the belief list pages by
   id. A ULID sorts by its time. Non-ULID ids (test fixtures such as `legacy-run`) are
   lowercase and sort above every ULID; `KNOWN-LIMITATIONS.md` notes it.
+- **Scan bound and sealed cursors (added after the final review).** The list reads run ids
+  100 at a time and stops after ten batches; a page cut short there is returned as is,
+  possibly empty, with `has_more: true` and a cursor resuming below the last run read. Every
+  `next_cursor` is that position sealed with AES-256-GCM under a key the runtime draws on
+  first use, with the database and actor as associated data, so a cursor names no run, and
+  one that is altered, raw, replayed for another database or actor, or from before a
+  restart is a `400` on `cursor` before any read.
 - Filters match the **stored** facts only; a run written before N28a matches none of them.
 - Each row: `run_id`, `started_at` (from the ULID; `null` for a non-ULID id), `actor`, `kind`,
   `concept_id`, `tools` (sorted), and per-section counts of the items the reader can see.
