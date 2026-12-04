@@ -17,7 +17,8 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
-use crate::ops::playbooks::{ConceptAttrs, check_retired, first_program};
+use crate::ops::knowledge::ConceptAttrs;
+use crate::ops::playbooks::{check_retired, first_program};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
 

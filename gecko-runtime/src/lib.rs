@@ -44,9 +44,9 @@ pub use gecko_extension_api::{
 };
 pub use mem_gecko::reads::{
     BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
-    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, NodeKind,
-    Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
-    SurfacedView,
+    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, LinkedBelief,
+    NodeKind, Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView,
+    SupersessionLink, SurfacedView,
 };
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::beliefs::{
@@ -58,6 +58,11 @@ pub use ops::beliefs::{
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
     DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
+};
+pub use ops::knowledge::{
+    BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,
+    ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
+    MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter, Verification,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
@@ -710,6 +715,13 @@ pub(crate) mod tests {
             db.playbook_list(crate::PlaybookListOpts::default()).await,
         );
         assert_no_extension_error("playbook", db.playbook("x").await);
+        assert_no_extension_error("bundles", db.bundles().await);
+        assert_no_extension_error("schema_text", db.schema_text().await);
+        assert_no_extension_error(
+            "concept_list",
+            db.concept_list(crate::ConceptListOpts::default()).await,
+        );
+        assert_no_extension_error("concept", db.concept("x").await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

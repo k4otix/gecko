@@ -207,6 +207,8 @@ for (;;) {
 }
 ```
 
+Knowledge reads under `/api/v0/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes).
+
 The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
 
 ## Epistemic Memory & Semantic Retrieval
