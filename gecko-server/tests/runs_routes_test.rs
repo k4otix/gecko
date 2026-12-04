@@ -114,6 +114,7 @@ async fn blank_filters_and_bad_actor_are_400() {
         ("kind=", "kind"),
         ("concept_id=%20", "concept_id"),
         ("cursor=", "cursor"),
+        ("cursor=01J00000000000000000000000", "cursor"),
         ("actor=%20", "actor"),
         ("limit=101", "limit"),
     ] {

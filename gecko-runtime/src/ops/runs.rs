@@ -36,7 +36,8 @@ pub struct RunListOpts {
     pub concept_id: Option<String>,
     /// The page size; [`DEFAULT_RUN_PAGE`] when absent, at most [`MAX_RUN_PAGE`].
     pub limit: Option<NonZeroUsize>,
-    /// The `next_cursor` of the previous page.
+    /// The `next_cursor` of the previous page: opaque, and valid only in this runtime
+    /// for the same database and actor.
     pub cursor: Option<String>,
 }
 
@@ -134,6 +135,13 @@ impl Database {
         }
         let limit = opts.limit.unwrap_or(reads::DEFAULT_RUN_PAGE);
         at_most("limit", limit.get(), MAX_RUN_PAGE)?;
+        let seal = self.inner.cursor_seal()?;
+        let reader_actor = self.actor.as_str();
+        let cursor = opts
+            .cursor
+            .as_deref()
+            .map(|c| seal.open(&self.name, reader_actor, c))
+            .transpose()?;
         let doing = "listing runs";
         let mut router = self.inner.router(&self.name);
         let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
@@ -161,11 +169,16 @@ impl Database {
             kind: opts.kind,
             concept_id: opts.concept_id,
             limit,
-            cursor: opts.cursor,
+            cursor,
         };
-        let page = reads::run_list(&scope, &query, schema)
+        let mut page = reads::run_list(&scope, &query, schema)
             .await
             .map_err(|e| self.read_error(e, doing))?;
+        // Every cursor leaves sealed, so none names a run, hidden or not.
+        page.next_cursor = page
+            .next_cursor
+            .map(|c| seal.seal(&self.name, reader_actor, &c))
+            .transpose()?;
         Ok(outcome(page, (!schema.facts).then_some(RUN_FACTS_NOTE)))
     }
 

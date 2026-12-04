@@ -32,7 +32,8 @@ pub struct RunListQuery {
     pub concept_id: Option<String>,
     /// The page size, at most 100; 25 when absent.
     pub limit: Option<NonZeroUsize>,
-    /// The `next_cursor` of the previous page; must not be blank.
+    /// The `next_cursor` of the previous page: opaque, and valid only until the server
+    /// restarts, for the same database and `view_as`.
     pub cursor: Option<String>,
 }
 

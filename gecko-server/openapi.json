@@ -9428,7 +9428,7 @@
             }
           },
           {
-            "description": "The `next_cursor` of the previous page; must not be blank.",
+            "description": "The `next_cursor` of the previous page: opaque, and valid only until the server\nrestarts, for the same database and `view_as`.",
             "in": "query",
             "name": "cursor",
             "required": false,

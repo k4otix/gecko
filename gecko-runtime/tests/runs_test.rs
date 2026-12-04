@@ -303,6 +303,15 @@ async fn bad_inputs_are_refused_before_io() {
     );
     assert_eq!(
         list(RunListOpts {
+            cursor: Some("01J00000000000000000000000".into()),
+            ..RunListOpts::default()
+        })
+        .await,
+        "cursor",
+        "a forged cursor is refused before the database is reached"
+    );
+    assert_eq!(
+        list(RunListOpts {
             limit: std::num::NonZeroUsize::new(101),
             ..RunListOpts::default()
         })
@@ -316,4 +325,128 @@ async fn bad_inputs_are_refused_before_io() {
             "{bad:?}"
         );
     }
+}
+
+/// Three private runs by `alice` on a fresh database; the database handle.
+async fn three_runs(rt: &GeckoRuntime, name: &str) -> (Database, Vec<String>) {
+    let db = rt.database(name);
+    db.schema_init(None).await.expect("schema");
+    let mut runs = Vec::new();
+    for i in 0..3 {
+        runs.push(derive_as(&db, "alice", &format!("view {i}")).await);
+    }
+    (db, runs)
+}
+
+fn first_page() -> RunListOpts {
+    RunListOpts {
+        limit: std::num::NonZeroUsize::new(1),
+        ..RunListOpts::default()
+    }
+}
+
+fn refused_cursor(e: RuntimeError) {
+    match e {
+        RuntimeError::InvalidInput { field, .. } => assert_eq!(field, "cursor"),
+        other => panic!("expected an invalid cursor, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursors_page_and_name_no_run() {
+    let name = unique("gecko_runs_cursor");
+    let _cleanup = Cleanup(name.clone());
+    let (db, runs) = three_runs(&runtime_at(LIVE), &name).await;
+    let alice = as_actor(&db, "alice");
+    let mut seen = Vec::new();
+    let mut opts = first_page();
+    loop {
+        let page = alice.run_list(opts.clone()).await.unwrap();
+        seen.extend(page.page.runs.iter().map(|r| r.facts.run_id.clone()));
+        let Some(cursor) = page.page.next_cursor else {
+            break;
+        };
+        for run in &runs {
+            assert!(!cursor.contains(run.as_str()), "{cursor} names {run}");
+        }
+        assert!(
+            gecko_extension_api::RunId::from_string(&cursor).is_err(),
+            "{cursor}"
+        );
+        opts.cursor = Some(cursor);
+    }
+    let mut want = runs.clone();
+    want.sort();
+    want.reverse();
+    assert_eq!(seen, want);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tampered_or_raw_cursor_is_refused() {
+    let name = unique("gecko_runs_cursor_tamper");
+    let _cleanup = Cleanup(name.clone());
+    let (db, runs) = three_runs(&runtime_at(LIVE), &name).await;
+    let alice = as_actor(&db, "alice");
+    let cursor = alice
+        .run_list(first_page())
+        .await
+        .unwrap()
+        .page
+        .next_cursor
+        .unwrap();
+    let mut tampered = cursor.clone().into_bytes();
+    let last = tampered.len() - 1;
+    tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+    for bad in [
+        String::from_utf8(tampered).unwrap(),
+        runs[0].clone(),
+        "zz".into(),
+    ] {
+        refused_cursor(
+            alice
+                .run_list(RunListOpts {
+                    cursor: Some(bad),
+                    ..first_page()
+                })
+                .await
+                .unwrap_err(),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_replayed_elsewhere_is_refused() {
+    let name = unique("gecko_runs_cursor_replay");
+    let _cleanup = Cleanup(name.clone());
+    let rt = runtime_at(LIVE);
+    let (db, _) = three_runs(&rt, &name).await;
+    let cursor = as_actor(&db, "alice")
+        .run_list(first_page())
+        .await
+        .unwrap()
+        .page
+        .next_cursor
+        .unwrap();
+    let with = |cursor: &str| RunListOpts {
+        cursor: Some(cursor.to_string()),
+        ..first_page()
+    };
+    // Another actor on the same database and runtime.
+    refused_cursor(
+        as_actor(&db, "bob")
+            .run_list(with(&cursor))
+            .await
+            .unwrap_err(),
+    );
+    // The same actor on another database of the same runtime.
+    let other = as_actor(&rt.database("gecko_runs_other_db"), "alice");
+    refused_cursor(other.run_list(with(&cursor)).await.unwrap_err());
+    // The same actor and database through another runtime.
+    let restarted = as_actor(&runtime_at(LIVE).database(&name), "alice");
+    refused_cursor(restarted.run_list(with(&cursor)).await.unwrap_err());
+    // And it still works where it was minted.
+    as_actor(&db, "alice")
+        .run_list(with(&cursor))
+        .await
+        .unwrap();
 }
