@@ -504,8 +504,8 @@ const NEW_CYBER_RELATIONS: &str = r#"define
 "#;
 
 /// The mem types today's writer writes that the pre-tightening release never
-/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals
-/// and a contradiction's `created-at`.
+/// declared, as the shipped schema spells them: a belief's `belief-validity` intervals,
+/// a contradiction's `created-at`, and the run facts on `doc-run`.
 const NEW_MEM_INTERVAL_TYPES: &str = r#"define
   attribute recorded-from value datetime;
   attribute recorded-to value datetime;
@@ -517,6 +517,12 @@ const NEW_MEM_INTERVAL_TYPES: &str = r#"define
       owns recorded-from @card(1),
       owns recorded-to @card(0..1);
   contradiction owns created-at @card(0..1);
+  attribute run-actor @doc("The actor a run wrote memory as."), value string;
+  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;
+  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
+  attribute run-tool @doc("A tool an MCP session called during the run."), value string;
+  doc-run owns run-actor @card(0..1), owns run-kind @card(0..1),
+      owns run-concept @card(0..1), owns run-tool @card(0..);
 "#;
 
 /// [`NEW_MEM_INTERVAL_TYPES`] spells its attributes and its `belief-validity` relation as
@@ -536,6 +542,10 @@ fn the_interval_types_match_the_shipped_mem_schema() {
         "  attribute recorded-from value datetime;",
         "  attribute recorded-to value datetime;",
         relation,
+        r#"  attribute run-actor @doc("The actor a run wrote memory as."), value string;"#,
+        r#"  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;"#,
+        r#"  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;"#,
+        r#"  attribute run-tool @doc("A tool an MCP session called during the run."), value string;"#,
     ] {
         assert!(shipped.contains(text), "not shipped as spelled:\n{text}");
     }
@@ -656,7 +666,7 @@ fn tightened_mem() -> String {
 /// mem's migrations ahead of the tightened fragment: a one-player cleanup, then the
 /// `redefine` of `belief`'s explicit valid-from card. The shipped belief-field
 /// migrations are left out: this probe carries its own valid-from `redefine`, its
-/// fragment keeps belief's and contradiction's old `@doc`s and an unranged
+/// fragment keeps belief's, contradiction's and doc-run's old `@doc`s and an unranged
 /// similarity score, and its belief keeps its window, so no interval migration
 /// applies.
 fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
@@ -673,6 +683,7 @@ fn tightened_mem_migrations() -> Vec<gecko_extension_api::SchemaMigration> {
                         | "mem/similarity-score-clamp-low"
                         | "mem/belief-interval-doc"
                         | "mem/contradiction-created-at-doc"
+                        | "mem/doc-run-doc"
                 )
         })
         .collect();
@@ -1128,7 +1139,7 @@ const CUT_LEFTOVERS: &[&str] = &[
     "entity concept | plays divergence-precedence:exception-scope",
     "entity divergence-exception | plays divergence-precedence:exception-belief",
     "entity divergence-exception | sub belief @doc(\"A reified disposition belief recording that one belief takes precedence over another for a scoped member, carrying the ranking evidence as provenance.\")",
-    "entity doc-run @doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\") | plays consolidation-step:run",
+    "entity doc-run @doc(\"One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded.\") | plays consolidation-step:run",
     "entity memory-item @abstract | owns consolidation-state @card(0..1)",
     "entity memory-item @abstract | plays consolidation-step:affected",
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | owns spec-dialect @card(0..1)",
@@ -1137,7 +1148,7 @@ const CUT_LEFTOVERS: &[&str] = &[
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | plays scoped:population",
     "entity population @doc(\"A named cohort defined by a stored TypeDB match predicate (spec-text); the source-of-truth for a set of concepts, deduplicated by spec-hash.\") | plays population-member:owning-population",
     "entity concept | plays contextualizes:context-target",
-    "entity doc-run @doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\") | plays execution:run",
+    "entity doc-run @doc(\"One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded.\") | plays execution:run",
     "entity episode | plays execution:episode-step",
     "entity episode | plays tool-invocation:invocation-episode",
     "entity intention | owns deadline @card(0..1)",

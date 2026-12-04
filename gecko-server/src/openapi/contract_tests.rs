@@ -27,6 +27,11 @@ use gecko_runtime::{
     TypeCategory, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus,
     Verification, Visibility, Watermark,
 };
+use gecko_runtime::{
+    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEpisode,
+    RunFacts, RunListOutcome, RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow,
+    RunSupersession, RunView, Section,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -584,6 +589,161 @@ fn origin_link() -> OriginLink {
     }
 }
 
+fn run_facts() -> Vec<RunFacts> {
+    vec![
+        RunFacts {
+            run_id: "01J00000000000000000000000".into(),
+            started_at: Some(at("2026-12-01T10:00:00Z")),
+            actor: Some("alice".into()),
+            kind: Some("executable-doc".into()),
+            concept_id: Some("playbooks/hello".into()),
+            tools: strings(&["derive", "recall"]),
+        },
+        RunFacts {
+            run_id: "legacy-run".into(),
+            started_at: None,
+            actor: None,
+            kind: None,
+            concept_id: None,
+            tools: Vec::new(),
+        },
+    ]
+}
+
+fn run_counts() -> RunCounts {
+    RunCounts {
+        beliefs: 3,
+        episodes: 1,
+        retrievals: 2,
+        superseded: 1,
+        retracted: 1,
+        rests_on: 1,
+        contradictions: 1,
+    }
+}
+
+fn run_concepts() -> Vec<RunConcept> {
+    vec![
+        RunConcept {
+            id: "playbooks/hello".into(),
+            status: ConceptStatus::Retired,
+            title: Some("Hello".into()),
+            retired_at: Some(at("2026-12-02T10:00:00Z")),
+        },
+        RunConcept {
+            id: "playbooks/gone".into(),
+            status: ConceptStatus::Missing,
+            title: None,
+            retired_at: None,
+        },
+    ]
+}
+
+fn run_belief() -> RunBelief {
+    RunBelief {
+        row: belief_rows().remove(0),
+        domain_edges: vec![domain_edge()],
+    }
+}
+
+fn run_episode() -> RunEpisode {
+    RunEpisode {
+        id: "mem/ep/1".into(),
+        title: Some("seen".into()),
+        event_time: Some(at("2026-12-01T10:00:00Z")),
+        ingest_time: None,
+    }
+}
+
+fn run_retrieval() -> RunRetrieval {
+    RunRetrieval {
+        event_time: Some(at("2026-12-01T10:00:00Z")),
+        method: Some("semantic".into()),
+        candidate_count: None,
+        surfaced: vec![surfaced()],
+        informed: strings(&["b-1"]),
+    }
+}
+
+fn run_supersession() -> RunSupersession {
+    RunSupersession {
+        superseded: belief_rows().remove(0),
+        superseded_by: "b-2".into(),
+        reason: Some("revised".into()),
+        created_at: at("2026-12-01T11:00:00Z"),
+    }
+}
+
+fn run_retraction() -> RunRetraction {
+    RunRetraction {
+        belief: belief_rows().remove(0),
+        reason: None,
+        retractor: Some("alice".into()),
+        created_at: at("2026-12-01T12:00:00Z"),
+    }
+}
+
+fn run_rests_on() -> RunRestsOn {
+    RunRestsOn {
+        resting: "b-1".into(),
+        assumptions: strings(&["b-2", "mem/ep/1"]),
+        declarer: Some("alice".into()),
+        created_at: at("2026-12-01T12:00:00Z"),
+    }
+}
+
+fn run_contradictions() -> Vec<RunContradiction> {
+    vec![
+        RunContradiction {
+            anomaly: "mem/anom/1".into(),
+            condition: Some("same host".into()),
+            claims: strings(&["b-1", "b-2"]),
+            created_at: Some(at("2026-12-01T12:00:00Z")),
+        },
+        RunContradiction {
+            anomaly: "mem/anom/2".into(),
+            condition: None,
+            claims: strings(&["b-1", "b-3"]),
+            created_at: None,
+        },
+    ]
+}
+
+fn run_view() -> RunView {
+    RunView {
+        facts: run_facts().remove(0),
+        concept: run_concepts().pop(),
+        beliefs: Section {
+            items: vec![run_belief()],
+            has_more: true,
+        },
+        episodes: Section {
+            items: vec![run_episode()],
+            has_more: false,
+        },
+        retrievals: Section {
+            items: vec![run_retrieval()],
+            has_more: false,
+        },
+        superseded: Section {
+            items: vec![run_supersession()],
+            has_more: false,
+        },
+        retracted: Section {
+            items: vec![run_retraction()],
+            has_more: false,
+        },
+        rests_on: Section {
+            items: vec![run_rests_on()],
+            has_more: false,
+        },
+        contradictions: Section {
+            items: run_contradictions(),
+            has_more: false,
+        },
+    }
+}
+
 fn surfaced() -> SurfacedView {
     SurfacedView {
         id: "e-1".into(),
@@ -1045,6 +1205,76 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
+    // Run reads.
+    for f in run_facts() {
+        let row = RunRow {
+            facts: f,
+            counts: run_counts(),
+        };
+        add("RunRow", v(row));
+    }
+    add("RunCounts", v(run_counts()));
+    for c in run_concepts() {
+        add("RunConcept", v(c));
+    }
+    for status in [
+        ConceptStatus::Live,
+        ConceptStatus::Retired,
+        ConceptStatus::Missing,
+    ] {
+        add("ConceptStatus", v(status));
+    }
+    add("RunBelief", v(run_belief()));
+    add("RunEpisode", v(run_episode()));
+    add("RunRetrieval", v(run_retrieval()));
+    add("RunSupersession", v(run_supersession()));
+    add("RunRetraction", v(run_retraction()));
+    add("RunRestsOn", v(run_rests_on()));
+    for c in run_contradictions() {
+        add("RunContradiction", v(c));
+    }
+    let view = run_view();
+    add("RunBeliefSection", v(&view.beliefs));
+    add("RunEpisodeSection", v(&view.episodes));
+    add("RunRetrievalSection", v(&view.retrievals));
+    add("RunSupersessionSection", v(&view.superseded));
+    add("RunRetractionSection", v(&view.retracted));
+    add("RunRestsOnSection", v(&view.rests_on));
+    add("RunContradictionSection", v(&view.contradictions));
+    add("RunView", v(&view));
+    for note in [
+        None,
+        Some("this database's memory schema predates run facts".to_string()),
+    ] {
+        add(
+            "RunListOutcome",
+            v(RunListOutcome {
+                database: db(),
+                actor: actor(),
+                page: RunPage {
+                    runs: run_facts()
+                        .into_iter()
+                        .map(|facts| RunRow {
+                            facts,
+                            counts: run_counts(),
+                        })
+                        .collect(),
+                    has_more: note.is_none(),
+                    next_cursor: note.is_none().then(|| "01J00000000000000000000000".into()),
+                },
+                note: note.clone(),
+            }),
+        );
+        add(
+            "RunDetail",
+            v(RunDetail {
+                database: db(),
+                actor: actor(),
+                run: run_view(),
+                note,
+            }),
+        );
+    }
     add("RecallChunk", v(chunk()));
     for ranking in [
         RecallRanking::Similarity,

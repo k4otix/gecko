@@ -78,6 +78,12 @@ pub fn defines_entity(schema: &str, label: &str) -> bool {
 /// inside its own `entity|relation <type> ...` statement or in a standalone
 /// `<type> plays <role>, ...` statement. Annotations after the role do not matter.
 pub fn type_plays(schema: &str, type_label: &str, scoped_role: &str) -> bool {
+    declares_clause(schema, type_label, "plays", scoped_role)
+}
+
+/// Whether a statement of `schema` declares `type_label` with `keyword target` (`plays
+/// relation:role` or `owns attribute`) in its head or in any of its clauses.
+fn declares_clause(schema: &str, type_label: &str, keyword: &str, target: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = statement.trim();
         let statement = strip_define(statement);
@@ -92,17 +98,21 @@ pub fn type_plays(schema: &str, type_label: &str, scoped_role: &str) -> bool {
         if owner.is_none_or(|o| o != type_label) {
             return false;
         }
-        let plays_role = |words: &[String]| {
-            words
-                .windows(2)
-                .any(|w| w[0] == "plays" && w[1] == scoped_role)
-        };
-        head_tail.is_some_and(plays_role)
+        let declares =
+            |words: &[String]| words.windows(2).any(|w| w[0] == keyword && w[1] == target);
+        head_tail.is_some_and(declares)
             || clauses
                 .iter()
                 .skip(1)
-                .any(|clause| plays_role(&split_words(clause)))
+                .any(|clause| declares(&split_words(clause)))
     })
+}
+
+/// Whether `schema` declares `type_label` owning `attribute`, either inside its own
+/// `entity|relation <type> ...` statement or in a standalone `<type> owns <attribute>, ...`
+/// statement. Annotations after the attribute do not matter.
+pub fn type_owns(schema: &str, type_label: &str, attribute: &str) -> bool {
+    declares_clause(schema, type_label, "owns", attribute)
 }
 
 /// `statement` without a leading `define` keyword; a label that merely starts with
@@ -467,6 +477,24 @@ entity concept,
             "define entity foo, owns a, sub bar plays r:z @card(0..);",
             "foo",
             "r:z"
+        ));
+    }
+
+    #[test]
+    fn type_owns_reads_both_statement_forms() {
+        let s = "define\n entity doc-run @doc(\"A run.\"), owns run-id @key,\n  owns run-actor @card(0..1);\n\
+                 doc-run owns run-tool @card(0..);\n\
+                 relation source-link, relates memory, owns origin-kind @card(0..1);";
+        assert!(type_owns(s, "doc-run", "run-actor"));
+        assert!(type_owns(s, "doc-run", "run-tool"));
+        assert!(type_owns(s, "doc-run", "run-id"));
+        assert!(!type_owns(s, "doc-run", "run-kind"));
+        assert!(!type_owns(s, "doc-run", "origin-kind"));
+        assert!(type_owns(s, "source-link", "origin-kind"));
+        assert!(!type_owns(
+            "define entity doc-run, plays x:run-actor;",
+            "doc-run",
+            "run-actor"
         ));
     }
 

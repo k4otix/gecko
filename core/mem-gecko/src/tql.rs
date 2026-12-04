@@ -108,6 +108,12 @@ pub const MEM_MIGRATIONS: &[SchemaMigration] = &[
         "@doc(\"Groups two or more mutually inconsistent claims under an anomaly hub.\")",
         "undefine @doc from contradiction;",
     ),
+    // `doc-run` came to stand for every run that writes memory, not only playbook runs.
+    before(
+        "mem/doc-run-doc",
+        "@doc(\"A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.\")",
+        "undefine @doc from doc-run;",
+    ),
     // A belief's legacy window becomes `belief-validity` rows, recovered from the
     // ending edges' `created-at` (legacy writers stamped `valid-from` at recording
     // time). Each class runs while the belief has no row yet, superseded first, so
@@ -325,6 +331,61 @@ fn ensure_run(ctx: &RunContext) -> GraphWrite {
     p.write("put $run isa doc-run, has run-id == $rid;")
 }
 
+/// The run facts each batch that ensures `ctx`'s run records on it, appended after
+/// the batch's own ops: its actor and kind when the run has none yet, the concept a
+/// playbook run executed when it has none yet, and the tool an MCP call named when
+/// the run does not own that tool yet. None expects a row count: each matches the
+/// run once or not at all.
+pub(crate) fn run_stamp_ops(ctx: &RunContext) -> Vec<GraphWrite> {
+    let once = |attr: &str, value: String| {
+        let mut p = Params::new();
+        p.s("rid", ctx.run_id.to_string());
+        p.s("v", value);
+        p.write(&format!(
+            "match $run isa doc-run, has run-id $rr; $rr == $rid;
+               not {{ $run has {attr} $prev; }};
+             insert $run has {attr} == $v;"
+        ))
+    };
+    let mut ops = vec![
+        once("run-actor", ctx.actor.0.clone()),
+        once("run-kind", origin_kind(&ctx.source).to_string()),
+    ];
+    match &ctx.source {
+        ProvenanceSource::ExecutableDoc { concept_id } => {
+            ops.push(once("run-concept", concept_id.0.clone()));
+        }
+        ProvenanceSource::Tool { name } => {
+            let mut p = Params::new();
+            p.s("rid", ctx.run_id.to_string());
+            p.s("tool", name.clone());
+            ops.push(p.write(
+                "match $run isa doc-run, has run-id $rr; $rr == $rid;
+                   not { $run has run-tool $t; $t == $tool; };
+                 insert $run has run-tool == $tool;",
+            ));
+        }
+        ProvenanceSource::Sync { .. } | ProvenanceSource::Manual => {}
+    }
+    ops
+}
+
+/// A batch with the index of its link op: the first op that must match exactly one
+/// row, whose mismatch says the write was refused.
+#[derive(Debug)]
+pub(crate) struct LinkedOps {
+    pub(crate) ops: Vec<GraphWrite>,
+    pub(crate) link: usize,
+}
+
+impl LinkedOps {
+    /// `ops` followed by `ctx`'s run stamps, with `link` indexing into `ops`.
+    fn stamped(ctx: &RunContext, mut ops: Vec<GraphWrite>, link: usize) -> LinkedOps {
+        ops.extend(run_stamp_ops(ctx));
+        LinkedOps { ops, link }
+    }
+}
+
 /// Ensures the actor's `agent` node exists (keyed on agent-id).
 fn ensure_agent(ctx: &RunContext) -> GraphWrite {
     let mut p = Params::new();
@@ -381,7 +442,9 @@ pub(crate) fn observe_ops(ctx: &RunContext, ep: &EpisodeDraft, id: &MemId) -> Ve
                has event-time == $et, has ingest-time == $it;
            source-link (memory: $ep, origin: $run), has origin-kind == $kind;
            ownership (owned: $ep, owner: $ag);";
-    vec![ensure_run(ctx), ensure_agent(ctx), p.write(body)]
+    let mut ops = vec![ensure_run(ctx), ensure_agent(ctx), p.write(body)];
+    ops.extend(run_stamp_ops(ctx));
+    ops
 }
 
 /// The belief-insert ops shared by `assert_belief` and `supersede`'s new belief.
@@ -429,6 +492,7 @@ pub(crate) fn insert_belief_ops(
     if let Some((vf, vt)) = window {
         ops.push(belief_validity_insert_op(id, vf, vt));
     }
+    ops.extend(run_stamp_ops(ctx));
     ops
 }
 
@@ -684,10 +748,6 @@ pub(crate) fn supersession_ops(
     ops
 }
 
-/// The index of [`retraction_ops`]' `visible-to`-gated link op, the first op a
-/// refused retract fails on.
-pub(crate) const RETRACTION_LINK_OP: usize = 2;
-
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
 /// write stamp, flips its belief-state to "retracted" and closes every currently
 /// believed row of it at the stamp.
@@ -697,11 +757,7 @@ pub(crate) const RETRACTION_LINK_OP: usize = 2;
 /// superseded, retracted, missing or out-of-scope belief, or one recorded after the
 /// stamp, matches no row and rolls the whole batch back. An absent `reason` writes no
 /// `retraction-reason`.
-pub(crate) fn retraction_ops(
-    ctx: &RunContext,
-    id: &MemId,
-    reason: Option<&str>,
-) -> Vec<GraphWrite> {
+pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>) -> LinkedOps {
     let mut link = Params::new();
     link.s("id", id.0.clone());
     link.s("aid", ctx.actor.0.clone());
@@ -737,19 +793,23 @@ pub(crate) fn retraction_ops(
         )
         .expecting(1);
 
-    vec![
-        ensure_run(ctx),
-        ensure_agent(ctx),
-        link_op,
-        flip_op,
-        close_open_validity_op(id),
-    ]
+    LinkedOps::stamped(
+        ctx,
+        vec![
+            ensure_run(ctx),
+            ensure_agent(ctx),
+            link_op,
+            flip_op,
+            close_open_validity_op(id),
+        ],
+        2,
+    )
 }
 
 /// `contest`: a `contradiction` → `anomaly` hub over `claims` (2..), run + actor
 /// stamped, with the contradiction's `created-at` at the write stamp. Every claim
 /// must be `visible-to` the actor.
-pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -> Vec<GraphWrite> {
+pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -> LinkedOps {
     let mut p = Params::new();
     p.s("anid", anomaly.0.clone());
     p.s("rid", ctx.run_id.to_string());
@@ -781,11 +841,15 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
            source-link (memory: $an, origin: $run), has origin-kind == $kind;
            ownership (owned: $an, owner: $ag);"
     );
-    vec![
-        ensure_run(ctx),
-        ensure_agent(ctx),
-        p.write(&body).expecting(1),
-    ]
+    LinkedOps::stamped(
+        ctx,
+        vec![
+            ensure_run(ctx),
+            ensure_agent(ctx),
+            p.write(&body).expecting(1),
+        ],
+        2,
+    )
 }
 
 /// A match line requiring memory item `var` to be visible to the actor bound as
@@ -809,11 +873,7 @@ fn visible_item_clause(var: &str, tag: &str) -> String {
 /// the declaring agent, the run and the write stamp. The link op matches only when the
 /// resting item and every assumption are visible to the actor, so it is
 /// `expecting(1)` and follows the run and agent ensures.
-pub(crate) fn rests_on_ops(
-    ctx: &RunContext,
-    resting: &MemId,
-    assumptions: &[MemId],
-) -> Vec<GraphWrite> {
+pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[MemId]) -> LinkedOps {
     let mut p = Params::new();
     p.s("res", resting.0.clone());
     p.s("rid", ctx.run_id.to_string());
@@ -844,11 +904,15 @@ pub(crate) fn rests_on_ops(
     let body = format!(
         "match\n           {match_lines}         insert rests-on (resting: $r{roles}, declarer: $ag, run: $run), has created-at == $ca;"
     );
-    vec![
-        ensure_run(ctx),
-        ensure_agent(ctx),
-        p.write(&body).expecting(1),
-    ]
+    LinkedOps::stamped(
+        ctx,
+        vec![
+            ensure_run(ctx),
+            ensure_agent(ctx),
+            p.write(&body).expecting(1),
+        ],
+        2,
+    )
 }
 
 /// `record_prediction`: a `prediction-resolution` seeded with the predicted
@@ -995,11 +1059,13 @@ pub(crate) fn retrieval_event_ops(
            source-link (memory: $re, origin: $run), has origin-kind == $kind;
            ownership (owned: $re, owner: $ag);{surf_inserts}"
     );
-    vec![
+    let mut ops = vec![
         ensure_run(ctx),
         ensure_agent(ctx),
         p.write(&body).expecting(1),
-    ]
+    ];
+    ops.extend(run_stamp_ops(ctx));
+    ops
 }
 
 /// `informs-synthesis(retrieval: $ev, synthesized: $belief)` — ties a synthesized
@@ -1050,14 +1116,14 @@ pub(crate) fn resolution_title(outcome: &str) -> String {
 }
 
 /// `resolve_prediction`: mint a resolving `episode` (run + actor stamped) and attach
-/// it (plus the outcome) to the belief's open `prediction-resolution`. The last op
+/// it (plus the outcome) to the belief's open `prediction-resolution`. The link op
 /// matches only a prediction with no outcome yet and must affect exactly one row.
 pub(crate) fn resolve_prediction_ops(
     ctx: &RunContext,
     b: &MemId,
     ep_id: &MemId,
     outcome: &str,
-) -> Vec<GraphWrite> {
+) -> LinkedOps {
     // 1. resolving episode.
     let mut ep = Params::new();
     ep.s("eid", ep_id.0.clone());
@@ -1094,7 +1160,11 @@ pub(crate) fn resolve_prediction_ops(
         )
         .expecting(1);
 
-    vec![ensure_run(ctx), ensure_agent(ctx), ep_op, link_op]
+    LinkedOps::stamped(
+        ctx,
+        vec![ensure_run(ctx), ensure_agent(ctx), ep_op, link_op],
+        3,
+    )
 }
 
 // ── Persisted-function reads ──────────────────────────────────────────────────

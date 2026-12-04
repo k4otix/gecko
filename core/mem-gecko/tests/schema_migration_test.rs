@@ -151,6 +151,54 @@ async fn previous_release_upgrades_to_the_shipped_schema() {
     common::drop_db_with_retry(&mut router, &name).await;
 }
 
+/// The memory schema as shipped before run facts.
+const PRE_RUN_FACTS_TYPES: &str =
+    include_str!("../../../gecko-runtime/tests/fixtures/mem_types_pre_run_facts.tql");
+const PRE_RUN_FACTS_FUNCTIONS: &str =
+    include_str!("../../../gecko-runtime/tests/fixtures/mem_functions_pre_run_facts.tql");
+
+/// `doc-run`'s `@doc` before it named every kind of run.
+const OLD_DOC_RUN_DOC: &str = "A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id.";
+
+#[tokio::test]
+async fn doc_run_doc_upgrades_from_every_vintage() {
+    let mem = mem_gecko::MemGecko::new();
+    let vintages: [(&str, &[&str]); 2] = [
+        ("95ebac1", &[PREVIOUS_MEM_SCHEMA]),
+        (
+            "pre-run-facts",
+            &[PRE_RUN_FACTS_TYPES, PRE_RUN_FACTS_FUNCTIONS],
+        ),
+    ];
+    for (vintage, old) in vintages {
+        assert!(
+            old[0].contains(OLD_DOC_RUN_DOC),
+            "{vintage} holds the old doc"
+        );
+        let (mut router, name) = router();
+        router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+        for part in old {
+            router.apply_schema(part).await.expect("the old mem schema");
+        }
+        router
+            .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
+            .await
+            .unwrap_or_else(|e| panic!("{vintage} upgrades: {e}"));
+        let schema = router.database_schema().await.expect("schema");
+        assert!(
+            !schema.contains(OLD_DOC_RUN_DOC),
+            "{vintage} kept the old doc"
+        );
+        for attr in ["run-actor", "run-kind", "run-concept", "run-tool"] {
+            assert!(
+                gecko_engine::db::required::type_owns(&schema, "doc-run", attr),
+                "{vintage}: doc-run owns {attr}"
+            );
+        }
+        common::drop_db_with_retry(&mut router, &name).await;
+    }
+}
+
 #[tokio::test]
 async fn a_database_holding_the_old_memory_item_doc_upgrades() {
     let (mut router, name) = router();

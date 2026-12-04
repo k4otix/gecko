@@ -207,7 +207,7 @@ for (;;) {
 }
 ```
 
-Knowledge reads under `/api/v0/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes).
+Knowledge reads under `/api/v0/db/{db}/` are `GET /bundles`, `GET /concepts` (filtered, keyset paged), `GET /concept?id=` (one concept in full, with its linked beliefs) and `GET /schema` (the live schema text with its `@doc` notes). Run reads are `GET /runs` (the runs you can see, newest first, filtered by actor, kind or concept) and `GET /runs/{run_id}` (everything one run wrote to memory that you can see).
 
 The contract is the committed [`gecko-server/openapi.json`](gecko-server/openapi.json) (OpenAPI 3.1); `just openapi` regenerates it.
 

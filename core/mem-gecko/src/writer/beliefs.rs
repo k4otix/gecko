@@ -73,10 +73,10 @@ impl MemWriter {
             let read = self.entrenchment_of(&id, &ctx.actor).await;
             cap_verdict(&id, read, cap)?;
         }
-        let ops = tql::retraction_ops(ctx, &id, reason);
-        if let Err(e) = self.graph.write(&ops).await {
+        let built = tql::retraction_ops(ctx, &id, reason);
+        if let Err(e) = self.graph.write(&built.ops).await {
             return match RowCountMismatch::from_error(&e) {
-                Some(m) if m.op >= tql::RETRACTION_LINK_OP => {
+                Some(m) if m.op >= built.link => {
                     let why = self
                         .refusal_reason(&id, &ctx.actor, None)
                         .await
@@ -492,13 +492,12 @@ impl EpistemicWriter for MemWriter {
     async fn contest(&self, ctx: &RunContext, claims: &[MemId]) -> Result<AnomalyId> {
         refused(validation::contest_refusal(claims))?;
         let anomaly = mint("mem/anom");
-        let ops = tql::contest_ops(ctx, &anomaly, claims);
-        let last = ops.len() - 1;
+        let built = tql::contest_ops(ctx, &anomaly, claims);
         let ids: Vec<&MemId> = claims.iter().collect();
-        self.graph.write(&ops).await.map_err(|e| {
+        self.graph.write(&built.ops).await.map_err(|e| {
             name_missing_ids(
                 e,
-                Some(last),
+                Some(built.link),
                 "contest",
                 "belief visible to the caller",
                 &ids,
@@ -514,13 +513,12 @@ impl EpistemicWriter for MemWriter {
         assumptions: &[MemId],
     ) -> Result<()> {
         refused(validation::rests_on_refusal(&resting, assumptions))?;
-        let ops = tql::rests_on_ops(ctx, &resting, assumptions);
-        let last = ops.len() - 1;
+        let built = tql::rests_on_ops(ctx, &resting, assumptions);
         let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
-        self.graph.write(&ops).await.map_err(|e| {
+        self.graph.write(&built.ops).await.map_err(|e| {
             name_missing_ids(
                 e,
-                Some(last),
+                Some(built.link),
                 "rests_on",
                 "memory item visible to the caller",
                 &ids,
@@ -557,10 +555,10 @@ impl EpistemicWriter for MemWriter {
             Outcome::Refuted => "refuted",
             Outcome::Inconclusive => "inconclusive",
         };
-        let ops = tql::resolve_prediction_ops(ctx, &b, &ep_id, oc);
-        let link = ops.len() - 1;
+        let built = tql::resolve_prediction_ops(ctx, &b, &ep_id, oc);
+        let link = built.link;
         self.graph
-            .write(&ops)
+            .write(&built.ops)
             .await
             .map_err(|e| match (&e, RowCountMismatch::from_error(&e)) {
                 (EpistemicError::Storage(msg), Some(m)) if m.op == link => {

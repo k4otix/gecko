@@ -21,6 +21,7 @@ pub mod memory_write;
 pub mod playbooks;
 pub mod query;
 pub mod run;
+pub mod runs;
 pub mod sync;
 pub mod system;
 
@@ -55,6 +56,7 @@ pub fn api() -> ApiRouter {
     let r = lifecycle::routes(r);
     let r = sync::routes(r);
     let r = run::routes(r);
+    let r = runs::routes(r);
     #[cfg(feature = "cyber")]
     let r = cyber::routes(r);
     r

@@ -32,6 +32,10 @@ define
   attribute agent-id value string;
   attribute origin-kind value string;          # OPEN, adapter-extensible set (invariant 9) — NOT @values
   attribute run-id value string;
+  attribute run-actor @doc("The actor a run wrote memory as."), value string;
+  attribute run-kind @doc("The kind of run, as origin-kind names it: executable-doc, sync, tool or manual, an open set."), value string;
+  attribute run-concept @doc("The id of the concept a playbook run executed, kept as text so it outlives the concept."), value string;
+  attribute run-tool @doc("A tool an MCP session called during the run."), value string;
   attribute pivot-method value string;
   attribute calibration-score value double;
   attribute predicted-probability value double;
@@ -178,9 +182,13 @@ define
       owns outcome @card(0..1);
 
   # doc-run provenance
-  entity doc-run @doc("A single execution run of a playbook code block; the provenance origin stamped onto memory produced during the run, keyed by run-id."),
+  entity doc-run @doc("One run that wrote memory (a playbook execution, an MCP session or a manual write), keyed by run-id, with the actor, kind, concept and tools it recorded."),
       owns run-id @key,
       owns event-time @card(0..1),
+      owns run-actor @card(0..1),
+      owns run-kind @card(0..1),
+      owns run-concept @card(0..1),
+      owns run-tool @card(0..),
       plays source-link:origin,
       plays retraction:run,
       plays rests-on:run;

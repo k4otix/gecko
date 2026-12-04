@@ -48,6 +48,10 @@ pub use mem_gecko::reads::{
     NodeKind, Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView,
     SupersessionLink, SurfacedView,
 };
+pub use mem_gecko::reads::{
+    ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEpisode, RunFacts,
+    RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow, RunSupersession, RunView, Section,
+};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
@@ -85,6 +89,10 @@ pub use ops::query::{
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{
     ExecutionFailure, ExecutionOutcome, RunOutcome, check_run_args, parse_run_args,
+};
+pub use ops::runs::{
+    DEFAULT_RUN_PAGE, MAX_RUN_ID_LEN, MAX_RUN_PAGE, RunDetail, RunListOpts, RunListOutcome,
+    valid_run_id,
 };
 pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};
@@ -124,9 +132,26 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
+    /// The key run-list cursors are sealed with, drawn on first use.
+    cursor_seal: OnceLock<ops::run_cursor::CursorSeal>,
 }
 
 impl RuntimeInner {
+    /// The seal for run-list cursors, keyed on first use.
+    pub(crate) fn cursor_seal(&self) -> Result<&ops::run_cursor::CursorSeal, RuntimeError> {
+        if let Some(seal) = self.cursor_seal.get() {
+            return Ok(seal);
+        }
+        // Two first callers may each draw a key; the first one set is the one used.
+        let _ = self.cursor_seal.set(ops::run_cursor::CursorSeal::new()?);
+        self.cursor_seal
+            .get()
+            .ok_or_else(|| RuntimeError::Internal {
+                message: "the cursor seal was not kept".to_string(),
+                source: None,
+            })
+    }
+
     /// The declared key of each domain-edge player role that this build knows from
     /// code: cyber's edges when the `cyber` feature is compiled, and each registered
     /// extension's. Collected once, on first use, by calling each registered factory
@@ -379,6 +404,7 @@ impl GeckoRuntime {
                 resources,
                 custom_extensions,
                 bridge_layers,
+                cursor_seal: OnceLock::new(),
             }),
             observer: Arc::new(NoopObserver),
         }
@@ -722,6 +748,8 @@ pub(crate) mod tests {
             db.concept_list(crate::ConceptListOpts::default()).await,
         );
         assert_no_extension_error("concept", db.concept("x").await);
+        assert_no_extension_error("run_list", db.run_list(crate::RunListOpts::default()).await);
+        assert_no_extension_error("run_detail", db.run_detail("x").await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

@@ -41,6 +41,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 sha2 = { workspace = true }
+ring = { workspace = true }
 thiserror = { workspace = true }
 typedb-driver = { workspace = true }
 futures-util = "0.3.32"
