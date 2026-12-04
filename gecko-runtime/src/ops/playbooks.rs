@@ -3,7 +3,6 @@
 
 use std::num::NonZeroUsize;
 
-use gecko_engine::db::required::defines_attribute;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
@@ -11,11 +10,12 @@ use serde_json::Value as Json;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
+use crate::Database;
 use crate::error::RuntimeError;
+use crate::ops::knowledge::ConceptAttrs;
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
 use crate::ops::{at_most, non_blank};
-use crate::{Database, RuntimeInner};
 
 /// The playbooks a page lists when no `limit` is given.
 pub const DEFAULT_PLAYBOOK_PAGE: usize = 50;
@@ -26,34 +26,6 @@ pub const MAX_PLAYBOOK_PAGE: usize = 200;
 /// that `str::trim` keeps: what makes a stored program runnable.
 #[doc(hidden)]
 pub const NON_BLANK: &str = r#""\\S""#;
-
-/// Which of `retired-at`, `timeout-ms` and `okf-status` this database's schema
-/// defines. A query names one only when it is defined: TypeDB refuses an unknown
-/// label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConceptAttrs {
-    pub retired_at: bool,
-    pub timeout_ms: bool,
-    pub okf_status: bool,
-}
-
-impl ConceptAttrs {
-    /// Reads the database's schema once over `db`.
-    pub(crate) async fn read(
-        inner: &RuntimeInner,
-        db: &mut TypeDbRouter,
-    ) -> Result<ConceptAttrs, RuntimeError> {
-        let schema = db
-            .database_schema()
-            .await
-            .map_err(|e| inner.db_error(e, Some("Failed to read schema")))?;
-        Ok(ConceptAttrs {
-            retired_at: defines_attribute(&schema, "retired-at"),
-            timeout_ms: defines_attribute(&schema, "timeout-ms"),
-            okf_status: defines_attribute(&schema, "okf-status"),
-        })
-    }
-}
 
 /// A playbook's stored timeout, as [`playbook_timeout`] reads it: none stored, a
 /// valid one, or one `run` refuses, with the message it refuses it with.
