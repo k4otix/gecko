@@ -38,7 +38,8 @@ pub use provenance::{
 pub use runs::{
     ConceptStatus, DEFAULT_RUN_PAGE, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction,
     RunCounts, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetraction, RunRetrieval,
-    RunRow, RunSchema, RunSupersession, RunView, Section, run_list, run_page,
+    RunRow, RunSchema, RunSupersession, RunView, ScanBounds, Section, run_list, run_list_within,
+    run_page,
 };
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 

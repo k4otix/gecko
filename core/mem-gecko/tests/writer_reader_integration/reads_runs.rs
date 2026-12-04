@@ -705,3 +705,49 @@ async fn paging_scans_past_a_batch_of_hidden_runs() {
     assert!(!page.has_more);
     fx.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let shown = ctx_at("agent-1", dt(AT));
+    assert_in(&w, &shown, "team", "agent-1", Visibility::Team).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let mut hidden = Vec::new();
+    for i in 0..5 {
+        let run = ctx_at("agent-1", dt(AT));
+        assert_in(&w, &run, &format!("p{i}"), "agent-1", Visibility::Private).await;
+        hidden.push(run.run_id.to_string());
+    }
+    let hidden = desc(hidden);
+    let bounds = reads::ScanBounds {
+        batch: 2,
+        max_batches: 2,
+    };
+    let list = |q: reads::RunQuery| {
+        let fx = &fx;
+        async move {
+            let handle = fx.shared.lock().await.graph_handle().await.unwrap();
+            let reader = TransactionReader::open(handle).await.unwrap();
+            let actor = ActorId::new("agent-2");
+            let scope = ReadScope::new(&reader, &actor, dt(NOW));
+            reads::run_list_within(&scope, &q, FULL, bounds)
+                .await
+                .unwrap()
+        }
+    };
+
+    let first = list(query(1)).await;
+    assert!(
+        first.runs.is_empty(),
+        "four hidden runs scanned, none shown"
+    );
+    assert!(first.has_more);
+    assert_eq!(first.next_cursor.as_deref(), Some(hidden[3].as_str()));
+    let mut q = query(1);
+    q.cursor = first.next_cursor;
+    let second = list(q).await;
+    assert_eq!(run_ids(&second), vec![shown.run_id.to_string()]);
+    assert!(!second.has_more);
+    fx.drop_db().await;
+}

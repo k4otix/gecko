@@ -15,8 +15,20 @@ use crate::writer::required_str;
 /// The page size of a [`RunQuery::default`].
 pub const DEFAULT_RUN_PAGE: NonZeroUsize = NonZeroUsize::new(25).expect("25 is positive");
 
-/// How many candidate runs one scan step reads before checking what the reader sees.
-const SCAN_BATCH: usize = 100;
+/// How a list scans: the runs one step reads before checking what the reader sees,
+/// and the most steps one page takes.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ScanBounds {
+    pub batch: usize,
+    pub max_batches: usize,
+}
+
+/// The bounds [`run_list`] scans with.
+const SCAN: ScanBounds = ScanBounds {
+    batch: 100,
+    max_batches: 10,
+};
 
 /// What to list. Each filter matches a run's recorded facts, so a run with none
 /// recorded matches no filter; they combine with AND.
@@ -90,6 +102,8 @@ pub struct RunRow {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunPage {
     pub runs: Vec<RunRow>,
+    /// More runs may follow: the page is full, or the scan stopped at its bound, in
+    /// which case the page can be short or empty.
     pub has_more: bool,
     /// The cursor for the next page, when there is one.
     pub next_cursor: Option<String>,
@@ -98,8 +112,21 @@ pub struct RunPage {
 /// The runs visible to the scope's actor matching `q`, newest id first.
 ///
 /// Runs are scanned in id order a batch at a time, and a batch keeps the runs with
-/// at least one item the reader can see, until the page is full.
+/// at least one item the reader can see, until the page is full or the scan has read
+/// its most batches. A scan that stops at its bound returns the page it has, possibly
+/// empty, with `has_more` and a cursor below the last run it read.
 pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) -> Result<RunPage> {
+    run_list_within(scope, q, schema, SCAN).await
+}
+
+/// [`run_list`] scanning within `bounds`.
+#[doc(hidden)]
+pub async fn run_list_within(
+    scope: &ReadScope<'_>,
+    q: &RunQuery,
+    schema: RunSchema,
+    bounds: ScanBounds,
+) -> Result<RunPage> {
     let filtered = q.actor.is_some() || q.kind.is_some() || q.concept_id.is_some();
     if filtered && !schema.facts {
         return Ok(RunPage {
@@ -111,8 +138,10 @@ pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) ->
     let want = q.limit.get().saturating_add(1);
     let mut kept: Vec<(String, RunCounts)> = Vec::new();
     let mut below = q.cursor.clone();
-    loop {
-        let batch = candidates(scope, q, below.as_deref()).await?;
+    // Set when the scan stops at its bound with runs left unread: the id it stopped at.
+    let mut stopped_at = None;
+    for step in 1.. {
+        let batch = candidates(scope, q, below.as_deref(), bounds.batch).await?;
         let mut counts: HashMap<String, RunCounts> = HashMap::new();
         for kind in Kind::ALL {
             for (run, set) in keys(scope, kind, &batch).await? {
@@ -124,12 +153,16 @@ pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) ->
                 kept.push((run.clone(), c));
             }
         }
-        if kept.len() >= want || batch.len() < SCAN_BATCH {
+        if kept.len() >= want || batch.len() < bounds.batch {
             break;
         }
         below = batch.last().cloned();
+        if step >= bounds.max_batches {
+            stopped_at = below.clone();
+            break;
+        }
     }
-    let has_more = kept.len() > q.limit.get();
+    let has_more = kept.len() > q.limit.get() || stopped_at.is_some();
     kept.truncate(q.limit.get());
     let ids: Vec<String> = kept.iter().map(|(id, _)| id.clone()).collect();
     let mut all_facts = facts(scope, &ids, schema).await?;
@@ -142,7 +175,10 @@ pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) ->
             counts,
         })
         .collect::<Vec<_>>();
-    let next_cursor = if has_more {
+    // A bounded scan resumes below the last run it read, past the hidden runs it skipped.
+    let next_cursor = if let Some(at) = stopped_at {
+        Some(at)
+    } else if has_more {
         runs.last().map(|r| r.facts.run_id.clone())
     } else {
         None
@@ -154,12 +190,13 @@ pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) ->
     })
 }
 
-/// The next [`SCAN_BATCH`] run ids below `below` that match `q`'s filters, newest
+/// The next `batch` run ids below `below` that match `q`'s filters, newest
 /// first.
 async fn candidates(
     scope: &ReadScope<'_>,
     q: &RunQuery,
     below: Option<&str>,
+    batch: usize,
 ) -> Result<Vec<String>> {
     let mut p = scope.params();
     let mut body = String::from("match $run isa doc-run, has run-id $rid;\n");
@@ -177,9 +214,9 @@ async fn candidates(
         p.s("cursor", cursor.to_string());
         body.push_str("$rid < $cursor;\n");
     }
-    // `SCAN_BATCH` is a constant; TypeQL takes a limit inline, not as a parameter.
+    // `batch` is a validated integer; TypeQL takes a limit inline, not as a parameter.
     body.push_str(&format!(
-        "sort $rid desc; limit {SCAN_BATCH};\nfetch {{ \"id\": $rid }};"
+        "sort $rid desc; limit {batch};\nfetch {{ \"id\": $rid }};"
     ));
     let (query, vars, row) = p.read(&body);
     let docs = scope.graph.read(&query, &vars, &row).await?;

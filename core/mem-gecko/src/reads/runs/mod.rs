@@ -16,7 +16,9 @@ mod list;
 mod page;
 mod sections;
 
-pub use list::{DEFAULT_RUN_PAGE, RunCounts, RunPage, RunQuery, RunRow, run_list};
+pub use list::{
+    DEFAULT_RUN_PAGE, RunCounts, RunPage, RunQuery, RunRow, ScanBounds, run_list, run_list_within,
+};
 pub use page::run_page;
 
 /// The most items one section of a run page holds.

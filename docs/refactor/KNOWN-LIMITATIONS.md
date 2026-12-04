@@ -833,6 +833,13 @@ lands in the `llm` or `tool-derived` tier.
 - **Run ids that are not ULIDs sort first.** The list orders by id, newest first; a
   lowercase fixture id such as `legacy-run` sorts above every ULID and has no `started_at`
   (`a_non_ulid_run_id_lists_first_with_no_started_at`).
+- **A `/runs` page reads at most 1,000 runs.** The list scans run ids newest first, 100 at a
+  time, keeping the runs with an item the reader can see; after ten batches it stops and
+  returns what it found, which can be a short or empty page with `has_more: true` and a
+  `next_cursor` below the last run it read. A reader who sees few runs (another actor's
+  `view_as`, where every HTTP recall leaves a private run) pages through hidden runs this
+  way: on local TypeDB 3.15, release build, each such page took about 1.2 s
+  (`a_scan_stops_after_its_batches_with_a_cursor_past_them`).
 - **A run page section holds 100 items.** Each section says `has_more` past that; the counts
   on a `/runs` row are not capped. There is no paging within a section.
 - **`record_prediction` records no run.** It is on no production path (ledger M2), so it
