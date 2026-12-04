@@ -57,9 +57,7 @@ pub fn defines_attribute(schema: &str, label: &str) -> bool {
 fn defines_kind(schema: &str, kind: &str, label: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = statement.trim();
-        let statement = statement
-            .strip_prefix("define")
-            .map_or(statement, str::trim);
+        let statement = strip_define(statement);
         let Some(body) = statement.strip_prefix(kind) else {
             return false;
         };
@@ -82,9 +80,7 @@ pub fn defines_entity(schema: &str, label: &str) -> bool {
 pub fn type_plays(schema: &str, type_label: &str, scoped_role: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = statement.trim();
-        let statement = statement
-            .strip_prefix("define")
-            .map_or(statement, str::trim);
+        let statement = strip_define(statement);
         let clauses = split_top_level(statement, ',');
         let Some(head) = clauses.first().map(|h| split_words(h)) else {
             return false;
@@ -96,13 +92,26 @@ pub fn type_plays(schema: &str, type_label: &str, scoped_role: &str) -> bool {
         if owner.is_none_or(|o| o != type_label) {
             return false;
         }
-        std::iter::once(head_tail.unwrap_or_default().to_vec())
-            .chain(clauses.iter().skip(1).map(|c| split_words(c)))
-            .any(|words| {
-                words.first().is_some_and(|w| w == "plays")
-                    && words.get(1).is_some_and(|r| r == scoped_role)
-            })
+        let plays_role = |words: &[String]| {
+            words
+                .windows(2)
+                .any(|w| w[0] == "plays" && w[1] == scoped_role)
+        };
+        head_tail.is_some_and(plays_role)
+            || clauses
+                .iter()
+                .skip(1)
+                .any(|clause| plays_role(&split_words(clause)))
     })
+}
+
+/// `statement` without a leading `define` keyword; a label that merely starts with
+/// `define` is left whole.
+fn strip_define(statement: &str) -> &str {
+    match statement.strip_prefix("define") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
+        _ => statement,
+    }
 }
 
 /// Whether `schema` defines a relation type labelled `label`.
@@ -432,6 +441,32 @@ entity concept,
             s,
             "external-resource",
             "citation:cited-resource"
+        ));
+    }
+
+    #[test]
+    fn a_define_prefixed_label_is_not_a_define_keyword() {
+        assert!(type_plays(
+            "defined-rule plays foo:bar;",
+            "defined-rule",
+            "foo:bar"
+        ));
+        assert!(defines_attribute(
+            "define attribute definer value string;",
+            "definer"
+        ));
+        assert!(defines_attribute("define\nattribute a value string;", "a"));
+    }
+
+    #[test]
+    fn type_plays_finds_plays_after_other_words_in_a_clause() {
+        let s = "define entity foo sub bar plays r:x;";
+        assert!(type_plays(s, "foo", "r:x"));
+        assert!(!type_plays(s, "foo", "r:y"));
+        assert!(type_plays(
+            "define entity foo, owns a, sub bar plays r:z @card(0..);",
+            "foo",
+            "r:z"
         ));
     }
 
