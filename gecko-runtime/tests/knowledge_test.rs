@@ -767,9 +767,25 @@ async fn entity_type_names_the_exact_type() {
 #[tokio::test(flavor = "multi_thread")]
 async fn concept_list_on_a_pre_o2_schema() {
     let (name, _cleanup) = raw_rig("gecko_kn_list_pre_o2", PRE_O2_SCHEMA).await;
+    raw_write(
+        &name,
+        "given $id: string; match $c isa concept, has concept-id == $id; \
+         insert $c has tag \"alpha\", has concept-type \"playbook\";",
+        &["id"],
+        vec!["notes/x".into()],
+    )
+    .await;
     let db = runtime().database(&name);
     let x = just(&["notes/x"]);
     assert_eq!(ids_of(&db, ConceptListOpts::default()).await, x);
+    assert_eq!(ids_of(&db, tag("alpha")).await, x);
+    assert_eq!(ids_of(&db, tag("beta")).await, just(&[]));
+    let by_type = |t: &str| ConceptListOpts {
+        concept_type: Some(t.to_string()),
+        ..ConceptListOpts::default()
+    };
+    assert_eq!(ids_of(&db, by_type("playbook")).await, x);
+    assert_eq!(ids_of(&db, by_type("other")).await, just(&[]));
     assert_eq!(ids_of(&db, tier(TrustTierFilter::Unverified)).await, x);
     assert_eq!(
         ids_of(&db, tier(TrustTierFilter::HumanReviewed)).await,

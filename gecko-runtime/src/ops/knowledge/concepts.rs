@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use typedb_driver::concept::Value;
 
-use super::{ConceptAttrs, datetime, optional_str};
+use super::{ConceptAttrs, datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::playbooks::{
@@ -243,26 +243,12 @@ pub(super) fn row_fields(attrs: ConceptAttrs) -> String {
     )
 }
 
-/// The required field `field` of a concept document.
-pub(super) fn required<'a, T>(
-    doc: &'a Json,
-    field: &str,
-    read: impl Fn(&'a Json) -> Option<T>,
-) -> Result<T, RuntimeError> {
-    doc.get(field)
-        .and_then(read)
-        .ok_or_else(|| RuntimeError::Internal {
-            message: format!("concept field `{field}` is missing or malformed: {doc}"),
-            source: None,
-        })
-}
-
 /// A document of [`row_fetch`] as a [`ConceptRow`], `is_stale` judged against `now`.
 pub(super) fn concept_row(doc: &Json, now: DateTime<Utc>) -> Result<ConceptRow, RuntimeError> {
     let stale_after = datetime(doc, "stale_after")?;
     Ok(ConceptRow {
-        concept_id: required(doc, "id", Json::as_str)?.to_string(),
-        entity_type: required(doc, "entity_type", Json::as_str)?.to_string(),
+        concept_id: required(doc, "id", CONCEPT, Json::as_str)?.to_string(),
+        entity_type: required(doc, "entity_type", CONCEPT, Json::as_str)?.to_string(),
         concept_type: optional_str(doc, "concept_type", CONCEPT)?,
         title: optional_str(doc, "title", CONCEPT)?,
         description: optional_str(doc, "description", CONCEPT)?,
@@ -274,7 +260,7 @@ pub(super) fn concept_row(doc: &Json, now: DateTime<Utc>) -> Result<ConceptRow, 
         okf_status: optional_str(doc, "okf_status", CONCEPT)?,
         is_stale: stale_after.is_some_and(|at| at <= now),
         stale_after,
-        has_program: required(doc, "programs", Json::as_u64)? > 0,
+        has_program: required(doc, "programs", CONCEPT, Json::as_u64)? > 0,
         retired_at: datetime(doc, "retired_at")?,
     })
 }

@@ -24,6 +24,25 @@ pub mod run;
 pub mod sync;
 pub mod system;
 
+/// Errors every read of one database can answer with.
+pub(crate) const READ_ERRORS: [&str; 5] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a read addressing one id can answer with.
+pub(crate) const ID_READ_ERRORS: [&str; 6] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
     let r = system::routes(ApiRouter::new());

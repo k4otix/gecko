@@ -91,9 +91,22 @@ async fn concepts_filter_and_page() {
     let programs = concept_ids(&body);
     assert!(programs.contains(&"playbooks/hello_js"), "{body}");
     assert!(
-        programs.iter().all(|id| id.starts_with("playbooks/")),
+        body["concepts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["has_program"] == true),
         "{body}"
     );
+    let (status, playbooks) = get(&name, "playbooks").await;
+    assert_eq!(status, 200, "{playbooks}");
+    let playbook_ids: Vec<&str> = playbooks["playbooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["concept_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(programs, playbook_ids, "{body} vs {playbooks}");
 
     let (status, body) = get(&name, "concepts?trust_tier=unverified&stale=false").await;
     assert_eq!(status, 200, "{body}");

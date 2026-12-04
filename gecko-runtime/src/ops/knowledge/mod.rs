@@ -48,6 +48,22 @@ pub(crate) fn datetime(doc: &Json, field: &str) -> Result<Option<DateTime<Utc>>,
     }
 }
 
+/// The required `field` of the `noun` document `doc`, read by `read`; missing or
+/// malformed is an internal error naming the entry and the field.
+pub(super) fn required<'a, T>(
+    doc: &'a Json,
+    field: &str,
+    noun: &str,
+    read: impl Fn(&'a Json) -> Option<T>,
+) -> Result<T, RuntimeError> {
+    doc.get(field)
+        .and_then(read)
+        .ok_or_else(|| RuntimeError::Internal {
+            message: format!("{noun} field `{field}` is missing or malformed: {doc}"),
+            source: None,
+        })
+}
+
 /// `field` of the fetched `noun` document `doc` as an optional string: absent or null
 /// is `None`; any other non-string is an internal error naming the field.
 pub(crate) fn optional_str(

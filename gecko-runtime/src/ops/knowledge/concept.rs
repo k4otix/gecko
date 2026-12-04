@@ -5,6 +5,7 @@
 use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
+use gecko_engine::db::TransactionReader;
 use gecko_engine::db::router::DbError;
 use gecko_engine::db::surface::belief_tier_surface;
 use gecko_extension_api::{ActorId, GraphReader, GraphValue};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use super::concepts::{CONCEPT, ConceptRow, concept_row, row_fields};
-use super::{ConceptAttrs, datetime, optional_str};
+use super::{ConceptAttrs, datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::non_blank;
@@ -102,6 +103,49 @@ pub struct Citation {
     /// The text of the body link the citation came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_text: Option<String>,
+}
+
+impl Citation {
+    /// Every field, the target first, then the source id and the link text, so a sort
+    /// is total and keeps that order.
+    #[allow(clippy::type_complexity)]
+    fn sort_key(
+        &self,
+    ) -> (
+        &CitationTarget,
+        &Option<String>,
+        &Option<String>,
+        &Option<String>,
+        &Option<String>,
+        &Option<i64>,
+        &Option<DateTime<Utc>>,
+        &Option<DateTime<Utc>>,
+        &Option<DateTime<Utc>>,
+    ) {
+        (
+            &self.target,
+            &self.source_id,
+            &self.link_text,
+            &self.source_title,
+            &self.source_author,
+            &self.usage_count,
+            &self.source_last_modified,
+            &self.usage_window_from,
+            &self.usage_window_to,
+        )
+    }
+}
+
+impl Ord for Citation {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for Citation {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// One end of a `concept-link`: the concept at the other end, and the link's text.
@@ -275,22 +319,6 @@ fn items<'a>(doc: &'a Json, field: &str, noun: &str) -> Result<&'a [Json], Runti
     }
 }
 
-/// The required `field` of the nested `noun` document `doc`, read by `read`; missing
-/// or malformed is an internal error naming the entry and the field.
-fn required<'a, T>(
-    doc: &'a Json,
-    field: &str,
-    noun: &str,
-    read: impl Fn(&'a Json) -> Option<T>,
-) -> Result<T, RuntimeError> {
-    doc.get(field)
-        .and_then(read)
-        .ok_or_else(|| RuntimeError::Internal {
-            message: format!("{noun} field `{field}` is missing or malformed: {doc}"),
-            source: None,
-        })
-}
-
 /// The ids of the `{ "id": … }` documents of the list `field`, sorted.
 fn ids(doc: &Json, field: &str) -> Result<Vec<String>, RuntimeError> {
     sorted_list(doc, field, CONCEPT, |d| d.get("id").and_then(Json::as_str))
@@ -392,9 +420,7 @@ fn concept_detail(
         .iter()
         .map(citation)
         .collect::<Result<Vec<_>, _>>()?;
-    citations.sort_by(|a, b| {
-        (&a.target, &a.source_id, &a.link_text).cmp(&(&b.target, &b.source_id, &b.link_text))
-    });
+    citations.sort();
     let (metadata, metadata_raw) = metadata(optional_str(doc, "metadata", CONCEPT)?);
     Ok(ConceptDetail {
         database,
@@ -442,7 +468,13 @@ impl Database {
              $c isa! $t; let $et = label($t);\n{}",
             detail_fetch(attrs)
         );
-        let reader = self.snapshot(doing).await?;
+        let handle = db
+            .graph_handle()
+            .await
+            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        let reader = TransactionReader::open(handle.clone())
+            .await
+            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
         let docs = reader
             .read(
                 &tql,
@@ -476,13 +508,7 @@ impl Database {
                 let doing = "reading linked beliefs";
                 // The surface is schema, not data, so it is read in its own transaction.
                 let surface = async {
-                    let tx = self
-                        .inner
-                        .router(&self.name)
-                        .graph_handle()
-                        .await?
-                        .begin_read()
-                        .await?;
+                    let tx = handle.begin_read().await?;
                     belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT).await
                 }
                 .await

@@ -13,28 +13,9 @@ use serde::Deserialize;
 use crate::db::{PlainDb, ReadDb};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::openapi::{ApiRouter, Op};
-use crate::routes::{IdQuery, required_id};
+use crate::routes::{ID_READ_ERRORS, IdQuery, READ_ERRORS, required_id};
 
 const TAG: &str = "knowledge";
-
-/// Errors every knowledge read can answer with.
-const READ_ERRORS: [&str; 5] = [
-    "INVALID_INPUT",
-    "DATABASE_NOT_FOUND",
-    "STORAGE_ERROR",
-    "TYPEDB_AUTH_FAILED",
-    "TYPEDB_CONNECTION_CONFIG",
-];
-
-/// Errors the concept detail read can answer with.
-const CONCEPT_ERRORS: [&str; 6] = [
-    "INVALID_INPUT",
-    "DATABASE_NOT_FOUND",
-    "NOT_FOUND",
-    "STORAGE_ERROR",
-    "TYPEDB_AUTH_FAILED",
-    "TYPEDB_CONNECTION_CONFIG",
-];
 
 /// What a concept list page asks for. Every filter is optional and they combine
 /// with AND.
@@ -95,7 +76,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             summary: "One concept in full, retired or not, with the linked beliefs the \
                       actor can see",
             tag: TAG,
-            errors: &CONCEPT_ERRORS,
+            errors: &ID_READ_ERRORS,
         },
         concept,
     )
