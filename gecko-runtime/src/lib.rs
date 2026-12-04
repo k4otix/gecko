@@ -60,8 +60,9 @@ pub use ops::cyber::{
     DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{
-    BundleInfo, BundleListOutcome, ConceptListOpts, ConceptListOutcome, ConceptRow,
-    DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE, SchemaOutcome, TrustTierFilter,
+    BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,
+    ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
+    SchemaOutcome, TrustTierFilter, Verification,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
@@ -720,6 +721,7 @@ pub(crate) mod tests {
             "concept_list",
             db.concept_list(crate::ConceptListOpts::default()).await,
         );
+        assert_no_extension_error("concept", db.concept("x").await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

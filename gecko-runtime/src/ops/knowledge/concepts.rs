@@ -12,7 +12,9 @@ use typedb_driver::concept::Value;
 use super::{ConceptAttrs, datetime, optional_str};
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::playbooks::{NON_BLANK, executable_guard, given_row, sorted_list};
+use crate::ops::playbooks::{
+    NON_BLANK, bundle_guard, executable_guard, given_row, no_program_guard, sorted_list,
+};
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::{at_most, non_blank};
 
@@ -22,7 +24,7 @@ pub const DEFAULT_CONCEPT_PAGE: usize = 50;
 pub const MAX_CONCEPT_PAGE: usize = 200;
 
 /// The noun naming a concept document in a read error.
-const CONCEPT: &str = "concept";
+pub(super) const CONCEPT: &str = "concept";
 
 /// A `trust_tier` filter value: one of the three OKF trust tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,10 +144,7 @@ fn list_filter(
     }
     if let Some(bundle) = opts.bundle {
         bind("bundle", bundle);
-        guards.push_str(
-            "not { not { $k isa containment, links (container: $b, member: $c); \
-             $b has bundle-name $bn; $bn == $bundle; }; };\n",
-        );
+        guards.push_str(bundle_guard());
     }
     if let Some(concept_type) = opts.concept_type {
         bind("ctype", concept_type);
@@ -196,9 +195,7 @@ fn list_filter(
     }
     match opts.has_program {
         Some(true) => guards.push_str(&executable_guard()),
-        Some(false) => guards.push_str(&format!(
-            "not {{ $c has code-block $cb; $cb like {NON_BLANK}; }};\n"
-        )),
+        Some(false) => guards.push_str(&no_program_guard()),
         None => {}
     }
     if let Some(retired) = opts.retired {
@@ -215,9 +212,15 @@ fn list_filter(
     Some(ListFilter { guards, bindings })
 }
 
-/// The `fetch` stage of the concept list: the row fields, naming only the labels
-/// `attrs` says are defined, and the count of runnable programs rather than their text.
+/// The `fetch` stage of the concept list: the [`row_fields`].
 fn row_fetch(attrs: ConceptAttrs) -> String {
+    format!("fetch {{\n{}\n}};", row_fields(attrs))
+}
+
+/// The `fetch` entries of a [`ConceptRow`] over `$c`, `$cid` and the exact type label
+/// `$et`, naming only the labels `attrs` says are defined, with the count of runnable
+/// programs rather than their text. [`concept_row`] reads them.
+pub(super) fn row_fields(attrs: ConceptAttrs) -> String {
     let optional = [
         (attrs.trust_tier, r#", "trust_tier": $c.trust-tier"#),
         (attrs.okf_status, r#", "okf_status": $c.okf-status"#),
@@ -228,8 +231,7 @@ fn row_fetch(attrs: ConceptAttrs) -> String {
     .filter_map(|(defined, entry)| defined.then_some(entry))
     .collect::<String>();
     format!(
-        r#"fetch {{
-  "id": $cid,
+        r#"  "id": $cid,
   "entity_type": $et,
   "concept_type": $c.concept-type,
   "title": $c.title,
@@ -237,13 +239,12 @@ fn row_fetch(attrs: ConceptAttrs) -> String {
   "bundles": [ match $sk isa containment, links (container: $sb, member: $c);
                $sb has bundle-name $sbn; fetch {{ "n": $sbn }}; ],
   "tags": [ $c.tag ],
-  "programs": ( match $c has code-block $pcb; $pcb like {NON_BLANK}; return count; ){optional}
-}};"#
+  "programs": ( match $c has code-block $pcb; $pcb like {NON_BLANK}; return count; ){optional}"#
     )
 }
 
 /// The required field `field` of a concept document.
-fn required<'a, T>(
+pub(super) fn required<'a, T>(
     doc: &'a Json,
     field: &str,
     read: impl Fn(&'a Json) -> Option<T>,
@@ -257,7 +258,7 @@ fn required<'a, T>(
 }
 
 /// A document of [`row_fetch`] as a [`ConceptRow`], `is_stale` judged against `now`.
-fn concept_row(doc: &Json, now: DateTime<Utc>) -> Result<ConceptRow, RuntimeError> {
+pub(super) fn concept_row(doc: &Json, now: DateTime<Utc>) -> Result<ConceptRow, RuntimeError> {
     let stale_after = datetime(doc, "stale_after")?;
     Ok(ConceptRow {
         concept_id: required(doc, "id", Json::as_str)?.to_string(),

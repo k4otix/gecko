@@ -181,9 +181,27 @@ pub struct PlaybookDetail {
     pub body: Option<String>,
 }
 
+/// The pattern matching a runnable program of `$c`: a `code-block` that is not all
+/// whitespace.
+fn program_pattern() -> String {
+    format!("$c has code-block $cb; $cb like {NON_BLANK};")
+}
+
 /// The guard keeping a concept with a runnable program, once however many it has.
 pub(crate) fn executable_guard() -> String {
-    format!("not {{ not {{ $c has code-block $cb; $cb like {NON_BLANK}; }}; }};\n")
+    format!("not {{ not {{ {} }}; }};\n", program_pattern())
+}
+
+/// The guard keeping a concept without a runnable program.
+pub(crate) fn no_program_guard() -> String {
+    format!("not {{ {} }};\n", program_pattern())
+}
+
+/// The guard keeping a concept the bundle named by `$bundle` contains, once however
+/// many bundles contain it.
+pub(crate) fn bundle_guard() -> &'static str {
+    "not { not { $k isa containment, links (container: $b, member: $c); \
+     $b has bundle-name $bn; $bn == $bundle; }; };\n"
 }
 
 /// The `fetch` stage of a playbook read: the summary fields, with `extra` entries
@@ -336,10 +354,7 @@ impl Database {
         }
         if let Some(bundle) = opts.bundle {
             bindings.push(("bundle", Value::String(bundle)));
-            guards.push_str(
-                "not { not { $k isa containment, links (container: $b, member: $c); \
-                 $b has bundle-name $bn; $bn == $bundle; }; };\n",
-            );
+            guards.push_str(bundle_guard());
         }
         if attrs.retired_at {
             guards.push_str("not { $c has retired-at $r; };\n");

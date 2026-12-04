@@ -12,8 +12,9 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
-    BundleInfo, ConceptListOpts, ConceptListOutcome, ConnectionOpts, Database, GeckoConfig,
-    GeckoRuntime, MAX_CONCEPT_PAGE, RuntimeError, TrustTierFilter,
+    BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts, ConceptListOutcome,
+    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, MAX_CONCEPT_PAGE, PlaybookTimeout,
+    RuntimeError, TrustTierFilter,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -801,4 +802,365 @@ async fn concept_list_without_retired_at() {
     assert_eq!(ids_of(&db, status("stable")).await, x);
     let out = db.concept_list(ConceptListOpts::default()).await.unwrap();
     assert_eq!(out.concepts[0].retired_at, None);
+}
+
+/// Every id `opts` lists, paged one row at a time, asserting no page repeats or skips.
+async fn paged_by_one(db: &Database, opts: ConceptListOpts) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let out = db
+            .concept_list(ConceptListOpts {
+                limit: NonZeroUsize::new(1),
+                cursor: cursor.clone(),
+                ..opts.clone()
+            })
+            .await
+            .expect("page");
+        assert!(out.concepts.len() <= 1, "{out:?}");
+        seen.extend(listed(&out));
+        assert_eq!(out.has_more, out.next_cursor.is_some(), "{out:?}");
+        match out.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let mut once = seen.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(seen, once, "paging repeats or reorders");
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_paging_visits_exactly_the_filtered_set() {
+    let (_tmp, _name, _cleanup, db) = concept_rig("gecko_kn_fpage").await;
+    let kb_a = all_but(&[
+        "notes/other",
+        "raw/blank",
+        "raw/retired",
+        "raw/sentinel",
+        "raw/unverified",
+    ]);
+    assert_eq!(paged_by_one(&db, bundle("kb_a")).await, kb_a);
+    let unverified_in_kb_a = ConceptListOpts {
+        trust_tier: Some(TrustTierFilter::Unverified),
+        ..bundle("kb_a")
+    };
+    let expected: Vec<String> = kb_a
+        .iter()
+        .filter(|id| !["notes/human", "notes/machine"].contains(&id.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(paged_by_one(&db, unverified_in_kb_a).await, expected);
+    assert_eq!(
+        paged_by_one(&db, has_program(false)).await,
+        all_but(&["notes/multi", "playbooks/run"])
+    );
+}
+
+/// Sets the `metadata-json` of the concept `id` to `json`.
+async fn set_metadata(db: &str, id: &str, json: &str) {
+    raw_write(
+        db,
+        "given $id: string, $m: string; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+         insert $c has metadata-json == $m;",
+        &["id", "m"],
+        vec![id.into(), json.into()],
+    )
+    .await;
+}
+
+/// The frontmatter of `kb/full`: every section the detail reads.
+const FULL: &str = "type: guide
+generated: { by: tool/1.0, at: \"2026-11-01T00:00:00Z\" }
+verified:
+  - by: tool/1.0
+    at: 2026-11-02T00:00:00Z
+  - by: human:alice
+    at: 2026-11-03T00:00:00Z
+status: deprecated
+superseded_by: /kb/new.md
+sources:
+  - id: ga4
+    resource: https://example.com/schema
+    title: GA4 schema
+    author: \"team:ga4\"
+    usage_count: 5000
+    last_modified: \"2026-05-30T00:00:00Z\"
+    usage_window: { from: \"2026-06-01T00:00:00Z\", to: \"2026-06-30T00:00:00Z\" }
+  - id: other
+    resource: /kb/other.md
+resource: https://example.com/full
+engine: quickjs
+scopes: [mem:recall, mem:derive]
+timeout-ms: 5000
+owner: team-x
+";
+
+/// The program of `kb/full`, as its fence holds it.
+const FULL_PROGRAM: &str = "({ ok: true })";
+
+/// A database holding bundle `kb`: the root concept `kb`, `kb/full` with every
+/// section, `kb/new` that replaces it and `kb/other` it links to and cites; then,
+/// raw-written, a blank second code block and a `synced-at` (sync stamps only the
+/// bundle's) on `kb/full`, and `kb/badmeta` and
+/// `kb/arraymeta` whose `metadata-json` is not a JSON object.
+async fn detail_rig(prefix: &str) -> (tempfile::TempDir, String, Cleanup, Database) {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    db.schema_init(None).await.expect("schema init");
+    let files: Vec<ConceptFile> = vec![
+        ("kb", "type: index\n".to_string(), String::new()),
+        (
+            "kb/full",
+            FULL.to_string(),
+            format!(
+                "A claim.[^ga4] See [the other](other.md).\n\n\
+                 ```javascript\n{FULL_PROGRAM}\n```\n\n[^ga4]: The GA4 schema."
+            ),
+        ),
+        ("kb/new", "type: note\n".to_string(), String::new()),
+        ("kb/other", "type: note\n".to_string(), String::new()),
+    ];
+    db.sync_okf(&write_files(tmp.path(), "kb", &files))
+        .await
+        .expect("sync kb");
+    add_code(&name, "kb/full", "   ").await;
+    raw_write(
+        &name,
+        "given $id: string; match $c isa concept, has concept-id $cid; $cid == $id; \
+         insert $c has synced-at 2026-02-02T00:00:00;",
+        &["id"],
+        vec!["kb/full".into()],
+    )
+    .await;
+    insert_concept(&name, "kb/badmeta").await;
+    set_metadata(&name, "kb/badmeta", "not json").await;
+    insert_concept(&name, "kb/arraymeta").await;
+    set_metadata(&name, "kb/arraymeta", "[1,2]").await;
+    (tmp, name, cleanup, db)
+}
+
+fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    s.parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concept_returns_every_section() {
+    let (_tmp, name, _cleanup, db) = detail_rig("gecko_kn_detail").await;
+    let full: ConceptDetail = db.concept("kb/full").await.expect("kb/full");
+    assert_eq!(full.database, name);
+    assert_eq!(full.actor, "system");
+    assert_eq!(full.row.concept_id, "kb/full");
+    assert_eq!(full.row.entity_type, "concept");
+    assert_eq!(full.row.concept_type.as_deref(), Some("guide"));
+    assert_eq!(full.row.bundles, just(&["kb"]));
+    assert_eq!(full.row.okf_status.as_deref(), Some("deprecated"));
+    assert_eq!(full.row.trust_tier.as_deref(), Some("human-reviewed"));
+    assert!(full.row.has_program && full.row.retired_at.is_none());
+    assert!(
+        full.body.as_deref().unwrap().contains("A claim."),
+        "{full:?}"
+    );
+    let mut blocks = vec!["   ".to_string(), FULL_PROGRAM.to_string()];
+    blocks.sort();
+    assert_eq!(full.code_blocks, blocks);
+    assert_eq!(full.program.as_deref(), Some(FULL_PROGRAM));
+    assert_eq!(full.engine.as_deref(), Some("quickjs"));
+    assert_eq!(full.scopes, just(&["mem:derive", "mem:recall"]));
+    assert_eq!(
+        full.resource_uri.as_deref(),
+        Some("https://example.com/full")
+    );
+    assert_eq!(full.timestamp, Some(at("2026-11-01T00:00:00Z")));
+    assert_eq!(full.synced_at, Some(at("2026-02-02T00:00:00Z")));
+    assert!(full.file_hash.is_some(), "{full:?}");
+    assert_eq!(full.generated_by.as_deref(), Some("tool/1.0"));
+    assert_eq!(full.timeout, PlaybookTimeout::Valid(5000));
+    let metadata = full.metadata.as_ref().expect("metadata object");
+    assert_eq!(metadata.get("owner"), Some(&serde_json::json!("team-x")));
+    assert_eq!(full.metadata_raw, None);
+    let verified: Vec<(&str, chrono::DateTime<chrono::Utc>)> = full
+        .verifications
+        .iter()
+        .map(|v| (v.verified_by.as_str(), v.verified_at))
+        .collect();
+    assert_eq!(
+        verified,
+        [
+            ("tool/1.0", at("2026-11-02T00:00:00Z")),
+            ("human:alice", at("2026-11-03T00:00:00Z"))
+        ]
+    );
+    assert_eq!(full.superseded_by, just(&["kb/new"]));
+    assert!(full.supersedes.is_empty(), "{full:?}");
+
+    assert_eq!(full.citations.len(), 2, "{:?}", full.citations);
+    let to_other = &full.citations[0];
+    assert_eq!(to_other.target, CitationTarget::Concept("kb/other".into()));
+    assert_eq!(to_other.source_id.as_deref(), Some("other"));
+    let ga4 = &full.citations[1];
+    assert_eq!(
+        ga4.target,
+        CitationTarget::External("https://example.com/schema".into())
+    );
+    assert_eq!(ga4.source_id.as_deref(), Some("ga4"));
+    assert_eq!(ga4.source_title.as_deref(), Some("GA4 schema"));
+    assert_eq!(ga4.source_author.as_deref(), Some("team:ga4"));
+    assert_eq!(ga4.usage_count, Some(5000));
+    assert_eq!(ga4.source_last_modified, Some(at("2026-05-30T00:00:00Z")));
+    assert_eq!(ga4.usage_window_from, Some(at("2026-06-01T00:00:00Z")));
+    assert_eq!(ga4.usage_window_to, Some(at("2026-06-30T00:00:00Z")));
+    assert!(full.cited_by.is_empty(), "{full:?}");
+    assert_eq!(
+        full.links_out,
+        [ConceptLink {
+            concept_id: "kb/other".into(),
+            link_text: Some("the other".into())
+        }]
+    );
+    assert!(full.links_in.is_empty(), "{full:?}");
+    assert_eq!(full.parents, just(&["kb"]));
+    assert!(full.children.is_empty(), "{full:?}");
+
+    let new = db.concept("kb/new").await.expect("kb/new");
+    assert_eq!(new.supersedes, just(&["kb/full"]));
+    assert!(
+        new.superseded_by.is_empty() && new.program.is_none(),
+        "{new:?}"
+    );
+    assert!(
+        new.code_blocks.is_empty() && new.verifications.is_empty(),
+        "{new:?}"
+    );
+    let other = db.concept("kb/other").await.expect("kb/other");
+    assert_eq!(other.cited_by, just(&["kb/full"]));
+    assert_eq!(
+        other.links_in,
+        [ConceptLink {
+            concept_id: "kb/full".into(),
+            link_text: Some("the other".into())
+        }]
+    );
+    assert_eq!(other.timeout, PlaybookTimeout::Default);
+    let root = db.concept("kb").await.expect("kb");
+    assert!(root.children.contains(&"kb/full".to_string()), "{root:?}");
+    let mut sorted = root.children.clone();
+    sorted.sort();
+    assert_eq!(root.children, sorted);
+    assert!(root.parents.is_empty(), "{root:?}");
+
+    let page = serde_json::to_value(&full).unwrap();
+    assert_eq!(page["timeout_ms"], 5000, "{page}");
+    assert_eq!(page["concept_id"], "kb/full", "{page}");
+    assert_eq!(
+        page["citations"][0]["target"],
+        serde_json::json!({ "concept": "kb/other" })
+    );
+    assert_eq!(
+        page["citations"][1]["target"],
+        serde_json::json!({ "external": "https://example.com/schema" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_falls_back_to_raw() {
+    let (_tmp, _name, _cleanup, db) = detail_rig("gecko_kn_meta").await;
+    for (id, raw) in [("kb/badmeta", "not json"), ("kb/arraymeta", "[1,2]")] {
+        let detail = db.concept(id).await.expect(id);
+        assert_eq!(detail.metadata, None, "{id}");
+        assert_eq!(detail.metadata_raw.as_deref(), Some(raw), "{id}");
+        let page = serde_json::to_value(&detail).unwrap();
+        assert!(page.get("metadata").is_none(), "{page}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_concept_is_returned() {
+    let (name, _cleanup) = raw_rig("gecko_kn_retired", CORE_SCHEMA).await;
+    retire(&name, "notes/x").await;
+    let detail = runtime()
+        .database(&name)
+        .concept("notes/x")
+        .await
+        .expect("a retired concept");
+    assert!(detail.row.retired_at.is_some(), "{detail:?}");
+    assert_eq!(detail.row.bundles, just(&["raw"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_or_blank_id_is_refused() {
+    let (name, _cleanup) = raw_rig("gecko_kn_unknown", CORE_SCHEMA).await;
+    let db = runtime().database(&name);
+    match db.concept("notes/nope").await {
+        Err(RuntimeError::NotFound { resource, id, .. }) => {
+            assert_eq!((resource.as_str(), id.as_str()), ("concept", "notes/nope"))
+        }
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+    for blank in ["", "  "] {
+        match db.concept(blank).await {
+            Err(RuntimeError::InvalidInput { field, .. }) => assert_eq!(field, "id"),
+            other => panic!("expected InvalidInput on id, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concept_on_a_pre_o2_schema() {
+    let (name, _cleanup) = raw_rig("gecko_kn_detail_pre_o2", PRE_O2_SCHEMA).await;
+    raw_write(
+        &name,
+        "insert $e isa external-resource, has target-url \"https://example.com/x\";",
+        &[],
+        vec![],
+    )
+    .await;
+    raw_write(
+        &name,
+        "given $id: string; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+               $e isa external-resource, has target-url \"https://example.com/x\"; \
+         insert (citing-concept: $c, cited-resource: $e) isa citation, has link-text \"X\";",
+        &["id"],
+        vec!["notes/x".into()],
+    )
+    .await;
+    let detail = runtime()
+        .database(&name)
+        .concept("notes/x")
+        .await
+        .expect("concept on a pre-O2 schema");
+    assert_eq!(detail.citations.len(), 1, "{detail:?}");
+    let citation = &detail.citations[0];
+    assert_eq!(
+        citation.target,
+        CitationTarget::External("https://example.com/x".into())
+    );
+    assert_eq!(citation.link_text.as_deref(), Some("X"));
+    assert_eq!(citation.source_id, None);
+    assert!(detail.cited_by.is_empty(), "{detail:?}");
+    assert!(detail.verifications.is_empty(), "{detail:?}");
+    assert!(
+        detail.superseded_by.is_empty() && detail.supersedes.is_empty(),
+        "{detail:?}"
+    );
+    assert_eq!(detail.generated_by, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concept_without_retired_at_or_timeout() {
+    let (name, _cleanup) = raw_rig("gecko_kn_detail_legacy", &legacy_schema()).await;
+    let detail = runtime()
+        .database(&name)
+        .concept("notes/x")
+        .await
+        .expect("concept on a legacy schema");
+    assert_eq!(detail.row.retired_at, None);
+    assert_eq!(detail.timeout, PlaybookTimeout::Default);
+    assert_eq!(detail.row.okf_status, None);
 }
