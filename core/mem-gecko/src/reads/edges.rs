@@ -8,7 +8,7 @@ use gecko_extension_api::is_schema_label;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ReadScope, Result};
+use super::{IdParams, ReadScope, Result, per_id};
 use crate::tql::visible_to_actor;
 use crate::writer::required_str;
 
@@ -76,19 +76,24 @@ static MEM_RELATIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
 /// Edges are found from the belief's relation instances, never by naming a relation
 /// type, so an abstract relation, or a role only a subtype plays, cannot fail the read.
 pub(crate) async fn domain_edges(scope: &ReadScope<'_>, id: &str) -> Result<Vec<DomainEdge>> {
-    edges_with(scope, id, &mut EdgeCache::default()).await
+    let ids = [id.to_string()];
+    let mut found = domain_edges_many(scope, &ids).await?;
+    Ok(found.remove(id).unwrap_or_default())
 }
 
-/// The domain edges of each belief in `ids`, keyed by id; the schema reads they share
-/// run once for the batch.
+/// The domain edges of each belief in `ids`, keyed by id. The beliefs' relation
+/// instances are read in one query and the schema reads once for the batch, so a
+/// belief with no domain edge costs no query of its own.
 pub(crate) async fn domain_edges_many(
     scope: &ReadScope<'_>,
     ids: &[String],
 ) -> Result<HashMap<String, Vec<DomainEdge>>> {
+    let mut by_belief = instances(scope, ids).await?;
     let mut cache = EdgeCache::default();
     let mut out = HashMap::new();
     for id in ids {
-        out.insert(id.clone(), edges_with(scope, id, &mut cache).await?);
+        let found = by_belief.remove(id).unwrap_or_default();
+        out.insert(id.clone(), edges_with(scope, id, found, &mut cache).await?);
     }
     Ok(out)
 }
@@ -100,9 +105,11 @@ struct EdgeCache {
     memory_types: Option<HashSet<String>>,
 }
 
+/// The domain edges of belief `id` from its relation `instances`.
 async fn edges_with(
     scope: &ReadScope<'_>,
     id: &str,
+    instances: BTreeMap<(String, String), Instance>,
     cache: &mut EdgeCache,
 ) -> Result<Vec<DomainEdge>> {
     // A hint with a label that is not a TypeQL identifier never enters a query; it is
@@ -120,7 +127,6 @@ async fn edges_with(
             valid
         })
         .collect();
-    let instances = instances(scope, id).await?;
     if instances.is_empty() {
         return Ok(Vec::new());
     }
@@ -139,10 +145,10 @@ async fn edges_with(
             })
         })
         .collect();
-    if cache.owns.is_none() {
-        cache.owns = Some(ownership(scope).await?);
-    }
-    let owns = cache.owns.as_ref().expect("filled above");
+    let owns = match cache.owns {
+        Some(ref owns) => owns,
+        None => &*cache.owns.insert(ownership(scope).await?),
+    };
     // Keyed by (belief role, player role, player type), then instance iid.
     let mut players: HashMap<(String, String, String), BTreeMap<String, Vec<DomainEdgePlayer>>> =
         HashMap::new();
@@ -214,32 +220,42 @@ struct Instance {
     counts: BTreeMap<(String, String), usize>,
 }
 
-/// The belief's relation instances outside mem and the cut leftovers, by iid and the
-/// role the belief plays, every label checked.
+/// Each belief's relation instances outside mem and the cut leftovers, by iid and the
+/// role the belief plays, every label checked; one query for all of `ids`.
 async fn instances(
     scope: &ReadScope<'_>,
-    id: &str,
-) -> Result<BTreeMap<(String, String), Instance>> {
-    let mut p = scope.params();
-    p.s("id", id.to_string());
-    let (q, v, r) = p.read(
+    ids: &[String],
+) -> Result<HashMap<String, BTreeMap<(String, String), Instance>>> {
+    let docs = per_id(
+        scope,
+        ids,
+        IdParams::new(),
         "match $b isa belief, has concept-id $bid; $bid == $id;
                $rel links ($brole: $b); $rel isa! $rt;
                $rel links ($role: $p); $p isa! $pt;
                let $rtl = label($rt); let $brl = label($brole);
                let $rl = label($role); let $ptl = label($pt);
-         fetch { \"rel\": iid($rel), \"b\": iid($b), \"p\": iid($p), \"rt\": $rtl,
-                 \"br\": $brl, \"role\": $rl, \"type\": $ptl, \"attrs\": { $rel.* } };",
-    );
+         fetch { \"id\": $bid, \"rel\": iid($rel), \"b\": iid($b), \"p\": iid($p),
+                 \"rt\": $rtl, \"br\": $brl, \"role\": $rl, \"type\": $ptl,
+                 \"attrs\": { $rel.* } };",
+    )
+    .await?;
+    docs.into_iter()
+        .map(|(id, docs)| Ok((id, instance_rows(&docs)?)))
+        .collect()
+}
+
+/// One belief's instance rows, grouped by instance and the role the belief plays.
+fn instance_rows(docs: &[Value]) -> Result<BTreeMap<(String, String), Instance>> {
     let mut out: BTreeMap<(String, String), Instance> = BTreeMap::new();
-    for d in scope.graph.read(&q, &v, &r).await? {
-        let relation = required_str(&d, "rt")?;
+    for d in docs {
+        let relation = required_str(d, "rt")?;
         if MEM_RELATIONS.contains(&relation) || CUT_RELATIONS.contains(&relation.as_str()) {
             continue;
         }
-        let belief_role = short_role(&required_str(&d, "br")?);
-        let role = short_role(&required_str(&d, "role")?);
-        let ty = required_str(&d, "type")?;
+        let belief_role = short_role(&required_str(d, "br")?);
+        let role = short_role(&required_str(d, "role")?);
+        let ty = required_str(d, "type")?;
         if ![&relation, &belief_role, &role, &ty]
             .iter()
             .all(|l| is_schema_label(l))
@@ -249,7 +265,7 @@ async fn instances(
         // A belief playing two roles in one instance is one edge per role, so each
         // role's players are counted against that role's own read.
         let instance = out
-            .entry((required_str(&d, "rel")?, belief_role.clone()))
+            .entry((required_str(d, "rel")?, belief_role.clone()))
             .or_insert_with(|| Instance {
                 relation,
                 belief_role,
@@ -260,7 +276,7 @@ async fn instances(
                     .unwrap_or_default(),
                 counts: BTreeMap::new(),
             });
-        if !is_self(&d) {
+        if !is_self(d) {
             *instance.counts.entry((role, ty)).or_default() += 1;
         }
     }

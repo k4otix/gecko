@@ -224,7 +224,12 @@ async fn contradictions(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<Run
         .filter_map(|id| docs.get(id).and_then(|d| d.first()))
         .map(|d| {
             let listed = d.get("claims").and_then(Value::as_array);
-            let created_at = listed.and_then(|l| l.iter().find_map(|c| dt_field(c, "at")));
+            // An anomaly hubs one contradiction; were there more, the earliest time.
+            let created_at = listed
+                .into_iter()
+                .flatten()
+                .filter_map(|c| dt_field(c, "at"))
+                .min();
             let mut claims = sub_strings(d, "claims", "id");
             claims.sort();
             claims.dedup();
@@ -260,9 +265,10 @@ fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
     dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
 }
 
-/// `items` newest first by `(created_at, id)`, capped, and whether more remain.
-fn newest<T>(mut items: Vec<(DateTime, String, T)>) -> (Vec<(DateTime, String, T)>, bool) {
-    items.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+/// `items` newest first by `(created_at, id)`, ties broken by the rest of the row so the
+/// order never depends on the order rows arrive in, capped, and whether more remain.
+fn newest<T: Ord>(mut items: Vec<(DateTime, String, T)>) -> (Vec<(DateTime, String, T)>, bool) {
+    items.sort_by(|a, b| b.cmp(a));
     let more = items.len() > RUN_SECTION_CAP;
     items.truncate(RUN_SECTION_CAP);
     (items, more)
@@ -340,7 +346,7 @@ async fn superseded(scope: &ReadScope<'_>, run_id: &str) -> Result<Section<RunSu
         "source-link (memory: $n, origin: $run);
          $n isa belief, has concept-id $nid;
          {}$s isa supersession, links (superseding: $n, superseded: $x), has created-at $ca;
-         $x has concept-id $xid;
+         $x isa belief, has concept-id $xid;
          {}fetch {{ \"id\": $rid, \"x\": $xid, \"by\": $nid,
                   \"reason\": $s.supersession-reason, \"at\": $ca }};",
         visible_to_actor("$n", "n"),

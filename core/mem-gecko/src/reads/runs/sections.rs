@@ -69,21 +69,22 @@ impl Kind {
             Kind::Superseded => format!(
                 "source-link (memory: $n, origin: $run);
                  $n isa belief;
-                 {}supersession (superseding: $n, superseded: $x);
-                 $x has concept-id $k;
+                 {}supersession (superseding: $n, superseded: $x), has created-at $sca;
+                 $x isa belief, has concept-id $k;
                  {}",
                 visible_to_actor("$n", "n"),
                 visible_to_actor("$x", "x")
             ),
             Kind::Retracted => format!(
-                "retraction (run: $run, retracted: $x);
+                "retraction (run: $run, retracted: $x), has created-at $rca;
                  $x has concept-id $k;
                  {}",
                 visible_to_actor("$x", "x")
             ),
             // Shown when its resting item and at least one assumption are visible.
             Kind::RestsOn => format!(
-                "$ro isa rests-on, links (run: $run, resting: $x, assumption: $a);
+                "$ro isa rests-on, links (run: $run, resting: $x, assumption: $a),
+                   has created-at $roca;
                  {}{}",
                 visible_to_actor("$x", "x"),
                 visible_to_actor("$a", "a")

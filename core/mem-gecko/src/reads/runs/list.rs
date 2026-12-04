@@ -142,6 +142,9 @@ pub async fn run_list_within(
     let mut stopped_at = None;
     for step in 1.. {
         let batch = candidates(scope, q, below.as_deref(), bounds.batch).await?;
+        if batch.is_empty() {
+            break;
+        }
         let mut counts: HashMap<String, RunCounts> = HashMap::new();
         for kind in Kind::ALL {
             for (run, set) in keys(scope, kind, &batch).await? {

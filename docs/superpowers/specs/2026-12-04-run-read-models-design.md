@@ -208,9 +208,10 @@ open one `TransactionReader` per call and accept `view_as` as the belief reads d
   100 at a time and stops after ten batches; a page cut short there is returned as is,
   possibly empty, with `has_more: true` and a cursor resuming below the last run read. Every
   `next_cursor` is that position sealed with AES-256-GCM under a key the runtime draws on
-  first use, with the database and actor as associated data, so a cursor names no run, and
-  one that is altered, raw, replayed for another database or actor, or from before a
-  restart is a `400` on `cursor` before any read.
+  first use and a random nonce, with the database, the reader and the filters as
+  associated data, so a cursor names no run, and one that is altered, raw, replayed for
+  another database, reader or filter, or from before a restart is a `400` on `cursor`
+  before any read.
 - Filters match the **stored** facts only; a run written before N28a matches none of them.
 - Each row: `run_id`, `started_at` (from the ULID; `null` for a non-ULID id), `actor`, `kind`,
   `concept_id`, `tools` (sorted), and per-section counts of the items the reader can see.

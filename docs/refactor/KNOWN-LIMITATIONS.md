@@ -841,12 +841,15 @@ lands in the `llm` or `tool-derived` tier.
   hidden runs this way: on local TypeDB 3.15, release build, each such page took about
   1.2 s (`a_scan_stops_after_its_batches_with_a_cursor_past_them`). An empty page with
   `has_more: true` still tells the reader that at least 1,000 runs they cannot see lie
-  there, though never any run's id or time.
+  there, and with an `actor`, `kind` or `concept_id` filter, that at least 1,000 such runs
+  match it, though never any run's id or time.
 - **`/runs` cursors are sealed and expire on restart.** Every `next_cursor` is the resume
-  position encrypted with a key the runtime draws on first use and bound to the database
-  and actor, so it names no run. A cursor from before a restart, from another
-  database or `view_as`, or altered, is a `400` on `cursor`; page again from the first page
-  (`a_cursor_replayed_elsewhere_is_refused`, `a_tampered_or_raw_cursor_is_refused`).
+  position encrypted with a key the runtime draws on first use, under a random nonce, and
+  bound to the database, the reader and the list's filters, so it names no run and
+  carries no count. A cursor from before a restart, from another database, `view_as` or
+  set of filters, or altered, is a `400` on `cursor`; page again from the first page
+  (`a_cursor_replayed_elsewhere_is_refused`, `a_cursor_is_bound_to_its_filters`,
+  `a_tampered_or_raw_cursor_is_refused`).
 - **A run page section holds 100 items.** Each section says `has_more` past that; the counts
   on a `/runs` row are not capped. There is no paging within a section.
 - **`record_prediction` records no run.** It is on no production path (ledger M2), so it

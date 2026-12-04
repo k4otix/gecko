@@ -606,11 +606,19 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
             tools.push(run.run_id.to_string());
         }
     }
-    let unrecorded = ctx_at("agent-1", dt(AT));
+    // A run as written before the run facts: a tool run with every fact removed.
+    let unrecorded = RunContext::new(
+        ActorId::new("agent-1"),
+        ProvenanceSource::Tool {
+            name: "remember".into(),
+        },
+        dt(AT),
+    );
     assert_in(&w, &unrecorded, "old run", "agent-1", Visibility::Team).await;
     fx.raw_write(&format!(
-        "match $r isa doc-run, has run-id \"{}\", has run-actor $a, has run-kind $k;
-         delete has $a of $r; has $k of $r;",
+        "match $r isa doc-run, has run-id \"{}\", has run-actor $a, has run-kind $k,
+                 has run-tool $t;
+         delete has $a of $r; has $k of $r; has $t of $r;",
         unrecorded.run_id
     ))
     .await;
@@ -639,6 +647,7 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
         (old.facts.actor.as_deref(), old.facts.kind.as_deref()),
         (None, None)
     );
+    assert!(old.facts.tools.is_empty(), "{:?}", old.facts.tools);
     fx.drop_db().await;
 }
 
@@ -749,5 +758,152 @@ async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
     let second = list(q).await;
     assert_eq!(run_ids(&second), vec![shown.run_id.to_string()]);
     assert!(!second.has_more);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_superseded_item_that_is_not_a_belief_is_not_listed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let episode = observe_in(&w, &seed, "an episode").await;
+    let run = ctx_at("agent-1", dt(AT));
+    let b = assert_in(&w, &run, "replaces an episode", "agent-1", Visibility::Team).await;
+    fx.raw_write(&format!(
+        "match $n isa belief, has concept-id \"{}\";
+               $e isa episode, has concept-id \"{}\";
+         insert supersession (superseding: $n, superseded: $e),
+                  has created-at 2026-02-02T00:00:00;",
+        b.0, episode.0
+    ))
+    .await;
+    let page = page_as(&fx, "agent-1", &run).await.expect("the page opens");
+    assert!(page.superseded.items.is_empty(), "{:?}", page.superseded);
+    let listed = list_as(&fx, "agent-1", &query(25)).await;
+    let row = listed
+        .runs
+        .iter()
+        .find(|r| r.facts.run_id == run.run_id.to_string())
+        .unwrap();
+    assert_eq!(row.counts.superseded, 0);
+    fx.drop_db().await;
+}
+
+/// Runs in `pattern` order, oldest first: `V` a run with a team belief, `H` one with
+/// only a private belief. Their ids, newest first, each with whether it is visible to
+/// another reader.
+async fn seed_runs(fx: &Fixture, pattern: &str) -> Vec<(String, bool)> {
+    let w = fx.writer(None, None);
+    let mut out = Vec::new();
+    for (i, c) in pattern.chars().enumerate() {
+        let run = ctx_at("agent-1", dt(AT));
+        let vis = if c == 'V' {
+            Visibility::Team
+        } else {
+            Visibility::Private
+        };
+        assert_in(&w, &run, &format!("r{i}"), "agent-1", vis).await;
+        out.push((run.run_id.to_string(), c == 'V'));
+        // Ids minted in one millisecond do not sort by mint order.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    out.reverse();
+    out
+}
+
+/// Every page of a bounded list as `agent-2`, as run ids per page.
+async fn bounded_pages(fx: &Fixture, limit: usize, bounds: reads::ScanBounds) -> Vec<Vec<String>> {
+    let mut q = query(limit);
+    let mut pages = Vec::new();
+    loop {
+        let handle = fx.shared.lock().await.graph_handle().await.unwrap();
+        let reader = TransactionReader::open(handle).await.unwrap();
+        let actor = ActorId::new("agent-2");
+        let scope = ReadScope::new(&reader, &actor, dt(NOW));
+        let page = reads::run_list_within(&scope, &q, FULL, bounds)
+            .await
+            .unwrap();
+        pages.push(run_ids(&page));
+        match page.next_cursor {
+            Some(c) => q.cursor = Some(c),
+            None => {
+                assert!(!page.has_more);
+                return pages;
+            }
+        }
+    }
+}
+
+fn visible(runs: &[(String, bool)]) -> Vec<String> {
+    runs.iter()
+        .filter(|(_, v)| *v)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_filled_on_the_last_allowed_batch_resumes_without_a_gap() {
+    let fx = Fixture::new().await;
+    // Newest first: H H V V V. Batches of two, two per page, two rows a page: the
+    // first page fills exactly on its last batch.
+    let runs = seed_runs(&fx, "VVVHH").await;
+    let bounds = reads::ScanBounds {
+        batch: 2,
+        max_batches: 2,
+    };
+    let pages = bounded_pages(&fx, 2, bounds).await;
+    let want = visible(&runs);
+    assert_eq!(pages[0], want[..2].to_vec(), "{pages:?}");
+    assert_eq!(
+        pages.concat(),
+        want,
+        "every visible run once, in order: {pages:?}"
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_bound_stop_between_visible_runs_loses_none() {
+    let fx = Fixture::new().await;
+    // Newest first: V H V H H V. Batches of two, two per page, three rows a page: the
+    // first page stops at its bound with visible runs on both sides of the cut.
+    let runs = seed_runs(&fx, "VHHVHV").await;
+    let bounds = reads::ScanBounds {
+        batch: 2,
+        max_batches: 2,
+    };
+    let pages = bounded_pages(&fx, 3, bounds).await;
+    let want = visible(&runs);
+    assert_eq!(pages[0], want[..2].to_vec(), "{pages:?}");
+    assert_eq!(pages.concat(), want, "{pages:?}");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_run_seen_only_through_a_retraction_or_rests_on_is_listed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let team = assert_in(&w, &seed, "team", "agent-1", Visibility::Team).await;
+    let team2 = assert_in(&w, &seed, "team2", "agent-1", Visibility::Team).await;
+    let rests = ctx_at("agent-1", dt(AT));
+    w.rests_on(&rests, team.clone(), std::slice::from_ref(&team2))
+        .await
+        .unwrap();
+    let retract = ctx_at("agent-1", dt("2026-02-02T00:00:00Z"));
+    w.retract(&retract, team2, None).await.unwrap();
+    let page = list_as(&fx, "agent-2", &query(25)).await;
+    let counts = |run: &RunContext| {
+        page.runs
+            .iter()
+            .find(|r| r.facts.run_id == run.run_id.to_string())
+            .unwrap_or_else(|| panic!("{} listed", run.run_id))
+            .counts
+            .clone()
+    };
+    let r = counts(&rests);
+    assert_eq!((r.rests_on, r.beliefs, r.retracted), (1, 0, 0));
+    let r = counts(&retract);
+    assert_eq!((r.retracted, r.beliefs, r.rests_on), (1, 0, 0));
     fx.drop_db().await;
 }
