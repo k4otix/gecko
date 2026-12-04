@@ -4,37 +4,44 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use gecko_runtime::config::TypedbMode;
 use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
 use gecko_runtime::{
     BeliefCard, BeliefCardView, BeliefListOutcome, BeliefPage, BeliefRow, BeliefState,
     BlastDependent, BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded,
-    BlindedDetection, BlindedOutcome, BundleStatus, ClaimOutcome, ClaimRef, ClaimReply,
+    BlindedDetection, BlindedOutcome, BundleKind, BundleStatus, ClaimOutcome, ClaimRef, ClaimReply,
     ConceptValue, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
     DatabasesOutcome, DerivationEdge, DerivationMethod, DeriveOutcome, DetectionVerdict,
-    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DropOutcome, Entrenchment,
-    ExecutionFailure, ExecutionOutcome, FailureKind, IntervalView, LogSourceToAdd,
-    MissingLogSource, NodeKind, Origin, OriginLink, PlaybookDetail, PlaybookListOutcome,
+    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus,
+    DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome,
+    FailureKind, IntervalView, LogSourceToAdd, MissingLogSource, ModelFetchOutcome,
+    ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail, PlaybookListOutcome,
     PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, ProvNode, ProvenanceOutcome,
     ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
     RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView,
-    RetrievalView, RunOutcome, RuntimeError, SchemaInitOutcome, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, TacticCoverage, TypeCategory,
-    UndetectedTechnique, UnfixableClaim, UnfixableReason, Visibility, Watermark,
+    RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
+    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
+    SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView,
+    SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Visibility,
+    Watermark,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::DocBuilder;
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
+use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
 use crate::routes::cyber::{ClaimBody, DispositionBody};
+use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
     AnomalyBody, BeliefBody, EpisodeBody, RestsOnBody, RetractBody, SupersedeBody,
 };
 use crate::routes::query::QueryBody;
+use crate::routes::run::RunBody;
+use crate::routes::sync::{OkfSyncBody, SensorsSyncBody, StixSyncBody};
 use crate::routes::system::Health;
 use crate::{openapi, registered_routes};
 
@@ -65,29 +72,12 @@ fn committed_openapi_matches_the_code() {
     );
 }
 
-/// The document's components plus those of the response types of playbook runs,
-/// which no route serves (`RunOutcome` and `ExecutionOutcome`), generated with the same
-/// settings, each object schema closed. A name both define must have one schema.
+/// The document's components, each object schema closed.
 fn components() -> serde_json::Map<String, Value> {
     let mut all = openapi().as_json()["components"]["schemas"]
         .as_object()
         .expect("components.schemas is an object")
         .clone();
-    let mut extra = DocBuilder::default();
-    extra.schemas().response::<RunOutcome>();
-    extra.schemas().response::<ExecutionOutcome>();
-    let extra = extra.finish();
-    for (name, schema) in extra.as_json()["components"]["schemas"]
-        .as_object()
-        .expect("components.schemas is an object")
-    {
-        match all.get(name) {
-            Some(existing) => assert_eq!(existing, schema, "schema `{name}` differs"),
-            None => {
-                all.insert(name.clone(), schema.clone());
-            }
-        }
-    }
     for schema in all.values_mut() {
         close(schema);
     }
@@ -1015,6 +1005,389 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         );
     }
 
+    out.extend(job_fixtures());
+    out
+}
+
+fn sync_result() -> SyncResult {
+    SyncResult {
+        concepts_inserted: 3,
+        concepts_updated: 1,
+        concepts_skipped: 2,
+        concepts_deleted: 0,
+        concepts_released: 1,
+        concepts_retired: 1,
+        links_attempted: 4,
+        citations_attempted: 2,
+        supersessions_attempted: 1,
+    }
+}
+
+/// One of every job result, a record in every state, and an event of every frame.
+fn job_fixtures() -> Vec<(&'static str, Value)> {
+    let mut out: Vec<(&'static str, Value)> = Vec::new();
+    let mut add = |name: &'static str, value: Value| out.push((name, value));
+    let db = || "gecko_example".to_string();
+    let bundle = || "example-bundle".to_string();
+
+    for mode in [
+        TypedbMode::Orchestrated,
+        TypedbMode::Compose,
+        TypedbMode::External,
+    ] {
+        add("TypedbMode", v(mode));
+    }
+    let up = |outcome, pid, guidance: Option<&str>| UpReport {
+        mode: TypedbMode::Orchestrated,
+        address: "127.0.0.1:1729".into(),
+        pinned_version: "3.15.0".into(),
+        outcome,
+        pid,
+        guidance: guidance.map(str::to_string),
+    };
+    let ups = [
+        up(UpStatus::Started, Some(4242), None),
+        up(UpStatus::AlreadyRunning, None, None),
+        up(
+            UpStatus::ExternalManaged,
+            None,
+            Some("start TypeDB yourself"),
+        ),
+    ];
+    let down = |outcome, pid, graceful, guidance: Option<&str>| DownReport {
+        mode: TypedbMode::Orchestrated,
+        address: "127.0.0.1:1729".into(),
+        outcome,
+        pid,
+        graceful,
+        guidance: guidance.map(str::to_string),
+    };
+    let downs = [
+        down(DownStatus::Stopped, Some(4242), Some(true), None),
+        down(DownStatus::NotRunning, None, None, None),
+        down(
+            DownStatus::ExternalManaged,
+            None,
+            None,
+            Some("stop TypeDB yourself"),
+        ),
+    ];
+    let fetch = |outcome, files: &[&str]| ModelFetchOutcome {
+        model_id: "BAAI/bge-large-en-v1.5@abc".into(),
+        dest: "/models/bge".into(),
+        source: "https://huggingface.co".into(),
+        outcome,
+        files: strings(files),
+    };
+    let fetches = [
+        fetch(
+            ModelFetchStatus::Downloaded,
+            &["model.safetensors", "tokenizer.json"],
+        ),
+        fetch(ModelFetchStatus::CacheHit, &[]),
+    ];
+    for report in &ups {
+        add("UpStatus", v(report.outcome));
+        add("UpReport", v(report));
+    }
+    for report in &downs {
+        add("DownStatus", v(report.outcome));
+        add("DownReport", v(report));
+    }
+    for outcome in &fetches {
+        add("ModelFetchStatus", v(outcome.outcome));
+        add("ModelFetchOutcome", v(outcome));
+    }
+    add("SyncResult", v(sync_result()));
+    let okf = SyncOkfOutcome {
+        database: db(),
+        bundle_name: bundle(),
+        concepts_found: 6,
+        warnings: strings(&["skipped notes/x.md"]),
+        result: sync_result(),
+    };
+    let stix = SyncStixOutcome {
+        database: db(),
+        bundle_name: bundle(),
+        concepts_found: 6,
+        typed_relations: 4,
+        analytic_requirements: 2,
+        result: sync_result(),
+    };
+    let sensors = SyncSensorsOutcome {
+        database: db(),
+        bundle_name: bundle(),
+        sensors_found: 2,
+        result: sync_result(),
+        notices: strings(&["unused data component"]),
+    };
+    add("SyncOkfOutcome", v(&okf));
+    add("SyncStixOutcome", v(&stix));
+    add("SyncSensorsOutcome", v(&sensors));
+    let run = RunOutcome {
+        database: db(),
+        run_id: "run-1".into(),
+        actor: "alice".into(),
+        concept_id: "playbooks/hello".into(),
+        extensions: strings(&["cyber"]),
+        execution: executions().remove(0),
+    };
+    let results = [
+        JobResult::TypedbUp(ups[0].clone()),
+        JobResult::TypedbDown(downs[0].clone()),
+        JobResult::ModelFetch(fetches[0].clone()),
+        JobResult::SyncOkf(okf),
+        JobResult::SyncStix(stix),
+        JobResult::SyncSensors(sensors),
+        JobResult::PlaybookRun(run),
+    ];
+    for result in &results {
+        add("JobResult", v(result));
+    }
+
+    for code in [ErrorCode::InvalidInput, ErrorCode::Internal] {
+        add("ErrorCode", v(code));
+    }
+    let failure = ErrorEnvelope {
+        code: ErrorCode::InvalidInput,
+        field: Some("path".into()),
+        message: "the path is not allowed".into(),
+        details: Some(json!({"reason": "outside"})),
+    };
+    add("ErrorEnvelope", v(&failure));
+    add(
+        "ErrorEnvelope",
+        v(ErrorEnvelope {
+            code: ErrorCode::Internal,
+            field: None,
+            message: "the job's work panicked".into(),
+            details: None,
+        }),
+    );
+
+    for kind in [
+        JobKind::TypedbUp,
+        JobKind::TypedbDown,
+        JobKind::ModelFetch,
+        JobKind::SyncOkf,
+        JobKind::SyncStix,
+        JobKind::SyncSensors,
+        JobKind::PlaybookRun,
+    ] {
+        add("JobKind", v(kind));
+    }
+    for status in [
+        JobStatus::Queued,
+        JobStatus::Running,
+        JobStatus::Succeeded,
+        JobStatus::Failed,
+    ] {
+        add("JobStatus", v(status));
+    }
+    let record = |kind, database: Option<String>, state| JobRecord {
+        id: JobId::new(),
+        kind,
+        database,
+        state,
+    };
+    let (created, started, finished) = (
+        at("2026-12-03T10:00:00Z"),
+        at("2026-12-03T10:00:01Z"),
+        at("2026-12-03T10:00:09Z"),
+    );
+    let records = [
+        record(
+            JobKind::PlaybookRun,
+            Some(db()),
+            JobState::Queued {
+                created_at: created,
+            },
+        ),
+        record(
+            JobKind::SyncOkf,
+            Some(db()),
+            JobState::Running {
+                created_at: created,
+                started_at: started,
+            },
+        ),
+        record(
+            JobKind::ModelFetch,
+            None,
+            JobState::Succeeded {
+                created_at: created,
+                started_at: started,
+                finished_at: finished,
+                result: results[2].clone(),
+            },
+        ),
+        record(
+            JobKind::SyncOkf,
+            Some(db()),
+            JobState::Failed {
+                created_at: created,
+                started_at: Some(started),
+                finished_at: finished,
+                error: failure.clone(),
+            },
+        ),
+        record(
+            JobKind::PlaybookRun,
+            Some(db()),
+            JobState::Failed {
+                created_at: created,
+                started_at: None,
+                finished_at: finished,
+                error: failure,
+            },
+        ),
+    ];
+    for r in &records {
+        add("JobRecord", v(r));
+    }
+    for result in &results {
+        add(
+            "JobRecord",
+            v(record(
+                JobKind::TypedbUp,
+                None,
+                JobState::Succeeded {
+                    created_at: created,
+                    started_at: started,
+                    finished_at: finished,
+                    result: result.clone(),
+                },
+            )),
+        );
+    }
+    for r in &records {
+        add("JobSummary", v(r.summary()));
+    }
+    add(
+        "JobList",
+        v(JobList {
+            jobs: records.iter().map(JobRecord::summary).collect(),
+        }),
+    );
+    add("JobList", v(JobList { jobs: Vec::new() }));
+
+    for kind in [BundleKind::Okf, BundleKind::Stix, BundleKind::Sensors] {
+        add("BundleKind", v(kind));
+    }
+    let model = || "BAAI/bge-large-en-v1.5@abc".to_string();
+    let file = || "model.safetensors".to_string();
+    let events = [
+        RuntimeEventView::BringingUpTypeDb {
+            version: "3.15.0".into(),
+            address: "127.0.0.1:1729".into(),
+        },
+        RuntimeEventView::DownloadingTypeDb {
+            version: "3.15.0".into(),
+            archive: "typedb.tar.gz".into(),
+            url: "https://example.invalid/typedb.tar.gz".into(),
+        },
+        RuntimeEventView::ParsingBundle {
+            kind: BundleKind::Okf,
+            path: "/bundles/x".into(),
+        },
+        RuntimeEventView::BundleConceptsFound {
+            kind: BundleKind::Stix,
+            count: 6,
+            bundle_name: bundle(),
+            database: db(),
+        },
+        RuntimeEventView::StixLinking {
+            typed: 4,
+            requirements: 2,
+        },
+        RuntimeEventView::BundleWarning {
+            message: "skipped notes/x.md".into(),
+        },
+        RuntimeEventView::SyncCompleted {
+            result: sync_result(),
+        },
+        RuntimeEventView::SensorNotice {
+            message: "unused data component".into(),
+        },
+        RuntimeEventView::FetchingModel {
+            model_id: model(),
+            dest: "/models/bge".into(),
+            mirror: Some("https://mirror.invalid".into()),
+            source: "https://mirror.invalid".into(),
+        },
+        RuntimeEventView::FetchingModel {
+            model_id: model(),
+            dest: "/models/bge".into(),
+            mirror: None,
+            source: "https://huggingface.co".into(),
+        },
+        RuntimeEventView::FetchingModelFile {
+            filename: file(),
+            url: "https://huggingface.co/x".into(),
+        },
+        RuntimeEventView::ModelFileProgress {
+            filename: file(),
+            received: 1024,
+            total: Some(4096),
+        },
+        RuntimeEventView::ModelFileProgress {
+            filename: file(),
+            received: 1024,
+            total: None,
+        },
+        RuntimeEventView::ModelFileVerified { filename: file() },
+        RuntimeEventView::ModelFileHashed {
+            filename: file(),
+            sha256: "ab".repeat(32),
+        },
+        RuntimeEventView::ModelFetchEnded,
+        RuntimeEventView::DatabaseDropped { database: db() },
+        RuntimeEventView::IndexRemoved {
+            path: "/index/x.hnsw".into(),
+        },
+        RuntimeEventView::IndexWarning {
+            message: "the index is stale".into(),
+        },
+        RuntimeEventView::IndexNotSaved {
+            database: db(),
+            reason: "disk full".into(),
+        },
+        RuntimeEventView::ExecutingPlaybook {
+            concept_id: "playbooks/hello".into(),
+        },
+        RuntimeEventView::PlaybookResolved {
+            concept_id: "playbooks/hello".into(),
+            extensions: strings(&["cyber"]),
+            engine: "boa".into(),
+        },
+        RuntimeEventView::PlaybookLog {
+            line: "hello".into(),
+        },
+        RuntimeEventView::PlaybookLogsTruncated {
+            limit_bytes: 65536,
+            limit_lines: 1000,
+        },
+    ];
+    for event in &events {
+        add("RuntimeEventView", v(event));
+    }
+    let frames = [
+        JobFrame::Progress {
+            event: events[5].clone(),
+        },
+        JobFrame::State {
+            record: records[1].clone(),
+        },
+        JobFrame::Result {
+            record: records[2].clone(),
+        },
+        JobFrame::Error {
+            record: records[3].clone(),
+        },
+    ];
+    for (seq, frame) in (1..).zip(frames) {
+        add("JobEvent", v(JobEvent { seq, frame }));
+    }
     out
 }
 
@@ -1090,13 +1463,6 @@ fn every_response_schema_has_a_fixture() {
                 }
             }
         }
-    }
-    for name in ["RunOutcome", "ExecutionOutcome"] {
-        reachable(
-            &json!({"$ref": format!("{COMPONENTS_PATH}{name}")}),
-            &all,
-            &mut reached,
-        );
     }
     assert!(!reached.is_empty());
     let named: BTreeSet<&str> = fixtures().iter().map(|(name, _)| *name).collect();
@@ -1204,6 +1570,26 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "evidence": ["e-1"],
             }),
             deserializes::<DispositionBody>,
+        ),
+        (
+            "OkfSyncBody",
+            json!({"path": "/abs/bundle", "database": "ops"}),
+            deserializes::<OkfSyncBody>,
+        ),
+        (
+            "StixSyncBody",
+            json!({"path": "/abs/attack.json", "bundle_name": "attack"}),
+            deserializes::<StixSyncBody>,
+        ),
+        (
+            "SensorsSyncBody",
+            json!({"path": "/abs/sensors.yaml", "bundle_name": "sensors"}),
+            deserializes::<SensorsSyncBody>,
+        ),
+        (
+            "RunBody",
+            json!({"args": {"logic_id": "detections/x", "limit": 3}}),
+            deserializes::<RunBody>,
         ),
     ]
 }

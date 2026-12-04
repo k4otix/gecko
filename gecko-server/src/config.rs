@@ -1,5 +1,6 @@
 //! The `[server]` table of `gecko.toml`.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use gecko_runtime::RuntimeError;
@@ -12,6 +13,14 @@ pub const DEFAULT_PORT: u16 = 7429;
 
 fn default_port() -> u16 {
     DEFAULT_PORT
+}
+
+/// How many playbook runs may execute at once when `[server] max_concurrent_runs` is
+/// absent.
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
+
+fn default_max_concurrent_runs() -> NonZeroUsize {
+    NonZeroUsize::new(DEFAULT_MAX_CONCURRENT_RUNS).expect("the default is non-zero")
 }
 
 /// The `[server]` table. Absent means port 7429, no browser origins and no query route.
@@ -30,6 +39,12 @@ pub struct ServerConfig {
     /// Whether the admin TypeQL route is served.
     #[serde(default)]
     pub allow_query: bool,
+    /// The absolute directories sync routes may read from; empty disables them.
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
+    /// How many playbook runs may execute at once.
+    #[serde(default = "default_max_concurrent_runs")]
+    pub max_concurrent_runs: NonZeroUsize,
 }
 
 impl Default for ServerConfig {
@@ -39,6 +54,8 @@ impl Default for ServerConfig {
             token_file: None,
             allowed_origins: Vec::new(),
             allow_query: false,
+            allowed_roots: Vec::new(),
+            max_concurrent_runs: default_max_concurrent_runs(),
         }
     }
 }
@@ -56,6 +73,9 @@ impl ServerConfig {
             })?;
         if let Some(file) = &cfg.token_file {
             absolute_required("server.token_file", file)?;
+        }
+        for root in &cfg.allowed_roots {
+            absolute_required("server.allowed_roots", root)?;
         }
         for origin in &cfg.allowed_origins {
             if !is_origin(origin) {
@@ -166,6 +186,29 @@ mod tests {
         assert!(!c.allow_query);
         let c = ServerConfig::parse("[server]\n", p()).unwrap();
         assert_eq!(c.port, 7429);
+    }
+
+    #[test]
+    fn allowed_roots_default_empty() {
+        let c = ServerConfig::parse("[server]\n", p()).unwrap();
+        assert!(c.allowed_roots.is_empty());
+        assert_eq!(c.max_concurrent_runs.get(), 4);
+        let c = ServerConfig::parse(
+            "[server]\nallowed_roots = [\"/abs/a\"]\nmax_concurrent_runs = 2\n",
+            p(),
+        )
+        .unwrap();
+        assert_eq!(c.allowed_roots, [PathBuf::from("/abs/a")]);
+        assert_eq!(c.max_concurrent_runs.get(), 2);
+        let e = ServerConfig::parse("[server]\nallowed_roots = [\"rel\"]\n", p()).unwrap_err();
+        assert_eq!(config_field(e).as_deref(), Some("server.allowed_roots"));
+    }
+
+    #[test]
+    fn max_concurrent_runs_zero_is_refused() {
+        let e = ServerConfig::parse("[server]\nmax_concurrent_runs = 0\n", p()).unwrap_err();
+        assert!(e.to_string().contains("max_concurrent_runs"), "{e}");
+        assert_eq!(config_field(e).as_deref(), Some("server"));
     }
 
     #[test]

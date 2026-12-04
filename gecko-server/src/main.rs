@@ -11,9 +11,10 @@ use std::time::Duration;
 use clap::Parser;
 use gecko_runtime::config::{PathEnv, cache_root};
 use gecko_runtime::doctor::DoctorOpts;
-use gecko_runtime::policy::{absolute_required, validate_absolute_paths};
+use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
+use gecko_server::jobs::JobStore;
 use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
 use tracing_subscriber::EnvFilter;
@@ -23,8 +24,11 @@ const TOKEN_VAR: &str = "GECKO_SERVER_TOKEN";
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
-/// How long in-flight requests may run on once a shutdown signal arrives.
+/// How long in-flight requests may run on once the remaining event streams are closed.
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long queued and running jobs may run on once a shutdown signal arrives.
+const JOB_GRACE: Duration = Duration::from_secs(10);
 
 /// How long blocking-pool work left behind may delay the exit.
 const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -77,6 +81,11 @@ struct Cli {
     /// missing, and exit.
     #[arg(long)]
     print_token: bool,
+
+    /// A directory sync routes may read bundles from; repeatable, added to
+    /// `[server] allowed_roots`. Must be absolute.
+    #[arg(long = "allow-root", value_name = "DIR")]
+    allow_root: Vec<PathBuf>,
 }
 
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
@@ -163,6 +172,21 @@ async fn load(cli: &Cli) -> Result<Loaded, BoxError> {
     })
 }
 
+/// The directories sync routes may read from: `[server] allowed_roots`, then the
+/// `--allow-root` flags, each checked under its own name. Checked off the async
+/// workers, since it reads the filesystem.
+async fn allowed_roots(cfg: &[PathBuf], flags: &[PathBuf]) -> Result<AllowedRoots, BoxError> {
+    let (cfg, flags) = (cfg.to_vec(), flags.to_vec());
+    let roots = tokio::task::spawn_blocking(move || {
+        let cfg = AllowedRoots::new("server.allowed_roots", &cfg)?;
+        let flags = AllowedRoots::new("--allow-root", &flags)?;
+        Ok::<_, RuntimeError>(cfg.merge(flags))
+    })
+    .await
+    .map_err(|e| RuntimeError::internal("checking the allowed roots", e))??;
+    Ok(roots)
+}
+
 /// `GECKO_SERVER_TOKEN`, read only from the environment so the token never appears
 /// in the process's arguments; a value that is not UTF-8 is refused.
 fn env_token() -> Result<Option<String>, RuntimeError> {
@@ -205,6 +229,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         print_token(&token);
         return Ok(());
     }
+    let roots = allowed_roots(&loaded.server.allowed_roots, &cli.allow_root).await?;
 
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, loaded.port)))
@@ -225,7 +250,8 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         only: None,
     };
     let rt = GeckoRuntime::new(loaded.gecko, conn);
-    let state = AppState::new(rt.clone(), loaded.server, token, bound_port, doctor);
+    let state =
+        AppState::new(rt.clone(), loaded.server, token, bound_port, doctor).with_roots(roots);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {
@@ -241,24 +267,46 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         }
     }
 
-    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
+    let jobs = state.jobs.clone();
+    let streams = state.shutdown.clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(listener, gecko_server::app(state))
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = fired_tx.send(());
+            let _ = stop_rx.await;
         })
         .into_future();
     tokio::pin!(serve);
     tokio::select! {
         served = &mut serve => served?,
-        Ok(()) = fired_rx => {
+        () = shutdown_signal() => {
             tracing::info!("gecko-server shutting down");
-            match tokio::time::timeout(DRAIN_LIMIT, &mut serve).await {
-                Ok(served) => served?,
-                Err(_) => tracing::warn!(
-                    "in-flight requests did not finish within {} s; abandoning them",
-                    DRAIN_LIMIT.as_secs()
-                ),
+            jobs.begin_draining();
+            let _ = stop_tx.send(());
+            // `serve` is polled while the jobs finish, so it sees the shutdown and
+            // stops accepting connections; open event streams keep it running.
+            let mut served = None;
+            {
+                let drained = drain_jobs(&jobs);
+                tokio::pin!(drained);
+                loop {
+                    tokio::select! {
+                        result = &mut serve, if served.is_none() => served = Some(result),
+                        () = &mut drained => break,
+                    }
+                }
+            }
+            streams.cancel();
+            match served {
+                Some(served) => served?,
+                None => match tokio::time::timeout(DRAIN_LIMIT, &mut serve).await {
+                    Ok(served) => served?,
+                    // Matched, as absent, by
+                    // `sigterm_with_an_open_stream_exits_within_the_deadline`.
+                    Err(_) => tracing::warn!(
+                        "in-flight requests did not finish within {} s; abandoning them",
+                        DRAIN_LIMIT.as_secs()
+                    ),
+                },
             }
         }
     }
@@ -271,6 +319,48 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+/// Waits up to [`JOB_GRACE`] for every queued or running job to finish; a job still
+/// running then is abandoned when the runtime shuts down.
+async fn drain_jobs(jobs: &JobStore) {
+    let running = jobs.active_count();
+    if running == 0 {
+        return;
+    }
+    tracing::info!(
+        "waiting up to {} s for {}",
+        JOB_GRACE.as_secs(),
+        jobs_phrase(running)
+    );
+    let finished = tokio::time::timeout(JOB_GRACE, jobs.wait_idle()).await;
+    let left = match finished {
+        Ok(()) => 0,
+        Err(_) => jobs.active_count(),
+    };
+    match left {
+        // Matched by `sigterm_waits_for_a_short_running_job` in tests/server_test.rs.
+        0 => tracing::info!("every running job finished"),
+        left => {
+            // Matched by `sigterm_with_an_open_stream_exits_within_the_deadline` in
+            // tests/server_test.rs.
+            tracing::warn!(
+                "{} still running after {} s; abandoning {}",
+                jobs_phrase(left),
+                JOB_GRACE.as_secs(),
+                if left == 1 { "it" } else { "them" }
+            );
+        }
+    }
+}
+
+/// `n` jobs, in words.
+fn jobs_phrase(n: usize) -> String {
+    if n == 1 {
+        "1 job".to_string()
+    } else {
+        format!("{n} jobs")
+    }
 }
 
 /// Resolves on ctrl-c or SIGTERM.

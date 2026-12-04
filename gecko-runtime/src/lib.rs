@@ -36,6 +36,7 @@ pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
+pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::{BeliefState, Visibility};
 pub use gecko_extension_api::{
@@ -47,7 +48,7 @@ pub use mem_gecko::reads::{
     Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
     SurfacedView,
 };
-pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent};
+pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
     DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
@@ -77,7 +78,9 @@ pub use ops::query::{
     QueryStreamSummary, TypeCategory,
 };
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
-pub use ops::run::{ExecutionFailure, ExecutionOutcome, RunOutcome, parse_run_args};
+pub use ops::run::{
+    ExecutionFailure, ExecutionOutcome, RunOutcome, check_run_args, parse_run_args,
+};
 pub use ops::session::{MEM_SESSION_SCRATCH_CAP, MemSession};
 pub use ops::status::{BundleStatus, StatusOutcome};
 pub use ops::sync::{

@@ -1,0 +1,1126 @@
+//! The in-memory job store: records, bounded per-job event buffers and live broadcasts.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
+use tokio::sync::{Notify, broadcast};
+
+use super::model::{
+    JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus, JobSummary,
+};
+use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
+
+/// The most events a job's stream replays, its terminal frame included; the terminal
+/// frame is never trimmed.
+pub const BUFFER_CAPACITY: usize = 1_000;
+/// The most jobs that may be queued or running at once.
+pub const MAX_ACTIVE_JOBS: usize = 16;
+/// The most finished jobs kept.
+pub const MAX_FINISHED_JOBS: usize = 128;
+/// The most bytes of finished jobs' results and errors kept, each measured as its
+/// serialized JSON size.
+pub const MAX_FINISHED_BYTES: usize = 256 * 1024 * 1024;
+/// How long a finished job is kept at least; it is removed when a later job is
+/// created.
+pub const FINISHED_RETENTION: TimeDelta = TimeDelta::hours(1);
+/// The live channel capacity per job before a slow receiver lags.
+pub const DEFAULT_BROADCAST_CAPACITY: usize = 256;
+
+type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// Every job the server holds. Cloning it is cheap; clones share the store.
+#[derive(Clone)]
+pub struct JobStore {
+    inner: Arc<Mutex<Inner>>,
+    /// Woken when a finish leaves no job queued or running.
+    idle: Arc<Notify>,
+}
+
+/// What a subscriber starts from: the buffered events after its cursor, then the live
+/// channel unless the job has already finished.
+pub struct Subscription {
+    /// The cursor the backlog starts after: the requested one, or 0 when that was
+    /// beyond the job's last seq and the backlog replays from the start.
+    pub after: u64,
+    pub backlog: Vec<JobEvent>,
+    pub live: Option<broadcast::Receiver<JobEvent>>,
+}
+
+/// The writer side of one job: each call is one critical section of the store.
+#[derive(Clone)]
+pub struct JobHandle {
+    store: JobStore,
+    id: JobId,
+}
+
+struct Inner {
+    clock: Clock,
+    broadcast_capacity: usize,
+    max_finished_bytes: usize,
+    draining: bool,
+    created: u64,
+    jobs: HashMap<JobId, Job>,
+}
+
+struct Job {
+    ordinal: u64,
+    record: JobRecord,
+    last_seq: u64,
+    /// The events before the terminal frame. A finished job's terminal frame is built
+    /// from its record, so the outcome is kept once.
+    buffer: VecDeque<JobEvent>,
+    /// The serialized size of the job's result or error; 0 while it is active.
+    result_bytes: usize,
+    latest_progress: Option<u64>,
+    /// The live channel while the job is active; dropped as it finishes, so its
+    /// receivers see the terminal frame and then the channel close.
+    tx: Option<broadcast::Sender<JobEvent>>,
+}
+
+impl Default for JobStore {
+    fn default() -> Self {
+        JobStore::new(DEFAULT_BROADCAST_CAPACITY)
+    }
+}
+
+impl JobStore {
+    /// An empty store whose live channels hold `broadcast_capacity` events, at least
+    /// one.
+    pub fn new(broadcast_capacity: usize) -> Self {
+        JobStore::build(broadcast_capacity, Arc::new(Utc::now))
+    }
+
+    /// An empty store with the default capacity that reads the time from `clock`.
+    pub fn with_clock(clock: Clock) -> Self {
+        JobStore::build(DEFAULT_BROADCAST_CAPACITY, clock)
+    }
+
+    fn build(broadcast_capacity: usize, clock: Clock) -> Self {
+        JobStore {
+            inner: Arc::new(Mutex::new(Inner {
+                clock,
+                broadcast_capacity: broadcast_capacity.max(1),
+                max_finished_bytes: MAX_FINISHED_BYTES,
+                draining: false,
+                created: 0,
+                jobs: HashMap::new(),
+            })),
+            idle: Arc::new(Notify::new()),
+        }
+    }
+
+    /// The same store, keeping at most `max` bytes of finished results and errors.
+    pub fn with_finished_bytes(self, max: usize) -> Self {
+        self.lock().max_finished_bytes = max;
+        self
+    }
+
+    /// Registers a queued job, after evicting expired and surplus finished jobs, and
+    /// returns its handle and queued record. Refused with `503 SHUTTING_DOWN` while
+    /// draining and `429 TOO_MANY_JOBS` when [`MAX_ACTIVE_JOBS`] are already queued or
+    /// running.
+    pub fn create(
+        &self,
+        id: JobId,
+        kind: JobKind,
+        database: Option<String>,
+    ) -> Result<(JobHandle, JobRecord), ApiError> {
+        let mut inner = self.lock();
+        if inner.draining {
+            return Err(ApiError::server(
+                ServerErrorCode::ShuttingDown,
+                "the server is shutting down and accepts no new jobs",
+            ));
+        }
+        let now = (inner.clock)();
+        inner.evict(now);
+        if inner.active_count() >= MAX_ACTIVE_JOBS {
+            return Err(ApiError::server(
+                ServerErrorCode::TooManyJobs,
+                format!("at most {MAX_ACTIVE_JOBS} jobs may be queued or running at once"),
+            ));
+        }
+        if inner.jobs.contains_key(&id) {
+            return Err(ApiError {
+                code: ApiErrorCode::Runtime(ErrorCode::Internal),
+                field: None,
+                message: format!("job {id} already exists"),
+                details: None,
+            });
+        }
+        inner.created += 1;
+        let job = Job {
+            ordinal: inner.created,
+            record: JobRecord {
+                id,
+                kind,
+                database,
+                state: JobState::Queued { created_at: now },
+            },
+            last_seq: 0,
+            buffer: VecDeque::new(),
+            result_bytes: 0,
+            latest_progress: None,
+            tx: Some(broadcast::channel(inner.broadcast_capacity).0),
+        };
+        let record = job.record.clone();
+        inner.jobs.insert(id, job);
+        let handle = JobHandle {
+            store: self.clone(),
+            id,
+        };
+        Ok((handle, record))
+    }
+
+    /// The job's record, if the store holds it.
+    pub fn get(&self, id: &JobId) -> Option<JobRecord> {
+        self.lock().jobs.get(id).map(|job| job.record.clone())
+    }
+
+    /// The summaries of the jobs matching both filters, newest first; no result or
+    /// error is copied.
+    pub fn list(&self, database: Option<&str>, status: Option<JobStatus>) -> Vec<JobSummary> {
+        let inner = self.lock();
+        let mut jobs: Vec<&Job> = inner
+            .jobs
+            .values()
+            .filter(|job| database.is_none_or(|db| job.record.database.as_deref() == Some(db)))
+            .filter(|job| status.is_none_or(|s| job.record.status() == s))
+            .collect();
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.ordinal));
+        jobs.into_iter().map(|job| job.record.summary()).collect()
+    }
+
+    /// The job's buffered events after `after`, and its live channel while it runs.
+    ///
+    /// An `after` beyond the job's last seq replays from the start. A finished job's
+    /// backlog always ends with its terminal frame, built from its record, and has no
+    /// live channel; a running job's channel is subscribed before the buffer is
+    /// copied, so nothing falls between the two.
+    pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<Subscription> {
+        let inner = self.lock();
+        let job = inner.jobs.get(id)?;
+        let after = after.filter(|&a| a <= job.last_seq).unwrap_or(0);
+        let live = job.tx.as_ref().map(broadcast::Sender::subscribe);
+        let mut backlog: Vec<JobEvent> = job
+            .buffer
+            .iter()
+            .filter(|event| event.seq > after)
+            .cloned()
+            .collect();
+        backlog.extend(job.terminal());
+        Some(Subscription {
+            after,
+            backlog,
+            live,
+        })
+    }
+
+    /// Refuses every later [`JobStore::create`].
+    pub fn begin_draining(&self) {
+        self.lock().draining = true;
+    }
+
+    /// How many jobs are queued or running.
+    pub fn active_count(&self) -> usize {
+        self.lock().active_count()
+    }
+
+    /// Resolves once no job is queued or running: at once when none is, otherwise
+    /// when the last active job finishes.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a finish between the two still wakes it.
+            notified.as_mut().enable();
+            if self.active_count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Inner {
+    fn active_count(&self) -> usize {
+        self.jobs
+            .values()
+            .filter(|job| job.record.state.is_active())
+            .count()
+    }
+
+    /// Removes finished jobs older than [`FINISHED_RETENTION`], then the oldest
+    /// finished jobs beyond [`MAX_FINISHED_JOBS`] or the byte budget. Active jobs are
+    /// never removed.
+    fn evict(&mut self, now: DateTime<Utc>) {
+        self.jobs.retain(|_, job| {
+            job.record
+                .state
+                .finished_at()
+                .is_none_or(|finished| now - finished <= FINISHED_RETENTION)
+        });
+        let mut finished: Vec<(DateTime<Utc>, u64, JobId, usize)> = self
+            .jobs
+            .values()
+            .filter_map(|job| {
+                let at = job.record.state.finished_at()?;
+                Some((at, job.ordinal, job.record.id, job.result_bytes))
+            })
+            .collect();
+        finished.sort_by_key(|&(at, ordinal, _, _)| (at, ordinal));
+        let mut count = finished.len();
+        let mut bytes = finished
+            .iter()
+            .fold(0usize, |sum, &(_, _, _, b)| sum.saturating_add(b));
+        for (_, _, id, size) in finished {
+            if count <= MAX_FINISHED_JOBS && bytes <= self.max_finished_bytes {
+                break;
+            }
+            self.jobs.remove(&id);
+            count -= 1;
+            bytes = bytes.saturating_sub(size);
+        }
+    }
+}
+
+impl Job {
+    /// Numbers `frame`, buffers it and broadcasts it; the caller holds the store's lock,
+    /// so live events leave in seq order. A terminal frame is not buffered, since
+    /// [`Job::terminal`] rebuilds it from the record: it is sent only when the live
+    /// channel has receivers, and the channel is then dropped.
+    fn emit(&mut self, frame: JobFrame) {
+        self.last_seq += 1;
+        let event = JobEvent {
+            seq: self.last_seq,
+            frame,
+        };
+        let capacity = if event.is_terminal() {
+            BUFFER_CAPACITY - 1
+        } else {
+            self.buffer.push_back(event.clone());
+            BUFFER_CAPACITY
+        };
+        while self.buffer.len() > capacity {
+            if let Some(dropped) = self.buffer.pop_front()
+                && self.latest_progress == Some(dropped.seq)
+            {
+                self.latest_progress = None;
+            }
+        }
+        // No receivers is not an error: the buffer or the record still has the event.
+        if event.is_terminal() {
+            if let Some(tx) = self.tx.take()
+                && tx.receiver_count() > 0
+            {
+                let _ = tx.send(event);
+            }
+        } else if let Some(tx) = &self.tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// A finished job's terminal frame, built from its record; it is the job's last
+    /// seq.
+    fn terminal(&self) -> Option<JobEvent> {
+        let record = self.record.clone();
+        let frame = match self.record.state {
+            JobState::Queued { .. } | JobState::Running { .. } => return None,
+            JobState::Succeeded { .. } => JobFrame::Result { record },
+            JobState::Failed { .. } => JobFrame::Error { record },
+        };
+        Some(JobEvent {
+            seq: self.last_seq,
+            frame,
+        })
+    }
+}
+
+/// The serialized JSON size of `value`, counted without building the JSON.
+fn serialized_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Serializing these runtime types to a writer that never fails cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+impl JobHandle {
+    /// The job's id.
+    pub fn id(&self) -> JobId {
+        self.id
+    }
+
+    /// Moves a queued job to running and emits a `state` frame; otherwise does nothing.
+    pub fn running(&self) {
+        self.with_job(|job, now| {
+            if let JobState::Queued { created_at } = job.record.state {
+                job.record.state = JobState::Running {
+                    created_at,
+                    started_at: now,
+                };
+                let record = job.record.clone();
+                job.emit(JobFrame::State { record });
+            }
+        });
+    }
+
+    /// Emits a progress frame. A model-file progress event replaces the job's previous
+    /// one in the buffer instead of adding to it. Ignored once the job has finished.
+    pub fn progress(&self, event: RuntimeEventView) {
+        self.with_job(|job, _| {
+            if !job.record.state.is_active() {
+                return;
+            }
+            let coalesce = matches!(event, RuntimeEventView::ModelFileProgress { .. });
+            if coalesce
+                && let Some(old) = job.latest_progress.take()
+                && let Some(pos) = job.buffer.iter().rposition(|e| e.seq == old)
+            {
+                job.buffer.remove(pos);
+            }
+            job.emit(JobFrame::Progress { event });
+            if coalesce {
+                job.latest_progress = Some(job.last_seq);
+            }
+        });
+    }
+
+    /// Writes the job's outcome into its record and emits the terminal frame. Ignored
+    /// once the job has finished. Success comes only after [`JobHandle::running`]; a
+    /// job may fail while still queued, and then has no `started_at`. The outcome is
+    /// measured before the store is locked, and a finish that leaves no job active
+    /// wakes [`JobStore::wait_idle`].
+    pub fn finish(&self, outcome: Result<JobResult, ErrorEnvelope>) {
+        let result_bytes = match &outcome {
+            Ok(result) => serialized_len(result),
+            Err(error) => serialized_len(error),
+        };
+        let mut inner = self.store.lock();
+        let now = (inner.clock)();
+        let Some(job) = inner.jobs.get_mut(&self.id) else {
+            return;
+        };
+        let (created_at, started_at) = match job.record.state {
+            JobState::Queued { created_at } => (created_at, None),
+            JobState::Running {
+                created_at,
+                started_at,
+            } => (created_at, Some(started_at)),
+            JobState::Succeeded { .. } | JobState::Failed { .. } => return,
+        };
+        debug_assert!(
+            outcome.is_err() || started_at.is_some(),
+            "job {} succeeded without running",
+            job.record.id
+        );
+        job.result_bytes = result_bytes;
+        job.record.state = match outcome {
+            Ok(result) => JobState::Succeeded {
+                created_at,
+                started_at: started_at.unwrap_or(now),
+                finished_at: now,
+                result,
+            },
+            Err(error) => JobState::Failed {
+                created_at,
+                started_at,
+                finished_at: now,
+                error,
+            },
+        };
+        if let Some(terminal) = job.terminal() {
+            job.emit(terminal.frame);
+        }
+        let idle = inner.active_count() == 0;
+        drop(inner);
+        if idle {
+            self.store.idle.notify_waiters();
+        }
+    }
+
+    /// Runs `f` on this job inside one critical section of the store, if the store
+    /// still holds the job.
+    fn with_job(&self, f: impl FnOnce(&mut Job, DateTime<Utc>)) {
+        let mut inner = self.store.lock();
+        let now = (inner.clock)();
+        if let Some(job) = inner.jobs.get_mut(&self.id) {
+            f(job, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use chrono::TimeZone;
+    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::*;
+
+    fn log(i: usize) -> RuntimeEventView {
+        RuntimeEventView::BundleWarning {
+            message: format!("event {i}"),
+        }
+    }
+
+    fn model_progress(received: u64) -> RuntimeEventView {
+        RuntimeEventView::ModelFileProgress {
+            filename: "model.safetensors".into(),
+            received,
+            total: Some(1_000),
+        }
+    }
+
+    fn ok() -> Result<JobResult, ErrorEnvelope> {
+        Ok(JobResult::ModelFetch(ModelFetchOutcome {
+            model_id: "m".into(),
+            dest: "/models/m".into(),
+            source: "https://example.invalid".into(),
+            outcome: ModelFetchStatus::CacheHit,
+            files: Vec::new(),
+        }))
+    }
+
+    fn failed() -> Result<JobResult, ErrorEnvelope> {
+        Err(ErrorEnvelope {
+            code: ErrorCode::Internal,
+            field: None,
+            message: "boom".into(),
+            details: None,
+        })
+    }
+
+    fn seqs(events: &[JobEvent]) -> Vec<u64> {
+        events.iter().map(|e| e.seq).collect()
+    }
+
+    /// A clock the test moves by hand.
+    fn manual_clock() -> (JobStore, Arc<StdMutex<DateTime<Utc>>>) {
+        let now = Arc::new(StdMutex::new(Utc.timestamp_opt(1_800_000_000, 0).unwrap()));
+        let read = now.clone();
+        let store = JobStore::with_clock(Arc::new(move || *read.lock().unwrap()));
+        (store, now)
+    }
+
+    fn advance(now: &StdMutex<DateTime<Utc>>, by: TimeDelta) {
+        *now.lock().unwrap() += by;
+    }
+
+    fn start(store: &JobStore, kind: JobKind, database: Option<&str>) -> JobHandle {
+        store
+            .create(JobId::new(), kind, database.map(str::to_owned))
+            .unwrap()
+            .0
+    }
+
+    /// Follows a job's stream the way an SSE stream does, from events already sent:
+    /// drops any frame at or below the last sent seq, ends on a terminal frame, on a
+    /// closed channel or when the job is gone, and resubscribes after a lag.
+    fn follow(store: &JobStore, id: &JobId, after: Option<u64>) -> Vec<JobEvent> {
+        let mut sent: Vec<JobEvent> = Vec::new();
+        let mut sub = store.subscribe(id, after).expect("job exists");
+        loop {
+            for event in sub.backlog.drain(..) {
+                let last = sent.last().map_or(0, |e| e.seq);
+                let terminal = event.is_terminal();
+                if event.seq > last {
+                    sent.push(event);
+                }
+                if terminal {
+                    return sent;
+                }
+            }
+            let Some(mut rx) = sub.live.take() else {
+                return sent;
+            };
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => {
+                        let last = sent.last().map_or(0, |e| e.seq);
+                        let terminal = event.is_terminal();
+                        if event.seq > last {
+                            sent.push(event);
+                        }
+                        if terminal {
+                            return sent;
+                        }
+                    }
+                    Err(TryRecvError::Lagged(_)) => {
+                        let last = sent.last().map(|e| e.seq);
+                        match store.subscribe(id, last) {
+                            Some(next) => {
+                                sub = next;
+                                break;
+                            }
+                            None => return sent,
+                        }
+                    }
+                    Err(TryRecvError::Closed) => return sent,
+                    Err(TryRecvError::Empty) => panic!("the stream would wait for more"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seqs_are_monotonic_per_job() {
+        let store = JobStore::default();
+        let a = start(&store, JobKind::SyncOkf, Some("a"));
+        let b = start(&store, JobKind::SyncOkf, Some("b"));
+        a.running();
+        b.running();
+        for i in 0..3 {
+            a.progress(log(i));
+            b.progress(log(i));
+        }
+        a.finish(ok());
+        b.finish(failed());
+        for h in [&a, &b] {
+            let events = store.subscribe(&h.id(), None).unwrap().backlog;
+            assert_eq!(seqs(&events), vec![1, 2, 3, 4, 5]);
+        }
+    }
+
+    #[test]
+    fn subscribe_mid_job_sees_backlog_then_live_without_gap_or_repeat() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        h.running();
+        h.progress(log(0));
+        h.progress(log(1));
+        let sub = store.subscribe(&h.id(), None).unwrap();
+        assert_eq!(seqs(&sub.backlog), vec![1, 2, 3]);
+        assert!(sub.live.is_some());
+        h.progress(log(2));
+        h.progress(log(3));
+        h.finish(ok());
+        let events = follow(&store, &h.id(), None);
+        assert_eq!(seqs(&events), (1..=6).collect::<Vec<_>>());
+        let mut rx = sub.live.unwrap();
+        let mut live = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            live.push(event);
+        }
+        assert_eq!(seqs(&live), vec![4, 5, 6]);
+        assert!(live.last().unwrap().is_terminal());
+    }
+
+    #[test]
+    fn subscribe_after_last_event_id_skips_earlier() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        for i in 0..4 {
+            h.progress(log(i));
+        }
+        let sub = store.subscribe(&h.id(), Some(3)).unwrap();
+        assert_eq!(seqs(&sub.backlog), vec![4, 5]);
+    }
+
+    #[test]
+    fn concurrent_progress_from_threads_arrives_in_seq_order() {
+        let store = JobStore::new(1024);
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        h.running();
+        let mut rx = store.subscribe(&h.id(), None).unwrap().live.unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let h = h.clone();
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        h.progress(log(t * 100 + i));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        h.finish(ok());
+        let mut got = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            got.push(event.seq);
+        }
+        assert_eq!(got.len(), 801);
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "out of order: {got:?}");
+    }
+
+    #[test]
+    fn a_last_event_id_beyond_the_end_replays_from_the_start() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        h.progress(log(1));
+        let sub = store.subscribe(&h.id(), Some(999)).unwrap();
+        assert_eq!(seqs(&sub.backlog), vec![1, 2, 3]);
+        assert!(sub.live.is_some());
+        h.finish(ok());
+        let sub = store.subscribe(&h.id(), Some(999)).unwrap();
+        assert_eq!(seqs(&sub.backlog), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_finished_job_subscription_has_no_live_receiver_and_ends_with_the_terminal_frame() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncStix, Some("db"));
+        h.running();
+        h.progress(log(0));
+        h.finish(failed());
+        for after in [None, Some(1), Some(3)] {
+            let sub = store.subscribe(&h.id(), after).unwrap();
+            assert!(sub.live.is_none());
+            let last = sub.backlog.last().expect("terminal frame");
+            assert_eq!(last.seq, 3);
+            match &last.frame {
+                JobFrame::Error { record } => assert_eq!(record.status(), JobStatus::Failed),
+                other => panic!("expected an error frame, got {other:?}"),
+            }
+        }
+        let sub = store.subscribe(&h.id(), Some(3)).unwrap();
+        assert_eq!(seqs(&sub.backlog), vec![3]);
+    }
+
+    #[test]
+    fn two_lagging_subscribers_both_get_the_terminal_frame() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::ModelFetch, None);
+        h.running();
+        let subs = [
+            store.subscribe(&h.id(), None).unwrap(),
+            store.subscribe(&h.id(), None).unwrap(),
+        ];
+        for i in 0..2_000 {
+            h.progress(log(i));
+        }
+        // Both overflow while the job runs, and resubscribe from what they sent.
+        let resubscribed: Vec<(u64, broadcast::Receiver<JobEvent>)> = subs
+            .into_iter()
+            .map(|sub| {
+                let mut last_sent = sub.backlog.last().unwrap().seq;
+                let mut rx = sub.live.unwrap();
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Lagged(_))));
+                let again = store.subscribe(&h.id(), Some(last_sent)).unwrap();
+                for event in &again.backlog {
+                    assert!(event.seq > last_sent);
+                    last_sent = event.seq;
+                }
+                assert_eq!(last_sent, 2_001);
+                (last_sent, again.live.expect("the job is still running"))
+            })
+            .collect();
+        h.progress(log(2_000));
+        h.finish(ok());
+        for (mut last_sent, mut rx) in resubscribed {
+            let terminal = loop {
+                let event = rx.try_recv().expect("live events up to the terminal frame");
+                if event.seq <= last_sent {
+                    continue;
+                }
+                assert_eq!(event.seq, last_sent + 1);
+                last_sent = event.seq;
+                if event.is_terminal() {
+                    break event;
+                }
+            };
+            assert_eq!(terminal.seq, 2_003);
+            assert!(matches!(terminal.frame, JobFrame::Result { .. }));
+        }
+    }
+
+    #[test]
+    fn a_duplicate_job_id_is_refused_and_keeps_the_first_job() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, Some("a"));
+        h.running();
+        let err = store
+            .create(h.id(), JobKind::SyncStix, Some("b".into()))
+            .err()
+            .expect("refused");
+        assert_eq!(err.code, ApiErrorCode::Runtime(ErrorCode::Internal));
+        let record = store.get(&h.id()).unwrap();
+        assert_eq!(record.kind, JobKind::SyncOkf);
+        assert_eq!(record.status(), JobStatus::Running);
+        assert_eq!(store.active_count(), 1);
+    }
+
+    #[test]
+    fn model_progress_is_coalesced() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::ModelFetch, None);
+        h.progress(RuntimeEventView::FetchingModelFile {
+            filename: "model.safetensors".into(),
+            url: "https://example.invalid/m".into(),
+        });
+        for received in 1..=5 {
+            h.progress(model_progress(received * 100));
+        }
+        h.progress(RuntimeEventView::ModelFileVerified {
+            filename: "model.safetensors".into(),
+        });
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(seqs(&backlog), vec![1, 6, 7]);
+        assert_eq!(
+            backlog[1].frame,
+            JobFrame::Progress {
+                event: model_progress(500)
+            }
+        );
+        h.progress(model_progress(600));
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(seqs(&backlog), vec![1, 7, 8]);
+    }
+
+    #[test]
+    fn buffer_is_bounded_at_1000_and_keeps_the_terminal_frame() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        h.running();
+        for i in 0..1_500 {
+            h.progress(log(i));
+        }
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(backlog.len(), BUFFER_CAPACITY);
+        assert_eq!(backlog.first().unwrap().seq, 502);
+        h.finish(ok());
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(backlog.len(), BUFFER_CAPACITY);
+        assert_eq!(backlog.first().unwrap().seq, 503);
+        assert_eq!(backlog.last().unwrap().seq, 1_502);
+        assert!(backlog.last().unwrap().is_terminal());
+    }
+
+    #[test]
+    fn finished_job_with_trimmed_buffer_still_ends_the_stream() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        h.running();
+        for i in 0..1_500 {
+            h.progress(log(i));
+        }
+        h.finish(failed());
+        for after in [None, Some(10), Some(1_200), Some(1_502)] {
+            let events = follow(&store, &h.id(), after);
+            let last = events.last().expect("the terminal frame");
+            assert!(matches!(last.frame, JobFrame::Error { .. }));
+            assert_eq!(last.seq, 1_502);
+        }
+    }
+
+    #[test]
+    fn sixteen_active_jobs_then_429() {
+        let store = JobStore::default();
+        let handles: Vec<_> = (0..MAX_ACTIVE_JOBS)
+            .map(|i| {
+                let h = start(&store, JobKind::PlaybookRun, Some("db"));
+                if i % 2 == 0 {
+                    h.running();
+                }
+                h
+            })
+            .collect();
+        assert_eq!(store.active_count(), 16);
+        let err = store
+            .create(JobId::new(), JobKind::SyncOkf, None)
+            .err()
+            .expect("refused");
+        assert_eq!(err.code, ApiErrorCode::Server(ServerErrorCode::TooManyJobs));
+        handles[0].finish(ok());
+        assert_eq!(store.active_count(), 15);
+        assert!(store.create(JobId::new(), JobKind::SyncOkf, None).is_ok());
+    }
+
+    #[test]
+    fn finished_jobs_expire_after_an_hour() {
+        let (store, now) = manual_clock();
+        let old = start(&store, JobKind::SyncOkf, None);
+        old.running();
+        old.finish(ok());
+        advance(&now, TimeDelta::minutes(30));
+        let recent = start(&store, JobKind::SyncOkf, None);
+        recent.running();
+        recent.finish(ok());
+        advance(&now, TimeDelta::minutes(31));
+        assert!(
+            store.get(&old.id()).is_some(),
+            "eviction runs only on create"
+        );
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&old.id()).is_none());
+        assert!(store.subscribe(&old.id(), None).is_none());
+        assert!(store.get(&recent.id()).is_some());
+    }
+
+    #[test]
+    fn at_most_128_finished_jobs_kept() {
+        let (store, now) = manual_clock();
+        let ids: Vec<JobId> = (0..MAX_FINISHED_JOBS + 2)
+            .map(|_| {
+                advance(&now, TimeDelta::seconds(1));
+                let h = start(&store, JobKind::SyncOkf, None);
+                h.running();
+                h.finish(ok());
+                h.id()
+            })
+            .collect();
+        start(&store, JobKind::SyncOkf, None);
+        let finished = store.list(None, Some(JobStatus::Succeeded));
+        assert_eq!(finished.len(), MAX_FINISHED_JOBS);
+        assert!(store.get(&ids[0]).is_none());
+        assert!(store.get(&ids[1]).is_none());
+        assert!(store.get(&ids[2]).is_some());
+    }
+
+    #[test]
+    fn active_jobs_are_never_evicted() {
+        let (store, now) = manual_clock();
+        let queued = start(&store, JobKind::PlaybookRun, Some("db"));
+        let running = start(&store, JobKind::SyncOkf, Some("db"));
+        running.running();
+        for _ in 0..MAX_FINISHED_JOBS + 5 {
+            let done = start(&store, JobKind::SyncOkf, None);
+            done.running();
+            done.finish(ok());
+        }
+        advance(&now, TimeDelta::hours(5));
+        start(&store, JobKind::SyncOkf, None);
+        assert_eq!(store.get(&queued.id()).unwrap().status(), JobStatus::Queued);
+        assert_eq!(
+            store.get(&running.id()).unwrap().status(),
+            JobStatus::Running
+        );
+        assert!(store.list(None, Some(JobStatus::Succeeded)).is_empty());
+    }
+
+    /// The serialized size of the result [`ok`] finishes a job with.
+    fn ok_bytes() -> usize {
+        serde_json::to_vec(&ok().unwrap()).unwrap().len()
+    }
+
+    fn finished_job(store: &JobStore, now: &StdMutex<DateTime<Utc>>) -> JobId {
+        advance(now, TimeDelta::seconds(1));
+        let h = start(store, JobKind::SyncOkf, None);
+        h.running();
+        h.finish(ok());
+        h.id()
+    }
+
+    #[test]
+    fn finished_jobs_beyond_the_byte_budget_are_evicted_oldest_first() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(2 * ok_bytes() + ok_bytes() / 2);
+        let ids: Vec<JobId> = (0..3).map(|_| finished_job(&store, &now)).collect();
+        assert!(
+            ids.iter().all(|id| store.get(id).is_some()),
+            "eviction runs only on create"
+        );
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&ids[0]).is_none(), "the oldest is evicted");
+        assert!(store.get(&ids[1]).is_some());
+        assert!(store.get(&ids[2]).is_some());
+    }
+
+    #[test]
+    fn a_failed_job_counts_its_error_against_the_byte_budget() {
+        let (store, now) = manual_clock();
+        let error_bytes = serde_json::to_vec(&failed().unwrap_err()).unwrap().len();
+        let store = store.with_finished_bytes(error_bytes);
+        advance(&now, TimeDelta::seconds(1));
+        let first = start(&store, JobKind::ModelFetch, None);
+        first.finish(failed());
+        advance(&now, TimeDelta::seconds(1));
+        let second = start(&store, JobKind::ModelFetch, None);
+        second.finish(failed());
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&first.id()).is_none());
+        assert!(store.get(&second.id()).is_some());
+    }
+
+    #[test]
+    fn active_jobs_are_never_evicted_for_the_byte_budget() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(0);
+        let queued = start(&store, JobKind::PlaybookRun, Some("db"));
+        let running = start(&store, JobKind::SyncOkf, Some("db"));
+        running.running();
+        let done: Vec<JobId> = (0..3).map(|_| finished_job(&store, &now)).collect();
+        start(&store, JobKind::SyncOkf, None);
+        assert!(done.iter().all(|id| store.get(id).is_none()));
+        assert_eq!(store.get(&queued.id()).unwrap().status(), JobStatus::Queued);
+        assert_eq!(
+            store.get(&running.id()).unwrap().status(),
+            JobStatus::Running
+        );
+    }
+
+    #[test]
+    fn a_finished_job_keeps_its_outcome_once() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        h.finish(ok());
+        let inner = store.lock();
+        let job = &inner.jobs[&h.id()];
+        assert!(
+            job.buffer.iter().all(|e| !e.is_terminal()),
+            "the buffer holds no copy of the outcome"
+        );
+        assert_eq!(job.result_bytes, ok_bytes());
+        drop(inner);
+        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        assert_eq!(seqs(&backlog), vec![1, 2, 3]);
+        match &backlog[2].frame {
+            JobFrame::Result { record } => assert_eq!(Some(record), store.get(&h.id()).as_ref()),
+            other => panic!("expected a result frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_filters_by_database_and_status() {
+        let store = JobStore::default();
+        let a = start(&store, JobKind::SyncOkf, Some("x"));
+        a.running();
+        let b = start(&store, JobKind::SyncStix, Some("y"));
+        let c = start(&store, JobKind::PlaybookRun, Some("x"));
+        c.running();
+        c.finish(ok());
+        let d = start(&store, JobKind::ModelFetch, None);
+        d.finish(failed());
+        let ids = |jobs: Vec<JobSummary>| jobs.into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.list(None, None)),
+            vec![d.id(), c.id(), b.id(), a.id()]
+        );
+        assert_eq!(ids(store.list(Some("x"), None)), vec![c.id(), a.id()]);
+        assert_eq!(
+            ids(store.list(None, Some(JobStatus::Running))),
+            vec![a.id()]
+        );
+        assert_eq!(
+            ids(store.list(Some("y"), Some(JobStatus::Queued))),
+            vec![b.id()]
+        );
+        assert!(store.list(Some("x"), Some(JobStatus::Failed)).is_empty());
+        match store.get(&d.id()).unwrap().state {
+            JobState::Failed { started_at, .. } => assert!(started_at.is_none()),
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finishing_with_a_live_subscriber_sends_the_terminal_frame_then_closes() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        let mut rx = store.subscribe(&h.id(), None).unwrap().live.unwrap();
+        h.finish(ok());
+        let event = rx.try_recv().expect("the terminal frame");
+        assert!(event.is_terminal());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+        assert!(
+            store.lock().jobs[&h.id()].tx.is_none(),
+            "the channel is dropped"
+        );
+    }
+
+    #[test]
+    fn a_zero_broadcast_capacity_is_raised_to_one() {
+        let store = JobStore::new(0);
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        h.finish(ok());
+        assert_eq!(
+            seqs(&store.subscribe(&h.id(), None).unwrap().backlog),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn finished_byte_sizes_that_overflow_still_evict() {
+        let (store, now) = manual_clock();
+        let ids: Vec<JobId> = (0..2).map(|_| finished_job(&store, &now)).collect();
+        for id in &ids {
+            store.lock().jobs.get_mut(id).unwrap().result_bytes = usize::MAX / 2 + 1;
+        }
+        start(&store, JobKind::SyncOkf, None);
+        assert!(ids.iter().all(|id| store.get(id).is_none()));
+    }
+
+    #[test]
+    fn create_returns_the_queued_record() {
+        let store = JobStore::default();
+        let id = JobId::new();
+        let (handle, record) = store
+            .create(id, JobKind::SyncOkf, Some("db".into()))
+            .unwrap();
+        assert_eq!(handle.id(), id);
+        assert_eq!(record.status(), JobStatus::Queued);
+        assert_eq!(Some(record), store.get(&id));
+    }
+
+    #[tokio::test]
+    async fn wait_idle_returns_at_once_when_no_job_is_active() {
+        let store = JobStore::default();
+        let done = start(&store, JobKind::SyncOkf, None);
+        done.finish(failed());
+        tokio::time::timeout(std::time::Duration::from_secs(1), store.wait_idle())
+            .await
+            .expect("idle at once");
+    }
+
+    #[tokio::test]
+    async fn wait_idle_returns_when_the_last_active_job_finishes() {
+        let store = JobStore::default();
+        let a = start(&store, JobKind::SyncOkf, None);
+        let b = start(&store, JobKind::PlaybookRun, Some("db"));
+        b.running();
+        let idle = store.wait_idle();
+        tokio::pin!(idle);
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        a.finish(failed());
+        assert!(futures_util::poll!(&mut idle).is_pending(), "b is running");
+        b.finish(ok());
+        tokio::time::timeout(std::time::Duration::from_secs(1), idle)
+            .await
+            .expect("idle once the last job finishes");
+    }
+
+    #[test]
+    fn draining_refuses_new_jobs() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        store.begin_draining();
+        let err = store
+            .create(JobId::new(), JobKind::SyncOkf, None)
+            .err()
+            .expect("refused");
+        assert_eq!(
+            err.code,
+            ApiErrorCode::Server(ServerErrorCode::ShuttingDown)
+        );
+        assert_eq!(store.active_count(), 1);
+        h.running();
+        h.finish(ok());
+        assert_eq!(store.get(&h.id()).unwrap().status(), JobStatus::Succeeded);
+    }
+}

@@ -1,6 +1,7 @@
 //! Extractors for the `{db}` path parameter. Each validates the name, and all but
 //! [`TargetDb`] check the database exists, before any handle is opened, so a bad
-//! name never creates an index lock. Only [`ReadDb`] accepts `view_as`.
+//! name never creates an index lock. Only [`ReadDb`] accepts `view_as`; [`NoViewAs`]
+//! refuses it on a route without a `{db}` segment.
 
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
@@ -157,6 +158,26 @@ impl DescribeInput for WriteDb {
     fn describe(op: &mut Operation, _schemas: &mut Schemas) {
         describe_db_path(op);
     }
+}
+
+/// Admits a request whose query string has no `view_as`, for a route that names no
+/// `{db}` path segment yet does not read as another actor.
+pub struct NoViewAs;
+
+impl FromRequestParts<AppState> for NoViewAs {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        refuse_view_as(parts)?;
+        Ok(NoViewAs)
+    }
+}
+
+impl DescribeInput for NoViewAs {
+    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
 }
 
 /// A validated database name that may not exist yet, for routes that create it.

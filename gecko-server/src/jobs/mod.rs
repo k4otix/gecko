@@ -1,0 +1,16 @@
+//! Long operations run as server-side jobs whose progress is replayable by sequence number.
+
+pub mod model;
+pub mod observer;
+pub mod runner;
+pub mod store;
+
+pub use model::{
+    JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus, JobSummary,
+};
+pub use observer::JobObserver;
+pub use runner::{Accepted, JobPlan, start_job};
+pub use store::{
+    BUFFER_CAPACITY, DEFAULT_BROADCAST_CAPACITY, FINISHED_RETENTION, JobHandle, JobStore,
+    MAX_ACTIVE_JOBS, MAX_FINISHED_JOBS, Subscription,
+};

@@ -217,13 +217,8 @@ impl Database {
     ) -> Result<SyncStixOutcome, RuntimeError> {
         let extensions = self.inner.extensions()?;
         require_cyber(&extensions)?;
-        if let Some(name) = bundle_name
-            && name.trim().is_empty()
-        {
-            return Err(RuntimeError::InvalidInput {
-                field: "bundle_name".to_string(),
-                message: "--bundle-name must not be empty".to_string(),
-            });
+        if let Some(name) = bundle_name {
+            crate::policy::validate_stix_bundle_name(name)?;
         }
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Stix,
@@ -299,14 +294,7 @@ impl Database {
         let extensions = self.inner.extensions()?;
         require_cyber(&extensions)?;
         let bundle_name = bundle_name.unwrap_or(sensors::DEFAULT_BUNDLE_NAME);
-        if !sensors::is_valid_name(bundle_name) {
-            return Err(RuntimeError::InvalidInput {
-                field: "bundle_name".to_string(),
-                message: format!(
-                    "--bundle-name '{bundle_name}' is not of the form [A-Za-z0-9._-]+"
-                ),
-            });
-        }
+        crate::policy::validate_sensor_bundle_name(bundle_name)?;
 
         let (inner, database) = (&self.inner, &self.name);
         let db_err = |e, context: Option<&str>| inner.db_error(e, context);
@@ -354,7 +342,7 @@ impl Database {
                     inner,
                     e,
                     "bundle_name",
-                    "--bundle-name rejected",
+                    "the bundle name was rejected",
                     &format!("reading database {database} to check the bundle name"),
                 )
             })?;
@@ -785,7 +773,7 @@ mod tests {
                 .sync_stix(Path::new("/nonexistent/attack.json"), Some("  "))
                 .await
                 .unwrap_err();
-            assert_eq!(err.to_string(), "--bundle-name must not be empty");
+            assert_eq!(err.to_string(), "the bundle name must not be empty");
         }
 
         #[tokio::test]
@@ -799,7 +787,7 @@ mod tests {
                 matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "bundle_name"),
                 "{err}"
             );
-            assert_eq!(err.to_string(), "--bundle-name must not be empty");
+            assert_eq!(err.to_string(), "the bundle name must not be empty");
         }
 
         #[tokio::test]
@@ -810,7 +798,7 @@ mod tests {
             let err = db.sync_sensors(&file, Some("a b")).await.unwrap_err();
             assert_eq!(
                 err.to_string(),
-                "--bundle-name 'a b' is not of the form [A-Za-z0-9._-]+"
+                "the bundle name 'a b' is not of the form [A-Za-z0-9._-]+"
             );
         }
 

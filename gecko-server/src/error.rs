@@ -20,13 +20,14 @@ pub enum ServerErrorCode {
     PayloadTooLarge,
     Conflict,
     TooManyJobs,
+    ShuttingDown,
     MethodNotAllowed,
     RouteNotFound,
 }
 
 impl ServerErrorCode {
     /// Every class, in declaration order.
-    pub const ALL: [ServerErrorCode; 10] = [
+    pub const ALL: [ServerErrorCode; 11] = [
         ServerErrorCode::Unauthorized,
         ServerErrorCode::ForbiddenHost,
         ServerErrorCode::ForbiddenOrigin,
@@ -35,6 +36,7 @@ impl ServerErrorCode {
         ServerErrorCode::PayloadTooLarge,
         ServerErrorCode::Conflict,
         ServerErrorCode::TooManyJobs,
+        ServerErrorCode::ShuttingDown,
         ServerErrorCode::MethodNotAllowed,
         ServerErrorCode::RouteNotFound,
     ];
@@ -50,6 +52,7 @@ impl ServerErrorCode {
             ServerErrorCode::PayloadTooLarge => 413,
             ServerErrorCode::Conflict => 409,
             ServerErrorCode::TooManyJobs => 429,
+            ServerErrorCode::ShuttingDown => 503,
             ServerErrorCode::MethodNotAllowed => 405,
             ServerErrorCode::RouteNotFound => 404,
         }
@@ -208,6 +211,7 @@ mod tests {
             PayloadTooLarge => (413, "PAYLOAD_TOO_LARGE"),
             Conflict => (409, "CONFLICT"),
             TooManyJobs => (429, "TOO_MANY_JOBS"),
+            ShuttingDown => (503, "SHUTTING_DOWN"),
             MethodNotAllowed => (405, "METHOD_NOT_ALLOWED"),
             RouteNotFound => (404, "ROUTE_NOT_FOUND"),
         }

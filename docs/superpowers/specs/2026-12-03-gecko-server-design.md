@@ -471,7 +471,7 @@ until it finishes. A held lock is `409 CONFLICT` whose
 
 Job routes:
 
-- `GET /jobs?database=&status=`: the jobs the store holds, newest first.
+- `GET /jobs?database=&status=`: a `JobSummary` (id, kind, database, status and timestamps, without the result or error) per job the store holds, newest first.
 - `GET /jobs/{id}`: one `JobRecord`.
 - `GET /jobs/{id}/events`: SSE (§7.3).
 
