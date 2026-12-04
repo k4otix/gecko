@@ -6,14 +6,17 @@ use serde_json::Value;
 
 use super::super::edges::domain_edges_many;
 use super::super::list::{Contested, rows};
+use super::super::provenance::SurfacedView;
 use super::super::{IdParams, ReadScope, Result, per_id, sub_strings};
 use super::sections::{Kind, keys};
 use super::{
     ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
-    RunSchema, RunView, Section, started_at,
+    RunRestsOn, RunRetraction, RunRetrieval, RunSchema, RunSupersession, RunView, Section,
+    started_at,
 };
 use crate::tql::visible_to_actor;
-use crate::writer::{dt_field, required_str};
+use crate::writer::{dt_field, f64_field, required_str};
+use gecko_extension_api::{DateTime, EpistemicError};
 
 /// The page of run `run_id`; `None` when the run does not exist or holds nothing the
 /// reader may see.
@@ -44,6 +47,7 @@ pub async fn run_page(
     let (belief_ids, more_beliefs) = page(Kind::Beliefs);
     let (episode_ids, more_episodes) = page(Kind::Episodes);
     let (anomaly_ids, more_anomalies) = page(Kind::Contradictions);
+    let (retrieval_ids, more_retrievals) = page(Kind::Retrievals);
     Ok(Some(RunView {
         facts,
         concept,
@@ -55,10 +59,13 @@ pub async fn run_page(
             items: episodes(scope, &episode_ids).await?,
             has_more: more_episodes,
         },
-        retrievals: Section::default(),
-        superseded: Section::default(),
-        retracted: Section::default(),
-        rests_on: Section::default(),
+        retrievals: Section {
+            items: retrievals(scope, &retrieval_ids).await?,
+            has_more: more_retrievals,
+        },
+        superseded: superseded(scope, run_id).await?,
+        retracted: retracted(scope, run_id).await?,
+        rests_on: rests_on(scope, run_id).await?,
         contradictions: Section {
             items: contradictions(scope, &anomaly_ids).await?,
             has_more: more_anomalies,
@@ -229,4 +236,210 @@ async fn contradictions(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<Run
             })
         })
         .collect()
+}
+
+/// Parameters for a query that checks visibility as the scope's actor.
+fn run_params(scope: &ReadScope<'_>) -> IdParams {
+    let mut p = IdParams::new();
+    p.s("aid", scope.actor.0.clone());
+    p
+}
+
+/// Runs `body` over run `run_id`, which it binds as `$run` (and its id as `$rid`).
+async fn over_run(scope: &ReadScope<'_>, run_id: &str, body: &str) -> Result<Vec<Value>> {
+    let ids = [run_id.to_string()];
+    let query = format!("match $run isa doc-run, has run-id $rid; $rid == $id;\n{body}");
+    Ok(per_id(scope, &ids, run_params(scope), &query)
+        .await?
+        .remove(run_id)
+        .unwrap_or_default())
+}
+
+/// A required datetime field, or a storage error naming what lacks it.
+fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
+    dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
+}
+
+/// `items` newest first by `(created_at, id)`, capped, and whether more remain.
+fn newest<T>(mut items: Vec<(DateTime, String, T)>) -> (Vec<(DateTime, String, T)>, bool) {
+    items.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+    let more = items.len() > RUN_SECTION_CAP;
+    items.truncate(RUN_SECTION_CAP);
+    (items, more)
+}
+
+async fn retrievals(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<RunRetrieval>> {
+    let body = format!(
+        "match $x isa retrieval-event, has concept-id $xid; $xid == $id;
+         fetch {{
+           \"id\": $xid, \"et\": $x.event-time, \"method\": $x.retrieval-method,
+           \"cc\": $x.candidate-count,
+           \"mine\": [ match $o isa ownership, links (owned: $x, owner: $oa);
+                       $oa has agent-id $oaid; $oaid == $aid;
+                       fetch {{ \"y\": $oaid }}; ],
+           \"surfaced\": [ match $sf isa surfaced, links (surfacer: $x, item: $it);
+                           $it has concept-id $itid;
+                           {}
+                           fetch {{ \"id\": $itid, \"sim\": $sf.similarity-score,
+                                    \"used\": $sf.was-used }}; ],
+           \"informed\": [ match informs-synthesis (retrieval: $x, synthesized: $ib);
+                           $ib has concept-id $ibid;
+                           {}
+                           fetch {{ \"id\": $ibid }}; ]
+         }};",
+        visible_to_actor("$it", "it"),
+        visible_to_actor("$ib", "ib")
+    );
+    let docs = per_id(scope, ids, run_params(scope), &body).await?;
+    ids.iter()
+        .filter_map(|id| docs.get(id).and_then(|d| d.first()))
+        .map(|d| {
+            let mine = d
+                .get("mine")
+                .and_then(Value::as_array)
+                .is_some_and(|m| !m.is_empty());
+            let mut surfaced = d
+                .get("surfaced")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|s| {
+                            Ok(SurfacedView {
+                                id: required_str(s, "id")?,
+                                similarity: f64_field(s, "sim"),
+                                was_used: s.get("used").and_then(Value::as_bool),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            surfaced.sort_by(|a, b| a.id.cmp(&b.id));
+            surfaced.dedup_by(|a, b| a.id == b.id);
+            let mut informed = sub_strings(d, "informed", "id");
+            informed.sort();
+            informed.dedup();
+            Ok(RunRetrieval {
+                event_time: dt_field(d, "et"),
+                method: d.get("method").and_then(Value::as_str).map(str::to_string),
+                candidate_count: if mine {
+                    d.get("cc").and_then(Value::as_i64)
+                } else {
+                    None
+                },
+                surfaced,
+                informed,
+            })
+        })
+        .collect()
+}
+
+async fn superseded(scope: &ReadScope<'_>, run_id: &str) -> Result<Section<RunSupersession>> {
+    let body = format!(
+        "source-link (memory: $n, origin: $run);
+         $n isa belief, has concept-id $nid;
+         {}$s isa supersession, links (superseding: $n, superseded: $x), has created-at $ca;
+         $x has concept-id $xid;
+         {}fetch {{ \"id\": $rid, \"x\": $xid, \"by\": $nid,
+                  \"reason\": $s.supersession-reason, \"at\": $ca }};",
+        visible_to_actor("$n", "n"),
+        visible_to_actor("$x", "x")
+    );
+    let mut found = Vec::new();
+    for d in over_run(scope, run_id, &body).await? {
+        let at = need_dt(&d, "at", "a supersession")?;
+        let reason = d.get("reason").and_then(Value::as_str).map(str::to_string);
+        found.push((
+            at,
+            required_str(&d, "x")?,
+            (required_str(&d, "by")?, reason),
+        ));
+    }
+    found.sort_by(|a, b| (a.0, &a.1, &a.2.0).cmp(&(b.0, &b.1, &b.2.0)));
+    found.dedup_by(|a, b| (a.0, &a.1, &a.2.0) == (b.0, &b.1, &b.2.0));
+    let (found, has_more) = newest(found);
+    let ids: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
+    let belief_rows = rows(scope, &ids, Contested::Read { known_at: None }).await?;
+    let items = found
+        .into_iter()
+        .zip(belief_rows)
+        .map(|((at, _, (by, reason)), row)| RunSupersession {
+            superseded: row,
+            superseded_by: by,
+            reason,
+            created_at: at,
+        })
+        .collect();
+    Ok(Section { items, has_more })
+}
+
+async fn retracted(scope: &ReadScope<'_>, run_id: &str) -> Result<Section<RunRetraction>> {
+    let body = format!(
+        "$r isa retraction, links (run: $run, retracted: $x), has created-at $ca;
+         $x has concept-id $xid;
+         {}fetch {{ \"id\": $rid, \"x\": $xid, \"at\": $ca,
+                  \"reason\": $r.retraction-reason,
+                  \"by\": [ match $r links (retractor: $ag); $ag has agent-id $agid;
+                            fetch {{ \"a\": $agid }}; ] }};",
+        visible_to_actor("$x", "x")
+    );
+    let mut found = Vec::new();
+    for d in over_run(scope, run_id, &body).await? {
+        let at = need_dt(&d, "at", "a retraction")?;
+        let reason = d.get("reason").and_then(Value::as_str).map(str::to_string);
+        let by = sub_strings(&d, "by", "a").into_iter().next();
+        found.push((at, required_str(&d, "x")?, (reason, by)));
+    }
+    let (found, has_more) = newest(found);
+    let ids: Vec<String> = found.iter().map(|f| f.1.clone()).collect();
+    let belief_rows = rows(scope, &ids, Contested::Read { known_at: None }).await?;
+    let items = found
+        .into_iter()
+        .zip(belief_rows)
+        .map(|((at, _, (reason, retractor)), belief)| RunRetraction {
+            belief,
+            reason,
+            retractor,
+            created_at: at,
+        })
+        .collect();
+    Ok(Section { items, has_more })
+}
+
+async fn rests_on(scope: &ReadScope<'_>, run_id: &str) -> Result<Section<RunRestsOn>> {
+    let body = format!(
+        "$ro isa rests-on, links (run: $run, resting: $x), has created-at $ca;
+         $x has concept-id $xid;
+         {}fetch {{ \"id\": $rid, \"x\": $xid, \"at\": $ca,
+                  \"by\": [ match $ro links (declarer: $d); $d has agent-id $did;
+                            fetch {{ \"a\": $did }}; ],
+                  \"as\": [ match $ro links (assumption: $a); $a has concept-id $asid;
+                            {}fetch {{ \"id\": $asid }}; ] }};",
+        visible_to_actor("$x", "x"),
+        visible_to_actor("$a", "a")
+    );
+    let mut found = Vec::new();
+    for d in over_run(scope, run_id, &body).await? {
+        let mut assumptions = sub_strings(&d, "as", "id");
+        if assumptions.is_empty() {
+            continue;
+        }
+        assumptions.sort();
+        assumptions.dedup();
+        let at = need_dt(&d, "at", "a rests-on edge")?;
+        let declarer = sub_strings(&d, "by", "a").into_iter().next();
+        found.push((at, required_str(&d, "x")?, (assumptions, declarer)));
+    }
+    let (found, has_more) = newest(found);
+    let items = found
+        .into_iter()
+        .map(|(at, resting, (assumptions, declarer))| RunRestsOn {
+            resting,
+            assumptions,
+            declarer,
+            created_at: at,
+        })
+        .collect();
+    Ok(Section { items, has_more })
 }

@@ -270,3 +270,245 @@ async fn a_section_caps_at_100_with_has_more() {
     assert_eq!(listed, desc(listed.clone()), "newest id first");
     fx.drop_db().await;
 }
+
+/// A recaller whose index surfaces `ids`, recording its retrievals.
+fn recaller(fx: &Fixture, ids: &[&MemId]) -> MemWriter {
+    let candidates = ids
+        .iter()
+        .map(|id| (ConceptId(id.0.clone()), 0.9))
+        .collect();
+    fx.writer(
+        Some(Arc::new(StubEmbedder)),
+        Some(StubIndex::with(candidates)),
+    )
+    .with_retrieval_provenance(true)
+}
+
+async fn recall_in(w: &MemWriter, ctx: &RunContext) {
+    w.recall(ctx, RecallQuery::now("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .expect("recall commits");
+}
+
+#[tokio::test]
+async fn retrievals_follow_n22_trimming() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let team = assert_in(&w, &seed, "team fact", "agent-1", Visibility::Team).await;
+    let private = assert_in(&w, &seed, "private fact", "agent-1", Visibility::Private).await;
+
+    let run = ctx_at("agent-1", dt(AT));
+    let r = recaller(&fx, &[&team, &private]);
+    recall_in(&r, &run).await;
+    let derived = r
+        .assert_belief(
+            &run,
+            belief_vis("derived", "agent-1", 0.7, Visibility::Team),
+            std::slice::from_ref(&team),
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .unwrap();
+
+    let own = page_as(&fx, "agent-1", &run).await.unwrap();
+    assert_eq!(own.retrievals.items.len(), 1);
+    let mine = &own.retrievals.items[0];
+    assert!(mine.candidate_count.is_some(), "its owner sees the count");
+    let mut both = vec![team.0.clone(), private.0.clone()];
+    both.sort();
+    assert_eq!(ids(&mine.surfaced, |s| &s.id), both);
+    assert_eq!(mine.informed, vec![derived.0.clone()]);
+    assert_eq!(mine.method.as_deref(), Some("semantic"));
+
+    let other = page_as(&fx, "agent-2", &run).await.unwrap();
+    assert_eq!(
+        other.retrievals.items.len(),
+        1,
+        "seen through the derived belief"
+    );
+    let theirs = &other.retrievals.items[0];
+    assert_eq!(theirs.candidate_count, None);
+    assert_eq!(ids(&theirs.surfaced, |s| &s.id), vec![team.0.clone()]);
+    assert_eq!(theirs.informed, vec![derived.0]);
+
+    let recall_only = ctx_at("agent-1", dt(AT));
+    recall_in(&r, &recall_only).await;
+    assert!(page_as(&fx, "agent-2", &recall_only).await.is_none());
+    assert_eq!(
+        page_as(&fx, "agent-1", &recall_only)
+            .await
+            .unwrap()
+            .retrievals
+            .items
+            .len(),
+        1,
+        "its owner sees a retrieval that informed nothing"
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn retrievals_sharing_an_event_time_come_newest_first() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let first = assert_in(&w, &seed, "first", "agent-1", Visibility::Team).await;
+    let second = assert_in(&w, &seed, "second", "agent-1", Visibility::Team).await;
+    let run = RunContext::new(
+        ActorId::new("agent-1"),
+        ProvenanceSource::ExecutableDoc {
+            concept_id: ConceptId("playbooks/p".into()),
+        },
+        dt(AT),
+    );
+    recall_in(&recaller(&fx, &[&first]), &run).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    recall_in(&recaller(&fx, &[&second]), &run).await;
+    let page = page_as(&fx, "agent-1", &run).await.unwrap();
+    let surfaced: Vec<String> = page
+        .retrievals
+        .items
+        .iter()
+        .map(|r| r.surfaced[0].id.clone())
+        .collect();
+    assert_eq!(surfaced, vec![second.0, first.0]);
+    assert_eq!(
+        page.retrievals.items[0].event_time,
+        page.retrievals.items[1].event_time
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let old = assert_in(&w, &seed, "old", "agent-1", Visibility::Team).await;
+    let old2 = assert_in(&w, &seed, "old2", "agent-1", Visibility::Team).await;
+
+    let hidden = ctx_at("agent-1", dt("2026-02-02T00:00:00Z"));
+    let private_new = w
+        .supersede(
+            &hidden,
+            old,
+            belief_vis("new", "agent-1", 0.9, Visibility::Private),
+            "revised",
+            gecko_extension_api::SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap()
+        .id;
+    let own = page_as(&fx, "agent-1", &hidden).await.unwrap();
+    assert_eq!(own.superseded.items.len(), 1);
+    assert_eq!(own.superseded.items[0].superseded_by, private_new.0);
+    assert!(page_as(&fx, "agent-3", &hidden).await.is_none());
+
+    let shown = ctx_at("agent-1", dt("2026-02-03T00:00:00Z"));
+    let team_new = w
+        .supersede(
+            &shown,
+            old2.clone(),
+            belief_vis("new2", "agent-1", 0.9, Visibility::Team),
+            "corrected",
+            gecko_extension_api::SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap()
+        .id;
+    let page = page_as(&fx, "agent-3", &shown).await.unwrap();
+    let s = &page.superseded.items[0];
+    assert_eq!(s.superseded.id, old2.0);
+    assert_eq!(s.superseded_by, team_new.0);
+    assert_eq!(s.reason.as_deref(), Some("corrected"));
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_retraction_only_run_shows_its_retraction() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = assert_in(
+        &w,
+        &ctx_at("agent-1", dt(AT)),
+        "x",
+        "agent-1",
+        Visibility::Team,
+    )
+    .await;
+    let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
+    w.retract(&run, b.clone(), Some("wrong")).await.unwrap();
+    let page = page_as(&fx, "agent-3", &run).await.unwrap();
+    assert!(page.beliefs.items.is_empty());
+    let r = &page.retracted.items[0];
+    assert_eq!(r.belief.id, b.0);
+    assert_eq!(r.reason.as_deref(), Some("wrong"));
+    assert_eq!(r.retractor.as_deref(), Some("agent-2"));
+    assert_eq!(page.facts.kind.as_deref(), Some("manual"));
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_retraction_of_a_hidden_belief_is_not_shown() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = assert_in(
+        &w,
+        &ctx_at("agent-1", dt(AT)),
+        "x",
+        "agent-1",
+        Visibility::Team,
+    )
+    .await;
+    let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
+    w.retract(&run, b.clone(), None).await.unwrap();
+    fx.raw_write(&format!(
+        "match $b isa belief, has concept-id \"{}\";
+               $o isa ownership, links (owned: $b), has visibility $v;
+         update $o has visibility \"private\";",
+        b.0
+    ))
+    .await;
+    assert!(page_as(&fx, "agent-3", &run).await.is_none());
+    assert_eq!(
+        page_as(&fx, "agent-1", &run)
+            .await
+            .unwrap()
+            .retracted
+            .items
+            .len(),
+        1,
+        "the belief's owner still sees it"
+    );
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_rests_on_with_only_hidden_assumptions_is_not_shown() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let seed = ctx_at("agent-1", dt(AT));
+    let private_ep = observe_in(&w, &seed, "private").await;
+    let team = assert_in(&w, &seed, "team", "agent-1", Visibility::Team).await;
+    let team2 = assert_in(&w, &seed, "team2", "agent-1", Visibility::Team).await;
+
+    let hidden = ctx_at("agent-1", dt(AT));
+    w.rests_on(&hidden, team.clone(), std::slice::from_ref(&private_ep))
+        .await
+        .unwrap();
+    assert!(page_as(&fx, "agent-2", &hidden).await.is_none());
+    let own = page_as(&fx, "agent-1", &hidden).await.unwrap();
+    let row = &own.rests_on.items[0];
+    assert_eq!(row.resting, team.0);
+    assert_eq!(row.assumptions, vec![private_ep.0.clone()]);
+    assert_eq!(row.declarer.as_deref(), Some("agent-1"));
+
+    let mixed = ctx_at("agent-1", dt(AT));
+    w.rests_on(&mixed, team.clone(), &[private_ep, team2.clone()])
+        .await
+        .unwrap();
+    let page = page_as(&fx, "agent-2", &mixed).await.unwrap();
+    assert_eq!(page.rests_on.items[0].assumptions, vec![team2.0]);
+    fx.drop_db().await;
+}
