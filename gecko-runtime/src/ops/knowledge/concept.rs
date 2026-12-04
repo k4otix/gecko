@@ -5,6 +5,7 @@
 use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
+use gecko_engine::db::router::DbError;
 use gecko_engine::db::surface::belief_tier_surface;
 use gecko_extension_api::{ActorId, GraphReader, GraphValue};
 use mem_gecko::reads::{self, LinkedBelief, ReadScope};
@@ -21,6 +22,10 @@ use crate::ops::playbooks::{PlaybookTimeout, first_program, playbook_timeout, so
 /// The most linked beliefs a concept detail carries.
 pub const MAX_LINKED_BELIEFS: usize = 100;
 
+/// [`MAX_LINKED_BELIEFS`] as the cap the linked-belief read takes.
+const LINKED_BELIEF_CAP: NonZeroUsize =
+    NonZeroUsize::new(MAX_LINKED_BELIEFS).expect("MAX_LINKED_BELIEFS is not zero");
+
 /// The note on a concept whose memory schema has no belief-validity intervals.
 const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
      run schema-init or a sync to migrate it";
@@ -34,6 +39,18 @@ enum LinkedBeliefMode {
     Note(&'static str),
     /// Read the linked beliefs.
     Read,
+}
+
+/// Classifies a failed belief-tier surface read on the server at `address`: a
+/// connection failure keeps its own class, and any other failure is a storage
+/// error, since the surface queries are the runtime's own.
+fn surface_error(err: DbError, address: &str, doing: &str) -> RuntimeError {
+    match err {
+        DbError::Unreachable(_) | DbError::Auth(_) | DbError::ConnectionConfig(_) => {
+            RuntimeError::from_db(err, address, Some(doing))
+        }
+        other => RuntimeError::storage(doing, other),
+    }
 }
 
 /// How the linked beliefs are answered on a schema with `attrs`.
@@ -469,17 +486,16 @@ impl Database {
                     belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT).await
                 }
                 .await
-                .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+                .map_err(|e| {
+                    self.inner
+                        .with_mode(surface_error(e, &self.inner.address, doing))
+                })?;
                 let actor = ActorId::new(self.actor.as_str());
                 let scope = ReadScope::new(&reader, &actor, now);
-                let linked = reads::linked_beliefs(
-                    &scope,
-                    id,
-                    &surface.relations,
-                    NonZeroUsize::new(MAX_LINKED_BELIEFS).expect("the cap is positive"),
-                )
-                .await
-                .map_err(|e| self.read_error(e, doing))?;
+                let linked =
+                    reads::linked_beliefs(&scope, id, &surface.relations, LINKED_BELIEF_CAP)
+                        .await
+                        .map_err(|e| self.read_error(e, doing))?;
                 detail.linked_beliefs = linked.beliefs;
                 detail.linked_beliefs_truncated = linked.truncated;
             }
@@ -501,6 +517,32 @@ mod tests {
         ConceptAttrs::from_schema(include_str!(
             "../../../tests/fixtures/core_schema_pre_o2.tql"
         ))
+    }
+
+    #[test]
+    fn a_failed_surface_read_is_a_storage_error_unless_the_server_is_lost() {
+        let doing = "reading linked beliefs";
+        for err in [
+            DbError::Query("refused".into()),
+            DbError::Schema("refused".into()),
+            DbError::Transaction("refused".into()),
+        ] {
+            let mapped = surface_error(err, "localhost:1729", doing);
+            assert!(matches!(mapped, RuntimeError::Storage { .. }), "{mapped:?}");
+            assert!(mapped.to_string().starts_with(doing), "{mapped}");
+        }
+        assert!(matches!(
+            surface_error(DbError::Unreachable("gone".into()), "x", doing),
+            RuntimeError::TypeDbUnreachable { .. }
+        ));
+        assert!(matches!(
+            surface_error(DbError::Auth("denied".into()), "x", doing),
+            RuntimeError::TypeDbAuthFailed { .. }
+        ));
+        assert!(matches!(
+            surface_error(DbError::ConnectionConfig("bad".into()), "x", doing),
+            RuntimeError::TypeDbConnectionConfig { .. }
+        ));
     }
 
     #[test]

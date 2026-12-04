@@ -20,7 +20,8 @@ use gecko_runtime::{
 
 const LIVE: &str = "127.0.0.1:1729";
 
-/// The core schema as it stood before the O2, O7, O7b and O3 labels and the
+/// A core schema with no OKF status, trust tier, staleness, provenance, version,
+/// license, verification, supersession or citation-signal labels, and no
 /// `concept plays citation:cited-resource` role-play.
 const PRE_O2_SCHEMA: &str = include_str!("fixtures/core_schema_pre_o2.tql");
 
