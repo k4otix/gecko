@@ -59,6 +59,7 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
     DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
 };
+pub use ops::knowledge::{BundleInfo, BundleListOutcome, SchemaOutcome};
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
     ModelFetchStatus, SchemaInitOutcome, UpReport, UpStatus, bundle_name, init_config,
@@ -710,6 +711,8 @@ pub(crate) mod tests {
             db.playbook_list(crate::PlaybookListOpts::default()).await,
         );
         assert_no_extension_error("playbook", db.playbook("x").await);
+        assert_no_extension_error("bundles", db.bundles().await);
+        assert_no_extension_error("schema_text", db.schema_text().await);
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())

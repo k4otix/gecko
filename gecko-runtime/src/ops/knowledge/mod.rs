@@ -1,10 +1,43 @@
 //! Knowledge and schema reads.
 
+mod bundles;
+
+pub use bundles::{BundleInfo, BundleListOutcome, SchemaOutcome};
+
+use chrono::{DateTime, NaiveDateTime, Utc};
 use gecko_engine::db::required::{defines_attribute, defines_entity, defines_relation, type_plays};
 use gecko_engine::db::router::TypeDbRouter;
 
 use crate::RuntimeInner;
 use crate::error::RuntimeError;
+use serde_json::Value as Json;
+
+/// The database's schema text, read once over `db`.
+pub(crate) async fn read_schema(
+    inner: &RuntimeInner,
+    db: &mut TypeDbRouter,
+) -> Result<String, RuntimeError> {
+    db.database_schema()
+        .await
+        .map_err(|e| inner.db_error(e, Some("Failed to read schema")))
+}
+
+/// The datetime `field` of the fetched document `doc`: absent or null is `None`; a
+/// string in the driver's naive-UTC form (`2026-12-04T02:50:23.272376000`, fraction
+/// optional) is read as UTC. Anything else is an internal error naming the field.
+pub(crate) fn datetime(doc: &Json, field: &str) -> Result<Option<DateTime<Utc>>, RuntimeError> {
+    let malformed = |v: &Json| RuntimeError::Internal {
+        message: format!("field `{field}` is not a driver datetime: {v}"),
+        source: None,
+    };
+    match doc.get(field) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v @ Json::String(s)) => NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+            .map(|naive| Some(naive.and_utc()))
+            .map_err(|_| malformed(v)),
+        Some(v) => Err(malformed(v)),
+    }
+}
 
 /// Which optional schema labels this database defines. A query names one only when it is
 /// defined: TypeDB refuses an unknown label, and refuses a type playing a role its schema
@@ -59,11 +92,7 @@ impl ConceptAttrs {
         inner: &RuntimeInner,
         db: &mut TypeDbRouter,
     ) -> Result<ConceptAttrs, RuntimeError> {
-        let schema = db
-            .database_schema()
-            .await
-            .map_err(|e| inner.db_error(e, Some("Failed to read schema")))?;
-        Ok(ConceptAttrs::from_schema(&schema))
+        Ok(ConceptAttrs::from_schema(&read_schema(inner, db).await?))
     }
 }
 
@@ -85,5 +114,34 @@ mod tests {
         assert!(!old.okf_version && !old.okf_license && !old.verification && !old.supersession);
         assert!(!old.citation_signals && !old.concept_cited);
         assert!(old.retired_at && old.timeout_ms);
+    }
+
+    #[test]
+    fn datetime_reads_the_driver_form() {
+        use chrono::{TimeZone, Utc};
+        use serde_json::json;
+        let doc = json!({
+            "frac": "2026-12-04T02:50:23.272376000",
+            "whole": "2026-12-04T02:50:23",
+            "num": 5,
+            "zoned": "2026-12-04T02:50:23Z",
+            "null": null
+        });
+        let at = Utc.with_ymd_and_hms(2026, 12, 4, 2, 50, 23).unwrap();
+        assert_eq!(
+            datetime(&doc, "frac").unwrap(),
+            Some(at + chrono::Duration::microseconds(272_376))
+        );
+        assert_eq!(datetime(&doc, "whole").unwrap(), Some(at));
+        assert_eq!(datetime(&doc, "null").unwrap(), None);
+        assert_eq!(datetime(&doc, "absent").unwrap(), None);
+        for bad in ["num", "zoned"] {
+            match datetime(&doc, bad) {
+                Err(RuntimeError::Internal { message, .. }) => {
+                    assert!(message.contains(bad), "{message}")
+                }
+                other => panic!("expected Internal for {bad}, got {other:?}"),
+            }
+        }
     }
 }
