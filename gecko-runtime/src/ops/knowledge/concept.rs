@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use super::concepts::{CONCEPT, ConceptRow, concept_row, row_fields};
-use super::{ConceptAttrs, datetime, optional_str, required};
+use super::{ConceptAttrs, PRE_BITEMPORAL_NOTE, datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::non_blank;
@@ -26,10 +26,6 @@ pub const MAX_LINKED_BELIEFS: usize = 100;
 /// [`MAX_LINKED_BELIEFS`] as the cap the linked-belief read takes.
 const LINKED_BELIEF_CAP: NonZeroUsize =
     NonZeroUsize::new(MAX_LINKED_BELIEFS).expect("MAX_LINKED_BELIEFS is not zero");
-
-/// The note on a concept whose memory schema has no belief-validity intervals.
-const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
-     run schema-init or a sync to migrate it";
 
 /// How a concept detail answers its linked beliefs, by what the schema defines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

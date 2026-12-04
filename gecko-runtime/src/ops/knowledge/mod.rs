@@ -14,7 +14,9 @@ pub use concepts::{
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use gecko_engine::db::required::{defines_attribute, defines_entity, defines_relation, type_plays};
+use gecko_engine::db::required::{
+    defines_attribute, defines_entity, defines_relation, type_owns, type_plays,
+};
 use gecko_engine::db::router::TypeDbRouter;
 
 use crate::RuntimeInner;
@@ -106,7 +108,13 @@ pub(crate) struct ConceptAttrs {
     pub belief_tier: bool,
     /// The `belief-validity` relation.
     pub belief_validity: bool,
+    /// `doc-run` owns the run facts (`run-actor` stands for all four).
+    pub run_facts: bool,
 }
+
+/// The note on a read whose memory schema has no belief-validity intervals.
+pub(crate) const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
+     run schema-init or a sync to migrate it";
 
 impl ConceptAttrs {
     /// Reads which labels `schema` (the database's schema text) defines.
@@ -126,6 +134,7 @@ impl ConceptAttrs {
             concept_cited: type_plays(schema, "concept", "citation:cited-resource"),
             belief_tier: defines_entity(schema, mem_gecko::BELIEF_TIER_ROOT),
             belief_validity: defines_relation(schema, "belief-validity"),
+            run_facts: type_owns(schema, "doc-run", "run-actor"),
         }
     }
 
