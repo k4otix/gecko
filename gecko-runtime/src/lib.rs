@@ -144,7 +144,12 @@ impl RuntimeInner {
         }
         // Two first callers may each draw a key; the first one set is the one used.
         let _ = self.cursor_seal.set(ops::run_cursor::CursorSeal::new()?);
-        Ok(self.cursor_seal.get().expect("set above"))
+        self.cursor_seal
+            .get()
+            .ok_or_else(|| RuntimeError::Internal {
+                message: "the cursor seal was not kept".to_string(),
+                source: None,
+            })
     }
 
     /// The declared key of each domain-edge player role that this build knows from

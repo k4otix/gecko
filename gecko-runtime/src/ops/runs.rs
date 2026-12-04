@@ -12,6 +12,7 @@ use crate::Database;
 use crate::config::ActorName;
 use crate::error::RuntimeError;
 use crate::ops::knowledge::{ConceptAttrs, PRE_BITEMPORAL_NOTE};
+use crate::ops::run_cursor::CursorScope;
 use crate::ops::{at_most, non_blank};
 
 /// The most runs one list page may ask for.
@@ -37,7 +38,7 @@ pub struct RunListOpts {
     /// The page size; [`DEFAULT_RUN_PAGE`] when absent, at most [`MAX_RUN_PAGE`].
     pub limit: Option<NonZeroUsize>,
     /// The `next_cursor` of the previous page: opaque, and valid only in this runtime
-    /// for the same database and actor.
+    /// for the same database, actor and filters.
     pub cursor: Option<String>,
 }
 
@@ -136,11 +137,17 @@ impl Database {
         let limit = opts.limit.unwrap_or(reads::DEFAULT_RUN_PAGE);
         at_most("limit", limit.get(), MAX_RUN_PAGE)?;
         let seal = self.inner.cursor_seal()?;
-        let reader_actor = self.actor.as_str();
+        let bound = CursorScope {
+            database: &self.name,
+            reader: self.actor.as_str(),
+            actor: opts.actor.as_ref().map(ActorName::as_str),
+            kind: opts.kind.as_deref(),
+            concept_id: opts.concept_id.as_deref(),
+        };
         let cursor = opts
             .cursor
             .as_deref()
-            .map(|c| seal.open(&self.name, reader_actor, c))
+            .map(|c| seal.open(&bound, c))
             .transpose()?;
         let doing = "listing runs";
         let mut router = self.inner.router(&self.name);
@@ -165,9 +172,9 @@ impl Database {
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
         let query = RunQuery {
-            actor: opts.actor.map(|a| ActorId::new(a.as_str())),
-            kind: opts.kind,
-            concept_id: opts.concept_id,
+            actor: opts.actor.as_ref().map(|a| ActorId::new(a.as_str())),
+            kind: opts.kind.clone(),
+            concept_id: opts.concept_id.clone(),
             limit,
             cursor,
         };
@@ -177,7 +184,7 @@ impl Database {
         // Every cursor leaves sealed, so none names a run, hidden or not.
         page.next_cursor = page
             .next_cursor
-            .map(|c| seal.seal(&self.name, reader_actor, &c))
+            .map(|c| seal.seal(&bound, &c))
             .transpose()?;
         Ok(outcome(page, (!schema.facts).then_some(RUN_FACTS_NOTE)))
     }

@@ -9428,7 +9428,7 @@
             }
           },
           {
-            "description": "The `next_cursor` of the previous page: opaque, and valid only until the server\nrestarts, for the same database and `view_as`.",
+            "description": "The `next_cursor` of the previous page: opaque, and valid only until the server\nrestarts, for the same database, `view_as` and filters.",
             "in": "query",
             "name": "cursor",
             "required": false,

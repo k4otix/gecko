@@ -450,3 +450,40 @@ async fn a_cursor_replayed_elsewhere_is_refused() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cursor_is_bound_to_its_filters() {
+    let name = unique("gecko_runs_cursor_filters");
+    let _cleanup = Cleanup(name.clone());
+    let (db, _) = three_runs(&runtime_at(LIVE), &name).await;
+    let alice = as_actor(&db, "alice");
+    let filtered = |kind: Option<&str>, actor: Option<&str>, cursor: Option<String>| RunListOpts {
+        kind: kind.map(str::to_string),
+        actor: actor.map(|a| ActorName::try_from(a.to_string()).unwrap()),
+        cursor,
+        ..first_page()
+    };
+    let cursor = alice
+        .run_list(filtered(Some("tool"), None, None))
+        .await
+        .unwrap()
+        .page
+        .next_cursor
+        .unwrap();
+    alice
+        .run_list(filtered(Some("tool"), None, Some(cursor.clone())))
+        .await
+        .expect("the same filters take it");
+    for (kind, actor) in [
+        (None, None),
+        (Some("manual"), None),
+        (Some("tool"), Some("alice")),
+    ] {
+        refused_cursor(
+            alice
+                .run_list(filtered(kind, actor, Some(cursor.clone())))
+                .await
+                .unwrap_err(),
+        );
+    }
+}

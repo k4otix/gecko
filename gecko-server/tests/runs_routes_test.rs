@@ -136,3 +136,44 @@ async fn existing_one_param_routes_still_extract_db() {
     let (status, body) = get("/api/v0/db/gecko_no_such_db/runs").await;
     assert_eq!(status, 404, "{body}");
 }
+
+#[tokio::test]
+async fn cursors_page_over_http_and_stay_with_their_filters() {
+    let guard = created().await;
+    let db = &guard.0;
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        runs.push(private_run(db, "alice").await);
+    }
+    runs.sort();
+    runs.reverse();
+    // One server state, so every request shares one cursor seal.
+    let st = state(ServerConfig::default());
+    let base = format!("/api/v0/db/{db}/runs?view_as=alice&limit=1&kind=tool");
+    let mut seen = Vec::new();
+    let mut path = base.clone();
+    let mut first_cursor = None;
+    loop {
+        let (status, body) = send(st.clone(), Method::GET, &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        seen.push(body["runs"][0]["run_id"].as_str().unwrap().to_string());
+        match body["next_cursor"].as_str() {
+            Some(c) => {
+                first_cursor.get_or_insert_with(|| c.to_string());
+                path = format!("{base}&cursor={c}");
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, runs);
+    // The same cursor without the `kind` filter it was issued under.
+    let cursor = first_cursor.expect("a first page with a cursor");
+    let (status, body) = send(
+        st,
+        Method::GET,
+        &format!("/api/v0/db/{db}/runs?view_as=alice&limit=1&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!((status, field(&body)), (400, "cursor"), "{body}");
+}
