@@ -1,17 +1,49 @@
 //! One concept in full: its list row, content, metadata, verifications,
-//! supersession, citations, links and hierarchy, read in one read transaction.
+//! supersession, citations, links, hierarchy and linked beliefs, read in one read
+//! transaction.
+
+use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
-use gecko_extension_api::{GraphReader, GraphValue};
+use gecko_engine::db::surface::belief_tier_surface;
+use gecko_extension_api::{ActorId, GraphReader, GraphValue};
+use mem_gecko::reads::{self, LinkedBelief, ReadScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::concepts::{CONCEPT, ConceptRow, concept_row, required, row_fields};
+use super::concepts::{CONCEPT, ConceptRow, concept_row, row_fields};
 use super::{ConceptAttrs, datetime, optional_str};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::non_blank;
 use crate::ops::playbooks::{PlaybookTimeout, first_program, playbook_timeout, sorted_list};
+
+/// The most linked beliefs a concept detail carries.
+pub const MAX_LINKED_BELIEFS: usize = 100;
+
+/// The note on a concept whose memory schema has no belief-validity intervals.
+const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
+     run schema-init or a sync to migrate it";
+
+/// How a concept detail answers its linked beliefs, by what the schema defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkedBeliefMode {
+    /// No belief tier: an empty list and no note.
+    NoBeliefTier,
+    /// A belief tier the belief rows cannot be read from: an empty list and the note.
+    Note(&'static str),
+    /// Read the linked beliefs.
+    Read,
+}
+
+/// How the linked beliefs are answered on a schema with `attrs`.
+fn linked_belief_mode(attrs: ConceptAttrs) -> LinkedBeliefMode {
+    match (attrs.belief_tier, attrs.belief_validity) {
+        (false, _) => LinkedBeliefMode::NoBeliefTier,
+        (true, false) => LinkedBeliefMode::Note(PRE_BITEMPORAL_NOTE),
+        (true, true) => LinkedBeliefMode::Read,
+    }
+}
 
 /// One OKF verified event: who confirmed the concept, and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +97,7 @@ pub struct ConceptLink {
 }
 
 /// One concept in full, every list sorted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConceptDetail {
     pub database: String,
@@ -111,7 +143,7 @@ pub struct ConceptDetail {
     /// The concepts it replaces.
     pub supersedes: Vec<String>,
     /// The citations it makes: concept targets first, then external, each by target,
-    /// then by `source_id`.
+    /// then by `source_id`, then by `link_text`.
     pub citations: Vec<Citation>,
     /// The concepts citing it.
     pub cited_by: Vec<String>,
@@ -121,6 +153,14 @@ pub struct ConceptDetail {
     pub links_in: Vec<ConceptLink>,
     pub parents: Vec<String>,
     pub children: Vec<String>,
+    /// The beliefs visible to the actor linked to it by a belief-tier relation, newest
+    /// first by id, at most [`MAX_LINKED_BELIEFS`].
+    pub linked_beliefs: Vec<LinkedBelief>,
+    /// Whether more linked beliefs are visible than are listed.
+    pub linked_beliefs_truncated: bool,
+    /// Why the linked beliefs could not be read, when they could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_beliefs_note: Option<String>,
 }
 
 /// `entry` when `defined`, else nothing.
@@ -205,17 +245,33 @@ fn detail_fetch(attrs: ConceptAttrs) -> String {
     )
 }
 
-/// The list `field` of `doc`: absent or null is empty; anything but an array is an
-/// internal error naming the field.
-fn items<'a>(doc: &'a Json, field: &str) -> Result<&'a [Json], RuntimeError> {
+/// The list `field` of the `noun` document `doc`: absent or null is empty; anything
+/// but an array is an internal error naming the field.
+fn items<'a>(doc: &'a Json, field: &str, noun: &str) -> Result<&'a [Json], RuntimeError> {
     match doc.get(field) {
         None | Some(Json::Null) => Ok(&[]),
         Some(Json::Array(items)) => Ok(items),
         Some(other) => Err(RuntimeError::Internal {
-            message: format!("concept field `{field}` is not a list: {other}"),
+            message: format!("{noun} field `{field}` is not a list: {other}"),
             source: None,
         }),
     }
+}
+
+/// The required `field` of the nested `noun` document `doc`, read by `read`; missing
+/// or malformed is an internal error naming the entry and the field.
+fn required<'a, T>(
+    doc: &'a Json,
+    field: &str,
+    noun: &str,
+    read: impl Fn(&'a Json) -> Option<T>,
+) -> Result<T, RuntimeError> {
+    doc.get(field)
+        .and_then(read)
+        .ok_or_else(|| RuntimeError::Internal {
+            message: format!("{noun} field `{field}` is missing or malformed: {doc}"),
+            source: None,
+        })
 }
 
 /// The ids of the `{ "id": … }` documents of the list `field`, sorted.
@@ -237,9 +293,11 @@ fn metadata(raw: Option<String>) -> (Option<serde_json::Map<String, Json>>, Opti
 /// The citation document `doc` of [`detail_fetch`].
 fn citation(doc: &Json) -> Result<Citation, RuntimeError> {
     let first = |field: &str, key: &str| -> Result<Option<String>, RuntimeError> {
-        match items(doc, field)?.first() {
+        match items(doc, field, "citation")?.first() {
             None => Ok(None),
-            Some(d) => required(d, key, Json::as_str).map(|s| Some(s.to_string())),
+            Some(d) => {
+                required(d, key, "citation target", Json::as_str).map(|s| Some(s.to_string()))
+            }
         }
     };
     let target = match (first("concept", "id")?, first("url", "u")?) {
@@ -274,16 +332,18 @@ fn citation(doc: &Json) -> Result<Citation, RuntimeError> {
 
 /// The `{ "id", "text" }` link documents of the list `field`, sorted.
 fn links(doc: &Json, field: &str) -> Result<Vec<ConceptLink>, RuntimeError> {
-    let mut out = items(doc, field)?
+    let mut out = items(doc, field, CONCEPT)?
         .iter()
         .map(|d| {
             Ok(ConceptLink {
-                concept_id: required(d, "id", Json::as_str)?.to_string(),
-                link_text: optional_str(d, "text", CONCEPT)?,
+                concept_id: required(d, "id", "concept link", Json::as_str)?.to_string(),
+                link_text: optional_str(d, "text", "concept link")?,
             })
         })
         .collect::<Result<Vec<_>, RuntimeError>>()?;
     out.sort_by(|a, b| (&a.concept_id, &a.link_text).cmp(&(&b.concept_id, &b.link_text)));
+    // A `{ concept_id, link_text? }` entry cannot show how many links it stands
+    // for, so equal entries collapse into one.
     out.dedup();
     Ok(out)
 }
@@ -297,11 +357,11 @@ fn concept_detail(
     now: DateTime<Utc>,
 ) -> Result<ConceptDetail, RuntimeError> {
     let row = concept_row(doc, now)?;
-    let mut verifications = items(doc, "verifications")?
+    let mut verifications = items(doc, "verifications", CONCEPT)?
         .iter()
         .map(|v| {
             Ok(Verification {
-                verified_by: required(v, "by", Json::as_str)?.to_string(),
+                verified_by: required(v, "by", "verification", Json::as_str)?.to_string(),
                 verified_at: datetime(v, "at")?.ok_or_else(|| RuntimeError::Internal {
                     message: format!("verification without `at`: {v}"),
                     source: None,
@@ -311,11 +371,13 @@ fn concept_detail(
         .collect::<Result<Vec<_>, RuntimeError>>()?;
     verifications
         .sort_by(|a, b| (a.verified_at, &a.verified_by).cmp(&(b.verified_at, &b.verified_by)));
-    let mut citations = items(doc, "citations")?
+    let mut citations = items(doc, "citations", CONCEPT)?
         .iter()
         .map(citation)
         .collect::<Result<Vec<_>, _>>()?;
-    citations.sort_by(|a, b| (&a.target, &a.source_id).cmp(&(&b.target, &b.source_id)));
+    citations.sort_by(|a, b| {
+        (&a.target, &a.source_id, &a.link_text).cmp(&(&b.target, &b.source_id, &b.link_text))
+    });
     let (metadata, metadata_raw) = metadata(optional_str(doc, "metadata", CONCEPT)?);
     Ok(ConceptDetail {
         database,
@@ -342,6 +404,9 @@ fn concept_detail(
         links_in: links(doc, "links_in")?,
         parents: ids(doc, "parents")?,
         children: ids(doc, "children")?,
+        linked_beliefs: Vec::new(),
+        linked_beliefs_truncated: false,
+        linked_beliefs_note: None,
         row,
     })
 }
@@ -385,7 +450,41 @@ impl Database {
                 });
             }
         };
-        concept_detail(doc, self.name.clone(), self.actor.as_str().to_string(), now)
+        let mut detail =
+            concept_detail(doc, self.name.clone(), self.actor.as_str().to_string(), now)?;
+        match linked_belief_mode(attrs) {
+            LinkedBeliefMode::NoBeliefTier => {}
+            LinkedBeliefMode::Note(note) => detail.linked_beliefs_note = Some(note.to_string()),
+            LinkedBeliefMode::Read => {
+                let doing = "reading linked beliefs";
+                // The surface is schema, not data, so it is read in its own transaction.
+                let surface = async {
+                    let tx = self
+                        .inner
+                        .router(&self.name)
+                        .graph_handle()
+                        .await?
+                        .begin_read()
+                        .await?;
+                    belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT).await
+                }
+                .await
+                .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+                let actor = ActorId::new(self.actor.as_str());
+                let scope = ReadScope::new(&reader, &actor, now);
+                let linked = reads::linked_beliefs(
+                    &scope,
+                    id,
+                    &surface.relations,
+                    NonZeroUsize::new(MAX_LINKED_BELIEFS).expect("the cap is positive"),
+                )
+                .await
+                .map_err(|e| self.read_error(e, doing))?;
+                detail.linked_beliefs = linked.beliefs;
+                detail.linked_beliefs_truncated = linked.truncated;
+            }
+        }
+        Ok(detail)
     }
 }
 
@@ -541,6 +640,77 @@ mod tests {
         assert_eq!(d.parents, ["p1", "p2"]);
         assert_eq!(d.timeout, PlaybookTimeout::Valid(250));
         assert!(d.supersedes.is_empty() && d.cited_by.is_empty());
+    }
+
+    #[test]
+    fn citations_tie_break_on_link_text_and_entry_errors_name_the_entry() {
+        let doc = |citations: Json, links: Json| {
+            json!({ "id": "kb/a", "entity_type": "concept", "programs": 0,
+                    "citations": citations, "links_out": links })
+        };
+        let d = concept_detail(
+            &doc(
+                json!([{ "url": [{ "u": "https://a" }], "link_text": "b" },
+                       { "url": [{ "u": "https://a" }], "link_text": "a" }]),
+                json!([]),
+            ),
+            "db".into(),
+            "system".into(),
+            Utc::now(),
+        )
+        .unwrap();
+        let texts: Vec<Option<&str>> = d.citations.iter().map(|c| c.link_text.as_deref()).collect();
+        assert_eq!(texts, [Some("a"), Some("b")]);
+        let message = |r: Result<ConceptDetail, RuntimeError>| match r {
+            Err(RuntimeError::Internal { message, .. }) => message,
+            other => panic!("expected Internal, got {other:?}"),
+        };
+        let bad_link = message(concept_detail(
+            &doc(json!([]), json!([{ "id": 1 }])),
+            "db".into(),
+            "system".into(),
+            Utc::now(),
+        ));
+        assert!(
+            bad_link.starts_with("concept link field `id`"),
+            "{bad_link}"
+        );
+        let bad_citation = message(concept_detail(
+            &doc(json!([{ "url": "x" }]), json!([])),
+            "db".into(),
+            "system".into(),
+            Utc::now(),
+        ));
+        assert!(
+            bad_citation.starts_with("citation field `url`"),
+            "{bad_citation}"
+        );
+    }
+
+    #[test]
+    fn linked_belief_mode_follows_the_schema() {
+        let attrs = |belief_tier, belief_validity| ConceptAttrs {
+            belief_tier,
+            belief_validity,
+            ..current()
+        };
+        assert_eq!(
+            linked_belief_mode(attrs(false, false)),
+            LinkedBeliefMode::NoBeliefTier
+        );
+        assert_eq!(
+            linked_belief_mode(attrs(true, false)),
+            LinkedBeliefMode::Note(PRE_BITEMPORAL_NOTE)
+        );
+        assert_eq!(
+            linked_belief_mode(attrs(true, true)),
+            LinkedBeliefMode::Read
+        );
+        assert_eq!(
+            PRE_BITEMPORAL_NOTE,
+            "the memory schema predates belief-validity intervals; \
+             run schema-init or a sync to migrate it"
+        );
     }
 
     #[tokio::test]

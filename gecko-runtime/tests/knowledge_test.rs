@@ -12,9 +12,10 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
-    BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts, ConceptListOutcome,
-    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, MAX_CONCEPT_PAGE, PlaybookTimeout,
-    RuntimeError, TrustTierFilter,
+    ActorName, BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts,
+    ConceptListOutcome, ConnectionOpts, Database, DerivationMethod, DeriveOpts, GeckoConfig,
+    GeckoRuntime, MAX_CONCEPT_PAGE, PlaybookTimeout, ProvenanceSource, RuntimeError,
+    TrustTierFilter,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -1163,4 +1164,114 @@ async fn concept_without_retired_at_or_timeout() {
     assert_eq!(detail.row.retired_at, None);
     assert_eq!(detail.timeout, PlaybookTimeout::Default);
     assert_eq!(detail.row.okf_status, None);
+}
+
+/// The memory schema as it stood before belief-validity intervals.
+const MEM_TYPES_PRE_BITEMPORAL: &str = include_str!("fixtures/mem_types_pre_bitemporal.tql");
+const MEM_FUNCTIONS_PRE_BITEMPORAL: &str =
+    include_str!("fixtures/mem_functions_pre_bitemporal.tql");
+
+/// A `source-link` from the belief `belief` to the concept `concept`.
+async fn source_link(db: &str, belief: &str, concept: &str) {
+    raw_write(
+        db,
+        "given $bid: string, $cid: string; \
+         match $b isa belief, has concept-id $b_id; $b_id == $bid; \
+               $c isa concept, has concept-id $c_id; $c_id == $cid; \
+         insert source-link (memory: $b, origin: $c);",
+        &["bid", "cid"],
+        vec![belief.into(), concept.into()],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concept_lists_its_linked_belief() {
+    let (_tmp, name, _cleanup, db) = concept_rig("gecko_kn_linked").await;
+    let belief = db
+        .mem_session()
+        .derive(DeriveOpts {
+            text: "plain is plain".into(),
+            evidence: vec![],
+            method: DerivationMethod::HumanAssertion,
+            confidence: Some(0.5),
+            valid_from: None,
+            valid_to: None,
+            source: ProvenanceSource::Tool {
+                name: "test".into(),
+            },
+        })
+        .await
+        .expect("derive")
+        .id;
+    source_link(&name, &belief, "notes/plain").await;
+
+    let detail = db.concept("notes/plain").await.expect("notes/plain");
+    let linked: Vec<(&str, Vec<&str>)> = detail
+        .linked_beliefs
+        .iter()
+        .map(|l| {
+            (
+                l.belief.id.as_str(),
+                l.relations.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(linked, [(belief.as_str(), vec!["source-link"])]);
+    assert_eq!(
+        detail.linked_beliefs[0].belief.text.as_deref(),
+        Some("plain is plain")
+    );
+    assert!(!detail.linked_beliefs_truncated);
+    assert_eq!(detail.linked_beliefs_note, None);
+
+    let bob = db.with_actor(ActorName::try_from("bob".to_string()).unwrap());
+    let as_bob = bob
+        .concept("notes/plain")
+        .await
+        .expect("notes/plain as bob");
+    assert_eq!(as_bob.actor, "bob");
+    assert!(as_bob.linked_beliefs.is_empty(), "{as_bob:?}");
+    assert_eq!(as_bob.linked_beliefs_note, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_belief_tier_gives_an_empty_list() {
+    let (name, _cleanup) = raw_rig("gecko_kn_no_tier", CORE_SCHEMA).await;
+    let detail = runtime()
+        .database(&name)
+        .concept("notes/x")
+        .await
+        .expect("concept without a belief tier");
+    assert!(detail.linked_beliefs.is_empty(), "{detail:?}");
+    assert!(!detail.linked_beliefs_truncated);
+    assert_eq!(detail.linked_beliefs_note, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pre_bitemporal_memory_schema_gives_the_note() {
+    let (name, _cleanup) = raw_rig("gecko_kn_pre_bitemporal", CORE_SCHEMA).await;
+    let mut router = shared().router(&name);
+    router
+        .apply_schema(MEM_TYPES_PRE_BITEMPORAL)
+        .await
+        .expect("pre-bitemporal mem types");
+    router
+        .apply_schema(MEM_FUNCTIONS_PRE_BITEMPORAL)
+        .await
+        .expect("pre-bitemporal mem functions");
+    let detail = runtime()
+        .database(&name)
+        .concept("notes/x")
+        .await
+        .expect("concept on a pre-bitemporal memory schema");
+    assert!(detail.linked_beliefs.is_empty(), "{detail:?}");
+    assert!(!detail.linked_beliefs_truncated);
+    assert_eq!(
+        detail.linked_beliefs_note.as_deref(),
+        Some(
+            "the memory schema predates belief-validity intervals; \
+             run schema-init or a sync to migrate it"
+        )
+    );
 }

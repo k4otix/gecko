@@ -5,7 +5,9 @@ mod concept;
 mod concepts;
 
 pub use bundles::{BundleInfo, BundleListOutcome, SchemaOutcome};
-pub use concept::{Citation, CitationTarget, ConceptDetail, ConceptLink, Verification};
+pub use concept::{
+    Citation, CitationTarget, ConceptDetail, ConceptLink, MAX_LINKED_BELIEFS, Verification,
+};
 pub use concepts::{
     ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
     TrustTierFilter,

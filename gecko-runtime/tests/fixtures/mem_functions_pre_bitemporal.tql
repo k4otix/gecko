@@ -1,0 +1,173 @@
+define
+
+  # ══════════════════════════════════════════════════════════════════
+  # Substrate functions (persisted; query-time reasoning)
+  # ══════════════════════════════════════════════════════════════════
+
+  # is-superseded($b) -> bool
+  fun is-superseded($b: memory-item) -> boolean @doc("True if the memory item has been superseded or retracted — either a supersession edge points at it, or its belief-state is 'superseded'/'retracted'."):
+      match
+          {
+              supersession (superseded: $b, superseding: $newer);
+          } or {
+              $b has belief-state "superseded";
+          } or {
+              $b has belief-state "retracted";
+          };
+      return check;
+
+  # believed-at($t) -> {belief}  (temporal; index NOT involved)
+  fun believed-at($t: datetime) -> { belief } @doc("Returns the beliefs that held at time $t: those whose half-open validity window [valid-from, valid-to) contains $t and that no supersession at or before $t replaced; belief-state is not read."):
+      match
+          $b isa belief, has valid-from $vf;
+          $vf <= $t;
+          not { $b has valid-to $vt; $vt <= $t; };
+          not { supersession (superseded: $b), has created-at $ca; $ca <= $t; };
+      return { $b };
+
+  # derivation-chain($b) -> {memory-item}  (recursive transitive closure)
+  fun derivation-chain($b: memory-item) -> { memory-item } @doc("Recursive transitive closure of the sources $b was derived from, following derivation edges to their roots."):
+      match
+          {
+              derivation (derived: $b, source: $m);
+          } or {
+              derivation (derived: $b, source: $mid);
+              let $m in derivation-chain($mid);
+          };
+      return { $m };
+
+  # retrieval-score($m,$now) -> double
+  #   THREE validated 3.12 constraints shape this body:
+  #   (a) CONTINUOUS half-life decay is NOT expressible in pure TQL — datetime-datetime yields a
+  #       duration, but duration/duration, duration->scalar, scalar->duration and ln/log are all
+  #       REJECTED. So the smooth 0.5^(age_hours/half_life) multiplier is applied HOST-SIDE (Rust Reader).
+  #   (b) A DURATION value cannot be used as a filtering comparison predicate: `$age <op> <dur-literal>`
+  #       parses but matches ZERO rows (verified for >,>=,< against a computed OR literal duration).
+  #       Temporal filtering must be done on DATETIME values (datetime comparisons filter correctly).
+  #   (c) A variable assigned ONLY inside `or`-branches is NOT bound at `return`. Keep $score top-level.
+  #   So: consume $now via a datetime comparison (last-access must not be in the future) and return
+  #   the static activation component; recency decay is layered on host-side.
+  fun retrieval-score($m: memory-item, $now: datetime) -> double @doc("The static activation component of a memory item's recall score (base-activation + salience); continuous half-life recency decay is applied host-side."):
+      match
+          $m has base-activation $ba, has salience $s, has last-access $la;
+          $la <= $now;                                 # datetime comparison (filters correctly); consumes $now
+          let $score = $ba + $s;                       # top-level binding, visible to `return`
+      return first $score;
+
+  # contradicts($b1,$b2) -> bool
+  fun contradicts($b1: belief, $b2: belief) -> boolean @doc("True if two distinct beliefs are both claims of the same contradiction."):
+      match
+          $c isa contradiction, links (claim: $b1, claim: $b2);
+          not { $b1 is $b2; };
+      return check;
+
+  # blast-radius($retracted) -> {memory-item}  (recursive over rests-on U derivation)
+  #   blast-step is the one-edge relation: the items resting on $r as an assumption
+  #   and the items derived from $r as a source. The closure recurses over it and
+  #   terminates on a cycle of either edge.
+  fun blast-radius($r: memory-item) -> { memory-item } @doc("Recursive closure of everything that would be undermined by retracting $r — all memory items reachable through rests-on assumptions and derivation sources."):
+      match
+          { let $m in blast-step($r); }
+          or { let $mid in blast-step($r); let $m in blast-radius($mid); };
+      return { $m };
+
+  fun blast-step($r: memory-item) -> { memory-item } @doc("The memory items one edge from $r that retracting $r undermines directly: those resting on it as an assumption and those derived from it as a source."):
+      match
+          {
+              rests-on (assumption: $r, resting: $m);
+          } or {
+              derivation (source: $r, derived: $m);
+          };
+      return { $m };
+
+  # visible-to($n,$agent) -> bool  (the scope rule shared by gate and as-of recall)
+  #   A belief is visible to $agent iff:
+  #     • visibility "team" or "shared" ⇒ visible regardless of owner;
+  #     • visibility "private" (or absent — the restrictive default) ⇒ $agent must own it.
+  #   Visibility lives on the `ownership` relation (`ownership owns visibility`), so the
+  #   scope test joins through ownership, never the belief entity. The two branches are a
+  #   disjunction: a private belief owned by a DIFFERENT agent satisfies neither and is
+  #   not visible; a team/shared belief satisfies the first branch for ANY agent.
+  fun visible-to($n: belief, $agent: agent) -> boolean @doc("True iff belief $n is in $agent's scope: its ownership visibility is team or shared, or $agent owns it."):
+      match
+          {
+              $own isa ownership, links (owned: $n);
+              $own has visibility $vis;
+              { $vis == "team"; } or { $vis == "shared"; };
+          } or {
+              $own2 isa ownership, links (owned: $n, owner: $agent);
+          };
+      return check;
+
+  # gate($n,$agent,$now) -> bool  (composes is-superseded + validity + visible-to)
+  #   A belief passes gate iff it is (a) NOT superseded, (b) within its validity window
+  #   (valid-from <= now, and valid-to absent or > now), AND (c) visible-to $agent.
+  fun gate($n: belief, $agent: agent, $now: datetime) -> boolean @doc("Access predicate for a belief: true iff it is asserted, not superseded, within its validity window at $now, and visible to $agent (team/shared, or private and owned by $agent)."):
+      match
+          $n isa belief, has belief-state "asserted", has valid-from $vf;
+          $vf <= $now;
+          not { true == is-superseded($n); };
+          not { $n has valid-to $vt; $vt <= $now; };
+          true == visible-to($n, $agent);
+      return check;
+
+  # select-for-context($agent,$now) -> {belief, double}  (tuple stream)
+  fun select-for-context($agent: agent, $now: datetime) -> { belief, double } @doc("Returns each belief visible to $agent at $now paired with its retrieval score; the gated, scored candidate set for context assembly."):
+      match
+          $b isa belief;
+          true == gate($b, $agent, $now);
+          let $score in retrieval-score($b, $now);
+      return { $b, $score };
+
+  # ── Retrieval-provenance function ───────────────────────────────
+  # walks informs-synthesis; MUST NOT be reachable from derivation-chain
+  fun retrieval-provenance-of($b: belief) -> { retrieval-event } @doc("The retrieval events that informed the synthesis of belief $b; walks informs-synthesis and never crosses into the logical derivation chain."):
+      match
+          $r isa retrieval-event;                      # narrow: `retrieval` role is played by execution-episode
+          informs-synthesis (retrieval: $r, synthesized: $b);
+      return { $r };
+
+  # ── Resolution functions ──────────────────────────────────────────
+  # transitive closure over PROVABLE resolution beliefs; MUST NOT collapse probabilistic
+  #   PROVABLE-ness lives on the resolution belief's `derivation` relation (derivation-method),
+  #   NOT on the belief itself — join through derivation to read the method.
+  fun canonical-entity($rec: concept) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec, following only provable (type-join/cardinality/functional-dependency) resolution beliefs."):
+      match
+          { let $other in canonical-step($rec); }
+          or { let $mid in canonical-step($rec); let $other in canonical-entity($mid); };
+      return { $other };
+
+  fun canonical-step($rec: concept) -> { concept } @doc("The source records an asserted, provable resolution belief resolves $rec directly to, in either record role."):
+      match
+          $res isa resolution, has belief-state "asserted";
+          true == provably-derived($res);
+          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
+          or
+          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+      return { $other };
+
+  fun provably-derived($res: resolution) -> boolean @doc("True iff resolution belief $res is derived by a provable method: type-join, cardinality or functional-dependency."):
+      match
+          derivation (derived: $res, source: $src), has derivation-method $dm;
+          { $dm == "type-join"; } or { $dm == "cardinality"; } or { $dm == "functional-dependency"; };
+      return check;
+
+  # ── As-of-t identity variants (read off validity windows) ─────────────────────
+  #   The present-state canonical-entity above stays as the fast path; these $t-taking
+  #   variants answer as-of-t by gating on the resolution validity WINDOW
+  #   (valid-from/valid-to), never on belief-state — which mutates on supersession.
+  fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs whose validity window contains $t."):
+      match
+          { let $other in canonical-step-at($rec, $t); }
+          or { let $mid in canonical-step-at($rec, $t); let $other in canonical-entity-at($mid, $t); };
+      return { $other };
+
+  fun canonical-step-at($rec: concept, $t: datetime) -> { concept } @doc("The source records a provable resolution belief whose validity window contains $t resolves $rec directly to, in either record role."):
+      match
+          $res isa resolution, has valid-from $vf; $vf <= $t;
+          not { $res has valid-to $vt; $vt <= $t; };
+          true == provably-derived($res);
+          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
+          or
+          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+      return { $other };

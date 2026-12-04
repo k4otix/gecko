@@ -44,9 +44,9 @@ pub use gecko_extension_api::{
 };
 pub use mem_gecko::reads::{
     BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
-    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, NodeKind,
-    Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView, SupersessionLink,
-    SurfacedView,
+    ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, LinkedBelief,
+    NodeKind, Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView,
+    SupersessionLink, SurfacedView,
 };
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::beliefs::{
@@ -62,7 +62,7 @@ pub use ops::cyber::{
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,
     ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
-    SchemaOutcome, TrustTierFilter, Verification,
+    MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter, Verification,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
