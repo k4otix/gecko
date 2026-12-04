@@ -30,5 +30,6 @@ mod reads_snapshot;
 mod recall;
 mod rests_on;
 mod retract;
+mod run_facts;
 mod supersede;
 mod watermark;

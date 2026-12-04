@@ -66,8 +66,8 @@ struct RecordingGraphStore {
     write_calls: Mutex<Vec<Vec<GraphWrite>>>,
     fail_write: bool,
     /// When set, every `write` fails with a row-count mismatch at the op index this
-    /// maps the batch length to.
-    mismatch_at: Option<fn(usize) -> usize>,
+    /// maps the batch to.
+    mismatch_at: Option<fn(&[GraphWrite]) -> usize>,
     /// The documents every `read` returns.
     read_reply: Vec<Value>,
     /// How many `read` calls were made.
@@ -93,7 +93,7 @@ impl GraphStore for RecordingGraphStore {
         }
         if let Some(at) = self.mismatch_at {
             let mismatch = gecko_extension_api::RowCountMismatch {
-                op: at(ops.len()),
+                op: at(ops),
                 expected: 1,
                 got: 0,
             };
@@ -217,7 +217,7 @@ impl SemanticIndex for OneCandidateIndex {
 #[tokio::test]
 async fn a_retrieval_event_mismatch_names_the_event() {
     let store = Arc::new(RecordingGraphStore {
-        mismatch_at: Some(|len| len - 1),
+        mismatch_at: Some(|ops| ops.len() - 1),
         read_reply: vec![serde_json::json!({ "title": "t", "act": 1.0 })],
         ..Default::default()
     });
@@ -452,15 +452,9 @@ fn id_matching_ops_require_exactly_one_row() {
         crate::tql::derivation_op(&id, &ctx().actor, &ids, LlmSynthesis, Some(0.5)).unwrap();
     assert_eq!(deriv.expect_rows, Some(1));
     let contest = crate::tql::contest_ops(&ctx(), &MemId::new("mem/anom/1"), &ids);
-    assert_eq!(contest.last().unwrap().expect_rows, Some(1));
-    assert_eq!(
-        crate::tql::rests_on_ops(&ctx(), &id, &ids)
-            .last()
-            .unwrap()
-            .expect_rows,
-        Some(1),
-        "rests_on"
-    );
+    assert_eq!(contest.ops[contest.link].expect_rows, Some(1));
+    let rests_on = crate::tql::rests_on_ops(&ctx(), &id, &ids);
+    assert_eq!(rests_on.ops[rests_on.link].expect_rows, Some(1), "rests_on");
     assert_eq!(
         crate::tql::record_prediction_op(&id, 0.3).expect_rows,
         Some(1),
@@ -480,15 +474,16 @@ fn id_matching_ops_require_exactly_one_row() {
     let resolve =
         crate::tql::resolve_prediction_ops(&ctx(), &id, &MemId::new("mem/ep/r"), "confirmed");
     assert_eq!(
-        resolve.last().unwrap().expect_rows,
+        resolve.ops[resolve.link].expect_rows,
         Some(1),
         "resolve_prediction"
     );
     let surfaced = [(ConceptId("mem/bel/1".into()), 0.9_f32)];
     let retrieval = crate::tql::retrieval_event_ops(&ctx(), &ev, "semantic", 1, &surfaced);
-    assert_eq!(
-        retrieval.last().unwrap().expect_rows,
-        Some(1),
+    assert!(
+        retrieval[link_op(&retrieval)]
+            .query
+            .contains("insert\n           $re isa retrieval-event"),
         "retrieval-event"
     );
 }
@@ -510,8 +505,15 @@ fn belief_ops_reports_the_derivation_index() {
     assert_eq!(none.derivation, None);
 }
 
-/// A writer whose every write fails with a row-count mismatch at `at(len)`.
-fn mismatching_writer(at: fn(usize) -> usize) -> MemWriter {
+/// The index of a batch's link op: its first op that must match exactly one row.
+fn link_op(ops: &[GraphWrite]) -> usize {
+    ops.iter()
+        .position(|o| o.expect_rows == Some(1))
+        .expect("the batch has a link op")
+}
+
+/// A writer whose every write fails with a row-count mismatch at `at(ops)`.
+fn mismatching_writer(at: fn(&[GraphWrite]) -> usize) -> MemWriter {
     MemWriter::without_index(Arc::new(RecordingGraphStore {
         mismatch_at: Some(at),
         ..Default::default()
@@ -530,7 +532,7 @@ async fn a_derivation_mismatch_names_the_evidence() {
     // Without retrieval provenance the derivation is the last op.
     let ev = [MemId::new("mem/ep/1"), MemId::new("mem/ep/gone")];
     let msg = storage(
-        mismatching_writer(|len| len - 1)
+        mismatching_writer(|ops| ops.len() - 1)
             .assert_belief(&ctx(), belief(), &ev, LlmSynthesis)
             .await
             .unwrap_err(),
@@ -565,7 +567,7 @@ async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
     // With one matched retrieval the ops end: derivation, informs-synthesis,
     // was-used, retrieval-provenance.
     let informs = storage(
-        mismatching_writer(|len| len - 3)
+        mismatching_writer(|ops| ops.len() - 3)
             .with_retrieval_provenance(true)
             .assert_belief(&c, belief(), std::slice::from_ref(&item), LlmSynthesis)
             .await
@@ -580,7 +582,7 @@ async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
         assert!(informs.contains(want), "{want}: {informs}");
     }
     let used = storage(
-        mismatching_writer(|len| len - 2)
+        mismatching_writer(|ops| ops.len() - 2)
             .with_retrieval_provenance(true)
             .assert_belief(&c, belief(), std::slice::from_ref(&item), LlmSynthesis)
             .await
@@ -594,7 +596,7 @@ async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
 #[tokio::test]
 async fn a_refusal_whose_re_read_row_lacks_its_state_is_an_error_with_context() {
     let w = MemWriter::without_index(Arc::new(RecordingGraphStore {
-        mismatch_at: Some(|_| crate::tql::RETRACTION_LINK_OP),
+        mismatch_at: Some(link_op),
         read_reply: vec![serde_json::json!({})],
         ..Default::default()
     }));
@@ -625,7 +627,7 @@ fn a_required_field_missing_from_a_graph_row_is_an_error() {
 async fn a_resolve_prediction_mismatch_names_the_belief() {
     let b = MemId::new("mem/bel/p");
     let msg = storage(
-        mismatching_writer(|len| len - 1)
+        mismatching_writer(link_op)
             .resolve_prediction(&ctx(), b, gecko_extension_api::Outcome::Confirmed)
             .await
             .unwrap_err(),
@@ -645,7 +647,7 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     let a = MemId::new("mem/bel/a");
     let gone = MemId::new("mem/bel/gone");
     let msg = storage(
-        mismatching_writer(|len| len - 1)
+        mismatching_writer(link_op)
             .contest(&ctx(), &[a.clone(), gone.clone()])
             .await
             .unwrap_err(),
@@ -659,7 +661,7 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
         assert!(msg.contains(want), "contest {want}: {msg}");
     }
     let msg = storage(
-        mismatching_writer(|len| len - 1)
+        mismatching_writer(link_op)
             .rests_on(&ctx(), a.clone(), std::slice::from_ref(&gone))
             .await
             .unwrap_err(),
@@ -906,7 +908,7 @@ mod edges {
             probe_edge("c/a", "t/1", "yes"),
             probe_edge("c/b", "t/2", "no"),
         ];
-        let write_failing_at = |at: fn(usize) -> usize| {
+        let write_failing_at = |at: fn(&[GraphWrite]) -> usize| {
             let edges = edges.clone();
             async move {
                 let store = Arc::new(RecordingGraphStore {
@@ -930,7 +932,7 @@ mod edges {
         };
 
         // The last op is the second edge.
-        let e = write_failing_at(|len| len - 1).await;
+        let e = write_failing_at(|ops| ops.len() - 1).await;
         let EpistemicError::Storage(msg) = &e else {
             panic!("expected Storage, got {e:?}");
         };
@@ -973,7 +975,7 @@ mod edges {
         let store = Arc::new(RecordingGraphStore {
             read_reply: vec![json!({"ok": true})],
             // The derivation sits just before the two edge ops.
-            mismatch_at: Some(|len| len - 3),
+            mismatch_at: Some(|ops| ops.len() - 3),
             ..Default::default()
         });
         let e = writer_over(&store)
@@ -1502,23 +1504,28 @@ fn retraction_ops_expectations() {
         .with_timezone(&chrono::Utc);
     let ctx = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, at);
     let id = MemId::new("mem/bel/target");
-    let ops = crate::tql::retraction_ops(&ctx, &id, Some("wrong host"));
+    let built = crate::tql::retraction_ops(&ctx, &id, Some("wrong host"));
+    let ops = &built.ops;
+    let stamps = crate::tql::run_stamp_ops(&ctx);
+    let mut want = vec![None, None, Some(1), Some(1), None];
+    want.extend(stamps.iter().map(|o| o.expect_rows));
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
-    assert_eq!(expectations, vec![None, None, Some(1), Some(1), None]);
+    assert_eq!(expectations, want);
     assert!(
-        ops[crate::tql::RETRACTION_LINK_OP]
-            .query
-            .contains("insert retraction"),
-        "RETRACTION_LINK_OP indexes the link op"
+        ops[built.link].query.contains("insert retraction"),
+        "the link index names the link op"
     );
     assert!(
-        ops[crate::tql::RETRACTION_LINK_OP]
-            .query
-            .contains("$rf0 > $now"),
+        ops[built.link].query.contains("$rf0 > $now"),
         "the link carries the skew guard"
     );
-    assert_eq!(ops[4], crate::tql::close_open_validity_op(&id));
-    for op in &ops {
+    assert!(ops.contains(&crate::tql::close_open_validity_op(&id)));
+    assert_eq!(
+        ops[ops.len() - stamps.len()..],
+        stamps[..],
+        "stamps come last"
+    );
+    for op in ops {
         for literal in ["wrong host", "2026-03-01", "mem/bel/target"] {
             assert!(!op.query.contains(literal), "{literal} in {}", op.query);
         }
@@ -1538,10 +1545,11 @@ fn retraction_ops_expectations() {
         link.rows
     );
     let bare = crate::tql::retraction_ops(&ctx, &id, None);
+    let bare_link = &bare.ops[bare.link];
     assert!(
-        !bare[2].query.contains("retraction-reason"),
+        !bare_link.query.contains("retraction-reason"),
         "{}",
-        bare[2].query
+        bare_link.query
     );
 }
 
@@ -1601,7 +1609,7 @@ async fn a_failed_blast_radius_read_says_the_retraction_committed() {
 #[tokio::test]
 async fn a_refused_retract_names_the_id_and_reads_no_dependents() {
     let store = Arc::new(RecordingGraphStore {
-        mismatch_at: Some(|_| 2),
+        mismatch_at: Some(link_op),
         ..Default::default()
     });
     let w = MemWriter::new(store.clone(), None, None);
@@ -2901,5 +2909,89 @@ mod cap_verdict {
                 "{within:?}"
             );
         }
+    }
+}
+
+#[test]
+fn link_ops_point_at_their_link_insert() {
+    let ctx = ctx();
+    let id = MemId::new("mem/bel/1");
+    let ids = [MemId::new("mem/ep/1"), MemId::new("mem/ep/2")];
+    let cases = [
+        (
+            "retract",
+            crate::tql::retraction_ops(&ctx, &id, None),
+            "insert retraction",
+        ),
+        (
+            "contest",
+            crate::tql::contest_ops(&ctx, &MemId::new("mem/anom/1"), &ids),
+            "contradiction (hub: $an",
+        ),
+        (
+            "rests_on",
+            crate::tql::rests_on_ops(&ctx, &id, &ids),
+            "insert rests-on",
+        ),
+        (
+            "resolve_prediction",
+            crate::tql::resolve_prediction_ops(&ctx, &id, &MemId::new("mem/ep/r"), "confirmed"),
+            "prediction-resolution",
+        ),
+    ];
+    for (name, built, want) in cases {
+        let link = &built.ops[built.link];
+        assert!(link.query.contains(want), "{name}: {}", link.query);
+        assert_eq!(link.expect_rows, Some(1), "{name}");
+        assert_eq!(
+            built.link,
+            link_op(&built.ops),
+            "{name}: the first expecting op"
+        );
+        assert!(
+            built.ops.ends_with(&crate::tql::run_stamp_ops(&ctx)),
+            "{name}: stamps come last"
+        );
+    }
+}
+
+#[test]
+fn stamp_ops_follow_the_source() {
+    let at = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let stamps = |source: ProvenanceSource| {
+        let ctx = RunContext::new(ActorId::new("agent-1"), source, at);
+        let ops = crate::tql::run_stamp_ops(&ctx);
+        assert!(ops.iter().all(|o| o.expect_rows.is_none()), "{ops:?}");
+        ops.iter()
+            .map(|o| o.query.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (source, concept, tool) in [
+        (ProvenanceSource::Manual, false, false),
+        (ProvenanceSource::Sync { bundle: "b".into() }, false, false),
+        (
+            ProvenanceSource::ExecutableDoc {
+                concept_id: ConceptId("playbooks/x".into()),
+            },
+            true,
+            false,
+        ),
+        (
+            ProvenanceSource::Tool {
+                name: "derive".into(),
+            },
+            false,
+            true,
+        ),
+    ] {
+        let label = format!("{source:?}");
+        let q = stamps(source);
+        assert!(q.contains("run-actor"), "{label}: {q}");
+        assert!(q.contains("run-kind"), "{label}: {q}");
+        assert_eq!(q.contains("run-concept"), concept, "{label}: {q}");
+        assert_eq!(q.contains("run-tool"), tool, "{label}: {q}");
     }
 }
