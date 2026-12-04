@@ -9,22 +9,23 @@ use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
 use gecko_runtime::{
     BeliefCard, BeliefCardView, BeliefListOutcome, BeliefPage, BeliefRow, BeliefState,
     BlastDependent, BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded,
-    BlindedDetection, BlindedOutcome, BundleKind, BundleStatus, ClaimOutcome, ClaimRef, ClaimReply,
-    ConceptValue, ContestOutcome, ContradictionView, CoverageGaps, CoverageGapsOutcome,
-    DatabasesOutcome, DerivationEdge, DerivationMethod, DeriveOutcome, DetectionVerdict,
-    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus,
-    DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure, ExecutionOutcome,
-    FailureKind, IntervalView, LogSourceToAdd, MissingLogSource, ModelFetchOutcome,
-    ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail, PlaybookListOutcome,
-    PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, ProvNode, ProvenanceOutcome,
-    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
-    RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView,
-    RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
-    SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView,
-    SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory,
-    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Visibility,
-    Watermark,
+    BlindedDetection, BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus,
+    Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail, ConceptLink,
+    ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView, CoverageGaps,
+    CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DerivationMethod, DeriveOutcome,
+    DetectionVerdict, DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer,
+    DownReport, DownStatus, DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure,
+    ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd, MissingLogSource,
+    ModelFetchOutcome, ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, ProvNode,
+    ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
+    RecallRanking, RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome,
+    RetractionView, RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
+    SchemaOutcome, SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent,
+    StatusOutcome, SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink,
+    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
+    TypeCategory, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus,
+    Verification, Visibility, Watermark,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -179,6 +180,213 @@ fn playbooks() -> Vec<PlaybookSummary> {
             ..playbook("playbooks/d", PlaybookTimeout::Default)
         },
     ]
+}
+
+fn bundle_info(name: &str) -> BundleInfo {
+    BundleInfo {
+        name: name.to_string(),
+        path: Some("/bundles/hello".into()),
+        title: Some("Hello".into()),
+        description: Some("Says hello".into()),
+        okf_version: Some("0.3".into()),
+        okf_license: Some("CC-BY-4.0".into()),
+        synced_at: Some(at("2026-12-01T10:00:00Z")),
+        live_concepts: 4,
+        retired_concepts: 1,
+    }
+}
+
+fn bundle_infos() -> Vec<BundleInfo> {
+    vec![
+        bundle_info("hello"),
+        BundleInfo {
+            name: "bare".into(),
+            path: None,
+            title: None,
+            description: None,
+            okf_version: None,
+            okf_license: None,
+            synced_at: None,
+            live_concepts: 0,
+            retired_concepts: 0,
+        },
+    ]
+}
+
+fn concept_row(id: &str) -> ConceptRow {
+    ConceptRow {
+        concept_id: id.to_string(),
+        entity_type: "concept".into(),
+        concept_type: Some("playbook".into()),
+        title: Some("Hello".into()),
+        description: Some("Says hello".into()),
+        bundles: strings(&["hello"]),
+        tags: strings(&["demo", "greeting"]),
+        trust_tier: Some("human-reviewed".into()),
+        okf_status: Some("experimental".into()),
+        stale_after: Some(at("2026-12-01T00:00:00Z")),
+        is_stale: true,
+        has_program: true,
+        retired_at: Some(at("2026-12-02T00:00:00Z")),
+    }
+}
+
+fn concept_rows() -> Vec<ConceptRow> {
+    vec![
+        concept_row("playbooks/a"),
+        ConceptRow {
+            entity_type: "attack-pattern".into(),
+            concept_type: None,
+            title: None,
+            description: None,
+            bundles: Vec::new(),
+            tags: Vec::new(),
+            trust_tier: None,
+            okf_status: None,
+            stale_after: None,
+            is_stale: false,
+            has_program: false,
+            retired_at: None,
+            ..concept_row("attack-pattern--1")
+        },
+    ]
+}
+
+fn citations() -> Vec<Citation> {
+    vec![
+        Citation {
+            target: CitationTarget::Concept("concepts/b".into()),
+            source_id: Some("src-1".into()),
+            source_title: Some("A source".into()),
+            source_author: Some("alice".into()),
+            usage_count: Some(3),
+            source_last_modified: Some(at("2026-11-01T00:00:00Z")),
+            usage_window_from: Some(at("2026-10-01T00:00:00Z")),
+            usage_window_to: Some(at("2026-11-01T00:00:00Z")),
+            link_text: Some("see B".into()),
+        },
+        Citation {
+            target: CitationTarget::External("https://example.invalid/doc".into()),
+            source_id: None,
+            source_title: None,
+            source_author: None,
+            usage_count: None,
+            source_last_modified: None,
+            usage_window_from: None,
+            usage_window_to: None,
+            link_text: None,
+        },
+    ]
+}
+
+fn concept_links() -> Vec<ConceptLink> {
+    vec![
+        ConceptLink {
+            concept_id: "concepts/b".into(),
+            link_text: Some("see B".into()),
+        },
+        ConceptLink {
+            concept_id: "concepts/c".into(),
+            link_text: None,
+        },
+    ]
+}
+
+fn linked_beliefs() -> Vec<LinkedBelief> {
+    belief_rows()
+        .into_iter()
+        .map(|belief| LinkedBelief {
+            belief,
+            relations: strings(&["detection-claim", "source-link"]),
+        })
+        .collect()
+}
+
+/// A concept detail with every field filled, its metadata a parsed object.
+fn concept_detail() -> ConceptDetail {
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("owner".into(), json!("alice"));
+    metadata.insert("review".into(), json!({"every": 30}));
+    ConceptDetail {
+        database: "gecko_example".into(),
+        actor: "alice".into(),
+        row: concept_row("playbooks/a"),
+        body: Some("# Hello".into()),
+        code_blocks: strings(&["console.log('hi')", "return 1"]),
+        program: Some("console.log('hi')".into()),
+        engine: Some("js".into()),
+        scopes: strings(&["mem:derive", "mem:recall"]),
+        resource_uri: Some("okf://hello/playbooks/a".into()),
+        timestamp: Some(at("2026-11-30T00:00:00Z")),
+        synced_at: Some(at("2026-12-01T10:00:00Z")),
+        file_hash: Some("ab".repeat(32)),
+        generated_by: Some("alice".into()),
+        timeout: PlaybookTimeout::Valid(30_000),
+        metadata: Some(metadata),
+        metadata_raw: None,
+        verifications: vec![Verification {
+            verified_by: "bob".into(),
+            verified_at: at("2026-12-01T12:00:00Z"),
+        }],
+        superseded_by: strings(&["playbooks/b"]),
+        supersedes: strings(&["playbooks/old"]),
+        citations: citations(),
+        cited_by: strings(&["concepts/d"]),
+        links_out: concept_links(),
+        links_in: concept_links(),
+        parents: strings(&["playbooks"]),
+        children: strings(&["playbooks/a/child"]),
+        linked_beliefs: linked_beliefs(),
+        linked_beliefs_truncated: true,
+        linked_beliefs_note: None,
+    }
+}
+
+fn concept_details() -> Vec<ConceptDetail> {
+    let raw = ConceptDetail {
+        timeout: PlaybookTimeout::Invalid("not a number".into()),
+        metadata: None,
+        metadata_raw: Some("[1, 2]".into()),
+        linked_beliefs: Vec::new(),
+        linked_beliefs_truncated: false,
+        linked_beliefs_note: Some(
+            "the memory schema predates belief-validity intervals; run schema-init or a \
+             sync to migrate it"
+                .into(),
+        ),
+        ..concept_detail()
+    };
+    let bare = ConceptDetail {
+        database: "gecko_example".into(),
+        actor: "bob".into(),
+        row: concept_rows().remove(1),
+        body: None,
+        code_blocks: Vec::new(),
+        program: None,
+        engine: None,
+        scopes: Vec::new(),
+        resource_uri: None,
+        timestamp: None,
+        synced_at: None,
+        file_hash: None,
+        generated_by: None,
+        timeout: PlaybookTimeout::Default,
+        metadata: None,
+        metadata_raw: None,
+        verifications: Vec::new(),
+        superseded_by: Vec::new(),
+        supersedes: Vec::new(),
+        citations: Vec::new(),
+        cited_by: Vec::new(),
+        links_out: Vec::new(),
+        links_in: Vec::new(),
+        parents: Vec::new(),
+        children: Vec::new(),
+        linked_beliefs: Vec::new(),
+        linked_beliefs_truncated: false,
+        linked_beliefs_note: None,
+    };
+    vec![concept_detail(), raw, bare]
 }
 
 fn belief_rows() -> Vec<BeliefRow> {
@@ -677,6 +885,59 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 body: Some("# Hello".into()),
             }),
         );
+    }
+
+    // Knowledge.
+    for b in bundle_infos() {
+        add("BundleInfo", v(b));
+    }
+    add(
+        "BundleListOutcome",
+        v(BundleListOutcome {
+            database: db(),
+            bundles: bundle_infos(),
+        }),
+    );
+    add(
+        "SchemaOutcome",
+        v(SchemaOutcome {
+            database: db(),
+            schema: "define\n  entity concept @doc(\"An OKF concept.\");".into(),
+        }),
+    );
+    for r in concept_rows() {
+        add("ConceptRow", v(r));
+    }
+    for (has_more, next_cursor) in [(true, Some("playbooks/a".to_string())), (false, None)] {
+        add(
+            "ConceptListOutcome",
+            v(ConceptListOutcome {
+                database: db(),
+                concepts: concept_rows(),
+                has_more,
+                next_cursor,
+            }),
+        );
+    }
+    for c in citations() {
+        add("CitationTarget", v(c.target.clone()));
+        add("Citation", v(c));
+    }
+    for l in concept_links() {
+        add("ConceptLink", v(l));
+    }
+    add(
+        "Verification",
+        v(Verification {
+            verified_by: "bob".into(),
+            verified_at: at("2026-12-01T12:00:00Z"),
+        }),
+    );
+    for b in linked_beliefs() {
+        add("LinkedBelief", v(b));
+    }
+    for d in concept_details() {
+        add("ConceptDetail", v(d));
     }
 
     // Query.
@@ -1635,6 +1896,11 @@ fn required_fields_match_the_wire() {
         "RunOutcome",
         "BeliefRow",
         "PlaybookSummary",
+        "BundleInfo",
+        "ConceptRow",
+        "ConceptDetail",
+        "Citation",
+        "LinkedBelief",
     ] {
         let values: Vec<&Value> = fixtures
             .iter()

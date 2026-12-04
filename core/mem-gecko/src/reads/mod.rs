@@ -18,6 +18,7 @@ use crate::writer::{dt_field, required_str};
 mod blast;
 mod card;
 mod edges;
+mod linked;
 mod list;
 mod provenance;
 mod watermark;
@@ -27,6 +28,7 @@ pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
 };
 pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
+pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
 pub use list::{BeliefPage, BeliefQuery, BeliefRow, DEFAULT_PAGE, belief_list};
 pub use provenance::{
     DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceBounds, ProvenanceView,

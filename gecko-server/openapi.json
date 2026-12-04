@@ -638,6 +638,55 @@
         ],
         "type": "object"
       },
+      "BundleInfo": {
+        "description": "One bundle: its stored metadata and how many concepts it contains.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "live_concepts": {
+            "description": "The concepts it contains with no `retired-at`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "okf_license": {
+            "description": "The license its root index declares, as written.",
+            "type": "string"
+          },
+          "okf_version": {
+            "description": "The OKF version its root index declares, as written.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The path the bundle was synced from: machine-local provenance.",
+            "type": "string"
+          },
+          "retired_concepts": {
+            "description": "The concepts it contains with a `retired-at`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "synced_at": {
+            "description": "When it was last synced.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "live_concepts",
+          "retired_concepts"
+        ],
+        "type": "object"
+      },
       "BundleKind": {
         "description": "What kind of source a bundle is parsed from.",
         "oneOf": [
@@ -657,6 +706,25 @@
             "type": "string"
           }
         ]
+      },
+      "BundleListOutcome": {
+        "description": "Every bundle of a database, in `name` order.",
+        "properties": {
+          "bundles": {
+            "items": {
+              "$ref": "#/components/schemas/BundleInfo"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "bundles"
+        ],
+        "type": "object"
       },
       "BundleStatus": {
         "description": "One synced bundle.",
@@ -700,6 +768,76 @@
           "detail"
         ],
         "type": "object"
+      },
+      "Citation": {
+        "description": "One citation a concept makes, with the OKF source signals it stores.",
+        "properties": {
+          "link_text": {
+            "description": "The text of the body link the citation came from.",
+            "type": "string"
+          },
+          "source_author": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "source_last_modified": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "source_title": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/CitationTarget"
+          },
+          "usage_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "usage_window_from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage_window_to": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "CitationTarget": {
+        "description": "What a citation cites: another concept, by id, or an external resource, as\nwritten.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "concept": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "concept"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "external": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "external"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ClaimBody": {
         "additionalProperties": false,
@@ -800,6 +938,352 @@
           "concept_id",
           "technique",
           "technique_concept_id"
+        ],
+        "type": "object"
+      },
+      "ConceptDetail": {
+        "description": "One concept in full, every list sorted.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "body": {
+            "description": "Its whole markdown body.",
+            "type": "string"
+          },
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "children": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "citations": {
+            "description": "The citations it makes: concept targets first, then external, each by target,\nthen by `source_id`, then by `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "type": "array"
+          },
+          "cited_by": {
+            "description": "The concepts citing it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code_blocks": {
+            "description": "Its code blocks, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "concept_type": {
+            "description": "Its OKF `type`, as written.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "Its exact schema type (`concept`, or a subtype such as `attack-pattern`).",
+            "type": "string"
+          },
+          "file_hash": {
+            "type": "string"
+          },
+          "generated_by": {
+            "description": "The actor that produced its current content.",
+            "type": "string"
+          },
+          "has_program": {
+            "description": "Whether it has a `code-block` that is not all whitespace.",
+            "type": "boolean"
+          },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
+          "linked_beliefs": {
+            "description": "The beliefs visible to the actor linked to it by a belief-tier relation, newest\nfirst by id, at most [`MAX_LINKED_BELIEFS`].",
+            "items": {
+              "$ref": "#/components/schemas/LinkedBelief"
+            },
+            "type": "array"
+          },
+          "linked_beliefs_note": {
+            "description": "Why the linked beliefs could not be read, when they could not.",
+            "type": "string"
+          },
+          "linked_beliefs_truncated": {
+            "description": "Whether more linked beliefs are visible than are listed.",
+            "type": "boolean"
+          },
+          "links_in": {
+            "description": "The links to it from other concepts, by `concept_id` then `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/ConceptLink"
+            },
+            "type": "array"
+          },
+          "links_out": {
+            "description": "Its links to other concepts, by `concept_id` then `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/ConceptLink"
+            },
+            "type": "array"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "description": "Its `metadata-json`, when that parses as a JSON object.",
+            "type": "object"
+          },
+          "metadata_raw": {
+            "description": "Its `metadata-json` as stored, when that does not parse as a JSON object.",
+            "type": "string"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "parents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "program": {
+            "description": "The program `gecko run` executes, when it has one.",
+            "type": "string"
+          },
+          "resource_uri": {
+            "type": "string"
+          },
+          "retired_at": {
+            "description": "When a sync retired it.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded_by": {
+            "description": "The concepts that replace it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "supersedes": {
+            "description": "The concepts it replaces.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "description": "Its tags, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_error": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trust_tier": {
+            "description": "Its trust tier as stored; absent means unverified.",
+            "type": "string"
+          },
+          "verifications": {
+            "description": "Its verification events, by `verified_at` then `verified_by`.",
+            "items": {
+              "$ref": "#/components/schemas/Verification"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "concept_id",
+          "entity_type",
+          "bundles",
+          "tags",
+          "is_stale",
+          "has_program",
+          "code_blocks",
+          "scopes",
+          "verifications",
+          "superseded_by",
+          "supersedes",
+          "citations",
+          "cited_by",
+          "links_out",
+          "links_in",
+          "parents",
+          "children",
+          "linked_beliefs",
+          "linked_beliefs_truncated"
+        ],
+        "type": "object"
+      },
+      "ConceptLink": {
+        "description": "One end of a `concept-link`: the concept at the other end, and the link's text.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "link_text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id"
+        ],
+        "type": "object"
+      },
+      "ConceptListOutcome": {
+        "description": "One page of the concept list, in `concept_id` order.",
+        "properties": {
+          "concepts": {
+            "items": {
+              "$ref": "#/components/schemas/ConceptRow"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor for the next page, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "database",
+          "concepts",
+          "has_more",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ConceptRow": {
+        "description": "One concept of the list: its identity and OKF fields, without its body or code.",
+        "properties": {
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "concept_type": {
+            "description": "Its OKF `type`, as written.",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "Its exact schema type (`concept`, or a subtype such as `attack-pattern`).",
+            "type": "string"
+          },
+          "has_program": {
+            "description": "Whether it has a `code-block` that is not all whitespace.",
+            "type": "boolean"
+          },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "retired_at": {
+            "description": "When a sync retired it.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "description": "Its tags, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trust_tier": {
+            "description": "Its trust tier as stored; absent means unverified.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "entity_type",
+          "bundles",
+          "tags",
+          "is_stale",
+          "has_program"
         ],
         "type": "object"
       },
@@ -1935,6 +2419,103 @@
           "kind",
           "status",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "LinkedBelief": {
+        "description": "One belief linked to a concept, and the relations linking it.",
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relations": {
+            "description": "The labels of the relations linking it to the concept, sorted and distinct.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from",
+          "relations"
         ],
         "type": "object"
       },
@@ -3391,6 +3972,22 @@
         ],
         "type": "object"
       },
+      "SchemaOutcome": {
+        "description": "A database's schema as TypeDB reports it: the live TypeQL `define`, with its\n`@doc` annotations and functions.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "schema"
+        ],
+        "type": "object"
+      },
       "SensorsSyncBody": {
         "additionalProperties": false,
         "description": "A request to sync the sensor file at `path`.",
@@ -3971,6 +4568,15 @@
         ],
         "type": "object"
       },
+      "TrustTierFilter": {
+        "description": "A `trust_tier` filter value: one of the three OKF trust tiers.",
+        "enum": [
+          "unverified",
+          "machine-confirmed",
+          "human-reviewed"
+        ],
+        "type": "string"
+      },
       "TypeCategory": {
         "description": "The category of a type concept.",
         "enum": [
@@ -4132,6 +4738,23 @@
             "type": "string"
           }
         ]
+      },
+      "Verification": {
+        "description": "One OKF verified event: who confirmed the concept, and when.",
+        "properties": {
+          "verified_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "verified_by": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "verified_by",
+          "verified_at"
+        ],
+        "type": "object"
       },
       "Watermark": {
         "description": "A change token over the knowledge in a database.",
@@ -4464,6 +5087,449 @@
         "summary": "Create the database if absent and apply the core and extension schemas",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/bundles": {
+      "get": {
+        "operationId": "listBundles",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Every bundle synced into the database, by name, with its concept counts",
+        "tags": [
+          "knowledge"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/concept": {
+      "get": {
+        "operationId": "getConcept",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The record's identifier.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConceptDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One concept in full, retired or not, with the linked beliefs the actor can see",
+        "tags": [
+          "knowledge"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/concepts": {
+      "get": {
+        "operationId": "listConcepts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the concepts this bundle contains; must not be blank.",
+            "in": "query",
+            "name": "bundle",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page; must not be blank.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Whether the concept has a code block that is not all whitespace.",
+            "in": "query",
+            "name": "has_program",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The page size, at most 200; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the concepts with this OKF status, exactly; `stable` also matches a\nconcept with none, since absence means stable. Must not be blank.",
+            "in": "query",
+            "name": "okf_status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`true`: retired concepts only; `false`: live concepts only; both when absent.",
+            "in": "query",
+            "name": "retired",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "`true`: only the concepts whose `stale_after` is at or before now; `false`:\nonly those with no `stale_after` or one after now.",
+            "in": "query",
+            "name": "stale",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Only the concepts with this tag, exactly; must not be blank.",
+            "in": "query",
+            "name": "tag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the concepts with this trust tier; `unverified` also matches a concept\nwith none, since absence means unverified.",
+            "in": "query",
+            "name": "trust_tier",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TrustTierFilter"
+            }
+          },
+          {
+            "description": "Only the concepts with this OKF `type`, exactly; must not be blank.",
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConceptListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of concepts, in concept id order, without body or code",
+        "tags": [
+          "knowledge"
         ]
       }
     },
@@ -7577,6 +8643,117 @@
         "summary": "Run a read-only TypeQL query; served only when `allow_query` is on",
         "tags": [
           "query"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/schema": {
+      "get": {
+        "operationId": "getSchema",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The database's live TypeQL schema, `@doc` annotations and functions included",
+        "tags": [
+          "knowledge"
         ]
       }
     },

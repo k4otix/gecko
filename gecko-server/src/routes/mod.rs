@@ -14,6 +14,7 @@ use crate::openapi::ApiRouter;
 #[cfg(feature = "cyber")]
 pub mod cyber;
 pub mod jobs;
+pub mod knowledge;
 pub mod lifecycle;
 pub mod memory_read;
 pub mod memory_write;
@@ -23,10 +24,30 @@ pub mod run;
 pub mod sync;
 pub mod system;
 
+/// Errors every read of one database can answer with.
+pub(crate) const READ_ERRORS: [&str; 5] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a read addressing one id can answer with.
+pub(crate) const ID_READ_ERRORS: [&str; 6] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "NOT_FOUND",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
 /// Every route the server serves.
 pub fn api() -> ApiRouter {
     let r = system::routes(ApiRouter::new());
     let r = playbooks::routes(r);
+    let r = knowledge::routes(r);
     let r = query::routes(r);
     let r = memory_read::routes(r);
     let r = memory_write::routes(r);

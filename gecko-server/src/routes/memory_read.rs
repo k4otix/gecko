@@ -19,29 +19,10 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldKind, Holder};
 use crate::openapi::{ApiRouter, Op};
-use crate::routes::{IdQuery, required_id, run_held};
+use crate::routes::{ID_READ_ERRORS, IdQuery, READ_ERRORS, required_id, run_held};
 use crate::state::AppState;
 
 const TAG: &str = "memory";
-
-/// Errors every belief read can answer with.
-const READ_ERRORS: [&str; 5] = [
-    "INVALID_INPUT",
-    "DATABASE_NOT_FOUND",
-    "STORAGE_ERROR",
-    "TYPEDB_AUTH_FAILED",
-    "TYPEDB_CONNECTION_CONFIG",
-];
-
-/// Errors a belief read addressing one id can answer with.
-const ID_READ_ERRORS: [&str; 6] = [
-    "INVALID_INPUT",
-    "DATABASE_NOT_FOUND",
-    "NOT_FOUND",
-    "STORAGE_ERROR",
-    "TYPEDB_AUTH_FAILED",
-    "TYPEDB_CONNECTION_CONFIG",
-];
 
 /// What a belief list page asks for. Every filter is optional and they combine
 /// with AND.

@@ -22,6 +22,7 @@ use crate::observer::{Observer, RuntimeEvent};
 pub mod beliefs;
 #[cfg(feature = "cyber")]
 pub mod cyber;
+pub(crate) mod knowledge;
 pub mod lifecycle;
 pub mod memory;
 pub mod playbooks;

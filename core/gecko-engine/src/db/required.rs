@@ -57,9 +57,7 @@ pub fn defines_attribute(schema: &str, label: &str) -> bool {
 fn defines_kind(schema: &str, kind: &str, label: &str) -> bool {
     split_top_level(schema, ';').iter().any(|statement| {
         let statement = statement.trim();
-        let statement = statement
-            .strip_prefix("define")
-            .map_or(statement, str::trim);
+        let statement = strip_define(statement);
         let Some(body) = statement.strip_prefix(kind) else {
             return false;
         };
@@ -69,6 +67,51 @@ fn defines_kind(schema: &str, kind: &str, label: &str) -> bool {
                 .and_then(|head| split_words(head).into_iter().next())
                 .is_some_and(|l| l == label)
     })
+}
+
+/// Whether `schema` defines an entity type labelled `label`.
+pub fn defines_entity(schema: &str, label: &str) -> bool {
+    defines_kind(schema, "entity", label)
+}
+
+/// Whether `schema` declares `type_label` playing `scoped_role` (`relation:role`), either
+/// inside its own `entity|relation <type> ...` statement or in a standalone
+/// `<type> plays <role>, ...` statement. Annotations after the role do not matter.
+pub fn type_plays(schema: &str, type_label: &str, scoped_role: &str) -> bool {
+    split_top_level(schema, ';').iter().any(|statement| {
+        let statement = statement.trim();
+        let statement = strip_define(statement);
+        let clauses = split_top_level(statement, ',');
+        let Some(head) = clauses.first().map(|h| split_words(h)) else {
+            return false;
+        };
+        let (owner, head_tail) = match head.first().map(String::as_str) {
+            Some("entity" | "relation") => (head.get(1), head.get(2..)),
+            _ => (head.first(), head.get(1..)),
+        };
+        if owner.is_none_or(|o| o != type_label) {
+            return false;
+        }
+        let plays_role = |words: &[String]| {
+            words
+                .windows(2)
+                .any(|w| w[0] == "plays" && w[1] == scoped_role)
+        };
+        head_tail.is_some_and(plays_role)
+            || clauses
+                .iter()
+                .skip(1)
+                .any(|clause| plays_role(&split_words(clause)))
+    })
+}
+
+/// `statement` without a leading `define` keyword; a label that merely starts with
+/// `define` is left whole.
+fn strip_define(statement: &str) -> &str {
+    match statement.strip_prefix("define") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
+        _ => statement,
+    }
 }
 
 /// Whether `schema` defines a relation type labelled `label`.
@@ -171,14 +214,23 @@ fn annotation_requires(word: &str) -> Result<bool, DbError> {
         .map_err(|_| DbError::Schema(format!("unreadable cardinality '{word}'")))
 }
 
-/// Splits on `sep` outside quoted strings and parentheses.
+/// Splits on `sep` outside quoted strings and parentheses, dropping `#` comments (a `#`
+/// outside a string discards the rest of its line).
 fn split_top_level(text: &str, sep: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_string = false;
     let mut escaped = false;
+    let mut in_comment = false;
     let mut depth = 0usize;
     for c in text.chars() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+                current.push(c);
+            }
+            continue;
+        }
         if in_string {
             current.push(c);
             if escaped {
@@ -195,6 +247,7 @@ fn split_top_level(text: &str, sep: char) -> Vec<String> {
                 in_string = true;
                 current.push(c);
             }
+            '#' => in_comment = true,
             '(' => {
                 depth += 1;
                 current.push(c);
@@ -363,5 +416,64 @@ entity concept,
     fn owns_override_is_unsupported() {
         let m = schema_err("define\nentity c,\n owns a as b;\n");
         assert!(m.contains("unsupported") && m.contains("'c'"), "{m}");
+    }
+
+    #[test]
+    fn a_trailing_comment_hides_no_statement() {
+        let s = "define\nattribute a value string; # c ; attribute x value string;\nattribute b value string;";
+        assert!(defines_attribute(s, "a") && defines_attribute(s, "b"));
+        assert!(!defines_attribute(s, "x"));
+        assert!(defines_attribute(
+            "attribute q @doc(\"has # inside\"), value string;",
+            "q"
+        ));
+    }
+
+    #[test]
+    fn type_plays_reads_both_schema_forms() {
+        let s = "define\n entity concept, owns title,\n  plays citation:cited-resource @card(0..);\n\
+                 concept plays source-link:origin,\n  plays resolves:record-a;";
+        assert!(type_plays(s, "concept", "citation:cited-resource"));
+        assert!(type_plays(s, "concept", "source-link:origin"));
+        assert!(type_plays(s, "concept", "resolves:record-a"));
+        assert!(!type_plays(s, "concept", "citation:citing-concept"));
+        assert!(!type_plays(
+            s,
+            "external-resource",
+            "citation:cited-resource"
+        ));
+    }
+
+    #[test]
+    fn a_define_prefixed_label_is_not_a_define_keyword() {
+        assert!(type_plays(
+            "defined-rule plays foo:bar;",
+            "defined-rule",
+            "foo:bar"
+        ));
+        assert!(defines_attribute(
+            "define attribute definer value string;",
+            "definer"
+        ));
+        assert!(defines_attribute("define\nattribute a value string;", "a"));
+    }
+
+    #[test]
+    fn type_plays_finds_plays_after_other_words_in_a_clause() {
+        let s = "define entity foo sub bar plays r:x;";
+        assert!(type_plays(s, "foo", "r:x"));
+        assert!(!type_plays(s, "foo", "r:y"));
+        assert!(type_plays(
+            "define entity foo, owns a, sub bar plays r:z @card(0..);",
+            "foo",
+            "r:z"
+        ));
+    }
+
+    #[test]
+    fn defines_entity_matches_only_entities() {
+        let s = "define entity belief sub memory-item; relation belief-validity, relates subject;";
+        assert!(defines_entity(s, "belief"));
+        assert!(!defines_entity(s, "belief-validity"));
     }
 }
