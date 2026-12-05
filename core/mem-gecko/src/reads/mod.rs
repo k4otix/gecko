@@ -17,6 +17,7 @@ use crate::writer::{dt_field, required_str};
 
 mod blast;
 mod card;
+mod diff;
 mod edges;
 mod linked;
 mod list;
@@ -28,6 +29,10 @@ mod watermark;
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
+};
+pub use diff::{
+    AddedBelief, AddedCause, BeliefDiff, DIFF_CAP, DiffQuery, RemovedBelief, RemovedCause,
+    belief_diff,
 };
 pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
