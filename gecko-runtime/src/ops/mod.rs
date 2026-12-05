@@ -19,6 +19,7 @@ use crate::config::check_extension_schemas;
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 
+pub mod audit;
 pub mod beliefs;
 pub(crate) mod cursor;
 #[cfg(feature = "cyber")]

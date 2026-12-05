@@ -18,7 +18,6 @@ const MIN_TOKEN: usize = 2 * (NONCE_LEN + 1 + TAG_LEN);
 
 /// The list a cursor pages through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum CursorDomain {
     Runs,
     Timeline,
@@ -181,8 +180,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 pub(crate) fn invalid_cursor() -> RuntimeError {
     RuntimeError::InvalidInput {
         field: "cursor".to_string(),
-        message: "cursor is not one this server issued for this database, actor and \
-                  filters, or the server restarted since; start again from the first page"
+        message: "cursor is not one this server issued for this route, database, actor \
+                  and filters, or the server restarted since; start again from the first \
+                  page"
             .to_string(),
     }
 }
@@ -378,11 +378,40 @@ mod tests {
         let long = vec![b'p'; 900];
         let token = seal.seal(&timeline, &long).unwrap();
         assert_eq!(seal.open(&timeline, &token).unwrap(), long);
-        // A token longer than the Runs bound is refused for a Runs scope.
+    }
+
+    #[test]
+    fn a_token_over_the_domain_bound_is_refused_by_length() {
+        let seal = CursorSeal::new().unwrap();
+        // A 300-byte Timeline token is too long for a Runs scope.
+        let timeline = CursorScope {
+            domain: CursorDomain::Timeline,
+            ..on("db", "alice")
+        };
         let token = seal.seal(&timeline, &[b'p'; 300]).unwrap();
+        assert!(
+            token.len() > CursorDomain::Runs.max_token(),
+            "{}",
+            token.len()
+        );
         assert_eq!(
             field(seal.open(&on("db", "alice"), &token).unwrap_err()),
             "cursor"
+        );
+        // A same-domain token one byte over the bound is refused.
+        let over = "0".repeat(CursorDomain::Runs.max_token() + 2);
+        assert_eq!(
+            field(seal.open(&on("db", "alice"), &over).unwrap_err()),
+            "cursor"
+        );
+        // And the longest sealable Runs position still opens.
+        let longest = seal
+            .seal(&on("db", "alice"), &vec![b'p'; MAX_RUN_ID_LEN])
+            .unwrap();
+        assert_eq!(longest.len(), CursorDomain::Runs.max_token());
+        assert_eq!(
+            seal.open(&on("db", "alice"), &longest).unwrap(),
+            vec![b'p'; MAX_RUN_ID_LEN]
         );
     }
 
