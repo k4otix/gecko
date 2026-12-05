@@ -181,6 +181,17 @@ async fn a_retraction_after_to_leaves_expired() {
 }
 
 #[tokio::test]
+async fn a_supersession_after_to_leaves_expired() {
+    let fx = Fixture::new().await;
+    let b = assert_draft(&fx, "alice", T0, team("ends", None, Some(T2))).await;
+    supersede_at(&fx, T4, T4, &b, SupersedeMode::Correction).await;
+
+    let d = diff_as(&fx, "alice", &window(T1, T3)).await;
+    assert_eq!(removed(&d), vec![(b.0.clone(), RemovedCause::Expired)]);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_supersede_before_from_taking_effect_inside_is_superseded() {
     let fx = Fixture::new().await;
     let b = assert_draft(&fx, "alice", T0, team("fact", None, None)).await;

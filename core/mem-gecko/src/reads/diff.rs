@@ -15,7 +15,8 @@ use crate::writer::required_str;
 /// The most entries each list of a [`BeliefDiff`] holds.
 pub const DIFF_CAP: usize = 100;
 
-/// The two recorded times to compare; the caller guarantees `from < to`.
+/// The two recorded times to compare; the caller guarantees `from <= to` (equal
+/// times give an empty diff).
 #[derive(Debug, Clone)]
 pub struct DiffQuery {
     pub from: DateTime,
