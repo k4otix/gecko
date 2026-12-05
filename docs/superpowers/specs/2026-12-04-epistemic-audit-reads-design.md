@@ -125,8 +125,8 @@ legacy `contested` state all make `belief-state` wrong about whether a claim hol
   `DbLocks` hold, and share `READ_ERRORS`.
 - Every op probes `ConceptAttrs::read` first: no belief tier → empty result, `note: None`;
   belief tier without `belief-validity` → empty result, `note: Some(PRE_BITEMPORAL_NOTE)`.
-- All input is validated before the probe or any transaction: `limit` in 1..=100 (default 50
-  for both lists), `cursor` non-blank, `from <= to`, `status` a known value. A failure is
+- All input is validated before the probe or any transaction: `limit` in 1..=100 (default 25
+  for both lists, as `belief_list` and `run_list`), `cursor` non-blank, `from <= to` (refused naming `to`), `status` a known value. A failure is
   `RuntimeError::InvalidInput` naming the query field.
 - Outcomes carry `database`, `actor` (the reader) and `note`, as N28a's do.
 - **Cursors** are sealed with N28a's `CursorSeal`, generalized: `CursorScope` gains a domain
@@ -184,8 +184,11 @@ enum SupersedeEffect { WorldChange { effective_at: Option<DateTime> }, Correctio
 ### 5.3 `GET /memory/diff?from=&to=&as_of=`
 
 `from` and `to` (RFC 3339, recorded time) are required; `from > to` is `400 INVALID_INPUT`;
-`from == to` is an empty diff. Times after now are accepted: nothing is recorded after now,
-so such a side reads as now (my call). Response `DiffOutcome { database, actor, note, diff: BeliefDiff
+`from == to` is an empty diff. Times after now are accepted (my call). On the recorded axis nothing exists after now, so a
+later `to` sees current knowledge; without `as_of` its world time is `to` too, so the diff
+projects current knowledge forward: a belief whose `valid-to` falls in `(now, to]` is
+`expired`, one whose `valid-from` does is `became-effective`. With `as_of` there is no
+projection. Response `DiffOutcome { database, actor, note, diff: BeliefDiff
 { added: Vec<AddedBelief>, removed: Vec<RemovedBelief>, added_total, removed_total, truncated }
 }`, where `AddedBelief { row: BeliefRow, cause: AddedCause }` and `RemovedBelief { row:
 BeliefRow, cause: RemovedCause }`.
@@ -197,8 +200,10 @@ BeliefRow, cause: RemovedCause }`.
 - **Caps.** Each list holds at most 100 entries, `id desc`; `added_total` / `removed_total`
   are the exact visible set sizes; `truncated` is set when either list was cut. Only the kept
   ids are hydrated, with one `reads::list::rows` call each.
-- **Removed causes** (`superseded`, `retracted`, `expired`). A belief has at most one ending
-  edge. If it has one with `created_at <= to`, that edge is the cause; otherwise `expired`.
+- **Removed causes** (`superseded`, `retracted`, `expired`). Every write path gives a belief at
+  most one ending edge, but a pre-BT database can hold both a supersession and a retraction on
+  one belief; the cause is the earliest ending edge with `created_at <= to` (the BT
+  migrations' tie-break), otherwise `expired`.
   The edge wins over expiry when both fall inside the window. `expired` occurs only without
   `as_of`. A supersession recorded before `from` whose world change takes effect inside the
   window is `superseded`. The cause never names the successor.
@@ -219,8 +224,9 @@ Option<DateTime>, status: AnomalyStatus, claims: Vec<BeliefRow>, run_id: Option<
 
 - **Visibility.** An anomaly is shown iff at least two of its `belief` claims are visible to
   the reader (N28a's contradictions rule); the hub's own ownership is not read. `claims` are
-  the visible ones only, sorted; no count reflects hidden claims. Non-belief claims (the
-  schema allows them; `contest` writes none) are not shown.
+  the visible ones only, sorted by id ascending (as `ContradictionView` and
+  `RunContradiction`); no count reflects hidden claims. Only `belief` plays
+  `contradiction:claim`.
 - **Status.** `active` iff at least two visible claims hold: at `now` (`holds-at`), or, with
   `known_at`, as recorded then (`held-as-of(claim, known_at, known_at)`). Otherwise
   `resolved`. `?status=` filters on it.
@@ -233,15 +239,20 @@ Option<DateTime>, status: AnomalyStatus, claims: Vec<BeliefRow>, run_id: Option<
   already allows a cursor past hidden anomalies.
 - **Several contradictions on one hub.** The schema allows it (`contest` writes one): the
   claims are their union and `created_at` the earliest dated one, as
-  `reads/runs/page.rs::contradictions` does (my call). With `known_at`, a hub counts when any
-  of its contradictions is dated at or before it.
+  `reads/runs/page.rs::contradictions` does (my call). With `known_at`, only the hub's
+  contradictions dated at or before it count, for whether it is shown, its claims, its status
+  and its `created_at`; a later contradiction on the same hub contributes nothing.
 - **Hydration.** Claims via one `rows` call with `Contested::Skip` and `contested = true`
-  (every shown claim has a visible peer). `run_id` from the anomaly's `source-link`.
+  (every shown claim has a visible peer). `run_id` from the anomaly's `source-link`. As on the
+  diff, a claim's `BeliefRow` is present state: with `known_at` in the past, an anomaly that was
+  `active` then can show claims with `holds_now: false` or `state: "retracted"`.
 
 ### 5.5 Server
 
 Three `ApiRouter::get` routes under tag `memory`: `memoryTimeline`, `memoryDiff`,
-`listAnomalies`, each with a typed `ApiQuery` (`deny_unknown_fields`). `GET
+`listAnomalies`, each with a typed `ApiQuery`. Like `BeliefListQuery` and `RunListQuery`, these query structs
+do not deny unknown fields: `ReadDb` reads `view_as` from the same raw query string, and a
+`view_as` field on the struct would describe the parameter twice in `openapi.json`. `GET
 /memory/anomalies` sits beside the existing `POST`.
 
 ## 6. Testing
@@ -261,16 +272,15 @@ Three `ApiRouter::get` routes under tag `memory`: `memoryTimeline`, `memoryDiff`
 - **runtime** (`gecko-runtime/tests/`): input validation before I/O; no-belief-tier and
   pre-BT notes; cursor domain separation (a timeline cursor refused on anomalies) and filter
   binding; `server_and_read_ops_never_assemble_extensions` extended.
-- **server** (`gecko-server/tests/`): routes with `view_as`, `400` on `from > to` and on
-  unknown query fields, openapi drift and contract fixtures.
+- **server** (`gecko-server/tests/`): routes with `view_as`, `400` on `from > to` naming `to`, openapi drift and contract fixtures.
 
 ## 7. Ledger and limitations
 
 - On landing, N28b moves to Landed naming this doc and its pinning tests.
 - `KNOWN-LIMITATIONS.md`: the timeline axis is recorded time (and why the UI specs' world-time
   wording no longer applies); hidden-successor corollary; legacy supersedes may show
-  `effective_at: null`, and a legacy superseded-before-it-started one shows as a correction; a supersede's `run_id` is the superseding belief's run; diff rows are
-  present state; anomaly status semantics and that only `known_at` is accepted.
+  `effective_at: null`, and a legacy superseded-before-it-started one shows as a correction; a supersede's `run_id` is the superseding belief's run; diff and anomaly claim rows are
+  present state; a diff `to` after now projects world time forward; anomaly status semantics and that only `known_at` is accepted.
 
 ## 8. Left to the builder
 
