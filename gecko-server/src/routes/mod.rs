@@ -16,6 +16,7 @@ pub mod cyber;
 pub mod jobs;
 pub mod knowledge;
 pub mod lifecycle;
+pub mod memory_audit;
 pub mod memory_read;
 pub mod memory_write;
 pub mod playbooks;
@@ -51,6 +52,7 @@ pub fn api() -> ApiRouter {
     let r = knowledge::routes(r);
     let r = query::routes(r);
     let r = memory_read::routes(r);
+    let r = memory_audit::routes(r);
     let r = memory_write::routes(r);
     let r = jobs::routes(r);
     let r = lifecycle::routes(r);

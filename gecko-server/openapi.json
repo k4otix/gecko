@@ -1,6 +1,114 @@
 {
   "components": {
     "schemas": {
+      "AddedBelief": {
+        "description": "A belief held at `to` but not at `from`.",
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/AddedCause"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from",
+          "cause"
+        ],
+        "type": "object"
+      },
+      "AddedCause": {
+        "description": "Why a belief was added.",
+        "oneOf": [
+          {
+            "const": "learned",
+            "description": "It was first recorded after `from`.",
+            "type": "string"
+          },
+          {
+            "const": "became-effective",
+            "description": "It was recorded by `from`; its world window opened inside the window.",
+            "type": "string"
+          }
+        ]
+      },
       "AnomalyBody": {
         "additionalProperties": false,
         "description": "Claims that cannot all hold.",
@@ -17,6 +125,109 @@
           "claims"
         ],
         "type": "object"
+      },
+      "AnomalyListOutcome": {
+        "description": "One page of the anomaly queue.",
+        "properties": {
+          "actor": {
+            "description": "The actor the queue is read as.",
+            "type": "string"
+          },
+          "anomalies": {
+            "items": {
+              "$ref": "#/components/schemas/AnomalyRow"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The last anomaly id of the page, when more follow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Set when the database's schema limits what the queue can show.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "anomalies",
+          "has_more",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "AnomalyRow": {
+        "description": "One anomaly in the queue. Its claim rows are present state: with `known_at` in\nthe past, an anomaly `active` then can show claims that no longer hold.",
+        "properties": {
+          "claims": {
+            "description": "The visible claims, sorted by id.",
+            "items": {
+              "$ref": "#/components/schemas/BeliefRow"
+            },
+            "type": "array"
+          },
+          "condition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim; `None` when none is dated.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The least run the anomaly is sourced from, when it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AnomalyStatus"
+          }
+        },
+        "required": [
+          "id",
+          "condition",
+          "created_at",
+          "status",
+          "claims",
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "AnomalyStatus": {
+        "description": "Whether an anomaly's conflict still stands.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "At least two visible claims hold.",
+            "type": "string"
+          },
+          {
+            "const": "resolved",
+            "description": "Fewer than two visible claims hold.",
+            "type": "string"
+          }
+        ]
       },
       "ApiErrorBody": {
         "description": "The wire form of every error response: `{\"error\": {...}}`.",
@@ -1569,6 +1780,60 @@
           "benign-true"
         ],
         "type": "string"
+      },
+      "DiffOutcome": {
+        "description": "The beliefs added and removed between two recorded times.",
+        "properties": {
+          "actor": {
+            "description": "The actor the diff is read as.",
+            "type": "string"
+          },
+          "added": {
+            "items": {
+              "$ref": "#/components/schemas/AddedBelief"
+            },
+            "type": "array"
+          },
+          "added_total": {
+            "description": "How many beliefs were added, before the cut.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "database": {
+            "type": "string"
+          },
+          "note": {
+            "description": "Set when the database's schema limits what the diff can show.",
+            "type": "string"
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/RemovedBelief"
+            },
+            "type": "array"
+          },
+          "removed_total": {
+            "description": "How many beliefs were removed, before the cut.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "Whether either list was cut.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "added",
+          "removed",
+          "added_total",
+          "removed_total",
+          "truncated"
+        ],
+        "type": "object"
       },
       "DispositionBody": {
         "additionalProperties": false,
@@ -3248,6 +3513,119 @@
           "id"
         ],
         "type": "object"
+      },
+      "RemovedBelief": {
+        "description": "A belief held at `from` but not at `to`.",
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/RemovedCause"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "contested": {
+            "description": "Whether a contradiction over it has another claim visible to the actor.",
+            "type": "boolean"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "holds_now": {
+            "description": "Whether a currently believed interval holds at the scope's time.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "recorded_from": {
+            "description": "The earliest `recorded-from` across all its intervals; `None` only for a\nbelief stored without one, which the schema forbids.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "asserted",
+              "retracted",
+              "superseded",
+              "contested"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "description": "The belief's `title`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "state",
+          "holds_now",
+          "confidence",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "contested",
+          "recorded_from",
+          "cause"
+        ],
+        "type": "object"
+      },
+      "RemovedCause": {
+        "description": "Why a belief was removed.",
+        "oneOf": [
+          {
+            "const": "superseded",
+            "description": "A supersession recorded by `to` ended it.",
+            "type": "string"
+          },
+          {
+            "const": "retracted",
+            "description": "A retraction recorded by `to` ended it.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "Its world window closed; no ending edge was recorded by `to`.",
+            "type": "string"
+          }
+        ]
       },
       "RestsOnBody": {
         "additionalProperties": false,
@@ -4989,6 +5367,45 @@
         ],
         "type": "object"
       },
+      "SupersedeEffect": {
+        "description": "What a supersede did to the world, read from the superseded belief's intervals.",
+        "oneOf": [
+          {
+            "description": "The fact changed in the world; `effective_at` is when the world changed, or\n`None` when the intervals do not say.",
+            "properties": {
+              "effective_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "const": "world-change",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "effective_at"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The earlier record was wrong; nothing changed in the world.",
+            "properties": {
+              "mode": {
+                "const": "correction",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SupersedeMode": {
         "description": "How a supersede relates the new belief to the old one.",
         "oneOf": [
@@ -5307,6 +5724,133 @@
           "live",
           "undetected",
           "techniques"
+        ],
+        "type": "object"
+      },
+      "TimelineEvent": {
+        "description": "One event on the timeline.",
+        "oneOf": [
+          {
+            "description": "`superseding` replaced `superseded`.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "effect": {
+                "$ref": "#/components/schemas/SupersedeEffect"
+              },
+              "kind": {
+                "const": "supersede",
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "run_id": {
+                "description": "The least run the superseding belief is sourced from, when it has one.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "superseded": {
+                "type": "string"
+              },
+              "superseding": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "created_at",
+              "superseded",
+              "superseding",
+              "effect",
+              "reason",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`retractor` withdrew `belief` in run `run_id`.",
+            "properties": {
+              "belief": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "kind": {
+                "const": "retract",
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "retractor": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "created_at",
+              "belief",
+              "retractor",
+              "reason",
+              "run_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TimelineOutcome": {
+        "description": "One page of the timeline.",
+        "properties": {
+          "actor": {
+            "description": "The actor the timeline is read as.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TimelineEvent"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The encoded key of the page's last event, when more follow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Set when the database's schema limits what the timeline can show.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "events",
+          "has_more",
+          "next_cursor"
         ],
         "type": "object"
       },
@@ -7264,6 +7808,163 @@
       }
     },
     "/api/v0/db/{db}/memory/anomalies": {
+      "get": {
+        "operationId": "listAnomalies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page: opaque, and valid only until the server\nrestarts, for the queue of the same database, `view_as` and filters.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Recorded time, RFC 3339: only contradictions recorded by then count, and status\nis read as recorded then.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size, at most 100; 25 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only anomalies in this status.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AnomalyStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnomalyListOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the anomalies with at least two claims the actor can see, newest first, each active or resolved",
+        "tags": [
+          "memory"
+        ]
+      },
       "post": {
         "operationId": "contestBeliefs",
         "parameters": [
@@ -7999,6 +8700,156 @@
           }
         },
         "summary": "What retracting a belief would undermine, without retracting it",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/diff": {
+      "get": {
+        "operationId": "memoryDiff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "World time, RFC 3339, both sides are read at; when absent each side is read at\nits own recorded time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Recorded time, RFC 3339: the earlier side.",
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Recorded time, RFC 3339: the later side; must not be before `from`.",
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The beliefs the actor can see that were added and removed between two recorded times, and why",
         "tags": [
           "memory"
         ]
@@ -8832,6 +9683,146 @@
           }
         },
         "summary": "Replace a belief with a new one",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/memory/timeline": {
+      "get": {
+        "operationId": "memoryTimeline",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page: opaque, and valid only until the server\nrestarts, for the timeline of the same database and `view_as`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size, at most 100; 25 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TimelineOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One page of the supersedes and retracts the actor can see, newest first by recorded time",
         "tags": [
           "memory"
         ]
