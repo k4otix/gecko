@@ -260,7 +260,10 @@ fn after_clause(kind: EventKind, after: Option<&TimelineKey>, p: &mut Params) ->
 /// The sort and limit of one kind's query: one row past the page says whether more
 /// follow. `limit` is a validated integer; TypeQL takes it inline.
 fn page_tail(q: &TimelineQuery) -> String {
-    format!("sort $ca desc, $bid desc; limit {};\n", q.limit.get() + 1)
+    format!(
+        "sort $ca desc, $bid desc; limit {};\n",
+        q.limit.get().saturating_add(1).min(i64::MAX as usize)
+    )
 }
 
 /// Runs `body` with the parameters `p`.

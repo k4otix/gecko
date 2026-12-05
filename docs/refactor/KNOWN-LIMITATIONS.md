@@ -900,6 +900,11 @@ lands in the `llm` or `tool-derived` tier.
   at or before it, so an undated contradiction is listed only without it
   (`known_at_excludes_later_and_undated_contradictions`). There is no world-time `as_of`
   on the queue.
+- **A hub with several contradictions pools them by the run page's rule.** Only a
+  hand-written graph has one (`contest` mints one hub per contradiction). A contradiction
+  with a single visible claim still contributes that claim and its date, so an anomaly can
+  show an earlier `created_at` and `contested: true` claims that the belief list reports
+  uncontested.
 - **Timeline and anomaly cursors are sealed and expire on restart,** as `/runs` cursors
   are. Each is bound to its route, database, reader and, for anomalies, `status` and
   `known_at`; one used anywhere else is a `400` on `cursor`

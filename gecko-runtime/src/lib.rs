@@ -140,12 +140,12 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
-    /// The key run-list cursors are sealed with, drawn on first use.
+    /// The key list cursors are sealed with, drawn on first use.
     cursor_seal: OnceLock<ops::cursor::CursorSeal>,
 }
 
 impl RuntimeInner {
-    /// The seal for run-list cursors, keyed on first use.
+    /// The seal for list cursors, keyed on first use.
     pub(crate) fn cursor_seal(&self) -> Result<&ops::cursor::CursorSeal, RuntimeError> {
         if let Some(seal) = self.cursor_seal.get() {
             return Ok(seal);

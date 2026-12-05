@@ -137,8 +137,8 @@ legacy `contested` state all make `belief-state` wrong about whether a claim hol
 
 ### 5.2 `GET /memory/timeline?limit=&cursor=`
 
-Response `TimelineOutcome { database, actor, note, page: TimelinePage { events, has_more,
-next_cursor } }`. Events, newest first:
+Response `TimelineOutcome { database, actor, note, events, has_more, next_cursor }` (the
+page is flattened, like `RunListOutcome`). Events, newest first:
 
 ```rust
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -188,10 +188,10 @@ enum SupersedeEffect { WorldChange { effective_at: Option<DateTime> }, Correctio
 later `to` sees current knowledge; without `as_of` its world time is `to` too, so the diff
 projects current knowledge forward: a belief whose `valid-to` falls in `(now, to]` is
 `expired`, one whose `valid-from` does is `became-effective`. With `as_of` there is no
-projection. Response `DiffOutcome { database, actor, note, diff: BeliefDiff
-{ added: Vec<AddedBelief>, removed: Vec<RemovedBelief>, added_total, removed_total, truncated }
-}`, where `AddedBelief { row: BeliefRow, cause: AddedCause }` and `RemovedBelief { row:
-BeliefRow, cause: RemovedCause }`.
+projection. Response `DiffOutcome { database, actor, note, added: Vec<AddedBelief>, removed:
+Vec<RemovedBelief>, added_total, removed_total, truncated }` (the diff is flattened), where
+`AddedBelief` and `RemovedBelief` flatten their `BeliefRow` and add `cause: AddedCause` /
+`cause: RemovedCause`.
 
 - **Sides.** Without `as_of`: `A = believed-as-of(from, from)`, `B = believed-as-of(to, to)`.
   With it: `A = believed-as-of(as_of, from)`, `B = believed-as-of(as_of, to)`. Each side is
@@ -217,8 +217,8 @@ BeliefRow, cause: RemovedCause }`.
 
 ### 5.4 `GET /memory/anomalies?status=&known_at=&limit=&cursor=`
 
-Response `AnomalyOutcome { database, actor, note, page: AnomalyPage { anomalies, has_more,
-next_cursor } }`, where `AnomalyRow { id, condition: Option<String>, created_at:
+Response `AnomalyListOutcome { database, actor, note, anomalies, has_more, next_cursor }`
+(the page is flattened), where `AnomalyRow { id, condition: Option<String>, created_at:
 Option<DateTime>, status: AnomalyStatus, claims: Vec<BeliefRow>, run_id: Option<String> }` and
 `AnomalyStatus` is `active | resolved`.
 
