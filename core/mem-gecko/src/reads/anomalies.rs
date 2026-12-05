@@ -32,16 +32,6 @@ impl AnomalyStatus {
             AnomalyStatus::Resolved => "resolved",
         }
     }
-
-    /// The status named `s`, or `None` for anything else.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "active" => Some(AnomalyStatus::Active),
-            "resolved" => Some(AnomalyStatus::Resolved),
-            _ => None,
-        }
-    }
 }
 
 /// Which page of the anomaly queue to read.
@@ -91,7 +81,11 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
     ids.truncate(limit);
     let next_cursor = if has_more { ids.last().cloned() } else { None };
     let details = details(scope, &ids, q.known_at).await?;
-    let active = active(scope, &ids, q.known_at).await?;
+    // A status filter already holds every listed anomaly to that status.
+    let active = match q.status {
+        Some(status) => Status::Known(status),
+        None => Status::Read(active(scope, &ids, q.known_at).await?),
+    };
     let mut found = Vec::with_capacity(ids.len());
     for id in &ids {
         let d = details
@@ -110,7 +104,7 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
         claim_ids.dedup();
         found.push((d, created_at, claim_ids));
     }
-    let mut all_claims: Vec<String> = found.iter().flat_map(|f| f.2.clone()).collect();
+    let mut all_claims: Vec<String> = found.iter().flat_map(|f| f.2.iter().cloned()).collect();
     all_claims.sort();
     all_claims.dedup();
     let claim_rows: HashMap<String, BeliefRow> = rows(scope, &all_claims, Contested::Skip)
@@ -135,11 +129,7 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
             })
             .collect::<Result<Vec<_>>>()?;
         anomalies.push(AnomalyRow {
-            status: if active.contains_key(&id) {
-                AnomalyStatus::Active
-            } else {
-                AnomalyStatus::Resolved
-            },
+            status: active.of(&id),
             condition: d.get("cond").and_then(Value::as_str).map(str::to_string),
             created_at,
             claims,
@@ -266,6 +256,22 @@ async fn details(
         claim_clause("x", known_at.is_some())
     );
     per_id(scope, ids, hub_params(scope, known_at), &body).await
+}
+
+/// Each listed anomaly's status: the filter's, or read per anomaly.
+enum Status {
+    Known(AnomalyStatus),
+    Read(HashMap<String, Vec<Value>>),
+}
+
+impl Status {
+    fn of(&self, id: &str) -> AnomalyStatus {
+        match self {
+            Status::Known(status) => *status,
+            Status::Read(active) if active.contains_key(id) => AnomalyStatus::Active,
+            Status::Read(_) => AnomalyStatus::Resolved,
+        }
+    }
 }
 
 /// The anomalies among `ids` whose status is active, by the predicate the

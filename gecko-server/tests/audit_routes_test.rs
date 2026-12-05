@@ -191,11 +191,12 @@ async fn diff_without_from_is_400() {
         let (status, body) = get(&format!("/api/v0/db/{db}/memory/diff?{query}")).await;
         assert_eq!(status, 400, "{query}: {body}");
         assert_eq!(body["error"]["code"], "INVALID_INPUT", "{query}: {body}");
+        assert_eq!(field(&body), "from", "{query}: {body}");
     }
 }
 
 #[tokio::test]
-async fn unknown_status_is_400() {
+async fn invalid_audit_query_params_are_400() {
     let guard = created().await;
     let db = &guard.0;
     for query in ["status=open", "known_at=yesterday", "limit=0"] {

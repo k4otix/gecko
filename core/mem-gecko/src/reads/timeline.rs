@@ -180,7 +180,6 @@ pub async fn timeline(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Timeli
     let mut found = supersedes(scope, q).await?;
     found.extend(retracts(scope, q).await?);
     found.sort_by(|a, b| a.0.order(&b.0));
-    found.dedup_by(|a, b| a.0 == b.0);
     let has_more = found.len() > limit;
     found.truncate(limit);
     let superseded: Vec<String> = found
@@ -244,16 +243,18 @@ pub async fn timeline(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Timeli
 }
 
 /// The keyset predicate over `$ca` and `$bid` for events of `kind` after `after`,
-/// binding the cursor's time and id into `p`.
+/// binding the cursor's time, and its id when the kinds match, into `p`.
 fn after_clause(kind: EventKind, after: Option<&TimelineKey>, p: &mut Params) -> String {
     let Some(c) = after else {
         return String::new();
     };
     p.dt("cat", c.created_at);
-    p.s("cbid", c.belief.clone());
     match kind.cmp(&c.kind) {
         Ordering::Less => "$ca < $cat;\n".into(),
-        Ordering::Equal => "{ $ca < $cat; } or { $ca == $cat; $bid < $cbid; };\n".into(),
+        Ordering::Equal => {
+            p.s("cbid", c.belief.clone());
+            "{ $ca < $cat; } or { $ca == $cat; $bid < $cbid; };\n".into()
+        }
         Ordering::Greater => "$ca <= $cat;\n".into(),
     }
 }

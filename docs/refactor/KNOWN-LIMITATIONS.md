@@ -892,6 +892,12 @@ lands in the `llm` or `tool-derived` tier.
   time and neither cause occurs. Each list holds at most 100 beliefs, id descending;
   `added_total` and `removed_total` are the exact counts, and `truncated` says a list was
   cut (`caps_and_exact_totals`).
+- **A diff reads every visible belief id twice.** Exact totals need both full sides, so
+  each request runs two id-only `believed-as-of` scans over the whole belief tier before
+  the 100-row cap; only the kept rows are loaded in full. A scan over 10,000 beliefs takes
+  about 0.16 s (TYPEDB-NOTES). Capping a side would report a false empty diff when an
+  older belief changed, so the bound, when the tier needs one, is a pre-filter to beliefs
+  with a row recorded or closed inside `(from, to]` (ledger **BT-diff**).
 - **Anomaly status is read from intervals, and only `known_at` is accepted.** An anomaly is
   listed when at least two of its claims are visible, and is `active` when at least two
   visible claims hold now, or, with `known_at`, held as recorded then; otherwise it is

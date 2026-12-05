@@ -301,13 +301,13 @@ async fn equal_stamps_page_without_drop_or_duplicate() {
           $o isa belief, has concept-id "mem/bel/eq-s", has belief-state "superseded";
           $n isa belief, has concept-id "mem/bel/eq-n", has belief-state "asserted";
           supersession (superseded: $o, superseding: $n),
-              has created-at 2026-03-01T00:00:00;
+              has created-at 2026-03-01T00:00:00.123456789;
           $r1 isa belief, has concept-id "mem/bel/eq-r1", has belief-state "retracted";
           retraction (retracted: $r1, retractor: $ag, run: $run),
-              has created-at 2026-03-01T00:00:00;
+              has created-at 2026-03-01T00:00:00.123456789;
           $r2 isa belief, has concept-id "mem/bel/eq-r2", has belief-state "retracted";
           retraction (retracted: $r2, retractor: $ag, run: $run),
-              has created-at 2026-03-01T00:00:00;
+              has created-at 2026-03-01T00:00:00.123456789;
           $r0 isa belief, has concept-id "mem/bel/eq-r9", has belief-state "retracted";
           retraction (retracted: $r0, retractor: $ag, run: $run),
               has created-at 2026-02-28T23:59:59;"#,
@@ -328,7 +328,7 @@ async fn equal_stamps_page_without_drop_or_duplicate() {
             .map(|c| TimelineKey::decode(c).expect("the cursor decodes"));
     }
     assert!(!last_more);
-    let at: DateTime = dt("2026-03-01T00:00:00Z");
+    let at: DateTime = dt("2026-03-01T00:00:00.123456789Z");
     let bids: Vec<(DateTime, &str)> = seen
         .iter()
         .map(|k| (k.created_at, k.belief.as_str()))
