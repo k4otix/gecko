@@ -144,6 +144,11 @@ async fn per_id(
     Ok(out)
 }
 
+/// A required datetime field, or a storage error naming what lacks it.
+pub(super) fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
+    dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
+}
+
 /// The required field `k` of `d` parsed as a belief state.
 fn state_of(d: &Value, k: &str) -> Result<BeliefState> {
     let s = required_str(d, k)?;

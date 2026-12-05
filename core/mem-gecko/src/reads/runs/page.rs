@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::super::edges::domain_edges_many;
 use super::super::list::{Contested, rows};
 use super::super::provenance::SurfacedView;
-use super::super::{IdParams, ReadScope, Result, per_id, sub_strings};
+use super::super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
 use super::sections::{Kind, keys};
 use super::{
     ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::tql::visible_to_actor;
 use crate::writer::{dt_field, f64_field, required_str};
-use gecko_extension_api::{DateTime, EpistemicError};
+use gecko_extension_api::DateTime;
 
 /// The page of run `run_id`; `None` when the run does not exist or holds nothing the
 /// reader may see.
@@ -258,11 +258,6 @@ async fn over_run(scope: &ReadScope<'_>, run_id: &str, body: &str) -> Result<Vec
         .await?
         .remove(run_id)
         .unwrap_or_default())
-}
-
-/// A required datetime field, or a storage error naming what lacks it.
-fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
-    dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
 }
 
 /// `items` newest first by `(created_at, id)`, ties broken by the rest of the row so the

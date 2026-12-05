@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::card::{IntervalView, interval};
-use super::{IdParams, ReadScope, Result, per_id, sub_strings};
+use super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
 use crate::tql::{Params, visible_to_actor};
-use crate::writer::{dt_field, required_str};
+use crate::writer::required_str;
 
 /// What a supersede did to the world, read from the superseded belief's intervals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,9 +202,16 @@ pub async fn timeline(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Timeli
                     reason,
                     run_id,
                 } => {
-                    let rows = rows.get(&key.belief).ok_or_else(|| {
-                        EpistemicError::Storage(format!("belief `{}` has no interval", key.belief))
-                    })?;
+                    // The schema requires every belief to have an interval row.
+                    let rows =
+                        rows.get(&key.belief)
+                            .filter(|r| !r.is_empty())
+                            .ok_or_else(|| {
+                                EpistemicError::Storage(format!(
+                                    "belief `{}` has no interval",
+                                    key.belief
+                                ))
+                            })?;
                     TimelineEvent::Supersede {
                         created_at: key.created_at,
                         effect: supersede_effect(rows, key.created_at),
@@ -253,21 +260,13 @@ fn after_clause(kind: EventKind, after: Option<&TimelineKey>, p: &mut Params) ->
 /// The sort and limit of one kind's query: one row past the page says whether more
 /// follow. `limit` is a validated integer; TypeQL takes it inline.
 fn page_tail(q: &TimelineQuery) -> String {
-    format!(
-        "sort $ca desc, $bid desc; limit {};\n",
-        q.limit.get().saturating_add(1).min(i64::MAX as usize)
-    )
+    format!("sort $ca desc, $bid desc; limit {};\n", q.limit.get() + 1)
 }
 
 /// Runs `body` with the parameters `p`.
 async fn read(scope: &ReadScope<'_>, p: Params, body: &str) -> Result<Vec<Value>> {
     let (query, vars, row) = p.read(body);
     scope.graph.read(&query, &vars, &row).await
-}
-
-/// A required datetime field, or a storage error naming what lacks it.
-fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
-    dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
 }
 
 fn opt_str(d: &Value, k: &str) -> Option<String> {

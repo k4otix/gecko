@@ -242,6 +242,36 @@ async fn a_supersede_with_a_private_successor_is_hidden() {
 }
 
 #[tokio::test]
+async fn a_supersede_of_a_private_belief_is_hidden() {
+    let fx = Fixture::new().await;
+    let ctx = ctx_at("alice", dt(JAN1));
+    let private = assert_in(
+        &fx.writer_stamping_at(dt(JAN1)).await,
+        &ctx,
+        "private fact",
+        "alice",
+        Visibility::Private,
+    )
+    .await;
+    supersede_at(
+        &fx,
+        "alice",
+        "2026-03-01T00:00:00Z",
+        "2026-02-01T00:00:00Z",
+        &private,
+        Visibility::Team,
+        SupersedeMode::WorldChange,
+    )
+    .await;
+
+    let bob = timeline_as(&fx, "bob", &first_page(25)).await;
+    assert!(bob.events.is_empty(), "{:?}", bob.events);
+    let alice = timeline_as(&fx, "alice", &first_page(25)).await;
+    assert_eq!(alice.events.len(), 1, "{:?}", alice.events);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_fresh_actor_sees_a_team_retraction() {
     let fx = Fixture::new().await;
     let t = assert_team(&fx, "alice", JAN1, "team fact").await;
