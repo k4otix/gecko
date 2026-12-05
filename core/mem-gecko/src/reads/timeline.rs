@@ -32,7 +32,8 @@ pub fn supersede_effect(rows: &[IntervalView], created_at: DateTime) -> Supersed
     if let Some(vt) = rows
         .iter()
         .filter(|r| r.recorded_from == created_at)
-        .find_map(|r| r.valid_to)
+        .filter_map(|r| r.valid_to)
+        .min()
     {
         return SupersedeEffect::WorldChange {
             effective_at: Some(vt),
@@ -430,6 +431,34 @@ mod tests {
                 effective_at: Some(d(2, 10))
             }
         );
+    }
+
+    #[test]
+    fn a_truncated_row_wins_over_rows_closed_at_the_same_stamp() {
+        let ca = d(3, 1);
+        let rows = [
+            row(d(1, 1), None, d(1, 1), Some(ca)),
+            row(d(2, 20), None, d(1, 1), Some(ca)),
+            row(d(1, 1), Some(d(2, 15)), ca, None),
+        ];
+        assert_eq!(
+            supersede_effect(&rows, ca),
+            SupersedeEffect::WorldChange {
+                effective_at: Some(d(2, 15))
+            }
+        );
+    }
+
+    #[test]
+    fn the_earliest_truncation_wins_whatever_the_row_order() {
+        let ca = d(3, 1);
+        let late = row(d(1, 1), Some(d(2, 20)), ca, None);
+        let early = row(d(1, 1), Some(d(2, 15)), ca, None);
+        let want = SupersedeEffect::WorldChange {
+            effective_at: Some(d(2, 15)),
+        };
+        assert_eq!(supersede_effect(&[late.clone(), early.clone()], ca), want);
+        assert_eq!(supersede_effect(&[early, late], ca), want);
     }
 
     #[test]

@@ -2,7 +2,6 @@
 //! status from the claims' intervals, `known_at` dating, and one row per anomaly.
 
 use std::num::NonZeroUsize;
-use std::time::Duration;
 
 use gecko_engine::db::TransactionReader;
 use gecko_extension_api::{
@@ -61,10 +60,8 @@ async fn assert_until(fx: &Fixture, text: &str, vis: Visibility, until: &str) ->
         .expect("assert commits")
 }
 
-/// Contests `claims` as `actor`, stamped at `at`; returns the anomaly id. Sleeps a
-/// little first so anomaly ids minted one after another sort in that order.
+/// Contests `claims` as `actor`, stamped at `at`; returns the anomaly id.
 async fn contest_at(fx: &Fixture, actor: &str, at: &str, claims: &[&MemId]) -> String {
-    tokio::time::sleep(Duration::from_millis(3)).await;
     let claims: Vec<MemId> = claims.iter().map(|c| (*c).clone()).collect();
     fx.writer_stamping_at(dt(at))
         .await
@@ -90,6 +87,13 @@ async fn add_contradiction(fx: &Fixture, hub: &str, a: &MemId, b: &MemId, at: Op
 
 fn ids(page: &AnomalyPage) -> Vec<String> {
     page.anomalies.iter().map(|a| a.id.clone()).collect()
+}
+
+/// `ids` newest first, the order the queue lists anomalies in.
+fn newest_first(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids.reverse();
+    ids
 }
 
 fn claim_ids(row: &AnomalyRow) -> Vec<String> {
@@ -189,7 +193,7 @@ async fn status_comes_from_intervals() {
     let cd = contest_at(&fx, "alice", FEB1, &[&c, &d]).await;
 
     let page = anomalies_as(&fx, "bob", &query(None, None)).await;
-    assert_eq!(ids(&page), vec![cd.clone(), ab.clone()]);
+    assert_eq!(ids(&page), newest_first(vec![cd.clone(), ab.clone()]));
     assert_eq!(row(&page, &ab).status, AnomalyStatus::Active);
     assert_eq!(row(&page, &cd).status, AnomalyStatus::Resolved);
     let resolved = anomalies_as(&fx, "bob", &query(Some(AnomalyStatus::Resolved), None)).await;
@@ -239,9 +243,7 @@ async fn known_at_excludes_later_and_undated_contradictions() {
 
     let kt = Some(dt(MAR1));
     let page = anomalies_as(&fx, "bob", &query(None, kt)).await;
-    let mut want = vec![mixed.clone(), union.clone()];
-    want.sort();
-    want.reverse();
+    let want = newest_first(vec![mixed.clone(), union.clone()]);
     assert_eq!(ids(&page), want, "no undated or later contradiction counts");
     let m = row(&page, &mixed);
     assert_eq!(claim_ids(m), sorted(&[&m1, &m2]), "claims from C1 only");
@@ -287,11 +289,11 @@ async fn a_six_claim_anomaly_takes_one_row() {
         limit: NonZeroUsize::new(2).unwrap(),
         ..query(None, None)
     };
+    let order = newest_first(vec![first, second, big.clone()]);
     let page = anomalies_as(&fx, "bob", &q).await;
-    assert_eq!(ids(&page), vec![big.clone(), second.clone()]);
-    assert_eq!(claim_ids(&page.anomalies[0]), sorted(&six));
+    assert_eq!(ids(&page), order[..2].to_vec());
     assert!(page.has_more);
-    assert_eq!(page.next_cursor, Some(second.clone()));
+    assert_eq!(page.next_cursor, Some(order[1].clone()));
     let next = anomalies_as(
         &fx,
         "bob",
@@ -301,8 +303,14 @@ async fn a_six_claim_anomaly_takes_one_row() {
         },
     )
     .await;
-    assert_eq!(ids(&next), vec![first]);
+    assert_eq!(ids(&next), order[2..].to_vec());
     assert!(!next.has_more);
+    let listed: Vec<&AnomalyRow> = page.anomalies.iter().chain(&next.anomalies).collect();
+    let six_row = listed
+        .iter()
+        .find(|r| r.id == big)
+        .expect("the six-claim anomaly is listed");
+    assert_eq!(claim_ids(six_row), sorted(&six));
     assert_eq!(next.next_cursor, None);
     fx.drop_db().await;
 }
