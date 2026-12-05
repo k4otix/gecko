@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
+use crate::ops::cursor::{CursorDomain, CursorScope, CursorSeal, invalid_cursor};
 use crate::ops::knowledge::{ConceptAttrs, PRE_BITEMPORAL_NOTE};
 use crate::ops::{at_most, non_blank};
 
@@ -127,6 +127,20 @@ fn page_limit(
     Ok(limit)
 }
 
+/// The timeline key `token` seals for `bound`; an invalid cursor when it does not
+/// open or opens to anything but a key.
+fn open_timeline_cursor(
+    seal: &CursorSeal,
+    bound: &CursorScope<'_>,
+    token: &str,
+) -> Result<TimelineKey, RuntimeError> {
+    let bytes = seal.open(bound, token)?;
+    String::from_utf8(bytes)
+        .ok()
+        .and_then(|s| TimelineKey::decode(&s))
+        .ok_or_else(invalid_cursor)
+}
+
 impl Database {
     /// The supersedes and retracts visible to this handle's actor, newest first.
     pub async fn memory_timeline(
@@ -144,13 +158,7 @@ impl Database {
         let after = opts
             .cursor
             .as_deref()
-            .map(|c| {
-                let bytes = seal.open(&bound, c)?;
-                String::from_utf8(bytes)
-                    .ok()
-                    .and_then(|s| TimelineKey::decode(&s))
-                    .ok_or_else(invalid_cursor)
-            })
+            .map(|c| open_timeline_cursor(seal, &bound, c))
             .transpose()?;
         let doing = "reading the timeline";
         let mut router = self.inner.router(&self.name);
@@ -289,5 +297,48 @@ impl Database {
             .map(|c| seal.seal(&bound, c.as_bytes()))
             .transpose()?;
         Ok(outcome(page, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timeline() -> CursorScope<'static> {
+        CursorScope {
+            domain: CursorDomain::Timeline,
+            database: "db",
+            reader: "alice",
+            filters: &[],
+        }
+    }
+
+    fn refused(r: Result<TimelineKey, RuntimeError>) -> String {
+        match r {
+            Err(RuntimeError::InvalidInput { field, .. }) => field,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_timeline_cursor_must_open_to_a_key() {
+        let seal = CursorSeal::new().unwrap();
+        let bound = timeline();
+        let key = TimelineKey {
+            created_at: Utc::now(),
+            kind: reads::EventKind::Retract,
+            belief: "mem/bel/x".to_string(),
+        };
+        let token = seal.seal(&bound, key.encode().as_bytes()).unwrap();
+        assert_eq!(open_timeline_cursor(&seal, &bound, &token).unwrap(), key);
+        for plain in [&[0xff, 0xfe][..], b"not a key", b"{\"belief\":\"x\"}"] {
+            let token = seal.seal(&bound, plain).unwrap();
+            assert_eq!(seal.open(&bound, &token).unwrap(), plain);
+            assert_eq!(
+                refused(open_timeline_cursor(&seal, &bound, &token)),
+                "cursor",
+                "{plain:?}"
+            );
+        }
     }
 }

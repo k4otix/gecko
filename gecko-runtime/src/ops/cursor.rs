@@ -46,6 +46,11 @@ impl CursorDomain {
     fn max_token(self) -> usize {
         2 * (NONCE_LEN + self.max_position() + TAG_LEN)
     }
+
+    /// Whether a token of `len` hex characters is one this domain's seal can produce.
+    pub(crate) fn within_bounds(self, len: usize) -> bool {
+        (MIN_TOKEN..=self.max_token()).contains(&len)
+    }
 }
 
 /// What a cursor is bound to: the list, the database and reader, and the list's
@@ -144,7 +149,7 @@ impl CursorSeal {
         scope: &CursorScope<'_>,
         token: &str,
     ) -> Result<Vec<u8>, RuntimeError> {
-        if !(MIN_TOKEN..=scope.domain.max_token()).contains(&token.len()) {
+        if !scope.domain.within_bounds(token.len()) {
             return Err(invalid_cursor());
         }
         let mut bytes = unhex(token).ok_or_else(invalid_cursor)?;
@@ -381,30 +386,27 @@ mod tests {
     }
 
     #[test]
-    fn a_token_over_the_domain_bound_is_refused_by_length() {
+    fn token_lengths_are_bounded_per_domain() {
+        for domain in [
+            CursorDomain::Runs,
+            CursorDomain::Timeline,
+            CursorDomain::Anomalies,
+        ] {
+            assert!(!domain.within_bounds(MIN_TOKEN - 1), "{domain:?}");
+            assert!(domain.within_bounds(MIN_TOKEN), "{domain:?}");
+            assert!(domain.within_bounds(domain.max_token()), "{domain:?}");
+            assert!(!domain.within_bounds(domain.max_token() + 1), "{domain:?}");
+        }
+        assert_eq!(
+            CursorDomain::Runs.max_token(),
+            2 * (NONCE_LEN + MAX_RUN_ID_LEN + TAG_LEN)
+        );
+        assert!(CursorDomain::Timeline.max_token() > CursorDomain::Runs.max_token());
+    }
+
+    #[test]
+    fn the_longest_sealable_token_opens_and_a_longer_one_is_out_of_bounds() {
         let seal = CursorSeal::new().unwrap();
-        // A 300-byte Timeline token is too long for a Runs scope.
-        let timeline = CursorScope {
-            domain: CursorDomain::Timeline,
-            ..on("db", "alice")
-        };
-        let token = seal.seal(&timeline, &[b'p'; 300]).unwrap();
-        assert!(
-            token.len() > CursorDomain::Runs.max_token(),
-            "{}",
-            token.len()
-        );
-        assert_eq!(
-            field(seal.open(&on("db", "alice"), &token).unwrap_err()),
-            "cursor"
-        );
-        // A same-domain token one byte over the bound is refused.
-        let over = "0".repeat(CursorDomain::Runs.max_token() + 2);
-        assert_eq!(
-            field(seal.open(&on("db", "alice"), &over).unwrap_err()),
-            "cursor"
-        );
-        // And the longest sealable Runs position still opens.
         let longest = seal
             .seal(&on("db", "alice"), &vec![b'p'; MAX_RUN_ID_LEN])
             .unwrap();
@@ -412,6 +414,16 @@ mod tests {
         assert_eq!(
             seal.open(&on("db", "alice"), &longest).unwrap(),
             vec![b'p'; MAX_RUN_ID_LEN]
+        );
+        let timeline = CursorScope {
+            domain: CursorDomain::Timeline,
+            ..on("db", "alice")
+        };
+        let token = seal.seal(&timeline, &[b'p'; 300]).unwrap();
+        assert!(!CursorDomain::Runs.within_bounds(token.len()));
+        assert_eq!(
+            field(seal.open(&on("db", "alice"), &token).unwrap_err()),
+            "cursor"
         );
     }
 
