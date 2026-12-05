@@ -5,7 +5,10 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use gecko_engine::db::TransactionReader;
-use gecko_extension_api::{ActorId, DateTime, EpistemicWriter, MemId, SupersedeMode, Visibility};
+use gecko_extension_api::{
+    ActorId, BeliefDraft, DateTime, DerivationMethod, EpistemicWriter, MemId, SupersedeMode,
+    Visibility,
+};
 use mem_gecko::reads::{self, AnomalyPage, AnomalyQuery, AnomalyRow, AnomalyStatus, ReadScope};
 
 use super::reads_runs::{NOW, assert_in};
@@ -38,6 +41,24 @@ fn query(status: Option<AnomalyStatus>, known_at: Option<DateTime>) -> AnomalyQu
 async fn assert_vis(fx: &Fixture, owner: &str, at: &str, text: &str, vis: Visibility) -> MemId {
     let w = fx.writer_stamping_at(dt(at)).await;
     assert_in(&w, &ctx_at(owner, dt(at)), text, owner, vis).await
+}
+
+/// Asserts a belief owned by alice with visibility `vis`, written on Jan 1 and valid
+/// until `until`.
+async fn assert_until(fx: &Fixture, text: &str, vis: Visibility, until: &str) -> MemId {
+    fx.writer_stamping_at(dt(JAN1))
+        .await
+        .assert_belief(
+            &ctx_at("alice", dt(JAN1)),
+            BeliefDraft {
+                valid_to: Some(dt(until)),
+                ..belief_vis(text, "alice", 0.8, vis)
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .expect("assert commits")
 }
 
 /// Contests `claims` as `actor`, stamped at `at`; returns the anomaly id. Sleeps a
@@ -151,20 +172,7 @@ async fn status_comes_from_intervals() {
     let a = assert_vis(&fx, "alice", JAN1, "a", Visibility::Team).await;
     let b = assert_vis(&fx, "alice", JAN1, "b", Visibility::Team).await;
     let c = assert_vis(&fx, "alice", JAN1, "c", Visibility::Team).await;
-    let d = {
-        let w = fx.writer_stamping_at(dt(JAN1)).await;
-        w.assert_belief(
-            &ctx_at("alice", dt(JAN1)),
-            gecko_extension_api::BeliefDraft {
-                valid_to: Some(dt(MAR1)),
-                ..belief_vis("d", "alice", 0.8, Visibility::Team)
-            },
-            &[],
-            gecko_extension_api::DerivationMethod::HumanAssertion,
-        )
-        .await
-        .unwrap()
-    };
+    let d = assert_until(&fx, "d", Visibility::Team, MAR1).await;
     let ab = contest_at(&fx, "alice", FEB1, &[&a, &b]).await;
     // A world change taking effect after now leaves `a` holding now.
     fx.writer_stamping_at(dt(MAR1))
@@ -321,5 +329,78 @@ async fn a_fresh_actor_sees_a_team_anomaly() {
     assert_eq!(r.status, AnomalyStatus::Active);
     assert_eq!(claim_ids(r), sorted(&[&t1, &t2]));
     assert!(r.claims.iter().all(|c| c.contested && c.holds_now));
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_hidden_claim_never_sets_status() {
+    let fx = Fixture::new().await;
+    let live = assert_vis(&fx, "alice", JAN1, "live", Visibility::Team).await;
+    let expired = assert_until(&fx, "expired", Visibility::Team, MAR1).await;
+    let mine = assert_vis(&fx, "alice", JAN1, "mine", Visibility::Private).await;
+    let hub = contest_at(&fx, "alice", FEB1, &[&live, &expired, &mine]).await;
+
+    let bob = anomalies_as(&fx, "bob", &query(None, None)).await;
+    assert_eq!(claim_ids(row(&bob, &hub)), sorted(&[&live, &expired]));
+    assert_eq!(
+        row(&bob, &hub).status,
+        AnomalyStatus::Resolved,
+        "alice's private claim does not hold for bob"
+    );
+    let alice = anomalies_as(&fx, "alice", &query(None, None)).await;
+    assert_eq!(row(&alice, &hub).status, AnomalyStatus::Active);
+    assert_status_filter_agrees(&fx, "bob", None).await;
+    assert_status_filter_agrees(&fx, "alice", None).await;
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_hidden_contradiction_never_dates_an_anomaly() {
+    let fx = Fixture::new().await;
+    let t1 = assert_vis(&fx, "alice", JAN1, "t1", Visibility::Team).await;
+    let t2 = assert_vis(&fx, "alice", JAN1, "t2", Visibility::Team).await;
+    let p1 = assert_vis(&fx, "alice", JAN1, "p1", Visibility::Private).await;
+    let p2 = assert_vis(&fx, "alice", JAN1, "p2", Visibility::Private).await;
+    let hub = contest_at(&fx, "alice", APR1, &[&t1, &t2]).await;
+    add_contradiction(&fx, &hub, &p1, &p2, Some(FEB1)).await;
+
+    let bob = anomalies_as(&fx, "bob", &query(None, None)).await;
+    assert_eq!(claim_ids(row(&bob, &hub)), sorted(&[&t1, &t2]));
+    assert_eq!(row(&bob, &hub).created_at, Some(dt(APR1)));
+    let alice = anomalies_as(&fx, "alice", &query(None, None)).await;
+    assert_eq!(claim_ids(row(&alice, &hub)), sorted(&[&t1, &t2, &p1, &p2]));
+    assert_eq!(row(&alice, &hub).created_at, Some(dt(FEB1)));
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_later_contradiction_never_sets_status_as_of() {
+    let fx = Fixture::new().await;
+    let gone = assert_until(&fx, "gone", Visibility::Team, "2026-02-15T00:00:00Z").await;
+    let kept = assert_vis(&fx, "alice", JAN1, "kept", Visibility::Team).await;
+    let y1 = assert_vis(&fx, "alice", JAN1, "y1", Visibility::Team).await;
+    let y2 = assert_vis(&fx, "alice", JAN1, "y2", Visibility::Team).await;
+    let hub = contest_at(&fx, "alice", FEB1, &[&gone, &kept]).await;
+    add_contradiction(&fx, &hub, &y1, &y2, Some(APR1)).await;
+
+    let kt = Some(dt(MAR1));
+    let then = anomalies_as(&fx, "bob", &query(None, kt)).await;
+    assert_eq!(claim_ids(row(&then, &hub)), sorted(&[&gone, &kept]));
+    assert_eq!(
+        row(&then, &hub).status,
+        AnomalyStatus::Resolved,
+        "only C1 counts as of Mar 1, and `gone` no longer held then"
+    );
+    let resolved = anomalies_as(&fx, "bob", &query(Some(AnomalyStatus::Resolved), kt)).await;
+    assert_eq!(ids(&resolved), vec![hub.clone()]);
+    assert_status_filter_agrees(&fx, "bob", kt).await;
+
+    let now = anomalies_as(&fx, "bob", &query(None, None)).await;
+    assert_eq!(
+        row(&now, &hub).status,
+        AnomalyStatus::Active,
+        "kept, y1 and y2 hold now"
+    );
+    assert_status_filter_agrees(&fx, "bob", None).await;
     fx.drop_db().await;
 }
