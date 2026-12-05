@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::Database;
 use crate::config::ActorName;
 use crate::error::RuntimeError;
+use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
 use crate::ops::knowledge::{ConceptAttrs, PRE_BITEMPORAL_NOTE};
-use crate::ops::run_cursor::CursorScope;
 use crate::ops::{at_most, non_blank};
 
 /// The most runs one list page may ask for.
@@ -137,17 +137,24 @@ impl Database {
         let limit = opts.limit.unwrap_or(reads::DEFAULT_RUN_PAGE);
         at_most("limit", limit.get(), MAX_RUN_PAGE)?;
         let seal = self.inner.cursor_seal()?;
+        let filters = [
+            opts.actor.as_ref().map(ActorName::as_str),
+            opts.kind.as_deref(),
+            opts.concept_id.as_deref(),
+        ];
         let bound = CursorScope {
+            domain: CursorDomain::Runs,
             database: &self.name,
             reader: self.actor.as_str(),
-            actor: opts.actor.as_ref().map(ActorName::as_str),
-            kind: opts.kind.as_deref(),
-            concept_id: opts.concept_id.as_deref(),
+            filters: &filters,
         };
         let cursor = opts
             .cursor
             .as_deref()
-            .map(|c| seal.open(&bound, c))
+            .map(|c| {
+                let bytes = seal.open(&bound, c)?;
+                String::from_utf8(bytes).map_err(|_| invalid_cursor())
+            })
             .transpose()?;
         let doing = "listing runs";
         let mut router = self.inner.router(&self.name);
@@ -184,7 +191,7 @@ impl Database {
         // Every cursor leaves sealed, so none names a run, hidden or not.
         page.next_cursor = page
             .next_cursor
-            .map(|c| seal.seal(&bound, &c))
+            .map(|c| seal.seal(&bound, c.as_bytes()))
             .transpose()?;
         Ok(outcome(page, (!schema.facts).then_some(RUN_FACTS_NOTE)))
     }

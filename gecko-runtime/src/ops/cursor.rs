@@ -1,7 +1,8 @@
-//! Opaque run-list cursors. A cursor is the run id a page resumes below, sealed with
+//! Opaque list cursors. A cursor is the position a page resumes from, sealed with
 //! AES-256-GCM under a key drawn when the runtime first seals one and bound to the
-//! database, reader and filters it was read for, so it names no run, works only in
-//! this process, and cannot be replayed for another reader, database or filter.
+//! domain, database, reader and filters it was read for, so it names no position,
+//! works only in this process, and cannot be replayed for another domain, reader,
+//! database or filter.
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -11,32 +12,63 @@ use crate::ops::runs::MAX_RUN_ID_LEN;
 
 /// The AEAD tag's length.
 const TAG_LEN: usize = 16;
-/// The shortest and longest token a seal produces, in hex characters: a nonce, a run id
-/// of 1 to [`MAX_RUN_ID_LEN`] bytes, and a tag.
+/// The shortest token a seal produces, in hex characters: a nonce, a position of one
+/// byte, and a tag.
 const MIN_TOKEN: usize = 2 * (NONCE_LEN + 1 + TAG_LEN);
-const MAX_TOKEN: usize = 2 * (NONCE_LEN + MAX_RUN_ID_LEN + TAG_LEN);
 
-/// What a cursor is bound to: the database and reader of the list, and its filters.
+/// The list a cursor pages through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum CursorDomain {
+    Runs,
+    Timeline,
+    Anomalies,
+}
+
+impl CursorDomain {
+    /// The name framed into the associated data.
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            CursorDomain::Runs => "runs",
+            CursorDomain::Timeline => "timeline",
+            CursorDomain::Anomalies => "anomalies",
+        }
+    }
+
+    /// The longest position, in bytes, this domain seals.
+    pub(crate) fn max_position(self) -> usize {
+        match self {
+            CursorDomain::Runs => MAX_RUN_ID_LEN,
+            CursorDomain::Timeline | CursorDomain::Anomalies => 1024,
+        }
+    }
+
+    /// The longest token this domain's seal produces, in hex characters.
+    fn max_token(self) -> usize {
+        2 * (NONCE_LEN + self.max_position() + TAG_LEN)
+    }
+}
+
+/// What a cursor is bound to: the list, the database and reader, and the list's
+/// filters in a fixed order.
 pub(crate) struct CursorScope<'a> {
+    pub(crate) domain: CursorDomain,
     pub(crate) database: &'a str,
     pub(crate) reader: &'a str,
-    pub(crate) actor: Option<&'a str>,
-    pub(crate) kind: Option<&'a str>,
-    pub(crate) concept_id: Option<&'a str>,
+    pub(crate) filters: &'a [Option<&'a str>],
 }
 
 impl CursorScope<'_> {
-    /// The associated data: each field framed by a presence tag and a length, so no
-    /// two scopes share it.
+    /// The associated data: the domain, database, reader and each filter framed by a
+    /// presence tag and a length, so no two scopes share it.
     fn aad(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for field in [
+        let fields = [
+            Some(self.domain.tag()),
             Some(self.database),
             Some(self.reader),
-            self.actor,
-            self.kind,
-            self.concept_id,
-        ] {
+        ];
+        for field in fields.into_iter().chain(self.filters.iter().copied()) {
             match field {
                 None => out.push(0),
                 Some(v) => {
@@ -71,18 +103,24 @@ impl CursorSeal {
         })
     }
 
-    /// `position` sealed for `scope`, as lowercase hex. Each seal draws a random
-    /// nonce, so a token says nothing about how many came before it.
+    /// `position` sealed for `scope`, as lowercase hex; a position of no bytes or over
+    /// the domain's bound is an error, since `open` would refuse its token. Each seal
+    /// draws a random nonce, so a token says nothing about how many came before it.
     pub(crate) fn seal(
         &self,
         scope: &CursorScope<'_>,
-        position: &str,
+        position: &[u8],
     ) -> Result<String, RuntimeError> {
+        if position.is_empty() || position.len() > scope.domain.max_position() {
+            return Err(internal(
+                "a cursor position is outside the sealable lengths",
+            ));
+        }
         let mut nonce = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce)
             .map_err(|_| internal("drawing a cursor nonce failed"))?;
-        let mut sealed = position.as_bytes().to_vec();
+        let mut sealed = position.to_vec();
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -106,19 +144,19 @@ impl CursorSeal {
         &self,
         scope: &CursorScope<'_>,
         token: &str,
-    ) -> Result<String, RuntimeError> {
-        if !(MIN_TOKEN..=MAX_TOKEN).contains(&token.len()) {
-            return Err(invalid());
+    ) -> Result<Vec<u8>, RuntimeError> {
+        if !(MIN_TOKEN..=scope.domain.max_token()).contains(&token.len()) {
+            return Err(invalid_cursor());
         }
-        let mut bytes = unhex(token).ok_or_else(invalid)?;
+        let mut bytes = unhex(token).ok_or_else(invalid_cursor)?;
         let sealed = bytes.split_off(NONCE_LEN);
-        let nonce = Nonce::try_assume_unique_for_key(&bytes).map_err(|_| invalid())?;
+        let nonce = Nonce::try_assume_unique_for_key(&bytes).map_err(|_| invalid_cursor())?;
         let mut sealed = sealed;
         let plain = self
             .key
             .open_in_place(nonce, Aad::from(scope.aad()), &mut sealed)
-            .map_err(|_| invalid())?;
-        String::from_utf8(plain.to_vec()).map_err(|_| invalid())
+            .map_err(|_| invalid_cursor())?;
+        Ok(plain.to_vec())
     }
 }
 
@@ -140,7 +178,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn invalid() -> RuntimeError {
+pub(crate) fn invalid_cursor() -> RuntimeError {
     RuntimeError::InvalidInput {
         field: "cursor".to_string(),
         message: "cursor is not one this server issued for this database, actor and \
@@ -162,11 +200,10 @@ mod tests {
 
     fn on<'a>(database: &'a str, reader: &'a str) -> CursorScope<'a> {
         CursorScope {
+            domain: CursorDomain::Runs,
             database,
             reader,
-            actor: None,
-            kind: None,
-            concept_id: None,
+            filters: &[],
         }
     }
 
@@ -181,12 +218,12 @@ mod tests {
     fn a_sealed_position_opens_only_where_it_was_sealed() {
         let seal = CursorSeal::new().unwrap();
         let token = seal
-            .seal(&on("db", "alice"), "01J00000000000000000000000")
+            .seal(&on("db", "alice"), b"01J00000000000000000000000")
             .unwrap();
         assert!(!token.contains("01J0000"), "{token}");
         assert_eq!(
             seal.open(&on("db", "alice"), &token).unwrap(),
-            "01J00000000000000000000000"
+            b"01J00000000000000000000000"
         );
         assert_eq!(
             field(seal.open(&on("db", "bob"), &token).unwrap_err()),
@@ -206,8 +243,8 @@ mod tests {
     #[test]
     fn the_same_position_seals_differently_each_time() {
         let seal = CursorSeal::new().unwrap();
-        let a = seal.seal(&on("db", "alice"), "x").unwrap();
-        let b = seal.seal(&on("db", "alice"), "x").unwrap();
+        let a = seal.seal(&on("db", "alice"), b"x").unwrap();
+        let b = seal.seal(&on("db", "alice"), b"x").unwrap();
         assert_ne!(a, b);
     }
 
@@ -226,8 +263,8 @@ mod tests {
     #[test]
     fn only_canonical_lowercase_hex_opens() {
         let seal = CursorSeal::new().unwrap();
-        let token = seal.seal(&on("db", "alice"), "run").unwrap();
-        assert_eq!(seal.open(&on("db", "alice"), &token).unwrap(), "run");
+        let token = seal.seal(&on("db", "alice"), b"run").unwrap();
+        assert_eq!(seal.open(&on("db", "alice"), &token).unwrap(), b"run");
         let upper = token.to_uppercase();
         assert_ne!(upper, token, "the token has a hex letter to raise");
         assert_eq!(
@@ -261,8 +298,8 @@ mod tests {
     #[test]
     fn the_nonce_is_not_a_visible_counter() {
         let seal = CursorSeal::new().unwrap();
-        let a = seal.seal(&on("db", "alice"), "x").unwrap();
-        let b = seal.seal(&on("db", "alice"), "x").unwrap();
+        let a = seal.seal(&on("db", "alice"), b"x").unwrap();
+        let b = seal.seal(&on("db", "alice"), b"x").unwrap();
         assert!(
             !(a.starts_with("00000000") && b.starts_with("00000000")),
             "{a} {b}"
@@ -272,34 +309,96 @@ mod tests {
     #[test]
     fn the_scope_tells_apart_fields_that_concatenate_alike() {
         assert_ne!(on("ab", "c").aad(), on("a", "bc").aad());
-        let actor = CursorScope {
-            actor: Some("a"),
+        let first = CursorScope {
+            filters: &[Some("a"), None],
             ..on("db", "r")
         };
-        let kind = CursorScope {
-            kind: Some("a"),
+        let second = CursorScope {
+            filters: &[None, Some("a")],
             ..on("db", "r")
         };
-        assert_ne!(actor.aad(), kind.aad());
+        assert_ne!(first.aad(), second.aad());
     }
 
     #[test]
     fn a_cursor_opens_only_under_its_filters() {
         let seal = CursorSeal::new().unwrap();
         let tool = CursorScope {
-            kind: Some("tool"),
+            filters: &[None, Some("tool"), None],
             ..on("db", "alice")
         };
-        let token = seal.seal(&tool, "run").unwrap();
-        assert_eq!(seal.open(&tool, &token).unwrap(), "run");
+        let token = seal.seal(&tool, b"run").unwrap();
+        assert_eq!(seal.open(&tool, &token).unwrap(), b"run");
+        let bare = CursorScope {
+            filters: &[None, None, None],
+            ..on("db", "alice")
+        };
+        assert_eq!(field(seal.open(&bare, &token).unwrap_err()), "cursor");
+        let as_actor = CursorScope {
+            filters: &[Some("tool"), None, None],
+            ..on("db", "alice")
+        };
+        assert_eq!(field(seal.open(&as_actor, &token).unwrap_err()), "cursor");
+    }
+
+    #[test]
+    fn a_cursor_opens_only_in_its_domain() {
+        let seal = CursorSeal::new().unwrap();
+        let token = seal.seal(&on("db", "alice"), b"x").unwrap();
+        let timeline = CursorScope {
+            domain: CursorDomain::Timeline,
+            ..on("db", "alice")
+        };
+        assert_eq!(field(seal.open(&timeline, &token).unwrap_err()), "cursor");
+    }
+
+    #[test]
+    fn filters_are_positional() {
+        let seal = CursorSeal::new().unwrap();
+        let first = CursorScope {
+            filters: &[Some("a"), None],
+            ..on("db", "alice")
+        };
+        let second = CursorScope {
+            filters: &[None, Some("a")],
+            ..on("db", "alice")
+        };
+        let token = seal.seal(&first, b"x").unwrap();
+        assert_eq!(seal.open(&first, &token).unwrap(), b"x");
+        assert_eq!(field(seal.open(&second, &token).unwrap_err()), "cursor");
+    }
+
+    #[test]
+    fn a_timeline_position_may_exceed_a_run_id() {
+        let seal = CursorSeal::new().unwrap();
+        let timeline = CursorScope {
+            domain: CursorDomain::Timeline,
+            ..on("db", "alice")
+        };
+        let long = vec![b'p'; 900];
+        let token = seal.seal(&timeline, &long).unwrap();
+        assert_eq!(seal.open(&timeline, &token).unwrap(), long);
+        // A token longer than the Runs bound is refused for a Runs scope.
+        let token = seal.seal(&timeline, &[b'p'; 300]).unwrap();
         assert_eq!(
             field(seal.open(&on("db", "alice"), &token).unwrap_err()),
             "cursor"
         );
-        let as_actor = CursorScope {
-            actor: Some("tool"),
+    }
+
+    #[test]
+    fn seal_refuses_an_oversized_position() {
+        let seal = CursorSeal::new().unwrap();
+        let too_long = vec![b'p'; MAX_RUN_ID_LEN + 1];
+        assert!(matches!(
+            seal.seal(&on("db", "alice"), &too_long),
+            Err(RuntimeError::Internal { .. })
+        ));
+        let timeline = CursorScope {
+            domain: CursorDomain::Timeline,
             ..on("db", "alice")
         };
-        assert_eq!(field(seal.open(&as_actor, &token).unwrap_err()), "cursor");
+        assert!(seal.seal(&timeline, &too_long).is_ok());
+        assert!(seal.seal(&timeline, &vec![b'p'; 1025]).is_err());
     }
 }

@@ -20,6 +20,7 @@ use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 
 pub mod beliefs;
+pub(crate) mod cursor;
 #[cfg(feature = "cyber")]
 pub mod cyber;
 pub(crate) mod knowledge;
@@ -30,7 +31,6 @@ pub mod query;
 pub mod recall;
 pub(crate) mod resources;
 pub mod run;
-pub(crate) mod run_cursor;
 pub mod runs;
 pub mod session;
 pub mod status;
