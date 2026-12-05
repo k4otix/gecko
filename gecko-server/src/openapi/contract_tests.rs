@@ -7,6 +7,11 @@ use chrono::{DateTime, Utc};
 use gecko_runtime::config::TypedbMode;
 use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
 use gecko_runtime::{
+    AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
+    BeliefDiff, DiffOutcome, RemovedBelief, RemovedCause, SupersedeEffect, TimelineEvent,
+    TimelineOutcome, TimelinePage,
+};
+use gecko_runtime::{
     BeliefCard, BeliefCardView, BeliefListOutcome, BeliefPage, BeliefRow, BeliefState,
     BlastDependent, BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded,
     BlindedDetection, BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus,
@@ -446,6 +451,99 @@ fn belief_rows() -> Vec<BeliefRow> {
             contested: true,
             holds_now: false,
             ..row("b-6", BeliefState::Asserted, None, Visibility::Private)
+        },
+    ]
+}
+
+fn timeline_events() -> Vec<TimelineEvent> {
+    let supersede = |superseded: &str, effect, reason: Option<&str>, run_id: Option<&str>| {
+        TimelineEvent::Supersede {
+            created_at: at("2026-12-02T10:00:00Z"),
+            superseded: superseded.into(),
+            superseding: format!("{superseded}-next"),
+            effect,
+            reason: reason.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+        }
+    };
+    vec![
+        supersede(
+            "b-3",
+            SupersedeEffect::WorldChange {
+                effective_at: Some(at("2026-12-02T09:00:00Z")),
+            },
+            Some("moved"),
+            Some("run-1"),
+        ),
+        supersede(
+            "b-2",
+            SupersedeEffect::WorldChange { effective_at: None },
+            None,
+            None,
+        ),
+        supersede("b-1", SupersedeEffect::Correction, None, None),
+        TimelineEvent::Retract {
+            created_at: at("2026-12-01T10:00:00Z"),
+            belief: "b-4".into(),
+            retractor: "alice".into(),
+            reason: Some("wrong".into()),
+            run_id: "run-1".into(),
+        },
+        TimelineEvent::Retract {
+            created_at: at("2026-12-01T09:00:00Z"),
+            belief: "b-5".into(),
+            retractor: "alice".into(),
+            reason: None,
+            run_id: "run-2".into(),
+        },
+    ]
+}
+
+fn added_beliefs() -> Vec<AddedBelief> {
+    let rows = belief_rows();
+    vec![
+        AddedBelief {
+            row: rows[0].clone(),
+            cause: AddedCause::Learned,
+        },
+        AddedBelief {
+            row: rows[5].clone(),
+            cause: AddedCause::BecameEffective,
+        },
+    ]
+}
+
+fn removed_beliefs() -> Vec<RemovedBelief> {
+    let rows = belief_rows();
+    [
+        RemovedCause::Superseded,
+        RemovedCause::Retracted,
+        RemovedCause::Expired,
+    ]
+    .into_iter()
+    .zip(rows.into_iter().skip(1))
+    .map(|(cause, row)| RemovedBelief { row, cause })
+    .collect()
+}
+
+fn anomaly_rows() -> Vec<AnomalyRow> {
+    let rows = belief_rows();
+    vec![
+        AnomalyRow {
+            id: "a-2".into(),
+            condition: Some("the cache is warm and cold".into()),
+            created_at: Some(at("2026-12-02T10:00:00Z")),
+            status: AnomalyStatus::Active,
+            claims: rows[..2].to_vec(),
+            run_id: Some("run-1".into()),
+        },
+        AnomalyRow {
+            id: "a-1".into(),
+            condition: None,
+            created_at: None,
+            status: AnomalyStatus::Resolved,
+            claims: rows[2..4].to_vec(),
+            run_id: None,
         },
     ]
 }
@@ -1271,6 +1369,72 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 database: db(),
                 actor: actor(),
                 run: run_view(),
+                note,
+            }),
+        );
+    }
+    // Audit reads.
+    for e in timeline_events() {
+        add("TimelineEvent", v(&e));
+        if let TimelineEvent::Supersede { effect, .. } = e {
+            add("SupersedeEffect", v(effect));
+        }
+    }
+    for a in added_beliefs() {
+        add("AddedCause", v(a.cause));
+        add("AddedBelief", v(a));
+    }
+    for r in removed_beliefs() {
+        add("RemovedCause", v(r.cause));
+        add("RemovedBelief", v(r));
+    }
+    for a in anomaly_rows() {
+        add("AnomalyStatus", v(a.status));
+        add("AnomalyRow", v(a));
+    }
+    for note in [
+        None,
+        Some("the memory schema predates belief-validity intervals".to_string()),
+    ] {
+        let more = note.is_none();
+        add(
+            "TimelineOutcome",
+            v(TimelineOutcome {
+                database: db(),
+                actor: actor(),
+                page: TimelinePage {
+                    events: if more { timeline_events() } else { Vec::new() },
+                    has_more: more,
+                    next_cursor: more.then(|| "00ff".into()),
+                },
+                note: note.clone(),
+            }),
+        );
+        add(
+            "DiffOutcome",
+            v(DiffOutcome {
+                database: db(),
+                actor: actor(),
+                diff: BeliefDiff {
+                    added: if more { added_beliefs() } else { Vec::new() },
+                    removed: if more { removed_beliefs() } else { Vec::new() },
+                    added_total: if more { 2 } else { 0 },
+                    removed_total: if more { 150 } else { 0 },
+                    truncated: more,
+                },
+                note: note.clone(),
+            }),
+        );
+        add(
+            "AnomalyListOutcome",
+            v(AnomalyListOutcome {
+                database: db(),
+                actor: actor(),
+                page: AnomalyPage {
+                    anomalies: if more { anomaly_rows() } else { Vec::new() },
+                    has_more: more,
+                    next_cursor: more.then(|| "00ff".into()),
+                },
                 note,
             }),
         );

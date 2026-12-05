@@ -855,6 +855,67 @@ lands in the `llm` or `tool-derived` tier.
 - **`record_prediction` records no run.** It is on no production path (ledger M2), so it
   writes no `doc-run` and no run facts.
 
+## Audit reads
+
+`GET /memory/timeline`, `GET /memory/diff` and `GET /memory/anomalies` (design
+[`2026-12-04-epistemic-audit-reads-design.md`](../superpowers/specs/2026-12-04-epistemic-audit-reads-design.md)).
+
+- **The timeline's axis is recorded time.** Each event is placed at its `created_at`, when
+  the system recorded the supersede or retract; a world-change supersede also carries the
+  world time it took effect as `effect.effective_at`. The 2026-11-28 UI design specs call
+  it a validity-time axis; they predate bitemporality, where a retraction or a correction
+  moves nothing on the world-time axis, so stepping the timeline means stepping `known_at`.
+  Stepping to an event's `created_at` shows the state after it (recorded windows are
+  half-open); any earlier time shows the state before it.
+- **A supersede whose successor the reader cannot see is not shown.** A supersede is listed
+  only when both beliefs are visible, a retract when the retracted belief is. So a reader
+  can see a team belief leave a diff as `superseded` while the timeline shows no event for
+  it, because its successor is another actor's private belief
+  (`a_supersede_with_a_private_successor_is_hidden`).
+- **Legacy supersedes may have no effective time, or read as a correction.** A supersede
+  migrated from before bitemporality that ended after its belief's world window shows
+  `effect: {mode: "world-change", effective_at: null}`, since the migration recorded no
+  effective time. One that superseded a belief before its window started held for no
+  recorded time, so it shows as `correction`, which is what any as-of read shows of it
+  (`legacy_supersede_shapes_are_classified`).
+- **A supersede's `run_id` is the superseding belief's run.** A supersession edge records
+  no run, so the timeline names the run the successor is sourced from, and `null` when it
+  has none (`a_supersede_names_its_successors_run`). A retract's `run_id` is its own.
+- **Diff and anomaly claim rows are present state.** A diff entry's and an anomaly claim's
+  `state` and `holds_now` describe now, not `from`, `to` or `known_at`; a diff row's
+  `contested` is read as of `to`. An anomaly `active` at a past `known_at` can list claims
+  with `holds_now: false` or `state: "retracted"`.
+- **A diff `to` after now projects world time forward.** Nothing is recorded after now, so
+  such a `to` sees current knowledge; without `as_of` its world time is `to` too, so a
+  belief whose `valid-to` falls between now and `to` is `expired` and one whose
+  `valid-from` does is `became-effective`. With `as_of` both sides are read at that world
+  time and neither cause occurs. Each list holds at most 100 beliefs, id descending;
+  `added_total` and `removed_total` are the exact counts, and `truncated` says a list was
+  cut (`caps_and_exact_totals`).
+- **A diff reads every visible belief id twice.** Exact totals need both full sides, so
+  each request runs two id-only `believed-as-of` scans over the whole belief tier before
+  the 100-row cap; only the kept rows are loaded in full. A scan over 10,000 beliefs takes
+  about 0.16 s (TYPEDB-NOTES). Capping a side would report a false empty diff when an
+  older belief changed, so the bound, when the tier needs one, is a pre-filter to beliefs
+  with a row recorded or closed inside `(from, to]` (ledger **BT-diff**).
+- **Anomaly status is read from intervals, and only `known_at` is accepted.** An anomaly is
+  listed when at least two of its claims are visible, and is `active` when at least two
+  visible claims hold now, or, with `known_at`, held as recorded then; otherwise it is
+  `resolved` (`status_comes_from_intervals`). A future-effective supersede of a claim
+  keeps it `active` until it takes effect. `known_at` counts only contradictions recorded
+  at or before it, so an undated contradiction is listed only without it
+  (`known_at_excludes_later_and_undated_contradictions`). There is no world-time `as_of`
+  on the queue.
+- **A hub with several contradictions pools them by the run page's rule.** Only a
+  hand-written graph has one (`contest` mints one hub per contradiction). A contradiction
+  with a single visible claim still contributes that claim and its date, so an anomaly can
+  show an earlier `created_at` and `contested: true` claims that the belief list reports
+  uncontested.
+- **Timeline and anomaly cursors are sealed and expire on restart,** as `/runs` cursors
+  are. Each is bound to its route, database, reader and, for anomalies, `status` and
+  `known_at`; one used anywhere else is a `400` on `cursor`
+  (`a_timeline_cursor_is_refused_on_anomalies`, `an_anomaly_cursor_is_bound_to_its_filters`).
+
 ## Changing `[identity] actor` hides the previous actor's private beliefs
 
 Every run is stamped with the `[identity] actor` of `gecko.toml` (`system` when it is

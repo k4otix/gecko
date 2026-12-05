@@ -15,18 +15,26 @@ use serde_json::Value;
 use crate::tql::Params;
 use crate::writer::{dt_field, required_str};
 
+mod anomalies;
 mod blast;
 mod card;
+mod diff;
 mod edges;
 mod linked;
 mod list;
 mod provenance;
 mod runs;
+mod timeline;
 mod watermark;
 
+pub use anomalies::{AnomalyPage, AnomalyQuery, AnomalyRow, AnomalyStatus, anomaly_list};
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
+};
+pub use diff::{
+    AddedBelief, AddedCause, BeliefDiff, DIFF_CAP, DiffQuery, RemovedBelief, RemovedCause,
+    belief_diff,
 };
 pub use edges::{DomainEdge, DomainEdgePlayer, KeyHint};
 pub use linked::{LinkedBelief, LinkedBeliefs, linked_beliefs};
@@ -40,6 +48,10 @@ pub use runs::{
     RunCounts, RunEpisode, RunFacts, RunPage, RunQuery, RunRestsOn, RunRetraction, RunRetrieval,
     RunRow, RunSchema, RunSupersession, RunView, ScanBounds, Section, run_list, run_list_within,
     run_page,
+};
+pub use timeline::{
+    EventKind, SupersedeEffect, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery,
+    supersede_effect, timeline,
 };
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 
@@ -137,6 +149,11 @@ async fn per_id(
         out.entry(required_str(&d, "id")?).or_default().push(d);
     }
     Ok(out)
+}
+
+/// A required datetime field, or a storage error naming what lacks it.
+pub(super) fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
+    dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
 }
 
 /// The required field `k` of `d` parsed as a belief state.

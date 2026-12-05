@@ -43,6 +43,10 @@ pub use gecko_extension_api::{
     DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, WritePolicy, shown,
 };
 pub use mem_gecko::reads::{
+    AddedBelief, AddedCause, AnomalyPage, AnomalyRow, AnomalyStatus, BeliefDiff, DIFF_CAP,
+    RemovedBelief, RemovedCause, SupersedeEffect, TimelineEvent, TimelinePage,
+};
+pub use mem_gecko::reads::{
     BeliefCardView, BeliefPage, BeliefRow, BlastDependent, BlastPreviewView, BlastTarget,
     ContradictionView, DerivationEdge, DomainEdge, DomainEdgePlayer, IntervalView, LinkedBelief,
     NodeKind, Origin, OriginLink, ProvNode, ProvenanceView, RetractionView, RetrievalView,
@@ -53,6 +57,10 @@ pub use mem_gecko::reads::{
     RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow, RunSupersession, RunView, Section,
 };
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
+pub use ops::audit::{
+    AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
+    TimelineOpts, TimelineOutcome,
+};
 pub use ops::beliefs::{
     BeliefCard, BeliefListOpts, BeliefListOutcome, BlastRadiusPreview, DEFAULT_BELIEF_PAGE,
     DEFAULT_PROVENANCE_DEPTH, DEFAULT_PROVENANCE_NODES, MAX_BELIEF_PAGE, MAX_PROVENANCE_DEPTH,
@@ -132,18 +140,18 @@ pub(crate) struct RuntimeInner {
     pub(crate) custom_extensions: Vec<(String, builder::ExtensionFactory)>,
     /// Layers registered on the builder, in registration order.
     pub(crate) bridge_layers: Vec<builder::BridgeLayer>,
-    /// The key run-list cursors are sealed with, drawn on first use.
-    cursor_seal: OnceLock<ops::run_cursor::CursorSeal>,
+    /// The key list cursors are sealed with, drawn on first use.
+    cursor_seal: OnceLock<ops::cursor::CursorSeal>,
 }
 
 impl RuntimeInner {
-    /// The seal for run-list cursors, keyed on first use.
-    pub(crate) fn cursor_seal(&self) -> Result<&ops::run_cursor::CursorSeal, RuntimeError> {
+    /// The seal for list cursors, keyed on first use.
+    pub(crate) fn cursor_seal(&self) -> Result<&ops::cursor::CursorSeal, RuntimeError> {
         if let Some(seal) = self.cursor_seal.get() {
             return Ok(seal);
         }
         // Two first callers may each draw a key; the first one set is the one used.
-        let _ = self.cursor_seal.set(ops::run_cursor::CursorSeal::new()?);
+        let _ = self.cursor_seal.set(ops::cursor::CursorSeal::new()?);
         self.cursor_seal
             .get()
             .ok_or_else(|| RuntimeError::Internal {
@@ -750,6 +758,23 @@ pub(crate) mod tests {
         assert_no_extension_error("concept", db.concept("x").await);
         assert_no_extension_error("run_list", db.run_list(crate::RunListOpts::default()).await);
         assert_no_extension_error("run_detail", db.run_detail("x").await);
+        assert_no_extension_error(
+            "memory_timeline",
+            db.memory_timeline(crate::TimelineOpts::default()).await,
+        );
+        assert_no_extension_error(
+            "memory_diff",
+            db.memory_diff(crate::DiffOpts {
+                from: chrono::Utc::now() - chrono::Duration::hours(1),
+                to: chrono::Utc::now(),
+                as_of: None,
+            })
+            .await,
+        );
+        assert_no_extension_error(
+            "anomaly_list",
+            db.anomaly_list(crate::AnomalyListOpts::default()).await,
+        );
         assert_no_extension_error(
             "query",
             db.query("match $x isa entity;", crate::QueryOpts::default())
