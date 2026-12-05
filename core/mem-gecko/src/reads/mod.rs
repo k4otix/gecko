@@ -15,6 +15,7 @@ use serde_json::Value;
 use crate::tql::Params;
 use crate::writer::{dt_field, required_str};
 
+mod anomalies;
 mod blast;
 mod card;
 mod diff;
@@ -26,6 +27,7 @@ mod runs;
 mod timeline;
 mod watermark;
 
+pub use anomalies::{AnomalyPage, AnomalyQuery, AnomalyRow, AnomalyStatus, anomaly_list};
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
 pub use card::{
     BeliefCardView, ContradictionView, IntervalView, RetractionView, SupersessionLink, belief_card,
