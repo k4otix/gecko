@@ -129,7 +129,7 @@ async fn one(scope: &ReadScope<'_>, id: &str, body: &str) -> Result<Vec<Value>> 
     scope.graph.read(&q, &v, &r).await
 }
 
-fn interval(d: &Value) -> Result<IntervalView> {
+pub(super) fn interval(d: &Value) -> Result<IntervalView> {
     let need = |k: &str| {
         dt_field(d, k)
             .ok_or_else(|| EpistemicError::Storage(format!("an interval lacks `{k}`: {d}")))

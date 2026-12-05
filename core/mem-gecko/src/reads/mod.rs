@@ -42,7 +42,10 @@ pub use runs::{
     RunRow, RunSchema, RunSupersession, RunView, ScanBounds, Section, run_list, run_list_within,
     run_page,
 };
-pub use timeline::{SupersedeEffect, supersede_effect};
+pub use timeline::{
+    EventKind, SupersedeEffect, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery,
+    supersede_effect, timeline,
+};
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 
 type Result<T> = std::result::Result<T, EpistemicError>;

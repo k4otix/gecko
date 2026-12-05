@@ -28,6 +28,7 @@ mod reads_list;
 mod reads_provenance;
 mod reads_runs;
 mod reads_snapshot;
+mod reads_timeline;
 mod recall;
 mod rests_on;
 mod retract;
