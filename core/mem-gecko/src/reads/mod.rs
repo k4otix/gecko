@@ -22,6 +22,7 @@ mod linked;
 mod list;
 mod provenance;
 mod runs;
+mod timeline;
 mod watermark;
 
 pub use blast::{BlastDependent, BlastPreviewView, BlastTarget, blast_radius_preview};
@@ -41,6 +42,7 @@ pub use runs::{
     RunRow, RunSchema, RunSupersession, RunView, ScanBounds, Section, run_list, run_list_within,
     run_page,
 };
+pub use timeline::{SupersedeEffect, supersede_effect};
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 
 type Result<T> = std::result::Result<T, EpistemicError>;
