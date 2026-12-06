@@ -55,6 +55,8 @@
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod error;
+#[allow(dead_code)]
+mod matrix;
 mod recommend;
 mod report;
 mod request;
