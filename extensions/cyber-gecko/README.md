@@ -209,8 +209,9 @@ gecko run playbooks/withdraw_claim --database attack --args '{"belief_id":"<powe
 
 A playbook granted the `cyber-gecko:claim` scope calls
 `gecko.callExtension("cyber-gecko", "claim", args)`. It asserts that a detection detects a
-technique, as a private belief with a `technique-detection` edge. `coverage_gaps`, `blinded`
-and `recommend_sources` read the current claims.
+technique, as a belief with a `technique-detection` edge. `coverage_gaps`, `blinded`
+and `recommend_sources` read the current claims the reading actor may see: those with
+`team` or `shared` visibility, and the actor's own.
 
 | Argument | Type | |
 | --- | --- | --- |
@@ -219,6 +220,7 @@ and `recommend_sources` read the current claims.
 | `method` | string | How it is known, in kebab case: `type-join`, `cardinality`, `functional-dependency`, `type-db-function`, `external-tool`, `human-assertion` or `llm-synthesis`. |
 | `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
 | `evidence` | string array | Optional memory ids that back the claim. |
+| `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
 
 Both `logic_id` and `technique_id` must already exist in the graph. A retired technique id is
 refused, naming its live replacement if it has one. The reply is
@@ -233,7 +235,7 @@ stops counting.
 A playbook granted the `cyber-gecko:disposition` scope calls
 `gecko.callExtension("cyber-gecko", "disposition", args)`. It records an analyst's verdict on
 an alert from a detection, as a belief with an `alert-disposition` edge that `precision`
-counts.
+counts for every actor who may see it.
 
 | Argument | Type | |
 | --- | --- | --- |
@@ -241,6 +243,7 @@ counts.
 | `verdict` | string | `true-positive`, `false-positive` or `benign-true`. |
 | `evidence` | string array | Optional memory ids, such as alert references, that back the verdict. |
 | `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
+| `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
 
 The reply is `{ "belief_id", "logic_id", "verdict" }`.
 

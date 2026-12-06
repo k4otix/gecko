@@ -719,6 +719,43 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 - **A deprecated or draft playbook is listed and runs.** `okf_status` says so; nothing
   gates `run` on it.
 
+## Cyber claim and verdict visibility
+
+The cyber detect reads count only the claims and verdicts the reading actor may see, the
+rule the memory reads use: `team` or `shared` visibility, or owned by the actor (design:
+[`2026-12-05-n29-pre-cyber-visibility-design.md`](../superpowers/specs/2026-12-05-n29-pre-cyber-visibility-design.md)).
+A playbook reads as its run's actor, the CLI and MCP as the configured actor, and the
+server as the configured actor or `view_as`.
+
+- **Writes default to `private`.** `claim` and `disposition` take an optional
+  `visibility` on every surface (playbook arguments, `ClaimOpts`/`DispositionOpts`, the
+  HTTP bodies, the MCP tools); without one the belief is private. An MCP agent may write
+  `team` or `shared`, and its claims then count in every actor's coverage and
+  precision; their `llm` or `tool-derived` entrenchment tells them apart.
+- **Existing claims are private.** Everything written before this rule is private to its
+  writer. By default the CLI, the server and MCP share one `[identity] actor`, so they
+  keep seeing their claims; claims written under another actor drop out of this actor's
+  coverage, blindness, recommendations and precision until rewritten as `team`, or read
+  with `view_as` that actor.
+- **Promote a claim with a new claim and a retract, never `supersede`.** `supersede`
+  writes a private replacement and carries no domain edge (`technique-detection`,
+  `alert-disposition`), so superseding a claim drops its edge and reopens the gap. To
+  promote an agent's `team` claim to a human one: `POST /cyber/claim`
+  (`human-assertion`, `team`), then `POST /memory/retract` on the agent's claim, which
+  retract allows on another actor's visible belief.
+- **Provenance across actors.** A `team` claim citing its writer's private evidence is
+  written; another actor reading its provenance sees no sources. A private verdict by B
+  that rests on A's `team` claim is not in A's retract blast radius.
+- **The stored functions stay actor-free.** `undetected-techniques($now)` and
+  `claim-platforms($now)` remain in the schema for `gecko query` and playbooks, and count
+  every claim. The detect reads no longer call them: blindness is evaluated host-side
+  over the visible claims (`detect/telemetry.rs`), pinned equal to `claim-platforms` by
+  `the_evaluator_matches_claim_platforms`.
+- **A playbook's detect read can mix snapshots.** The sandbox's graph reader may give each
+  read its own snapshot, so a sync landing between the reads of one `blinded` or
+  `recommend_sources` call can combine claims, analytics and sensors from before and
+  after it. The runtime, server and MCP read through one snapshot per call.
+
 ## Cyber detection over MCP
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
@@ -730,17 +767,13 @@ that recall (with the semantic index on, as for `derive`). Over MCP both writes 
 only `llm-synthesis` (the default) and `external-tool`, so an agent's claim or verdict
 lands in the `llm` or `tool-derived` tier.
 
-- **`precision` counts every verdict that holds now, whoever recorded it.** An agent's
-  `llm`-tier verdict moves a detection's precision exactly as an analyst's
+- **`precision` counts every visible verdict that holds now, whatever its tier.** An
+  agent's `llm`-tier `team` verdict moves a detection's precision exactly as an analyst's
   `user-stated` one does. Telling them apart (a per-tier breakdown, or a minimum
   entrenchment) would read each verdict belief's own `entrenchment`, and is left to the
   UI work that separates human from agent verdicts.
-- **The detect reads ignore `visible-to`.** `coverage_gaps`, `blinded`,
-  `recommend_sources` and `precision` count every actor's claims and verdicts, which are
-  written `private`. In a multi-actor database actor B's analysis reflects actor A's
-  private claims, while B's `beliefs`, `belief`, `provenance` and `retract` cannot see
-  them (`NOT_FOUND`). Playbooks behave the same: the analysis is a team view of
-  coverage.
+- **The detect reads follow the visibility rule** in
+  [Cyber claim and verdict visibility](#cyber-claim-and-verdict-visibility).
 - **The three large reports take no filter.** Over the 1 MiB result limit,
   `cyber_coverage_gaps`, `cyber_blinded` and `cyber_recommend_sources` keep the leading
   entries of their main list (`undetected_techniques`, `blinded_detections`, `steps`)
