@@ -6981,7 +6981,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The detection claims that are blind or unassessed on a declared platform",
+        "summary": "The claims visible to the reader that are blind or unassessed on a declared platform",
         "tags": [
           "cyber"
         ]
@@ -7232,7 +7232,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The live techniques no detection claim covers, and coverage by tactic",
+        "summary": "The live techniques no claim visible to the reader covers, and coverage by tactic",
         "tags": [
           "cyber"
         ]
@@ -7503,7 +7503,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "A detection's true-positive precision over a trailing window",
+        "summary": "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader",
         "tags": [
           "cyber"
         ]
@@ -7623,7 +7623,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The log sources to add, in order, to unblind the most claims",
+        "summary": "The log sources to add, in order, to unblind the most claims visible to the reader",
         "tags": [
           "cyber"
         ]

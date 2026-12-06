@@ -724,8 +724,8 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 The cyber detect reads count only the claims and verdicts the reading actor may see, the
 rule the memory reads use: `team` or `shared` visibility, or owned by the actor (design:
 [`2026-12-05-n29-pre-cyber-visibility-design.md`](../superpowers/specs/2026-12-05-n29-pre-cyber-visibility-design.md)).
-A playbook reads as its run's actor, the CLI and MCP as the configured actor, and the
-server as the configured actor or `view_as`.
+A playbook reads as its run's actor, MCP as the configured actor, and the server as the
+configured actor or `view_as`.
 
 - **Writes default to `private`.** `claim` and `disposition` take an optional
   `visibility` on every surface (playbook arguments, `ClaimOpts`/`DispositionOpts`, the
@@ -748,7 +748,7 @@ server as the configured actor or `view_as`.
   that rests on A's `team` claim is not in A's retract blast radius.
 - **The stored functions stay actor-free.** `undetected-techniques($now)` and
   `claim-platforms($now)` remain in the schema for `gecko query` and playbooks, and count
-  every claim. The detect reads no longer call them: blindness is evaluated host-side
+  every claim. The detect reads do not call them: blindness is evaluated host-side
   over the visible claims (`detect/telemetry.rs`), pinned equal to `claim-platforms` by
   `the_evaluator_matches_claim_platforms`.
 - **A playbook's detect read can mix snapshots.** The sandbox's graph reader may give each

@@ -124,7 +124,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/db/{db}/cyber/coverage-gaps",
         Op {
             id: "cyberCoverageGaps",
-            summary: "The live techniques no detection claim covers, and coverage by tactic",
+            summary: "The live techniques no claim visible to the reader covers, and coverage by tactic",
             tag: TAG,
             errors: &READ_ERRORS,
         },
@@ -134,7 +134,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/db/{db}/cyber/blinded",
         Op {
             id: "cyberBlinded",
-            summary: "The detection claims that are blind or unassessed on a declared platform",
+            summary: "The claims visible to the reader that are blind or unassessed on a declared platform",
             tag: TAG,
             errors: &JUDGED_READ_ERRORS,
         },
@@ -144,7 +144,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/db/{db}/cyber/recommend-sources",
         Op {
             id: "cyberRecommendSources",
-            summary: "The log sources to add, in order, to unblind the most claims",
+            summary: "The log sources to add, in order, to unblind the most claims visible to the reader",
             tag: TAG,
             errors: &JUDGED_READ_ERRORS,
         },
@@ -154,7 +154,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/db/{db}/cyber/precision",
         Op {
             id: "cyberPrecision",
-            summary: "A detection's true-positive precision over a trailing window",
+            summary: "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader",
             tag: TAG,
             errors: &READ_ERRORS,
         },

@@ -2515,11 +2515,16 @@ async fn blinded_ignores_another_actors_private_claim() {
     );
 
     let (graph, edges) = detect_handles(&rig.test_db);
-    let other = cyber_extension_callback(graph, edges, run_ctx_as("someone-else"), base());
+    let other = cyber_extension_callback(graph.clone(), edges, run_ctx_as("someone-else"), base());
     let blinded = call(&other, "blinded", json!({})).expect("blinded");
     assert_eq!(blinded["blinded_detections"], json!([]), "{blinded}");
     let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
     assert_eq!(steps, json!({ "steps": [], "unfixable": [] }));
+    assert_eq!(
+        agent_nodes(&graph, "someone-else").await,
+        0,
+        "a read writes no agent node"
+    );
 }
 
 // ── visibility of coverage gaps and precision ───────────────────────────────

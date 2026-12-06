@@ -1538,6 +1538,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claimed_technique_is_live_unless_revoked_deprecated_or_retired() {
+        let claim = |technique: &str, extra: Value| {
+            let mut row = json!({
+                "concept_id": "detections/d", "technique_concept_id": technique,
+                "technique": "T1", "retired": null,
+            });
+            row.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            row
+        };
+        let graph = ScriptedReader::new(vec![vec![
+            claim("t/absent", json!({})),
+            claim(
+                "t/false",
+                json!({ "revoked": false, "deprecated": false, "retired_at": null }),
+            ),
+            claim("t/revoked", json!({ "revoked": true })),
+            claim("t/deprecated", json!({ "deprecated": true })),
+            claim("t/retired", json!({ "retired_at": "2026-01-01T00:00:00Z" })),
+        ]]);
+        let claims = visible_claims(&graph, &ActorId::new("a"), chrono::Utc::now())
+            .await
+            .expect("claims");
+        let live: BTreeMap<&str, bool> = claims
+            .iter()
+            .map(|(key, facts)| (key.technique_concept_id.as_str(), facts.live))
+            .collect();
+        assert_eq!(
+            live,
+            BTreeMap::from([
+                ("t/absent", true),
+                ("t/deprecated", false),
+                ("t/false", true),
+                ("t/retired", false),
+                ("t/revoked", false),
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn no_sensor_file_is_not_judgeable_on_sensor_file() {
         let graph = ScriptedReader::new(vec![vec![]]);
         let err = require_judgeable(&graph).await.expect_err("refused");

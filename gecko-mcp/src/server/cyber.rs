@@ -120,7 +120,8 @@ fn report<T: Serialize>(value: &T, lists: &[&str]) -> CallToolResult {
 #[tool_router(router = cyber_tool_router, vis = "pub(super)")]
 impl GeckoMcp {
     /// Lists the live ATT&CK techniques no detection claim holding now covers, each
-    /// with its tactics, and coverage by tactic.
+    /// with its tactics, and coverage by tactic. Counts only the claims the configured
+    /// actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -140,7 +141,8 @@ impl GeckoMcp {
 
     /// Lists the detection claims holding now that the synced sensors leave blind,
     /// or that ATT&CK cannot assess, on a declared platform, with what each blind
-    /// analytic lacks.
+    /// analytic lacks. Counts only the claims the configured actor may see: `team` or
+    /// `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -159,7 +161,8 @@ impl GeckoMcp {
     }
 
     /// Orders the ATT&CK log sources to collect so the most blind claims can run,
-    /// and lists the claims no log source can fix.
+    /// and lists the claims no log source can fix. Counts only the claims the
+    /// configured actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -178,7 +181,8 @@ impl GeckoMcp {
     }
 
     /// A detection's true-positive precision from the verdicts holding now that
-    /// were recorded within the trailing window; null when there are none.
+    /// were recorded within the trailing window; null when there are none. Counts only
+    /// the verdicts the configured actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberPrecisionInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)

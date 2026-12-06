@@ -121,9 +121,10 @@ pub(crate) async fn declared_platforms(
 }
 
 /// Every pair in `pairs` (technique concept id, platform) evaluated against the
-/// live sensors, from four reads: the pairs' live analytics, their requirements on
+/// live sensors, from three reads: the pairs' live analytics, their requirements on
 /// live data components, and the live sensors. A technique that is not live has no
-/// live analytics, so its pairs are unassessed.
+/// live analytics, so its pairs are unassessed; when no pair has a live analytic,
+/// only the first read runs.
 pub(crate) async fn telemetry(
     graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
@@ -177,6 +178,9 @@ pub(crate) async fn telemetry(
         .flatten()
         .map(|(_, id)| id.as_str())
         .collect();
+    if analytic_ids.is_empty() {
+        return Ok(evaluate(pairs, &analytics, &BTreeMap::new(), &[]));
+    }
     let id_rows: Vec<Vec<&str>> = analytic_ids.iter().map(|id| vec![*id]).collect();
     let requirement_rows = read_rows(
         graph,
@@ -318,25 +322,18 @@ fn check_requirements(
     let mut checks: Vec<RequirementCheck> = rows
         .iter()
         .map(|row| {
-            let ids = |keep: &dyn Fn(&LiveSensor) -> bool| -> Vec<String> {
-                let ids: BTreeSet<&str> = on_platform
-                    .iter()
-                    .filter(|s| keep(s))
-                    .map(|s| s.concept_id.as_str())
-                    .collect();
-                ids.into_iter().map(str::to_string).collect()
-            };
-            let collected = ids(&|s| s.log_source_keys.contains(&row.key));
-            let fallback = match &row.component_key {
-                Some(ck) => ids(&|s| s.component_keys.contains(ck)),
+            let collected = sensor_ids(&on_platform, |s| s.log_source_keys.contains(&row.key));
+            let fallback = || match &row.component_key {
+                Some(ck) => sensor_ids(&on_platform, |s| s.component_keys.contains(ck)),
                 None => vec![],
             };
             let status = if !collected.is_empty() {
                 RequirementStatus::CollectedByLogSource { sensors: collected }
-            } else if !fallback.is_empty() {
-                RequirementStatus::CoveredByFallback { sensors: fallback }
             } else {
-                RequirementStatus::Missing
+                match fallback() {
+                    sensors if sensors.is_empty() => RequirementStatus::Missing,
+                    sensors => RequirementStatus::CoveredByFallback { sensors },
+                }
             };
             RequirementCheck {
                 name: row.name.clone(),
@@ -353,6 +350,17 @@ fn check_requirements(
         (&a.key, &a.name, &a.component_concept_id).cmp(&(&b.key, &b.name, &b.component_concept_id))
     });
     checks
+}
+
+/// The concept ids of the sensors in `sensors` that `keep` accepts, sorted and
+/// distinct.
+fn sensor_ids(sensors: &[&LiveSensor], keep: impl Fn(&LiveSensor) -> bool) -> Vec<String> {
+    let ids: BTreeSet<&str> = sensors
+        .iter()
+        .filter(|s| keep(s))
+        .map(|s| s.concept_id.as_str())
+        .collect();
+    ids.into_iter().map(str::to_string).collect()
 }
 
 /// The analytics a report lists: one per attack-id (the smaller concept id), or per
@@ -468,6 +476,25 @@ mod tests {
             listed,
             [(Some("AN1"), "a/x"), (Some("AN2"), "a/z"), (None, "a/w")]
         );
+    }
+
+    #[tokio::test]
+    async fn no_pairs_reads_only_the_analytics() {
+        let graph = ScriptedReader::new(vec![]);
+        let t = telemetry(&graph, &BTreeSet::new())
+            .await
+            .expect("telemetry");
+        assert!(t.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairs_without_live_analytics_are_unassessed_without_reading_sensors() {
+        let graph = ScriptedReader::new(vec![vec![]]);
+        let t = telemetry(&graph, &[pair()].into())
+            .await
+            .expect("telemetry");
+        assert_eq!(t[&pair()].status, PlatformStatus::Unassessed);
+        assert!(t[&pair()].analytics.is_empty());
     }
 
     #[tokio::test]
