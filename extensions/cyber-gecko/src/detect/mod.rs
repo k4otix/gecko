@@ -19,26 +19,29 @@
 //!   live end of its `revoked-by` chain when it has one.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
-//! - `coverage_gaps` runs the persisted `undetected-techniques($now)` TypeDB function,
-//!   which skips retired, revoked and deprecated techniques. Each listed technique
-//!   carries its live `tactics`, and one with live sub-techniques carries
-//!   `sub_techniques`: how many are claimed, of how many. `by_tactic` gives each
-//!   live tactic's live technique count, its gap count and its gaps.
-//! - `blinded` checks each claim holding now against ATT&CK's detection model and the
-//!   synced sensor files. A claim's technique has detection strategies, each carried
-//!   out by one analytic per platform, and an analytic reads log sources for the data
-//!   components its requirements name. On each platform a sensor file declares,
-//!   `claim-platforms($now)` marks the claim *covered* when the technique's live
-//!   analytic there can run (it has a requirement, and a live sensor on that
-//!   platform collects each requirement's log source or covers its component as a
-//!   fallback), *blind* when it cannot, and *unassessed* when ATT&CK gives no live
-//!   analytic there or the technique itself is retired, revoked or deprecated. The
-//!   report lists each claim with a blind or unassessed platform, what each blind
-//!   analytic lacks (`analytic-gaps`, grouped by log source), and the sensors'
-//!   fallback components that match no live data component. A claim on a retired
-//!   technique also carries its `retired_technique` id and `replaced_by`, the
-//!   attack-id of its live replacement or null. A graph with no sensor
-//!   file or no detection strategies is an error, never an empty report.
+//! - The reads count only the claims and verdicts the reading actor may see: those
+//!   with `team` or `shared` visibility, and the actor's own. A claim or verdict is
+//!   written `private` unless its request names a visibility.
+//! - `coverage_gaps` lists the live techniques (not retired, revoked or deprecated)
+//!   with no visible claim holding now. Each listed technique carries its live
+//!   `tactics`, and one with live sub-techniques carries `sub_techniques`: how many
+//!   are claimed, of how many. `by_tactic` gives each live tactic's live technique
+//!   count, its gap count and its gaps.
+//! - `blinded` checks each visible claim holding now against ATT&CK's detection model
+//!   and the synced sensor files. A claim's technique has detection strategies, each
+//!   carried out by one analytic per platform, and an analytic reads log sources for
+//!   the data components its requirements name. On each platform a sensor file
+//!   declares, the claim is *covered* when one of the technique's live analytics
+//!   there can run (it has a requirement, and a live sensor on that platform collects
+//!   each requirement's log source or covers its component as a fallback), *blind*
+//!   when none can, and *unassessed* when ATT&CK gives no live analytic there or the
+//!   technique itself is retired, revoked or deprecated. The `telemetry` module
+//!   evaluates this host-side. The report lists each claim with a blind or
+//!   unassessed platform, what each blind analytic lacks (grouped by log source), and
+//!   the sensors' fallback components that match no live data component. A claim on
+//!   a retired technique also carries its `retired_technique` id and `replaced_by`,
+//!   the attack-id of its live replacement or null. A graph with no sensor file or
+//!   no detection strategies is an error, never an empty report.
 //! - `recommend_sources` turns the blind claims into an ordered list of ATT&CK log
 //!   sources to add. Each step adds one analytic's remaining missing log sources on
 //!   one platform, chosen greedily for the most (claim, platform) pairs unblinded per
@@ -46,8 +49,8 @@
 //!   `no-requirements` when every live analytic there names no live log source, and
 //!   `no-analytic` when the platform is unassessed. It errors on the same graphs as
 //!   `blinded`.
-//! - `precision` counts dispositions in a time window and computes true-positive
-//!   precision host-side.
+//! - `precision` counts the visible dispositions in a time window and computes
+//!   true-positive precision host-side.
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
@@ -138,10 +141,10 @@ async fn dispatch(
             let reply = disposition(graph, edges, ctx, disposition_request(&args)?).await;
             to_json(reply)
         }
-        "coverage_gaps" => to_json(coverage_gaps(graph, now).await),
+        "coverage_gaps" => to_json(coverage_gaps(graph, &ctx.actor, now).await),
         "blinded" => to_json(blinded(graph, &ctx.actor, now).await),
         "recommend_sources" => to_json(recommend_sources(graph, &ctx.actor, now).await),
-        "precision" => to_json(precision(graph, now, precision_request(&args)?).await),
+        "precision" => to_json(precision(graph, &ctx.actor, now, precision_request(&args)?).await),
         other => Err(format!("unknown detect function {other:?}")),
     }
 }
@@ -347,31 +350,41 @@ pub async fn disposition(
     })
 }
 
-/// Live techniques with no detection claim holding now (the
-/// `undetected-techniques($now)` TypeDB function), each with the ATT&CK ids of its
-/// live tactics. A technique with live sub-techniques also carries how many of
+/// Live techniques with no detection claim holding now that `actor` may see, each
+/// with the ATT&CK ids of its live tactics. A technique with live sub-techniques also carries how many of
 /// them have a claim holding now. `by_tactic` gives each live tactic's count of live
 /// techniques, how many of them are gaps, and those gaps.
 pub async fn coverage_gaps(
     graph: &dyn GraphReader,
+    actor: &ActorId,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<CoverageGaps, DetectError> {
-    let rows = graph
-        .read(
-            "given $now: datetime; \
-             match let $t in undetected-techniques($now); \
-             fetch { \"concept_id\": $t.concept-id, \"attack_id\": $t.attack-id };",
-            &["now".into()],
-            &[GraphValue::Datetime(now)],
-        )
-        .await?;
+    let rows = read(
+        graph,
+        &format!(
+            "match $t isa attack-pattern; {} \
+             fetch {{ \"concept_id\": $t.concept-id, \"attack_id\": $t.attack-id }};",
+            live("t")
+        ),
+        &[],
+        &[],
+    )
+    .await?;
+    let claimed: BTreeSet<String> = visible_claims(graph, actor, now)
+        .await?
+        .into_keys()
+        .map(|key| key.technique_concept_id)
+        .collect();
 
     // Gap technique concept id -> its ATT&CK id. A live sub-technique is claimed
     // exactly when it is not in the gap list, which applies the same liveness.
-    let gap_ids: BTreeMap<String, Option<String>> = rows
-        .iter()
-        .map(|row| Ok((field(row, "concept_id")?, opt_str(row, "attack_id"))))
-        .collect::<Result<_, DetectError>>()?;
+    let mut gap_ids: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for row in &rows {
+        let concept_id = field(row, "concept_id")?;
+        if !claimed.contains(&concept_id) {
+            gap_ids.insert(concept_id, opt_str(row, "attack_id"));
+        }
+    }
     let sub_rows = read(
         graph,
         &format!(
@@ -1061,10 +1074,12 @@ fn window_cutoff(
 }
 
 /// True-positive precision of a detection over a trailing time window, computed
-/// host-side from the dispositions recorded against it that hold at the run's
-/// `occurred_at` and whose holding interval started inside the window.
+/// host-side from the dispositions recorded against it that `actor` may see, that
+/// hold at the run's `occurred_at` and whose holding interval started inside the
+/// window.
 pub async fn precision(
     graph: &dyn GraphReader,
+    actor: &ActorId,
     now: chrono::DateTime<chrono::Utc>,
     req: PrecisionRequest,
 ) -> Result<Precision, DetectError> {
@@ -1074,19 +1089,24 @@ pub async fn precision(
 
     let rows = graph
         .read(
-            "given $l: string, $cut: datetime, $now: datetime; \
-             match $lc isa concept, has concept-id $lcid; $lcid == $l; \
-                   $d isa alert-disposition, \
-                     links (dispositioned-logic: $lc, disposition-belief: $bel), \
-                     has detection-verdict $v; \
-                   true == holds-at($bel, $now); \
-                   let $t in held-since($bel, $now); $t >= $cut; \
-             fetch { \"verdict\": $v };",
-            &["l".into(), "cut".into(), "now".into()],
+            &format!(
+                "given $l: string, $cut: datetime, $now: datetime, $actor: string; \
+                 match $lc isa concept, has concept-id $lcid; $lcid == $l; \
+                       $d isa alert-disposition, \
+                         links (dispositioned-logic: $lc, disposition-belief: $bel), \
+                         has detection-verdict $v; \
+                       true == holds-at($bel, $now); \
+                       let $t in held-since($bel, $now); $t >= $cut; \
+                       {} \
+                 fetch {{ \"verdict\": $v }};",
+                visible_to_actor("$bel", "v", "actor")
+            ),
+            &["l".into(), "cut".into(), "now".into(), "actor".into()],
             &[
                 GraphValue::from(logic_id.as_str()),
                 GraphValue::Datetime(cutoff),
                 GraphValue::Datetime(now),
+                GraphValue::from(actor.0.as_str()),
             ],
         )
         .await?;

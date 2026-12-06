@@ -184,7 +184,7 @@ impl Database {
         let doing = "reading coverage gaps";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::coverage_gaps(&reader, Utc::now())
+        let report = detect::coverage_gaps(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(CoverageGapsOutcome {
@@ -230,9 +230,10 @@ impl Database {
         let req = PrecisionRequest::new(opts.logic_id, opts.window)
             .map_err(|e| self.detect_error(e, doing))?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::precision(&reader, Utc::now(), req)
-            .await
-            .map_err(|e| self.detect_read_error(e, doing))?;
+        let report =
+            detect::precision(&reader, &ActorId::new(self.actor.as_str()), Utc::now(), req)
+                .await
+                .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(PrecisionOutcome {
             database: self.name.clone(),
             report,

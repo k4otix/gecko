@@ -1,6 +1,6 @@
 // End-to-end proof of the cyber-gecko detect host bridge: claim writes a real
 // detection belief + technique-detection edge through the belief-edge seam,
-// coverage_gaps and blinded run the persisted TypeDB functions, and
+// coverage_gaps and blinded read the claims the run's actor may see, and
 // disposition/precision compute over real dispositions. The blinded cases each
 // sync a sensor file over the ATT&CK fixture and assert the whole report. Exercises the sync->async
 // bridge over a read-only graph handle and an edge writer bound to cyber-gecko.
@@ -2520,4 +2520,118 @@ async fn blinded_ignores_another_actors_private_claim() {
     assert_eq!(blinded["blinded_detections"], json!([]), "{blinded}");
     let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
     assert_eq!(steps, json!({ "steps": [], "unfixable": [] }));
+}
+
+// ── visibility of coverage gaps and precision ───────────────────────────────
+
+/// How many `agent` nodes carry `actor`'s id.
+async fn agent_nodes(graph: &Arc<dyn GraphReader>, actor: &str) -> usize {
+    graph
+        .read(
+            "given $id: string; match $a isa agent, has agent-id $aid; $aid == $id; \
+             fetch { \"id\": $aid };",
+            &["id".into()],
+            &[actor.into()],
+        )
+        .await
+        .expect("read agents")
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_actor_sees_team_claims_and_no_private_ones() {
+    let test_db = TestDb::new("gecko_test_detect_fresh_actor");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let owner = cyber_extension_callback(graph.clone(), edges.clone(), run_ctx(LOGIC_ID), base());
+    let fresh = cyber_extension_callback(graph.clone(), edges, run_ctx_as("fresh-actor"), base());
+    let claim = |visibility: &str| {
+        call(
+            &owner,
+            "claim",
+            json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                    "method": "external-tool", "confidence": 0.9, "visibility": visibility }),
+        )
+        .expect("claim");
+    };
+    let gaps_of = |cb: &ExtensionCallback| {
+        call(cb, "coverage_gaps", json!({})).expect("coverage_gaps")["undetected_techniques"]
+            .as_array()
+            .expect("a gap list")
+            .len()
+    };
+
+    claim("private");
+    assert_eq!(gaps_of(&owner), 0, "the owner sees its private claim");
+    assert_eq!(gaps_of(&fresh), 1, "another actor does not");
+    claim("team");
+    assert_eq!(gaps_of(&fresh), 0, "a team claim is seen by every actor");
+
+    for (verdict, visibility) in [("true-positive", "private"), ("false-positive", "team")] {
+        call(
+            &owner,
+            "disposition",
+            json!({ "logic_id": LOGIC_ID, "verdict": verdict, "visibility": visibility }),
+        )
+        .expect("disposition");
+    }
+    let precision = |cb: &ExtensionCallback| {
+        call(
+            cb,
+            "precision",
+            json!({ "logic_id": LOGIC_ID, "window": 3600 }),
+        )
+        .expect("precision")
+    };
+    let mine = precision(&owner);
+    assert_eq!(
+        (
+            mine["true_positives"].clone(),
+            mine["false_positives"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    let theirs = precision(&fresh);
+    assert_eq!(
+        (
+            theirs["true_positives"].clone(),
+            theirs["false_positives"].clone()
+        ),
+        (json!(0), json!(1)),
+        "{theirs}"
+    );
+    assert_eq!(
+        agent_nodes(&graph, "fresh-actor").await,
+        0,
+        "a read writes no agent node"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coverage_gaps_matches_undetected_techniques_for_the_owner() {
+    let test_db = TestDb::new("gecko_test_detect_gaps_parity");
+    let cb = structure_bridge(&test_db).await;
+    claim_technique(&cb, structure::SUB1_ATTACK_ID);
+    let (graph, _) = detect_handles(&test_db);
+    let expected: BTreeSet<String> = graph
+        .read(
+            "given $now: datetime; match let $t in undetected-techniques($now); \
+             fetch { \"id\": $t.concept-id };",
+            &["now".into()],
+            &[gecko_extension_api::GraphValue::Datetime(chrono::Utc::now())],
+        )
+        .await
+        .expect("undetected-techniques")
+        .iter()
+        .map(|r| r["id"].as_str().expect("an id").to_string())
+        .collect();
+    let gaps = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
+    let ours: BTreeSet<String> = gaps["undetected_techniques"]
+        .as_array()
+        .expect("a gap list")
+        .iter()
+        .map(|r| r["concept_id"].as_str().expect("a concept id").to_string())
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(ours, expected);
 }
