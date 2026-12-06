@@ -255,3 +255,138 @@ async fn precision_refuses_a_bad_window() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["field"], "id", "{body}");
 }
+
+/// The visibility of belief `id`, read as the configured actor through the belief list.
+async fn visibility_of(name: &str, id: &str) -> String {
+    for visibility in ["private", "team", "shared"] {
+        let (status, page) = send(
+            state_with(cyber_runtime(), ServerConfig::default()),
+            Method::GET,
+            &format!("/api/v0/db/{name}/memory/beliefs?visibility={visibility}&limit=100"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{page}");
+        if page["beliefs"]
+            .as_array()
+            .expect("beliefs")
+            .iter()
+            .any(|b| b["id"] == id)
+        {
+            return visibility.to_string();
+        }
+    }
+    panic!("belief {id} not listed");
+}
+
+fn claim_body(visibility: Option<&str>) -> Value {
+    let mut body = json!({
+        "logic_id": "detections/encoded_powershell",
+        "technique_id": "T1059.001",
+        "method": "external-tool",
+        "confidence": 0.8,
+    });
+    if let Some(v) = visibility {
+        body["visibility"] = json!(v);
+    }
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn view_as_an_unknown_actor_sees_team_claims_only() {
+    let db = seeded().await;
+    let (status, claim) = cyber(Method::POST, &db.0, "claim", Some(claim_body(None))).await;
+    assert_eq!(status, 200, "{claim}");
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(
+            json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
+                     "method": "external-tool" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+
+    let (status, gaps) = cyber(Method::GET, &db.0, "coverage-gaps?view_as=nobody", None).await;
+    assert_eq!(status, 200, "{gaps}");
+    assert_eq!(gaps["actor"], "nobody");
+    assert!(
+        undetected(&gaps).contains(&"T1059.001"),
+        "a private claim: {gaps}"
+    );
+    for tail in ["blinded?view_as=nobody", "recommend-sources?view_as=nobody"] {
+        let (status, body) = cyber(Method::GET, &db.0, tail, None).await;
+        assert_eq!(status, 200, "{tail}: {body}");
+        assert_eq!(body["actor"], "nobody", "{tail}");
+    }
+    let (status, precision) = cyber(
+        Method::GET,
+        &db.0,
+        "precision?id=detections/encoded_powershell&window=86400&view_as=nobody",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{precision}");
+    assert_eq!(precision["actor"], "nobody");
+    assert_eq!(
+        precision["true_positives"], 0,
+        "a private verdict: {precision}"
+    );
+
+    let (status, _) = cyber(Method::POST, &db.0, "claim", Some(claim_body(Some("team")))).await;
+    assert_eq!(status, 200);
+    let (_, gaps) = cyber(Method::GET, &db.0, "coverage-gaps?view_as=nobody", None).await;
+    assert!(
+        !undetected(&gaps).contains(&"T1059.001"),
+        "a team claim: {gaps}"
+    );
+    let (_, mine) = cyber(Method::GET, &db.0, "coverage-gaps", None).await;
+    assert_eq!(mine["actor"], "system");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_claim_visibility_is_refused() {
+    let db = seeded().await;
+    let (status, body) = cyber(
+        Method::POST,
+        &db.0,
+        "claim",
+        Some(claim_body(Some("public"))),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON", "{body}");
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("visibility") && message.contains("unknown value `public`"),
+        "{message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_claims_and_verdicts_round_trip() {
+    let db = seeded().await;
+    let (status, claim) = cyber(Method::POST, &db.0, "claim", Some(claim_body(Some("team")))).await;
+    assert_eq!(status, 200, "{claim}");
+    assert_eq!(
+        visibility_of(&db.0, claim["belief_id"].as_str().unwrap()).await,
+        "team"
+    );
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(
+            json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
+                     "method": "external-tool", "visibility": "shared" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+    assert_eq!(
+        visibility_of(&db.0, verdict["belief_id"].as_str().unwrap()).await,
+        "shared"
+    );
+}

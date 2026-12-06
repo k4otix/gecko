@@ -1,19 +1,22 @@
-//! The cyber detection routes. Reads take no `view_as` and consult no actor; the
-//! two writes run as the configured actor with a `manual` source in a fresh memory
-//! session, under a shared hold on the database. Every route is `403
-//! FEATURE_DISABLED` unless the config enables the cyber extension.
+//! The cyber detection routes. Reads count only the claims and verdicts the actor
+//! may see, as the configured actor or as `view_as`; the two writes run as the
+//! configured actor with a `manual` source in a fresh memory session, under a shared
+//! hold on the database, and write the visibility the body names (`private` when it
+//! names none). Every route is `403 FEATURE_DISABLED` unless the config enables the
+//! cyber extension.
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use gecko_runtime::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
-    DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, PrecisionOpts,
-    PrecisionOutcome, PrecisionWindow, ProvenanceSource, SourceRecommendationOutcome, kebab,
+    DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, KebabVisibility,
+    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource,
+    SourceRecommendationOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::db::{PlainDb, WriteDb};
+use crate::db::{ReadDb, WriteDb};
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
@@ -88,6 +91,10 @@ pub struct ClaimBody {
     /// The memory ids the claim is derived from, each named once.
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// Who may see the claim; `private` when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
 }
 
 /// A verdict on a detection's alert.
@@ -105,6 +112,10 @@ pub struct DispositionBody {
     /// The memory ids the verdict is derived from, each named once.
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// Who may see the verdict; `private` when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
 }
 
 /// Adds the cyber routes to `r`.
@@ -205,24 +216,27 @@ fn hold(state: &AppState, db: &WriteDb) -> Result<HoldGuard, ApiError> {
         .map_err(ApiError::from)
 }
 
-async fn coverage_gaps(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<CoverageGapsOutcome> {
+async fn coverage_gaps(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+) -> ApiResult<CoverageGapsOutcome> {
     Ok(ApiJson(db.coverage_gaps().await?))
 }
 
-async fn blinded(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<BlindedOutcome> {
+async fn blinded(_: CyberEnabled, ReadDb { db, .. }: ReadDb) -> ApiResult<BlindedOutcome> {
     Ok(ApiJson(db.blinded().await?))
 }
 
 async fn recommend_sources(
     _: CyberEnabled,
-    PlainDb(db): PlainDb,
+    ReadDb { db, .. }: ReadDb,
 ) -> ApiResult<SourceRecommendationOutcome> {
     Ok(ApiJson(db.recommend_sources().await?))
 }
 
 async fn precision(
     _: CyberEnabled,
-    PlainDb(db): PlainDb,
+    ReadDb { db, .. }: ReadDb,
     ApiQuery(q): ApiQuery<PrecisionQuery>,
 ) -> ApiResult<PrecisionOutcome> {
     let logic_id = required_id(&q.id)?;
@@ -248,7 +262,7 @@ async fn claim(
         method: body.method,
         confidence: body.confidence,
         evidence: body.evidence,
-        visibility: gecko_runtime::Visibility::Private,
+        visibility: body.visibility.unwrap_or(Visibility::Private),
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();
@@ -267,7 +281,7 @@ async fn disposition(
         verdict: body.verdict,
         method: body.method,
         evidence: body.evidence,
-        visibility: gecko_runtime::Visibility::Private,
+        visibility: body.visibility.unwrap_or(Visibility::Private),
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();

@@ -1092,6 +1092,20 @@
           "technique_id": {
             "description": "The ATT&CK id of the technique it detects.",
             "type": "string"
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the claim; `private` when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1877,6 +1891,20 @@
           "verdict": {
             "$ref": "#/components/schemas/DetectionVerdict",
             "description": "The verdict."
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the verdict; `private` when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6850,6 +6878,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -7089,6 +7126,15 @@
             "in": "path",
             "name": "db",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -7336,6 +7382,15 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "The detection logic's concept id.",
             "in": "query",
             "name": "id",
@@ -7462,6 +7517,15 @@
             "in": "path",
             "name": "db",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
             "schema": {
               "type": "string"
             }
