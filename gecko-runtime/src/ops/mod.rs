@@ -8,9 +8,9 @@ use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
-use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
+use gecko_engine::syncer::bundle::{SyncResult, sync_bundle_with};
 use gecko_extension_api::{
-    EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SemanticIndex,
+    EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SemanticIndex, SyncHook,
 };
 use tracing::{debug, info};
 
@@ -98,30 +98,38 @@ where
 
 /// Ensures the database schema (applied idempotently, so one call serves a fresh
 /// database or a shared one) and syncs a parsed bundle, running `extension_writes`
-/// in the same transaction.
+/// and then `hook` in the same transaction.
 pub(crate) async fn sync_manifest(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
+    hook: Option<&dyn SyncHook>,
 ) -> Result<SyncResult, RuntimeError> {
     apply_all_schemas(db, extensions, None)
         .await
         .map_err(|e| e.context("Failed to ensure database schema"))?;
-    sync_bundle_applied(db, manifest, extension_writes).await
+    sync_bundle_applied(db, manifest, extension_writes, hook).await
 }
 
 /// Syncs a parsed bundle into a database whose schema the caller has already
-/// applied, running `extension_writes` in the same transaction.
+/// applied, running `extension_writes` and then `hook` in the same transaction.
 pub(crate) async fn sync_bundle_applied(
     db: &mut TypeDbRouter,
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
+    hook: Option<&dyn SyncHook>,
 ) -> Result<SyncResult, RuntimeError> {
     let address = db.address().to_string();
-    sync_bundle(db, manifest, extension_writes, mem_gecko::BELIEF_TIER_ROOT)
-        .await
-        .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
+    sync_bundle_with(
+        db,
+        manifest,
+        extension_writes,
+        hook,
+        mem_gecko::BELIEF_TIER_ROOT,
+    )
+    .await
+    .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
 }
 
 /// Applies the core schema (embedded or a custom file) plus every extension
@@ -643,7 +651,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let manifest = gecko_engine::okf::parser::parse_bundle(dir.path()).unwrap();
-        let err = sync_manifest(&mut db, &[mem_gecko::extension()], &manifest, &[])
+        let err = sync_manifest(&mut db, &[mem_gecko::extension()], &manifest, &[], None)
             .await
             .unwrap_err();
         assert!(

@@ -60,7 +60,7 @@ mod report;
 mod request;
 mod telemetry;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 pub use error::DetectError;
 pub use report::*;

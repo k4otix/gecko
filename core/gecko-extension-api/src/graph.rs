@@ -241,6 +241,15 @@ pub trait GraphStore: GraphReader {
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError>;
 }
 
+/// More writes for a sync's own transaction, computed from what that transaction
+/// already holds: it runs after the sync's extension writes and reads through the
+/// same transaction, so its writes commit or roll back with the sync.
+#[async_trait]
+pub trait SyncHook: Send + Sync {
+    /// The writes to run next in the sync's transaction, read through `graph`.
+    async fn writes(&self, graph: &dyn GraphReader) -> Result<Vec<GraphWrite>, EpistemicError>;
+}
+
 /// Whether `label` is a TypeQL identifier safe to interpolate into query text: ASCII
 /// alphanumeric, `-` or `_`, non-empty, with no leading digit. A schema label cannot
 /// be a query parameter, so every label read from outside the query's author is

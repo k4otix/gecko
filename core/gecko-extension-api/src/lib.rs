@@ -57,7 +57,7 @@ pub use epistemic::{
 };
 pub use error::EpistemicError;
 pub use graph::{
-    GraphReader, GraphStore, GraphValue, GraphWrite, RowCountMismatch, is_schema_label,
+    GraphReader, GraphStore, GraphValue, GraphWrite, RowCountMismatch, SyncHook, is_schema_label,
     validate_read_rows,
 };
 pub use guest_value::{shown, whole_number};

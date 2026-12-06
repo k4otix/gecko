@@ -209,6 +209,70 @@ async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
     assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
 }
 
+mod stix_resync {
+    use super::*;
+    use gecko_runtime::{QueryOpts, QueryPayload};
+    use serde_json::{Value, json};
+
+    const GROUP: &str = "intrusion-set--00000000-0000-4000-8000-0000000000f1";
+    const T1: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f2";
+    const T2: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f3";
+
+    fn object(ty: &str, id: &str, attack_id: &str) -> Value {
+        json!({ "type": ty, "id": id, "name": attack_id,
+                "external_references": [{ "source_name": "mitre-attack", "external_id": attack_id }] })
+    }
+
+    fn uses(n: u32, target: &str) -> Value {
+        json!({ "type": "relationship",
+                "id": format!("relationship--00000000-0000-4000-8000-{n:012}"),
+                "relationship_type": "uses", "source_ref": GROUP, "target_ref": target })
+    }
+
+    fn bundle(sros: Vec<Value>) -> String {
+        let mut objects = vec![
+            object("intrusion-set", GROUP, "G0001"),
+            object("attack-pattern", T1, "T0001"),
+            object("attack-pattern", T2, "T0002"),
+        ];
+        objects.extend(sros);
+        json!({ "type": "bundle", "objects": objects }).to_string()
+    }
+
+    async fn uses_links(db: &Database) -> usize {
+        match db
+            .query(
+                "match $g isa intrusion-set; $r isa uses, links (user: $g, used: $t);",
+                QueryOpts::default(),
+            )
+            .await
+            .expect("query")
+            .payload
+        {
+            QueryPayload::Rows { rows } => rows.len(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_stix_resync_drops_a_removed_uses_link() {
+        let name = unique("gecko_cyber_uses_resync");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("first.json");
+        std::fs::write(&first, bundle(vec![uses(1, T1), uses(2, T2)])).expect("write");
+        db.sync_stix(&first, None).await.expect("first sync");
+        assert_eq!(uses_links(&db).await, 2);
+
+        let second = tmp.path().join("second.json");
+        std::fs::write(&second, bundle(vec![uses(1, T1)])).expect("write");
+        db.sync_stix(&second, None).await.expect("re-sync");
+        assert_eq!(uses_links(&db).await, 1);
+    }
+}
+
 mod writes {
     use gecko_runtime::config::SemanticIndexConfig;
     use gecko_runtime::{

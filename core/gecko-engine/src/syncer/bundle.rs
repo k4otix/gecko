@@ -44,9 +44,9 @@ use typedb_driver::answer::ConceptRow;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use gecko_extension_api::GraphWrite;
+use gecko_extension_api::{EpistemicError, GraphWrite, SyncHook};
 
-use crate::db::graph_store::run_writes;
+use crate::db::graph_store::{TxReader, run_writes};
 use crate::db::required::{defines_attribute, defines_relation, required_attributes};
 use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
@@ -226,9 +226,32 @@ pub async fn sync_bundle(
     extension_writes: &[GraphWrite],
     belief_tier_root: &str,
 ) -> Result<SyncResult, DbError> {
-    let synced = sync_in_one_transaction(db, manifest, extension_writes, belief_tier_root).await;
+    sync_bundle_with(db, manifest, extension_writes, None, belief_tier_root).await
+}
+
+/// [`sync_bundle`], running `hook` after the extension writes, in the same
+/// transaction: it reads through the transaction, so it sees this sync's writes,
+/// and its own writes commit or roll back with the sync.
+pub async fn sync_bundle_with(
+    db: &mut TypeDbRouter,
+    manifest: &OkfBundle,
+    extension_writes: &[GraphWrite],
+    hook: Option<&dyn SyncHook>,
+    belief_tier_root: &str,
+) -> Result<SyncResult, DbError> {
+    let synced =
+        sync_in_one_transaction(db, manifest, extension_writes, hook, belief_tier_root).await;
     // A server lost inside the transaction is reported by a query, not the router.
     synced.map_err(|e| db.observe(e))
+}
+
+/// The sync's error for a failed hook: a lost server stays
+/// [`DbError::Unreachable`], so the router still learns of it.
+fn hook_error(e: EpistemicError) -> DbError {
+    match e {
+        EpistemicError::Unreachable(message) => DbError::Unreachable(message),
+        other => DbError::Query(format!("sync hook: {other}")),
+    }
 }
 
 /// [`sync_bundle`], leaving a lost server for it to report to the router.
@@ -236,6 +259,7 @@ async fn sync_in_one_transaction(
     db: &mut TypeDbRouter,
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
+    hook: Option<&dyn SyncHook>,
     belief_tier_root: &str,
 ) -> Result<SyncResult, DbError> {
     // One instant stamps the bundle's `synced-at` and any retirement in this sync.
@@ -420,6 +444,12 @@ async fn sync_in_one_transaction(
     run_writes(&tx, extension_writes)
         .await
         .map_err(|e| e.into_db_error("extension write"))?;
+    if let Some(hook) = hook {
+        let writes = hook.writes(&TxReader(&tx)).await.map_err(hook_error)?;
+        run_writes(&tx, &writes)
+            .await
+            .map_err(|e| e.into_db_error("sync hook write"))?;
+    }
     collect_unlinked_external_resources(&tx).await?;
 
     // 10. Refuse to commit any change to the belief tier. Returning drops the
@@ -1741,6 +1771,19 @@ mod tests {
     /// belief-write path or the semantic accelerator. This module names none of
     /// those types (the guardrail doc-comment above is worded to avoid them, so
     /// this is a real check, not a tautology).
+    #[test]
+    fn a_hook_error_keeps_unreachable_typed() {
+        use gecko_extension_api::EpistemicError;
+        assert!(matches!(
+            hook_error(EpistemicError::Unreachable("gone".into())),
+            DbError::Unreachable(m) if m == "gone"
+        ));
+        assert!(matches!(
+            hook_error(EpistemicError::Storage("bad row".into())),
+            DbError::Query(m) if m.contains("sync hook") && m.contains("bad row")
+        ));
+    }
+
     #[test]
     fn syncer_stays_on_the_record_path() {
         // Scan only the production code (everything before this `#[cfg(test)]`

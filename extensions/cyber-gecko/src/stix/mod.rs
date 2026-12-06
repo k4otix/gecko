@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use gecko_extension_api::okf::{OkfBundle, OkfConcept, TypedAttrValue, TypedAttribute};
-use gecko_extension_api::{GraphValue, GraphWrite};
+use gecko_extension_api::{EpistemicError, GraphReader, GraphValue, GraphWrite, SyncHook};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -929,6 +929,74 @@ pub fn cyber_post_sync(rels: &StixRelations) -> Vec<GraphWrite> {
     writes.extend(inserts);
     writes.extend(replacement_writes(rels));
     writes
+}
+
+/// Every stored `uses` link, by its two players' concept ids. One unparameterized
+/// read: a per-source lookup by concept id costs a scan per row, which over a
+/// full ATT&CK bundle outlasts the sync's transaction.
+const STORED_USES: &str = "match $r isa uses, links (user: $u, used: $t); \
+           $u has concept-id $uid; $t has concept-id $tid; \
+     fetch { \"src\": $uid, \"tgt\": $tid };";
+
+/// Deletes the `uses` link between the two concepts a row names.
+const DELETE_USES: &str = "given $src: string, $tgt: string; \
+     match $s has concept-id $sid; $sid == $src; \
+           $t has concept-id $tid; $tid == $tgt; \
+           $r isa uses, links (user: $s, used: $t); \
+     delete $r;";
+
+/// The write deleting every stored `uses` link whose source is in the bundle but
+/// whose pair the bundle no longer asserts, or no write when there is none. The
+/// typed `uses` inserts are additive, so this is what drops a link MITRE removed,
+/// revoked or deprecated.
+pub async fn uses_removals(
+    graph: &dyn GraphReader,
+    rels: &StixRelations,
+) -> Result<Vec<GraphWrite>, EpistemicError> {
+    if rels.uses_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kept: BTreeSet<(&str, &str)> = rels
+        .typed
+        .iter()
+        .filter(|r| r.rel_type == "uses")
+        .map(|r| (r.source.as_str(), r.target.as_str()))
+        .collect();
+    let sources: BTreeSet<&str> = rels.uses_sources.iter().map(String::as_str).collect();
+    let stored = graph.read(STORED_USES, &[], &[]).await?;
+    let mut dropped = BTreeSet::new();
+    for doc in &stored {
+        let (Some(src), Some(tgt)) = (get_str(doc, "src"), get_str(doc, "tgt")) else {
+            return Err(EpistemicError::Storage(format!(
+                "a stored uses pair without string src and tgt: {doc}"
+            )));
+        };
+        if sources.contains(src) && !kept.contains(&(src, tgt)) {
+            dropped.insert((src, tgt));
+        }
+    }
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![GraphWrite {
+        query: DELETE_USES.to_string(),
+        vars: vec!["src".to_string(), "tgt".to_string()],
+        rows: dropped
+            .into_iter()
+            .map(|(src, tgt)| vec![GraphValue::from(src), GraphValue::from(tgt)])
+            .collect(),
+        expect_rows: None,
+    }])
+}
+
+/// The sync hook of a STIX import: [`uses_removals`] for its relations.
+pub struct UsesResync<'a>(pub &'a StixRelations);
+
+#[async_trait::async_trait]
+impl SyncHook for UsesResync<'_> {
+    async fn writes(&self, graph: &dyn GraphReader) -> Result<Vec<GraphWrite>, EpistemicError> {
+        uses_removals(graph, self.0).await
+    }
 }
 
 /// The `observed-as` roles, which the schema requires but no adapter writes; its
@@ -1938,6 +2006,59 @@ mod tests {
         assert_eq!(
             rels.uses_sources,
             sorted(vec![derive_id(INTRUSION_SET), derive_id(TOOL)])
+        );
+    }
+
+    fn pair(src: &str, tgt: &str) -> Value {
+        serde_json::json!({ "src": src, "tgt": tgt })
+    }
+
+    fn row(src: &str, tgt: &str) -> Vec<GraphValue> {
+        vec![GraphValue::from(src), GraphValue::from(tgt)]
+    }
+
+    #[tokio::test]
+    async fn uses_removals_deletes_only_dropped_pairs() {
+        let rels = StixRelations {
+            typed: vec![rel("g1", "t1", "intrusion-set", "attack-pattern", "uses")],
+            uses_sources: vec!["g1".into(), "sw".into()],
+            ..StixRelations::default()
+        };
+        // One read of every stored pair; `other` is no source of this bundle.
+        let graph = crate::detect::testing::ScriptedReader::new(vec![vec![
+            pair("g1", "t1"),
+            pair("g1", "t2"),
+            pair("sw", "t3"),
+            pair("other", "t4"),
+        ]]);
+        let writes = uses_removals(&graph, &rels).await.expect("removals");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].vars, ["src", "tgt"]);
+        assert!(writes[0].query.contains("delete $r;"));
+        assert_eq!(writes[0].rows, [row("g1", "t2"), row("sw", "t3")]);
+    }
+
+    #[tokio::test]
+    async fn no_dropped_pairs_no_write() {
+        let rels = StixRelations {
+            typed: vec![rel("g1", "t1", "intrusion-set", "attack-pattern", "uses")],
+            uses_sources: vec!["g1".into()],
+            ..StixRelations::default()
+        };
+        let graph = crate::detect::testing::ScriptedReader::new(vec![vec![pair("g1", "t1")]]);
+        assert!(
+            uses_removals(&graph, &rels)
+                .await
+                .expect("removals")
+                .is_empty()
+        );
+        let none = StixRelations::default();
+        let unread = crate::detect::testing::ScriptedReader::new(vec![]);
+        assert!(
+            uses_removals(&unread, &none)
+                .await
+                .expect("removals")
+                .is_empty()
         );
     }
 

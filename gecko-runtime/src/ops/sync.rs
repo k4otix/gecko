@@ -190,7 +190,7 @@ impl Database {
         }
 
         let mut db = self.inner.router(&self.name);
-        let result = sync_manifest(&mut db, &extensions, &manifest, &[])
+        let result = sync_manifest(&mut db, &extensions, &manifest, &[], None)
             .await
             .map_err(|e| self.inner.with_mode(e))?;
         self.observer.event(RuntimeEvent::SyncCompleted {
@@ -259,9 +259,15 @@ impl Database {
         });
 
         let mut db = self.inner.router(&self.name);
-        let result = sync_manifest(&mut db, &extensions, &manifest, &writes)
-            .await
-            .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
+        let result = sync_manifest(
+            &mut db,
+            &extensions,
+            &manifest,
+            &writes,
+            Some(&cyber_gecko::stix::UsesResync(&rels)),
+        )
+        .await
+        .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
         self.observer.event(RuntimeEvent::SyncCompleted {
             result: result.clone(),
         });
@@ -375,7 +381,7 @@ impl Database {
             bundle_name: manifest.bundle_name.clone(),
             database: database.clone(),
         });
-        let result = sync_bundle_applied(&mut db, &manifest, &[])
+        let result = sync_bundle_applied(&mut db, &manifest, &[], None)
             .await
             .map_err(|e| inner.with_mode(e))?;
         self.observer.event(RuntimeEvent::SyncCompleted {
