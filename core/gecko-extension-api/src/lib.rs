@@ -42,6 +42,7 @@ pub mod provenance;
 pub mod relation_syntax;
 pub mod semantic;
 pub mod validation;
+pub mod visibility;
 pub mod write_policy;
 
 pub use belief_edge::{
