@@ -4,14 +4,270 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use gecko_extension_api::GraphReader;
+use std::cmp::Ordering;
+
+use gecko_extension_api::visibility::visible_to_actor;
+use gecko_extension_api::{ActorId, BitemporalPoint, Entrenchment, GraphReader, GraphValue};
 use serde_json::Value;
 
-use super::telemetry::strings;
+use super::telemetry::{self, PlatformStatus, strings};
 use super::{
-    CellStatus, DetectError, MatrixCell, MatrixRow, MatrixTactic, StatusCounts, field, live,
+    CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
+    MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field, live,
     opt_str,
 };
+
+/// What a matrix read asks for beyond the point.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatrixRequest {
+    /// Narrows the cells and the evaluation to one platform.
+    pub platform: Option<String>,
+    /// The adversary whose techniques are marked, by STIX id or ATT&CK id.
+    pub overlay: Option<String>,
+}
+
+/// The note when no monitored environment declares a platform.
+const NO_SENSOR_FILE: &str = "no sensor file is synced, so no platform is declared and every claimed technique is unassessed";
+/// The note when no live technique is stored.
+const NO_ATTACK: &str = "no ATT&CK techniques are synced; sync a STIX bundle to fill the matrix";
+
+/// The ATT&CK matrix at `point`, from the claims `actor` may see: every live
+/// technique a cell, each claimed one judged on the evaluation platforms (the
+/// declared platforms, narrowed to `req.platform`) against the current sensors.
+pub async fn matrix(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+    req: &MatrixRequest,
+) -> Result<Matrix, DetectError> {
+    let platform = req.platform.as_deref();
+    let mut skeleton = skeleton(graph, platform).await?;
+    let claims = point_claims(graph, actor, point).await?;
+    let declared = telemetry::declared_platforms(graph).await?;
+    let evaluation: Vec<String> = declared
+        .iter()
+        .filter(|p| platform.is_none_or(|q| q == p.as_str()))
+        .cloned()
+        .collect();
+
+    // Claims on live cells, by cell; claims on techniques that are not live.
+    let mut by_cell: BTreeMap<String, BTreeMap<String, ClaimCell>> = BTreeMap::new();
+    let mut retired_claims = BTreeMap::new();
+    for c in claims {
+        if !c.live {
+            retired_claims.insert(
+                c.cell.belief_id.clone(),
+                RetiredClaim {
+                    belief_id: c.cell.belief_id,
+                    logic_id: c.cell.logic_id,
+                    technique_concept_id: c.technique,
+                    retired_attack_id: c.retired_attack_id,
+                },
+            );
+        } else if skeleton.cells.contains_key(&c.technique) {
+            by_cell
+                .entry(c.technique)
+                .or_default()
+                .insert(c.cell.belief_id.clone(), c.cell);
+        }
+    }
+
+    let pairs: BTreeSet<Pair> = by_cell
+        .keys()
+        .flat_map(|t| evaluation.iter().map(move |p| (t.clone(), p.clone())))
+        .collect();
+    let verdicts = telemetry::telemetry(graph, &pairs).await?;
+
+    for (technique, claims) in by_cell {
+        let Some(cell) = skeleton.cells.get_mut(&technique) else {
+            continue;
+        };
+        let mut claims: Vec<ClaimCell> = claims.into_values().collect();
+        claims.sort_by(claim_order);
+        let statuses: Vec<PlatformStatus> = evaluation
+            .iter()
+            .map(|p| {
+                verdicts
+                    .get(&(technique.clone(), p.clone()))
+                    .map_or(PlatformStatus::Unassessed, |v| v.status)
+            })
+            .collect();
+        cell.platforms = evaluation
+            .iter()
+            .zip(&statuses)
+            .map(|(p, s)| PlatformCell {
+                platform: p.clone(),
+                status: cell_status(*s),
+            })
+            .collect();
+        cell.status = roll_up(statuses);
+        cell.rule_count = claims
+            .iter()
+            .map(|c| c.logic_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len() as u32;
+        cell.human_verified = claims.iter().any(|c| {
+            matches!(
+                c.entrenchment,
+                Some(Entrenchment::UserStated | Entrenchment::Axiom)
+            )
+        });
+        cell.strongest = claims.first().cloned();
+        cell.claims = claims;
+    }
+
+    for tactic in &mut skeleton.tactics {
+        let column = tactic
+            .rows
+            .iter()
+            .flat_map(|r| std::iter::once(&r.technique).chain(&r.sub_techniques));
+        tactic.counts = count(column.filter_map(|id| skeleton.cells.get(id)));
+    }
+    let retired_claims: Vec<RetiredClaim> = retired_claims.into_values().collect();
+    let totals = MatrixTotals {
+        counts: count(skeleton.cells.values()),
+        claims_on_retired_techniques: retired_claims.len() as u64,
+    };
+
+    let mut notes = Vec::new();
+    if skeleton.cells.is_empty() && skeleton.attack_platforms.is_empty() {
+        notes.push(NO_ATTACK.to_string());
+    } else if declared.is_empty() {
+        notes.push(NO_SENSOR_FILE.to_string());
+    }
+
+    Ok(Matrix {
+        basis: MatrixBasis {
+            claims: point.basis(),
+            attack: ReferenceBasis::Current,
+            sensors: ReferenceBasis::Current,
+        },
+        platform: req.platform.clone(),
+        declared_platforms: declared.into_iter().collect(),
+        domains: skeleton.domains,
+        attack_version: skeleton.attack_version,
+        tactics: skeleton.tactics,
+        techniques: skeleton.cells.into_values().collect(),
+        totals,
+        overlay: None,
+        retired_claims,
+        notes,
+    })
+}
+
+/// A cell's status from its statuses on the evaluation platforms: any blind is
+/// blind, else any covered is covered, else unassessed (no platforms included).
+pub(crate) fn roll_up(statuses: impl IntoIterator<Item = PlatformStatus>) -> CellStatus {
+    let statuses: Vec<PlatformStatus> = statuses.into_iter().collect();
+    if statuses.contains(&PlatformStatus::Blind) {
+        CellStatus::Blind
+    } else if statuses.contains(&PlatformStatus::Covered) {
+        CellStatus::Covered
+    } else {
+        CellStatus::Unassessed
+    }
+}
+
+fn cell_status(status: PlatformStatus) -> CellStatus {
+    match status {
+        PlatformStatus::Covered => CellStatus::Covered,
+        PlatformStatus::Blind => CellStatus::Blind,
+        PlatformStatus::Unassessed => CellStatus::Unassessed,
+    }
+}
+
+/// Strongest first: by entrenchment strength (none below `llm`), then higher
+/// confidence (none last), then logic id, then belief id.
+fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
+    let strength = |c: &ClaimCell| c.entrenchment.map_or(-1, |e| i16::from(e.strength()));
+    strength(b)
+        .cmp(&strength(a))
+        .then_with(|| match (a.confidence, b.confidence) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
+        .then_with(|| a.logic_id.cmp(&b.logic_id))
+        .then_with(|| a.belief_id.cmp(&b.belief_id))
+}
+
+fn count<'a>(cells: impl Iterator<Item = &'a MatrixCell>) -> StatusCounts {
+    let mut counts = StatusCounts::default();
+    for cell in cells {
+        counts.live += 1;
+        match cell.status {
+            CellStatus::Covered => counts.covered += 1,
+            CellStatus::Blind => counts.blind += 1,
+            CellStatus::Unassessed => counts.unassessed += 1,
+            CellStatus::Undetected => counts.undetected += 1,
+        }
+    }
+    counts
+}
+
+/// A visible claim holding at the point.
+struct PointClaim {
+    cell: ClaimCell,
+    technique: String,
+    live: bool,
+    retired_attack_id: Option<String>,
+}
+
+/// Every claim holding at `point` that `actor` may see, one per belief and row.
+async fn point_claims(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    point: &BitemporalPoint,
+) -> Result<Vec<PointClaim>, DetectError> {
+    let (mut names, mut values) = point.params();
+    names.push("actor".into());
+    values.push(GraphValue::from(actor.0.as_str()));
+    let rows = graph
+        .read(
+            &format!(
+                "given {}, $actor: string; \
+                 match technique-detection (detecting-logic: $d, detected-technique: $t, \
+                                            detection-claim: $b); \
+                       {} \
+                       {} \
+                 fetch {{ \"belief_id\": $b.concept-id, \"logic_id\": $d.concept-id, \
+                         \"technique_concept_id\": $t.concept-id, \
+                         \"retired\": $t.retired-attack-id, \"revoked\": $t.revoked, \
+                         \"deprecated\": $t.deprecated, \"retired_at\": $t.retired-at, \
+                         \"entrenchment\": $b.entrenchment, \"confidence\": $b.confidence }};",
+                point.given_decls(),
+                point.holds_clause("$b"),
+                visible_to_actor("$b", "c", "actor")
+            ),
+            &names,
+            &values,
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let flag = |name: &str| row.get(name).and_then(Value::as_bool) == Some(true);
+            let retired_at = row.get("retired_at").is_some_and(|v| !v.is_null());
+            let entrenchment = match opt_str(row, "entrenchment") {
+                None => None,
+                Some(e) => Some(Entrenchment::from_str(&e).ok_or_else(|| {
+                    DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))
+                })?),
+            };
+            Ok(PointClaim {
+                cell: ClaimCell {
+                    belief_id: field(row, "belief_id")?,
+                    logic_id: field(row, "logic_id")?,
+                    entrenchment,
+                    confidence: row.get("confidence").and_then(Value::as_f64),
+                },
+                technique: field(row, "technique_concept_id")?,
+                live: !flag("revoked") && !flag("deprecated") && !retired_at,
+                retired_attack_id: opt_str(row, "retired"),
+            })
+        })
+        .collect()
+}
 
 /// The matrix's structure before any claim is read: every cell undetected and every
 /// count zero.
@@ -360,7 +616,7 @@ mod tests {
         json!({ "stix-object": stix.to_string() }).to_string()
     }
 
-    fn matrix(cid: &str, domain: &str, refs: &[&str]) -> Value {
+    fn matrix_object(cid: &str, domain: &str, refs: &[&str]) -> Value {
         json!({ "concept_id": cid, "attack_id": domain,
                 "metadata": metadata(json!({ "type": "x-mitre-matrix", "tactic_refs": refs })) })
     }
@@ -402,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn tactics_follow_the_matrix_tactic_refs() {
         let fx = Fx {
-            matrices: vec![matrix("m", "enterprise-attack", &["x--2", "x--1"])],
+            matrices: vec![matrix_object("m", "enterprise-attack", &["x--2", "x--1"])],
             tactics: vec![
                 tactic("ta1", "x--1", Some("TA0001")),
                 tactic("ta2", "x--2", Some("TA0002")),
@@ -416,7 +672,7 @@ mod tests {
     #[tokio::test]
     async fn a_tactic_in_no_matrix_follows_by_attack_id_then_concept_id() {
         let fx = Fx {
-            matrices: vec![matrix("m", "enterprise-attack", &["x--9"])],
+            matrices: vec![matrix_object("m", "enterprise-attack", &["x--9"])],
             tactics: vec![
                 tactic("b-none", "x--5", None),
                 tactic("ta3", "x--3", Some("TA0003")),
@@ -434,8 +690,8 @@ mod tests {
     async fn two_matrices_order_by_external_id_and_keep_first_position() {
         let fx = Fx {
             matrices: vec![
-                matrix("m2", "mobile-attack", &["x--1", "x--3"]),
-                matrix("m1", "enterprise-attack", &["x--2", "x--1"]),
+                matrix_object("m2", "mobile-attack", &["x--1", "x--3"]),
+                matrix_object("m1", "enterprise-attack", &["x--2", "x--1"]),
             ],
             tactics: vec![
                 tactic("ta1", "x--1", Some("TA0001")),
@@ -564,7 +820,7 @@ mod tests {
     #[tokio::test]
     async fn domains_and_attack_version_come_from_the_stored_stix() {
         let fx = Fx {
-            matrices: vec![matrix("m", "enterprise-attack", &[])],
+            matrices: vec![matrix_object("m", "enterprise-attack", &[])],
             collections: vec![collection("20.1")],
             ..Fx::default()
         };
@@ -584,5 +840,326 @@ mod tests {
             skeleton(&fx.reader(), None).await,
             Err(DetectError::Malformed(_))
         ));
+    }
+
+    // ── matrix(): claims, strength, status and counts ──
+
+    use chrono::TimeZone;
+    use gecko_extension_api::{ActorId, BitemporalPoint, ClaimsBasis, Entrenchment};
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap()
+    }
+
+    fn present() -> BitemporalPoint {
+        BitemporalPoint::Present { now: now() }
+    }
+
+    fn claim(
+        belief: &str,
+        logic: &str,
+        technique: &str,
+        ent: Option<&str>,
+        conf: Option<f64>,
+    ) -> Value {
+        json!({ "belief_id": belief, "logic_id": logic, "technique_concept_id": technique,
+                "retired": null, "revoked": null, "deprecated": null, "retired_at": null,
+                "entrenchment": ent, "confidence": conf })
+    }
+
+    fn platform(p: &str) -> Value {
+        json!({ "platform": p })
+    }
+
+    /// One tactic holding `t` and its sub-technique `sub`.
+    fn one_column() -> Fx {
+        Fx {
+            tactics: vec![tactic("ta1", "x--1", Some("TA0001"))],
+            techniques: vec![
+                tech("t", Some("T1000"), &["Windows", "Linux"]),
+                tech("sub", Some("T1000.001"), &["Windows"]),
+            ],
+            technique_tactics: vec![tt("t", "ta1"), tt("sub", "ta1")],
+            subs: vec![sub("sub", "t")],
+            ..Fx::default()
+        }
+    }
+
+    /// The skeleton replies of `fx`, then the claim, declared-platform and
+    /// evaluator replies.
+    fn script(
+        fx: Fx,
+        claims: Vec<Value>,
+        declared: Vec<Value>,
+        evaluator: Vec<Vec<Value>>,
+    ) -> ScriptedReader {
+        let mut replies = fx.replies();
+        replies.push(claims);
+        replies.push(declared);
+        replies.extend(evaluator);
+        ScriptedReader::new(replies)
+    }
+
+    async fn run(graph: &ScriptedReader, point: &BitemporalPoint) -> Matrix {
+        matrix(
+            graph,
+            &ActorId::new("alice"),
+            point,
+            &MatrixRequest::default(),
+        )
+        .await
+        .expect("matrix")
+    }
+
+    fn cell<'a>(m: &'a Matrix, id: &str) -> &'a MatrixCell {
+        m.techniques
+            .iter()
+            .find(|c| c.concept_id == id)
+            .expect("cell")
+    }
+
+    fn beliefs(c: &MatrixCell) -> Vec<&str> {
+        c.claims.iter().map(|c| c.belief_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn strength_does_not_depend_on_row_order() {
+        let rows = vec![
+            claim("b1", "logic/a", "t", Some("llm"), Some(0.9)),
+            claim("b2", "logic/b", "t", Some("user-stated"), Some(0.6)),
+            claim("b3", "logic/c", "t", None, None),
+        ];
+        for rows in [rows.clone(), rows.into_iter().rev().collect()] {
+            let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+            let t = cell(&m, "t");
+            assert_eq!(beliefs(t), ["b2", "b1", "b3"]);
+            assert_eq!(t.strongest.as_ref(), t.claims.first());
+            assert_eq!(
+                t.strongest.as_ref().unwrap().entrenchment,
+                Some(Entrenchment::UserStated)
+            );
+            assert!(t.human_verified);
+            assert_eq!(t.rule_count, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn none_entrenchment_and_confidence_rank_last() {
+        let rows = vec![
+            claim("b1", "logic/a", "t", None, Some(0.9)),
+            claim("b2", "logic/b", "t", Some("llm"), None),
+            claim("b3", "logic/c", "t", Some("llm"), Some(0.5)),
+        ];
+        let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+        assert_eq!(beliefs(cell(&m, "t")), ["b3", "b2", "b1"]);
+    }
+
+    #[tokio::test]
+    async fn equal_strength_ranks_by_confidence_then_logic_then_belief_id() {
+        let rows = vec![
+            claim("b1", "logic/a", "t", Some("user-stated"), Some(0.5)),
+            claim("b2", "logic/b", "t", Some("user-stated"), Some(0.9)),
+            claim("b4", "logic/a", "t", Some("user-stated"), Some(0.5)),
+            claim("b3", "logic/a", "t", Some("user-stated"), Some(0.5)),
+        ];
+        for rows in [rows.clone(), rows.into_iter().rev().collect()] {
+            let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+            let t = cell(&m, "t");
+            assert_eq!(beliefs(t), ["b2", "b1", "b3", "b4"]);
+            assert_eq!(t.strongest.as_ref().unwrap().logic_id, "logic/b");
+            assert_eq!(t.rule_count, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn tactic_counts_include_sub_techniques() {
+        let rows = vec![claim("b1", "logic/a", "sub", Some("llm"), None)];
+        let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+        assert_eq!(
+            m.tactics[0].counts,
+            StatusCounts {
+                live: 2,
+                covered: 0,
+                blind: 0,
+                unassessed: 1,
+                undetected: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_cell_lists_its_platform_statuses() {
+        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        // The evaluator finds no live analytic for either pair (the scripted
+        // reader answers a batched read once per row).
+        let m = run(
+            &script(
+                one_column(),
+                rows,
+                vec![platform("Windows"), platform("Linux")],
+                vec![vec![], vec![]],
+            ),
+            &present(),
+        )
+        .await;
+        let t = cell(&m, "t");
+        assert_eq!(t.status, CellStatus::Unassessed);
+        assert_eq!(
+            t.platforms,
+            [
+                PlatformCell {
+                    platform: "Linux".into(),
+                    status: CellStatus::Unassessed
+                },
+                PlatformCell {
+                    platform: "Windows".into(),
+                    status: CellStatus::Unassessed
+                },
+            ]
+        );
+        assert!(cell(&m, "sub").platforms.is_empty());
+        assert_eq!(m.declared_platforms, ["Linux", "Windows"]);
+    }
+
+    #[tokio::test]
+    async fn ai_only_is_not_human_verified() {
+        let rows = vec![
+            claim("b1", "logic/a", "t", Some("llm"), Some(0.4)),
+            claim("b2", "logic/b", "t", Some("llm"), Some(0.3)),
+        ];
+        let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+        let t = cell(&m, "t");
+        assert_eq!(t.rule_count, 2);
+        assert!(!t.human_verified);
+    }
+
+    #[test]
+    fn status_rolls_up_any_blind_then_any_covered() {
+        use super::PlatformStatus::{Blind, Covered, Unassessed};
+        assert_eq!(roll_up([Blind, Covered]), CellStatus::Blind);
+        assert_eq!(roll_up([Covered, Unassessed]), CellStatus::Covered);
+        assert_eq!(roll_up([Unassessed]), CellStatus::Unassessed);
+        assert_eq!(roll_up([]), CellStatus::Unassessed);
+    }
+
+    #[tokio::test]
+    async fn no_declared_platforms_is_unassessed_with_a_note() {
+        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        let m = run(&script(one_column(), rows, vec![], vec![]), &present()).await;
+        assert_eq!(cell(&m, "t").status, CellStatus::Unassessed);
+        assert!(m.declared_platforms.is_empty());
+        assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
+        assert!(m.notes[0].contains("sensor file"), "{:?}", m.notes);
+    }
+
+    #[tokio::test]
+    async fn evaluator_reads_only_claimed_pairs() {
+        // Declared platforms but no claims: no evaluator read is scripted.
+        let m = run(
+            &script(one_column(), vec![], vec![platform("Windows")], vec![]),
+            &present(),
+        )
+        .await;
+        assert!(
+            m.techniques
+                .iter()
+                .all(|c| c.status == CellStatus::Undetected)
+        );
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+    }
+
+    #[tokio::test]
+    async fn a_claim_on_a_retired_technique_is_counted_not_celled() {
+        let retired = |belief: &str| {
+            let mut c = claim(belief, "logic/a", "old", Some("llm"), None);
+            c["revoked"] = json!(true);
+            c["retired"] = json!("T9999");
+            c
+        };
+        let m = run(
+            &script(
+                one_column(),
+                vec![retired("b1"), retired("b2")],
+                vec![],
+                vec![],
+            ),
+            &present(),
+        )
+        .await;
+        assert_eq!(m.totals.claims_on_retired_techniques, 2);
+        assert_eq!(
+            m.retired_claims,
+            [
+                RetiredClaim {
+                    belief_id: "b1".into(),
+                    logic_id: "logic/a".into(),
+                    technique_concept_id: "old".into(),
+                    retired_attack_id: Some("T9999".into()),
+                },
+                RetiredClaim {
+                    belief_id: "b2".into(),
+                    logic_id: "logic/a".into(),
+                    technique_concept_id: "old".into(),
+                    retired_attack_id: Some("T9999".into()),
+                },
+            ]
+        );
+        assert!(m.techniques.iter().all(|c| c.claims.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn totals_count_a_multi_tactic_technique_once() {
+        let fx = Fx {
+            tactics: vec![
+                tactic("ta1", "x--1", Some("TA0001")),
+                tactic("ta2", "x--2", Some("TA0002")),
+            ],
+            techniques: vec![tech("t", Some("T1000"), &["Windows"])],
+            technique_tactics: vec![tt("t", "ta1"), tt("t", "ta2")],
+            ..Fx::default()
+        };
+        let rows = vec![claim("b1", "logic/a", "t", Some("llm"), None)];
+        let m = run(&script(fx, rows, vec![], vec![]), &present()).await;
+        assert_eq!(
+            m.totals.counts,
+            StatusCounts {
+                live: 1,
+                unassessed: 1,
+                ..StatusCounts::default()
+            }
+        );
+        for t in &m.tactics {
+            assert_eq!(t.counts.live, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn basis_reports_the_point() {
+        let point = BitemporalPoint::AsRecorded {
+            valid_at: now(),
+            recorded_at: now(),
+        };
+        let m = run(&script(one_column(), vec![], vec![], vec![]), &point).await;
+        assert_eq!(m.basis.claims, ClaimsBasis::AsRecorded);
+        assert_eq!(m.basis.attack, ReferenceBasis::Current);
+        assert_eq!(m.basis.sensors, ReferenceBasis::Current);
+        let json = serde_json::to_value(m.basis).unwrap();
+        assert_eq!(
+            json,
+            json!({ "claims": "as-recorded", "attack": "current", "sensors": "current" })
+        );
+    }
+
+    #[tokio::test]
+    async fn no_attack_synced_is_empty_with_a_note() {
+        let m = run(
+            &script(Fx::default(), vec![], vec![platform("Windows")], vec![]),
+            &present(),
+        )
+        .await;
+        assert!(m.tactics.is_empty());
+        assert!(m.techniques.is_empty());
+        assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
+        assert!(m.notes[0].contains("ATT&CK"), "{:?}", m.notes);
     }
 }

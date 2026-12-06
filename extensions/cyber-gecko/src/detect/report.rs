@@ -1,6 +1,6 @@
 //! What the detect operations return, in the JSON a playbook reads.
 
-use gecko_extension_api::Entrenchment;
+use gecko_extension_api::{ClaimsBasis, Entrenchment};
 use serde::{Deserialize, Serialize};
 
 use super::DetectionVerdict;
@@ -498,4 +498,68 @@ pub struct OverlayCounts {
     pub blind: u64,
     pub unassessed: u64,
     pub undetected: u64,
+}
+
+/// The ATT&CK coverage matrix at a bitemporal point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Matrix {
+    pub basis: MatrixBasis,
+    /// The platform the cells and the evaluation are narrowed to.
+    pub platform: Option<String>,
+    /// The platforms the monitored environment declares, sorted.
+    pub declared_platforms: Vec<String>,
+    /// The stored matrices' external ids, e.g. `enterprise-attack`.
+    pub domains: Vec<String>,
+    /// The stored ATT&CK collection's version, e.g. `20.1`.
+    pub attack_version: Option<String>,
+    /// Every live tactic, in the stored matrix order.
+    pub tactics: Vec<MatrixTactic>,
+    /// Every cell once, by concept id.
+    pub techniques: Vec<MatrixCell>,
+    pub totals: MatrixTotals,
+    pub overlay: Option<OverlaySummary>,
+    /// The visible claims holding at the point on a technique that is not live.
+    pub retired_claims: Vec<RetiredClaim>,
+    pub notes: Vec<String>,
+}
+
+/// What each part of a matrix was read at: the claims move in time, while ATT&CK
+/// and the sensors are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixBasis {
+    pub claims: ClaimsBasis,
+    pub attack: ReferenceBasis,
+    pub sensors: ReferenceBasis,
+}
+
+/// The basis of the data a sync overwrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ReferenceBasis {
+    /// As currently synced.
+    Current,
+}
+
+/// Cells by status over the whole matrix, each cell once, and the claims on
+/// techniques that are not live.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixTotals {
+    #[serde(flatten)]
+    pub counts: StatusCounts,
+    pub claims_on_retired_techniques: u64,
+}
+
+/// A visible claim holding at the point on a revoked, deprecated or retired
+/// technique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RetiredClaim {
+    pub belief_id: String,
+    pub logic_id: String,
+    pub technique_concept_id: String,
+    pub retired_attack_id: Option<String>,
 }

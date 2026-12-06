@@ -55,7 +55,6 @@
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod error;
-#[allow(dead_code)]
 mod matrix;
 mod recommend;
 mod report;
@@ -66,6 +65,7 @@ mod telemetry;
 pub(crate) mod testing;
 
 pub use error::DetectError;
+pub use matrix::{MatrixRequest, matrix};
 pub use report::*;
 pub use request::{
     ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
