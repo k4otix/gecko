@@ -128,6 +128,9 @@ pub struct StixRelations {
     /// The concept id of every attack-pattern, intrusion set, malware and tool in
     /// the bundle, sorted: the objects a `revoked-by` can retire.
     pub revocable: Vec<String>,
+    /// The concept id of every object in the bundle that may play `uses:user`,
+    /// sorted: the sources whose `uses` links a re-sync replaces.
+    pub uses_sources: Vec<String>,
 }
 
 /// The version of the STIX-to-graph mapping, folded into every concept's content
@@ -308,6 +311,10 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
     let mut strategies = Vec::new();
     let mut techniques = Vec::new();
     let mut revocable = Vec::new();
+    let mut uses_sources = Vec::new();
+    let uses_players = sro_shape("uses")
+        .expect("the cyber schema models uses")
+        .source_players;
     let tactics = tactic_index(objects)?;
     // Technique-to-tactic relations, resolved from kill-chain phases through
     // `tactics`; both ends are in-bundle, so they need no type resolution.
@@ -471,6 +478,9 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
         if REVOKED_BY.source_players.contains(&type_hint) {
             revocable.push(concept_id.clone());
         }
+        if uses_players.contains(&type_hint) {
+            uses_sources.push(concept_id.clone());
+        }
         id_types.insert(concept_id.clone(), type_hint);
 
         let mut tags = Vec::new();
@@ -510,6 +520,14 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
     // as the target's STIX id.
     let mut single_targets: HashMap<(&str, String), &str> = HashMap::new();
     for sro in sros {
+        // A revoked or deprecated relationship is no longer asserted by its
+        // publisher, so it becomes neither a typed relation nor a concept-link.
+        if ["revoked", "x_mitre_deprecated"]
+            .iter()
+            .any(|flag| sro.get(*flag) == Some(&Value::Bool(true)))
+        {
+            continue;
+        }
         let rel_type = get_str(sro, "relationship_type").unwrap_or("");
         let source_ref = get_str(sro, "source_ref").unwrap_or("");
         let target_ref = get_str(sro, "target_ref").unwrap_or("");
@@ -616,6 +634,7 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
             strategies: sorted(strategies),
             techniques: sorted(techniques),
             revocable: sorted(revocable),
+            uses_sources: sorted(uses_sources),
         },
     ))
 }
@@ -1873,6 +1892,52 @@ mod tests {
                     .map(derive_id)
                     .to_vec()
             )
+        );
+    }
+
+    #[test]
+    fn a_revoked_or_deprecated_relationship_is_not_linked() {
+        let mut revoked = sro(2, "uses", INTRUSION_SET, SUB);
+        revoked["revoked"] = Value::Bool(true);
+        let mut deprecated = sro(3, "mitigates", OLD_MITIGATION, PARENT);
+        deprecated["x_mitre_deprecated"] = Value::Bool(true);
+        let mut related = sro(4, "related-to", INTRUSION_SET, PARENT);
+        related["revoked"] = Value::Bool(true);
+        let (manifest, rels) = to_okf(&bundle(vec![
+            technique(SUB, &[]),
+            technique(PARENT, &[]),
+            serde_json::json!({ "type": "intrusion-set", "id": INTRUSION_SET }),
+            serde_json::json!({ "type": "course-of-action", "id": OLD_MITIGATION }),
+            sro(1, "uses", INTRUSION_SET, PARENT),
+            revoked,
+            deprecated,
+            related,
+        ]))
+        .expect("to_okf");
+        assert_eq!(
+            rels.typed,
+            vec![rel(
+                &derive_id(INTRUSION_SET),
+                &derive_id(PARENT),
+                "intrusion-set",
+                "attack-pattern",
+                "uses"
+            )]
+        );
+        assert!(manifest.links.iter().all(|l| l.link_text != "related-to"));
+    }
+
+    #[test]
+    fn uses_sources_lists_every_user_in_the_bundle() {
+        let (_, rels) = to_okf(&bundle(vec![
+            serde_json::json!({ "type": "intrusion-set", "id": INTRUSION_SET }),
+            serde_json::json!({ "type": "tool", "id": TOOL }),
+            technique(PARENT, &[]),
+        ]))
+        .expect("to_okf");
+        assert_eq!(
+            rels.uses_sources,
+            sorted(vec![derive_id(INTRUSION_SET), derive_id(TOOL)])
         );
     }
 
