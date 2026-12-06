@@ -427,3 +427,89 @@ async fn sensors_without_cyber_is_feature_disabled() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_accepts_view_as_and_names_the_actor() {
+    let db = seeded().await;
+    let (status, m) = cyber(Method::GET, &db.0, "matrix", None).await;
+    assert_eq!(status, 200, "{m}");
+    assert_eq!(m["database"], db.0.as_str());
+    assert_eq!(m["basis"]["claims"], "current", "{m}");
+    assert!(
+        m["techniques"].as_array().is_some_and(|t| !t.is_empty()),
+        "{m}"
+    );
+    let (status, theirs) = cyber(Method::GET, &db.0, "matrix?view_as=bob", None).await;
+    assert_eq!(status, 200, "{theirs}");
+    assert_eq!(theirs["actor"], "bob");
+    let (status, past) = cyber(
+        Method::GET,
+        &db.0,
+        "matrix?as_of=2020-01-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{past}");
+    assert_eq!(past["basis"]["claims"], "as-of", "{past}");
+    assert_eq!(past["as_of"], "2020-01-01T00:00:00Z", "{past}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_overlay_unknown_is_404_and_wrong_type_is_400() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "matrix?overlay=G9999", None).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
+    let (status, body) = cyber(Method::GET, &db.0, "matrix?overlay=T1059", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "overlay", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_bad_platform_is_400() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "matrix?platform=windows", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "platform", "{body}");
+    let (status, body) = cyber(Method::GET, &db.0, "matrix?platform=Windows", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["platform"], "Windows", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_blank_overlay_is_400() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "matrix?overlay=", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "overlay", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigator_body_is_the_layer_without_an_envelope() {
+    let db = seeded().await;
+    let (status, layer) = cyber(Method::GET, &db.0, "matrix/navigator?view_as=bob", None).await;
+    assert_eq!(status, 200, "{layer}");
+    assert_eq!(layer["versions"]["layer"], "4.5", "{layer}");
+    assert_eq!(layer["versions"]["navigator"], "5.3.2", "{layer}");
+    assert_eq!(layer["domain"], "enterprise-attack", "{layer}");
+    assert!(layer.get("database").is_none(), "{layer}");
+    assert!(layer["techniques"].is_array(), "{layer}");
+    assert!(layer["legendItems"].is_array(), "{layer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn matrix_routes_without_cyber_are_feature_disabled() {
+    let db = created().await;
+    for tail in ["matrix", "matrix/navigator"] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            Method::GET,
+            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+}

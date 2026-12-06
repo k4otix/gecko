@@ -958,6 +958,31 @@
         ],
         "type": "object"
       },
+      "CellStatus": {
+        "description": "A cell's detection status.",
+        "oneOf": [
+          {
+            "const": "covered",
+            "description": "Claimed, not blind anywhere, and covered on some evaluation platform.",
+            "type": "string"
+          },
+          {
+            "const": "blind",
+            "description": "Claimed and blind on some evaluation platform.",
+            "type": "string"
+          },
+          {
+            "const": "unassessed",
+            "description": "Claimed, with no evaluation platform covered or blind.",
+            "type": "string"
+          },
+          {
+            "const": "undetected",
+            "description": "No visible claim holds on it.",
+            "type": "string"
+          }
+        ]
+      },
       "CheckResult": {
         "description": "The result of one precondition check.",
         "properties": {
@@ -1116,6 +1141,46 @@
         ],
         "type": "object"
       },
+      "ClaimCell": {
+        "description": "One detection claim on a cell.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logic_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "logic_id",
+          "entrenchment",
+          "confidence"
+        ],
+        "type": "object"
+      },
       "ClaimOutcome": {
         "description": "A committed claim, stamped with the session's run.",
         "properties": {
@@ -1170,6 +1235,26 @@
           "technique_concept_id"
         ],
         "type": "object"
+      },
+      "ClaimsBasis": {
+        "description": "Which instant a read's claims were evaluated at.",
+        "oneOf": [
+          {
+            "const": "current",
+            "description": "Holding now, as currently recorded.",
+            "type": "string"
+          },
+          {
+            "const": "as-of",
+            "description": "Holding at the given world time, as currently recorded.",
+            "type": "string"
+          },
+          {
+            "const": "as-recorded",
+            "description": "Holding at the given world time, as recorded at the given recorded time.",
+            "type": "string"
+          }
+        ]
       },
       "ConceptDetail": {
         "description": "One concept in full, every list sorted.",
@@ -2862,6 +2947,359 @@
         ],
         "type": "object"
       },
+      "MatrixBasis": {
+        "description": "What each part of a matrix was read at: the claims move in time, while ATT&CK\nand the sensors are always as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "claims": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "sensors": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          }
+        },
+        "required": [
+          "claims",
+          "attack",
+          "sensors"
+        ],
+        "type": "object"
+      },
+      "MatrixCell": {
+        "description": "One live technique or sub-technique of the matrix, listed once.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claims": {
+            "description": "Every visible claim holding at the point, strongest first.",
+            "items": {
+              "$ref": "#/components/schemas/ClaimCell"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "human_verified": {
+            "description": "Whether any claim is user-stated or an axiom.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverlayMatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent": {
+            "description": "The parent technique's concept id, when the parent is a cell.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platforms": {
+            "description": "Its status on each evaluation platform; empty when undetected.",
+            "items": {
+              "$ref": "#/components/schemas/PlatformCell"
+            },
+            "type": "array"
+          },
+          "rule_count": {
+            "description": "The number of distinct detection logics claiming it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus"
+          },
+          "strongest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimCell"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first of `claims`."
+          },
+          "sub_techniques": {
+            "description": "The sub-techniques that are cells, by concept id, in display order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tactics": {
+            "description": "The columns it is in, by tactic attack-id, or concept id without one.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "parent",
+          "sub_techniques",
+          "tactics",
+          "status",
+          "platforms",
+          "rule_count",
+          "human_verified",
+          "strongest",
+          "claims",
+          "overlay"
+        ],
+        "type": "object"
+      },
+      "MatrixOutcome": {
+        "description": "The ATT&CK matrix of one database, as the actor sees it at the requested point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attack_version": {
+            "description": "The stored ATT&CK collection's version, e.g. `20.1`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/MatrixBasis"
+          },
+          "database": {
+            "type": "string"
+          },
+          "declared_platforms": {
+            "description": "The platforms the monitored environment declares, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "domains": {
+            "description": "The stored matrices' external ids, e.g. `enterprise-attack`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "overlay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverlaySummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "platform": {
+            "description": "The platform the cells and the evaluation are narrowed to.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retired_claims": {
+            "description": "The visible claims holding at the point on a technique that is not live.",
+            "items": {
+              "$ref": "#/components/schemas/RetiredClaim"
+            },
+            "type": "array"
+          },
+          "tactics": {
+            "description": "Every live tactic, in the stored matrix order.",
+            "items": {
+              "$ref": "#/components/schemas/MatrixTactic"
+            },
+            "type": "array"
+          },
+          "techniques": {
+            "description": "Every cell once, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/MatrixCell"
+            },
+            "type": "array"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/MatrixTotals"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "platform",
+          "declared_platforms",
+          "domains",
+          "attack_version",
+          "tactics",
+          "techniques",
+          "totals",
+          "overlay",
+          "retired_claims",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "MatrixRow": {
+        "description": "A row of a tactic column: a technique and its sub-techniques in that column.",
+        "properties": {
+          "sub_techniques": {
+            "description": "Its live sub-techniques in the same column, by concept id, in display order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "technique": {
+            "description": "The row's technique concept id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "technique",
+          "sub_techniques"
+        ],
+        "type": "object"
+      },
+      "MatrixTactic": {
+        "description": "One ATT&CK tactic column of the matrix.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/StatusCounts",
+            "description": "Over the column's cells, sub-techniques included."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "description": "The column's rows in display order; every cell in the column is in exactly one.",
+            "items": {
+              "$ref": "#/components/schemas/MatrixRow"
+            },
+            "type": "array"
+          },
+          "shortname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "shortname",
+          "name",
+          "rows",
+          "counts"
+        ],
+        "type": "object"
+      },
+      "MatrixTotals": {
+        "description": "Cells by status over the whole matrix, each cell once, and the claims on\ntechniques that are not live.",
+        "properties": {
+          "blind": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "claims_on_retired_techniques": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "covered": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unassessed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undetected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "live",
+          "covered",
+          "blind",
+          "unassessed",
+          "undetected",
+          "claims_on_retired_techniques"
+        ],
+        "type": "object"
+      },
       "MissingLogSource": {
         "description": "An uncovered log source of a blind analytic and the data components it serves.",
         "properties": {
@@ -2929,6 +3367,154 @@
             "type": "string"
           }
         ]
+      },
+      "NavigatorFilters": {
+        "description": "The platforms a layer shows.",
+        "properties": {
+          "platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platforms"
+        ],
+        "type": "object"
+      },
+      "NavigatorLayer": {
+        "description": "An ATT&CK Navigator layer.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "domain": {
+            "description": "`enterprise-attack`, `mobile-attack` or `ics-attack`.",
+            "type": "string"
+          },
+          "filters": {
+            "$ref": "#/components/schemas/NavigatorFilters"
+          },
+          "legendItems": {
+            "items": {
+              "$ref": "#/components/schemas/NavigatorLegendItem"
+            },
+            "type": "array"
+          },
+          "metadata": {
+            "items": {
+              "$ref": "#/components/schemas/NavigatorMetadata"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "techniques": {
+            "items": {
+              "$ref": "#/components/schemas/NavigatorTechnique"
+            },
+            "type": "array"
+          },
+          "versions": {
+            "$ref": "#/components/schemas/NavigatorVersions"
+          }
+        },
+        "required": [
+          "name",
+          "versions",
+          "domain",
+          "description",
+          "techniques",
+          "legendItems",
+          "metadata"
+        ],
+        "type": "object"
+      },
+      "NavigatorLegendItem": {
+        "description": "A legend entry.",
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "color"
+        ],
+        "type": "object"
+      },
+      "NavigatorMetadata": {
+        "description": "A name and value shown with a layer or a technique.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "NavigatorTechnique": {
+        "description": "One technique's annotation, by its ATT&CK id.",
+        "properties": {
+          "color": {
+            "type": "string"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "metadata": {
+            "items": {
+              "$ref": "#/components/schemas/NavigatorMetadata"
+            },
+            "type": "array"
+          },
+          "showSubtechniques": {
+            "type": "boolean"
+          },
+          "techniqueID": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "techniqueID",
+          "enabled",
+          "showSubtechniques"
+        ],
+        "type": "object"
+      },
+      "NavigatorVersions": {
+        "description": "The versions a layer is written for.",
+        "properties": {
+          "attack": {
+            "description": "The ATT&CK version of the stored collection.",
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "navigator": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "navigator",
+          "layer"
+        ],
+        "type": "object"
       },
       "NodeKind": {
         "description": "What a provenance node is.",
@@ -3034,6 +3620,126 @@
           "memory",
           "origin",
           "kind"
+        ],
+        "type": "object"
+      },
+      "OverlayCounts": {
+        "description": "Marked cells by status, each cell counted once.",
+        "properties": {
+          "blind": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "covered": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "techniques": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unassessed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undetected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "techniques",
+          "covered",
+          "blind",
+          "unassessed",
+          "undetected"
+        ],
+        "type": "object"
+      },
+      "OverlayMatch": {
+        "description": "How the overlay's adversary uses a cell's technique; both may hold.",
+        "properties": {
+          "direct": {
+            "description": "The adversary uses the technique itself.",
+            "type": "boolean"
+          },
+          "via_software": {
+            "description": "The adversary uses live software that uses the technique.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "direct",
+          "via_software"
+        ],
+        "type": "object"
+      },
+      "OverlaySummary": {
+        "description": "The overlay's adversary and the cells it marks.",
+        "properties": {
+          "any": {
+            "$ref": "#/components/schemas/OverlayCounts",
+            "description": "The cells it uses directly or through software."
+          },
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "direct": {
+            "$ref": "#/components/schemas/OverlayCounts",
+            "description": "The cells it uses directly."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stix_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "description": "Its STIX type: `intrusion-set`, `campaign`, `threat-actor`, `malware` or `tool`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "stix_id",
+          "attack_id",
+          "name",
+          "type",
+          "direct",
+          "any"
+        ],
+        "type": "object"
+      },
+      "PlatformCell": {
+        "description": "A claimed cell's status on one evaluation platform.",
+        "properties": {
+          "platform": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CellStatus"
+          }
+        },
+        "required": [
+          "platform",
+          "status"
         ],
         "type": "object"
       },
@@ -3529,6 +4235,16 @@
           }
         ]
       },
+      "ReferenceBasis": {
+        "description": "The basis of the data a sync overwrites.",
+        "oneOf": [
+          {
+            "const": "current",
+            "description": "As currently synced.",
+            "type": "string"
+          }
+        ]
+      },
       "RememberOutcome": {
         "description": "What a `remember` wrote.",
         "properties": {
@@ -3725,6 +4441,33 @@
           "run_id",
           "resting",
           "assumptions"
+        ],
+        "type": "object"
+      },
+      "RetiredClaim": {
+        "description": "A visible claim holding at the point on a revoked, deprecated or retired\ntechnique.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "retired_attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique_concept_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "logic_id",
+          "technique_concept_id",
+          "retired_attack_id"
         ],
         "type": "object"
       },
@@ -5369,6 +6112,44 @@
             "type": "string"
           }
         ]
+      },
+      "StatusCounts": {
+        "description": "Cells by status.",
+        "properties": {
+          "blind": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "covered": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unassessed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "undetected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "live",
+          "covered",
+          "blind",
+          "unassessed",
+          "undetected"
+        ],
+        "type": "object"
       },
       "StatusOutcome": {
         "description": "The result of `status`.",
@@ -7445,6 +8226,322 @@
           }
         },
         "summary": "Record a verdict on a detection's alert",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/matrix": {
+      "get": {
+        "operationId": "cyberMatrix",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Marks the techniques an adversary uses, by STIX id or ATT&CK id (e.g. `G0016`).",
+            "in": "query",
+            "name": "overlay",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Narrows the cells and the evaluation to one platform, spelled as ATT&CK or\nthe sensor file spells it.",
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatrixOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The ATT&CK matrix: every live technique, its status from the claims visible to the reader at a point, and an optional threat overlay",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/matrix/navigator": {
+      "get": {
+        "operationId": "cyberMatrixNavigator",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Marks the techniques an adversary uses, by STIX id or ATT&CK id (e.g. `G0016`).",
+            "in": "query",
+            "name": "overlay",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Narrows the cells and the evaluation to one platform, spelled as ATT&CK or\nthe sensor file spells it.",
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NavigatorLayer"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The ATT&CK matrix as an ATT&CK Navigator layer (format 4.5), with no envelope",
         "tags": [
           "cyber"
         ]
