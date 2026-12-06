@@ -448,6 +448,41 @@ mod tests {
     }
 
     #[test]
+    fn listing_sorts_by_attack_id_and_keeps_the_smallest_concept_id() {
+        let t = eval(
+            &[
+                (Some("AN2"), "a/z"),
+                (Some("AN1"), "a/y"),
+                (Some("AN1"), "a/x"),
+                (None, "a/w"),
+            ],
+            &[],
+            &[],
+        );
+        let listed: Vec<(Option<&str>, &str)> = t
+            .analytics
+            .iter()
+            .map(|a| (a.analytic.as_deref(), a.concept_id.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(Some("AN1"), "a/x"), (Some("AN2"), "a/z"), (None, "a/w")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_analytic_row_for_an_unrequested_pair_is_an_error() {
+        let graph = ScriptedReader::new(vec![vec![json!({
+            "technique": "attack-pattern/t", "platform": "linux",
+            "analytic": "AN1", "analytic_concept_id": "a/x",
+        })]]);
+        let err = telemetry(&graph, &[pair()].into())
+            .await
+            .expect_err("a row for another pair");
+        assert!(err.to_string().contains("no requested pair"), "{err}");
+    }
+
+    #[test]
     fn a_requirement_collected_by_a_sensor_covers_the_analytic() {
         let t = eval(
             &[(Some("AN1"), "analytic/1")],

@@ -8,7 +8,7 @@ use cyber_gecko::detect::{
     DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
     SourceRecommendation,
 };
-use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource, Visibility};
+use gecko_extension_api::{ActorId, DerivationMethod, MemId, ProvenanceSource, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
@@ -198,7 +198,7 @@ impl Database {
         let doing = "checking blindness";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::blinded(&reader, Utc::now())
+        let report = detect::blinded(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(BlindedOutcome {
@@ -212,9 +212,10 @@ impl Database {
         let doing = "recommending log sources";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::recommend_sources(&reader, Utc::now())
-            .await
-            .map_err(|e| self.detect_read_error(e, doing))?;
+        let report =
+            detect::recommend_sources(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
+                .await
+                .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(SourceRecommendationOutcome {
             database: self.name.clone(),
             report,
@@ -282,12 +283,10 @@ pub(crate) fn detect_error(
             id: database.to_string(),
             message,
         },
-        DetectError::GraphChanged(message) | DetectError::Internal(message) => {
-            RuntimeError::Internal {
-                message: format!("{doing}: {message}"),
-                source: None,
-            }
-        }
+        DetectError::Internal(message) => RuntimeError::Internal {
+            message: format!("{doing}: {message}"),
+            source: None,
+        },
         DetectError::Malformed(message) => RuntimeError::Storage {
             message: format!("{doing}: {message}"),
             source: None,

@@ -25,9 +25,6 @@ pub enum DetectError {
     /// The graph lacks the data a blindness check needs (`resource` names it).
     #[error("{message}")]
     NotJudgeable { resource: String, message: String },
-    /// The graph changed between the reads of one check.
-    #[error("{0}")]
-    GraphChanged(String),
     /// A row lacks data its query fetches.
     #[error("{0}")]
     Malformed(String),

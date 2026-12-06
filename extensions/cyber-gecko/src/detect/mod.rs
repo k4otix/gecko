@@ -55,7 +55,6 @@ mod error;
 mod recommend;
 mod report;
 mod request;
-#[allow(dead_code)]
 mod telemetry;
 #[cfg(test)]
 mod testing;
@@ -66,13 +65,17 @@ pub use request::{
     ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
     PrecisionWindow,
 };
+use telemetry::{
+    AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, ExtensionCallback, GraphReader,
-    GraphValue, MemId, RunContext, Visibility,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, ExtensionCallback,
+    GraphReader, GraphValue, MemId, RunContext, Visibility,
 };
 use serde_json::Value;
 
@@ -136,8 +139,8 @@ async fn dispatch(
             to_json(reply)
         }
         "coverage_gaps" => to_json(coverage_gaps(graph, now).await),
-        "blinded" => to_json(blinded(graph, now).await),
-        "recommend_sources" => to_json(recommend_sources(graph, now).await),
+        "blinded" => to_json(blinded(graph, &ctx.actor, now).await),
+        "recommend_sources" => to_json(recommend_sources(graph, &ctx.actor, now).await),
         "precision" => to_json(precision(graph, now, precision_request(&args)?).await),
         other => Err(format!("unknown detect function {other:?}")),
     }
@@ -562,65 +565,166 @@ struct ClaimKey {
     technique_concept_id: String,
 }
 
-/// What `claim-platforms($now)` says of one claim: the technique's attack-id, if it
-/// still has one, its retired attack-id, if it is retired, and every status per
-/// declared platform.
+/// What a report needs of a claimed technique: its attack-id, if it still has one,
+/// its retired attack-id, if it is retired, and whether it is live.
 #[derive(Debug, Default)]
-struct ClaimStatuses {
+struct ClaimFacts {
     technique: Option<String>,
     retired: Option<String>,
-    platforms: BTreeMap<String, BTreeSet<String>>,
+    live: bool,
 }
 
-/// A (technique concept id, platform) pair `claim-platforms($now)` called blind.
+/// A (technique concept id, platform) pair.
 type Pair = (String, String);
 
-/// Every (technique, platform) pair some claim is blind on and not covered on.
-fn blind_pairs(claims: &BTreeMap<ClaimKey, ClaimStatuses>) -> BTreeSet<Pair> {
-    claims
-        .iter()
-        .flat_map(|(key, statuses)| {
-            statuses
-                .platforms
-                .iter()
-                .filter(|(_, status)| status.contains("blind") && !status.contains("covered"))
-                .map(|(platform, _)| (key.technique_concept_id.clone(), platform.clone()))
-        })
-        .collect()
+/// The claims holding at world time `now` that `actor` may see, by claim. A claim
+/// on a technique that is not live is kept, with `live` false.
+async fn visible_claims(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<BTreeMap<ClaimKey, ClaimFacts>, DetectError> {
+    let rows = graph
+        .read(
+            &format!(
+                "given $now: datetime, $actor: string; \
+                 match technique-detection (detecting-logic: $d, detected-technique: $t, \
+                                            detection-claim: $b); \
+                       true == holds-at($b, $now); \
+                       {} \
+                 fetch {{ \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
+                         \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
+                         \"revoked\": $t.revoked, \"deprecated\": $t.deprecated, \
+                         \"retired_at\": $t.retired-at }};",
+                visible_to_actor("$b", "c", "actor")
+            ),
+            &["now".into(), "actor".into()],
+            &[
+                GraphValue::Datetime(now),
+                GraphValue::from(actor.0.as_str()),
+            ],
+        )
+        .await?;
+    let mut claims: BTreeMap<ClaimKey, ClaimFacts> = BTreeMap::new();
+    for row in &rows {
+        let key = ClaimKey {
+            concept_id: field(row, "concept_id")?,
+            technique_concept_id: field(row, "technique_concept_id")?,
+        };
+        let flag = |name: &str| row.get(name).and_then(Value::as_bool) == Some(true);
+        let retired_at = row.get("retired_at").is_some_and(|v| !v.is_null());
+        claims.insert(
+            key,
+            ClaimFacts {
+                technique: opt_str(row, "technique"),
+                retired: opt_str(row, "retired"),
+                live: !flag("revoked") && !flag("deprecated") && !retired_at,
+            },
+        );
+    }
+    Ok(claims)
 }
 
-/// The readings gathered for the blind `platform`, empty when none were read,
-/// which the builders report as a changed graph. A pair that was never gathered
-/// is an internal error: every pair a caller asks for is seeded.
-fn readings_for<'a>(
-    readings: &'a BTreeMap<Pair, Vec<Reading>>,
-    technique_concept_id: &str,
-    platform: &str,
-) -> Result<&'a [Reading], String> {
-    readings
-        .get(&(technique_concept_id.to_string(), platform.to_string()))
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            format!(
-                "internal: readings were not gathered for technique '{technique_concept_id}', platform '{platform}'"
-            )
-        })
+/// The visible claims holding now, the declared platforms, and the telemetry of
+/// every live claimed technique on each declared platform.
+struct Assessment {
+    claims: BTreeMap<ClaimKey, ClaimFacts>,
+    platforms: BTreeSet<String>,
+    telemetry: BTreeMap<Pair, PairTelemetry>,
 }
 
-/// For each detection claim holding now with a declared platform it is blind on or
-/// cannot assess: the blind platforms with what each lacks, and the unassessed
-/// platforms. Errors on a graph it cannot judge: one with no sensor file, or with
-/// no current ATT&CK detection data.
+impl Assessment {
+    async fn read(
+        graph: &dyn GraphReader,
+        actor: &ActorId,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Assessment, DetectError> {
+        let claims = visible_claims(graph, actor, now).await?;
+        let platforms = telemetry::declared_platforms(graph).await?;
+        let pairs: BTreeSet<Pair> = claims
+            .iter()
+            .filter(|(_, facts)| facts.live)
+            .flat_map(|(key, _)| {
+                platforms
+                    .iter()
+                    .map(|p| (key.technique_concept_id.clone(), p.clone()))
+            })
+            .collect();
+        let telemetry = telemetry::telemetry(graph, &pairs).await?;
+        Ok(Assessment {
+            claims,
+            platforms,
+            telemetry,
+        })
+    }
+
+    /// The claim's status on `platform`: unassessed for a technique that is not live.
+    fn status(&self, key: &ClaimKey, platform: &str) -> PlatformStatus {
+        self.pair(key, platform)
+            .map_or(PlatformStatus::Unassessed, |t| t.status)
+    }
+
+    /// The listed analytics of the claim's technique on `platform`.
+    fn analytics(&self, key: &ClaimKey, platform: &str) -> &[AnalyticCheck] {
+        self.pair(key, platform)
+            .map_or(&[][..], |t| t.analytics.as_slice())
+    }
+
+    fn pair(&self, key: &ClaimKey, platform: &str) -> Option<&PairTelemetry> {
+        if !self.claims.get(key).is_some_and(|facts| facts.live) {
+            return None;
+        }
+        self.telemetry
+            .get(&(key.technique_concept_id.clone(), platform.to_string()))
+    }
+}
+
+/// Every visible claim holding at `now`, on every declared platform, with its
+/// status (`covered`, `blind` or `unassessed`), as (logic, technique concept id,
+/// platform, status). The persisted `claim-platforms` function's rule, for tests
+/// that compare the two.
+#[doc(hidden)]
+pub async fn claim_platform_statuses(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<BTreeSet<(String, String, String, &'static str)>, DetectError> {
+    let a = Assessment::read(graph, actor, now).await?;
+    Ok(a.claims
+        .keys()
+        .flat_map(|key| {
+            a.platforms.iter().map(|p| {
+                let status = match a.status(key, p) {
+                    PlatformStatus::Covered => "covered",
+                    PlatformStatus::Blind => "blind",
+                    PlatformStatus::Unassessed => "unassessed",
+                };
+                (
+                    key.concept_id.clone(),
+                    key.technique_concept_id.clone(),
+                    p.clone(),
+                    status,
+                )
+            })
+        })
+        .collect())
+}
+
+/// For each detection claim holding now that `actor` may see, with a declared
+/// platform it is blind on or cannot assess: the blind platforms with what each
+/// lacks, and the unassessed platforms. Errors on a graph it cannot judge: one with
+/// no sensor file, or with no current ATT&CK detection data.
 pub async fn blinded(
     graph: &dyn GraphReader,
+    actor: &ActorId,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Blinded, DetectError> {
     require_judgeable(graph).await?;
-    let claims = claim_statuses(graph, now).await?;
-    let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
-    let retired: BTreeSet<String> = claims
+    let a = Assessment::read(graph, actor, now).await?;
+    let retired: BTreeSet<String> = a
+        .claims
         .iter()
-        .filter(|(_, statuses)| statuses.retired.is_some())
+        .filter(|(_, facts)| facts.retired.is_some())
         .map(|(key, _)| key.technique_concept_id.clone())
         .collect();
     let replacements = if retired.is_empty() {
@@ -630,21 +734,18 @@ pub async fn blinded(
     };
 
     let mut detections = Vec::new();
-    for (key, statuses) in &claims {
+    for (key, facts) in &a.claims {
         let mut blind_platforms = Vec::new();
         let mut unassessed = Vec::new();
-        for (platform, status) in &statuses.platforms {
-            // A platform with an analytic that can run is not blind, whatever
-            // another analytic there lacks.
-            if status.contains("covered") {
-                continue;
-            }
-            if status.contains("blind") {
-                let gathered = readings_for(&readings, &key.technique_concept_id, platform)
-                    .map_err(DetectError::Internal)?;
-                blind_platforms.extend(blind_analytics(platform, gathered)?);
-            } else {
-                unassessed.push(platform.clone());
+        for platform in &a.platforms {
+            match a.status(key, platform) {
+                // A platform with an analytic that can run is not blind, whatever
+                // another analytic there lacks.
+                PlatformStatus::Covered => {}
+                PlatformStatus::Blind => {
+                    blind_platforms.extend(blind_analytics(platform, a.analytics(key, platform))?)
+                }
+                PlatformStatus::Unassessed => unassessed.push(platform.clone()),
             }
         }
         if blind_platforms.is_empty() && unassessed.is_empty() {
@@ -652,12 +753,12 @@ pub async fn blinded(
         }
         detections.push(BlindedDetection {
             concept_id: key.concept_id.clone(),
-            technique: statuses.technique.clone(),
+            technique: facts.technique.clone(),
             technique_concept_id: key.technique_concept_id.clone(),
             blind_platforms,
             unassessed_platforms: unassessed,
             // Only a retired technique's row names its retired id and replacement.
-            retired: statuses.retired.as_ref().map(|retired| RetiredTechnique {
+            retired: facts.retired.as_ref().map(|retired| RetiredTechnique {
                 retired_technique: retired.clone(),
                 replaced_by: replacements.get(&key.technique_concept_id).cloned(),
             }),
@@ -711,344 +812,46 @@ async fn require_judgeable(graph: &dyn GraphReader) -> Result<(), DetectError> {
     Ok(())
 }
 
-/// The `claim-platforms($now)` statuses of every claim holding now, grouped by claim
-/// and by declared platform.
-async fn claim_statuses(
-    graph: &dyn GraphReader,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<BTreeMap<ClaimKey, ClaimStatuses>, DetectError> {
-    let rows = graph
-        .read(
-            "given $now: datetime; \
-             match let $d, $t, $p, $s in claim-platforms($now); \
-             fetch { \"concept_id\": $d.concept-id, \"technique_concept_id\": $t.concept-id, \
-                     \"technique\": $t.attack-id, \"retired\": $t.retired-attack-id, \
-                     \"platform\": $p, \"status\": $s };",
-            &["now".into()],
-            &[GraphValue::Datetime(now)],
-        )
-        .await?;
-    let mut claims: BTreeMap<ClaimKey, ClaimStatuses> = BTreeMap::new();
-    for row in &rows {
-        let key = ClaimKey {
-            concept_id: field(row, "concept_id")?,
-            technique_concept_id: field(row, "technique_concept_id")?,
-        };
-        let entry = claims.entry(key).or_default();
-        if let Some(t) = row.get("technique").and_then(Value::as_str) {
-            entry.technique = Some(t.to_string());
-        }
-        if let Some(r) = row.get("retired").and_then(Value::as_str) {
-            entry.retired = Some(r.to_string());
-        }
-        entry
-            .platforms
-            .entry(field(row, "platform")?)
-            .or_default()
-            .insert(field(row, "status")?);
-    }
-    Ok(claims)
-}
-
-/// One `analytic-gaps` row of an analytic on a platform: an uncovered requirement.
-#[derive(Debug, Clone)]
-struct GapRow {
-    /// The log source's spelling.
-    name: String,
-    /// The log source's matching key.
-    key: String,
-    /// The log source's channels.
-    channels: Vec<String>,
-    /// The trimmed title of the data component it serves, if it has one.
-    component: Option<String>,
-}
-
-/// One live analytic of a technique on a platform `claim-platforms($now)` called blind.
-#[derive(Debug, Clone)]
-struct Reading {
-    /// The analytic's attack-id, if it has one.
-    analytic: Option<String>,
-    /// The analytic's concept id.
-    concept_id: String,
-    /// Whether the analytic has a requirement on a live data component.
-    has_requirements: bool,
-    /// Its `analytic-gaps` on the platform, read only when it has requirements.
-    gaps: Vec<GapRow>,
-}
-
-/// The live analytics of every pair in `pairs`, each with its requirements and its
-/// gaps on the pair's platform, in three reads. Every requested pair is in the map,
-/// with no readings when its analytics were not found.
-async fn analytic_readings(
-    graph: &dyn GraphReader,
-    pairs: &BTreeSet<Pair>,
-) -> Result<BTreeMap<Pair, Vec<Reading>>, DetectError> {
-    let pair_rows: Vec<Vec<&str>> = pairs
-        .iter()
-        .map(|(technique, platform)| vec![technique.as_str(), platform.as_str()])
-        .collect();
-    let analytics = read_rows(
-        graph,
-        &format!(
-            "given $tid: string, $plat: string; \
-             match $t isa attack-pattern, has concept-id $tc; $tc == $tid; \
-                   strategy-detects (strategy: $st, technique: $t); {} \
-                   strategy-analytic (strategy: $st, analytic: $a); {} \
-                   $a has platform $ap; $ap == $plat; $a has concept-id $ac; \
-             fetch {{ \"technique\": $tc, \"platform\": $ap, \
-                     \"analytic_concept_id\": $ac, \"analytic\": $a.attack-id }};",
-            live("st"),
-            live("a")
-        ),
-        &["tid", "plat"],
-        &pair_rows,
-    )
-    .await?;
-    let mut readings =
-        readings_from_analytics(pairs, &analytics).map_err(DetectError::Malformed)?;
-
-    let analytic_ids: BTreeSet<String> = readings
-        .values()
-        .flatten()
-        .map(|r| r.concept_id.clone())
-        .collect();
-    let id_rows: Vec<Vec<&str>> = analytic_ids.iter().map(|id| vec![id.as_str()]).collect();
-    let requirements = read_rows(
-        graph,
-        &format!(
-            "given $aid: string; \
-             match $a isa analytic, has concept-id $ac; $ac == $aid; \
-                   $r isa analytic-requirement, links (analytic: $a, component: $c); {} \
-             select $ac; distinct; \
-             fetch {{ \"analytic_concept_id\": $ac }};",
-            live("c")
-        ),
-        &["aid"],
-        &id_rows,
-    )
-    .await?;
-    mark_requirements(&mut readings, &requirements).map_err(DetectError::Malformed)?;
-
-    let gapped: BTreeSet<(String, String)> = readings
-        .iter()
-        .flat_map(|((_, platform), rs)| {
-            rs.iter()
-                .filter(|r| r.has_requirements)
-                .map(|r| (r.concept_id.clone(), platform.clone()))
-        })
-        .collect();
-    let gapped_rows: Vec<Vec<&str>> = gapped
-        .iter()
-        .map(|(id, platform)| vec![id.as_str(), platform.as_str()])
-        .collect();
-    let gaps = read_rows(
-        graph,
-        "given $aid: string, $plat: string; \
-         match $a isa analytic, has concept-id $ac; $ac == $aid; \
-               $a has platform $ap; $ap == $plat; \
-               let $r in analytic-gaps($a, $plat); \
-               $r links (component: $c); \
-         fetch { \"analytic_concept_id\": $ac, \"platform\": $ap, \
-                 \"name\": $r.log-source-name, \"key\": $r.log-source-key, \
-                 \"channels\": [ $r.log-source-channel ], \"component\": $c.title };",
-        &["aid", "plat"],
-        &gapped_rows,
-    )
-    .await?;
-    attach_gaps(&mut readings, &gaps).map_err(DetectError::Malformed)?;
-    Ok(readings)
-}
-
-/// The analytic `rows` of the batched read keyed by their (technique, platform),
-/// seeded with every pair in `pairs`. Each pair's analytics are sorted by attack-id,
-/// or by concept id for one with no attack-id; of two with one attack-id, the
-/// smaller concept id is kept.
-fn readings_from_analytics(
-    pairs: &BTreeSet<Pair>,
-    rows: &[Value],
-) -> Result<BTreeMap<Pair, Vec<Reading>>, String> {
-    let mut by_pair: BTreeMap<Pair, BTreeMap<String, (Option<String>, String)>> = pairs
-        .iter()
-        .map(|pair| (pair.clone(), BTreeMap::new()))
-        .collect();
-    for row in rows {
-        let pair = (row_str(row, "technique")?, row_str(row, "platform")?);
-        let analytics = by_pair
-            .get_mut(&pair)
-            .ok_or_else(|| format!("an analytic row matched no requested pair: {row}"))?;
-        let concept_id = row_str(row, "analytic_concept_id")?;
-        let attack_id = opt_str(row, "analytic");
-        let sort_key = attack_id.clone().unwrap_or_else(|| concept_id.clone());
-        match analytics.get(&sort_key) {
-            Some((_, kept)) if *kept <= concept_id => {}
-            _ => {
-                analytics.insert(sort_key, (attack_id, concept_id));
-            }
-        }
-    }
-    Ok(by_pair
-        .into_iter()
-        .map(|(pair, analytics)| {
-            let readings = analytics
-                .into_values()
-                .map(|(analytic, concept_id)| Reading {
-                    analytic,
-                    concept_id,
-                    has_requirements: false,
-                    gaps: Vec::new(),
-                })
-                .collect();
-            (pair, readings)
-        })
-        .collect())
-}
-
-/// Marks each reading whose analytic appears in the requirement `rows`.
-fn mark_requirements(
-    readings: &mut BTreeMap<Pair, Vec<Reading>>,
-    rows: &[Value],
-) -> Result<(), String> {
-    let with_requirements: BTreeSet<String> = rows
-        .iter()
-        .map(|row| row_str(row, "analytic_concept_id"))
-        .collect::<Result<_, _>>()?;
-    for reading in readings.values_mut().flatten() {
-        reading.has_requirements = with_requirements.contains(&reading.concept_id);
-    }
-    Ok(())
-}
-
-/// Gives each reading with requirements the gap `rows` of its analytic on its
-/// pair's platform.
-fn attach_gaps(readings: &mut BTreeMap<Pair, Vec<Reading>>, rows: &[Value]) -> Result<(), String> {
-    let mut by_analytic: BTreeMap<(String, String), Vec<GapRow>> = BTreeMap::new();
-    for row in rows {
-        let channels = row
-            .get("channels")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("a gap row has no channel list: {row}"))?
-            .iter()
-            .map(|c| {
-                c.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("a gap row has a non-string channel: {row}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        by_analytic
-            .entry((
-                row_str(row, "analytic_concept_id")?,
-                row_str(row, "platform")?,
-            ))
-            .or_default()
-            .push(GapRow {
-                name: row_str(row, "name")?,
-                key: row_str(row, "key")?,
-                channels,
-                component: row
-                    .get("component")
-                    .and_then(Value::as_str)
-                    .map(|c| c.trim().to_string()),
-            });
-    }
-    for ((_, platform), rs) in readings.iter_mut() {
-        for reading in rs.iter_mut().filter(|r| r.has_requirements) {
-            if let Some(gaps) = by_analytic.get(&(reading.concept_id.clone(), platform.clone())) {
-                reading.gaps = gaps.clone();
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The `blind_platforms` entries for `platform` from its analytics' `readings`:
-/// one per live analytic there that cannot run, sorted by analytic.
+/// The `blind_platforms` entries for the blind `platform`: one per listed analytic
+/// there, none of which can run, sorted by analytic.
 fn blind_analytics(
     platform: &str,
-    readings: &[Reading],
+    analytics: &[AnalyticCheck],
 ) -> Result<Vec<BlindAnalytic>, DetectError> {
-    let analytics = readings
+    analytics
         .iter()
-        .map(|r| {
-            Ok(AnalyticReading {
-                analytic: r.analytic.clone(),
-                has_requirements: r.has_requirements,
-                missing: missing_log_sources(r)?,
+        .map(|a| {
+            Ok(BlindAnalytic {
+                platform: platform.to_string(),
+                analytic: a.analytic.clone(),
+                no_log_sources: a.requirements.is_empty(),
+                missing: missing_log_sources(a).map_err(DetectError::Malformed)?,
             })
         })
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(DetectError::Malformed)?;
-    blind_platform_entries(platform, analytics).map_err(DetectError::GraphChanged)
-}
-
-/// The error for a platform `claim-platforms($now)` called blind whose analytics no
-/// longer read as blind: a sync landed between the reads.
-fn graph_changed(platform: &str) -> String {
-    format!(
-        "the graph changed during the check: platform '{platform}' was blind but its \
-         analytics no longer read as blind; retry"
-    )
-}
-
-/// What the reads after `claim-platforms($now)` found for one live analytic on a
-/// platform it called blind.
-#[derive(Debug, Clone)]
-struct AnalyticReading {
-    /// The analytic's attack-id, if it has one.
-    analytic: Option<String>,
-    /// Whether the analytic has a requirement on a live data component.
-    has_requirements: bool,
-    /// Its uncovered requirements, grouped by log source.
-    missing: Vec<MissingLogSource>,
-}
-
-/// The `blind_platforms` entries for `platform`, which `claim-platforms($now)` called
-/// blind and not covered, so every live analytic there cannot run. A reader that
-/// gives each read its own snapshot (the sandbox's per-read store) can see a sync
-/// land between them: finding no analytic, or one that can run, is then an error
-/// rather than a dropped platform.
-fn blind_platform_entries(
-    platform: &str,
-    readings: Vec<AnalyticReading>,
-) -> Result<Vec<BlindAnalytic>, String> {
-    let changed = || graph_changed(platform);
-    if readings.is_empty() {
-        return Err(changed());
-    }
-    let mut out = Vec::new();
-    for r in readings {
-        if r.has_requirements && r.missing.is_empty() {
-            return Err(changed());
-        }
-        out.push(BlindAnalytic {
-            platform: platform.to_string(),
-            analytic: r.analytic,
-            no_log_sources: !r.has_requirements,
-            missing: r.missing,
-        });
-    }
-    Ok(out)
+        .collect()
 }
 
 /// The greedy list of log sources to add, per declared platform, that lets the most
-/// claims holding now run their analytics, and the blind or unassessed claims no log
-/// source can fix. Errors on a graph `blinded` cannot judge.
+/// claims holding now that `actor` may see run their analytics, and the blind or
+/// unassessed claims no log source can fix. Errors on a graph `blinded` cannot
+/// judge.
 pub async fn recommend_sources(
     graph: &dyn GraphReader,
+    actor: &ActorId,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<SourceRecommendation, DetectError> {
     require_judgeable(graph).await?;
-    let claims = claim_statuses(graph, now).await?;
-    let readings = analytic_readings(graph, &blind_pairs(&claims)).await?;
+    let a = Assessment::read(graph, actor, now).await?;
 
     // (platform, log-source key) → (smallest spelling, every channel).
     let mut sources: BTreeMap<(String, String), (String, BTreeSet<String>)> = BTreeMap::new();
     let mut claim_refs = Vec::new();
     let mut pairs = Vec::new();
     let mut unfixable = Vec::new();
-    for (key, statuses) in &claims {
+    for (key, facts) in &a.claims {
         let claim_ref = ClaimRef {
             concept_id: key.concept_id.clone(),
-            technique: statuses.technique.clone(),
+            technique: facts.technique.clone(),
             technique_concept_id: key.technique_concept_id.clone(),
         };
         let unfixable_entry = |platform: &str, reason| UnfixableClaim {
@@ -1057,18 +860,16 @@ pub async fn recommend_sources(
             reason,
         };
         let claim = claim_refs.len();
-        for (platform, status) in &statuses.platforms {
-            if status.contains("covered") {
-                continue;
+        for platform in &a.platforms {
+            match a.status(key, platform) {
+                PlatformStatus::Covered => continue,
+                PlatformStatus::Unassessed => {
+                    unfixable.push(unfixable_entry(platform, UnfixableReason::NoAnalytic));
+                    continue;
+                }
+                PlatformStatus::Blind => {}
             }
-            if !status.contains("blind") {
-                unfixable.push(unfixable_entry(platform, UnfixableReason::NoAnalytic));
-                continue;
-            }
-            let gathered = readings_for(&readings, &key.technique_concept_id, platform)
-                .map_err(DetectError::Internal)?;
-            let analytics = blind_gap_sets(platform, gathered, &mut sources)
-                .map_err(DetectError::GraphChanged)?;
+            let analytics = blind_gap_sets(platform, a.analytics(key, platform), &mut sources);
             if analytics.is_empty() {
                 unfixable.push(unfixable_entry(platform, UnfixableReason::NoRequirements));
             } else {
@@ -1115,19 +916,18 @@ pub async fn recommend_sources(
     Ok(SourceRecommendation { steps, unfixable })
 }
 
-/// The missing log-source keys on `platform` of each analytic in `readings` that has
-/// a requirement, recording each key's spelling and channels in `sources`. Errors
-/// when `claim-platforms($now)` called the platform blind but the analytics no longer
-/// read as blind.
+/// The missing log-source keys on the blind `platform` of each listed analytic
+/// that has a requirement, recording each key's spelling and channels in
+/// `sources`. An analytic with no live requirement contributes no set.
 fn blind_gap_sets(
     platform: &str,
-    readings: &[Reading],
+    analytics: &[AnalyticCheck],
     sources: &mut BTreeMap<(String, String), (String, BTreeSet<String>)>,
-) -> Result<Vec<BTreeSet<String>>, String> {
-    let mut gap_readings = Vec::new();
-    for reading in readings {
+) -> Vec<BTreeSet<String>> {
+    let mut sets = Vec::new();
+    for analytic in analytics.iter().filter(|a| !a.requirements.is_empty()) {
         let mut keys = BTreeSet::new();
-        for gap in &reading.gaps {
+        for gap in missing(analytic) {
             let (display, all_channels) = sources
                 .entry((platform.to_string(), gap.key.clone()))
                 .or_insert_with(|| (gap.name.clone(), BTreeSet::new()));
@@ -1137,55 +937,29 @@ fn blind_gap_sets(
             all_channels.extend(gap.channels.iter().cloned());
             keys.insert(gap.key.clone());
         }
-        gap_readings.push(GapReading {
-            has_requirements: reading.has_requirements,
-            keys,
-        });
+        sets.push(keys);
     }
-    gap_sets(platform, gap_readings)
+    sets
 }
 
-/// What the reads after `claim-platforms($now)` found for one live analytic on a
-/// platform it called blind, for `recommend_sources`.
-#[derive(Debug, Clone)]
-struct GapReading {
-    /// Whether the analytic has a requirement on a live data component.
-    has_requirements: bool,
-    /// Its missing log-source keys on the platform.
-    keys: BTreeSet<String>,
+/// The analytic's requirements no live sensor on its platform meets.
+fn missing(analytic: &AnalyticCheck) -> impl Iterator<Item = &RequirementCheck> {
+    analytic
+        .requirements
+        .iter()
+        .filter(|r| r.status == RequirementStatus::Missing)
 }
 
-/// The planner's gap sets for `platform` from its analytics' `readings`: one per
-/// analytic that has a requirement, and none for one that names no live log source.
-/// Finding no analytic, or one with a requirement and no gap, means a sync landed
-/// between the reads, and is an error.
-fn gap_sets(platform: &str, readings: Vec<GapReading>) -> Result<Vec<BTreeSet<String>>, String> {
-    if readings.is_empty() {
-        return Err(graph_changed(platform));
-    }
-    let mut sets = Vec::new();
-    for r in readings {
-        if !r.has_requirements {
-            continue;
-        }
-        if r.keys.is_empty() {
-            return Err(graph_changed(platform));
-        }
-        sets.push(r.keys);
-    }
-    Ok(sets)
-}
-
-/// The gaps of the analytic `reading`, grouped by log-source key: each key's
+/// The analytic's missing requirements, grouped by log-source key: each key's
 /// smallest trimmed spelling and the sorted names of the data components it would
 /// serve, sorted by spelling.
-fn missing_log_sources(reading: &Reading) -> Result<Vec<MissingLogSource>, String> {
+fn missing_log_sources(analytic: &AnalyticCheck) -> Result<Vec<MissingLogSource>, String> {
     let mut groups: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
-    for gap in &reading.gaps {
+    for gap in missing(analytic) {
         let component = gap.component.as_deref().ok_or_else(|| {
             format!(
                 "a gap's data component has no name: analytic '{}', log source '{}'",
-                reading.concept_id, gap.name
+                analytic.concept_id, gap.name
             )
         })?;
         let (display, components) = groups
@@ -1782,8 +1556,8 @@ mod tests {
     }
 
     /// `blind_analytics` as JSON, its failure as its message.
-    fn analytics_json(platform: &str, readings: &[Reading]) -> Result<Vec<Value>, String> {
-        blind_analytics(platform, readings)
+    fn analytics_json(platform: &str, analytics: &[AnalyticCheck]) -> Result<Vec<Value>, String> {
+        blind_analytics(platform, analytics)
             .map(|entries| entries.iter().map(|e| json!(e)).collect())
             .map_err(|e| e.to_string())
     }
@@ -1961,13 +1735,6 @@ mod tests {
         assert_eq!(by_tactic[0]["techniques"], json!(["c/t-x"]));
     }
 
-    fn gap(has_requirements: bool, keys: &[&str]) -> GapReading {
-        GapReading {
-            has_requirements,
-            keys: keys.iter().map(|k| k.to_string()).collect(),
-        }
-    }
-
     #[test]
     fn retired_technique_error_names_every_replacement() {
         let two: BTreeSet<String> = ["T2".to_string(), "T3".to_string()].into();
@@ -1981,206 +1748,112 @@ mod tests {
         );
     }
 
-    #[test]
-    fn readings_for_an_ungathered_pair_is_an_internal_error() {
-        let readings = BTreeMap::new();
-        let err = readings_for(&readings, "techniques/t1", "Windows").unwrap_err();
-        assert_eq!(
-            err,
-            "internal: readings were not gathered for technique 'techniques/t1', platform 'Windows'"
-        );
-        let mut seeded = BTreeMap::new();
-        seeded.insert(("techniques/t1".to_string(), "Windows".to_string()), vec![]);
-        assert!(
-            readings_for(&seeded, "techniques/t1", "Windows")
-                .unwrap()
-                .is_empty()
-        );
+    /// A requirement on log source `key` serving `component`, missing or collected.
+    fn requirement(key: &str, component: Option<&str>, met: bool) -> RequirementCheck {
+        RequirementCheck {
+            name: key.to_string(),
+            key: key.to_string(),
+            channels: vec!["c".into()],
+            component_concept_id: format!("component/{key}"),
+            component: component.map(str::to_string),
+            component_key: None,
+            status: if met {
+                RequirementStatus::CollectedByLogSource {
+                    sensors: vec!["sensor/s".into()],
+                }
+            } else {
+                RequirementStatus::Missing
+            },
+        }
     }
 
-    #[test]
-    fn gap_sets_with_no_analytic_is_graph_changed() {
-        assert_eq!(gap_sets("Windows", vec![]), Err(graph_changed("Windows")));
+    fn check(
+        attack_id: &str,
+        concept_id: &str,
+        requirements: Vec<RequirementCheck>,
+    ) -> AnalyticCheck {
+        AnalyticCheck {
+            analytic: Some(attack_id.to_string()),
+            concept_id: concept_id.to_string(),
+            requirements,
+        }
     }
 
-    #[test]
-    fn gap_sets_with_a_covered_analytic_is_graph_changed() {
-        assert_eq!(
-            gap_sets("Windows", vec![gap(true, &["a"]), gap(true, &[])]),
-            Err(graph_changed("Windows"))
-        );
+    fn keys(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|k| k.to_string()).collect()
     }
 
     #[test]
     fn gap_sets_skip_a_zero_requirement_analytic_beside_a_gapped_one() {
-        let expected: BTreeSet<String> = ["a", "b"].iter().map(|k| k.to_string()).collect();
+        let analytics = [
+            check("AN1", "a/x", vec![]),
+            check(
+                "AN2",
+                "a/y",
+                vec![
+                    requirement("a", Some("C"), false),
+                    requirement("b", Some("C"), false),
+                    requirement("z", Some("C"), true),
+                ],
+            ),
+        ];
         assert_eq!(
-            gap_sets("Windows", vec![gap(false, &[]), gap(true, &["a", "b"])]),
-            Ok(vec![expected])
+            blind_gap_sets("Windows", &analytics, &mut BTreeMap::new()),
+            vec![keys(&["a", "b"])]
         );
     }
 
     #[test]
     fn gap_sets_of_only_zero_requirement_analytics_are_empty() {
-        assert_eq!(
-            gap_sets("macOS", vec![gap(false, &[]), gap(false, &[])]),
-            Ok(vec![])
-        );
-    }
-
-    fn reading(has_requirements: bool, missing: Vec<Value>) -> AnalyticReading {
-        AnalyticReading {
-            analytic: Some("AN0001".into()),
-            has_requirements,
-            missing: missing
-                .into_iter()
-                .map(|m| serde_json::from_value(m).expect("a missing log source"))
-                .collect(),
-        }
+        let analytics = [check("AN1", "a/x", vec![]), check("AN2", "a/y", vec![])];
+        assert!(blind_gap_sets("macOS", &analytics, &mut BTreeMap::new()).is_empty());
     }
 
     #[test]
-    fn blind_platform_entries_shape_each_blind_analytic() {
-        let gap = json!({ "log_source": "NSM:Flow", "data_components": ["Network Traffic"] });
-        let entries = blind_platform_entries(
-            "Windows",
-            vec![reading(true, vec![gap.clone()]), reading(false, vec![])],
-        )
-        .expect("blind analytics");
-        assert_eq!(
-            entries.iter().map(|e| json!(e)).collect::<Vec<_>>(),
-            vec![
-                json!({ "platform": "Windows", "analytic": "AN0001", "no_log_sources": false, "missing": [gap] }),
-                json!({ "platform": "Windows", "analytic": "AN0001", "no_log_sources": true, "missing": [] }),
-            ]
-        );
-    }
-
-    #[test]
-    fn blind_platform_with_no_analytic_read_is_an_error() {
-        let err =
-            blind_platform_entries("Windows", vec![]).expect_err("must not drop the platform");
-        assert!(err.contains("retry") && err.contains("Windows"), "{err}");
-    }
-
-    #[test]
-    fn blind_platform_whose_analytic_reads_as_runnable_is_an_error() {
-        let err = blind_platform_entries("Windows", vec![reading(true, vec![])])
-            .expect_err("must not drop the platform");
-        assert!(err.contains("retry") && err.contains("Windows"), "{err}");
-    }
-
-    fn pair(technique: &str, platform: &str) -> Pair {
-        (technique.to_string(), platform.to_string())
-    }
-
-    fn analytic_row(technique: &str, platform: &str, attack_id: &str, concept_id: &str) -> Value {
-        json!({ "technique": technique, "platform": platform,
-                "analytic": attack_id, "analytic_concept_id": concept_id })
-    }
-
-    fn gap_row(concept_id: &str, platform: &str, key: &str, component: &str) -> Value {
-        json!({ "analytic_concept_id": concept_id, "platform": platform, "name": key,
-                "key": key, "channels": ["c"], "component": component })
-    }
-
-    #[test]
-    fn a_requested_pair_with_no_analytic_row_is_graph_changed() {
-        let pairs: BTreeSet<Pair> = [pair("t1", "Windows")].into();
-        let readings = readings_from_analytics(&pairs, &[]).expect("readings");
-        let windows = &readings[&pair("t1", "Windows")];
-        assert!(windows.is_empty());
-        assert_eq!(
-            analytics_json("Windows", windows),
-            Err(graph_changed("Windows"))
-        );
-        assert_eq!(
-            blind_gap_sets("Windows", windows, &mut BTreeMap::new()),
-            Err(graph_changed("Windows"))
-        );
-    }
-
-    #[test]
-    fn analytic_rows_key_by_pair_and_a_duplicate_attack_id_keeps_the_smallest_concept_id() {
-        let pairs: BTreeSet<Pair> = [pair("t1", "Windows"), pair("t2", "Linux")].into();
-        let rows = [
-            analytic_row("t1", "Windows", "AN2", "a/z"),
-            analytic_row("t1", "Windows", "AN1", "a/y"),
-            analytic_row("t1", "Windows", "AN1", "a/x"),
-            analytic_row("t1", "Windows", "AN1", "a/y"),
-            analytic_row("t2", "Linux", "AN3", "a/w"),
+    fn blind_analytics_shape_each_blind_analytic() {
+        let analytics = [
+            check(
+                "AN0001",
+                "a/x",
+                vec![requirement("NSM:Flow", Some("Network Traffic"), false)],
+            ),
+            check("AN0002", "a/y", vec![]),
         ];
-        let readings = readings_from_analytics(&pairs, &rows).expect("readings");
-        let ids = |p: &Pair| -> Vec<(Option<String>, String)> {
-            readings[p]
-                .iter()
-                .map(|r| (r.analytic.clone(), r.concept_id.clone()))
-                .collect()
-        };
         assert_eq!(
-            ids(&pair("t1", "Windows")),
-            [
-                (Some("AN1".into()), "a/x".into()),
-                (Some("AN2".into()), "a/z".into())
-            ]
-        );
-        assert_eq!(
-            ids(&pair("t2", "Linux")),
-            [(Some("AN3".into()), "a/w".into())]
+            analytics_json("Windows", &analytics),
+            Ok(vec![
+                json!({ "platform": "Windows", "analytic": "AN0001", "no_log_sources": false,
+                        "missing": [{ "log_source": "NSM:Flow", "data_components": ["Network Traffic"] }] }),
+                json!({ "platform": "Windows", "analytic": "AN0002", "no_log_sources": true, "missing": [] }),
+            ])
         );
     }
 
     #[test]
-    fn an_analytic_row_for_an_unrequested_pair_is_an_error() {
-        let pairs: BTreeSet<Pair> = [pair("t1", "Windows")].into();
-        let rows = [analytic_row("t1", "Linux", "AN1", "a/x")];
-        assert!(readings_from_analytics(&pairs, &rows).is_err());
-    }
-
-    #[test]
-    fn gaps_attach_by_analytic_and_platform_only_to_analytics_with_requirements() {
-        let pairs: BTreeSet<Pair> = [pair("t1", "Windows"), pair("t1", "Linux")].into();
-        let rows = [
-            analytic_row("t1", "Windows", "AN1", "a/x"),
-            analytic_row("t1", "Windows", "AN2", "a/y"),
-            analytic_row("t1", "Linux", "AN1", "a/x"),
+    fn only_missing_requirements_become_gaps_and_sources() {
+        let analytics = [
+            check(
+                "AN1",
+                "a/x",
+                vec![
+                    requirement("k1", Some("Process Creation"), false),
+                    requirement("k2", Some("Command Execution"), true),
+                    requirement("k3", Some("Process Creation"), false),
+                ],
+            ),
+            check("AN2", "a/y", vec![]),
         ];
-        let mut readings = readings_from_analytics(&pairs, &rows).expect("readings");
-        mark_requirements(&mut readings, &[json!({ "analytic_concept_id": "a/x" })])
-            .expect("requirements");
-        attach_gaps(
-            &mut readings,
-            &[
-                gap_row("a/x", "Windows", "k1", "Process Creation"),
-                gap_row("a/x", "Linux", "k2", "Command Execution"),
-                gap_row("a/x", "Windows", "k3", "Process Creation"),
-            ],
-        )
-        .expect("gaps");
-
-        let keys = |p: &Pair| -> Vec<(bool, Vec<String>)> {
-            readings[p]
-                .iter()
-                .map(|r| {
-                    let keys = r.gaps.iter().map(|g| g.key.clone()).collect();
-                    (r.has_requirements, keys)
-                })
-                .collect()
-        };
-        assert_eq!(
-            keys(&pair("t1", "Windows")),
-            [(true, vec!["k1".into(), "k3".into()]), (false, vec![])]
-        );
-        assert_eq!(keys(&pair("t1", "Linux")), [(true, vec!["k2".into()])]);
-
         let mut sources = BTreeMap::new();
-        let windows = &readings[&pair("t1", "Windows")];
         assert_eq!(
-            blind_gap_sets("Windows", windows, &mut sources),
-            Ok(vec![["k1", "k3"].iter().map(|k| k.to_string()).collect()])
+            blind_gap_sets("Windows", &analytics, &mut sources),
+            vec![keys(&["k1", "k3"])]
         );
         assert_eq!(
-            analytics_json("Windows", windows),
+            sources.keys().map(|(_, k)| k.as_str()).collect::<Vec<_>>(),
+            ["k1", "k3"]
+        );
+        assert_eq!(
+            analytics_json("Windows", &analytics),
             Ok(vec![
                 json!({ "platform": "Windows", "analytic": "AN1", "no_log_sources": false,
                         "missing": [
@@ -2195,20 +1868,15 @@ mod tests {
 
     #[test]
     fn a_gap_with_no_component_name_fails_blinded_only() {
-        let pairs: BTreeSet<Pair> = [pair("t1", "Windows")].into();
-        let rows = [analytic_row("t1", "Windows", "AN1", "a/x")];
-        let mut readings = readings_from_analytics(&pairs, &rows).expect("readings");
-        mark_requirements(&mut readings, &[json!({ "analytic_concept_id": "a/x" })])
-            .expect("requirements");
-        let mut row = gap_row("a/x", "Windows", "k1", "unused");
-        row.as_object_mut().expect("object").remove("component");
-        attach_gaps(&mut readings, &[row]).expect("gaps");
-        let windows = &readings[&pair("t1", "Windows")];
-        let err = analytics_json("Windows", windows).expect_err("no component name");
+        let analytics = [check("AN1", "a/x", vec![requirement("k1", None, false)])];
+        let err = analytics_json("Windows", &analytics).expect_err("no component name");
         assert!(err.contains("has no name"), "{err}");
         assert!(err.contains("analytic 'a/x'"), "{err}");
         assert!(err.contains("log source '"), "{err}");
-        assert!(blind_gap_sets("Windows", windows, &mut BTreeMap::new()).is_ok());
+        assert_eq!(
+            blind_gap_sets("Windows", &analytics, &mut BTreeMap::new()),
+            vec![keys(&["k1"])]
+        );
     }
 
     fn edges(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

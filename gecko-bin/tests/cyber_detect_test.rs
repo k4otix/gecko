@@ -2330,3 +2330,194 @@ async fn a_team_claim_is_written_team() {
         "shared"
     );
 }
+
+// ── the telemetry evaluator against `claim-platforms` ───────────────────────
+
+/// Runs a raw TypeQL write against the test database.
+async fn raw_write(test_db: &TestDb, query: &str) {
+    let mut router = test_db.router();
+    let tx = router.begin_write().await.expect("begin write");
+    tx.query(query).await.expect("raw write");
+    tx.commit().await.expect("commit raw write");
+}
+
+/// `claim-platforms($now)` reduced to one status per (logic, technique, platform),
+/// covered over blind over unassessed, as the detect reads have always read it.
+async fn function_statuses(
+    graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BTreeSet<(String, String, String, String)> {
+    let rows = graph
+        .read(
+            "given $now: datetime; \
+             match let $d, $t, $p, $s in claim-platforms($now); \
+             fetch { \"d\": $d.concept-id, \"t\": $t.concept-id, \"p\": $p, \"s\": $s };",
+            &["now".into()],
+            &[gecko_extension_api::GraphValue::Datetime(now)],
+        )
+        .await
+        .expect("claim-platforms");
+    let mut by_key: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    for row in rows {
+        let s = |f: &str| row[f].as_str().expect("a string").to_string();
+        by_key
+            .entry((s("d"), s("t"), s("p")))
+            .or_default()
+            .insert(s("s"));
+    }
+    by_key
+        .into_iter()
+        .map(|((d, t, p), statuses)| {
+            let status = ["covered", "blind", "unassessed"]
+                .into_iter()
+                .find(|s| statuses.contains(*s))
+                .expect("a known status");
+            (d, t, p, status.to_string())
+        })
+        .collect()
+}
+
+/// Asserts the evaluator's statuses equal `claim-platforms($now)`'s, and returns
+/// them for the phase's own expectations.
+async fn assert_parity(
+    test_db: &TestDb,
+    phase: &str,
+) -> BTreeSet<(String, String, String, String)> {
+    let (graph, _) = detect_handles(test_db);
+    let now = chrono::Utc::now();
+    let expected = function_statuses(&graph, now).await;
+    let ours: BTreeSet<(String, String, String, String)> =
+        cyber_gecko::detect::claim_platform_statuses(graph.as_ref(), &ActorId::new("system"), now)
+            .await
+            .unwrap_or_else(|e| panic!("{phase}: {e}"))
+            .into_iter()
+            .map(|(d, t, p, s)| (d, t, p, s.to_string()))
+            .collect();
+    assert!(
+        !expected.is_empty(),
+        "{phase}: the function returned no rows"
+    );
+    assert_eq!(ours, expected, "{phase}");
+    expected
+}
+
+/// The status of `platform` for the claim of [`LOGIC_ID`] in `rows`.
+fn status_on(rows: &BTreeSet<(String, String, String, String)>, platform: &str) -> String {
+    rows.iter()
+        .find(|(d, _, p, _)| d == LOGIC_ID && p == platform)
+        .unwrap_or_else(|| panic!("no row for {platform}: {rows:?}"))
+        .3
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_evaluator_matches_claim_platforms() {
+    let rig = Rig::new("gecko_test_detect_parity", &[LOGIC_ID, "playbooks/second"]).await;
+
+    // Windows collected in full, Linux missing sources, macOS with a zero-requirement
+    // analytic, AWS with no analytic at all.
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Windows, Linux, macOS, AWS]\nsensors:\n  - name: windows-edr\n    platforms: [Windows]\n    log_sources: [WinEventLog:Sysmon, WinEventLog:Security, NSM:Flow]\n",
+        sensors::DEFAULT_BUNDLE_NAME,
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "one sensor file").await;
+    assert_eq!(status_on(&rows, "Windows"), "covered");
+    assert_eq!(status_on(&rows, "Linux"), "blind");
+    assert_eq!(status_on(&rows, "macOS"), "blind");
+    assert_eq!(status_on(&rows, "AWS"), "unassessed");
+
+    // A second sensor bundle covers Linux by fallback components; a third, retired,
+    // declares a platform that must not count.
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Linux]\nsensors:\n  - name: linux-fallback\n    platforms: [Linux]\n    components: [Process Creation, Command Execution, Network Connection Creation]\n",
+        "linux-sensors",
+    )
+    .await;
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Containers]\nsensors: []\n",
+        "retired-sensors",
+    )
+    .await;
+    raw_write(
+        &rig.test_db,
+        "match $e isa monitored-environment, has platform \"Containers\"; \
+         insert $e has retired-at 2026-01-01T00:00:00;",
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "fallback and a retired bundle").await;
+    assert_eq!(status_on(&rows, "Linux"), "covered");
+    assert!(
+        rows.iter().all(|(_, _, p, _)| p != "Containers"),
+        "{rows:?}"
+    );
+
+    // The Linux analytic also runs on Windows, where only its sources are collected:
+    // the Windows analytic is blind and the Linux one covers the platform.
+    let json = attack_bundle(|objects| {
+        object_mut(objects, attack::LINUX_ANALYTIC_STIX_ID)["x_mitre_platforms"] =
+            json!(["Linux", "Windows"]);
+    });
+    resync_attack(&rig.test_db, &json).await;
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Windows, Linux, macOS, AWS]\nsensors:\n  - name: windows-edr\n    platforms: [Windows]\n    log_sources: [auditd:SYSCALL, linux:syslog, nsm:flow]\n",
+        sensors::DEFAULT_BUNDLE_NAME,
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "two analytics on Windows").await;
+    assert_eq!(status_on(&rows, "Windows"), "covered");
+
+    // A deprecated technique kept in the bundle is unassessed everywhere, though its
+    // strategy, analytics and sensors are live.
+    let json = attack_bundle(|objects| {
+        object_mut(objects, attack::TECHNIQUE_STIX_ID)["x_mitre_deprecated"] = json!(true);
+    });
+    resync_attack(&rig.test_db, &json).await;
+    let rows = assert_parity(&rig.test_db, "a deprecated technique").await;
+    assert!(
+        rows.iter().all(|(_, _, _, s)| s == "unassessed"),
+        "{rows:?}"
+    );
+}
+
+/// A run context for `actor`.
+fn run_ctx_as(actor: &str) -> RunContext {
+    RunContext::new(
+        ActorId::new(actor),
+        ProvenanceSource::ExecutableDoc {
+            concept_id: ConceptId::new(LOGIC_ID),
+        },
+        chrono::Utc::now(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blinded_ignores_another_actors_private_claim() {
+    let rig = Rig::with_sensors(
+        "gecko_test_blinded_other_actor",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let owner = rig.blinded();
+    assert_eq!(
+        owner["blinded_detections"].as_array().unwrap().len(),
+        1,
+        "{owner}"
+    );
+    let owner_steps = call(&rig.cb, "recommend_sources", json!({})).expect("recommend");
+    assert!(
+        !owner_steps["steps"].as_array().unwrap().is_empty(),
+        "{owner_steps}"
+    );
+
+    let (graph, edges) = detect_handles(&rig.test_db);
+    let other = cyber_extension_callback(graph, edges, run_ctx_as("someone-else"), base());
+    let blinded = call(&other, "blinded", json!({})).expect("blinded");
+    assert_eq!(blinded["blinded_detections"], json!([]), "{blinded}");
+    let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
+    assert_eq!(steps, json!({ "steps": [], "unfixable": [] }));
+}
