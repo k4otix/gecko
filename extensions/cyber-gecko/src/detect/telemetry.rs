@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_pairs_reads_only_the_analytics() {
+    async fn no_pairs_reads_nothing() {
         let graph = ScriptedReader::new(vec![]);
         let t = telemetry(&graph, &BTreeSet::new())
             .await
