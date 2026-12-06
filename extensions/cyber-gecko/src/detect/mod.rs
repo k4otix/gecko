@@ -56,6 +56,7 @@
 
 mod error;
 mod matrix;
+mod overlay;
 mod recommend;
 mod report;
 mod request;

@@ -1343,4 +1343,85 @@ mod matrix_reads {
         let windows = read(&db, on("Windows")).await;
         assert_eq!(windows.matrix.techniques.len(), 5);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_overlay_marks_without_filtering() {
+        let name = unique("gecko_cyber_matrix_overlay");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let plain = read(&db, MatrixOpts::default()).await;
+        let marked = read(
+            &db,
+            MatrixOpts {
+                overlay: Some("G0016".into()),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            marked.matrix.techniques.len(),
+            plain.matrix.techniques.len()
+        );
+        let overlay_of = |aid: &str| {
+            marked
+                .matrix
+                .techniques
+                .iter()
+                .find(|c| c.attack_id.as_deref() == Some(aid))
+                .unwrap()
+                .overlay
+        };
+        assert_eq!(
+            overlay_of("T1059.001"),
+            Some(gecko_runtime::OverlayMatch {
+                direct: true,
+                via_software: false
+            })
+        );
+        assert_eq!(
+            overlay_of("T1053.005"),
+            Some(gecko_runtime::OverlayMatch {
+                direct: false,
+                via_software: true
+            })
+        );
+        assert_eq!(overlay_of("T1059"), None);
+        let summary = marked.matrix.overlay.expect("summary");
+        assert_eq!(summary.r#type, "intrusion-set");
+        assert_eq!(summary.attack_id.as_deref(), Some("G0016"));
+        assert_eq!(summary.direct.techniques, 1);
+        assert_eq!(summary.direct.covered, 1);
+        assert_eq!(summary.any.techniques, 2);
+
+        let by_stix = read(
+            &db,
+            MatrixOpts {
+                overlay: Some("intrusion-set--71000000-0000-4000-8000-000000000003".into()),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            by_stix.matrix.overlay.unwrap().concept_id,
+            summary.concept_id
+        );
+
+        for (id, want) in [
+            ("G9999", ErrorCode::NotFound),
+            ("T1059", ErrorCode::InvalidInput),
+            (" ", ErrorCode::InvalidInput),
+        ] {
+            let err = db
+                .cyber_matrix(MatrixOpts {
+                    overlay: Some(id.into()),
+                    ..MatrixOpts::default()
+                })
+                .await
+                .expect_err(id);
+            assert_eq!(code(&err), want, "{id}: {err:?}");
+        }
+    }
 }

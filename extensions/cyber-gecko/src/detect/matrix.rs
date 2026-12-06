@@ -10,6 +10,7 @@ use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{ActorId, BitemporalPoint, Entrenchment, GraphReader, GraphValue};
 use serde_json::Value;
 
+use super::overlay;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
@@ -60,6 +61,10 @@ pub async fn matrix(
             ));
         }
     }
+    let target = match req.overlay.as_deref() {
+        Some(id) => Some(overlay::resolve_overlay(graph, id).await?),
+        None => None,
+    };
     let claims = point_claims(graph, actor, point).await?;
     let evaluation: Vec<String> = declared
         .iter()
@@ -133,6 +138,18 @@ pub async fn matrix(
         cell.claims = claims;
     }
 
+    let overlay = match &target {
+        Some(target) => {
+            for (technique, m) in overlay::overlay_matches(graph, target).await? {
+                if let Some(cell) = skeleton.cells.get_mut(&technique) {
+                    cell.overlay = Some(m);
+                }
+            }
+            Some(overlay::summary(target, skeleton.cells.values()))
+        }
+        None => None,
+    };
+
     for tactic in &mut skeleton.tactics {
         let column = tactic
             .rows
@@ -165,7 +182,7 @@ pub async fn matrix(
         tactics: skeleton.tactics,
         techniques: skeleton.cells.into_values().collect(),
         totals,
-        overlay: None,
+        overlay,
         retired_claims,
         notes,
     })
