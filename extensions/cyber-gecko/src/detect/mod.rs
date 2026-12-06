@@ -168,6 +168,7 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
         method,
         confidence,
         mem_ids(args, "evidence")?,
+        opt_visibility(args)?,
     )
     .map_err(|e| e.to_string())
 }
@@ -187,6 +188,7 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
         verdict,
         opt_method(args)?.unwrap_or(DerivationMethod::HumanAssertion),
         mem_ids(args, "evidence")?,
+        opt_visibility(args)?,
     )
     .map_err(|e| e.to_string())
 }
@@ -205,6 +207,24 @@ fn opt_method(args: &Value) -> Result<Option<DerivationMethod>, String> {
             let names: Vec<&str> = DerivationMethod::ALL.iter().map(|m| m.as_str()).collect();
             format!(
                 "argument 'method' must be one of {names:?}, got {}",
+                gecko_extension_api::shown(value)
+            )
+        })
+}
+
+/// The optional `visibility` argument: absent or `null` is private; anything but a
+/// visibility's name is refused.
+fn opt_visibility(args: &Value) -> Result<Visibility, String> {
+    let Some(value) = args.get("visibility").filter(|v| !v.is_null()) else {
+        return Ok(Visibility::Private);
+    };
+    value
+        .as_str()
+        .and_then(Visibility::from_str)
+        .ok_or_else(|| {
+            let names: Vec<&str> = Visibility::ALL.iter().map(|v| v.as_str()).collect();
+            format!(
+                "argument 'visibility' must be one of {names:?}, got {}",
                 gecko_extension_api::shown(value)
             )
         })
@@ -231,6 +251,7 @@ pub async fn claim(
         method,
         confidence,
         evidence,
+        visibility,
     } = req;
     ensure_logic_and_technique(graph, &logic_id, &technique_id).await?;
 
@@ -239,7 +260,7 @@ pub async fn claim(
             "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
         ),
         owner: ctx.actor.clone(),
-        visibility: Visibility::Private,
+        visibility,
         confidence: Some(confidence),
         entrenchment: None,
         valid_from: None,
@@ -283,6 +304,7 @@ pub async fn disposition(
         verdict,
         method,
         evidence,
+        visibility,
     } = req;
     ensure_concept(graph, &logic_id).await?;
 
@@ -292,7 +314,7 @@ pub async fn disposition(
             verdict.as_str()
         ),
         owner: ctx.actor.clone(),
-        visibility: Visibility::Private,
+        visibility,
         confidence: None,
         entrenchment: None,
         valid_from: None,
@@ -1591,6 +1613,38 @@ mod tests {
         let err = existence(vec![vec![row("detections/d")], vec![], vec![]]).await;
         assert_eq!(err.to_string(), "no technique 'T1' in the graph");
         assert_eq!(not_found(err), ("technique".to_string(), "T1".to_string()));
+    }
+
+    #[test]
+    fn visibility_arg_defaults_to_private() {
+        assert_eq!(opt_visibility(&json!({})), Ok(Visibility::Private));
+        assert_eq!(
+            opt_visibility(&json!({ "visibility": null })),
+            Ok(Visibility::Private)
+        );
+        assert_eq!(
+            opt_visibility(&json!({ "visibility": "team" })),
+            Ok(Visibility::Team)
+        );
+        let req = claim_request(&json!({
+            "logic_id": "d", "technique_id": "T1", "method": "external-tool",
+            "confidence": 0.5, "visibility": "shared",
+        }))
+        .expect("a claim");
+        assert_eq!(req.visibility, Visibility::Shared);
+        let req = disposition_request(&json!({
+            "logic_id": "d", "verdict": "true-positive", "visibility": "team",
+        }))
+        .expect("a verdict");
+        assert_eq!(req.visibility, Visibility::Team);
+    }
+
+    #[test]
+    fn a_bad_visibility_arg_is_refused_by_name() {
+        for bad in [json!("public"), json!(7)] {
+            let err = opt_visibility(&json!({ "visibility": bad })).expect_err("refused");
+            assert!(err.contains("'visibility'"), "{err}");
+        }
     }
 
     #[test]

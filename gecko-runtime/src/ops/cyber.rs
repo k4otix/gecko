@@ -8,7 +8,7 @@ use cyber_gecko::detect::{
     DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
     SourceRecommendation,
 };
-use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource};
+use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
@@ -83,6 +83,7 @@ impl MemSession {
             opts.method,
             opts.confidence,
             mem_ids(opts.evidence),
+            Visibility::Private,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;
@@ -114,6 +115,7 @@ impl MemSession {
             opts.verdict,
             opts.method,
             mem_ids(opts.evidence),
+            Visibility::Private,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;

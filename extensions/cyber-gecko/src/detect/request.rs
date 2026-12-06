@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU64;
 
-use gecko_extension_api::{DerivationMethod, MemId, validation};
+use gecko_extension_api::{DerivationMethod, MemId, Visibility, validation};
 use serde::{Deserialize, Serialize};
 
 use super::DetectError;
@@ -91,6 +91,8 @@ pub struct ClaimRequest {
     pub(crate) method: DerivationMethod,
     pub(crate) confidence: f64,
     pub(crate) evidence: Vec<MemId>,
+    /// Who may see the claim.
+    pub(crate) visibility: Visibility,
 }
 
 impl ClaimRequest {
@@ -102,6 +104,7 @@ impl ClaimRequest {
         method: DerivationMethod,
         confidence: f64,
         evidence: Vec<MemId>,
+        visibility: Visibility,
     ) -> Result<ClaimRequest, DetectError> {
         non_blank("logic_id", &logic_id)?;
         non_blank("technique_id", &technique_id)?;
@@ -115,6 +118,7 @@ impl ClaimRequest {
             method,
             confidence,
             evidence,
+            visibility,
         })
     }
 }
@@ -126,6 +130,8 @@ pub struct DispositionRequest {
     pub(crate) verdict: DetectionVerdict,
     pub(crate) method: DerivationMethod,
     pub(crate) evidence: Vec<MemId>,
+    /// Who may see the verdict.
+    pub(crate) visibility: Visibility,
 }
 
 impl DispositionRequest {
@@ -135,6 +141,7 @@ impl DispositionRequest {
         verdict: DetectionVerdict,
         method: DerivationMethod,
         evidence: Vec<MemId>,
+        visibility: Visibility,
     ) -> Result<DispositionRequest, DetectError> {
         non_blank("logic_id", &logic_id)?;
         checked_evidence(&evidence, "disposition")?;
@@ -143,6 +150,7 @@ impl DispositionRequest {
             verdict,
             method,
             evidence,
+            visibility,
         })
     }
 }
@@ -202,6 +210,7 @@ mod tests {
             DerivationMethod::HumanAssertion,
             confidence,
             ids(evidence),
+            Visibility::Private,
         )
         .expect_err("refused")
     }
@@ -223,6 +232,7 @@ mod tests {
             DetectionVerdict::TruePositive,
             DerivationMethod::HumanAssertion,
             vec![],
+            Visibility::Private,
         )
         .expect_err("refused");
         assert_eq!(field_of(err).0, "logic_id");
@@ -249,6 +259,7 @@ mod tests {
             DetectionVerdict::TruePositive,
             DerivationMethod::HumanAssertion,
             ids(&[""]),
+            Visibility::Private,
         )
         .expect_err("refused");
         assert_eq!(field_of(err).0, "evidence");
@@ -264,6 +275,7 @@ mod tests {
             DetectionVerdict::FalsePositive,
             DerivationMethod::HumanAssertion,
             ids(&["ev1", "ev1"]),
+            Visibility::Private,
         )
         .expect_err("refused");
         assert_eq!(
@@ -280,6 +292,7 @@ mod tests {
             DerivationMethod::LlmSynthesis,
             1.0,
             vec![],
+            Visibility::Private,
         )
         .expect_err("refused");
         let (field, message) = field_of(err);
@@ -312,6 +325,7 @@ mod tests {
             DerivationMethod::HumanAssertion,
             1.0,
             ids(&["ev1"]),
+            Visibility::Private,
         )
         .expect("valid");
         assert_eq!(req.logic_id, "detections/x");

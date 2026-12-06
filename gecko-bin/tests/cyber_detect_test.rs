@@ -2280,3 +2280,53 @@ async fn claim_platforms_ignores_a_claim_that_does_not_hold_now() {
         "a claim holding now is judged"
     );
 }
+
+/// The visibility on belief `id`'s ownership.
+async fn visibility_of(graph: &Arc<dyn GraphReader>, id: &str) -> String {
+    let rows = graph
+        .read(
+            "given $id: string; \
+             match $b isa belief, has concept-id $bid; $bid == $id; \
+                   $o isa ownership, links (owned: $b), has visibility $v; \
+             fetch { \"v\": $v };",
+            &["id".into()],
+            &[id.into()],
+        )
+        .await
+        .expect("read visibility");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0]["v"].as_str().expect("a visibility").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_claim_is_written_team() {
+    let test_db = TestDb::new("gecko_test_detect");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx(LOGIC_ID), base());
+    let claim = |visibility: Value| {
+        let mut args = json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                               "method": "external-tool", "confidence": 0.9 });
+        if !visibility.is_null() {
+            args["visibility"] = visibility;
+        }
+        call(&cb, "claim", args).expect("claim")["belief_id"]
+            .as_str()
+            .expect("a belief id")
+            .to_string()
+    };
+    let team = claim(json!("team"));
+    let private = claim(Value::Null);
+    assert_eq!(visibility_of(&graph, &team).await, "team");
+    assert_eq!(visibility_of(&graph, &private).await, "private");
+    let verdict = call(
+        &cb,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive", "visibility": "shared" }),
+    )
+    .expect("disposition");
+    assert_eq!(
+        visibility_of(&graph, verdict["belief_id"].as_str().unwrap()).await,
+        "shared"
+    );
+}
