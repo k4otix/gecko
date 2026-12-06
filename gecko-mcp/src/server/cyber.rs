@@ -3,7 +3,7 @@
 
 use gecko_runtime::{
     ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, RuntimeError,
+    PrecisionWindow, RuntimeError, Visibility,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -12,7 +12,7 @@ use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{GeckoMcp, mcp_method, parse_input};
+use super::{GeckoMcp, kebab_value, mcp_method, parse_input};
 use crate::result::{
     CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
 };
@@ -47,6 +47,10 @@ pub(crate) struct CyberClaimInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
     pub(crate) method: Option<String>,
+    /// Who may see it: `private` (the default), `team` or `shared`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
 }
 
 /// The arguments of `cyber_disposition`.
@@ -66,6 +70,21 @@ pub(crate) struct CyberDispositionInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
     pub(crate) method: Option<String>,
+    /// Who may see it: `private` (the default), `team` or `shared`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
+}
+
+/// The `visibility` argument: absent is private.
+fn visibility(raw: Option<String>) -> Result<Visibility, RuntimeError> {
+    Ok(kebab_value(
+        "visibility",
+        raw,
+        Visibility::from_str,
+        "private, team, shared",
+    )?
+    .unwrap_or(Visibility::Private))
 }
 
 /// The arguments of `cyber_precision`.
@@ -207,8 +226,9 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let method = match mcp_method(input.method) {
-            Ok(method) => method,
+        let parsed = mcp_method(input.method).and_then(|m| Ok((m, visibility(input.visibility)?)));
+        let (method, visibility) = match parsed {
+            Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let obs = CollectingObserver::new(NoteKind::Run);
@@ -218,7 +238,7 @@ impl GeckoMcp {
             method,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
-            visibility: gecko_runtime::Visibility::Private,
+            visibility,
             source: super::tool("cyber_claim"),
         };
         Ok(
@@ -244,8 +264,9 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(input.method).and_then(|m| Ok((m, verdict(input.verdict)?)));
-        let (method, verdict) = match parsed {
+        let parsed = mcp_method(input.method)
+            .and_then(|m| Ok((m, verdict(input.verdict)?, visibility(input.visibility)?)));
+        let (method, verdict, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
@@ -255,7 +276,7 @@ impl GeckoMcp {
             verdict,
             method,
             evidence: input.evidence.unwrap_or_default(),
-            visibility: gecko_runtime::Visibility::Private,
+            visibility,
             source: super::tool("cyber_disposition"),
         };
         Ok(
