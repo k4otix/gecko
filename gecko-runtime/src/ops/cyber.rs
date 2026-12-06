@@ -5,8 +5,8 @@
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
-    DispositionReply, DispositionRequest, Matrix, MatrixRequest, Precision, PrecisionRequest,
-    PrecisionWindow, Sensors, SourceRecommendation,
+    DispositionReply, DispositionRequest, Matrix, MatrixRequest, NavigatorLayer, Precision,
+    PrecisionRequest, PrecisionWindow, Sensors, SourceRecommendation,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
@@ -333,6 +333,18 @@ impl Database {
             known_at: opts.known_at,
             matrix,
         })
+    }
+
+    /// [`Database::cyber_matrix`] as an ATT&CK Navigator layer.
+    pub async fn cyber_navigator(&self, opts: MatrixOpts) -> Result<NavigatorLayer, RuntimeError> {
+        let out = self.cyber_matrix(opts).await?;
+        Ok(detect::layer(
+            &out.database,
+            &out.actor,
+            out.as_of,
+            out.known_at,
+            &out.matrix,
+        ))
     }
 
     /// The runtime error for a detect failure while `doing`.

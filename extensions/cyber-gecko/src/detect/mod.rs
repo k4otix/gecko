@@ -56,6 +56,7 @@
 
 mod error;
 mod matrix;
+mod navigator;
 mod overlay;
 mod recommend;
 mod report;
@@ -67,6 +68,10 @@ pub(crate) mod testing;
 
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
+pub use navigator::{
+    LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
+    NavigatorMetadata, NavigatorTechnique, NavigatorVersions, layer,
+};
 pub use report::*;
 pub use request::{
     ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,

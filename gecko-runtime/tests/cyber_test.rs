@@ -1424,4 +1424,36 @@ mod matrix_reads {
             assert_eq!(code(&err), want, "{id}: {err:?}");
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn navigator_renders_the_matrix_as_a_layer() {
+        let name = unique("gecko_cyber_navigator");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let layer = db
+            .cyber_navigator(MatrixOpts {
+                overlay: Some("G0016".into()),
+                ..MatrixOpts::default()
+            })
+            .await
+            .expect("navigator");
+        assert_eq!(layer.versions.layer, "4.5");
+        assert_eq!(layer.versions.attack.as_deref(), Some("20.1"));
+        assert_eq!(layer.domain, "enterprise-attack");
+        let ids: Vec<&str> = layer
+            .techniques
+            .iter()
+            .map(|t| t.technique_id.as_str())
+            .collect();
+        assert_eq!(ids, ["T1053", "T1053.005", "T1059", "T1059.001"]);
+        let parent = layer
+            .techniques
+            .iter()
+            .find(|t| t.technique_id == "T1059")
+            .unwrap();
+        assert!(parent.show_subtechniques && parent.color.is_none());
+    }
 }

@@ -35,9 +35,10 @@ pub use cyber_gecko::detect::{
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
-    CellStatus, ClaimCell, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic, MatrixTotals,
-    OverlayCounts, OverlayMatch, OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim,
-    StatusCounts,
+    CellStatus, ClaimCell, LAYER_VERSION, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
+    MatrixTotals, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
+    NavigatorMetadata, NavigatorTechnique, NavigatorVersions, OverlayCounts, OverlayMatch,
+    OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
