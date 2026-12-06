@@ -823,8 +823,12 @@
         "type": "object"
       },
       "BlindedOutcome": {
-        "description": "The claims holding now that are blind or unassessed, in one database.",
+        "description": "The claims holding now that the actor may see and that are blind or unassessed,\nin one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "blinded_detections": {
             "items": {
               "$ref": "#/components/schemas/BlindedDetection"
@@ -844,6 +848,7 @@
         },
         "required": [
           "database",
+          "actor",
           "blinded_detections",
           "stale_sensor_components"
         ],
@@ -1087,6 +1092,20 @@
           "technique_id": {
             "description": "The ATT&CK id of the technique it detects.",
             "type": "string"
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the claim; `private` when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1664,8 +1683,12 @@
         "type": "object"
       },
       "CoverageGapsOutcome": {
-        "description": "The live techniques no claim holding now detects, in one database.",
+        "description": "The live techniques no claim holding now that the actor may see detects, in one\ndatabase.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "by_tactic": {
             "items": {
               "$ref": "#/components/schemas/TacticCoverage"
@@ -1684,6 +1707,7 @@
         },
         "required": [
           "database",
+          "actor",
           "undetected_techniques",
           "by_tactic"
         ],
@@ -1867,6 +1891,20 @@
           "verdict": {
             "$ref": "#/components/schemas/DetectionVerdict",
             "description": "The verdict."
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the verdict; `private` when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3132,6 +3170,10 @@
       "PrecisionOutcome": {
         "description": "A detection's precision, in one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "database": {
             "type": "string"
           },
@@ -3164,6 +3206,7 @@
         },
         "required": [
           "database",
+          "actor",
           "logic_id",
           "window_seconds",
           "true_positives",
@@ -5149,6 +5192,10 @@
       "SourceRecommendationOutcome": {
         "description": "The log sources to add to unblind claims, in one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "database": {
             "type": "string"
           },
@@ -5167,6 +5214,7 @@
         },
         "required": [
           "database",
+          "actor",
           "steps",
           "unfixable"
         ],
@@ -6830,6 +6878,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -6924,7 +6981,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The detection claims that are blind or unassessed on a declared platform",
+        "summary": "The claims visible to the reader that are blind or unassessed on a declared platform",
         "tags": [
           "cyber"
         ]
@@ -7072,6 +7129,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -7166,7 +7232,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The live techniques no detection claim covers, and coverage by tactic",
+        "summary": "The live techniques no claim visible to the reader covers, and coverage by tactic",
         "tags": [
           "cyber"
         ]
@@ -7316,6 +7382,15 @@
             }
           },
           {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "The detection logic's concept id.",
             "in": "query",
             "name": "id",
@@ -7428,7 +7503,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "A detection's true-positive precision over a trailing window",
+        "summary": "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader",
         "tags": [
           "cyber"
         ]
@@ -7442,6 +7517,15 @@
             "in": "path",
             "name": "db",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -7539,7 +7623,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "The log sources to add, in order, to unblind the most claims",
+        "summary": "The log sources to add, in order, to unblind the most claims visible to the reader",
         "tags": [
           "cyber"
         ]

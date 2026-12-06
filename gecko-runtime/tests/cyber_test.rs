@@ -214,7 +214,7 @@ mod writes {
     use gecko_runtime::{
         ClaimOpts, DerivationMethod, DeriveOpts, DetectionVerdict, DispositionOpts, MemSession,
         PrecisionOpts, PrecisionWindow, ProvenanceSource, QueryOpts, QueryPayload, RecallOpts,
-        RememberOpts,
+        RememberOpts, Visibility,
     };
     use serde_json::{Value, json};
 
@@ -248,6 +248,7 @@ mod writes {
             method: DerivationMethod::LlmSynthesis,
             confidence: 0.8,
             evidence,
+            visibility: Visibility::Private,
             source: tool("cyber_claim"),
         }
     }
@@ -258,6 +259,7 @@ mod writes {
             verdict: DetectionVerdict::TruePositive,
             method: DerivationMethod::ExternalTool,
             evidence: vec![],
+            visibility: Visibility::Private,
             source: tool("cyber_disposition"),
         }
     }
@@ -510,6 +512,95 @@ mod writes {
             RuntimeError::InvalidInput { field, .. } => assert_eq!(field, "confidence"),
             other => panic!("expected InvalidInput, got {other:?}"),
         }
+    }
+
+    fn someone_else(db: &Database) -> Database {
+        db.with_actor(gecko_runtime::ActorName::try_from("someone-else".to_string()).unwrap())
+    }
+
+    /// Whether `db`'s coverage gaps list `attack_id`.
+    async fn is_gap(db: &Database, attack_id: &str) -> bool {
+        db.coverage_gaps()
+            .await
+            .expect("coverage gaps")
+            .report
+            .undetected_techniques
+            .iter()
+            .any(|t| t.attack_id.as_deref() == Some(attack_id))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_view_as_read_sees_only_visible_claims() {
+        let name = unique("gecko_cyber_view_as");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        db.mem_session()
+            .claim(claim_opts(
+                "detections/encoded_powershell",
+                "T1059.001",
+                vec![],
+            ))
+            .await
+            .expect("claim");
+
+        let other = someone_else(&db);
+        let theirs = other.coverage_gaps().await.expect("coverage gaps");
+        assert_eq!(theirs.actor, "someone-else");
+        assert!(
+            is_gap(&other, "T1059.001").await,
+            "a private claim is not theirs"
+        );
+        let mine = db.coverage_gaps().await.expect("coverage gaps");
+        assert_eq!(mine.actor, "system");
+        assert!(!is_gap(&db, "T1059.001").await, "the owner sees its claim");
+        assert_eq!(
+            other.blinded().await.expect("blinded").actor,
+            "someone-else"
+        );
+        assert_eq!(
+            other.recommend_sources().await.expect("recommend").actor,
+            "someone-else"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_claim_reaches_another_actor() {
+        let name = unique("gecko_cyber_team_claim");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let mut opts = claim_opts("detections/encoded_powershell", "T1059.001", vec![]);
+        opts.visibility = Visibility::Team;
+        db.mem_session().claim(opts).await.expect("claim");
+        assert!(!is_gap(&someone_else(&db), "T1059.001").await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_team_verdict_reaches_another_actors_precision() {
+        let name = unique("gecko_cyber_team_verdict");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let s = db.mem_session();
+        s.disposition(disposition_opts("detections/encoded_powershell"))
+            .await
+            .expect("private verdict");
+        let mut team = disposition_opts("detections/encoded_powershell");
+        team.visibility = Visibility::Team;
+        s.disposition(team).await.expect("team verdict");
+        let precision = |db: Database| async move {
+            db.precision(PrecisionOpts {
+                logic_id: "detections/encoded_powershell".into(),
+                window: PrecisionWindow::new(3600).unwrap(),
+            })
+            .await
+            .expect("precision")
+        };
+        let theirs = precision(someone_else(&db)).await;
+        assert_eq!(theirs.actor, "someone-else");
+        assert_eq!(theirs.report.true_positives, 1);
+        assert_eq!(precision(db.clone()).await.report.true_positives, 2);
     }
 }
 

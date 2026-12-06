@@ -3,7 +3,7 @@
 
 use gecko_runtime::{
     ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, RuntimeError,
+    PrecisionWindow, RuntimeError, Visibility,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -12,7 +12,7 @@ use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{GeckoMcp, mcp_method, parse_input};
+use super::{GeckoMcp, kebab_value, mcp_method, parse_input};
 use crate::result::{
     CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
 };
@@ -47,6 +47,10 @@ pub(crate) struct CyberClaimInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
     pub(crate) method: Option<String>,
+    /// Who may see it: `private` (the default), `team` or `shared`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
 }
 
 /// The arguments of `cyber_disposition`.
@@ -66,6 +70,21 @@ pub(crate) struct CyberDispositionInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["llm-synthesis", "external-tool", null]))]
     pub(crate) method: Option<String>,
+    /// Who may see it: `private` (the default), `team` or `shared`.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
+}
+
+/// The `visibility` argument: absent is private.
+fn visibility(raw: Option<String>) -> Result<Visibility, RuntimeError> {
+    Ok(kebab_value(
+        "visibility",
+        raw,
+        Visibility::from_str,
+        "private, team, shared",
+    )?
+    .unwrap_or(Visibility::Private))
 }
 
 /// The arguments of `cyber_precision`.
@@ -101,7 +120,8 @@ fn report<T: Serialize>(value: &T, lists: &[&str]) -> CallToolResult {
 #[tool_router(router = cyber_tool_router, vis = "pub(super)")]
 impl GeckoMcp {
     /// Lists the live ATT&CK techniques no detection claim holding now covers, each
-    /// with its tactics, and coverage by tactic.
+    /// with its tactics, and coverage by tactic. Counts only the claims the configured
+    /// actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -121,7 +141,8 @@ impl GeckoMcp {
 
     /// Lists the detection claims holding now that the synced sensors leave blind,
     /// or that ATT&CK cannot assess, on a declared platform, with what each blind
-    /// analytic lacks.
+    /// analytic lacks. Counts only the claims the configured actor may see: `team` or
+    /// `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -140,7 +161,8 @@ impl GeckoMcp {
     }
 
     /// Orders the ATT&CK log sources to collect so the most blind claims can run,
-    /// and lists the claims no log source can fix.
+    /// and lists the claims no log source can fix. Counts only the claims the
+    /// configured actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberReportInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -159,7 +181,8 @@ impl GeckoMcp {
     }
 
     /// A detection's true-positive precision from the verdicts holding now that
-    /// were recorded within the trailing window; null when there are none.
+    /// were recorded within the trailing window; null when there are none. Counts only
+    /// the verdicts the configured actor may see: `team` or `shared`, or its own.
     #[tool(
         input_schema = schema_for_type::<CyberPrecisionInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -207,8 +230,9 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let method = match mcp_method(input.method) {
-            Ok(method) => method,
+        let parsed = mcp_method(input.method).and_then(|m| Ok((m, visibility(input.visibility)?)));
+        let (method, visibility) = match parsed {
+            Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let obs = CollectingObserver::new(NoteKind::Run);
@@ -218,6 +242,7 @@ impl GeckoMcp {
             method,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
+            visibility,
             source: super::tool("cyber_claim"),
         };
         Ok(
@@ -243,8 +268,9 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let parsed = mcp_method(input.method).and_then(|m| Ok((m, verdict(input.verdict)?)));
-        let (method, verdict) = match parsed {
+        let parsed = mcp_method(input.method)
+            .and_then(|m| Ok((m, verdict(input.verdict)?, visibility(input.visibility)?)));
+        let (method, verdict, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
@@ -254,6 +280,7 @@ impl GeckoMcp {
             verdict,
             method,
             evidence: input.evidence.unwrap_or_default(),
+            visibility,
             source: super::tool("cyber_disposition"),
         };
         Ok(
@@ -301,6 +328,7 @@ mod tests {
     fn an_oversized_coverage_report_is_cut_along_its_own_lists() {
         let outcome = CoverageGapsOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: CoverageGaps {
                 undetected_techniques: (0..2000)
                     .map(|n| UndetectedTechnique {
@@ -324,6 +352,7 @@ mod tests {
     fn an_oversized_blindness_report_is_cut_along_its_own_lists() {
         let outcome = BlindedOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: gecko_runtime::Blinded {
                 blinded_detections: (0..2000)
                     .map(|n| BlindedDetection {
@@ -349,6 +378,7 @@ mod tests {
     fn an_oversized_recommendation_is_cut_along_its_own_lists() {
         let outcome = SourceRecommendationOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: SourceRecommendation {
                 steps: (0..2000)
                     .map(|n| SourceStep {

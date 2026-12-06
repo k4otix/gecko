@@ -8,7 +8,7 @@ use cyber_gecko::detect::{
     DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
     SourceRecommendation,
 };
-use gecko_extension_api::{DerivationMethod, MemId, ProvenanceSource};
+use gecko_extension_api::{ActorId, DerivationMethod, MemId, ProvenanceSource, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
@@ -28,6 +28,8 @@ pub struct ClaimOpts {
     pub confidence: f64,
     /// Ids of the beliefs or episodes the claim is derived from.
     pub evidence: Vec<String>,
+    /// Who may see the claim.
+    pub visibility: Visibility,
     pub source: ProvenanceSource,
 }
 
@@ -51,6 +53,8 @@ pub struct DispositionOpts {
     pub method: DerivationMethod,
     /// Ids of the beliefs or episodes the verdict is derived from.
     pub evidence: Vec<String>,
+    /// Who may see the verdict.
+    pub visibility: Visibility,
     pub source: ProvenanceSource,
 }
 
@@ -83,6 +87,7 @@ impl MemSession {
             opts.method,
             opts.confidence,
             mem_ids(opts.evidence),
+            opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;
@@ -114,6 +119,7 @@ impl MemSession {
             opts.verdict,
             opts.method,
             mem_ids(opts.evidence),
+            opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;
@@ -131,20 +137,26 @@ impl MemSession {
     }
 }
 
-/// The live techniques no claim holding now detects, in one database.
+/// The live techniques no claim holding now that the actor may see detects, in one
+/// database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CoverageGapsOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: CoverageGaps,
 }
 
-/// The claims holding now that are blind or unassessed, in one database.
+/// The claims holding now that the actor may see and that are blind or unassessed,
+/// in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlindedOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: Blinded,
 }
@@ -154,6 +166,8 @@ pub struct BlindedOutcome {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceRecommendationOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: SourceRecommendation,
 }
@@ -163,6 +177,8 @@ pub struct SourceRecommendationOutcome {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PrecisionOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: Precision,
 }
@@ -182,11 +198,12 @@ impl Database {
         let doing = "reading coverage gaps";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::coverage_gaps(&reader, Utc::now())
+        let report = detect::coverage_gaps(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(CoverageGapsOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -196,11 +213,12 @@ impl Database {
         let doing = "checking blindness";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::blinded(&reader, Utc::now())
+        let report = detect::blinded(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(BlindedOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -210,11 +228,13 @@ impl Database {
         let doing = "recommending log sources";
         require_cyber(&self.inner.extensions()?)?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::recommend_sources(&reader, Utc::now())
-            .await
-            .map_err(|e| self.detect_read_error(e, doing))?;
+        let report =
+            detect::recommend_sources(&reader, &ActorId::new(self.actor.as_str()), Utc::now())
+                .await
+                .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(SourceRecommendationOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -227,11 +247,13 @@ impl Database {
         let req = PrecisionRequest::new(opts.logic_id, opts.window)
             .map_err(|e| self.detect_error(e, doing))?;
         let reader = self.snapshot(doing).await?;
-        let report = detect::precision(&reader, Utc::now(), req)
-            .await
-            .map_err(|e| self.detect_read_error(e, doing))?;
+        let report =
+            detect::precision(&reader, &ActorId::new(self.actor.as_str()), Utc::now(), req)
+                .await
+                .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(PrecisionOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -280,12 +302,10 @@ pub(crate) fn detect_error(
             id: database.to_string(),
             message,
         },
-        DetectError::GraphChanged(message) | DetectError::Internal(message) => {
-            RuntimeError::Internal {
-                message: format!("{doing}: {message}"),
-                source: None,
-            }
-        }
+        DetectError::Internal(message) => RuntimeError::Internal {
+            message: format!("{doing}: {message}"),
+            source: None,
+        },
         DetectError::Malformed(message) => RuntimeError::Storage {
             message: format!("{doing}: {message}"),
             source: None,
@@ -341,6 +361,7 @@ mod tests {
                 method: DerivationMethod::HumanAssertion,
                 confidence: 0.5,
                 evidence: vec![],
+                visibility: Visibility::Private,
                 source: ProvenanceSource::Manual,
             })
             .await

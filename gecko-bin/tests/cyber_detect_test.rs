@@ -1,6 +1,6 @@
 // End-to-end proof of the cyber-gecko detect host bridge: claim writes a real
 // detection belief + technique-detection edge through the belief-edge seam,
-// coverage_gaps and blinded run the persisted TypeDB functions, and
+// coverage_gaps and blinded read the claims the run's actor may see, and
 // disposition/precision compute over real dispositions. The blinded cases each
 // sync a sensor file over the ATT&CK fixture and assert the whole report. Exercises the sync->async
 // bridge over a read-only graph handle and an edge writer bound to cyber-gecko.
@@ -2279,4 +2279,364 @@ async fn claim_platforms_ignores_a_claim_that_does_not_hold_now() {
         report(vec![]),
         "a claim holding now is judged"
     );
+}
+
+/// The visibility on belief `id`'s ownership.
+async fn visibility_of(graph: &Arc<dyn GraphReader>, id: &str) -> String {
+    let rows = graph
+        .read(
+            "given $id: string; \
+             match $b isa belief, has concept-id $bid; $bid == $id; \
+                   $o isa ownership, links (owned: $b), has visibility $v; \
+             fetch { \"v\": $v };",
+            &["id".into()],
+            &[id.into()],
+        )
+        .await
+        .expect("read visibility");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0]["v"].as_str().expect("a visibility").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_claim_is_written_team() {
+    let test_db = TestDb::new("gecko_test_detect");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx(LOGIC_ID), base());
+    let claim = |visibility: Value| {
+        let mut args = json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                               "method": "external-tool", "confidence": 0.9 });
+        if !visibility.is_null() {
+            args["visibility"] = visibility;
+        }
+        call(&cb, "claim", args).expect("claim")["belief_id"]
+            .as_str()
+            .expect("a belief id")
+            .to_string()
+    };
+    let team = claim(json!("team"));
+    let private = claim(Value::Null);
+    assert_eq!(visibility_of(&graph, &team).await, "team");
+    assert_eq!(visibility_of(&graph, &private).await, "private");
+    let verdict = call(
+        &cb,
+        "disposition",
+        json!({ "logic_id": LOGIC_ID, "verdict": "true-positive", "visibility": "shared" }),
+    )
+    .expect("disposition");
+    assert_eq!(
+        visibility_of(&graph, verdict["belief_id"].as_str().unwrap()).await,
+        "shared"
+    );
+}
+
+// ── the telemetry evaluator against `claim-platforms` ───────────────────────
+
+/// Runs a raw TypeQL write against the test database.
+async fn raw_write(test_db: &TestDb, query: &str) {
+    let mut router = test_db.router();
+    let tx = router.begin_write().await.expect("begin write");
+    tx.query(query).await.expect("raw write");
+    tx.commit().await.expect("commit raw write");
+}
+
+/// `claim-platforms($now)` reduced to one status per (logic, technique, platform),
+/// covered over blind over unassessed, as the detect reads have always read it.
+async fn function_statuses(
+    graph: &Arc<dyn GraphReader>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> BTreeSet<(String, String, String, String)> {
+    let rows = graph
+        .read(
+            "given $now: datetime; \
+             match let $d, $t, $p, $s in claim-platforms($now); \
+             fetch { \"d\": $d.concept-id, \"t\": $t.concept-id, \"p\": $p, \"s\": $s };",
+            &["now".into()],
+            &[gecko_extension_api::GraphValue::Datetime(now)],
+        )
+        .await
+        .expect("claim-platforms");
+    let mut by_key: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    for row in rows {
+        let s = |f: &str| row[f].as_str().expect("a string").to_string();
+        by_key
+            .entry((s("d"), s("t"), s("p")))
+            .or_default()
+            .insert(s("s"));
+    }
+    by_key
+        .into_iter()
+        .map(|((d, t, p), statuses)| {
+            let status = ["covered", "blind", "unassessed"]
+                .into_iter()
+                .find(|s| statuses.contains(*s))
+                .expect("a known status");
+            (d, t, p, status.to_string())
+        })
+        .collect()
+}
+
+/// Asserts the evaluator's statuses equal `claim-platforms($now)`'s, and returns
+/// them for the phase's own expectations.
+async fn assert_parity(
+    test_db: &TestDb,
+    phase: &str,
+) -> BTreeSet<(String, String, String, String)> {
+    let (graph, _) = detect_handles(test_db);
+    let now = chrono::Utc::now();
+    let expected = function_statuses(&graph, now).await;
+    let ours: BTreeSet<(String, String, String, String)> =
+        cyber_gecko::detect::claim_platform_statuses(graph.as_ref(), &ActorId::new("system"), now)
+            .await
+            .unwrap_or_else(|e| panic!("{phase}: {e}"))
+            .into_iter()
+            .map(|(d, t, p, s)| (d, t, p, s.to_string()))
+            .collect();
+    assert!(
+        !expected.is_empty(),
+        "{phase}: the function returned no rows"
+    );
+    assert_eq!(ours, expected, "{phase}");
+    expected
+}
+
+/// The status of `platform` for the claim of [`LOGIC_ID`] in `rows`.
+fn status_on(rows: &BTreeSet<(String, String, String, String)>, platform: &str) -> String {
+    rows.iter()
+        .find(|(d, _, p, _)| d == LOGIC_ID && p == platform)
+        .unwrap_or_else(|| panic!("no row for {platform}: {rows:?}"))
+        .3
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_evaluator_matches_claim_platforms() {
+    let rig = Rig::new("gecko_test_detect_parity", &[LOGIC_ID, "playbooks/second"]).await;
+
+    // Windows collected in full, Linux missing sources, macOS with a zero-requirement
+    // analytic, AWS with no analytic at all.
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Windows, Linux, macOS, AWS]\nsensors:\n  - name: windows-edr\n    platforms: [Windows]\n    log_sources: [WinEventLog:Sysmon, WinEventLog:Security, NSM:Flow]\n",
+        sensors::DEFAULT_BUNDLE_NAME,
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "one sensor file").await;
+    assert_eq!(status_on(&rows, "Windows"), "covered");
+    assert_eq!(status_on(&rows, "Linux"), "blind");
+    assert_eq!(status_on(&rows, "macOS"), "blind");
+    assert_eq!(status_on(&rows, "AWS"), "unassessed");
+
+    // A second sensor bundle covers Linux by fallback components; a third, retired,
+    // declares a platform that must not count.
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Linux]\nsensors:\n  - name: linux-fallback\n    platforms: [Linux]\n    components: [Process Creation, Command Execution, Network Connection Creation]\n",
+        "linux-sensors",
+    )
+    .await;
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Containers]\nsensors: []\n",
+        "retired-sensors",
+    )
+    .await;
+    raw_write(
+        &rig.test_db,
+        "match $e isa monitored-environment, has platform \"Containers\"; \
+         insert $e has retired-at 2026-01-01T00:00:00;",
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "fallback and a retired bundle").await;
+    assert_eq!(status_on(&rows, "Linux"), "covered");
+    assert!(
+        rows.iter().all(|(_, _, p, _)| p != "Containers"),
+        "{rows:?}"
+    );
+
+    // The Linux analytic also runs on Windows, where only its sources are collected:
+    // the Windows analytic is blind and the Linux one covers the platform.
+    let json = attack_bundle(|objects| {
+        object_mut(objects, attack::LINUX_ANALYTIC_STIX_ID)["x_mitre_platforms"] =
+            json!(["Linux", "Windows"]);
+    });
+    resync_attack(&rig.test_db, &json).await;
+    sync_sensor_file(
+        &rig.test_db,
+        "platforms: [Windows, Linux, macOS, AWS]\nsensors:\n  - name: windows-edr\n    platforms: [Windows]\n    log_sources: [auditd:SYSCALL, linux:syslog, nsm:flow]\n",
+        sensors::DEFAULT_BUNDLE_NAME,
+    )
+    .await;
+    let rows = assert_parity(&rig.test_db, "two analytics on Windows").await;
+    assert_eq!(status_on(&rows, "Windows"), "covered");
+
+    // A deprecated technique kept in the bundle is unassessed everywhere, though its
+    // strategy, analytics and sensors are live.
+    let json = attack_bundle(|objects| {
+        object_mut(objects, attack::TECHNIQUE_STIX_ID)["x_mitre_deprecated"] = json!(true);
+    });
+    resync_attack(&rig.test_db, &json).await;
+    let rows = assert_parity(&rig.test_db, "a deprecated technique").await;
+    assert!(
+        rows.iter().all(|(_, _, _, s)| s == "unassessed"),
+        "{rows:?}"
+    );
+}
+
+/// A run context for `actor`.
+fn run_ctx_as(actor: &str) -> RunContext {
+    RunContext::new(
+        ActorId::new(actor),
+        ProvenanceSource::ExecutableDoc {
+            concept_id: ConceptId::new(LOGIC_ID),
+        },
+        chrono::Utc::now(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blinded_ignores_another_actors_private_claim() {
+    let rig = Rig::with_sensors(
+        "gecko_test_blinded_other_actor",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let owner = rig.blinded();
+    assert_eq!(
+        owner["blinded_detections"].as_array().unwrap().len(),
+        1,
+        "{owner}"
+    );
+    let owner_steps = call(&rig.cb, "recommend_sources", json!({})).expect("recommend");
+    assert!(
+        !owner_steps["steps"].as_array().unwrap().is_empty(),
+        "{owner_steps}"
+    );
+
+    let (graph, edges) = detect_handles(&rig.test_db);
+    let other = cyber_extension_callback(graph.clone(), edges, run_ctx_as("someone-else"), base());
+    let blinded = call(&other, "blinded", json!({})).expect("blinded");
+    assert_eq!(blinded["blinded_detections"], json!([]), "{blinded}");
+    let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
+    assert_eq!(steps, json!({ "steps": [], "unfixable": [] }));
+    assert_eq!(
+        agent_nodes(&graph, "someone-else").await,
+        0,
+        "a read writes no agent node"
+    );
+}
+
+// ── visibility of coverage gaps and precision ───────────────────────────────
+
+/// How many `agent` nodes carry `actor`'s id.
+async fn agent_nodes(graph: &Arc<dyn GraphReader>, actor: &str) -> usize {
+    graph
+        .read(
+            "given $id: string; match $a isa agent, has agent-id $aid; $aid == $id; \
+             fetch { \"id\": $aid };",
+            &["id".into()],
+            &[actor.into()],
+        )
+        .await
+        .expect("read agents")
+        .len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_actor_sees_team_claims_and_no_private_ones() {
+    let test_db = TestDb::new("gecko_test_detect_fresh_actor");
+    seed_detection_graph(&test_db).await;
+    let (graph, edges) = detect_handles(&test_db);
+    let owner = cyber_extension_callback(graph.clone(), edges.clone(), run_ctx(LOGIC_ID), base());
+    let fresh = cyber_extension_callback(graph.clone(), edges, run_ctx_as("fresh-actor"), base());
+    let claim = |visibility: &str| {
+        call(
+            &owner,
+            "claim",
+            json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                    "method": "external-tool", "confidence": 0.9, "visibility": visibility }),
+        )
+        .expect("claim");
+    };
+    let gaps_of = |cb: &ExtensionCallback| {
+        call(cb, "coverage_gaps", json!({})).expect("coverage_gaps")["undetected_techniques"]
+            .as_array()
+            .expect("a gap list")
+            .len()
+    };
+
+    claim("private");
+    assert_eq!(gaps_of(&owner), 0, "the owner sees its private claim");
+    assert_eq!(gaps_of(&fresh), 1, "another actor does not");
+    claim("team");
+    assert_eq!(gaps_of(&fresh), 0, "a team claim is seen by every actor");
+
+    for (verdict, visibility) in [("true-positive", "private"), ("false-positive", "team")] {
+        call(
+            &owner,
+            "disposition",
+            json!({ "logic_id": LOGIC_ID, "verdict": verdict, "visibility": visibility }),
+        )
+        .expect("disposition");
+    }
+    let precision = |cb: &ExtensionCallback| {
+        call(
+            cb,
+            "precision",
+            json!({ "logic_id": LOGIC_ID, "window": 3600 }),
+        )
+        .expect("precision")
+    };
+    let mine = precision(&owner);
+    assert_eq!(
+        (
+            mine["true_positives"].clone(),
+            mine["false_positives"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    let theirs = precision(&fresh);
+    assert_eq!(
+        (
+            theirs["true_positives"].clone(),
+            theirs["false_positives"].clone()
+        ),
+        (json!(0), json!(1)),
+        "{theirs}"
+    );
+    assert_eq!(
+        agent_nodes(&graph, "fresh-actor").await,
+        0,
+        "a read writes no agent node"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coverage_gaps_matches_undetected_techniques_for_the_owner() {
+    let test_db = TestDb::new("gecko_test_detect_gaps_parity");
+    let cb = structure_bridge(&test_db).await;
+    claim_technique(&cb, structure::SUB1_ATTACK_ID);
+    let (graph, _) = detect_handles(&test_db);
+    let expected: BTreeSet<String> = graph
+        .read(
+            "given $now: datetime; match let $t in undetected-techniques($now); \
+             fetch { \"id\": $t.concept-id };",
+            &["now".into()],
+            &[gecko_extension_api::GraphValue::Datetime(chrono::Utc::now())],
+        )
+        .await
+        .expect("undetected-techniques")
+        .iter()
+        .map(|r| r["id"].as_str().expect("an id").to_string())
+        .collect();
+    let gaps = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
+    let ours: BTreeSet<String> = gaps["undetected_techniques"]
+        .as_array()
+        .expect("a gap list")
+        .iter()
+        .map(|r| r["concept_id"].as_str().expect("a concept id").to_string())
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(ours, expected);
 }

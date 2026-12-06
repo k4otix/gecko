@@ -214,3 +214,66 @@ async fn run_of_record_verdict_over_mcp_needs_an_agent_method() {
     assert_eq!(run["execution"]["success"], true, "{run}");
     client.cancel().await.expect("client closes");
 }
+
+/// Whether belief `id` has an ownership with visibility `visibility`.
+async fn has_visibility(rig: &Rig, db: &TestDb, id: &str, visibility: &str) -> bool {
+    let tql = format!(
+        r#"match $b isa belief, has concept-id "{id}";
+           $o isa ownership, links (owned: $b), has visibility "{visibility}";"#
+    );
+    let out = rig
+        .runtime()
+        .database(db.name.clone())
+        .query(&tql, gecko_runtime::QueryOpts::default())
+        .await
+        .expect("query");
+    match out.payload {
+        gecko_runtime::QueryPayload::Rows { rows } => rows.len() == 1,
+        other => panic!("rows expected: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_claim_and_disposition_accept_a_visibility() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_visibility");
+    seed(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let claim = success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({ "logic_id": "detections/encoded_powershell", "technique_id": "T1059.001",
+                    "confidence": 0.8, "visibility": "team" }),
+        )
+        .await,
+    );
+    let verdict = success(
+        &call(
+            &client,
+            "cyber_disposition",
+            json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
+                    "visibility": "shared" }),
+        )
+        .await,
+    );
+    let refused = call(
+        &client,
+        "cyber_claim",
+        json!({ "logic_id": "detections/encoded_powershell", "technique_id": "T1059.001",
+                "confidence": 0.8, "visibility": "public" }),
+    )
+    .await;
+    let body = common::error_body(&refused);
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "visibility", "{body}");
+    client.cancel().await.expect("client closes");
+
+    assert!(has_visibility(&rig, &db, claim["belief_id"].as_str().unwrap(), "team").await);
+    assert!(has_visibility(&rig, &db, verdict["belief_id"].as_str().unwrap(), "shared").await);
+}

@@ -1549,6 +1549,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "BlindedOutcome",
         v(BlindedOutcome {
             database: db(),
+            actor: "system".into(),
             report: Blinded {
                 blinded_detections: vec![blinded_detection()],
                 stale_sensor_components: vec![stale_component()],
@@ -1570,6 +1571,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "CoverageGapsOutcome",
         v(CoverageGapsOutcome {
             database: db(),
+            actor: "system".into(),
             report: CoverageGaps {
                 undetected_techniques: vec![undetected()],
                 by_tactic: vec![tactic()],
@@ -1587,6 +1589,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "SourceRecommendationOutcome",
         v(SourceRecommendationOutcome {
             database: db(),
+            actor: "system".into(),
             report: SourceRecommendation {
                 steps: vec![source_step()],
                 unfixable: vec![unfixable(UnfixableReason::NoAnalytic)],
@@ -1597,6 +1600,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         "PrecisionOutcome",
         v(PrecisionOutcome {
             database: db(),
+            actor: "system".into(),
             report: Precision {
                 logic_id: "detections/x".into(),
                 window_seconds: 86_400,
