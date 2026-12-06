@@ -1,0 +1,594 @@
+//! Whether the live sensors give a technique's live analytics the telemetry they
+//! read, per declared platform, evaluated host-side from batched graph reads.
+//!
+//! The rules are those of the persisted `requirement-covered`, `analytic-gaps`,
+//! `live-analytic` and `has-live-requirement` functions. A requirement is satisfied
+//! on platform `p` when a live sensor on `p` collects its log source or covers its
+//! data component as a fallback. An analytic on `p` is covered when it has a live
+//! requirement and every one is satisfied, and blind otherwise. A (technique,
+//! platform) pair is covered when any of its live analytics is covered, blind when
+//! it has live analytics and none is covered, and unassessed when it has none,
+//! which includes every pair of a technique that is not live.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gecko_extension_api::GraphReader;
+use serde_json::Value;
+
+use super::{DetectError, Pair, live, opt_str, read_rows, row_str};
+
+/// A (technique, platform) pair's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlatformStatus {
+    Covered,
+    Blind,
+    Unassessed,
+}
+
+/// How a requirement is met on a platform, naming the sensors (by concept id,
+/// sorted) that meet it. A sensor that collects the log source wins over one that
+/// only covers the component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequirementStatus {
+    CollectedByLogSource { sensors: Vec<String> },
+    CoveredByFallback { sensors: Vec<String> },
+    Missing,
+}
+
+/// One log source an analytic reads, as a sensor-file author would look for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequirementRow {
+    pub(crate) name: String,
+    pub(crate) key: String,
+    pub(crate) channels: Vec<String>,
+    pub(crate) component_concept_id: String,
+    /// The data component's trimmed title, if it has one.
+    pub(crate) component_title: Option<String>,
+    pub(crate) component_key: Option<String>,
+}
+
+/// A requirement and how it is met on the pair's platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequirementCheck {
+    pub(crate) name: String,
+    pub(crate) key: String,
+    pub(crate) channels: Vec<String>,
+    pub(crate) component_concept_id: String,
+    /// The data component's trimmed title, if it has one.
+    pub(crate) component: Option<String>,
+    pub(crate) component_key: Option<String>,
+    pub(crate) status: RequirementStatus,
+}
+
+/// A live analytic on the pair's platform and its requirements' checks, sorted by
+/// log-source key, then name, then component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnalyticCheck {
+    pub(crate) analytic: Option<String>,
+    pub(crate) concept_id: String,
+    pub(crate) requirements: Vec<RequirementCheck>,
+}
+
+impl AnalyticCheck {
+    /// Whether the analytic can run: it has a live requirement and none is missing.
+    pub(crate) fn covered(&self) -> bool {
+        !self.requirements.is_empty()
+            && self
+                .requirements
+                .iter()
+                .all(|r| r.status != RequirementStatus::Missing)
+    }
+}
+
+/// A pair's status and its listed analytics. The status counts every live
+/// analytic; the list keeps one analytic per attack-id (the smaller concept id) and
+/// is sorted by attack-id, or by concept id for one without.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairTelemetry {
+    pub(crate) status: PlatformStatus,
+    pub(crate) analytics: Vec<AnalyticCheck>,
+}
+
+/// A live sensor from a sensor file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LiveSensor {
+    pub(crate) concept_id: String,
+    pub(crate) title: Option<String>,
+    pub(crate) platforms: BTreeSet<String>,
+    pub(crate) log_source_keys: BTreeSet<String>,
+    pub(crate) component_keys: BTreeSet<String>,
+}
+
+/// The platforms the live sensor files declare: the union over live
+/// `monitored-environment`s.
+pub(crate) async fn declared_platforms(
+    graph: &dyn GraphReader,
+) -> Result<BTreeSet<String>, DetectError> {
+    let rows = graph
+        .read(
+            &format!(
+                "match $e isa monitored-environment, has platform $p; {} \
+                 fetch {{ \"platform\": $p }};",
+                live("e")
+            ),
+            &[],
+            &[],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| row_str(row, "platform").map_err(DetectError::Malformed))
+        .collect()
+}
+
+/// Every pair in `pairs` (technique concept id, platform) evaluated against the
+/// live sensors, from four reads: the pairs' live analytics, their requirements on
+/// live data components, and the live sensors. A technique that is not live has no
+/// live analytics, so its pairs are unassessed.
+pub(crate) async fn telemetry(
+    graph: &dyn GraphReader,
+    pairs: &BTreeSet<Pair>,
+) -> Result<BTreeMap<Pair, PairTelemetry>, DetectError> {
+    let pair_rows: Vec<Vec<&str>> = pairs
+        .iter()
+        .map(|(technique, platform)| vec![technique.as_str(), platform.as_str()])
+        .collect();
+    let analytic_rows = read_rows(
+        graph,
+        &format!(
+            "given $tid: string, $plat: string; \
+             match $t isa attack-pattern, has concept-id $tc; $tc == $tid; {} \
+                   strategy-detects (strategy: $st, technique: $t); {} \
+                   strategy-analytic (strategy: $st, analytic: $a); {} \
+                   $a has platform $ap; $ap == $plat; $a has concept-id $ac; \
+             fetch {{ \"technique\": $tc, \"platform\": $ap, \
+                     \"analytic_concept_id\": $ac, \"analytic\": $a.attack-id }};",
+            live("t"),
+            live("st"),
+            live("a")
+        ),
+        &["tid", "plat"],
+        &pair_rows,
+    )
+    .await?;
+    let mut analytics: BTreeMap<Pair, Vec<(Option<String>, String)>> = BTreeMap::new();
+    for row in &analytic_rows {
+        let pair = (row_str(row, "technique"), row_str(row, "platform"));
+        let pair = (
+            pair.0.map_err(DetectError::Malformed)?,
+            pair.1.map_err(DetectError::Malformed)?,
+        );
+        if !pairs.contains(&pair) {
+            return Err(DetectError::Malformed(format!(
+                "an analytic row matched no requested pair: {row}"
+            )));
+        }
+        let entry = (
+            opt_str(row, "analytic"),
+            row_str(row, "analytic_concept_id").map_err(DetectError::Malformed)?,
+        );
+        let listed = analytics.entry(pair).or_default();
+        if !listed.contains(&entry) {
+            listed.push(entry);
+        }
+    }
+
+    let analytic_ids: BTreeSet<&str> = analytics
+        .values()
+        .flatten()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    let id_rows: Vec<Vec<&str>> = analytic_ids.iter().map(|id| vec![*id]).collect();
+    let requirement_rows = read_rows(
+        graph,
+        &format!(
+            "given $aid: string; \
+             match $a isa analytic, has concept-id $ac; $ac == $aid; \
+                   $r isa analytic-requirement, links (analytic: $a, component: $c); {} \
+                   $c has concept-id $cc; \
+             fetch {{ \"analytic_concept_id\": $ac, \"name\": $r.log-source-name, \
+                     \"key\": $r.log-source-key, \"channels\": [ $r.log-source-channel ], \
+                     \"component_concept_id\": $cc, \"component\": $c.title, \
+                     \"component_key\": $c.component-key }};",
+            live("c")
+        ),
+        &["aid"],
+        &id_rows,
+    )
+    .await?;
+    let mut requirements: BTreeMap<String, Vec<RequirementRow>> = BTreeMap::new();
+    for row in &requirement_rows {
+        let analytic = row_str(row, "analytic_concept_id").map_err(DetectError::Malformed)?;
+        requirements
+            .entry(analytic)
+            .or_default()
+            .push(requirement_row(row).map_err(DetectError::Malformed)?);
+    }
+
+    let sensor_rows = graph
+        .read(
+            &format!(
+                "match $s isa sensor, has concept-id $sc; {} \
+                 fetch {{ \"concept_id\": $sc, \"title\": $s.title, \
+                         \"platforms\": [ $s.platform ], \"keys\": [ $s.log-source-key ], \
+                         \"components\": [ $s.covered-component-key ] }};",
+                live("s")
+            ),
+            &[],
+            &[],
+        )
+        .await?;
+    let sensors = sensor_rows
+        .iter()
+        .map(live_sensor)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(DetectError::Malformed)?;
+    Ok(evaluate(pairs, &analytics, &requirements, &sensors))
+}
+
+/// A requirement read's row; the component's title is trimmed.
+fn requirement_row(row: &Value) -> Result<RequirementRow, String> {
+    Ok(RequirementRow {
+        name: row_str(row, "name")?,
+        key: row_str(row, "key")?,
+        channels: strings(row, "channels")?,
+        component_concept_id: row_str(row, "component_concept_id")?,
+        component_title: opt_str(row, "component").map(|c| c.trim().to_string()),
+        component_key: opt_str(row, "component_key"),
+    })
+}
+
+/// A sensor read's row.
+fn live_sensor(row: &Value) -> Result<LiveSensor, String> {
+    Ok(LiveSensor {
+        concept_id: row_str(row, "concept_id")?,
+        title: opt_str(row, "title"),
+        platforms: strings(row, "platforms")?.into_iter().collect(),
+        log_source_keys: strings(row, "keys")?.into_iter().collect(),
+        component_keys: strings(row, "components")?.into_iter().collect(),
+    })
+}
+
+/// `row`'s list of strings `field`, or an error naming it.
+fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
+    row.get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("a graph row has no list `{field}`: {row}"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("a graph row has a non-string in `{field}`: {row}"))
+        })
+        .collect()
+}
+
+/// Evaluates every pair in `pairs`. `analytics` holds each pair's live analytics as
+/// (attack-id, concept id); `requirements` each analytic's requirements on live
+/// data components, by analytic concept id. Every requested pair is in the result.
+pub(crate) fn evaluate(
+    pairs: &BTreeSet<Pair>,
+    analytics: &BTreeMap<Pair, Vec<(Option<String>, String)>>,
+    requirements: &BTreeMap<String, Vec<RequirementRow>>,
+    sensors: &[LiveSensor],
+) -> BTreeMap<Pair, PairTelemetry> {
+    pairs
+        .iter()
+        .map(|pair| {
+            let platform = &pair.1;
+            let checks: Vec<AnalyticCheck> = analytics
+                .get(pair)
+                .into_iter()
+                .flatten()
+                .map(|(attack_id, concept_id)| AnalyticCheck {
+                    analytic: attack_id.clone(),
+                    concept_id: concept_id.clone(),
+                    requirements: check_requirements(
+                        requirements.get(concept_id).map_or(&[][..], Vec::as_slice),
+                        platform,
+                        sensors,
+                    ),
+                })
+                .collect();
+            let status = if checks.iter().any(AnalyticCheck::covered) {
+                PlatformStatus::Covered
+            } else if checks.is_empty() {
+                PlatformStatus::Unassessed
+            } else {
+                PlatformStatus::Blind
+            };
+            let telemetry = PairTelemetry {
+                status,
+                analytics: listed(checks),
+            };
+            (pair.clone(), telemetry)
+        })
+        .collect()
+}
+
+/// `rows` checked against the live sensors on `platform`, sorted.
+fn check_requirements(
+    rows: &[RequirementRow],
+    platform: &str,
+    sensors: &[LiveSensor],
+) -> Vec<RequirementCheck> {
+    let on_platform: Vec<&LiveSensor> = sensors
+        .iter()
+        .filter(|s| s.platforms.contains(platform))
+        .collect();
+    let mut checks: Vec<RequirementCheck> = rows
+        .iter()
+        .map(|row| {
+            let ids = |keep: &dyn Fn(&LiveSensor) -> bool| -> Vec<String> {
+                let ids: BTreeSet<&str> = on_platform
+                    .iter()
+                    .filter(|s| keep(s))
+                    .map(|s| s.concept_id.as_str())
+                    .collect();
+                ids.into_iter().map(str::to_string).collect()
+            };
+            let collected = ids(&|s| s.log_source_keys.contains(&row.key));
+            let fallback = match &row.component_key {
+                Some(ck) => ids(&|s| s.component_keys.contains(ck)),
+                None => vec![],
+            };
+            let status = if !collected.is_empty() {
+                RequirementStatus::CollectedByLogSource { sensors: collected }
+            } else if !fallback.is_empty() {
+                RequirementStatus::CoveredByFallback { sensors: fallback }
+            } else {
+                RequirementStatus::Missing
+            };
+            RequirementCheck {
+                name: row.name.clone(),
+                key: row.key.clone(),
+                channels: row.channels.clone(),
+                component_concept_id: row.component_concept_id.clone(),
+                component: row.component_title.clone(),
+                component_key: row.component_key.clone(),
+                status,
+            }
+        })
+        .collect();
+    checks.sort_by(|a, b| {
+        (&a.key, &a.name, &a.component_concept_id).cmp(&(&b.key, &b.name, &b.component_concept_id))
+    });
+    checks
+}
+
+/// The analytics a report lists: one per attack-id (the smaller concept id), or per
+/// concept id for one without, sorted by that key.
+fn listed(checks: Vec<AnalyticCheck>) -> Vec<AnalyticCheck> {
+    let mut by_key: BTreeMap<String, AnalyticCheck> = BTreeMap::new();
+    for check in checks {
+        let key = check
+            .analytic
+            .clone()
+            .unwrap_or_else(|| check.concept_id.clone());
+        match by_key.get(&key) {
+            Some(kept) if kept.concept_id <= check.concept_id => {}
+            _ => {
+                by_key.insert(key, check);
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::testing::ScriptedReader;
+    use super::*;
+
+    #[tokio::test]
+    async fn declared_platforms_unions_every_environment() {
+        let graph = ScriptedReader::new(vec![vec![
+            json!({ "platform": "windows" }),
+            json!({ "platform": "linux" }),
+            json!({ "platform": "windows" }),
+        ]]);
+        let platforms = declared_platforms(&graph).await.expect("platforms");
+        assert_eq!(
+            platforms,
+            BTreeSet::from(["linux".to_string(), "windows".to_string()])
+        );
+    }
+
+    const WIN: &str = "windows";
+
+    fn pair() -> Pair {
+        ("attack-pattern/t".to_string(), WIN.to_string())
+    }
+
+    fn req(key: &str, component_key: Option<&str>) -> RequirementRow {
+        RequirementRow {
+            name: key.to_uppercase(),
+            key: key.to_string(),
+            channels: vec![],
+            component_concept_id: format!("component/{key}"),
+            component_title: Some("Process Creation".into()),
+            component_key: component_key.map(str::to_string),
+        }
+    }
+
+    fn sensor(id: &str, platform: &str, keys: &[&str], components: &[&str]) -> LiveSensor {
+        LiveSensor {
+            concept_id: id.to_string(),
+            title: None,
+            platforms: [platform.to_string()].into(),
+            log_source_keys: keys.iter().map(|k| k.to_string()).collect(),
+            component_keys: components.iter().map(|k| k.to_string()).collect(),
+        }
+    }
+
+    /// Evaluates the one pair with `analytics` (attack-id, concept id) whose
+    /// requirements are `reqs`, by analytic concept id.
+    fn eval(
+        analytics: &[(Option<&str>, &str)],
+        reqs: &[(&str, Vec<RequirementRow>)],
+        sensors: &[LiveSensor],
+    ) -> PairTelemetry {
+        let pairs: BTreeSet<Pair> = [pair()].into();
+        let listed: BTreeMap<Pair, Vec<(Option<String>, String)>> = [(
+            pair(),
+            analytics
+                .iter()
+                .map(|(a, c)| (a.map(str::to_string), c.to_string()))
+                .collect(),
+        )]
+        .into();
+        let reqs: BTreeMap<String, Vec<RequirementRow>> = reqs
+            .iter()
+            .map(|(a, r)| (a.to_string(), r.clone()))
+            .collect();
+        evaluate(&pairs, &listed, &reqs, sensors)
+            .remove(&pair())
+            .expect("every requested pair is evaluated")
+    }
+
+    #[test]
+    fn a_requirement_collected_by_a_sensor_covers_the_analytic() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[("analytic/1", vec![req("wineventlog:security", None)])],
+            &[sensor("sensor/a", WIN, &["wineventlog:security"], &[])],
+        );
+        assert_eq!(t.status, PlatformStatus::Covered);
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::CollectedByLogSource {
+                sensors: vec!["sensor/a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_fallback_component_covers_a_requirement() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[(
+                "analytic/1",
+                vec![req("sysmon:1", Some("process creation"))],
+            )],
+            &[sensor("sensor/a", WIN, &[], &["process creation"])],
+        );
+        assert_eq!(t.status, PlatformStatus::Covered);
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::CoveredByFallback {
+                sensors: vec!["sensor/a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn collected_wins_over_fallback() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[(
+                "analytic/1",
+                vec![req("sysmon:1", Some("process creation"))],
+            )],
+            &[
+                sensor("sensor/b", WIN, &[], &["process creation"]),
+                sensor("sensor/a", WIN, &["sysmon:1"], &["process creation"]),
+            ],
+        );
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::CollectedByLogSource {
+                sensors: vec!["sensor/a".into()]
+            }
+        );
+    }
+
+    #[test]
+    fn a_sensor_on_another_platform_does_not_count() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[(
+                "analytic/1",
+                vec![req("sysmon:1", Some("process creation"))],
+            )],
+            &[sensor(
+                "sensor/a",
+                "linux",
+                &["sysmon:1"],
+                &["process creation"],
+            )],
+        );
+        assert_eq!(t.status, PlatformStatus::Blind);
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::Missing
+        );
+    }
+
+    #[test]
+    fn an_analytic_with_no_requirements_is_blind() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[],
+            &[sensor("sensor/a", WIN, &["sysmon:1"], &[])],
+        );
+        assert_eq!(t.status, PlatformStatus::Blind);
+        assert!(t.analytics[0].requirements.is_empty());
+        assert!(!t.analytics[0].covered());
+    }
+
+    #[test]
+    fn one_covered_analytic_covers_the_platform() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/1"), (Some("AN2"), "analytic/2")],
+            &[
+                ("analytic/1", vec![req("missing:key", None)]),
+                ("analytic/2", vec![req("sysmon:1", None)]),
+            ],
+            &[sensor("sensor/a", WIN, &["sysmon:1"], &[])],
+        );
+        assert_eq!(t.status, PlatformStatus::Covered);
+        assert_eq!(t.analytics.len(), 2);
+        assert!(!t.analytics[0].covered());
+        assert!(t.analytics[1].covered());
+    }
+
+    #[test]
+    fn status_counts_an_analytic_the_listing_drops() {
+        let t = eval(
+            &[(Some("AN1"), "analytic/a"), (Some("AN1"), "analytic/b")],
+            &[
+                ("analytic/a", vec![req("missing:key", None)]),
+                ("analytic/b", vec![req("sysmon:1", None)]),
+            ],
+            &[sensor("sensor/a", WIN, &["sysmon:1"], &[])],
+        );
+        assert_eq!(t.status, PlatformStatus::Covered);
+        assert_eq!(t.analytics.len(), 1);
+        assert_eq!(t.analytics[0].concept_id, "analytic/a");
+    }
+
+    #[test]
+    fn a_pair_with_no_analytic_is_unassessed() {
+        let t = eval(&[], &[], &[sensor("sensor/a", WIN, &["sysmon:1"], &[])]);
+        assert_eq!(t.status, PlatformStatus::Unassessed);
+        assert!(t.analytics.is_empty());
+    }
+
+    #[test]
+    fn a_requirement_without_component_key_is_kept() {
+        let mut keyless = req("sysmon:1", None);
+        keyless.component_title = None;
+        let t = eval(
+            &[(Some("AN1"), "analytic/1")],
+            &[("analytic/1", vec![keyless])],
+            &[sensor("sensor/a", WIN, &[], &["process creation"])],
+        );
+        assert_eq!(t.analytics[0].requirements.len(), 1);
+        assert_eq!(
+            t.analytics[0].requirements[0].status,
+            RequirementStatus::Missing
+        );
+        assert_eq!(t.analytics[0].requirements[0].component, None);
+    }
+}

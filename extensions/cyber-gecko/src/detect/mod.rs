@@ -55,6 +55,8 @@ mod error;
 mod recommend;
 mod report;
 mod request;
+#[allow(dead_code)]
+mod telemetry;
 #[cfg(test)]
 mod testing;
 
