@@ -1456,4 +1456,117 @@ mod matrix_reads {
             .unwrap();
         assert!(parent.show_subtechniques && parent.color.is_none());
     }
+
+    /// The time `f` takes, and its value.
+    async fn timed<T>(f: impl std::future::Future<Output = T>) -> (T, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let out = f.await;
+        (out, start.elapsed())
+    }
+
+    /// Opt-in: times the matrix over a full ATT&CK bundle (`GECKO_ATTACK_BUNDLE`, e.g.
+    /// Enterprise 20.1) with no claims and with 50, each with and without an overlay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_matrix_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        let (synced, sync_time) = timed(db.sync_stix(Path::new(&path), None)).await;
+        synced.expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        eprintln!("first STIX sync: {sync_time:?}");
+
+        let (collection, collection_time) = timed(db.query(
+            "match $m isa cyber-object, has concept-type $ct, has metadata-json $j; \
+                   $ct == \"x-mitre-collection\"; fetch { \"j\": $j };",
+            QueryOpts::default(),
+        ))
+        .await;
+        collection.expect("collection read");
+        eprintln!("collection read: {collection_time:?}");
+
+        let group = match db
+            .query(
+                "match $g isa intrusion-set, has attack-id $a; \
+                       not { $g has revoked true; }; not { $g has deprecated true; }; \
+                 sort $a; limit 1; fetch { \"a\": $a };",
+                QueryOpts::default(),
+            )
+            .await
+            .expect("a group")
+            .payload
+        {
+            QueryPayload::Documents { documents } => documents[0]["a"]
+                .as_str()
+                .expect("an attack-id")
+                .to_string(),
+            other => panic!("expected documents, got {other:?}"),
+        };
+        let overlay = || MatrixOpts {
+            overlay: Some(group.clone()),
+            ..MatrixOpts::default()
+        };
+
+        let mut times = Vec::new();
+        let (empty, t) = timed(read(&db, MatrixOpts::default())).await;
+        times.push(("0 claims", t));
+        assert_eq!(empty.matrix.domains, ["enterprise-attack"]);
+        // Every tactic the bundle's matrix lists is a column (Enterprise 20.1 lists 15,
+        // with Stealth and Defense Impairment in place of Defense Evasion).
+        let stix: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+            .expect("the bundle is JSON");
+        let listed = stix["objects"]
+            .as_array()
+            .expect("objects")
+            .iter()
+            .filter(|o| o["type"] == "x-mitre-matrix")
+            .flat_map(|m| m["tactic_refs"].as_array().expect("tactic_refs"))
+            .count();
+        assert_eq!(empty.matrix.tactics.len(), listed);
+        let (_, t) = timed(read(&db, overlay())).await;
+        times.push(("0 claims, overlay", t));
+
+        let techniques: Vec<String> = empty
+            .matrix
+            .techniques
+            .iter()
+            .filter_map(|c| c.attack_id.clone())
+            .take(50)
+            .collect();
+        assert_eq!(techniques.len(), 50);
+        for t in &techniques {
+            claim(&db, POWERSHELL, t).await;
+        }
+        let (claimed, t) = timed(read(&db, MatrixOpts::default())).await;
+        times.push(("50 claims", t));
+        assert_eq!(
+            claimed
+                .matrix
+                .techniques
+                .iter()
+                .filter(|c| !c.claims.is_empty())
+                .count(),
+            50
+        );
+        let (_, t) = timed(read(&db, overlay())).await;
+        times.push(("50 claims, overlay", t));
+
+        eprintln!(
+            "matrix over {} cells, overlay {group}: {times:?}",
+            empty.matrix.techniques.len()
+        );
+        for (what, t) in times {
+            assert!(t < std::time::Duration::from_secs(5), "{what}: {t:?}");
+        }
+    }
 }
