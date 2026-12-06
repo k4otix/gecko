@@ -248,6 +248,7 @@ async fn claim(
         method: body.method,
         confidence: body.confidence,
         evidence: body.evidence,
+        visibility: gecko_runtime::Visibility::Private,
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();
@@ -266,6 +267,7 @@ async fn disposition(
         verdict: body.verdict,
         method: body.method,
         evidence: body.evidence,
+        visibility: gecko_runtime::Visibility::Private,
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();

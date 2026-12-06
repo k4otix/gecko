@@ -823,8 +823,12 @@
         "type": "object"
       },
       "BlindedOutcome": {
-        "description": "The claims holding now that are blind or unassessed, in one database.",
+        "description": "The claims holding now that the actor may see and that are blind or unassessed,\nin one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "blinded_detections": {
             "items": {
               "$ref": "#/components/schemas/BlindedDetection"
@@ -844,6 +848,7 @@
         },
         "required": [
           "database",
+          "actor",
           "blinded_detections",
           "stale_sensor_components"
         ],
@@ -1664,8 +1669,12 @@
         "type": "object"
       },
       "CoverageGapsOutcome": {
-        "description": "The live techniques no claim holding now detects, in one database.",
+        "description": "The live techniques no claim holding now that the actor may see detects, in one\ndatabase.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "by_tactic": {
             "items": {
               "$ref": "#/components/schemas/TacticCoverage"
@@ -1684,6 +1693,7 @@
         },
         "required": [
           "database",
+          "actor",
           "undetected_techniques",
           "by_tactic"
         ],
@@ -3132,6 +3142,10 @@
       "PrecisionOutcome": {
         "description": "A detection's precision, in one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "database": {
             "type": "string"
           },
@@ -3164,6 +3178,7 @@
         },
         "required": [
           "database",
+          "actor",
           "logic_id",
           "window_seconds",
           "true_positives",
@@ -5149,6 +5164,10 @@
       "SourceRecommendationOutcome": {
         "description": "The log sources to add to unblind claims, in one database.",
         "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
           "database": {
             "type": "string"
           },
@@ -5167,6 +5186,7 @@
         },
         "required": [
           "database",
+          "actor",
           "steps",
           "unfixable"
         ],

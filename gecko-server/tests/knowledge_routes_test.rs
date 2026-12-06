@@ -252,6 +252,7 @@ async fn a_cyber_claim_is_a_linked_belief_by_visibility() {
             method: DerivationMethod::ExternalTool,
             confidence: 0.8,
             evidence: vec![],
+            visibility: gecko_runtime::Visibility::Private,
             source: ProvenanceSource::Tool {
                 name: "cyber_claim".into(),
             },

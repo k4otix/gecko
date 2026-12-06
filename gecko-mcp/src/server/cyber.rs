@@ -218,6 +218,7 @@ impl GeckoMcp {
             method,
             confidence: input.confidence,
             evidence: input.evidence.unwrap_or_default(),
+            visibility: gecko_runtime::Visibility::Private,
             source: super::tool("cyber_claim"),
         };
         Ok(
@@ -254,6 +255,7 @@ impl GeckoMcp {
             verdict,
             method,
             evidence: input.evidence.unwrap_or_default(),
+            visibility: gecko_runtime::Visibility::Private,
             source: super::tool("cyber_disposition"),
         };
         Ok(
@@ -301,6 +303,7 @@ mod tests {
     fn an_oversized_coverage_report_is_cut_along_its_own_lists() {
         let outcome = CoverageGapsOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: CoverageGaps {
                 undetected_techniques: (0..2000)
                     .map(|n| UndetectedTechnique {
@@ -324,6 +327,7 @@ mod tests {
     fn an_oversized_blindness_report_is_cut_along_its_own_lists() {
         let outcome = BlindedOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: gecko_runtime::Blinded {
                 blinded_detections: (0..2000)
                     .map(|n| BlindedDetection {
@@ -349,6 +353,7 @@ mod tests {
     fn an_oversized_recommendation_is_cut_along_its_own_lists() {
         let outcome = SourceRecommendationOutcome {
             database: "d".into(),
+            actor: "system".into(),
             report: SourceRecommendation {
                 steps: (0..2000)
                     .map(|n| SourceStep {

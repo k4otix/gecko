@@ -28,6 +28,8 @@ pub struct ClaimOpts {
     pub confidence: f64,
     /// Ids of the beliefs or episodes the claim is derived from.
     pub evidence: Vec<String>,
+    /// Who may see the claim.
+    pub visibility: Visibility,
     pub source: ProvenanceSource,
 }
 
@@ -51,6 +53,8 @@ pub struct DispositionOpts {
     pub method: DerivationMethod,
     /// Ids of the beliefs or episodes the verdict is derived from.
     pub evidence: Vec<String>,
+    /// Who may see the verdict.
+    pub visibility: Visibility,
     pub source: ProvenanceSource,
 }
 
@@ -83,7 +87,7 @@ impl MemSession {
             opts.method,
             opts.confidence,
             mem_ids(opts.evidence),
-            Visibility::Private,
+            opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;
@@ -115,7 +119,7 @@ impl MemSession {
             opts.verdict,
             opts.method,
             mem_ids(opts.evidence),
-            Visibility::Private,
+            opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
         let (store, edges, run_index) = self.cyber_writer(doing).await?;
@@ -133,20 +137,26 @@ impl MemSession {
     }
 }
 
-/// The live techniques no claim holding now detects, in one database.
+/// The live techniques no claim holding now that the actor may see detects, in one
+/// database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CoverageGapsOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: CoverageGaps,
 }
 
-/// The claims holding now that are blind or unassessed, in one database.
+/// The claims holding now that the actor may see and that are blind or unassessed,
+/// in one database.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlindedOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: Blinded,
 }
@@ -156,6 +166,8 @@ pub struct BlindedOutcome {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SourceRecommendationOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: SourceRecommendation,
 }
@@ -165,6 +177,8 @@ pub struct SourceRecommendationOutcome {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PrecisionOutcome {
     pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
     #[serde(flatten)]
     pub report: Precision,
 }
@@ -189,6 +203,7 @@ impl Database {
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(CoverageGapsOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -203,6 +218,7 @@ impl Database {
             .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(BlindedOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -218,6 +234,7 @@ impl Database {
                 .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(SourceRecommendationOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -236,6 +253,7 @@ impl Database {
                 .map_err(|e| self.detect_read_error(e, doing))?;
         Ok(PrecisionOutcome {
             database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
             report,
         })
     }
@@ -343,6 +361,7 @@ mod tests {
                 method: DerivationMethod::HumanAssertion,
                 confidence: 0.5,
                 evidence: vec![],
+                visibility: Visibility::Private,
                 source: ProvenanceSource::Manual,
             })
             .await

@@ -235,6 +235,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
             method: DerivationMethod::LlmSynthesis,
             confidence: 0.8,
             evidence: vec![a.clone()],
+            visibility: gecko_runtime::Visibility::Private,
             source: tool("cyber_claim"),
         })
         .await
@@ -245,6 +246,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
             verdict: gecko_runtime::DetectionVerdict::TruePositive,
             method: DerivationMethod::ExternalTool,
             evidence: vec![],
+            visibility: gecko_runtime::Visibility::Private,
             source: tool("cyber_disposition"),
         })
         .await
