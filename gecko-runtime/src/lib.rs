@@ -33,13 +33,19 @@ pub use cyber_gecko::detect::{
     StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim,
     UnfixableReason,
 };
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
+    CellStatus, ClaimCell, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic, MatrixTotals,
+    OverlayCounts, OverlayMatch, OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim,
+    StatusCounts,
+};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
-pub use gecko_extension_api::{BeliefState, Visibility};
+pub use gecko_extension_api::{BeliefState, ClaimsBasis, Visibility};
 pub use gecko_extension_api::{
     DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, WritePolicy, shown,
 };
@@ -70,7 +76,7 @@ pub use ops::beliefs::{
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
-    DispositionOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome,
+    DispositionOutcome, MatrixOpts, MatrixOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome,
     SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{

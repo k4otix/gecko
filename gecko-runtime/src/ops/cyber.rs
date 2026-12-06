@@ -2,13 +2,15 @@
 //! recommendations and precision on [`Database`], each read in one transaction, and
 //! claims and verdicts on [`MemSession`], written in the session's run.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
-    DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow, Sensors,
-    SourceRecommendation,
+    DispositionReply, DispositionRequest, Matrix, MatrixRequest, Precision, PrecisionRequest,
+    PrecisionWindow, Sensors, SourceRecommendation,
 };
-use gecko_extension_api::{ActorId, DerivationMethod, MemId, ProvenanceSource, Visibility};
+use gecko_extension_api::{
+    ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
@@ -192,6 +194,34 @@ pub struct SensorsOutcome {
     pub sensors: Sensors,
 }
 
+/// The ATT&CK matrix of one database, as the actor sees it at the requested point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub matrix: Matrix,
+}
+
+/// The arguments of [`Database::cyber_matrix`].
+#[derive(Debug, Clone, Default)]
+pub struct MatrixOpts {
+    /// Narrows the cells and the evaluation to one platform.
+    pub platform: Option<String>,
+    /// The adversary whose techniques are marked, by STIX id or ATT&CK id.
+    pub overlay: Option<String>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads the claims as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
 /// The arguments of [`Database::precision`].
 #[derive(Debug, Clone)]
 pub struct PrecisionOpts {
@@ -279,6 +309,29 @@ impl Database {
         Ok(SensorsOutcome {
             database: self.name.clone(),
             sensors,
+        })
+    }
+
+    /// The ATT&CK matrix: every live technique a cell, each claimed one judged
+    /// against the current sensors from the claims holding at the requested point.
+    pub async fn cyber_matrix(&self, opts: MatrixOpts) -> Result<MatrixOutcome, RuntimeError> {
+        let doing = "reading the ATT&CK matrix";
+        require_cyber(&self.inner.extensions()?)?;
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, Utc::now());
+        let req = MatrixRequest {
+            platform: opts.platform,
+            overlay: opts.overlay,
+        };
+        let reader = self.snapshot(doing).await?;
+        let matrix = detect::matrix(&reader, &ActorId::new(self.actor.as_str()), &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(MatrixOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            matrix,
         })
     }
 

@@ -41,9 +41,26 @@ pub async fn matrix(
     req: &MatrixRequest,
 ) -> Result<Matrix, DetectError> {
     let platform = req.platform.as_deref();
+    if let Some(p) = platform
+        && (p.trim().is_empty() || p.trim() != p)
+    {
+        return Err(DetectError::InvalidInput {
+            field: "platform".into(),
+            message: format!("platform '{p}' is blank or has surrounding whitespace"),
+        });
+    }
     let mut skeleton = skeleton(graph, platform).await?;
-    let claims = point_claims(graph, actor, point).await?;
     let declared = telemetry::declared_platforms(graph).await?;
+    let mut notes = Vec::new();
+    if let Some(p) = platform {
+        check_platform(p, &declared, &skeleton.attack_platforms)?;
+        if !declared.contains(p) {
+            notes.push(format!(
+                "no sensor file declares platform '{p}', so claimed techniques on it are unassessed"
+            ));
+        }
+    }
+    let claims = point_claims(graph, actor, point).await?;
     let evaluation: Vec<String> = declared
         .iter()
         .filter(|p| platform.is_none_or(|q| q == p.as_str()))
@@ -129,11 +146,10 @@ pub async fn matrix(
         claims_on_retired_techniques: retired_claims.len() as u64,
     };
 
-    let mut notes = Vec::new();
     if skeleton.cells.is_empty() && skeleton.attack_platforms.is_empty() {
-        notes.push(NO_ATTACK.to_string());
+        notes.insert(0, NO_ATTACK.to_string());
     } else if declared.is_empty() {
-        notes.push(NO_SENSOR_FILE.to_string());
+        notes.insert(0, NO_SENSOR_FILE.to_string());
     }
 
     Ok(Matrix {
@@ -152,6 +168,41 @@ pub async fn matrix(
         overlay: None,
         retired_claims,
         notes,
+    })
+}
+
+/// Accepts a platform a monitored environment declares or a live technique runs
+/// on; otherwise refuses it, naming the spelling that matches ignoring case.
+fn check_platform(
+    p: &str,
+    declared: &BTreeSet<String>,
+    attack: &BTreeSet<String>,
+) -> Result<(), DetectError> {
+    if declared.contains(p) || attack.contains(p) {
+        return Ok(());
+    }
+    let folded = p.to_lowercase();
+    let spellings: BTreeSet<&str> = declared
+        .iter()
+        .chain(attack)
+        .filter(|known| known.to_lowercase() == folded)
+        .map(String::as_str)
+        .collect();
+    let message = if spellings.is_empty() {
+        format!(
+            "platform '{p}' is neither declared by a sensor file nor a platform of a live \
+             ATT&CK technique"
+        )
+    } else {
+        let spellings: Vec<&str> = spellings.into_iter().collect();
+        format!(
+            "platform '{p}' should be spelled '{}'",
+            spellings.join("' or '")
+        )
+    };
+    Err(DetectError::InvalidInput {
+        field: "platform".into(),
+        message,
     })
 }
 
@@ -885,7 +936,7 @@ mod tests {
         }
     }
 
-    /// The skeleton replies of `fx`, then the claim, declared-platform and
+    /// The skeleton replies of `fx`, then the declared-platform, claim and
     /// evaluator replies.
     fn script(
         fx: Fx,
@@ -894,8 +945,8 @@ mod tests {
         evaluator: Vec<Vec<Value>>,
     ) -> ScriptedReader {
         let mut replies = fx.replies();
-        replies.push(claims);
         replies.push(declared);
+        replies.push(claims);
         replies.extend(evaluator);
         ScriptedReader::new(replies)
     }
@@ -1161,5 +1212,60 @@ mod tests {
         assert!(m.techniques.is_empty());
         assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
         assert!(m.notes[0].contains("ATT&CK"), "{:?}", m.notes);
+    }
+
+    async fn on(fx: Fx, declared: Vec<Value>, p: &str) -> Result<Matrix, DetectError> {
+        let req = MatrixRequest {
+            platform: Some(p.into()),
+            overlay: None,
+        };
+        let graph = script(fx, vec![], declared, vec![]);
+        matrix(&graph, &ActorId::new("alice"), &present(), &req).await
+    }
+
+    fn refused(r: Result<Matrix, DetectError>) -> String {
+        match r {
+            Err(DetectError::InvalidInput { field, message }) => {
+                assert_eq!(field, "platform");
+                message
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_or_padded_platform_is_refused_before_any_read() {
+        for p in ["", " ", " Windows", "Windows "] {
+            let req = MatrixRequest {
+                platform: Some(p.into()),
+                overlay: None,
+            };
+            let graph = ScriptedReader::new(vec![]);
+            refused(matrix(&graph, &ActorId::new("alice"), &present(), &req).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_platform_must_be_declared_or_known_to_attack() {
+        let hint = refused(on(one_column(), vec![platform("macOS")], "windows").await);
+        assert!(hint.contains("'Windows'"), "{hint}");
+        let hint = refused(on(one_column(), vec![platform("macOS")], "MACOS").await);
+        assert!(hint.contains("'macOS'"), "{hint}");
+        refused(on(one_column(), vec![], "Nope").await);
+
+        let declared_only = on(one_column(), vec![platform("macOS")], "macOS")
+            .await
+            .expect("declared");
+        assert!(declared_only.techniques.is_empty());
+        assert!(declared_only.notes.is_empty(), "{:?}", declared_only.notes);
+        let attack_only = on(one_column(), vec![platform("macOS")], "Linux")
+            .await
+            .expect("attack");
+        assert_eq!(attack_only.techniques.len(), 1);
+        assert!(
+            attack_only.notes.iter().any(|n| n.contains("'Linux'")),
+            "{:?}",
+            attack_only.notes
+        );
     }
 }
