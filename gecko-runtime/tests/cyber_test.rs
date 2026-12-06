@@ -209,6 +209,45 @@ async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
     assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_sensors_lists_the_walkthrough_sensors() {
+    let name = unique("gecko_cyber_sensors");
+    let _cleanup = Cleanup(name.clone());
+    let db = cyber_runtime().database(&name);
+    let _tmp = seed(&db, true).await;
+
+    let outcome = db.cyber_sensors().await.expect("sensors");
+    assert_eq!(outcome.database, name);
+    assert_eq!(outcome.sensors.declared_platforms, ["Windows"]);
+    let ids: Vec<&str> = outcome
+        .sensors
+        .sensors
+        .iter()
+        .map(|s| s.concept_id.as_str())
+        .collect();
+    assert_eq!(ids, ["sensors/sensor/windows-sysmon"]);
+    assert_eq!(
+        outcome.sensors.sensors[0].log_sources,
+        ["WinEventLog:PowerShell", "WinEventLog:Sysmon"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_sensors_without_a_sensor_file_is_empty() {
+    let name = unique("gecko_cyber_sensors_none");
+    let _cleanup = Cleanup(name.clone());
+    let db = cyber_runtime().database(&name);
+    let _tmp = seed(&db, false).await;
+
+    let outcome = db
+        .cyber_sensors()
+        .await
+        .expect("no sensor file is not an error");
+    assert!(outcome.sensors.declared_platforms.is_empty());
+    assert!(outcome.sensors.sensors.is_empty());
+    assert!(outcome.sensors.stale_components.is_empty());
+}
+
 mod stix_resync {
     use super::*;
     use gecko_runtime::{QueryOpts, QueryPayload};

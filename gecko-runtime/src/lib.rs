@@ -29,8 +29,9 @@ pub use config::{ActorName, ActorNameError, GeckoConfig};
 pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
     DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
-    PrecisionWindow, RetiredTechnique, SourceRecommendation, SourceStep, StaleComponent,
-    SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim, UnfixableReason,
+    PrecisionWindow, RetiredTechnique, SensorRow, Sensors, SourceRecommendation, SourceStep,
+    StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim,
+    UnfixableReason,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
@@ -69,7 +70,8 @@ pub use ops::beliefs::{
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
-    DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
+    DispositionOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome,
+    SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,

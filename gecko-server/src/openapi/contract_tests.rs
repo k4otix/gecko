@@ -26,11 +26,11 @@ use gecko_runtime::{
     ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
     RecallRanking, RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome,
     RetractionView, RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent,
-    StatusOutcome, SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    TypeCategory, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus,
-    Verification, Visibility, Watermark,
+    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, SyncOkfOutcome, SyncResult,
+    SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Visibility, Watermark,
 };
 use gecko_runtime::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEpisode,
@@ -1545,6 +1545,33 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         }),
     );
     add("StaleComponent", v(stale_component()));
+    let sensor = SensorRow {
+        concept_id: "sensors/sensor/edr".into(),
+        title: "edr".into(),
+        kind: Some("edr".into()),
+        platforms: vec!["Windows".into()],
+        log_sources: vec!["WinEventLog:Sysmon".into()],
+        fallback_components: vec!["Process Creation".into()],
+    };
+    add("SensorRow", v(sensor.clone()));
+    add(
+        "SensorRow",
+        v(SensorRow {
+            kind: None,
+            ..sensor.clone()
+        }),
+    );
+    add(
+        "SensorsOutcome",
+        v(SensorsOutcome {
+            database: db(),
+            sensors: Sensors {
+                declared_platforms: vec!["Windows".into()],
+                sensors: vec![sensor],
+                stale_components: vec![stale_component()],
+            },
+        }),
+    );
     add(
         "BlindedOutcome",
         v(BlindedOutcome {

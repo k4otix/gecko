@@ -10,13 +10,13 @@ use axum::http::request::Parts;
 use gecko_runtime::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
     DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, KebabVisibility,
-    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource,
+    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource, SensorsOutcome,
     SourceRecommendationOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::db::{ReadDb, WriteDb};
+use crate::db::{PlainDb, ReadDb, WriteDb};
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
@@ -160,6 +160,16 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         precision,
     )
+    .get(
+        "/api/v0/db/{db}/cyber/sensors",
+        Op {
+            id: "cyberSensors",
+            summary: "The declared platforms, the live sensors and their fallback components that match no data component",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        sensors,
+    )
     .post(
         "/api/v0/db/{db}/cyber/claim",
         Op {
@@ -232,6 +242,10 @@ async fn recommend_sources(
     ReadDb { db, .. }: ReadDb,
 ) -> ApiResult<SourceRecommendationOutcome> {
     Ok(ApiJson(db.recommend_sources().await?))
+}
+
+async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutcome> {
+    Ok(ApiJson(db.cyber_sensors().await?))
 }
 
 async fn precision(

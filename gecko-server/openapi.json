@@ -5151,6 +5151,87 @@
         ],
         "type": "object"
       },
+      "SensorRow": {
+        "description": "One live sensor as its sensor file describes it; every list is sorted.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "fallback_components": {
+            "description": "The data components it covers when no log source matches, as spelled.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log_sources": {
+            "description": "The log sources it collects, as the sensor file spells them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "title",
+          "kind",
+          "platforms",
+          "log_sources",
+          "fallback_components"
+        ],
+        "type": "object"
+      },
+      "SensorsOutcome": {
+        "description": "The sensors panel of one database: what its sensor file declares, as stored.",
+        "properties": {
+          "database": {
+            "type": "string"
+          },
+          "declared_platforms": {
+            "description": "The platforms the monitored environment declares, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sensors": {
+            "description": "Every live sensor, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/SensorRow"
+            },
+            "type": "array"
+          },
+          "stale_components": {
+            "items": {
+              "$ref": "#/components/schemas/StaleComponent"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "declared_platforms",
+          "sensors",
+          "stale_components"
+        ],
+        "type": "object"
+      },
       "SensorsSyncBody": {
         "additionalProperties": false,
         "description": "A request to sync the sensor file at `path`.",
@@ -7624,6 +7705,117 @@
           }
         },
         "summary": "The log sources to add, in order, to unblind the most claims visible to the reader",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/sensors": {
+      "get": {
+        "operationId": "cyberSensors",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SensorsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The declared platforms, the live sensors and their fallback components that match no data component",
         "tags": [
           "cyber"
         ]

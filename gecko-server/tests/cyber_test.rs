@@ -390,3 +390,40 @@ async fn team_claims_and_verdicts_round_trip() {
         "shared"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sensors_reads_the_sensor_file() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "sensors", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["database"], db.0.as_str());
+    assert_eq!(body["declared_platforms"], json!(["Windows"]), "{body}");
+    assert_eq!(
+        body["sensors"][0]["concept_id"], "sensors/sensor/windows-sysmon",
+        "{body}"
+    );
+    assert!(body["stale_components"].is_array(), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sensors_refuses_view_as() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "sensors?view_as=x", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "view_as", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sensors_without_cyber_is_feature_disabled() {
+    let db = created().await;
+    let (status, body) = send(
+        state(ServerConfig::default()),
+        Method::GET,
+        &format!("/api/v0/db/{}/cyber/sensors", db.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+}

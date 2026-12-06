@@ -253,7 +253,7 @@ fn live_sensor(row: &Value) -> Result<LiveSensor, String> {
 }
 
 /// `row`'s list of strings `field`, or an error naming it.
-fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
+pub(crate) fn strings(row: &Value, field: &str) -> Result<Vec<String>, String> {
     row.get(field)
         .and_then(Value::as_array)
         .ok_or_else(|| format!("a graph row has no list `{field}`: {row}"))?

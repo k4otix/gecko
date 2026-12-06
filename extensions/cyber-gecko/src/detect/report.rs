@@ -118,6 +118,33 @@ pub struct MissingLogSource {
     pub data_components: Vec<String>,
 }
 
+/// The sensors panel: what the synced sensor file declares, and its fallback
+/// components that match no live data component. Every list is empty when no
+/// sensor file is synced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Sensors {
+    /// The platforms the monitored environment declares, sorted.
+    pub declared_platforms: Vec<String>,
+    /// Every live sensor, by concept id.
+    pub sensors: Vec<SensorRow>,
+    pub stale_components: Vec<StaleComponent>,
+}
+
+/// One live sensor as its sensor file describes it; every list is sorted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SensorRow {
+    pub concept_id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub platforms: Vec<String>,
+    /// The log sources it collects, as the sensor file spells them.
+    pub log_sources: Vec<String>,
+    /// The data components it covers when no log source matches, as spelled.
+    pub fallback_components: Vec<String>,
+}
+
 /// A sensor's fallback component that matches no live data component.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

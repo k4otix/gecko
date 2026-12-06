@@ -5,7 +5,7 @@
 use chrono::Utc;
 use cyber_gecko::detect::{
     self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
-    DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow,
+    DispositionReply, DispositionRequest, Precision, PrecisionRequest, PrecisionWindow, Sensors,
     SourceRecommendation,
 };
 use gecko_extension_api::{ActorId, DerivationMethod, MemId, ProvenanceSource, Visibility};
@@ -183,6 +183,15 @@ pub struct PrecisionOutcome {
     pub report: Precision,
 }
 
+/// The sensors panel of one database: what its sensor file declares, as stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SensorsOutcome {
+    pub database: String,
+    #[serde(flatten)]
+    pub sensors: Sensors,
+}
+
 /// The arguments of [`Database::precision`].
 #[derive(Debug, Clone)]
 pub struct PrecisionOpts {
@@ -255,6 +264,21 @@ impl Database {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
             report,
+        })
+    }
+
+    /// The declared platforms, the live sensors and their stale fallback
+    /// components; every list is empty when no sensor file is synced.
+    pub async fn cyber_sensors(&self) -> Result<SensorsOutcome, RuntimeError> {
+        let doing = "reading sensors";
+        require_cyber(&self.inner.extensions()?)?;
+        let reader = self.snapshot(doing).await?;
+        let sensors = detect::sensors(&reader)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(SensorsOutcome {
+            database: self.name.clone(),
+            sensors,
         })
     }
 

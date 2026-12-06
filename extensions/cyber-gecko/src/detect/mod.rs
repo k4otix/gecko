@@ -58,6 +58,7 @@ mod error;
 mod recommend;
 mod report;
 mod request;
+mod sensors_read;
 mod telemetry;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -68,6 +69,7 @@ pub use request::{
     ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
     PrecisionWindow,
 };
+pub use sensors_read::sensors;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };
