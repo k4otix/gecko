@@ -1609,3 +1609,660 @@ mod matrix_reads {
         }
     }
 }
+
+mod detection_reads {
+    use chrono::{DateTime, Utc};
+    use gecko_runtime::{
+        ClaimOpts, DerivationMethod, DetectionOpts, DetectionOutcome, DetectionVerdict,
+        DetectionsOutcome, DispositionOpts, EndReason, PrecisionWindow, ProvenanceSource,
+        RestsOnOpts, RetractOpts, RuleStatus, SupersedeMode, SupersedeOpts, Visibility,
+    };
+
+    use super::*;
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+    const PLAYBOOK: &str = "playbooks/coverage_report";
+
+    fn source() -> ProvenanceSource {
+        ProvenanceSource::Tool {
+            name: "detections_test".into(),
+        }
+    }
+
+    async fn claim(db: &Database, logic: &str) -> String {
+        db.mem_session()
+            .claim(ClaimOpts {
+                logic_id: logic.into(),
+                technique_id: "T1059.001".into(),
+                method: DerivationMethod::LlmSynthesis,
+                confidence: 0.8,
+                evidence: vec![],
+                visibility: Visibility::Private,
+                source: source(),
+            })
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    async fn verdict(db: &Database, logic: &str, verdict: DetectionVerdict) -> String {
+        db.mem_session()
+            .disposition(DispositionOpts {
+                logic_id: logic.into(),
+                verdict,
+                method: DerivationMethod::HumanAssertion,
+                evidence: vec![],
+                visibility: Visibility::Private,
+                source: source(),
+            })
+            .await
+            .expect("disposition")
+            .reply
+            .belief_id
+    }
+
+    async fn retract(db: &Database, id: &str) {
+        db.mem_session()
+            .retract(RetractOpts {
+                id: id.into(),
+                reason: Some("wrong".into()),
+                max_entrenchment: None,
+                source: source(),
+            })
+            .await
+            .expect("retract");
+    }
+
+    fn at(as_of: Option<DateTime<Utc>>, known_at: Option<DateTime<Utc>>) -> DetectionOpts {
+        DetectionOpts {
+            window: None,
+            as_of,
+            known_at,
+        }
+    }
+
+    async fn list(db: &Database, opts: DetectionOpts) -> DetectionsOutcome {
+        db.cyber_detections(opts).await.expect("detections")
+    }
+
+    async fn detail(db: &Database, id: &str, opts: DetectionOpts) -> DetectionOutcome {
+        db.cyber_detection(id, opts).await.expect("detection")
+    }
+
+    fn ids(out: &DetectionsOutcome) -> Vec<&str> {
+        out.rules
+            .iter()
+            .map(|r| r.row.concept_id.as_str())
+            .collect()
+    }
+
+    async fn pause() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detections_lists_the_sample_rules_and_no_playbook() {
+        let name = unique("gecko_cyber_dets");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+
+        let out = list(&db, DetectionOpts::default()).await;
+        assert_eq!(out.database, name);
+        assert_eq!(
+            ids(&out),
+            [POWERSHELL, "detections/scheduled_task_persistence"]
+        );
+        assert!(
+            out.rules
+                .iter()
+                .all(|r| r.summary.status == RuleStatus::Unmapped)
+        );
+        assert!(out.rules[0].row.title.is_some());
+        assert_eq!(out.window_seconds, 604_800);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_of_a_concept_with_nothing_attached_is_ok_and_unmapped() {
+        let name = unique("gecko_cyber_det_empty");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.status, RuleStatus::Unmapped);
+        assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
+        assert!(d.detail.dispositions.is_empty());
+        assert_eq!(d.detail.precision.precision, None);
+        assert!(d.rule.row.title.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_of_a_memory_item_id_is_not_found() {
+        let name = unique("gecko_cyber_det_404");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+
+        for id in [belief.as_str(), "detections/nope"] {
+            let err = db
+                .cyber_detection(id, DetectionOpts::default())
+                .await
+                .expect_err("not a concept");
+            assert_eq!(code(&err), ErrorCode::NotFound, "{err:?}");
+        }
+        let err = db
+            .cyber_detection("  ", DetectionOpts::default())
+            .await
+            .expect_err("blank");
+        assert_eq!(code(&err), ErrorCode::InvalidInput, "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_carries_the_doc_and_the_claims() {
+        let name = unique("gecko_cyber_det_doc");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        claim(&db, POWERSHELL).await;
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert!(d.rule.body.is_some());
+        assert_eq!(d.detail.claims.len(), 1);
+        let c = &d.detail.claims[0];
+        assert_eq!(c.technique.attack_id.as_deref(), Some("T1059.001"));
+        assert!(c.run_id.is_some());
+        assert_eq!(c.method, None, "an evidence-less claim has no derivation");
+        assert_eq!(c.owners, ["system"]);
+        assert_eq!(d.detail.status, RuleStatus::Covered);
+        assert_eq!(d.detail.telemetry.len(), 1);
+        assert_eq!(d.detail.declared_platforms, ["Windows"]);
+
+        let out = list(&db, DetectionOpts::default()).await;
+        let row = &out.rules[0];
+        assert_eq!(row.summary.status, RuleStatus::Covered);
+        assert_eq!(
+            row.summary.techniques[0].attack_id.as_deref(),
+            Some("T1059.001")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_known_at_hides_later_writes() {
+        let name = unique("gecko_cyber_det_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let before = Utc::now();
+        pause().await;
+        let claimed = claim(&db, PLAYBOOK).await;
+        let v1 = verdict(&db, PLAYBOOK, DetectionVerdict::TruePositive).await;
+        pause().await;
+        let known = Utc::now();
+        pause().await;
+        verdict(&db, PLAYBOOK, DetectionVerdict::FalsePositive).await;
+        db.mem_session()
+            .rests_on(RestsOnOpts {
+                resting: v1.clone(),
+                assumptions: vec![claimed.clone()],
+                source: source(),
+            })
+            .await
+            .expect("rests on");
+
+        let then = list(&db, at(None, Some(known))).await;
+        let row = then
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == PLAYBOOK)
+            .expect("the claimed playbook is listed");
+        assert_eq!(row.summary.precision.true_positives, 1);
+        assert_eq!(row.summary.precision.false_positives, 0);
+        let d = detail(&db, PLAYBOOK, at(None, Some(known))).await;
+        assert_eq!(d.detail.dispositions_total, 1);
+        assert!(d.detail.dispositions[0].rests_on.is_empty());
+        assert_eq!(d.known_at, Some(known));
+
+        let now = detail(&db, PLAYBOOK, DetectionOpts::default()).await;
+        assert_eq!(now.detail.dispositions_total, 2);
+        assert_eq!(now.detail.precision.precision, Some(0.5));
+        let first = now
+            .detail
+            .dispositions
+            .iter()
+            .find(|d| d.belief_id == v1)
+            .expect("v1");
+        assert_eq!(first.rests_on, [claimed]);
+
+        let earlier = list(&db, at(None, Some(before))).await;
+        assert!(!ids(&earlier).contains(&PLAYBOOK), "{:?}", ids(&earlier));
+        let d = detail(&db, PLAYBOOK, at(None, Some(before))).await;
+        assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
+        assert_eq!(d.detail.dispositions_total, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_known_at_between_claim_and_retraction_shows_it_active() {
+        let name = unique("gecko_cyber_det_retract");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let known = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+
+        let then = detail(&db, POWERSHELL, at(None, Some(known))).await;
+        assert_eq!(then.detail.claims.len(), 1);
+        assert!(then.detail.ended_claims.is_empty());
+        assert_eq!(then.detail.status, RuleStatus::Covered);
+
+        let now = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert!(now.detail.claims.is_empty());
+        assert_eq!(now.detail.ended_claims.len(), 1);
+        let ended = &now.detail.ended_claims[0];
+        assert_eq!(ended.reason, EndReason::Retracted);
+        assert!(ended.ended_recorded_at.is_some_and(|t| t > known));
+        assert_eq!(now.detail.status, RuleStatus::Unmapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_known_at_after_a_retraction_shows_it_ended() {
+        let name = unique("gecko_cyber_det_ret_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let before = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        pause().await;
+        let after = Utc::now();
+        pause().await;
+        claim(&db, POWERSHELL).await;
+
+        let d = detail(&db, POWERSHELL, at(None, Some(after))).await;
+        assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        let ended = &d.detail.ended_claims[0];
+        assert_eq!(ended.belief_id, belief);
+        assert_eq!(ended.reason, EndReason::Retracted);
+        assert!(
+            ended
+                .ended_recorded_at
+                .is_some_and(|t| t > before && t < after)
+        );
+        assert_eq!(d.detail.status, RuleStatus::Unmapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_as_of_with_known_at_reads_both_axes() {
+        let name = unique("gecko_cyber_det_both");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let mid = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        pause().await;
+        let after = Utc::now();
+
+        let then = detail(&db, POWERSHELL, at(Some(mid), Some(mid))).await;
+        assert_eq!(then.detail.claims.len(), 1);
+        assert!(then.detail.ended_claims.is_empty());
+        assert_eq!((then.as_of, then.known_at), (Some(mid), Some(mid)));
+        let listed = list(&db, at(Some(mid), Some(mid))).await;
+        let row = listed
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("listed");
+        assert_eq!(row.summary.status, RuleStatus::Covered);
+
+        let corrected = detail(&db, POWERSHELL, at(Some(mid), Some(after))).await;
+        assert!(corrected.detail.claims.is_empty());
+        assert_eq!(corrected.detail.ended_claims.len(), 1);
+        assert_eq!(
+            corrected.detail.ended_claims[0].reason,
+            EndReason::Retracted
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_superseded_claim_is_ended_as_superseded() {
+        let name = unique("gecko_cyber_det_sup");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let before = Utc::now();
+        pause().await;
+        db.mem_session()
+            .supersede(SupersedeOpts {
+                old: belief.clone(),
+                text: "the rule no longer detects PowerShell".into(),
+                reason: Some("rewritten".into()),
+                confidence: None,
+                valid_from: None,
+                valid_to: None,
+                mode: SupersedeMode::Correction,
+                entrenchment: None,
+                source: source(),
+            })
+            .await
+            .expect("supersede");
+        pause().await;
+        let after = Utc::now();
+
+        for opts in [DetectionOpts::default(), at(None, Some(after))] {
+            let d = detail(&db, POWERSHELL, opts).await;
+            assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+            assert_eq!(d.detail.ended_claims.len(), 1);
+            let ended = &d.detail.ended_claims[0];
+            assert_eq!(ended.belief_id, belief);
+            assert_eq!(ended.reason, EndReason::Superseded);
+            assert!(
+                ended
+                    .ended_recorded_at
+                    .is_some_and(|t| t > before && t < after)
+            );
+        }
+        let d = detail(&db, POWERSHELL, at(None, Some(before))).await;
+        assert_eq!(d.detail.claims.len(), 1);
+        assert!(d.detail.ended_claims.is_empty());
+    }
+
+    /// Closes the open world-time interval of `belief` at `at`, as a claim with a
+    /// stated end leaves it, with no ending edge.
+    async fn close_valid_to(name: &str, belief: &str, at: DateTime<Utc>) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        let at = at.naive_utc().format("%Y-%m-%dT%H:%M:%S%.9f");
+        tx.query(format!(
+            "match $b isa belief, has concept-id \"{belief}\"; \
+                   $v isa belief-validity, links (subject: $b); \
+                   not {{ $v has valid-to $vt; }}; not {{ $v has recorded-to $rt; }}; \
+             insert $v has valid-to {at};"
+        ))
+        .await
+        .expect("close the row");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_past_its_valid_to_is_ended_as_expired() {
+        let name = unique("gecko_cyber_det_exp");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let mid = Utc::now();
+        pause().await;
+        let end = Utc::now();
+        close_valid_to(&name, &belief, end).await;
+        pause().await;
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        let ended = &d.detail.ended_claims[0];
+        assert_eq!(ended.belief_id, belief);
+        assert_eq!(ended.reason, EndReason::Expired);
+        assert_eq!(ended.ended_recorded_at, None);
+        assert!(ended.valid_to.is_some());
+        assert_eq!(d.detail.status, RuleStatus::Unmapped);
+
+        let then = detail(&db, POWERSHELL, at(Some(mid), None)).await;
+        assert_eq!(then.detail.claims.len(), 1);
+        assert!(then.detail.ended_claims.is_empty());
+
+        let known = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        let d = detail(&db, POWERSHELL, at(None, Some(known))).await;
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        assert_eq!(
+            d.detail.ended_claims[0].reason,
+            EndReason::Expired,
+            "a retraction after known_at is not seen"
+        );
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.ended_claims[0].reason, EndReason::Retracted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_claims_on_one_technique_share_one_checklist() {
+        let name = unique("gecko_cyber_det_two");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let first = claim(&db, POWERSHELL).await;
+        let second = claim(&db, POWERSHELL).await;
+        assert_ne!(first, second);
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.claims.len(), 2);
+        assert_eq!(d.detail.telemetry.len(), 1);
+        let checklist = serde_json::to_value(&d.detail.telemetry).expect("json");
+        let text = checklist.to_string();
+        assert!(
+            text.contains("\"sensors\"") && text.contains("\"title\":\""),
+            "a sensor with its title: {checklist}"
+        );
+        let out = list(&db, DetectionOpts::default()).await;
+        let row = out
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("listed");
+        assert_eq!(row.summary.claim_count, 2);
+        assert_eq!(row.summary.techniques.len(), 1);
+    }
+
+    /// Copies the sample bundle into a fresh directory.
+    fn sample_copy() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let from = repo("extensions/cyber-gecko/sample-bundle");
+        for dir in ["", "detections", "playbooks"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).expect("mkdir");
+            for entry in std::fs::read_dir(from.join(dir)).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_file() {
+                    std::fs::copy(&path, tmp.path().join(dir).join(path.file_name().unwrap()))
+                        .expect("copy");
+                }
+            }
+        }
+        tmp
+    }
+
+    /// `db` with the cyber schema, the walkthrough ATT&CK, the sample sensors and
+    /// `bundle` synced.
+    async fn seed_with(db: &Database, bundle: &Path) -> tempfile::TempDir {
+        db.schema_init(None).await.expect("schema with cyber");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stix = tmp.path().join("attack.json");
+        std::fs::write(&stix, walkthrough::bundle()).expect("write the fixture");
+        db.sync_stix(&stix, None).await.expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(bundle).await.expect("sync the bundle");
+        tmp
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_rule_with_a_retracted_claim_stays_listed() {
+        let name = unique("gecko_cyber_det_retired");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let bundle = sample_copy();
+        let _tmp = seed_with(&db, bundle.path()).await;
+        let belief = claim(&db, POWERSHELL).await;
+        retract(&db, &belief).await;
+        std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
+            .expect("delete the rule");
+        db.sync_okf(bundle.path()).await.expect("re-sync");
+
+        let out = list(&db, DetectionOpts::default()).await;
+        let row = out
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("the retired rule stays listed");
+        assert!(row.row.retired_at.is_some());
+        assert_eq!(row.row.title, None);
+        assert_eq!(row.summary.status, RuleStatus::Unmapped);
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert!(d.rule.row.retired_at.is_some());
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        assert_eq!(d.detail.ended_claims[0].reason, EndReason::Retracted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tagged_playbook_without_engine_is_not_listed() {
+        let name = unique("gecko_cyber_det_tagged");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let bundle = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            bundle.path().join("bundle.json"),
+            r#"{ "name": "tagged-noise", "description": "Tagged documents." }"#,
+        )
+        .expect("bundle.json");
+        std::fs::create_dir_all(bundle.path().join("notes")).expect("mkdir");
+        std::fs::write(
+            bundle.path().join("notes/plan.md"),
+            "---\ntype: playbook\ntitle: A plan\ndescription: Steps only.\n\
+             tags: [detection]\n---\n\n# A plan\n\nNo code here.\n",
+        )
+        .expect("playbook");
+        std::fs::write(
+            bundle.path().join("notes/rule.md"),
+            "---\ntype: concept\ntitle: A rule\ndescription: A rule.\n\
+             tags: [detection]\n---\n\n# A rule\n\n```kql\nProcess | take 1\n```\n",
+        )
+        .expect("rule");
+        let _tmp = seed_with(&db, bundle.path()).await;
+
+        let out = list(&db, DetectionOpts::default()).await;
+        assert_eq!(ids(&out), ["notes/rule"]);
+    }
+
+    /// Makes every `belief-validity` row of `belief` zero-width, as a raw write of a
+    /// legacy belief with no ending edge leaves it.
+    async fn zero_width(name: &str, belief: &str) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        tx.query(format!(
+            "match $b isa belief, has concept-id \"{belief}\"; \
+                   $v isa belief-validity, links (subject: $b), has recorded-from $rf; \
+                   not {{ $v has recorded-to $rt; }}; \
+             insert $v has recorded-to == $rf;"
+        ))
+        .await
+        .expect("zero-width the row");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_width_l5_claim_is_in_no_list() {
+        let name = unique("gecko_cyber_det_l5");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, PLAYBOOK).await;
+        zero_width(&name, &belief).await;
+
+        let out = list(&db, DetectionOpts::default()).await;
+        assert!(!ids(&out).contains(&PLAYBOOK), "{:?}", ids(&out));
+        let d = detail(&db, PLAYBOOK, DetectionOpts::default()).await;
+        assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detections_hides_another_actors_private_claim_unless_view_as() {
+        let name = unique("gecko_cyber_det_private");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        claim(&db, PLAYBOOK).await;
+
+        let other =
+            db.with_actor(gecko_runtime::ActorName::try_from("dets-b".to_string()).unwrap());
+        let theirs = list(&other, DetectionOpts::default()).await;
+        assert_eq!(theirs.actor, "dets-b");
+        assert!(!ids(&theirs).contains(&PLAYBOOK));
+        let mine = list(&db, DetectionOpts::default()).await;
+        assert!(ids(&mine).contains(&PLAYBOOK));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detections_without_a_sensor_file_is_ok_with_a_note() {
+        let name = unique("gecko_cyber_det_nosensors");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+        claim(&db, POWERSHELL).await;
+
+        let out = list(&db, DetectionOpts::default()).await;
+        assert!(out.declared_platforms.is_empty());
+        assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+        assert_eq!(out.rules[0].summary.status, RuleStatus::Unassessed);
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.notes, out.notes);
+        assert_eq!(d.detail.status, RuleStatus::Unassessed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn precision_at_as_of_counts_the_window_ending_there() {
+        let name = unique("gecko_cyber_det_asof");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        verdict(&db, POWERSHELL, DetectionVerdict::TruePositive).await;
+        pause().await;
+        let mid = Utc::now();
+        pause().await;
+        verdict(&db, POWERSHELL, DetectionVerdict::FalsePositive).await;
+
+        let then = detail(
+            &db,
+            POWERSHELL,
+            DetectionOpts {
+                window: Some(PrecisionWindow::new(3600).unwrap()),
+                as_of: Some(mid),
+                known_at: None,
+            },
+        )
+        .await;
+        assert_eq!(then.detail.precision.precision, Some(1.0));
+        assert_eq!(then.detail.window_seconds, 3600);
+        let now = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(now.detail.precision.precision, Some(0.5));
+    }
+}

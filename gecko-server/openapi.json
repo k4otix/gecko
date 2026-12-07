@@ -1,6 +1,95 @@
 {
   "components": {
     "schemas": {
+      "ActiveClaim": {
+        "description": "A claim holding at the point.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "default": null,
+            "description": "How it was derived; `None` for a claim with no evidence.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owners": {
+            "description": "Its owners' agent ids, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique": {
+            "$ref": "#/components/schemas/TechniqueRef"
+          },
+          "valid_from": {
+            "description": "The start of its interval holding at the point.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "technique",
+          "entrenchment",
+          "confidence",
+          "visibility",
+          "owners",
+          "method",
+          "run_id",
+          "valid_from"
+        ],
+        "type": "object"
+      },
       "AddedBelief": {
         "description": "A belief held at `to` but not at `from`.",
         "properties": {
@@ -108,6 +197,37 @@
             "type": "string"
           }
         ]
+      },
+      "AnalyticReport": {
+        "description": "A live analytic on a platform and its requirements.",
+        "properties": {
+          "analytic": {
+            "description": "The analytic's ATT&CK id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "requirements": {
+            "items": {
+              "$ref": "#/components/schemas/RequirementReport"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlatformCheckStatus"
+          }
+        },
+        "required": [
+          "analytic",
+          "concept_id",
+          "status",
+          "requirements"
+        ],
+        "type": "object"
       },
       "AnomalyBody": {
         "additionalProperties": false,
@@ -1485,6 +1605,209 @@
         ],
         "type": "object"
       },
+      "ConceptDoc": {
+        "description": "A concept's document: everything a [`ConceptDetail`] carries but the database,\nthe actor and the linked beliefs, every list sorted.",
+        "properties": {
+          "body": {
+            "description": "Its whole markdown body.",
+            "type": "string"
+          },
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "children": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "citations": {
+            "description": "The citations it makes: concept targets first, then external, each by target,\nthen by `source_id`, then by `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/Citation"
+            },
+            "type": "array"
+          },
+          "cited_by": {
+            "description": "The concepts citing it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code_blocks": {
+            "description": "Its code blocks, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "concept_type": {
+            "description": "Its OKF `type`, as written.",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "Its exact schema type (`concept`, or a subtype such as `attack-pattern`).",
+            "type": "string"
+          },
+          "file_hash": {
+            "type": "string"
+          },
+          "generated_by": {
+            "description": "The actor that produced its current content.",
+            "type": "string"
+          },
+          "has_program": {
+            "description": "Whether it has a `code-block` that is not all whitespace.",
+            "type": "boolean"
+          },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
+          "links_in": {
+            "description": "The links to it from other concepts, by `concept_id` then `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/ConceptLink"
+            },
+            "type": "array"
+          },
+          "links_out": {
+            "description": "Its links to other concepts, by `concept_id` then `link_text`.",
+            "items": {
+              "$ref": "#/components/schemas/ConceptLink"
+            },
+            "type": "array"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "description": "Its `metadata-json`, when that parses as a JSON object.",
+            "type": "object"
+          },
+          "metadata_raw": {
+            "description": "Its `metadata-json` as stored, when that does not parse as a JSON object.",
+            "type": "string"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "parents": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "program": {
+            "description": "The program `gecko run` executes, when it has one.",
+            "type": "string"
+          },
+          "resource_uri": {
+            "type": "string"
+          },
+          "retired_at": {
+            "description": "When a sync retired it.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "scopes": {
+            "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded_by": {
+            "description": "The concepts that replace it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "supersedes": {
+            "description": "The concepts it replaces.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tags": {
+            "description": "Its tags, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_error": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trust_tier": {
+            "description": "Its trust tier as stored; absent means unverified.",
+            "type": "string"
+          },
+          "verifications": {
+            "description": "Its verification events, by `verified_at` then `verified_by`.",
+            "items": {
+              "$ref": "#/components/schemas/Verification"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "concept_id",
+          "entity_type",
+          "bundles",
+          "tags",
+          "is_stale",
+          "has_program",
+          "code_blocks",
+          "scopes",
+          "verifications",
+          "superseded_by",
+          "supersedes",
+          "citations",
+          "cited_by",
+          "links_out",
+          "links_in",
+          "parents",
+          "children"
+        ],
+        "type": "object"
+      },
       "ConceptLink": {
         "description": "One end of a `concept-link`: the concept at the other end, and the link's text.",
         "properties": {
@@ -1881,6 +2204,268 @@
         ],
         "type": "object"
       },
+      "DetectionBasis": {
+        "description": "What each part of a workbench read was read at: claims and verdicts move in\ntime, while documents, ATT&CK and the sensors are always as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "claims": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "documents": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "sensors": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "verdicts": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          }
+        },
+        "required": [
+          "claims",
+          "verdicts",
+          "documents",
+          "attack",
+          "sensors"
+        ],
+        "type": "object"
+      },
+      "DetectionOutcome": {
+        "description": "One detection rule in full: its document and its state at the point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/DetectionBasis"
+          },
+          "claims": {
+            "description": "Its claims holding at the point, strongest first.",
+            "items": {
+              "$ref": "#/components/schemas/ActiveClaim"
+            },
+            "type": "array"
+          },
+          "database": {
+            "type": "string"
+          },
+          "declared_platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dispositions": {
+            "description": "Its verdicts holding in the window, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/Disposition"
+            },
+            "type": "array"
+          },
+          "dispositions_total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dispositions_truncated": {
+            "type": "boolean"
+          },
+          "ended_claims": {
+            "description": "Its claims that existed at the point and ended, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/EndedClaim"
+            },
+            "type": "array"
+          },
+          "ended_claims_total": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ended_claims_truncated": {
+            "type": "boolean"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "precision": {
+            "$ref": "#/components/schemas/RulePrecision"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ConceptDoc",
+            "description": "Its document, as currently synced."
+          },
+          "status": {
+            "$ref": "#/components/schemas/RuleStatus"
+          },
+          "telemetry": {
+            "description": "By technique concept id, then platform.",
+            "items": {
+              "$ref": "#/components/schemas/TechniqueTelemetry"
+            },
+            "type": "array"
+          },
+          "window_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "rule",
+          "basis",
+          "window_seconds",
+          "declared_platforms",
+          "status",
+          "claims",
+          "ended_claims",
+          "ended_claims_total",
+          "ended_claims_truncated",
+          "telemetry",
+          "precision",
+          "dispositions",
+          "dispositions_total",
+          "dispositions_truncated",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "DetectionRow": {
+        "description": "One detection rule in the list: its document row and its state at the point.",
+        "properties": {
+          "bundles": {
+            "description": "The bundles containing it, sorted; none for a concept written outside a sync.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "claim_count": {
+            "description": "Its claim beliefs holding at the point.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "concept_type": {
+            "description": "Its OKF `type`, as written.",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "Its exact schema type (`concept`, or a subtype such as `attack-pattern`).",
+            "type": "string"
+          },
+          "has_program": {
+            "description": "Whether it has a `code-block` that is not all whitespace.",
+            "type": "boolean"
+          },
+          "human_verified": {
+            "description": "Whether a holding claim is `user-stated` or `axiom`.",
+            "type": "boolean"
+          },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "precision": {
+            "$ref": "#/components/schemas/RulePrecision"
+          },
+          "retired_at": {
+            "description": "When a sync retired it.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RuleStatus"
+          },
+          "strongest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleClaimCell"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tags": {
+            "description": "Its tags, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "techniques": {
+            "description": "The techniques of its claims holding at the point, by concept id.",
+            "items": {
+              "$ref": "#/components/schemas/TechniqueBrief"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trust_tier": {
+            "description": "Its trust tier as stored; absent means unverified.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "entity_type",
+          "bundles",
+          "tags",
+          "is_stale",
+          "has_program",
+          "status",
+          "techniques",
+          "claim_count",
+          "strongest",
+          "human_verified",
+          "precision"
+        ],
+        "type": "object"
+      },
       "DetectionVerdict": {
         "description": "An analyst's verdict on a detection, matching the schema's\n`detection-verdict @values(...)`.",
         "enum": [
@@ -1889,6 +2474,73 @@
           "benign-true"
         ],
         "type": "string"
+      },
+      "DetectionsOutcome": {
+        "description": "Every detection rule of one database, as the actor sees them at the point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/DetectionBasis"
+          },
+          "database": {
+            "type": "string"
+          },
+          "declared_platforms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "By concept id.",
+            "items": {
+              "$ref": "#/components/schemas/DetectionRow"
+            },
+            "type": "array"
+          },
+          "window_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "window_seconds",
+          "declared_platforms",
+          "rules",
+          "notes"
+        ],
+        "type": "object"
       },
       "DiffOutcome": {
         "description": "The beliefs added and removed between two recorded times.",
@@ -1941,6 +2593,76 @@
           "added_total",
           "removed_total",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "Disposition": {
+        "description": "A verdict on the rule holding in the window.",
+        "properties": {
+          "at": {
+            "description": "The start of its holding interval: when it was recorded.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "belief_id": {
+            "type": "string"
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owners": {
+            "description": "Its owners' agent ids, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rests_on": {
+            "description": "The ids of the visible memory items it rests on, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DetectionVerdict"
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "verdict",
+          "at",
+          "entrenchment",
+          "visibility",
+          "owners",
+          "run_id",
+          "rests_on"
         ],
         "type": "object"
       },
@@ -2178,6 +2900,115 @@
           "database",
           "index_removed",
           "warnings"
+        ],
+        "type": "object"
+      },
+      "EndReason": {
+        "description": "Why a claim that existed at the point no longer holds there.",
+        "oneOf": [
+          {
+            "enum": [
+              "retracted",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "Its world-time validity ended at or before the point.",
+            "type": "string"
+          }
+        ]
+      },
+      "EndedClaim": {
+        "description": "A claim that existed at the point and does not hold there.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ended_recorded_at": {
+            "description": "When the retraction or supersession was recorded; `None` when it expired.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owners": {
+            "description": "Its owners' agent ids, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/EndReason"
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique": {
+            "$ref": "#/components/schemas/TechniqueRef"
+          },
+          "valid_from": {
+            "description": "The world-time start of its reference interval.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "valid_to": {
+            "description": "The world-time end of its reference interval, if it has one.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "enum": [
+              "private",
+              "team",
+              "shared"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "technique",
+          "entrenchment",
+          "confidence",
+          "visibility",
+          "owners",
+          "run_id",
+          "valid_from",
+          "valid_to",
+          "reason",
+          "ended_recorded_at"
         ],
         "type": "object"
       },
@@ -3743,6 +4574,38 @@
         ],
         "type": "object"
       },
+      "PlatformCheckStatus": {
+        "description": "A (technique, platform) or analytic verdict in a telemetry checklist.",
+        "enum": [
+          "covered",
+          "blind",
+          "unassessed"
+        ],
+        "type": "string"
+      },
+      "PlatformTelemetry": {
+        "description": "A claimed technique on one declared platform.",
+        "properties": {
+          "analytics": {
+            "items": {
+              "$ref": "#/components/schemas/AnalyticReport"
+            },
+            "type": "array"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PlatformCheckStatus"
+          }
+        },
+        "required": [
+          "platform",
+          "status",
+          "analytics"
+        ],
+        "type": "object"
+      },
       "PlaybookDetail": {
         "description": "One playbook with its markdown body: the prose and the code that say what\n`gecko.args` it reads.",
         "properties": {
@@ -4386,6 +5249,105 @@
           }
         ]
       },
+      "RequirementMet": {
+        "description": "How a requirement is met on a platform, naming the sensors that meet it.",
+        "oneOf": [
+          {
+            "description": "A sensor collects the log source.",
+            "properties": {
+              "how": {
+                "const": "collected-by-log-source",
+                "type": "string"
+              },
+              "sensors": {
+                "items": {
+                  "$ref": "#/components/schemas/SensorRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "how",
+              "sensors"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A sensor covers the data component as a fallback.",
+            "properties": {
+              "how": {
+                "const": "covered-by-fallback",
+                "type": "string"
+              },
+              "sensors": {
+                "items": {
+                  "$ref": "#/components/schemas/SensorRef"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "how",
+              "sensors"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "how": {
+                "const": "missing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "how"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RequirementReport": {
+        "description": "One log source an analytic reads, and how it is met.",
+        "properties": {
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "component": {
+            "description": "The data component's title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "component_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "met_by": {
+            "$ref": "#/components/schemas/RequirementMet"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "key",
+          "channels",
+          "component",
+          "component_key",
+          "met_by"
+        ],
+        "type": "object"
+      },
       "RestsOnBody": {
         "additionalProperties": false,
         "description": "The assumptions a belief rests on.",
@@ -4606,6 +5568,100 @@
           "surfaced"
         ],
         "type": "object"
+      },
+      "RuleClaimCell": {
+        "description": "A claim holding at the point, as a rule's list row shows its strongest.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "technique": {
+            "description": "The technique's concept id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "belief_id",
+          "technique",
+          "entrenchment",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "RulePrecision": {
+        "description": "A rule's verdict counts over the window and its precision, TP / (TP + FP);\n`benign_true` is counted but excluded from the denominator.",
+        "properties": {
+          "benign_true": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "false_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "precision": {
+            "description": "`None` when the window holds no true or false positive.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "true_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "true_positives",
+          "false_positives",
+          "benign_true",
+          "precision"
+        ],
+        "type": "object"
+      },
+      "RuleStatus": {
+        "description": "A detection rule's state at a point: unmapped when no claim on it holds, else\nthe roll-up of its claimed techniques on the declared platforms.",
+        "oneOf": [
+          {
+            "enum": [
+              "covered",
+              "blind",
+              "unassessed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unmapped",
+            "description": "No claim on the rule holds at the point.",
+            "type": "string"
+          }
+        ]
       },
       "RunBelief": {
         "description": "A belief the run wrote, with its domain edges.",
@@ -5894,6 +6950,25 @@
         ],
         "type": "object"
       },
+      "SensorRef": {
+        "description": "A live sensor by concept id and title.",
+        "properties": {
+          "concept_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "title"
+        ],
+        "type": "object"
+      },
       "SensorRow": {
         "description": "One live sensor as its sensor file describes it; every list is sorted.",
         "properties": {
@@ -6634,6 +7709,91 @@
           "live",
           "undetected",
           "techniques"
+        ],
+        "type": "object"
+      },
+      "TechniqueBrief": {
+        "description": "A technique by concept id and ATT&CK id.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id"
+        ],
+        "type": "object"
+      },
+      "TechniqueRef": {
+        "description": "The technique a claim names, and its live replacement when it is not live.",
+        "properties": {
+          "attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "live": {
+            "description": "Neither revoked, deprecated nor retired.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replaced_by": {
+            "description": "The live replacement's ATT&CK id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retired_attack_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concept_id",
+          "attack_id",
+          "name",
+          "live",
+          "retired_attack_id",
+          "replaced_by"
+        ],
+        "type": "object"
+      },
+      "TechniqueTelemetry": {
+        "description": "The telemetry checklist of one live claimed technique.",
+        "properties": {
+          "platforms": {
+            "items": {
+              "$ref": "#/components/schemas/PlatformTelemetry"
+            },
+            "type": "array"
+          },
+          "technique": {
+            "description": "The technique's concept id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "technique",
+          "platforms"
         ],
         "type": "object"
       },
@@ -8095,6 +9255,317 @@
           }
         },
         "summary": "The live techniques no claim visible to the reader covers, and coverage by tactic",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/detection": {
+      "get": {
+        "operationId": "cyberDetection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and verdicts holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The rule's concept id.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The trailing window, in whole seconds, whose verdicts count; 7 days when absent.",
+            "in": "query",
+            "name": "window",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetectionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "One detection rule in full: its document, holding and ended claims, telemetry checklists, verdicts in a window and precision, as visible to the reader at a point",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/detections": {
+      "get": {
+        "operationId": "cyberDetections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims and verdicts holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The trailing window, in whole seconds, whose verdicts count; 7 days when absent.",
+            "in": "query",
+            "name": "window",
+            "required": false,
+            "schema": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetectionsOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Every detection rule with its status, holding claims and precision over a window, from the claims and verdicts visible to the reader at a point",
         "tags": [
           "cyber"
         ]

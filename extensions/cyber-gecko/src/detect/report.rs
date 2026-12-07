@@ -1,6 +1,8 @@
 //! What the detect operations return, in the JSON a playbook reads.
 
-use gecko_extension_api::{ClaimsBasis, Entrenchment};
+use std::collections::BTreeMap;
+
+use gecko_extension_api::{ClaimsBasis, DateTime, DerivationMethod, Entrenchment, Visibility};
 use serde::{Deserialize, Serialize};
 
 use super::DetectionVerdict;
@@ -562,4 +564,348 @@ pub struct RetiredClaim {
     pub logic_id: String,
     pub technique_concept_id: String,
     pub retired_attack_id: Option<String>,
+}
+
+/// A detection rule's state at a point: unmapped when no claim on it holds, else
+/// the roll-up of its claimed techniques on the declared platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleStatus {
+    /// No claim on the rule holds at the point.
+    Unmapped,
+    Covered,
+    Blind,
+    Unassessed,
+}
+
+/// Why a claim that existed at the point no longer holds there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum EndReason {
+    Retracted,
+    Superseded,
+    /// Its world-time validity ended at or before the point.
+    Expired,
+}
+
+/// What each part of a workbench read was read at: claims and verdicts move in
+/// time, while documents, ATT&CK and the sensors are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DetectionBasis {
+    pub claims: ClaimsBasis,
+    pub verdicts: ClaimsBasis,
+    pub documents: ReferenceBasis,
+    pub attack: ReferenceBasis,
+    pub sensors: ReferenceBasis,
+}
+
+/// A rule's verdict counts over the window and its precision, TP / (TP + FP);
+/// `benign_true` is counted but excluded from the denominator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RulePrecision {
+    pub true_positives: u64,
+    pub false_positives: u64,
+    pub benign_true: u64,
+    /// `None` when the window holds no true or false positive.
+    pub precision: Option<f64>,
+}
+
+/// A claim holding at the point, as a rule's list row shows its strongest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RuleClaimCell {
+    pub belief_id: String,
+    /// The technique's concept id.
+    pub technique: String,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    pub confidence: Option<f64>,
+}
+
+/// A technique by concept id and ATT&CK id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TechniqueBrief {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+}
+
+/// A detection rule's list entry beside its document row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RuleSummary {
+    pub status: RuleStatus,
+    /// The techniques of its claims holding at the point, by concept id.
+    pub techniques: Vec<TechniqueBrief>,
+    /// Its claim beliefs holding at the point.
+    pub claim_count: u32,
+    pub strongest: Option<RuleClaimCell>,
+    /// Whether a holding claim is `user-stated` or `axiom`.
+    pub human_verified: bool,
+    pub precision: RulePrecision,
+}
+
+/// Every detection rule at a point, keyed by concept id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detections {
+    pub basis: DetectionBasis,
+    pub window_seconds: u64,
+    pub declared_platforms: Vec<String>,
+    pub rules: BTreeMap<String, RuleSummary>,
+    pub notes: Vec<String>,
+}
+
+/// The technique a claim names, and its live replacement when it is not live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TechniqueRef {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// Neither revoked, deprecated nor retired.
+    pub live: bool,
+    pub retired_attack_id: Option<String>,
+    /// The live replacement's ATT&CK id.
+    pub replaced_by: Option<String>,
+}
+
+/// A claim holding at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ActiveClaim {
+    pub belief_id: String,
+    pub technique: TechniqueRef,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    pub confidence: Option<f64>,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+    )]
+    pub visibility: Visibility,
+    /// Its owners' agent ids, sorted.
+    pub owners: Vec<String>,
+    /// How it was derived; `None` for a claim with no evidence.
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabDerivationMethod>")
+    )]
+    pub method: Option<DerivationMethod>,
+    pub run_id: Option<String>,
+    /// The start of its interval holding at the point.
+    pub valid_from: DateTime,
+}
+
+/// A claim that existed at the point and does not hold there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EndedClaim {
+    pub belief_id: String,
+    pub technique: TechniqueRef,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    pub confidence: Option<f64>,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+    )]
+    pub visibility: Visibility,
+    /// Its owners' agent ids, sorted.
+    pub owners: Vec<String>,
+    pub run_id: Option<String>,
+    /// The world-time start of its reference interval.
+    pub valid_from: DateTime,
+    /// The world-time end of its reference interval, if it has one.
+    pub valid_to: Option<DateTime>,
+    pub reason: EndReason,
+    /// When the retraction or supersession was recorded; `None` when it expired.
+    pub ended_recorded_at: Option<DateTime>,
+}
+
+/// A verdict on the rule holding in the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Disposition {
+    pub belief_id: String,
+    pub verdict: DetectionVerdict,
+    /// The start of its holding interval: when it was recorded.
+    pub at: DateTime,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    #[serde(with = "gecko_extension_api::kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabVisibility")
+    )]
+    pub visibility: Visibility,
+    /// Its owners' agent ids, sorted.
+    pub owners: Vec<String>,
+    pub run_id: Option<String>,
+    /// The ids of the visible memory items it rests on, sorted.
+    pub rests_on: Vec<String>,
+}
+
+/// A (technique, platform) or analytic verdict in a telemetry checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum PlatformCheckStatus {
+    Covered,
+    Blind,
+    Unassessed,
+}
+
+/// A live sensor by concept id and title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SensorRef {
+    pub concept_id: String,
+    pub title: Option<String>,
+}
+
+/// How a requirement is met on a platform, naming the sensors that meet it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "how", rename_all = "kebab-case")]
+pub enum RequirementMet {
+    /// A sensor collects the log source.
+    CollectedByLogSource {
+        sensors: Vec<SensorRef>,
+    },
+    /// A sensor covers the data component as a fallback.
+    CoveredByFallback {
+        sensors: Vec<SensorRef>,
+    },
+    Missing,
+}
+
+/// One log source an analytic reads, and how it is met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RequirementReport {
+    pub name: String,
+    pub key: String,
+    pub channels: Vec<String>,
+    /// The data component's title.
+    pub component: Option<String>,
+    pub component_key: Option<String>,
+    pub met_by: RequirementMet,
+}
+
+/// A live analytic on a platform and its requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AnalyticReport {
+    /// The analytic's ATT&CK id.
+    pub analytic: Option<String>,
+    pub concept_id: String,
+    pub status: PlatformCheckStatus,
+    pub requirements: Vec<RequirementReport>,
+}
+
+/// A claimed technique on one declared platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PlatformTelemetry {
+    pub platform: String,
+    pub status: PlatformCheckStatus,
+    pub analytics: Vec<AnalyticReport>,
+}
+
+/// The telemetry checklist of one live claimed technique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TechniqueTelemetry {
+    /// The technique's concept id.
+    pub technique: String,
+    pub platforms: Vec<PlatformTelemetry>,
+}
+
+/// One detection rule in full at a point, without its document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DetectionDetail {
+    pub basis: DetectionBasis,
+    pub window_seconds: u64,
+    pub declared_platforms: Vec<String>,
+    pub status: RuleStatus,
+    /// Its claims holding at the point, strongest first.
+    pub claims: Vec<ActiveClaim>,
+    /// Its claims that existed at the point and ended, newest first.
+    pub ended_claims: Vec<EndedClaim>,
+    pub ended_claims_total: u64,
+    pub ended_claims_truncated: bool,
+    /// By technique concept id, then platform.
+    pub telemetry: Vec<TechniqueTelemetry>,
+    pub precision: RulePrecision,
+    /// Its verdicts holding in the window, newest first.
+    pub dispositions: Vec<Disposition>,
+    pub dispositions_total: u64,
+    pub dispositions_truncated: bool,
+    pub notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod workbench_tests {
+    use super::*;
+    use crate::detect::PrecisionWindow;
+
+    #[test]
+    fn rule_status_and_end_reason_are_kebab() {
+        assert_eq!(
+            serde_json::to_value(RuleStatus::Unmapped).unwrap(),
+            "unmapped"
+        );
+        assert_eq!(
+            serde_json::to_value(EndReason::Superseded).unwrap(),
+            "superseded"
+        );
+    }
+
+    #[test]
+    fn default_window_is_seven_days() {
+        assert_eq!(PrecisionWindow::DEFAULT.seconds(), 604_800);
+    }
+
+    #[test]
+    fn requirement_met_is_tagged_by_how() {
+        assert_eq!(
+            serde_json::to_value(RequirementMet::Missing).unwrap(),
+            serde_json::json!({ "how": "missing" })
+        );
+        assert_eq!(
+            serde_json::to_value(RequirementMet::CoveredByFallback {
+                sensors: vec![SensorRef {
+                    concept_id: "sensors/s".into(),
+                    title: None
+                }]
+            })
+            .unwrap(),
+            serde_json::json!({ "how": "covered-by-fallback",
+                                "sensors": [{ "concept_id": "sensors/s", "title": null }] })
+        );
+    }
 }

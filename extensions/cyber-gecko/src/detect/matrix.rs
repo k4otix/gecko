@@ -28,7 +28,7 @@ pub struct MatrixRequest {
 }
 
 /// The note when no monitored environment declares a platform.
-const NO_SENSOR_FILE: &str = "no sensor file is synced, so no platform is declared and every claimed technique is unassessed";
+pub(super) const NO_SENSOR_FILE: &str = "no sensor file is synced, so no platform is declared and every claimed technique is unassessed";
 /// The note when no live technique is stored.
 const NO_ATTACK: &str = "no ATT&CK techniques are synced; sync a STIX bundle to fill the matrix";
 
@@ -1315,7 +1315,11 @@ mod tests {
             overlay: None,
         };
         let graph = script(fx, vec![], declared, vec![]);
-        matrix(&graph, &ActorId::new("alice"), &present(), &req).await
+        let out = matrix(&graph, &ActorId::new("alice"), &present(), &req).await;
+        if out.is_err() {
+            graph.discard_rest();
+        }
+        out
     }
 
     fn refused(r: Result<Matrix, DetectError>) -> String {

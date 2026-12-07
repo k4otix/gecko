@@ -220,6 +220,63 @@ pub struct ConceptDetail {
     pub linked_beliefs_note: Option<String>,
 }
 
+/// A concept's document: everything a [`ConceptDetail`] carries but the database,
+/// the actor and the linked beliefs, every list sorted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConceptDoc {
+    #[serde(flatten)]
+    pub row: ConceptRow,
+    /// Its whole markdown body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Its code blocks, sorted.
+    pub code_blocks: Vec<String>,
+    /// The program `gecko run` executes, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// The host-capability scopes it grants, sorted.
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+    /// The actor that produced its current content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_by: Option<String>,
+    #[serde(flatten)]
+    pub timeout: PlaybookTimeout,
+    /// Its `metadata-json`, when that parses as a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Map<String, Json>>,
+    /// Its `metadata-json` as stored, when that does not parse as a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_raw: Option<String>,
+    /// Its verification events, by `verified_at` then `verified_by`.
+    pub verifications: Vec<Verification>,
+    /// The concepts that replace it.
+    pub superseded_by: Vec<String>,
+    /// The concepts it replaces.
+    pub supersedes: Vec<String>,
+    /// The citations it makes: concept targets first, then external, each by target,
+    /// then by `source_id`, then by `link_text`.
+    pub citations: Vec<Citation>,
+    /// The concepts citing it.
+    pub cited_by: Vec<String>,
+    /// Its links to other concepts, by `concept_id` then `link_text`.
+    pub links_out: Vec<ConceptLink>,
+    /// The links to it from other concepts, by `concept_id` then `link_text`.
+    pub links_in: Vec<ConceptLink>,
+    pub parents: Vec<String>,
+    pub children: Vec<String>,
+}
+
 /// `entry` when `defined`, else nothing.
 fn when(defined: bool, entry: &str) -> &str {
     if defined { entry } else { "" }
@@ -389,14 +446,9 @@ fn links(doc: &Json, field: &str) -> Result<Vec<ConceptLink>, RuntimeError> {
     Ok(out)
 }
 
-/// The document `doc` of [`detail_fetch`] as a [`ConceptDetail`] for `database`,
-/// read as `actor`, `is_stale` judged against `now`.
-fn concept_detail(
-    doc: &Json,
-    database: String,
-    actor: String,
-    now: DateTime<Utc>,
-) -> Result<ConceptDetail, RuntimeError> {
+/// The document `doc` of [`detail_fetch`] as a [`ConceptDoc`], `is_stale` judged
+/// against `now`.
+fn concept_doc(doc: &Json, now: DateTime<Utc>) -> Result<ConceptDoc, RuntimeError> {
     let row = concept_row(doc, now)?;
     let mut verifications = items(doc, "verifications", CONCEPT)?
         .iter()
@@ -418,9 +470,7 @@ fn concept_detail(
         .collect::<Result<Vec<_>, _>>()?;
     citations.sort();
     let (metadata, metadata_raw) = metadata(optional_str(doc, "metadata", CONCEPT)?);
-    Ok(ConceptDetail {
-        database,
-        actor,
+    Ok(ConceptDoc {
         body: optional_str(doc, "body", CONCEPT)?,
         code_blocks: sorted_list(doc, "code", CONCEPT, Json::as_str)?,
         program: first_program(doc.get("code")),
@@ -443,34 +493,88 @@ fn concept_detail(
         links_in: links(doc, "links_in")?,
         parents: ids(doc, "parents")?,
         children: ids(doc, "children")?,
-        linked_beliefs: Vec::new(),
-        linked_beliefs_truncated: false,
-        linked_beliefs_note: None,
         row,
     })
 }
 
+impl ConceptDetail {
+    /// The detail of `doc` in `database`, read as `actor`, with no linked beliefs.
+    fn from_doc(database: String, actor: String, doc: ConceptDoc) -> ConceptDetail {
+        let ConceptDoc {
+            row,
+            body,
+            code_blocks,
+            program,
+            engine,
+            scopes,
+            resource_uri,
+            timestamp,
+            synced_at,
+            file_hash,
+            generated_by,
+            timeout,
+            metadata,
+            metadata_raw,
+            verifications,
+            superseded_by,
+            supersedes,
+            citations,
+            cited_by,
+            links_out,
+            links_in,
+            parents,
+            children,
+        } = doc;
+        ConceptDetail {
+            database,
+            actor,
+            row,
+            body,
+            code_blocks,
+            program,
+            engine,
+            scopes,
+            resource_uri,
+            timestamp,
+            synced_at,
+            file_hash,
+            generated_by,
+            timeout,
+            metadata,
+            metadata_raw,
+            verifications,
+            superseded_by,
+            supersedes,
+            citations,
+            cited_by,
+            links_out,
+            links_in,
+            parents,
+            children,
+            linked_beliefs: Vec::new(),
+            linked_beliefs_truncated: false,
+            linked_beliefs_note: None,
+        }
+    }
+}
+
 impl Database {
-    /// The concept `id` in full, retired or not, read in one read transaction.
-    pub async fn concept(&self, id: &str) -> Result<ConceptDetail, RuntimeError> {
-        non_blank("id", id)?;
+    /// The document of the concept `id`, retired or not, read on `reader`, `is_stale`
+    /// judged against `now`; `None` when no concept has that id.
+    pub(crate) async fn concept_doc_on(
+        &self,
+        reader: &TransactionReader,
+        attrs: ConceptAttrs,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ConceptDoc>, RuntimeError> {
         let doing = "reading a concept";
-        let now = Utc::now();
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let tql = format!(
             "given $id: string;\n\
              match $c isa concept, has concept-id $cid; $cid == $id;\n\
              $c isa! $t; let $et = label($t);\n{}",
             detail_fetch(attrs)
         );
-        let handle = db
-            .graph_handle()
-            .await
-            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
-        let reader = TransactionReader::open(handle.clone())
-            .await
-            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
         let docs = reader
             .read(
                 &tql,
@@ -479,24 +583,40 @@ impl Database {
             )
             .await
             .map_err(|e| self.read_error(e, doing))?;
-        let doc = match docs.as_slice() {
-            [] => {
-                return Err(RuntimeError::NotFound {
-                    resource: "concept".to_string(),
-                    id: id.to_string(),
-                    message: format!("concept `{id}` not found"),
-                });
-            }
-            [doc] => doc,
-            _ => {
-                return Err(RuntimeError::Internal {
-                    message: format!("concept `{id}` matched {} documents", docs.len()),
-                    source: None,
-                });
-            }
-        };
+        match docs.as_slice() {
+            [] => Ok(None),
+            [doc] => concept_doc(doc, now).map(Some),
+            _ => Err(RuntimeError::Internal {
+                message: format!("concept `{id}` matched {} documents", docs.len()),
+                source: None,
+            }),
+        }
+    }
+
+    /// The concept `id` in full, retired or not, read in one read transaction.
+    pub async fn concept(&self, id: &str) -> Result<ConceptDetail, RuntimeError> {
+        non_blank("id", id)?;
+        let doing = "reading a concept";
+        let now = Utc::now();
+        let mut db = self.inner.router(&self.name);
+        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
+        let handle = db
+            .graph_handle()
+            .await
+            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        let reader = TransactionReader::open(handle.clone())
+            .await
+            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        let doc = self
+            .concept_doc_on(&reader, attrs, id, now)
+            .await?
+            .ok_or_else(|| RuntimeError::NotFound {
+                resource: "concept".to_string(),
+                id: id.to_string(),
+                message: format!("concept `{id}` not found"),
+            })?;
         let mut detail =
-            concept_detail(doc, self.name.clone(), self.actor.as_str().to_string(), now)?;
+            ConceptDetail::from_doc(self.name.clone(), self.actor.as_str().to_string(), doc);
         match linked_belief_mode(attrs) {
             LinkedBeliefMode::NoBeliefTier => {}
             LinkedBeliefMode::Note(note) => detail.linked_beliefs_note = Some(note.to_string()),
@@ -637,7 +757,7 @@ mod tests {
     #[test]
     fn detail_sorts_every_list() {
         let now = Utc::now();
-        let d = concept_detail(
+        let d = concept_doc(
             &json!({
                 "id": "kb/a", "entity_type": "concept", "programs": 1,
                 "code": ["b", " ", "a"],
@@ -658,8 +778,6 @@ mod tests {
                 "parents": [{ "id": "p2" }, { "id": "p1" }],
                 "timeout": [250]
             }),
-            "db".into(),
-            "system".into(),
             now,
         )
         .unwrap();
@@ -712,37 +830,31 @@ mod tests {
             json!({ "id": "kb/a", "entity_type": "concept", "programs": 0,
                     "citations": citations, "links_out": links })
         };
-        let d = concept_detail(
+        let d = concept_doc(
             &doc(
                 json!([{ "url": [{ "u": "https://a" }], "link_text": "b" },
                        { "url": [{ "u": "https://a" }], "link_text": "a" }]),
                 json!([]),
             ),
-            "db".into(),
-            "system".into(),
             Utc::now(),
         )
         .unwrap();
         let texts: Vec<Option<&str>> = d.citations.iter().map(|c| c.link_text.as_deref()).collect();
         assert_eq!(texts, [Some("a"), Some("b")]);
-        let message = |r: Result<ConceptDetail, RuntimeError>| match r {
+        let message = |r: Result<ConceptDoc, RuntimeError>| match r {
             Err(RuntimeError::Internal { message, .. }) => message,
             other => panic!("expected Internal, got {other:?}"),
         };
-        let bad_link = message(concept_detail(
+        let bad_link = message(concept_doc(
             &doc(json!([]), json!([{ "id": 1 }])),
-            "db".into(),
-            "system".into(),
             Utc::now(),
         ));
         assert!(
             bad_link.starts_with("concept link field `id`"),
             "{bad_link}"
         );
-        let bad_citation = message(concept_detail(
+        let bad_citation = message(concept_doc(
             &doc(json!([{ "url": "x" }]), json!([])),
-            "db".into(),
-            "system".into(),
             Utc::now(),
         ));
         assert!(

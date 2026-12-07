@@ -11,6 +11,9 @@ use super::DetectError;
 /// The longest `precision` window: 100 Julian years (`100 * 365.25 * 86_400` seconds).
 pub const MAX_WINDOW_SECONDS: u64 = 3_155_760_000;
 
+/// The workbench's trailing window when a caller names none: 7 days.
+pub const DEFAULT_WINDOW_SECONDS: u64 = 604_800;
+
 /// An analyst's verdict on a detection, matching the schema's
 /// `detection-verdict @values(...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,12 @@ impl DetectionVerdict {
 pub struct PrecisionWindow(NonZeroU64);
 
 impl PrecisionWindow {
+    /// The [`DEFAULT_WINDOW_SECONDS`] window.
+    pub const DEFAULT: PrecisionWindow = match NonZeroU64::new(DEFAULT_WINDOW_SECONDS) {
+        Some(w) => PrecisionWindow(w),
+        None => panic!("the default window is not zero"),
+    };
+
     /// The window of `seconds`, refused outside `1..=MAX_WINDOW_SECONDS`.
     pub fn new(seconds: u64) -> Result<PrecisionWindow, DetectError> {
         NonZeroU64::new(seconds)
@@ -72,6 +81,15 @@ impl PrecisionWindow {
     /// The window's length in seconds.
     pub fn seconds(&self) -> u64 {
         self.0.get()
+    }
+
+    /// The start of this window when it ends at `end`, refused when chrono cannot
+    /// represent it.
+    pub fn cutoff(
+        &self,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<chrono::DateTime<chrono::Utc>, DetectError> {
+        super::window_cutoff(end, self.seconds())
     }
 }
 

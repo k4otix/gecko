@@ -519,3 +519,104 @@ async fn matrix_routes_without_cyber_are_feature_disabled() {
         assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detections_accepts_view_as_and_names_the_actor() {
+    let db = seeded().await;
+    let (status, out) = cyber(Method::GET, &db.0, "detections", None).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["database"], db.0.as_str());
+    assert_eq!(out["basis"]["claims"], "current", "{out}");
+    assert_eq!(out["window_seconds"], 604_800, "{out}");
+    let rules = out["rules"].as_array().expect("rules");
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["concept_id"] == "detections/encoded_powershell"),
+        "{out}"
+    );
+    let (status, theirs) = cyber(Method::GET, &db.0, "detections?view_as=bob", None).await;
+    assert_eq!(status, 200, "{theirs}");
+    assert_eq!(theirs["actor"], "bob");
+    let (status, one) = cyber(
+        Method::GET,
+        &db.0,
+        "detection?id=detections/encoded_powershell&view_as=bob",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["actor"], "bob");
+    assert_eq!(one["rule"]["concept_id"], "detections/encoded_powershell");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detections_window_zero_is_invalid() {
+    let db = seeded().await;
+    for route in ["detections?", "detection?id=detections/encoded_powershell&"] {
+        for w in ["0", "abc", "3155760001"] {
+            let tail = format!("{route}window={w}");
+            let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+            assert_eq!(status, 400, "{tail}: {body}");
+            assert_eq!(body["error"]["field"], "window", "{tail}: {body}");
+        }
+    }
+    let (status, body) = cyber(Method::GET, &db.0, "detection?id=%20", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "id", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detections_window_before_the_earliest_time_is_invalid() {
+    let db = seeded().await;
+    let earliest =
+        chrono::DateTime::<chrono::Utc>::MIN_UTC.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for route in ["detections?", "detection?id=detections/missing&"] {
+        let tail = format!("{route}as_of={earliest}&window=60");
+        let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 400, "{tail}: {body}");
+        assert_eq!(body["error"]["field"], "window", "{tail}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detection_unknown_id_is_404() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "detection?id=detections/nope", None).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detections_is_403_without_cyber() {
+    let db = created().await;
+    for tail in ["detections", "detection?id=x"] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            Method::GET,
+            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detection_echoes_as_of_and_known_at() {
+    let db = seeded().await;
+    let (status, one) = cyber(
+        Method::GET,
+        &db.0,
+        "detection?id=detections/encoded_powershell&as_of=2020-01-01T00:00:00Z&known_at=2021-01-01T00:00:00Z&window=60",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["as_of"], "2020-01-01T00:00:00Z", "{one}");
+    assert_eq!(one["known_at"], "2021-01-01T00:00:00Z", "{one}");
+    assert_eq!(one["basis"]["claims"], "as-recorded", "{one}");
+    assert_eq!(one["window_seconds"], 60, "{one}");
+    assert_eq!(one["status"], "unmapped", "{one}");
+}
