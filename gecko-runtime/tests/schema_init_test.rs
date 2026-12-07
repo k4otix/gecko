@@ -11,7 +11,7 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError};
 
 const LIVE: &str = "127.0.0.1:1729";
-const HINT: &str = "drop it (`gecko drop <db>`) and run `gecko schema-init`";
+const HINT: &str = "and run `gecko schema-init`";
 
 /// The shipped `bundle` `@doc`, and an earlier text in its place.
 const BUNDLE_DOC: &str = "An OKF documentation bundle synced into this database";
@@ -86,6 +86,10 @@ async fn an_earlier_alpha_schema_fails_with_the_rebuild_hint() {
         .expect_err("the shipped core cannot change the bundle @doc");
     assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
     assert!(err.to_string().contains(HINT), "{err}");
+    assert!(
+        err.to_string().contains(&format!("`gecko drop {name}`")),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

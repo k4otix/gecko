@@ -51,6 +51,11 @@ pub enum DbError {
     #[error("TypeDB schema error: {0}")]
     Schema(String),
 
+    /// TypeDB refused a schema statement, or the commit of the schema transaction
+    /// that held it; see [`TypeDbRouter::apply_schema`].
+    #[error("TypeDB refused the schema: {0}")]
+    SchemaRefused(String),
+
     #[error("TypeDB query error: {0}")]
     Query(String),
 
@@ -852,9 +857,10 @@ impl TypeDbRouter {
     /// which TypeDB refuses (`[FUN5]`); new functions are `define`d; unchanged ones
     /// are skipped. Functions are written callee-first (see [`schema_apply`]).
     /// Everything runs in one schema transaction. Functions the database holds but
-    /// the fragment omits are left in place. A changed type annotation is refused by
-    /// TypeDB: during alpha a schema change is met by dropping and re-initializing the
-    /// database, never by migrating it in place.
+    /// the fragment omits are left in place. A statement or commit TypeDB refuses, such
+    /// as a changed type annotation, is [`DbError::SchemaRefused`]: during alpha a
+    /// schema change is met by dropping and re-initializing the database, never by
+    /// migrating it in place.
     pub async fn apply_schema(&mut self, schema_content: &str) -> Result<(), DbError> {
         self.ensure_database().await?;
         let db_name = self.config.database.clone();
@@ -872,9 +878,11 @@ impl TypeDbRouter {
         for query in &queries {
             tx.query(query.as_str())
                 .await
-                .map_err(driver.failed(DbError::Schema))?;
+                .map_err(driver.failed(DbError::SchemaRefused))?;
         }
-        tx.commit().await.map_err(driver.failed(DbError::Schema))?;
+        tx.commit()
+            .await
+            .map_err(driver.failed(DbError::SchemaRefused))?;
 
         info!(database = %db_name, "Schema applied");
         Ok(())

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gecko_engine::db::RouterGraphStore;
-use gecko_engine::db::router::TypeDbRouter;
+use gecko_engine::db::router::{DbError, TypeDbRouter};
 use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
@@ -132,9 +132,27 @@ pub(crate) async fn sync_bundle_applied(
     .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
 }
 
-/// The sentence a failed schema apply gains when the database already held a schema.
-pub(crate) const STALE_SCHEMA_HINT: &str = "this database may hold an earlier alpha schema, \
-     which GECKO does not migrate: drop it (`gecko drop <db>`) and run `gecko schema-init`";
+/// The sentence a refused schema apply on database `db` gains when the database
+/// already held a schema.
+pub(crate) fn stale_schema_hint(db: &str) -> String {
+    format!(
+        "database `{db}` may hold an earlier alpha schema, which GECKO does not migrate: \
+         drop it (`gecko drop {db}`) and run `gecko schema-init`"
+    )
+}
+
+/// A failed schema apply on the server at `address` while doing `context`; `hint`, when
+/// given, is appended to a refusal ([`DbError::SchemaRefused`]) and to nothing else.
+fn schema_failure(e: DbError, address: &str, context: &str, hint: Option<&str>) -> RuntimeError {
+    let refused = matches!(e, DbError::SchemaRefused(_));
+    match (RuntimeError::from_db(e, address, Some(context)), hint) {
+        (RuntimeError::Schema { message, source }, Some(hint)) if refused => RuntimeError::Schema {
+            message: format!("{message}; {hint}"),
+            source,
+        },
+        (other, _) => other,
+    }
+}
 
 /// Applies the core schema (embedded or a custom file) plus every extension
 /// schema, and runs each extension's init hook. Safe to re-run on every sync:
@@ -142,9 +160,10 @@ pub(crate) const STALE_SCHEMA_HINT: &str = "this database may hold an earlier al
 /// are `redefine`d. A custom core schema must be a superset of the embedded one, which
 /// every read assumes.
 ///
-/// When the database held a GECKO schema before the call and an apply of the embedded
-/// schemas fails, the error gains [`STALE_SCHEMA_HINT`]. The hint is best-effort:
-/// `define` is additive, so a database from an earlier alpha often applies cleanly.
+/// When the database held a GECKO schema before the call and TypeDB refuses a
+/// statement or the commit of an embedded schema ([`DbError::SchemaRefused`]), the
+/// error gains [`stale_schema_hint`]. The hint is best-effort: `define` is additive, so
+/// a database from an earlier alpha often applies cleanly.
 pub(crate) async fn apply_all_schemas(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
@@ -164,37 +183,30 @@ pub(crate) async fn apply_all_schemas(
     check_extension_schemas(&core_schema, extensions)?;
 
     let address = db.address().to_string();
-    let failed = |context: &str| {
-        let address = address.clone();
-        let context = context.to_string();
-        move |e| RuntimeError::from_db(e, &address, Some(&context))
-    };
     // Whether the database already held GECKO's core types, read only when the hint
     // could apply.
     let held_schema = if custom_schema.is_none() {
-        db.ensure_database()
+        let read = async {
+            db.ensure_database().await?;
+            db.database_schema().await
+        };
+        let current = read
             .await
-            .map_err(failed("Failed to apply core schema"))?;
-        let current = db
-            .database_schema()
-            .await
-            .map_err(failed("Failed to apply core schema"))?;
+            .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
         gecko_engine::db::required::defines_entity(&current, "concept")
     } else {
         false
     };
-    let hinted = |e: RuntimeError| match e {
-        RuntimeError::Schema { message, source } if held_schema => RuntimeError::Schema {
-            message: format!("{message}; {STALE_SCHEMA_HINT}"),
-            source,
-        },
-        other => other,
+    let hint = held_schema.then(|| stale_schema_hint(db.database()));
+    let failed = |context: String| {
+        let address = address.clone();
+        let hint = hint.clone();
+        move |e: DbError| schema_failure(e, &address, &context, hint.as_deref())
     };
 
     db.apply_schema(&core_schema)
         .await
-        .map_err(failed("Failed to apply core schema"))
-        .map_err(hinted)?;
+        .map_err(failed("Failed to apply core schema".to_string()))?;
     info!("Core schema applied");
 
     for ext in extensions {
@@ -202,8 +214,7 @@ pub(crate) async fn apply_all_schemas(
         if !schema.trim().is_empty() {
             db.apply_schema(schema)
                 .await
-                .map_err(failed(&format!("Failed to apply {} schema", ext.name())))
-                .map_err(hinted)?;
+                .map_err(failed(format!("Failed to apply {} schema", ext.name())))?;
             info!(extension = ext.name(), "Extension schema applied");
         }
 
@@ -623,6 +634,34 @@ mod tests {
             drop(run);
             assert!(!drift.is_raised());
         }
+    }
+
+    #[test]
+    fn only_a_refused_schema_gets_the_rebuild_hint() {
+        let hint = stale_schema_hint("kb");
+        assert!(hint.contains("`gecko drop kb`"), "{hint}");
+        let refused = schema_failure(
+            DbError::SchemaRefused("[DEX15] changed annotation".into()),
+            "x",
+            "Failed to apply core schema",
+            Some(&hint),
+        );
+        assert!(matches!(refused, RuntimeError::Schema { .. }), "{refused}");
+        assert!(refused.to_string().ends_with(&hint), "{refused}");
+        for other in [
+            DbError::Schema("cannot open a schema transaction".into()),
+            DbError::Unreachable("gone".into()),
+        ] {
+            let err = schema_failure(other, "x", "Failed to apply core schema", Some(&hint));
+            assert!(!err.to_string().contains("gecko drop"), "{err}");
+        }
+        let unhinted = schema_failure(
+            DbError::SchemaRefused("refused".into()),
+            "x",
+            "Failed to apply core schema",
+            None,
+        );
+        assert!(!unhinted.to_string().contains("gecko drop"), "{unhinted}");
     }
 
     /// Regression test: a refused extension schema never reaches the database.

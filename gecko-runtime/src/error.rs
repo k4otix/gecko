@@ -400,7 +400,7 @@ impl RuntimeError {
                 message: message(&err),
                 source: Some(Box::new(err)),
             },
-            DbError::Schema(_) => RuntimeError::Schema {
+            DbError::Schema(_) | DbError::SchemaRefused(_) => RuntimeError::Schema {
                 message: message(&err),
                 source: Some(Box::new(err)),
             },
