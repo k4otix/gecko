@@ -466,6 +466,218 @@ impl CatalogRequest {
     }
 }
 
+/// The longest neighborhood seed id, in bytes.
+pub const MAX_SEED_ID_LEN: usize = 1024;
+
+/// The neighborhood node cap when a caller names none, the seed included.
+pub const DEFAULT_MAX_NODES: usize = 150;
+
+/// The largest neighborhood node cap.
+pub const MAX_MAX_NODES: usize = 500;
+
+/// The smallest neighborhood node cap: the seed and one neighbor.
+pub const MIN_MAX_NODES: usize = 2;
+
+/// The neighborhood edge cap when a caller names none.
+pub const DEFAULT_MAX_EDGES: usize = 600;
+
+/// The largest neighborhood edge cap.
+pub const MAX_MAX_EDGES: usize = 2000;
+
+/// A kind of edge the neighborhood walks, declared in priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum EdgeKind {
+    /// A detection claim: rule → technique.
+    TechniqueDetection,
+    /// Sub-technique → parent.
+    SubtechniqueOf,
+    /// Revoked object → replacement.
+    RevokedBy,
+    /// Attributee → actor.
+    AttributedTo,
+    /// User → used.
+    Uses,
+    /// Mitigation → mitigated.
+    Mitigates,
+    /// Indicator → indicated.
+    Indicates,
+    /// Technique → tactic.
+    TechniqueTactic,
+}
+
+impl EdgeKind {
+    /// Every kind, in priority order.
+    pub const ALL: [EdgeKind; 8] = [
+        EdgeKind::TechniqueDetection,
+        EdgeKind::SubtechniqueOf,
+        EdgeKind::RevokedBy,
+        EdgeKind::AttributedTo,
+        EdgeKind::Uses,
+        EdgeKind::Mitigates,
+        EdgeKind::Indicates,
+        EdgeKind::TechniqueTactic,
+    ];
+
+    /// The kinds walked when a caller names none: all but `technique-tactic`.
+    pub const DEFAULTS: [EdgeKind; 7] = [
+        EdgeKind::TechniqueDetection,
+        EdgeKind::SubtechniqueOf,
+        EdgeKind::RevokedBy,
+        EdgeKind::AttributedTo,
+        EdgeKind::Uses,
+        EdgeKind::Mitigates,
+        EdgeKind::Indicates,
+    ];
+
+    /// The kind's name in requests and replies.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EdgeKind::TechniqueDetection => "technique-detection",
+            EdgeKind::SubtechniqueOf => "subtechnique-of",
+            EdgeKind::RevokedBy => "revoked-by",
+            EdgeKind::AttributedTo => "attributed-to",
+            EdgeKind::Uses => "uses",
+            EdgeKind::Mitigates => "mitigates",
+            EdgeKind::Indicates => "indicates",
+            EdgeKind::TechniqueTactic => "technique-tactic",
+        }
+    }
+
+    /// The schema label of the relation the kind reads.
+    pub fn relation(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// The kind named `raw`.
+    fn parse(raw: &str) -> Option<EdgeKind> {
+        Self::ALL.into_iter().find(|k| k.as_str() == raw)
+    }
+}
+
+/// How far a neighborhood walks from its seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "u8", try_from = "u8")]
+pub enum Hops {
+    One,
+    Two,
+}
+
+impl Hops {
+    /// The hop count as a number.
+    pub fn get(self) -> u8 {
+        match self {
+            Hops::One => 1,
+            Hops::Two => 2,
+        }
+    }
+}
+
+impl From<Hops> for u8 {
+    fn from(hops: Hops) -> u8 {
+        hops.get()
+    }
+}
+
+impl TryFrom<u8> for Hops {
+    type Error = DetectError;
+
+    fn try_from(n: u8) -> Result<Hops, DetectError> {
+        match n {
+            1 => Ok(Hops::One),
+            2 => Ok(Hops::Two),
+            _ => Err(DetectError::invalid(
+                "hops",
+                format!("'hops' must be 1 or 2, got {n}"),
+            )),
+        }
+    }
+}
+
+/// A neighborhood read: the seed, how far to walk, over which edges, and the caps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborhoodRequest {
+    pub seed: String,
+    pub hops: Hops,
+    pub edges: BTreeSet<EdgeKind>,
+    /// Admit revoked, deprecated and retired neighbors over any edge.
+    pub include_retired: bool,
+    /// The node cap, the seed included.
+    pub max_nodes: usize,
+    pub max_edges: usize,
+}
+
+impl NeighborhoodRequest {
+    /// A request, refused on a blank `seed` or one over [`MAX_SEED_ID_LEN`] bytes,
+    /// `hops` other than 1 or 2, a blank, unknown or repeated `edges` token, a
+    /// `max_nodes` outside `2..=500` or a `max_edges` outside `1..=2000`. Each
+    /// absent value takes its default.
+    pub fn new(
+        seed: &str,
+        hops: Option<u8>,
+        edges: Option<&str>,
+        include_retired: Option<bool>,
+        max_nodes: Option<usize>,
+        max_edges: Option<usize>,
+    ) -> Result<NeighborhoodRequest, DetectError> {
+        non_blank("id", seed)?;
+        if seed.len() > MAX_SEED_ID_LEN {
+            return Err(DetectError::invalid(
+                "id",
+                format!("'id' must be at most {MAX_SEED_ID_LEN} bytes"),
+            ));
+        }
+        let hops = hops.map_or(Ok(Hops::One), Hops::try_from)?;
+        let edges = match edges {
+            None => EdgeKind::DEFAULTS.into_iter().collect(),
+            Some(list) => {
+                let mut kinds = BTreeSet::new();
+                for token in list.split(',').map(str::trim) {
+                    let kind = EdgeKind::parse(token).ok_or_else(|| {
+                        DetectError::invalid(
+                            "edges",
+                            format!(
+                                "'edges' must be a comma-separated list of {}, got `{token}`",
+                                EdgeKind::ALL.map(EdgeKind::as_str).join(", ")
+                            ),
+                        )
+                    })?;
+                    if !kinds.insert(kind) {
+                        return Err(DetectError::invalid(
+                            "edges",
+                            format!("'edges' names `{token}` more than once"),
+                        ));
+                    }
+                }
+                kinds
+            }
+        };
+        let max_nodes = max_nodes.unwrap_or(DEFAULT_MAX_NODES);
+        if !(MIN_MAX_NODES..=MAX_MAX_NODES).contains(&max_nodes) {
+            return Err(DetectError::invalid(
+                "max_nodes",
+                format!("'max_nodes' must be from {MIN_MAX_NODES} to {MAX_MAX_NODES}"),
+            ));
+        }
+        let max_edges = max_edges.unwrap_or(DEFAULT_MAX_EDGES);
+        if !(1..=MAX_MAX_EDGES).contains(&max_edges) {
+            return Err(DetectError::invalid(
+                "max_edges",
+                format!("'max_edges' must be from 1 to {MAX_MAX_EDGES}"),
+            ));
+        }
+        Ok(NeighborhoodRequest {
+            seed: seed.to_string(),
+            hops,
+            edges,
+            include_retired: include_retired.unwrap_or(false),
+            max_nodes,
+            max_edges,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -652,12 +652,12 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
 /// A resolved relation shape: the TypeDB relation label, its source and target
 /// role labels, and the cyber subtypes that play each role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RelShape {
-    relation: &'static str,
-    source_role: &'static str,
-    target_role: &'static str,
-    source_players: &'static [&'static str],
-    target_players: &'static [&'static str],
+pub(crate) struct RelShape {
+    pub(crate) relation: &'static str,
+    pub(crate) source_role: &'static str,
+    pub(crate) target_role: &'static str,
+    pub(crate) source_players: &'static [&'static str],
+    pub(crate) target_players: &'static [&'static str],
 }
 
 impl RelShape {
@@ -816,6 +816,17 @@ fn typed_shapes() -> impl Iterator<Item = &'static RelShape> {
         &REVOKED_BY,
         &TECHNIQUE_TACTIC,
     ])
+}
+
+/// The shape of the STIX relation whose schema label is `relation`: a
+/// [`REL_SHAPES`] entry, `subtechnique-of`, `revoked-by` or `technique-tactic`.
+pub(crate) fn relation_shape(relation: &str) -> Option<RelShape> {
+    REL_SHAPES
+        .iter()
+        .map(|(_, s)| s)
+        .chain([&SUBTECHNIQUE_OF, &REVOKED_BY, &TECHNIQUE_TACTIC])
+        .find(|s| s.relation == relation)
+        .copied()
 }
 
 /// Resolves a STIX/ATT&CK relationship type to its relation shape.

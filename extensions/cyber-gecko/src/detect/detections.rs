@@ -21,7 +21,7 @@ use super::{
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
     RuleClaimCell, RulePrecision, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, field, live, live_replacements, opt_str,
+    TechniqueTelemetry, field, is_human_verified, live, live_replacements, opt_str,
 };
 
 /// The most verdicts a rule's detail lists.
@@ -593,12 +593,7 @@ fn summary(
             .collect(),
         claim_count: u32::try_from(claims.len()).unwrap_or(u32::MAX),
         strongest: cells.first().map(|c| (*c).clone()),
-        human_verified: cells.iter().any(|c| {
-            matches!(
-                c.entrenchment,
-                Some(Entrenchment::UserStated | Entrenchment::Axiom)
-            )
-        }),
+        human_verified: cells.iter().any(|c| is_human_verified(c.entrenchment)),
         precision: verdicts.map(rule_precision).unwrap_or_default(),
     }
 }

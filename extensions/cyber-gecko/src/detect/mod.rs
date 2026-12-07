@@ -59,6 +59,7 @@ mod detections;
 mod error;
 mod matrix;
 mod navigator;
+mod neighborhood;
 mod overlay;
 mod recommend;
 mod report;
@@ -76,11 +77,14 @@ pub use navigator::{
     LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
     NavigatorMetadata, NavigatorTechnique, NavigatorVersions, layer,
 };
+pub use neighborhood::neighborhood;
 pub use report::*;
 pub use request::{
-    CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_STIX_PAGE,
-    DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, MAX_STIX_PAGE, MAX_STIX_TEXT,
-    MAX_WINDOW_SECONDS, PrecisionRequest, PrecisionWindow, StixKind,
+    CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_MAX_EDGES, DEFAULT_MAX_NODES,
+    DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, EdgeKind,
+    Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT,
+    MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow,
+    StixKind,
 };
 pub use sensors_read::sensors;
 use telemetry::{
@@ -92,8 +96,8 @@ use std::sync::Arc;
 
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, ExtensionCallback,
-    GraphReader, GraphValue, MemId, RunContext, Visibility,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, Entrenchment,
+    ExtensionCallback, GraphReader, GraphValue, MemId, RunContext, Visibility,
 };
 use serde_json::Value;
 
@@ -529,6 +533,12 @@ fn group_by_tactic(
         .map(|(tech, ids)| (tech, ids.into_iter().collect()))
         .collect();
     Ok((tactics, by_tactic))
+}
+
+/// Whether a claim of entrenchment `e` was verified by a human: `user-stated` or
+/// `axiom`.
+pub(crate) fn is_human_verified(e: Option<Entrenchment>) -> bool {
+    matches!(e, Some(Entrenchment::UserStated | Entrenchment::Axiom))
 }
 
 /// The pattern that skips `$var` when it has `retired-at`, `revoked true` or
