@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::list::{BeliefRow, Contested, rows};
-use super::{IdParams, ReadScope, Result, per_id, sub_strings};
+use super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
 use crate::tql::visible_to_actor;
-use crate::writer::{dt_field, required_str};
+use crate::writer::required_str;
 
 /// Whether an anomaly's conflict still stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +54,8 @@ pub struct AnomalyRow {
     pub id: String,
     pub condition: Option<String>,
     /// The earliest `created-at` among the counted contradictions with a visible
-    /// claim; `None` when none is dated.
-    pub created_at: Option<DateTime>,
+    /// claim.
+    pub created_at: DateTime,
     pub status: AnomalyStatus,
     /// The visible claims, sorted by id.
     pub claims: Vec<BeliefRow>,
@@ -97,8 +97,11 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|c| dt_field(c, "at"))
-            .min();
+            .map(|c| need_dt(c, "at", "a contradiction"))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .min()
+            .ok_or_else(|| EpistemicError::Storage(format!("anomaly `{id}` has no claim")))?;
         let mut claim_ids = sub_strings(d, "claims", "id");
         claim_ids.sort();
         claim_ids.dedup();
@@ -145,7 +148,7 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
 }
 
 /// A contradiction `$c{tag}` on hub `$x` with claim `$cl{tag}` visible to the actor;
-/// when `dated`, one recorded at or before `$kt` (an undated one is then excluded).
+/// when `dated`, one recorded at or before `$kt`.
 fn claim_clause(tag: &str, dated: bool) -> String {
     let date = if dated {
         format!("$c{tag} has created-at $cat{tag}; $cat{tag} <= $kt;\n")

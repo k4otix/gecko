@@ -406,7 +406,7 @@ async fn states_and_current_windows(fx: &Fixture) -> BTreeMap<String, StateAndWi
 /// Checks every belief against the belief-state table: an asserted belief has a
 /// currently believed row; a corrected or retracted one has none; one superseded by
 /// a world change at `eff` (in `world_changes`) has current rows ending at or before
-/// it. "contested" is never written.
+/// it.
 async fn check_belief_states(fx: &Fixture, world_changes: &BTreeMap<String, DateTime>) {
     for (id, (state, windows)) in states_and_current_windows(fx).await {
         match state.as_str() {

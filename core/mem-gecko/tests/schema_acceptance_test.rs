@@ -505,7 +505,7 @@ const CONTRADICTION: RoleCase = case(
     "contradiction",
     &[("hub", "$an")],
     &[("claim", "$b1"), ("claim", "$b2")],
-    "",
+    ", has created-at 2026-01-02T00:00:00",
 );
 const SUPERSESSION: RoleCase = case(
     "supersession",
@@ -643,14 +643,18 @@ async fn an_unstamped_rests_on_is_refused_at_commit() {
 }
 
 #[tokio::test]
-async fn contradiction_created_at_is_optional() {
+async fn a_contradiction_has_exactly_one_created_at() {
     let (mut router, name) = fresh_db().await;
     write_seed(&mut router, ROLE_PLAYERS)
         .await
         .expect("insert the role players");
-    write_seed(&mut router, &CONTRADICTION.insert(None))
-        .await
-        .expect("a contradiction with no created-at commits");
+    let err = write_seed(
+        &mut router,
+        &format!("{MATCH_PLAYERS} insert contradiction (hub: $an, claim: $b1, claim: $b2);"),
+    )
+    .await
+    .expect_err("a contradiction with no created-at commits");
+    assert!(err.contains("created-at"), "{err}");
     write_seed(
         &mut router,
         &format!(

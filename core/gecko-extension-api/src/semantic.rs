@@ -65,7 +65,6 @@ kebab_enum! {
         Asserted => "asserted",
         Retracted => "retracted",
         Superseded => "superseded",
-        Contested => "contested",
     }
 }
 
@@ -250,7 +249,6 @@ mod tests {
             BeliefState::Asserted,
             BeliefState::Retracted,
             BeliefState::Superseded,
-            BeliefState::Contested,
         ] {
             assert_eq!(BeliefState::from_str(s.as_str()), Some(s));
         }

@@ -144,7 +144,7 @@ mod tests {
         let schema: &str = &MEM_SCHEMA;
         // belief-state enum.
         assert!(schema.contains(
-            r#"attribute belief-state value string @values("asserted", "retracted", "superseded", "contested");"#
+            r#"attribute belief-state value string @values("asserted", "retracted", "superseded");"#
         ));
         // derivation-method: the exact 7 kebab strings the Rust enum serializes
         // to (this is the contract). Assert each is present and the count is exactly 7.

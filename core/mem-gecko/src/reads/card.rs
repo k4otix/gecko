@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::edges::{DomainEdge, domain_edges};
 use super::list::{BeliefRow, Contested, rows};
-use super::{ReadScope, Result, target_visible};
+use super::{ReadScope, Result, need_dt, target_visible};
 use crate::tql::visible_to_actor;
 use crate::writer::{dt_field, required_str};
 use gecko_extension_api::EpistemicError;
@@ -60,7 +60,7 @@ pub struct SupersessionLink {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContradictionView {
     pub peers: Vec<String>,
-    pub created_at: Option<DateTime>,
+    pub created_at: DateTime,
 }
 
 /// Who withdrew the belief, when, why and in which run.
@@ -210,11 +210,12 @@ async fn contradictions(scope: &ReadScope<'_>, id: &str) -> Result<Vec<Contradic
     );
     let mut by_contradiction: BTreeMap<String, ContradictionView> = BTreeMap::new();
     for d in one(scope, id, &body).await? {
+        let created_at = need_dt(&d, "at", "a contradiction")?;
         let entry = by_contradiction
             .entry(required_str(&d, "c")?)
             .or_insert_with(|| ContradictionView {
                 peers: Vec::new(),
-                created_at: dt_field(&d, "at"),
+                created_at,
             });
         entry.peers.push(required_str(&d, "peer")?);
     }

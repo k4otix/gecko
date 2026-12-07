@@ -287,7 +287,7 @@ pub(crate) struct BeliefsInput {
     /// The lineage label. `contest` does not change it: to find disputed beliefs,
     /// use `contested: true`.
     #[serde(default)]
-    #[schemars(extend("enum" = ["asserted", "superseded", "retracted", "contested", null]))]
+    #[schemars(extend("enum" = ["asserted", "superseded", "retracted", null]))]
     pub(crate) state: Option<String>,
     /// true: a contradiction over the belief has another claim you can see; false: none.
     #[serde(default)]
@@ -377,7 +377,7 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
             "state",
             input.state,
             BeliefState::from_str,
-            "asserted, superseded, retracted, contested",
+            "asserted, superseded, retracted",
         )?,
         contested: input.contested,
         entrenchment: kebab_value(
@@ -1246,7 +1246,7 @@ mod tests {
         let values = |field: &str| schema["properties"][field]["enum"].clone();
         assert_eq!(
             values("state"),
-            serde_json::json!(["asserted", "superseded", "retracted", "contested", null])
+            serde_json::json!(["asserted", "superseded", "retracted", null])
         );
         assert_eq!(
             values("visibility"),

@@ -156,8 +156,7 @@ pub struct RunContradiction {
     pub condition: Option<String>,
     /// The visible claims, sorted; at least two.
     pub claims: Vec<String>,
-    /// Absent on a contradiction recorded before its time was kept.
-    pub created_at: Option<DateTime>,
+    pub created_at: DateTime,
 }
 
 /// One run and everything it wrote that the reader can see.

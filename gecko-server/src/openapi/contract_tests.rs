@@ -442,7 +442,7 @@ fn belief_rows() -> Vec<BeliefRow> {
         ),
         row(
             "b-4",
-            BeliefState::Contested,
+            BeliefState::Asserted,
             Some(Entrenchment::Inferred),
             Visibility::Shared,
         ),
@@ -541,7 +541,7 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
         AnomalyRow {
             id: "a-2".into(),
             condition: Some("the cache is warm and cold".into()),
-            created_at: Some(at("2026-12-02T10:00:00Z")),
+            created_at: at("2026-12-02T10:00:00Z"),
             status: AnomalyStatus::Active,
             claims: rows[..2].to_vec(),
             run_id: Some("run-1".into()),
@@ -549,7 +549,7 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
         AnomalyRow {
             id: "a-1".into(),
             condition: None,
-            created_at: None,
+            created_at: at("2026-12-02T09:00:00Z"),
             status: AnomalyStatus::Resolved,
             claims: rows[2..4].to_vec(),
             run_id: None,
@@ -577,7 +577,7 @@ fn supersession() -> SupersessionLink {
 fn contradiction() -> ContradictionView {
     ContradictionView {
         peers: strings(&["b-9"]),
-        created_at: Some(at("2026-12-01T11:00:00Z")),
+        created_at: at("2026-12-01T11:00:00Z"),
     }
 }
 
@@ -805,13 +805,13 @@ fn run_contradictions() -> Vec<RunContradiction> {
             anomaly: "mem/anom/1".into(),
             condition: Some("same host".into()),
             claims: strings(&["b-1", "b-2"]),
-            created_at: Some(at("2026-12-01T12:00:00Z")),
+            created_at: at("2026-12-01T12:00:00Z"),
         },
         RunContradiction {
             anomaly: "mem/anom/2".into(),
             condition: None,
             claims: strings(&["b-1", "b-3"]),
-            created_at: None,
+            created_at: at("2026-12-01T13:00:00Z"),
         },
     ]
 }

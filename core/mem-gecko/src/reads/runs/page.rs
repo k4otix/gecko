@@ -212,8 +212,15 @@ async fn contradictions(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<Run
             let created_at = listed
                 .into_iter()
                 .flatten()
-                .filter_map(|c| dt_field(c, "at"))
-                .min();
+                .map(|c| need_dt(c, "at", "a contradiction"))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .min()
+                .ok_or_else(|| {
+                    gecko_extension_api::EpistemicError::Storage(format!(
+                        "anomaly lists no claim: {d}"
+                    ))
+                })?;
             let mut claims = sub_strings(d, "claims", "id");
             claims.sort();
             claims.dedup();

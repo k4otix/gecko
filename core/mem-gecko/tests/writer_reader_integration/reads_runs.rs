@@ -120,7 +120,6 @@ async fn a_run_page_shows_its_beliefs_episodes_and_contradictions() {
         v.sort();
         v
     });
-    assert!(c.created_at.is_some());
     assert!(!page.beliefs.has_more);
     fx.drop_db().await;
 }

@@ -1381,8 +1381,6 @@ async fn contest_stamps_created_at_and_contested_as_of_reads_it() {
     let w = fx.writer_at(jan1).await;
     let a = assert_as(&w, "agent-1", jan1, plain("a")).await;
     let b = assert_as(&w, "agent-1", jan1, plain("b")).await;
-    let legacy = assert_as(&w, "agent-1", jan1, plain("legacy claim")).await;
-    let legacy_other = assert_as(&w, "agent-1", jan1, plain("legacy counterclaim")).await;
     let mar1 = dt("2026-03-01T00:00:00Z");
     let anomaly = fx
         .writer_at(mar1)
@@ -1410,17 +1408,6 @@ async fn contest_stamps_created_at_and_contested_as_of_reads_it() {
     assert!(!contested_as_of(&fx, &a, "2026-02-28T23:59:59").await);
     assert!(contested_as_of(&fx, &a, "2026-03-01T00:00:00").await);
 
-    fx.raw_seed(&format!(
-        r#"match $x isa belief, has concept-id "{}"; $y isa belief, has concept-id "{}";
-           insert $an isa anomaly, has concept-id "mem/anom/legacy";
-                  contradiction (hub: $an, claim: $x, claim: $y);"#,
-        legacy.0, legacy_other.0
-    ))
-    .await;
-    assert!(
-        !contested_as_of(&fx, &legacy, "2099-01-01T00:00:00").await,
-        "a contradiction with no created-at is not counted as of any time"
-    );
     fx.drop_db().await;
 }
 

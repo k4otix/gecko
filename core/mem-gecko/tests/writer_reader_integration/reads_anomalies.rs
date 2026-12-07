@@ -72,15 +72,14 @@ async fn contest_at(fx: &Fixture, actor: &str, at: &str, claims: &[&MemId]) -> S
 }
 
 /// Adds a contradiction over `a` and `b` to hub `hub`, dated `at` when given.
-async fn add_contradiction(fx: &Fixture, hub: &str, a: &MemId, b: &MemId, at: Option<&str>) {
-    let dated = at
-        .map(|t| format!(", has created-at {}", tql_dt(dt(t))))
-        .unwrap_or_default();
+async fn add_contradiction(fx: &Fixture, hub: &str, a: &MemId, b: &MemId, at: &str) {
     fx.raw_write(&format!(
         r#"match $x isa anomaly, has concept-id "{hub}";
              $a isa belief, has concept-id "{}"; $b isa belief, has concept-id "{}";
-           insert contradiction (hub: $x, claim: $a, claim: $b){dated};"#,
-        a.0, b.0
+           insert contradiction (hub: $x, claim: $a, claim: $b), has created-at {};"#,
+        a.0,
+        b.0,
+        tql_dt(dt(at))
     ))
     .await;
 }
@@ -164,7 +163,7 @@ async fn an_anomaly_needs_two_visible_claims() {
     assert_eq!(claim_ids(r), sorted(&[&t1, &t2]), "only the visible claims");
     assert!(r.claims.iter().all(|c| c.contested));
     assert_eq!(r.status, AnomalyStatus::Active);
-    assert_eq!(r.created_at, Some(dt(FEB1)));
+    assert_eq!(r.created_at, dt(FEB1));
     assert!(!page.has_more);
     assert_eq!(page.next_cursor, None);
     fx.drop_db().await;
@@ -209,10 +208,9 @@ async fn status_comes_from_intervals() {
 }
 
 #[tokio::test]
-async fn known_at_excludes_later_and_undated_contradictions() {
+async fn known_at_excludes_later_contradictions() {
     let fx = Fixture::new().await;
     let team = |t: &'static str| assert_vis(&fx, "alice", JAN1, t, Visibility::Team);
-    let (u1, u2) = (team("u1").await, team("u2").await);
     let (l1, l2) = (team("l1").await, team("l2").await);
     let (m1, m2, m3, m4) = (
         team("m1").await,
@@ -224,30 +222,21 @@ async fn known_at_excludes_later_and_undated_contradictions() {
     let np1 = assert_vis(&fx, "alice", JAN1, "np1", Visibility::Private).await;
     let np2 = assert_vis(&fx, "alice", JAN1, "np2", Visibility::Private).await;
 
-    // An undated contradiction on a raw-seeded hub.
-    let undated = "mem/anom/00000000000000000000000001";
-    fx.raw_seed(&format!(
-        r#"match $a isa belief, has concept-id "{}"; $b isa belief, has concept-id "{}";
-           insert $x isa anomaly, has concept-id "{undated}";
-                  contradiction (hub: $x, claim: $a, claim: $b);"#,
-        u1.0, u2.0
-    ))
-    .await;
     let later = contest_at(&fx, "alice", APR1, &[&l1, &l2]).await;
     // C1 before known_at, C2 after it, on one hub.
     let mixed = contest_at(&fx, "alice", FEB1, &[&m1, &m2]).await;
-    add_contradiction(&fx, &mixed, &m3, &m4, Some(APR1)).await;
+    add_contradiction(&fx, &mixed, &m3, &m4, APR1).await;
     // One visible claim in each of two dated contradictions.
     let union = contest_at(&fx, "alice", FEB1, &[&n1, &np1]).await;
-    add_contradiction(&fx, &union, &n2, &np2, Some(FEB1)).await;
+    add_contradiction(&fx, &union, &n2, &np2, FEB1).await;
 
     let kt = Some(dt(MAR1));
     let page = anomalies_as(&fx, "bob", &query(None, kt)).await;
     let want = newest_first(vec![mixed.clone(), union.clone()]);
-    assert_eq!(ids(&page), want, "no undated or later contradiction counts");
+    assert_eq!(ids(&page), want, "no later contradiction counts");
     let m = row(&page, &mixed);
     assert_eq!(claim_ids(m), sorted(&[&m1, &m2]), "claims from C1 only");
-    assert_eq!(m.created_at, Some(dt(FEB1)));
+    assert_eq!(m.created_at, dt(FEB1));
     let n = row(&page, &union);
     assert_eq!(
         claim_ids(n),
@@ -259,16 +248,9 @@ async fn known_at_excludes_later_and_undated_contradictions() {
 
     let now = anomalies_as(&fx, "bob", &query(None, None)).await;
     assert!(now.anomalies.iter().any(|a| a.id == later));
-    let u = row(&now, undated);
-    assert_eq!(u.created_at, None, "an undated contradiction gives no time");
-    assert_eq!(u.run_id.as_deref(), Some("seed-run"));
     let m = row(&now, &mixed);
     assert_eq!(claim_ids(m), sorted(&[&m1, &m2, &m3, &m4]));
-    assert_eq!(
-        m.created_at,
-        Some(dt(FEB1)),
-        "the earliest dated contradiction"
-    );
+    assert_eq!(m.created_at, dt(FEB1), "the earliest contradiction");
     assert_status_filter_agrees(&fx, "bob", None).await;
     fx.drop_db().await;
 }
@@ -333,7 +315,7 @@ async fn a_fresh_actor_sees_a_team_anomaly() {
     let r = &page.anomalies[0];
     assert_eq!(r.run_id, Some(ctx.run_id.to_string()));
     assert_eq!(r.condition, None);
-    assert_eq!(r.created_at, Some(dt(FEB1)));
+    assert_eq!(r.created_at, dt(FEB1));
     assert_eq!(r.status, AnomalyStatus::Active);
     assert_eq!(claim_ids(r), sorted(&[&t1, &t2]));
     assert!(r.claims.iter().all(|c| c.contested && c.holds_now));
@@ -370,14 +352,14 @@ async fn a_hidden_contradiction_never_dates_an_anomaly() {
     let p1 = assert_vis(&fx, "alice", JAN1, "p1", Visibility::Private).await;
     let p2 = assert_vis(&fx, "alice", JAN1, "p2", Visibility::Private).await;
     let hub = contest_at(&fx, "alice", APR1, &[&t1, &t2]).await;
-    add_contradiction(&fx, &hub, &p1, &p2, Some(FEB1)).await;
+    add_contradiction(&fx, &hub, &p1, &p2, FEB1).await;
 
     let bob = anomalies_as(&fx, "bob", &query(None, None)).await;
     assert_eq!(claim_ids(row(&bob, &hub)), sorted(&[&t1, &t2]));
-    assert_eq!(row(&bob, &hub).created_at, Some(dt(APR1)));
+    assert_eq!(row(&bob, &hub).created_at, dt(APR1));
     let alice = anomalies_as(&fx, "alice", &query(None, None)).await;
     assert_eq!(claim_ids(row(&alice, &hub)), sorted(&[&t1, &t2, &p1, &p2]));
-    assert_eq!(row(&alice, &hub).created_at, Some(dt(FEB1)));
+    assert_eq!(row(&alice, &hub).created_at, dt(FEB1));
     fx.drop_db().await;
 }
 
@@ -389,7 +371,7 @@ async fn a_later_contradiction_never_sets_status_as_of() {
     let y1 = assert_vis(&fx, "alice", JAN1, "y1", Visibility::Team).await;
     let y2 = assert_vis(&fx, "alice", JAN1, "y2", Visibility::Team).await;
     let hub = contest_at(&fx, "alice", FEB1, &[&gone, &kept]).await;
-    add_contradiction(&fx, &hub, &y1, &y2, Some(APR1)).await;
+    add_contradiction(&fx, &hub, &y1, &y2, APR1).await;
 
     let kt = Some(dt(MAR1));
     let then = anomalies_as(&fx, "bob", &query(None, kt)).await;

@@ -286,7 +286,7 @@ async fn expect_rows_counts_an_update() {
     let op = GraphWrite::single(
         "given $id: string;
          match $b isa belief, has concept-id $bc; $bc == $id;
-         update $b has belief-state \"contested\";",
+         update $b has belief-state \"superseded\";",
         vec!["id".into()],
         vec![GraphValue::String(id.0.clone())],
     )
@@ -304,7 +304,7 @@ async fn expect_rows_counts_an_update() {
         ))
         .await;
     assert_eq!(state.len(), 1);
-    assert_eq!(state[0]["s"], "contested");
+    assert_eq!(state[0]["s"], "superseded");
 
     fx.drop_db().await;
 }

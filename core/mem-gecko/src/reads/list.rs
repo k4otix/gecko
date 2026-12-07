@@ -203,8 +203,7 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
 }
 
 /// A contradiction over `$b` with another claim visible to the actor; when `dated`,
-/// one recorded at or before `$kt` (a contradiction with no `created-at` is then
-/// excluded).
+/// one recorded at or before `$kt`.
 fn contested_clause(dated: bool) -> String {
     let date = if dated {
         "$cc has created-at $cca; $cca <= $kt;\n"

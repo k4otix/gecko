@@ -147,8 +147,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -299,12 +298,9 @@
             ]
           },
           "created_at": {
-            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim; `None` when none is dated.",
+            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim.",
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "id": {
             "type": "string"
@@ -555,8 +551,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -707,8 +702,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -849,8 +843,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           }
@@ -2064,10 +2057,7 @@
         "properties": {
           "created_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "peers": {
             "items": {
@@ -3964,8 +3954,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -5144,7 +5133,6 @@
               "asserted",
               "retracted",
               "superseded",
-              "contested",
               null
             ],
             "type": [
@@ -5532,8 +5520,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -6062,8 +6049,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -6176,12 +6162,8 @@
             ]
           },
           "created_at": {
-            "description": "Absent on a contradiction recorded before its time was kept.",
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -12035,8 +12017,7 @@
               "enum": [
                 "asserted",
                 "retracted",
-                "superseded",
-                "contested"
+                "superseded"
               ],
               "type": "string"
             }
