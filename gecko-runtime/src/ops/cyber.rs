@@ -778,6 +778,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn bad_stix_read_input_is_refused_before_connecting() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let exts: crate::Extensions = vec![mem_gecko::extension(), cyber_gecko::extension()].into();
+        assert!(rt.inner.extensions.set(exts).is_ok());
+        let db = rt.database("d");
+        for opts in [
+            StixCatalogOpts {
+                limit: Some(0),
+                ..Default::default()
+            },
+            StixCatalogOpts {
+                kinds: Some("no-such-kind".into()),
+                ..Default::default()
+            },
+            StixCatalogOpts {
+                cursor: Some("not-a-cursor".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = db.cyber_stix(opts.clone()).await.expect_err("a catalog");
+            assert_eq!(
+                err.to_envelope().code,
+                ErrorCode::InvalidInput,
+                "{opts:?}: {err:?}"
+            );
+        }
+        for (id, opts) in [
+            ("", NeighborhoodOpts::default()),
+            (
+                "stix/attack-pattern/t1",
+                NeighborhoodOpts {
+                    hops: Some(3),
+                    ..Default::default()
+                },
+            ),
+            (
+                "stix/attack-pattern/t1",
+                NeighborhoodOpts {
+                    edges: Some("uses,no-such-edge".into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = db
+                .cyber_neighborhood(id, opts.clone())
+                .await
+                .expect_err("a neighborhood");
+            assert_eq!(
+                err.to_envelope().code,
+                ErrorCode::InvalidInput,
+                "{id:?} {opts:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_bad_extension_declaration_fails_a_cyber_write_before_connecting() {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let exts: crate::Extensions = vec![

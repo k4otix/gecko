@@ -111,7 +111,10 @@ fn scan_row(kind: StixKind, row: &Value) -> Result<StixRow, DetectError> {
     let (revoked, deprecated) = (flag("revoked")?, flag("deprecated")?);
     let retired_at = datetime(row, "retired_at")?;
     let platforms = if kind.owns_platform() {
-        strings(row, "platforms").map_err(DetectError::Malformed)?
+        let mut platforms = strings(row, "platforms").map_err(DetectError::Malformed)?;
+        platforms.sort();
+        platforms.dedup();
+        platforms
     } else {
         Vec::new()
     };
@@ -266,8 +269,6 @@ async fn enrich(graph: &dyn GraphReader, rows: &mut [StixRow]) -> Result<(), Det
             continue;
         };
         row.description = opt_str(doc, "description");
-        row.platforms.sort();
-        row.platforms.dedup();
         let mut tactics = ids_of(doc, "tactics")?;
         tactics.sort();
         tactics.dedup();

@@ -31,7 +31,7 @@ const TECHNIQUE: &str = "attack-pattern";
 const SEED_READ: &str = "given $id: string; \
      match $c isa concept, has concept-id $cid; $cid == $id; \
            $c isa! $t; let $et = label($t); \
-     fetch { \"concept_id\": $cid, \"entity_type\": $et, \"retired_at\": $c.retired-at };";
+     fetch { \"entity_type\": $et };";
 
 /// Every admitted node's title and retirement.
 const TITLE_READ: &str = "given $id: string; \
@@ -512,8 +512,9 @@ mod tests {
         format!("stix/attack-pattern/t{n}")
     }
 
-    fn seed_row(id: &str, ty: &str) -> Vec<Value> {
-        vec![json!({ "concept_id": id, "entity_type": ty, "retired_at": null })]
+    /// The seed read's reply: the seed's exact type.
+    fn seed_row(ty: &str) -> Vec<Value> {
+        vec![json!({ "entity_type": ty })]
     }
 
     /// A typed-relation row found from `frontier`.
@@ -649,7 +650,7 @@ mod tests {
     async fn a_rule_seed_issues_one_walk_read() {
         let t1 = tech(1);
         let graph = script(vec![
-            vec![seed_row(RULE, "concept")],
+            vec![seed_row("concept")],
             vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
             enrichment(&[(RULE, "concept"), (t1.as_str(), "attack-pattern")], &[]),
         ]);
@@ -682,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn a_group_seed_plans_by_subtype() {
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             empties(7),
             enrichment(&[(G, "intrusion-set")], &[]),
         ]);
@@ -768,7 +769,7 @@ mod tests {
             ("rules/b", "concept"),
         ];
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             hop2,
             enrichment(&admitted, &[]),
@@ -834,7 +835,7 @@ mod tests {
             .map(|t| rel(G, t, "attack-pattern", true))
             .collect();
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             enrichment(
                 &[
@@ -868,7 +869,7 @@ mod tests {
             .map(|t| rel(G, t, "attack-pattern", true))
             .collect();
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             enrichment(
                 &[
@@ -893,7 +894,7 @@ mod tests {
             .map(|t| rel(G, t, "attack-pattern", true))
             .collect();
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             enrichment(
                 &[
@@ -942,7 +943,7 @@ mod tests {
             ("rules/b", "concept"),
         ];
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             hop2,
             enrichment(&admitted, &[]),
@@ -998,7 +999,7 @@ mod tests {
         let mut admitted = vec![(G, "intrusion-set")];
         admitted.extend(ts.iter().map(|t| (t.as_str(), "attack-pattern")));
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             enrichment(&admitted, &[]),
         ]);
@@ -1015,7 +1016,7 @@ mod tests {
     async fn a_claim_keeps_a_dead_technique_but_uses_does_not() {
         let t1 = tech(1);
         let graph = script(vec![
-            vec![seed_row(RULE, "concept")],
+            vec![seed_row("concept")],
             vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
             enrichment(
                 &[(RULE, "concept"), (t1.as_str(), "attack-pattern")],
@@ -1040,7 +1041,7 @@ mod tests {
                 admitted.push((t1.as_str(), "attack-pattern"));
             }
             let graph = script(vec![
-                vec![seed_row(G, "intrusion-set")],
+                vec![seed_row("intrusion-set")],
                 hop1,
                 enrichment(&admitted, &[t1.as_str()]),
             ]);
@@ -1067,7 +1068,7 @@ mod tests {
         hop1[0] = vec![claim(G, &t1, "attack-pattern", "b1", "llm", 0.5)];
         hop1[5] = vec![rel(G, &t1, "attack-pattern", false)];
         let graph = script(vec![
-            vec![seed_row(G, "intrusion-set")],
+            vec![seed_row("intrusion-set")],
             hop1,
             enrichment(
                 &[(G, "intrusion-set"), (t1.as_str(), "attack-pattern")],
@@ -1102,7 +1103,7 @@ mod tests {
                 admitted.push((old.as_str(), "attack-pattern"));
             }
             let graph = script(vec![
-                vec![seed_row(&live, "attack-pattern")],
+                vec![seed_row("attack-pattern")],
                 technique_seed_hop([vec![], vec![rel(&live, &old, "attack-pattern", false)]]),
                 enrichment(&admitted, &[old.as_str()]),
             ]);
@@ -1120,7 +1121,7 @@ mod tests {
         assert_eq!(ends(&n.edges[0]), (old.as_str(), live.as_str()));
 
         let graph = script(vec![
-            vec![seed_row(&old, "attack-pattern")],
+            vec![seed_row("attack-pattern")],
             technique_seed_hop([vec![rel(&old, &live, "attack-pattern", true)], vec![]]),
             enrichment(
                 &[
@@ -1140,10 +1141,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dead_claimed_technique_reaches_its_replacement_at_hop_2() {
+        // rule —claim→ revoked t1 (hop 1) —revoked-by→ live t2 (hop 2), with
+        // `include_retired` off: the claim admits t1, and t1 is expanded.
+        let (t1, t2) = (tech(1), tech(2));
+        let mut hop2 = technique_seed_hop([vec![rel(&t1, &t2, "attack-pattern", true)], vec![]]);
+        hop2[1] = vec![claim(&t1, RULE, "concept", "b1", "llm", 0.5)];
+        let graph = script(vec![
+            vec![seed_row("concept")],
+            vec![vec![claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.5)]],
+            hop2,
+            enrichment(
+                &[
+                    (RULE, "concept"),
+                    (t1.as_str(), "attack-pattern"),
+                    (t2.as_str(), "attack-pattern"),
+                ],
+                &[t1.as_str()],
+            ),
+        ]);
+        let n = run(&graph, &req(RULE, 2)).await;
+        assert_eq!(
+            node_ids(&n),
+            [(0, RULE), (1, t1.as_str()), (2, t2.as_str())]
+        );
+        assert!(!n.nodes[1].live && n.nodes[2].live);
+        assert_eq!(n.edges.len(), 2, "{:?}", n.edges);
+        assert!(matches!(
+            &n.edges[0],
+            GraphEdge::TechniqueDetection { claim_count: 1, .. }
+        ));
+        assert!(
+            matches!(&n.edges[1], GraphEdge::RevokedBy { source, target }
+            if *source == t1 && *target == t2)
+        );
+        assert!(!n.truncated.nodes && !n.truncated.edges);
+    }
+
+    #[tokio::test]
     async fn claims_group_per_pair() {
         let t1 = tech(1);
         let graph = script(vec![
-            vec![seed_row(RULE, "concept")],
+            vec![seed_row("concept")],
             vec![vec![
                 claim(RULE, &t1, "attack-pattern", "b1", "llm", 0.9),
                 claim(RULE, &t1, "attack-pattern", "b2", "user-stated", 0.5),
@@ -1203,7 +1242,7 @@ mod tests {
         let mut hop = empties(9);
         hop[1] = vec![claim(&t1, RULE, "concept", "b1", "llm", 0.5)];
         let graph = script(vec![
-            vec![seed_row(t1.as_str(), "attack-pattern")],
+            vec![seed_row("attack-pattern")],
             hop,
             enrichment(&[(t1.as_str(), "attack-pattern"), (RULE, "concept")], &[]),
         ]);
