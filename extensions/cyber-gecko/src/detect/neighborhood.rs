@@ -119,10 +119,10 @@ pub async fn neighborhood(
         // Each new neighbor's best edge kind and exact type.
         let mut reached: BTreeMap<String, (EdgeKind, String)> = BTreeMap::new();
         for f in found {
-            if !req.include_retired && !f.exempt() && f.neighbor_live == Some(false) {
-                continue;
-            }
-            if !admitted.contains_key(&f.neighbor) {
+            // Liveness gates admission only: an edge to a dead node admitted some
+            // other way is still returned.
+            let admits = req.include_retired || f.exempt() || f.neighbor_live != Some(false);
+            if admits && !admitted.contains_key(&f.neighbor) {
                 reached
                     .entry(f.neighbor.clone())
                     .and_modify(|(kind, _)| *kind = (*kind).min(f.kind))
@@ -1001,6 +1001,31 @@ mod tests {
         let n = run(&graph, &r).await;
         assert_eq!(node_ids(&n), [(0, G), (1, t1.as_str())]);
         assert!(!n.nodes[1].live);
+    }
+
+    #[tokio::test]
+    async fn a_dead_node_admitted_over_a_claim_keeps_its_uses_edge() {
+        // The group seed claims the revoked t1 and uses it: the claim admits t1, and
+        // the uses edge between the two admitted nodes is returned.
+        let t1 = tech(1);
+        let mut hop1 = empties(7);
+        hop1[0] = vec![claim(G, &t1, "attack-pattern", "b1", "llm", 0.5)];
+        hop1[5] = vec![rel(G, &t1, "attack-pattern", false)];
+        let graph = script(vec![
+            vec![seed_row(G, "intrusion-set")],
+            hop1,
+            enrichment(
+                &[(G, "intrusion-set"), (t1.as_str(), "attack-pattern")],
+                &[t1.as_str()],
+            ),
+        ]);
+        let n = run(&graph, &req(G, 1)).await;
+        assert_eq!(node_ids(&n), [(0, G), (1, t1.as_str())]);
+        assert!(!n.nodes[1].live);
+        assert_eq!(n.edges.len(), 2);
+        assert!(matches!(&n.edges[0], GraphEdge::TechniqueDetection { .. }));
+        assert!(matches!(&n.edges[1], GraphEdge::Uses { source, target }
+            if source == G && *target == t1));
     }
 
     /// A technique seed's nine hop-1 reads, with `revoked_by` the replies of the
