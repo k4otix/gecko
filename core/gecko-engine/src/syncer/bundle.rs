@@ -1297,9 +1297,7 @@ async fn attach_verifications(tx: &Transaction, concepts: &[&OkfConcept]) -> Res
 }
 
 /// Attaches the integer attribute `attr` to each concept `value` gives one. A concept
-/// with none is skipped, and no query runs when none has one: a sync into a database
-/// whose schema lacks `attr` succeeds only while no concept carries it (`gecko sync`
-/// applies the schemas first, so it always has `attr`).
+/// with none is skipped, and no query runs when none has one.
 async fn attach_integer(
     tx: &Transaction,
     concepts: &[&OkfConcept],

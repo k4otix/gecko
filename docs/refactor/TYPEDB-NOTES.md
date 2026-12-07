@@ -4,6 +4,10 @@ Observed on the live engine (TypeDB 3.12, re-checked on 3.15.0); recorded so the
 re-derived. Unless a note says otherwise, it holds on 3.15.0. Moved verbatim from the
 owed-work ledger on 2026-11-24.
 
+The probes in `gecko-bin/tests/schema_probe_bitemporal.rs`, including
+`shipped_two_axis_reads_over_10k_beliefs`, ran against the pre-bitemporal schema fixtures
+and were cut with them under D-ALPHA; they remain in git history up to commit `8bf1131`.
+
 - **`[DEX15]` — a changed type annotation is not re-`define`-able.** Re-`define` is a no-op
   only for an identical definition; a different `@doc` on an existing type is refused.
   `redefine relation <name> @doc("…");` replaces it. (REVIEW D1.)
