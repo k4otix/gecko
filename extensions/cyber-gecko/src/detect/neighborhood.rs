@@ -105,8 +105,11 @@ pub async fn neighborhood(
     let mut candidates: Candidates = BTreeMap::new();
     let mut omitted: BTreeSet<String> = BTreeSet::new();
 
+    // Set when the cap stops a planned hop from running.
+    let mut hop_skipped = false;
     for hop in 1..=req.hops.get() {
         if admitted.len() >= req.max_nodes {
+            hop_skipped = true;
             break;
         }
         let frontier: BTreeMap<String, String> = admitted
@@ -168,7 +171,7 @@ pub async fn neighborhood(
         nodes,
         edges,
         truncated: Truncation {
-            nodes: !omitted.is_empty(),
+            nodes: hop_skipped || !omitted.is_empty(),
             edges: omitted_edges > 0,
             omitted_nodes: u32::try_from(omitted.len()).unwrap_or(u32::MAX),
             omitted_edges: u32::try_from(omitted_edges).unwrap_or(u32::MAX),
@@ -851,6 +854,57 @@ mod tests {
         assert!(n.truncated.nodes);
         assert_eq!(n.truncated.omitted_nodes, 3);
         assert_eq!(n.edges.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn hop_two_skipped_by_an_exact_fill_is_truncated() {
+        // Two hop-1 neighbors fill max_nodes=3 exactly: nothing is omitted, but the
+        // planned hop 2 never runs, so the reply is still truncated.
+        let ts = [tech(1), tech(2)];
+        let mut hop1 = empties(7);
+        hop1[5] = ts
+            .iter()
+            .map(|t| rel(G, t, "attack-pattern", true))
+            .collect();
+        let graph = script(vec![
+            vec![seed_row(G, "intrusion-set")],
+            hop1,
+            enrichment(
+                &[
+                    (G, "intrusion-set"),
+                    (ts[0].as_str(), "attack-pattern"),
+                    (ts[1].as_str(), "attack-pattern"),
+                ],
+                &[],
+            ),
+        ]);
+        let req = NeighborhoodRequest::new(G, Some(2), None, None, Some(3), None).expect("req");
+        let n = run(&graph, &req).await;
+        assert_eq!(graph.calls().len(), 1 + 7 + 3 + 3);
+        assert_eq!(n.nodes.len(), 3);
+        assert!(n.truncated.nodes);
+        assert_eq!(n.truncated.omitted_nodes, 0);
+
+        // The same fill with hops=1 runs every planned hop and is not truncated.
+        let mut hop1 = empties(7);
+        hop1[5] = ts
+            .iter()
+            .map(|t| rel(G, t, "attack-pattern", true))
+            .collect();
+        let graph = script(vec![
+            vec![seed_row(G, "intrusion-set")],
+            hop1,
+            enrichment(
+                &[
+                    (G, "intrusion-set"),
+                    (ts[0].as_str(), "attack-pattern"),
+                    (ts[1].as_str(), "attack-pattern"),
+                ],
+                &[],
+            ),
+        ]);
+        let req = NeighborhoodRequest::new(G, Some(1), None, None, Some(3), None).expect("req");
+        assert!(!run(&graph, &req).await.truncated.nodes);
     }
 
     #[tokio::test]
