@@ -71,99 +71,31 @@ proven through the real sandbox against live TypeDB.
   median of about 4.3 ms per sync (23 syncs). The cost grows with the belief
   tier, because each read scans its instances.
 
-## Schema constraints and upgrades
+## Schema constraints and rebuilds
 
+- **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
+  layout is locked yet. GECKO carries no migration framework and no read-time
+  compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run
+  `gecko schema-init` (or a sync, which applies the schema first) and repopulate it.
+  Every read and sync assumes the database holds the current core and mem schemas,
+  so a stale database fails with TypeDB's own error naming the unknown or changed label.
+- **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
+  database that already held GECKO's core types, `schema-init` and `sync` add "this
+  database may hold an earlier alpha schema … drop it and run `gecko schema-init`" to the
+  error (`an_earlier_alpha_schema_fails_with_the_rebuild_hint`). `define` is additive,
+  so many stale databases apply cleanly and keep cut types, ownerships and functions as
+  inert leftovers; only a change `define` refuses (a changed annotation, a tightened
+  card over violating rows) fails and gets the hint. `doctor` does not compare schemas.
+- **A custom core schema must be a superset of the embedded one.** `gecko schema-init
+  --schema <file>` applies the file in place of the embedded core schema, and every read
+  names the embedded schema's labels. A failure applying a custom schema gets no
+  rebuild hint (`a_custom_schema_failure_has_no_rebuild_hint`).
 - **The schema enforces required roles, ownership and recall fields.** Every relation
   role the design lists is required (the bare roles of `pivot` and
   `prediction-resolution` stay optional), a memory item needs one ownership and a
   source-link, a belief needs a `belief-validity` row, `salience`, `base-activation` and
-  `last-access`, and confidence, predicted probability and similarity scores are ranged.
-  `schema-init` (and `sync` / `sync-sensors`, which apply the schema first) deletes each
-  one-player row of a relation that gained a required role and clamps stored similarity
-  scores into `[-1, 1]`, in the schema transaction, before the constraint lands
-  (`tightened_schema_applies_to_a_populated_database`). A database last synced before
-  role `@doc`s shipped carries none of the cleanup triggers, so its cleanups are
-  skipped and a one-player row there fails `schema-init` naming the relation.
-- **Other violating rows fail the upgrade.** An existing database holding a row no
-  cleanup covers (a belief missing a required field, an out-of-range score, a one-player
-  belief edge) fails `schema-init` with TypeDB's constraint error naming the type; it
-  needs a manual cleanup. Core, mem and cyber each apply in their own schema
-  transaction, in that order: the refusing fragment commits nothing, and earlier
-  fragments' cleanups stay committed. The state is consistent, and re-running after the
-  fix completes the upgrade. Today's writers produce no such row. This covers a
-  `rests-on` written before the edge was stamped: it has no declarer, run or
-  `created-at`, no migration invents them, and the shipped mem schema refuses it
-  (`an_unstamped_rests_on_fails_the_upgrade`).
-- **A database from before `belief-validity` is backfilled by `schema-init`.** The
-  upgrade writes interval rows for each legacy belief and then removes `belief`'s own
-  `valid-from`/`valid-to`. Legacy beliefs map by class, from their state and ending edges
-  (`previous_release_upgrades_to_the_shipped_schema` and
-  `tightened_schema_applies_to_a_populated_database` check each class's rows):
-  - L1 asserted and open, and a raw `"contested"` belief (mapped as asserted): world
-    `[vf, ∞)`, recorded `[vf, ∞)`.
-  - L2 asserted and closed: world `[vf, vt)`, recorded `[vf, ∞)`.
-  - L3 superseded, at its supersession's `created-at` `ca`: world `[vf, ∞)` recorded
-    `[vf, ca)`, plus world `[vf, ca)` recorded `[ca, ∞)`, so legacy `asOf` answers hold.
-  - L4 retracted: world `[vf, ∞)`, recorded `[vf, ca)`.
-  - L3 or L4 whose legacy `valid-to` `vt` is before `ca` (a belief derived with an end,
-    which the legacy supersede and retract never extended): the belief held only until
-    `vt`, so it keeps `vt`: L3 maps to world `[vf, vt)` recorded `[vf, ∞)`, and
-    L4 to world `[vf, vt)` recorded `[vf, ca)`.
-  - L3 or L4 that ended at or before it started (`ca <= vf`, or `vt <= vf`): the legacy
-    read never returned it, so it maps like L5.
-  - L5 labelled superseded or retracted with no ending edge (a raw write): world `[vf, ∞)`,
-    recorded `[vf, vf)`, an empty system window.
-
-  For L1-L4, `believed-as-of(t, t)` after the upgrade returns what the legacy `believed-at(t)`
-  returned before it, including the early-ended and ended-before-start cases. No legacy
-  belief maps to an empty or inverted currently believed row. **L5 is no longer returned:** the legacy read returned it for every
-  `t >= vf`, and nothing records when it ended. **An L4 whose `valid-to` is absent or
-  after `ca` ends at `ca`:** the legacy read never read `retraction` and returned such a
-  belief until its `valid-to`; every release's retract closed `valid-to` at `ca`, so only a
-  raw write leaves one, and the legacy seed pins both forms (`legacy/l4-unclosed`,
-  `legacy/l4-closed-late`). **L4 under the new `asOf`:** `believed-at(t)`
-  no longer returns a retracted belief for times before its retraction, where the legacy
-  read did; `believed-as-of(t, t)` still does.
-  The upgrade is idempotent (`the_bitemporal_upgrade_is_idempotent`).
-- **The upgrade fails on a forked lineage and on a belief with no `valid-from`.** A belief
-  with two supersessions fails the upgrade naming the type
-  (`a_forked_supersession_lineage_fails_the_upgrade_naming_the_type`), and a pre-tightening
-  belief without `valid-from` fails it naming `belief-validity`
-  (`a_pre_tightening_belief_without_valid_from_fails_the_upgrade_naming_belief_validity`).
-  Both need a manual cleanup, then a re-run of `schema-init`. A legacy contradiction keeps
-  no `created-at`.
-- **A database that predates the populations cut takes the shipped schema and keeps
-  inert leftovers.** The shipped schema applies over each earlier vintage and the
-  population types and functions it declared stay stored and unused. A database from
-  the previous release (the `95ebac1` fixture, which has `population-members` but no
-  `-at` functions and no `blast-step`) gains `blast-step` and `canonical-entity-at` and
-  keeps `population-members` and `population-member`
-  (`previous_release_upgrades_to_the_shipped_schema`). A database initialized before
-  the tightening (which has `population-members`, `population-members-at` and the
-  other `-at` functions) applies the shipped schema over its stored data
-  (`tightened_schema_applies_to_a_populated_database`). One initialized after the step
-  functions landed applies too: its `blast-radius` answers over `rests-on` and
-  derivation, and its `blast-step-at` and `blast-radius-at` stay stored and unused.
-  That claim was observed by a one-off probe at commit `1276444` and is not pinned by
-  a test; `narrowing_a_callee_under_a_stored_caller_applies` pins only TypeDB's
-  behavior when a callee narrows under a stored caller. `gecko drop <db>`,
-  `schema-init` and a re-sync recreate a database without the leftovers. See
-  `docs/superpowers/specs/2026-11-24-populations-cut-design.md`.
-- **A database that predates the second cut keeps its cut types as inert leftovers
-  too.** These are:
-  - divergence (`divergence-exception`, `divergence-precedence`);
-  - consolidation (`consolidation-step`, `consolidation-state`, `consolidation-action`);
-  - the belief-tier types nothing wrote (`intention`, `goal-hierarchy`, `working-set`,
-    mem's `playbook`, `execution`, `tool-invocation`, `learned-constraint`, `contextualizes`,
-    `evidence`, `justification`, `support`, `attack`, and cyber's `sighting` and
-    `sighting-of`);
-  - their attributes and `plays` lines.
-
-  Their one-player rows are no longer cleaned up. `memory-item`'s `@doc` is replaced by the
-  `mem/memory-item-doc` migration (`a_database_holding_the_old_memory_item_doc_upgrades`).
-  A database whose episodes a test dedup marked `tombstoned` re-indexes those episodes,
-  because reconciliation no longer reads that state. Drop and recreate a database to shed
-  the leftovers. See `docs/superpowers/specs/2026-11-24-second-cut-design.md`.
+  `last-access`, a contradiction needs exactly one `created-at`, and confidence,
+  predicted probability and similarity scores are ranged.
 - **Garbage collection deletes every relation a concept plays.** A sync that deletes a
   concept first deletes each relation the concept plays in, of any extension, so a
   relation linking it to a concept another bundle owns is deleted with it rather than
@@ -557,12 +489,12 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   `a_second_supersession_of_one_belief_is_refused_at_commit` (and
   `a_belief_with_two_retractions_is_refused_at_commit` for retract).
 - **`belief-state` is a label, not read.** No read function consults it, so a belief
-  raw-written as `retracted` or `superseded` with only closed rows (L5) is in no read. The
+  raw-written as `retracted` or `superseded` with only closed rows is in no read. The
   writer keeps the label in step with the intervals
   (`belief_state_tracks_intervals`).
-- **A contradiction made before the upgrade has no `created-at`.** `contest` always
-  stamps one now (`contest_stamps_created_at_and_contested_as_of_reads_it`); a
-  contradiction without one is excluded from an as-of read of contested state.
+- **A contradiction has exactly one `created-at`.** `contest` stamps it
+  (`contest_stamps_created_at_and_contested_as_of_reads_it`), and the schema refuses a
+  contradiction without one (`a_contradiction_has_exactly_one_created_at`).
 
 A supersede or a retract requires a currently asserted belief; superseding or retracting a
 retracted or already superseded belief is refused (`superseding_a_retracted_belief_is_refused`,
@@ -680,8 +612,8 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   card, only when a contradiction over it has another claim the actor can see. A
   contradiction against another actor's private belief is not shown, so the belief
   reads as uncontested to everyone but that actor. Under `known_at` a contradiction
-  counts only if it was recorded by then; one made before the upgrade has no
-  `created-at` and is left out (`as_of_contested_ignores_later_and_undated_contradictions`).
+  counts only if it was recorded by then
+  (`as_of_contested_ignores_later_contradictions`).
 - **Hidden derivation sources are left out.** A derivation whose sources the actor
   cannot see is shown with `sources: []`, which is common for a team belief derived from
   a private episode. The provenance walk stops at a hidden node, so a visible ancestor
@@ -839,20 +771,9 @@ lands in the `llm` or `tool-derived` tier.
   dispositions) put beliefs there; on a database without such an extension the list is empty
   for every concept. A playbook's runs, and the beliefs they wrote, are listed by
   `GET /runs?concept_id=<id>`.
-- **An unmigrated memory schema gives an empty list with a note.** A memory schema older than
-  the server returns `linked_beliefs: []` and a `linked_beliefs_note` naming `schema-init` or
-  a sync as the fix; the rest of the concept is returned. A database with no memory schema at
-  all returns `linked_beliefs: []` with no note.
-
 ## Run reads
 
-- **Memory writes need the run facts in the schema.** Every memory write, present-state
-  recall included, records its run's actor, kind, concept and tool on `doc-run`. On a
-  database whose memory schema predates those attributes, every such write fails with
-  TypeDB's storage error until `gecko schema-init` (or a sync, which applies the schema
-  first) runs, over HTTP, MCP and in playbooks alike. The reads keep working there, with a
-  note (`a_pre_run_facts_schema_reads_with_the_note`).
-- **Runs written before the run facts show none.** Their `actor`, `kind` and `concept_id` are
+- **A run with no recorded facts shows none.** Its `actor`, `kind` and `concept_id` are
   `null` and their `tools` empty, nothing is inferred from their items, and no `actor`,
   `kind` or `concept_id` filter matches them
   (`filtered_paging_is_complete_and_skips_unrecorded_runs`).
@@ -905,10 +826,10 @@ lands in the `llm` or `tool-derived` tier.
   can see a team belief leave a diff as `superseded` while the timeline shows no event for
   it, because its successor is another actor's private belief
   (`a_supersede_with_a_private_successor_is_hidden`).
-- **Legacy supersedes may have no effective time, or read as a correction.** A supersede
-  migrated from before bitemporality that ended after its belief's world window shows
-  `effect: {mode: "world-change", effective_at: null}`, since the migration recorded no
-  effective time. One that superseded a belief before its window started held for no
+- **A supersede may have no effective time, or read as a correction.** A supersede
+  whose belief's world window ended before the supersede was recorded shows
+  `effect: {mode: "world-change", effective_at: null}`, since no effective time was
+  recorded. One that superseded a belief before its window started held for no
   recorded time, so it shows as `correction`, which is what any as-of read shows of it
   (`legacy_supersede_shapes_are_classified`).
 - **A supersede's `run_id` is the superseding belief's run.** A supersession edge records
@@ -936,8 +857,7 @@ lands in the `llm` or `tool-derived` tier.
   visible claims hold now, or, with `known_at`, held as recorded then; otherwise it is
   `resolved` (`status_comes_from_intervals`). A future-effective supersede of a claim
   keeps it `active` until it takes effect. `known_at` counts only contradictions recorded
-  at or before it, so an undated contradiction is listed only without it
-  (`known_at_excludes_later_and_undated_contradictions`). There is no world-time `as_of`
+  at or before it (`known_at_excludes_later_contradictions`). There is no world-time `as_of`
   on the queue.
 - **A hub with several contradictions pools them by the run page's rule.** Only a
   hand-written graph has one (`contest` mints one hub per contradiction). A contradiction
@@ -1002,22 +922,6 @@ settings parses `gecko.toml`, or its own file, itself.
   same, and the list names log sources only, never a fallback data component. Its
   `no-analytic` reason also covers a claim on a retired, revoked or deprecated technique,
   which `blinded` reports as unassessed on every platform.
-- **A pre-existing `sensor` without `platform` fails the schema upgrade.** The current
-  schema requires a sensor's `platform`; a database holding a `sensor` written under the
-  earlier cyber schema, which had none, cannot apply it. Nothing in GECKO wrote sensors
-  before `gecko sync-sensors`, so only a hand-written one is affected.
-- **A one-player detection claim or disposition fails the schema upgrade.** Today's code
-  cannot produce a `technique-detection` or `alert-disposition` missing a player; an old
-  database holding one fails schema-init with TypeDB's error naming the relation, and
-  because `sync`, `sync-stix` and `sync-sensors` apply the schema first, none of them
-  runs until it is cleaned. `gecko query` is read-only, so run these in a write
-  transaction with an external TypeDB client (for example TypeDB console), then re-run
-  `schema-init`:
-
-  ```
-  match $r isa technique-detection; { not { $r links (detecting-logic: $p0); }; } or { not { $r links (detected-technique: $p1); }; } or { not { $r links (detection-claim: $p2); }; }; delete $r;
-  match $r isa alert-disposition; { not { $r links (dispositioned-logic: $p0); }; } or { not { $r links (disposition-belief: $p1); }; }; delete $r;
-  ```
 - **A type-changed concept loses its incoming extension relations until the post-sync
   writes recreate them.** A sync that retypes a concept (a changed `type_hint`) deletes
   and re-inserts it, which drops the relations other concepts held to it. The STIX
@@ -1118,7 +1022,7 @@ settings parses `gecko.toml`, or its own file, itself.
 - **Claims and verdicts move in time; documents, ATT&CK and sensors do not.** `basis` says
   so (`{ claims, verdicts, documents: current, attack: current, sensors: current }`). Under
   `?known_at=` nothing recorded later shows: not a claim, a verdict, a retraction or a
-  `rests-on` link. A legacy belief with only zero-width intervals (L5) is in no list.
+  `rests-on` link. A belief with only zero-width intervals is in no list.
 - **A verdict's time is when it was recorded,** the `valid-from` the host stamps; there is
   no alert timestamp. The trailing window ends at the point's world time.
 - **The verdict list holds only verdicts holding in the window,** newest first, at most
