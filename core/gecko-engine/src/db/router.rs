@@ -21,6 +21,9 @@ use typedb_driver::{
     TypeDBDriver, error::ConnectionError,
 };
 
+/// The database `gecko drop` and [`TypeDbRouter::delete_database`] refuse to delete.
+pub const RESERVED_DATABASE: &str = "gecko";
+
 #[derive(Debug, Error)]
 pub enum DbError {
     /// The server could not be reached.
@@ -795,7 +798,7 @@ impl TypeDbRouter {
     /// their own uniquely-named throwaway databases and must never reach this
     /// guard.
     pub async fn delete_database(&mut self, name: &str) -> Result<(), DbError> {
-        if name == "gecko" {
+        if name == RESERVED_DATABASE {
             return Err(DbError::ReservedDatabase {
                 name: name.to_string(),
             });
@@ -863,11 +866,23 @@ impl TypeDbRouter {
     /// migrating it in place.
     pub async fn apply_schema(&mut self, schema_content: &str) -> Result<(), DbError> {
         self.ensure_database().await?;
+        let current = self.database_schema().await?;
+        self.apply_schema_over(schema_content, &current).await
+    }
+
+    /// [`apply_schema`](Self::apply_schema) over a database the caller has ensured
+    /// exists, given its schema text `current` as [`database_schema`](Self::database_schema)
+    /// read it. Only the functions `current` stores are read from it, so one read serves
+    /// several fragments applied in turn, as long as no two define the same function.
+    pub async fn apply_schema_over(
+        &mut self,
+        schema_content: &str,
+        current: &str,
+    ) -> Result<(), DbError> {
         let db_name = self.config.database.clone();
         let driver = self.driver().await?;
 
-        let current = self.database_schema().await?;
-        let stored = schema_apply::stored_functions(&current).map_err(DbError::Schema)?;
+        let stored = schema_apply::stored_functions(current).map_err(DbError::Schema)?;
         let queries =
             schema_apply::plan_queries(schema_content, &stored).map_err(DbError::Schema)?;
 

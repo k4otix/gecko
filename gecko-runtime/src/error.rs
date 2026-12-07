@@ -1163,6 +1163,7 @@ mod tests {
             },
             DbError::Unreachable("refused".into()),
             DbError::Query("boom".into()),
+            DbError::SchemaRefused("[DEX16] changed annotation".into()),
             DbError::InvalidTimeout {
                 concept_id: "p".into(),
                 value: 0,
@@ -1183,6 +1184,18 @@ mod tests {
         )
         .context(outer);
         assert!(matches!(err, RuntimeError::BeliefTierWrite { .. }));
+        let refused = RuntimeError::from_db(
+            DbError::SchemaRefused("[DEX16] changed annotation".into()),
+            "localhost:1729",
+            Some("Failed to apply core schema"),
+        )
+        .context(outer);
+        assert!(matches!(refused, RuntimeError::Schema { .. }), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "Failed to sync bundle: Failed to apply core schema: \
+             TypeDB refused the schema: [DEX16] changed annotation"
+        );
         assert!(
             err.to_string()
                 .starts_with("Failed to sync bundle: inner: ")

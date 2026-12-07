@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gecko_engine::db::RouterGraphStore;
-use gecko_engine::db::router::{DbError, TypeDbRouter};
+use gecko_engine::db::router::{DbError, RESERVED_DATABASE, TypeDbRouter};
 use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
@@ -133,11 +133,20 @@ pub(crate) async fn sync_bundle_applied(
 }
 
 /// The sentence a refused schema apply on database `db` gains when the database
-/// already held a schema.
+/// already held a schema: how to drop it and initialize it again. `gecko drop` refuses
+/// the reserved database, so for that one it names a TypeDB client instead.
 pub(crate) fn stale_schema_hint(db: &str) -> String {
+    let drop = if db == RESERVED_DATABASE {
+        format!(
+            "delete it with a TypeDB client such as TypeDB Console (`gecko drop` refuses the \
+             reserved `{db}` database)"
+        )
+    } else {
+        format!("drop it (`gecko drop {db}`)")
+    };
     format!(
         "database `{db}` may hold an earlier alpha schema, which GECKO does not migrate: \
-         drop it (`gecko drop {db}`) and run `gecko schema-init`"
+         {drop} and run `gecko schema-init --database {db}`"
     )
 }
 
@@ -158,12 +167,14 @@ fn schema_failure(e: DbError, address: &str, context: &str, hint: Option<&str>) 
 /// schema, and runs each extension's init hook. Safe to re-run on every sync:
 /// unchanged types re-`define` idempotently and functions the database already holds
 /// are `redefine`d. A custom core schema must be a superset of the embedded one, which
-/// every read assumes.
+/// every read assumes. The database's schema is read once, before the core applies,
+/// and serves every fragment.
 ///
-/// When the database held a GECKO schema before the call and TypeDB refuses a
+/// When the database held GECKO's core types before the call and TypeDB refuses a
 /// statement or the commit of an embedded schema ([`DbError::SchemaRefused`]), the
-/// error gains [`stale_schema_hint`]. The hint is best-effort: `define` is additive, so
-/// a database from an earlier alpha often applies cleanly.
+/// error gains [`stale_schema_hint`]; a refused custom core schema does not. The hint
+/// is best-effort: `define` is additive, so a database from an earlier alpha often
+/// applies cleanly.
 pub(crate) async fn apply_all_schemas(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
@@ -183,38 +194,29 @@ pub(crate) async fn apply_all_schemas(
     check_extension_schemas(&core_schema, extensions)?;
 
     let address = db.address().to_string();
-    // Whether the database already held GECKO's core types, read only when the hint
-    // could apply.
-    let held_schema = if custom_schema.is_none() {
-        let read = async {
-            db.ensure_database().await?;
-            db.database_schema().await
-        };
-        let current = read
-            .await
-            .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
-        gecko_engine::db::required::defines_entity(&current, "concept")
-    } else {
-        false
+    let read = async {
+        db.ensure_database().await?;
+        db.database_schema().await
     };
-    let hint = held_schema.then(|| stale_schema_hint(db.database()));
-    let failed = |context: String| {
-        let address = address.clone();
-        let hint = hint.clone();
-        move |e: DbError| schema_failure(e, &address, &context, hint.as_deref())
-    };
-
-    db.apply_schema(&core_schema)
+    let current = read
         .await
-        .map_err(failed("Failed to apply core schema".to_string()))?;
+        .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
+    let ext_hint = gecko_engine::db::required::defines_entity(&current, "concept")
+        .then(|| stale_schema_hint(db.database()));
+    let core_hint = ext_hint.as_deref().filter(|_| custom_schema.is_none());
+
+    db.apply_schema_over(&core_schema, &current)
+        .await
+        .map_err(|e| schema_failure(e, &address, "Failed to apply core schema", core_hint))?;
     info!("Core schema applied");
 
     for ext in extensions {
         let schema = ext.schema();
         if !schema.trim().is_empty() {
-            db.apply_schema(schema)
-                .await
-                .map_err(failed(format!("Failed to apply {} schema", ext.name())))?;
+            db.apply_schema_over(schema, &current).await.map_err(|e| {
+                let context = format!("Failed to apply {} schema", ext.name());
+                schema_failure(e, &address, &context, ext_hint.as_deref())
+            })?;
             info!(extension = ext.name(), "Extension schema applied");
         }
 
@@ -640,6 +642,17 @@ mod tests {
     fn only_a_refused_schema_gets_the_rebuild_hint() {
         let hint = stale_schema_hint("kb");
         assert!(hint.contains("`gecko drop kb`"), "{hint}");
+        assert!(
+            hint.ends_with("`gecko schema-init --database kb`"),
+            "{hint}"
+        );
+        let reserved = stale_schema_hint("gecko");
+        assert!(!reserved.contains("`gecko drop gecko`"), "{reserved}");
+        assert!(reserved.contains("TypeDB client"), "{reserved}");
+        assert!(
+            reserved.ends_with("`gecko schema-init --database gecko`"),
+            "{reserved}"
+        );
         let refused = schema_failure(
             DbError::SchemaRefused("[DEX15] changed annotation".into()),
             "x",
