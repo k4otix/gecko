@@ -27,6 +27,13 @@ pub use builder::{BridgeContext, EdgeWriterLookup, GeckoRuntimeBuilder};
 pub use config::{ActorName, ActorNameError, GeckoConfig};
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
+    ActiveClaim, AnalyticReport, DEFAULT_WINDOW_SECONDS, DetectionBasis, DetectionDetail,
+    Disposition, EndReason, EndedClaim, MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, PlatformCheckStatus,
+    PlatformTelemetry, RequirementMet, RequirementReport, RuleClaimCell, RulePrecision, RuleStatus,
+    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry,
+};
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
     DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
     PrecisionWindow, RetiredTechnique, SensorRow, Sensors, SourceRecommendation, SourceStep,
@@ -76,9 +83,9 @@ pub use ops::beliefs::{
 };
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
-    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
-    DispositionOutcome, MatrixOpts, MatrixOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome,
-    SourceRecommendationOutcome,
+    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
+    DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
+    MatrixOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome, SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,

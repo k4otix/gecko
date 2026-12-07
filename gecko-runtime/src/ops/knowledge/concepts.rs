@@ -271,6 +271,45 @@ fn refused_read(err: typedb_driver::Error) -> RuntimeError {
     RuntimeError::internal("the concept read query failed", err)
 }
 
+#[cfg(feature = "cyber")]
+impl Database {
+    /// The list rows of the concepts `ids`, read on `reader` in one round trip and
+    /// keyed by concept id, `is_stale` judged against `now`; an id no concept has is
+    /// left out.
+    pub(crate) async fn concept_rows_on(
+        &self,
+        reader: &gecko_engine::db::TransactionReader,
+        attrs: ConceptAttrs,
+        ids: &std::collections::BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::BTreeMap<String, ConceptRow>, RuntimeError> {
+        use gecko_extension_api::{GraphReader, GraphValue};
+        let rows: Vec<Vec<GraphValue>> = ids
+            .iter()
+            .map(|id| vec![GraphValue::String(id.clone())])
+            .collect();
+        let docs = reader
+            .read_rows(
+                &format!(
+                    "given $id: string;\n\
+                     match $c isa concept, has concept-id $cid; $cid == $id;\n\
+                     $c isa! $t; let $et = label($t);\n{}",
+                    row_fetch(attrs)
+                ),
+                &["id".to_string()],
+                &rows,
+            )
+            .await
+            .map_err(|e| self.read_error(e, "reading the detection rules"))?;
+        docs.iter()
+            .map(|doc| {
+                let row = concept_row(doc, now)?;
+                Ok((row.concept_id.clone(), row))
+            })
+            .collect()
+    }
+}
+
 impl Database {
     /// A failed concept read over `db`: a lost connection as such, anything else an
     /// internal error, since the caller sent no query.

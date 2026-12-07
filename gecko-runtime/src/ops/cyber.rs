@@ -4,9 +4,10 @@
 
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
-    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionVerdict,
-    DispositionReply, DispositionRequest, Matrix, MatrixRequest, NavigatorLayer, Precision,
-    PrecisionRequest, PrecisionWindow, Sensors, SourceRecommendation,
+    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionBasis,
+    DetectionDetail, DetectionVerdict, DispositionReply, DispositionRequest, Matrix, MatrixRequest,
+    NavigatorLayer, Precision, PrecisionRequest, PrecisionWindow, RuleSummary, Sensors,
+    SourceRecommendation,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
@@ -14,6 +15,8 @@ use gecko_extension_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::ops::knowledge::{ConceptAttrs, ConceptDoc, ConceptRow};
+use crate::ops::non_blank;
 use crate::ops::session::MemSession;
 use crate::ops::sync::require_cyber;
 use crate::{Database, RuntimeInner};
@@ -222,6 +225,63 @@ pub struct MatrixOpts {
     pub known_at: Option<DateTime<Utc>>,
 }
 
+/// The arguments of [`Database::cyber_detections`] and [`Database::cyber_detection`].
+#[derive(Debug, Clone, Default)]
+pub struct DetectionOpts {
+    /// The trailing window whose verdicts count; 7 days when absent.
+    pub window: Option<PrecisionWindow>,
+    /// Reads the claims and verdicts holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// One detection rule in the list: its document row and its state at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DetectionRow {
+    #[serde(flatten)]
+    pub row: ConceptRow,
+    #[serde(flatten)]
+    pub summary: RuleSummary,
+}
+
+/// Every detection rule of one database, as the actor sees them at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DetectionsOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    pub basis: DetectionBasis,
+    pub window_seconds: u64,
+    pub declared_platforms: Vec<String>,
+    /// By concept id.
+    pub rules: Vec<DetectionRow>,
+    pub notes: Vec<String>,
+}
+
+/// One detection rule in full: its document and its state at the point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DetectionOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    /// Its document, as currently synced.
+    pub rule: ConceptDoc,
+    #[serde(flatten)]
+    pub detail: DetectionDetail,
+}
+
 /// The arguments of [`Database::precision`].
 #[derive(Debug, Clone)]
 pub struct PrecisionOpts {
@@ -345,6 +405,94 @@ impl Database {
             out.known_at,
             &out.matrix,
         ))
+    }
+
+    /// Every detection rule at the requested point: the plain documents tagged
+    /// `detection` and every concept with a claim or verdict the actor can see, each
+    /// with its document row, status, holding claims and precision over the window.
+    pub async fn cyber_detections(
+        &self,
+        opts: DetectionOpts,
+    ) -> Result<DetectionsOutcome, RuntimeError> {
+        let doing = "reading the detection rules";
+        require_cyber(&self.inner.extensions()?)?;
+        let now = Utc::now();
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
+        let window = opts.window.unwrap_or(PrecisionWindow::DEFAULT);
+        let mut db = self.inner.router(&self.name);
+        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
+        let reader = self.snapshot(doing).await?;
+        let found = detect::detections(&reader, &ActorId::new(self.actor.as_str()), &point, window)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let ids = found.rules.keys().cloned().collect();
+        let mut rows = self.concept_rows_on(&reader, attrs, &ids, now).await?;
+        let rules = found
+            .rules
+            .into_iter()
+            .map(|(id, summary)| {
+                let row = rows.remove(&id).ok_or_else(|| RuntimeError::Internal {
+                    message: format!("{doing}: the rule `{id}` has no concept row"),
+                    source: None,
+                })?;
+                Ok(DetectionRow { row, summary })
+            })
+            .collect::<Result<Vec<_>, RuntimeError>>()?;
+        Ok(DetectionsOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            basis: found.basis,
+            window_seconds: found.window_seconds,
+            declared_platforms: found.declared_platforms,
+            rules,
+            notes: found.notes,
+        })
+    }
+
+    /// The detection rule `id` in full at the requested point: its document, holding
+    /// and ended claims, telemetry checklists, verdicts in the window and precision.
+    /// Any concept answers, retired or not; anything else is not found.
+    pub async fn cyber_detection(
+        &self,
+        id: &str,
+        opts: DetectionOpts,
+    ) -> Result<DetectionOutcome, RuntimeError> {
+        let doing = "reading a detection rule";
+        require_cyber(&self.inner.extensions()?)?;
+        non_blank("id", id)?;
+        let now = Utc::now();
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
+        let window = opts.window.unwrap_or(PrecisionWindow::DEFAULT);
+        let mut db = self.inner.router(&self.name);
+        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
+        let reader = self.snapshot(doing).await?;
+        let rule = self
+            .concept_doc_on(&reader, attrs, id, now)
+            .await?
+            .ok_or_else(|| RuntimeError::NotFound {
+                resource: "concept".to_string(),
+                id: id.to_string(),
+                message: format!("concept `{id}` not found"),
+            })?;
+        let detail = detect::detection(
+            &reader,
+            &ActorId::new(self.actor.as_str()),
+            &point,
+            window,
+            id,
+        )
+        .await
+        .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(DetectionOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            rule,
+            detail,
+        })
     }
 
     /// The runtime error for a detect failure while `doing`.
