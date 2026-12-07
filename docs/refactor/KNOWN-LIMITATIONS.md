@@ -1084,3 +1084,31 @@ settings parses `gecko.toml`, or its own file, itself.
   takes 2.50 s with the `uses` diff against 2.24 s without it, a re-sync that drops 1000
   `uses` relationships takes 2.32 s (`stix_full_bundle_resync_drops_many_uses_links`),
   and the first sync about 160 s either way. 20.1's matrix lists 15 tactics.
+
+## cyber-gecko Detection Rules workbench
+
+`GET /cyber/detections` and `GET /cyber/detection?id=` (`Database::cyber_detections`,
+`cyber_detection`).
+
+- **Which concepts are rules.** The list holds every plain concept (not a STIX object or
+  other subtype) tagged `detection` that is not a playbook (`type: playbook`, or one with
+  an `engine`), plus every concept, of any type, with a claim or verdict the actor can see
+  that existed at the point. A playbook someone claimed against is listed; one only tagged
+  is not. A retired rule keeps only its id, containment and `retired-at`, so its row has
+  no title or tags.
+- **Claims and verdicts move in time; documents, ATT&CK and sensors do not.** `basis` says
+  so (`{ claims, verdicts, documents: current, attack: current, sensors: current }`). Under
+  `?known_at=` nothing recorded later shows: not a claim, a verdict, a retraction or a
+  `rests-on` link. A legacy belief with only zero-width intervals (L5) is in no list.
+- **A verdict's time is when it was recorded,** the `valid-from` the host stamps; there is
+  no alert timestamp. The trailing window ends at the point's world time.
+- **The verdict list holds only verdicts holding in the window,** newest first, at most
+  100 (`MAX_DISPOSITIONS`) with an exact `dispositions_total`; precision is computed over
+  all of them. A retracted or corrected verdict leaves both the list and precision, so a
+  concept whose only link is a retracted verdict stays listed with no verdicts and
+  `precision.precision: null`. Older verdicts need a wider `?window=`.
+- **Ended claims** are capped at 100 (`MAX_ENDED_CLAIMS`) with an exact total. Their
+  `reason` follows `GET /memory/diff`: the earliest retraction or supersession recorded by
+  the point (a supersession on a tie), else `expired`.
+- **`/cyber/detections` is unpaged;** it is bounded by the number of rules in the
+  database. Studio filters it client-side.
