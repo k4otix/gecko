@@ -106,6 +106,13 @@ pub enum RegistryError {
         mode: &'static str,
         label: String,
     },
+    #[error(
+        "extension `{extension}` has a `{mode}` statement; an extension schema is a `define` fragment, and a changed type is met by rebuilding the database"
+    )]
+    NotDefineOnly {
+        extension: String,
+        mode: &'static str,
+    },
     #[error("extension `{extension}` is not registered; the belief-edge registry needs its schema")]
     MemMissing { extension: String },
 }
@@ -166,6 +173,7 @@ impl BeliefEdgeRegistry {
             }
             check_no_base_modification(ext.name, stmts, &base_types, &base_fns)?;
             check_no_reparenting(ext.name, stmts, &base_types)?;
+            check_define_only(ext.name, stmts)?;
         }
 
         let mut by_relation: HashMap<String, (String, BeliefEdgeDecl)> = HashMap::new();
@@ -322,6 +330,26 @@ fn check_no_base_modification(
         }
     }
     Ok(())
+}
+
+/// Refuses any `undefine` or `redefine` statement left in an extension's schema: a schema
+/// is a `define` fragment (D-ALPHA), and the engine redefines changed functions itself.
+fn check_define_only(extension: &str, stmts: &[Statement]) -> Result<(), RegistryError> {
+    match stmts
+        .iter()
+        .map(Statement::mode)
+        .find(|m| *m != Mode::Define)
+    {
+        Some(mode) => Err(RegistryError::NotDefineOnly {
+            extension: extension.to_owned(),
+            mode: if mode == Mode::Undefine {
+                "undefine"
+            } else {
+                "redefine"
+            },
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuses an extension statement that is about a type in `base_types` and has a `sub`
@@ -650,16 +678,28 @@ mod tests {
     }
 
     #[test]
-    fn accepts_an_extension_that_modifies_only_its_own_types() {
+    fn refuses_an_extension_that_undefines_or_redefines_its_own_types() {
         let decls = [decl("probe-link")];
-        let schema = with_extra(
-            &with_extra(
-                PROBE_SCHEMA,
-                Some("undefine owns probe-note from probe-link;"),
+        for (later, mode) in [
+            ("undefine owns probe-note from probe-link;", "undefine"),
+            ("redefine relation probe-link @abstract;", "redefine"),
+            (
+                "redefine relation probe-link relates subject as superseded;",
+                "redefine",
             ),
-            Some("redefine relation probe-link @abstract;"),
-        );
-        build(&[frag("probe-ext", &schema, &decls)]).expect("builds");
+            ("redefine attribute probe-note value integer;", "redefine"),
+        ] {
+            match build_with_extra("probe-ext", PROBE_SCHEMA, Some(later), &decls) {
+                Err(RegistryError::NotDefineOnly {
+                    extension,
+                    mode: got,
+                }) => {
+                    assert_eq!(extension, "probe-ext", "{later}");
+                    assert_eq!(got, mode, "{later}");
+                }
+                other => panic!("{later}: expected NotDefineOnly, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1003,36 +1043,17 @@ mod tests {
     #[test]
     fn refuses_a_subtype_relation() {
         let decls = [decl("my-edge")];
-        for (schema, later) in [
-            (
-                "define relation my-edge sub supersession, relates claim, relates subject;",
-                None,
-            ),
-            (
-                "define relation my-edge, relates claim, relates subject; relation parent-edge, relates claim, relates subject;",
-                Some("redefine relation my-edge sub parent-edge;"),
-            ),
-            (
-                "define relation my-edge, relates claim, relates subject; my-edge sub supersession;",
-                None,
-            ),
-            (
-                "define relation my-edge @doc('a;b'), sub supersession, relates claim;",
-                None,
-            ),
-            (
-                "define relation my-edge, relates claim, relates subject; my-edge@abstract, sub supersession;",
-                None,
-            ),
-            (
-                "define relation my-edge@abstract, sub supersession, relates claim, relates subject;",
-                None,
-            ),
+        for schema in [
+            "define relation my-edge sub supersession, relates claim, relates subject;",
+            "define relation my-edge, relates claim, relates subject; my-edge sub supersession;",
+            "define relation my-edge @doc('a;b'), sub supersession, relates claim;",
+            "define relation my-edge, relates claim, relates subject; my-edge@abstract, sub supersession;",
+            "define relation my-edge@abstract, sub supersession, relates claim, relates subject;",
         ] {
-            let err = build_with_extra("probe-ext", schema, later, &decls).unwrap_err();
+            let err = build_with_extra("probe-ext", schema, None, &decls).unwrap_err();
             assert!(
                 matches!(err, RegistryError::SubtypedRelation { .. }),
-                "{schema} / {later:?}: {err:?}"
+                "{schema}: {err:?}"
             );
         }
     }
@@ -1040,29 +1061,15 @@ mod tests {
     #[test]
     fn refuses_a_relates_as_role() {
         let decls = [decl("my-edge")];
-        let base = "define relation my-edge, relates claim, relates subject;";
-        for (schema, later) in [
-            (
-                "define relation my-edge, relates claim, relates subject as superseded;",
-                None,
-            ),
-            (
-                "define relation my-edge, relates claim; my-edge relates subject as superseded;",
-                None,
-            ),
-            (
-                base,
-                Some("redefine relation my-edge relates subject as superseded;"),
-            ),
-            (
-                "define relation my-edge, relates claim; my-edge@doc(\"x\") relates subject as superseded;",
-                None,
-            ),
+        for schema in [
+            "define relation my-edge, relates claim, relates subject as superseded;",
+            "define relation my-edge, relates claim; my-edge relates subject as superseded;",
+            "define relation my-edge, relates claim; my-edge@doc(\"x\") relates subject as superseded;",
         ] {
-            let err = build_with_extra("probe-ext", schema, later, &decls).unwrap_err();
+            let err = build_with_extra("probe-ext", schema, None, &decls).unwrap_err();
             assert!(
                 matches!(err, RegistryError::RoleAlias { .. }),
-                "{schema} / {later:?}: {err:?}"
+                "{schema}: {err:?}"
             );
         }
     }
@@ -1121,25 +1128,12 @@ mod tests {
 
     #[test]
     fn refuses_memory_item_players() {
-        for (extra, later) in [
-            ("  entity sighting sub execution-episode;\n", None),
-            (
-                "  entity sighting;\n  sighting sub execution-episode;\n",
-                None,
-            ),
-            (
-                "  entity Mid sub execution-episode;\n  entity sighting;\n",
-                Some("redefine entity sighting sub Mid;"),
-            ),
-            (
-                "  entity Mid sub execution-episode;\n  entity sighting sub Mid;\n",
-                None,
-            ),
-            (
-                "  entity _mid sub execution-episode;\n  entity sighting sub _mid;\n",
-                None,
-            ),
-            ("  entity sighting@abstract, sub execution-episode;\n", None),
+        for extra in [
+            "  entity sighting sub execution-episode;\n",
+            "  entity sighting;\n  sighting sub execution-episode;\n",
+            "  entity Mid sub execution-episode;\n  entity sighting sub Mid;\n",
+            "  entity _mid sub execution-episode;\n  entity sighting sub _mid;\n",
+            "  entity sighting@abstract, sub execution-episode;\n",
         ] {
             let schema = format!("{PROBE_SCHEMA}{extra}");
             for player in [
@@ -1150,14 +1144,14 @@ mod tests {
                 "sighting",
             ] {
                 let decls = [decl_with_player("probe-link", player)];
-                let err = build_with_extra("probe-ext", &schema, later, &decls).unwrap_err();
+                let err = build_with_extra("probe-ext", &schema, None, &decls).unwrap_err();
                 assert!(
                     matches!(err, RegistryError::MemoryItemPlayer { .. }),
-                    "{extra} / {later:?} / {player}: {err:?}"
+                    "{extra} / {player}: {err:?}"
                 );
             }
             let decls = [decl_with_player("probe-link", "concept")];
-            build_with_extra("probe-ext", &schema, later, &decls)
+            build_with_extra("probe-ext", &schema, None, &decls)
                 .expect("concept is not a memory item");
         }
 
