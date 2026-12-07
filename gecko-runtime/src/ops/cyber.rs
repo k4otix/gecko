@@ -295,6 +295,7 @@ pub struct NeighborhoodOpts {
     pub include_retired: Option<bool>,
     /// The node cap, the seed included.
     pub max_nodes: Option<usize>,
+    /// The edge cap.
     pub max_edges: Option<usize>,
     /// Reads the claims holding at this world time.
     pub as_of: Option<DateTime<Utc>>,
@@ -306,6 +307,7 @@ pub struct NeighborhoodOpts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NeighborhoodOutcome {
+    /// The database the read ran against.
     pub database: String,
     /// The actor the read ran as.
     pub actor: String,
@@ -313,9 +315,11 @@ pub struct NeighborhoodOutcome {
     pub as_of: Option<DateTime<Utc>>,
     /// The recorded time asked for, if any.
     pub known_at: Option<DateTime<Utc>>,
+    /// What each part of the graph was read at.
     pub basis: NeighborhoodBasis,
     /// The seed's concept id.
     pub seed: String,
+    /// The hops walked from the seed.
     pub hops: u8,
     /// By hop, then concept id; the seed first.
     pub nodes: Vec<GraphNode>,
@@ -347,12 +351,15 @@ pub struct StixCatalogOpts {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StixCatalogOutcome {
+    /// The database the read ran against.
     pub database: String,
     /// Every match, not only this page.
     pub total: u64,
     /// True exactly when `next_cursor` is set.
     pub has_more: bool,
+    /// The cursor of the next page, set exactly when more rows follow.
     pub next_cursor: Option<String>,
+    /// This page's objects, in catalog order.
     pub rows: Vec<StixRow>,
 }
 

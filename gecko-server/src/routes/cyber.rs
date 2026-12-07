@@ -12,8 +12,9 @@ use gecko_runtime::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod, DetectionOpts,
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
     KebabDerivationMethod, KebabVisibility, MatrixOpts, MatrixOutcome, NavigatorLayer,
-    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource, SensorsOutcome,
-    SourceRecommendationOutcome, Visibility, kebab,
+    NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
+    ProvenanceSource, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
+    StixCatalogOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -100,6 +101,62 @@ impl From<MatrixQuery> for MatrixOpts {
             known_at: q.known_at,
         }
     }
+}
+
+/// What the STIX catalog lists: the filters, the page size and the page to resume at.
+#[derive(Deserialize, JsonSchema)]
+pub struct StixQuery {
+    /// Comma-separated STIX kinds to list; every kind when absent.
+    #[serde(rename = "type")]
+    pub kinds: Option<String>,
+    /// A case-insensitive substring of the title, ATT&CK id or STIX id.
+    pub q: Option<String>,
+    /// A stored platform value, compared case-insensitively.
+    pub platform: Option<String>,
+    /// A tactic's ATT&CK id: lists the techniques linked to it.
+    pub tactic: Option<String>,
+    /// Includes revoked, deprecated and retired objects; `false` when absent.
+    pub include_retired: Option<bool>,
+    /// The page size; 50 when absent, at most 200.
+    pub limit: Option<usize>,
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
+
+impl From<StixQuery> for StixCatalogOpts {
+    fn from(q: StixQuery) -> Self {
+        StixCatalogOpts {
+            kinds: q.kinds,
+            q: q.q,
+            platform: q.platform,
+            tactic: q.tactic,
+            include_retired: q.include_retired.unwrap_or(false),
+            limit: q.limit,
+            cursor: q.cursor,
+        }
+    }
+}
+
+/// The concept a neighborhood is walked around, how far, and the point its claims
+/// are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct NeighborhoodQuery {
+    /// The seed's concept id.
+    pub id: String,
+    /// `1` or `2`; `1` when absent.
+    pub hops: Option<u8>,
+    /// Comma-separated edge kinds to walk; the default set when absent.
+    pub edges: Option<String>,
+    /// Admits revoked, deprecated and retired neighbors over any edge.
+    pub include_retired: Option<bool>,
+    /// The node cap, the seed included.
+    pub max_nodes: Option<usize>,
+    /// The edge cap.
+    pub max_edges: Option<usize>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
 }
 
 /// The point a detections read evaluates claims and verdicts at, and the window
@@ -282,6 +339,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         detection,
     )
+    .get(
+        "/api/v0/db/{db}/cyber/stix",
+        Op {
+            id: "cyberStix",
+            summary: "A page of the synced STIX objects, filtered by kind, text, platform and tactic",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        stix,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/stix/neighborhood",
+        Op {
+            id: "cyberStixNeighborhood",
+            summary: "The typed ego-graph around one concept, with detection edges from the claims visible to the reader at a point",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        stix_neighborhood,
+    )
     .post(
         "/api/v0/db/{db}/cyber/claim",
         Op {
@@ -408,6 +485,32 @@ async fn precision(
         window,
     };
     Ok(ApiJson(db.precision(opts).await?))
+}
+
+async fn stix(
+    _: CyberEnabled,
+    PlainDb(db): PlainDb,
+    ApiQuery(q): ApiQuery<StixQuery>,
+) -> ApiResult<StixCatalogOutcome> {
+    Ok(ApiJson(db.cyber_stix(q.into()).await?))
+}
+
+async fn stix_neighborhood(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<NeighborhoodQuery>,
+) -> ApiResult<NeighborhoodOutcome> {
+    let id = required_id(&q.id)?;
+    let opts = NeighborhoodOpts {
+        hops: q.hops,
+        edges: q.edges,
+        include_retired: q.include_retired,
+        max_nodes: q.max_nodes,
+        max_edges: q.max_edges,
+        as_of: q.as_of,
+        known_at: q.known_at,
+    };
+    Ok(ApiJson(db.cyber_neighborhood(id, opts).await?))
 }
 
 async fn claim(

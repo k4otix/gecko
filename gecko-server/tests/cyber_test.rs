@@ -620,3 +620,167 @@ async fn detection_echoes_as_of_and_known_at() {
     assert_eq!(one["window_seconds"], 60, "{one}");
     assert_eq!(one["status"], "unmapped", "{one}");
 }
+
+/// The `concept_id` of the first catalog row.
+async fn first_stix_id(name: &str) -> String {
+    let (status, page) = cyber(Method::GET, name, "stix?type=attack-pattern&limit=1", None).await;
+    assert_eq!(status, 200, "{page}");
+    page["rows"][0]["concept_id"]
+        .as_str()
+        .expect("a catalog row")
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stix_catalog_lists_and_pages() {
+    let db = seeded().await;
+    let app = state_with(cyber_runtime(), ServerConfig::default());
+    let path = format!("/api/v0/db/{}/cyber/stix", db.0);
+    let (status, page) = send(app.clone(), Method::GET, &format!("{path}?limit=2"), None).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["database"], db.0.as_str());
+    assert_eq!(page["rows"].as_array().map(Vec::len), Some(2), "{page}");
+    let total = page["total"].as_u64().expect("total");
+    assert!(total > 2, "{page}");
+    assert_eq!(page["has_more"], true, "{page}");
+    let cursor = page["next_cursor"].as_str().expect("a next cursor");
+    let (status, next) = send(
+        app.clone(),
+        Method::GET,
+        &format!("{path}?limit=2&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["total"], page["total"], "{next}");
+    assert_ne!(next["rows"], page["rows"], "{next}");
+    let (status, all) = send(app, Method::GET, &format!("{path}?limit=200"), None).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["has_more"], false, "{all}");
+    assert!(all["next_cursor"].is_null(), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stix_catalog_refuses_view_as() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "stix?view_as=x", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "view_as", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stix_catalog_bad_type_is_400() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "stix?type=sensor", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "type", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stix_catalog_foreign_cursor_is_400() {
+    let db = seeded().await;
+    let app = state_with(cyber_runtime(), ServerConfig::default());
+    let path = format!("/api/v0/db/{}/cyber/stix", db.0);
+    let (status, page) = send(
+        app.clone(),
+        Method::GET,
+        &format!("{path}?type=attack-pattern&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    let cursor = page["next_cursor"].as_str().expect("a next cursor");
+    let (status, body) = send(
+        app,
+        Method::GET,
+        &format!("{path}?type=tactic&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "cursor", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighborhood_accepts_view_as_and_names_the_actor() {
+    let db = seeded().await;
+    let seed = first_stix_id(&db.0).await;
+    let tail = format!("stix/neighborhood?id={seed}");
+    let (status, n) = cyber(Method::GET, &db.0, &tail, None).await;
+    assert_eq!(status, 200, "{n}");
+    assert_eq!(n["database"], db.0.as_str());
+    assert_eq!(n["seed"], seed.as_str(), "{n}");
+    assert_eq!(n["nodes"][0]["concept_id"], seed.as_str(), "{n}");
+    assert_eq!(n["basis"]["claims"], "current", "{n}");
+    let (status, theirs) = cyber(Method::GET, &db.0, &format!("{tail}&view_as=bob"), None).await;
+    assert_eq!(status, 200, "{theirs}");
+    assert_eq!(theirs["actor"], "bob");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighborhood_unknown_seed_is_404() {
+    let db = seeded().await;
+    let (status, body) = cyber(
+        Method::GET,
+        &db.0,
+        "stix/neighborhood?id=stix/attack-pattern/nope",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighborhood_blank_seed_is_400() {
+    let db = seeded().await;
+    let (status, body) = cyber(Method::GET, &db.0, "stix/neighborhood?id=%20", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["field"], "id", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighborhood_bad_params_are_400() {
+    let db = seeded().await;
+    let seed = first_stix_id(&db.0).await;
+    for (param, field) in [
+        ("hops=3", "hops"),
+        ("edges=uses,uses", "edges"),
+        ("edges=", "edges"),
+    ] {
+        let tail = format!("stix/neighborhood?id={seed}&{param}");
+        let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 400, "{param}: {body}");
+        assert_eq!(body["error"]["field"], field, "{param}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn neighborhood_hops_out_of_u8_is_400() {
+    let db = seeded().await;
+    let seed = first_stix_id(&db.0).await;
+    for hops in ["300", "x"] {
+        let tail = format!("stix/neighborhood?id={seed}&hops={hops}");
+        let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 400, "{hops}: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{hops}: {body}");
+        assert_eq!(body["error"]["field"], "hops", "{hops}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stix_routes_are_403_without_cyber() {
+    let db = created().await;
+    for tail in ["stix", "stix/neighborhood?id=x"] {
+        let (status, body) = send(
+            state(ServerConfig::default()),
+            Method::GET,
+            &format!("/api/v0/db/{}/cyber/{tail}", db.0),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
+    }
+}
