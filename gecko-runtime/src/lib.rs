@@ -81,9 +81,9 @@ pub use ops::cyber::{
     SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{
-    BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,
-    ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE, MAX_CONCEPT_PAGE,
-    MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter, Verification,
+    BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
+    ConceptLink, ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE,
+    MAX_CONCEPT_PAGE, MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter, Verification,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
