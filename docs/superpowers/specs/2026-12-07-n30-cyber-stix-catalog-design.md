@@ -102,12 +102,14 @@ full threat-to-telemetry graph, and picked A for the walk.
 - All TQL parameterized. Relation and role labels come from `RelShape` (fixed schema
   identifiers, the only text interpolated); values go through `given` rows.
 - `[QUA8]`: `cyber-object` owns none of `platform`, `kill-chain-phase`,
-  `tactic-shortname`. Subtype-specific attributes are read with subtype-scoped queries.
+  `tactic-shortname`, and plain `concept` owns none of `attack-id`, `retired-attack-id`,
+  `revoked`, `deprecated`. Subtype-specific attributes are read with subtype-scoped
+  queries; a variable that may bind a plain concept never fetches a cyber attribute.
 - Liveness: ingest writes explicit `false` for `revoked` and `deprecated`, and moves a
   retired object's ATT&CK id to `retired-attack-id`. **Live** = `revoked != true`,
   `deprecated != true`, and no `retired-at`. Never `is_some()`.
-- Visibility: `visible_to_actor` (team, shared, or owned) on every claim read, through the
-  read-only `VISIBLE_TO_AID` shape; never create an `agent`.
+- Visibility: `gecko_extension_api::visibility::visible_to_actor` (team, shared, or
+  owned) on every claim read; never create an `agent`.
 - Holding: `BitemporalPoint::held_at_clause` (inlined, not the `holds-at` function call),
   dedup by `belief_id` in Rust (overlapping intervals emit more than one row).
 - `BTreeMap`/`BTreeSet` on every output and capping path.
@@ -146,11 +148,15 @@ detection strategies and analytics are out (telemetry; see Non-goals).
 |---|---|---|
 | `type` | comma-separated `StixKind`s | all kinds |
 | `q` | case-insensitive substring of the title, ATT&CK id, STIX id, and (when retired rows are included) `retired-attack-id` | none; trimmed, `1..=200` chars after trim, blank is `400` |
-| `platform` | exact stored `platform` value, compared case-insensitively | none; a kind without platforms never matches |
-| `tactic` | a tactic's ATT&CK id (`TA0002`): techniques linked to it by `technique-tactic` | none; non-techniques never match. An unknown tactic id matches nothing (`200`, empty) |
+| `platform` | a stored `platform` value, compared case-insensitively | none; a kind without platforms never matches |
+| `tactic` | a tactic's ATT&CK id (`TA0002`), compared case-insensitively: techniques linked to it by `technique-tactic` | none; non-techniques never match. An unknown tactic id matches nothing (`200`, empty) |
 | `include_retired` | include revoked, deprecated and retired objects | `false` |
 | `limit` | page size | `50`, `1..=200` (`MAX_STIX_PAGE`) |
 | `cursor` | the previous page's `next_cursor` | none |
+
+`q`, `platform` and `tactic` are trimmed; one that is blank after trimming, or longer
+than 200 chars, is `400 INVALID_INPUT` naming it. A blank, unknown or duplicate `type`
+token is `400`.
 
 ### Order
 
@@ -161,9 +167,11 @@ Each matching row has a sort key `(rank, kind, attack_key, title_key, concept_id
   `2` otherwise. Quick Jump on `T1059` puts T1059 first.
 - `kind` in the `StixKind` order above.
 - `attack_key` sorts rows with an ATT&CK id (live or retired) first, by that id, as
-  matrix's `display_key`.
-- `title_key` is the lowercased title, cut at 256 bytes on a char boundary (bounds the
-  cursor). No title sorts last.
+  matrix's `display_key`, cut at 64 bytes on a char boundary.
+- `title_key` is the title lowercased **then** cut at 256 bytes on a char boundary
+  (lowercasing can grow the byte length). No title sorts last.
+- `concept_id` is never cut: catalog rows are STIX objects, whose ids `derive_id` builds
+  as `stix/<type>/<uuid>` (well under 100 bytes).
 
 ### Two-step read
 
@@ -178,10 +186,11 @@ Each matching row has a sort key `(rank, kind, attack_key, title_key, concept_id
 
 ### Cursor
 
-A new `CursorDomain::Stix` sealing the last row's sort key, `max_position` 1024 (the
-title cut plus the other key parts fit). `CursorScope` binds the canonicalized filters,
+A new `CursorDomain::Stix` sealing the last row's sort key, `max_position` 2048 (the cut
+key parts plus a derived concept id fit with room to spare, so sealing a catalog key
+never reaches the `500` in `CursorSeal::seal`). `CursorScope` binds the canonicalized filters,
 positionally: the sorted, deduplicated kind list, the trimmed lowercased `q`, the
-lowercased `platform`, `tactic`, and `include_retired`. The scope's reader is `""`
+lowercased `platform`, the uppercased `tactic`, and `include_retired`. The scope's reader is `""`
 (the catalog is viewer-independent, so a cursor is not bound to an actor). A cursor from
 another domain, database or filter set is `400 INVALID_INPUT` on `cursor`. Resume is by
 key, so a row removed between pages shifts nothing.
@@ -192,6 +201,7 @@ key, so a row removed between pages shifts nothing.
 {
   "database": "attack-prod",
   "total": 132,
+  "has_more": false,
   "rows": [{
     "concept_id": "stix/intrusion-set/<uuid>",
     "kind": "intrusion-set",
@@ -213,6 +223,8 @@ key, so a row removed between pages shifts nothing.
 }
 ```
 
+`has_more` and `next_cursor` as every other paged route (`ConceptListOutcome`):
+`has_more` is true exactly when `next_cursor` is set. `total` counts every match.
 `platforms`, `tactics` (ATT&CK ids) sorted; empty for kinds that have none. `parent` and
 `replaced_by` are concept ids. Nullable fields use `skip_serializing_if` or `null`
 consistently with `ConceptRow` (the builder's call, checked by the contract tests).
@@ -231,7 +243,8 @@ consistently with `ConceptRow` (the builder's call, checked by the contract test
 catalog row and every returned node carries one, so a client never needs another form.
 Any concept answers, retired or not, cyber subtype or plain (so a rule node can be
 expanded). A missing id or a non-concept is `404 NOT_FOUND`. The seed is always node 0,
-at `hop: 0`.
+at `hop: 0`. The seed read fetches only `entity_type` and `retired-at` on `concept`
+(`[QUA8]`); its display fields come from the enrichment step like every other node.
 
 ### Parameters
 
@@ -279,33 +292,53 @@ For each hop, for the frontier (hop 1: the seed; hop 2: every admitted hop-1 nod
 or not; `include_retired` governs admission only, so a dead technique kept over a claim
 is still expanded and reaches its replacement over `revoked-by`):
 
-1. **Plan queries from subtypes.** Bucket frontier nodes by `entity_type`. For each
+1. **Stop early.** If no node slot is left (`max_nodes` reached at hop 1), hop 2 does
+   not run: no reads, `truncated.nodes` is already true, and hop-1 ↔ hop-1 edges are
+   not returned for that request. A hub that fills the cap at hop 1 costs one hop.
+2. **Plan queries from subtypes.** Bucket frontier nodes by `entity_type`. For each
    enabled typed `EdgeKind`, run the outgoing read only for the frontier nodes whose type
    is in `source_players`, and the incoming read only for those in `target_players`;
    skip empty buckets. For `technique-detection`, run the incoming read (rules claiming
    it) for frontier `attack-pattern`s and the outgoing read (techniques it claims) for
    every frontier node (any concept can be claimed logic). A group seed runs about 3–4
    queries at hop 1; a rule seed runs 1.
-2. **Read.** Each read is one `read_rows` over the bucket's concept ids, returning
-   `(frontier_id, neighbor_id, neighbor entity_type, title, attack-id, revoked,
-   deprecated, retired-at)`. The claim read adds the belief id, entrenchment and
-   confidence, with `held_at_clause` and `visible_to_actor`; the point and actor are
-   bound in every row.
-3. **Candidates.** Every (edge, neighbor) found. Drop a non-live neighbor unless
-   `include_retired`, **except** over `technique-detection` (a claim on a dead technique
-   stays, with `live: false`) and `revoked-by` (its point is the dead object).
-4. **Admit nodes.** New neighbors (not already admitted) are ranked by
+3. **Read slim.** Each read is one `read_rows` over the bucket's concept ids. A typed
+   STIX read returns `(frontier_id, neighbor_id, neighbor entity_type, revoked,
+   deprecated, retired-at)`: every typed-relation player is a `cyber-object`, so these
+   type-check. A claim read returns `(frontier_id, neighbor_id, neighbor entity_type,
+   belief id, entrenchment, confidence)`, its neighbor bound as `concept` (no cyber
+   attributes, `[QUA8]`), with `held_at_clause` and `visible_to_actor`; the point and
+   actor are bound in every row. No title or ATT&CK id is read during the walk, so a hub's
+   duplicate hop-2 rows carry no display fields.
+4. **Candidates.** Every (edge, neighbor) found. Drop a non-live neighbor unless
+   `include_retired`, **except**:
+   - over `technique-detection`, in either direction: a claim on a dead technique, or by
+     a retired rule, stays (as in `/cyber/detections`), so liveness is not needed during
+     the walk for claim neighbors;
+   - over **outgoing** `revoked-by` (revoked → replacement, reached from the dead side):
+     a dead seed or a dead claimed technique reaches its live replacement.
+
+   **Incoming** `revoked-by` (from a live replacement back to the object it replaced)
+   has no exemption: with `include_retired=false`, a live T1059.001 does not pull in its
+   revoked predecessors.
+5. **Admit nodes.** New neighbors (not already admitted) are ranked by
    `(best EdgeKind priority reaching it, its concept id)` and admitted in that order until
    `max_nodes` is reached. All of hop 1 is ranked and admitted before hop 2 starts. At
    hop 2, claims rank first, so the rules on a group's techniques are admitted before the
    other groups that use them.
-5. **Collect edges.** Every candidate edge whose two endpoints are both admitted, deduped
+6. **Collect edges.** Every candidate edge whose two endpoints are both admitted, deduped
    by `(kind, source, target)`.
 
 **Edge boundary, stated:** `hops=1` returns the seed's star (seed ↔ hop-1 edges only).
 `hops=2` returns seed ↔ hop-1, hop-1 ↔ hop-1 and hop-1 ↔ hop-2 edges, because the hop-2
-reads run from every hop-1 node. Edges between two hop-2 nodes are never returned (that
+reads run from every hop-1 node, unless hop 1 filled the cap (step 1), when `hops=2`
+returns what `hops=1` would. Edges between two hop-2 nodes are never returned (that
 needs a third pass).
+
+**Enrich after the cap.** Once nodes and edges are fixed, two `read_rows` over the
+admitted nodes only (at most `max_nodes`): `title` and `retired-at` on `concept` for
+every node, and `attack-id`, `retired-attack-id`, `revoked`, `deprecated` on
+`cyber-object` for the admitted cyber nodes. The node's `live` is computed here.
 
 Edges are ranked by `(EdgeKind priority, source, target)` and cut at `max_edges`. Cutting
 an edge never removes a node, so a node may be returned with no edge to it; `truncated`
@@ -336,9 +369,11 @@ in `detect`, which `matrix.rs` and `detections.rs` switch to.
   "hops": 2,
   "nodes": [
     { "concept_id": "stix/intrusion-set/<uuid>", "entity_type": "intrusion-set",
-      "title": "APT29", "attack_id": "G0016", "live": true, "hop": 0 },
+      "title": "APT29", "attack_id": "G0016", "retired_attack_id": null,
+      "live": true, "hop": 0 },
     { "concept_id": "detections/encoded_powershell", "entity_type": "concept",
-      "title": "Encoded PowerShell command line", "attack_id": null, "live": true, "hop": 2 }
+      "title": "Encoded PowerShell command line", "attack_id": null,
+      "retired_attack_id": null, "live": true, "hop": 2 }
   ],
   "edges": [
     { "kind": "uses", "source": "stix/intrusion-set/<uuid>", "target": "stix/attack-pattern/<uuid>" },
@@ -354,6 +389,8 @@ in `detect`, which `matrix.rs` and `detections.rs` switch to.
   order.
 - `entity_type` is the exact schema type, as `ConceptRow.entity_type` (open: a seed may be
   any concept subtype). `live` for a plain concept is "no `retired-at`".
+- `retired_attack_id` carries a dead object's ATT&CK id (ingest moves it off
+  `attack-id`), so a dead technique kept over a claim is still labelled.
 - `edges` is a tagged enum (`#[serde(tag = "kind", rename_all = "kebab-case")]`, as
   `RequirementMet`): the typed-relation variants carry only `source`/`target`; the
   `technique-detection` variant carries the claim fields. Every variant is checked by
@@ -368,7 +405,8 @@ Generalize `uses_removals` / `UsesResync` to `link_removals` / `StixLinkResync` 
 unparameterized read of every stored pair (as `STORED_USES`), and one parameterized delete
 of each pair whose source is in the bundle (its subtype in that shape's `source_players`)
 but which the bundle no longer asserts. `StixRelations.uses_sources` becomes per-relation
-source sets. Only STIX sync writes these relations today (the migrations only sweep
+source sets, and each relation keeps `uses_removals`' empty-source guard (a bundle with
+no indicators reads nothing for `indicates`). Only STIX sync writes these relations today (the migrations only sweep
 orphans), so a deleted pair is always one a previous STIX sync wrote. `targets` is
 excluded (see Non-goals).
 
@@ -409,7 +447,11 @@ writes it); generic concept-links still survive a re-sync, and no cyber read use
 - **Unit**, neighborhood: query planning by subtype (a rule seed issues one read); hop-1
   before hop-2; claim-priority admission (a group with more techniques' users than the
   cap still keeps the rules); determinism under shuffled scripted rows; induced-edge
-  boundary (no hop-2 ↔ hop-2 edge); no dangling edges; edge cap leaving nodes;
+  boundary (no hop-2 ↔ hop-2 edge); hop 2 issues no read when hop 1 filled the cap; no
+  dangling edges; edge cap leaving nodes; a live replacement does not admit its revoked
+  predecessor without `include_retired`, and a dead seed reaches its replacement; walk
+  reads never fetch cyber attributes on a claim neighbor, and enrichment reads only
+  admitted ids;
   retired technique kept over a claim, dropped over `uses`; per-pair claim grouping and
   `is_human_verified` (a `tool-derived` claim is not human-verified); every parameter's
   `400`.
