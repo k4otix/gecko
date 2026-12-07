@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use gecko_extension_api::{ClaimsBasis, DateTime, DerivationMethod, Entrenchment, Visibility};
 use serde::{Deserialize, Serialize};
 
-use super::DetectionVerdict;
+use super::{CatalogKey, DetectionVerdict, StixKind};
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -908,4 +908,48 @@ mod workbench_tests {
                                 "sensors": [{ "concept_id": "sensors/s", "title": null }] })
         );
     }
+}
+
+/// One STIX object of the catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StixRow {
+    pub concept_id: String,
+    pub kind: StixKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stix_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Not revoked, not deprecated and not retired.
+    pub live: bool,
+    pub revoked: bool,
+    pub deprecated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<DateTime>,
+    /// Its platforms, sorted.
+    pub platforms: Vec<String>,
+    /// The ATT&CK ids of a technique's tactics, sorted.
+    pub tactics: Vec<String>,
+    /// A sub-technique's parent technique, by concept id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The object that replaced a revoked one, by concept id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+}
+
+/// One page of the STIX catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogPage {
+    /// Every match, not only this page.
+    pub total: u64,
+    pub rows: Vec<StixRow>,
+    /// The last row's key, set exactly when more rows follow.
+    pub last: Option<CatalogKey>,
 }

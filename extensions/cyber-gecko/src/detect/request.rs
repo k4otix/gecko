@@ -1,7 +1,8 @@
 //! The detect writes' and `precision`'s inputs, each checked before any I/O so a
 //! bad argument is refused by name without touching the graph.
 
-use std::num::NonZeroU64;
+use std::collections::BTreeSet;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use gecko_extension_api::{DerivationMethod, MemId, Visibility, validation};
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,260 @@ fn checked_evidence(evidence: &[MemId], op: &str) -> Result<(), DetectError> {
         return Err(DetectError::invalid("evidence", message));
     }
     Ok(())
+}
+
+/// The longest `q`, `platform` or `tactic` of a catalog request, in characters.
+pub const MAX_STIX_TEXT: usize = 200;
+
+/// The largest catalog page.
+pub const MAX_STIX_PAGE: usize = 200;
+
+/// The catalog page when a caller names no limit.
+pub const DEFAULT_STIX_PAGE: usize = 50;
+
+/// A kind of STIX object the catalog lists, declared in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StixKind {
+    IntrusionSet,
+    ThreatActor,
+    Campaign,
+    Malware,
+    Tool,
+    AttackPattern,
+    CourseOfAction,
+    Tactic,
+}
+
+impl StixKind {
+    /// Every kind, in display order.
+    pub const ALL: [StixKind; 8] = [
+        StixKind::IntrusionSet,
+        StixKind::ThreatActor,
+        StixKind::Campaign,
+        StixKind::Malware,
+        StixKind::Tool,
+        StixKind::AttackPattern,
+        StixKind::CourseOfAction,
+        StixKind::Tactic,
+    ];
+
+    /// The kind's schema label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StixKind::IntrusionSet => "intrusion-set",
+            StixKind::ThreatActor => "threat-actor",
+            StixKind::Campaign => "campaign",
+            StixKind::Malware => "malware",
+            StixKind::Tool => "tool",
+            StixKind::AttackPattern => "attack-pattern",
+            StixKind::CourseOfAction => "course-of-action",
+            StixKind::Tactic => "tactic",
+        }
+    }
+
+    /// Whether the kind's objects carry `platform` values.
+    pub fn owns_platform(self) -> bool {
+        matches!(
+            self,
+            StixKind::AttackPattern | StixKind::Malware | StixKind::Tool
+        )
+    }
+
+    /// The kind whose schema label is `raw`.
+    fn parse(raw: &str) -> Option<StixKind> {
+        Self::ALL.into_iter().find(|k| k.as_str() == raw)
+    }
+
+    /// The kind's position in [`StixKind::ALL`].
+    fn index(self) -> u8 {
+        Self::ALL
+            .iter()
+            .position(|k| *k == self)
+            .map_or(0, |i| i as u8)
+    }
+}
+
+/// What a catalog request selects, each part checked before any I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogFilter {
+    pub kinds: BTreeSet<StixKind>,
+    /// Trimmed and lowercased.
+    pub q: Option<String>,
+    /// Trimmed and lowercased.
+    pub platform: Option<String>,
+    /// Trimmed and uppercased.
+    pub tactic: Option<String>,
+    pub include_retired: bool,
+}
+
+impl CatalogFilter {
+    /// A filter, refused on a blank, unknown or repeated `kinds` token, or a `q`,
+    /// `platform` or `tactic` that is blank after trimming or over
+    /// [`MAX_STIX_TEXT`] characters. No `kinds` selects every kind.
+    pub fn new(
+        kinds: Option<&str>,
+        q: Option<&str>,
+        platform: Option<&str>,
+        tactic: Option<&str>,
+        include_retired: bool,
+    ) -> Result<CatalogFilter, DetectError> {
+        let kinds = match kinds {
+            None => StixKind::ALL.into_iter().collect(),
+            Some(list) => {
+                let mut kinds = BTreeSet::new();
+                for token in list.split(',').map(str::trim) {
+                    let kind = StixKind::parse(token).ok_or_else(|| {
+                        DetectError::invalid(
+                            "type",
+                            format!(
+                                "'type' must be a comma-separated list of {}, got `{token}`",
+                                StixKind::ALL.map(StixKind::as_str).join(", ")
+                            ),
+                        )
+                    })?;
+                    if !kinds.insert(kind) {
+                        return Err(DetectError::invalid(
+                            "type",
+                            format!("'type' names `{token}` more than once"),
+                        ));
+                    }
+                }
+                kinds
+            }
+        };
+        let text = |field: &str, raw: Option<&str>| -> Result<Option<String>, DetectError> {
+            let Some(raw) = raw else { return Ok(None) };
+            let raw = raw.trim();
+            if raw.is_empty() || raw.chars().count() > MAX_STIX_TEXT {
+                return Err(DetectError::invalid(
+                    field,
+                    format!("'{field}' must be 1 to {MAX_STIX_TEXT} characters after trimming"),
+                ));
+            }
+            Ok(Some(raw.to_string()))
+        };
+        Ok(CatalogFilter {
+            kinds,
+            q: text("q", q)?.map(|v| v.to_lowercase()),
+            platform: text("platform", platform)?.map(|v| v.to_lowercase()),
+            tactic: text("tactic", tactic)?.map(|v| v.to_uppercase()),
+            include_retired,
+        })
+    }
+
+    /// The canonical filters a cursor binds, in order: the kinds in display order
+    /// joined by `,`, `q`, `platform`, `tactic`, and `include_retired`.
+    pub fn cursor_filters(&self) -> Vec<Option<String>> {
+        let kinds = self
+            .kinds
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        vec![
+            Some(kinds),
+            self.q.clone(),
+            self.platform.clone(),
+            self.tactic.clone(),
+            Some(self.include_retired.to_string()),
+        ]
+    }
+}
+
+/// A catalog row's place in the order: the position a cursor resumes after.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CatalogKey {
+    pub(super) rank: u8,
+    pub(super) kind: StixKind,
+    pub(super) no_attack: bool,
+    pub(super) attack_key: String,
+    pub(super) no_title: bool,
+    pub(super) title_key: String,
+    pub(super) concept_id: String,
+}
+
+impl CatalogKey {
+    /// The key as bytes: `rank`, the kind's index, a flags byte, then each string as
+    /// a big-endian `u16` length and its UTF-8 bytes. A string past `u16::MAX` bytes
+    /// is cut there, which sealing it into a cursor refuses by size anyway.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let flags = u8::from(self.no_attack) | (u8::from(self.no_title) << 1);
+        let mut out = vec![self.rank, self.kind.index(), flags];
+        for s in [&self.attack_key, &self.title_key, &self.concept_id] {
+            let bytes = &s.as_bytes()[..s.len().min(usize::from(u16::MAX))];
+            out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    /// The key `bytes` encode, or `None` for any malformed or trailing byte.
+    pub fn from_bytes(bytes: &[u8]) -> Option<CatalogKey> {
+        let (&rank, rest) = bytes.split_first()?;
+        let (&kind, rest) = rest.split_first()?;
+        let (&flags, mut rest) = rest.split_first()?;
+        if rank > 2 || flags > 0b11 {
+            return None;
+        }
+        let kind = *StixKind::ALL.get(usize::from(kind))?;
+        let mut strings = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (len, tail) = rest.split_first_chunk::<2>()?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            let text = tail.get(..len)?;
+            strings.push(String::from_utf8(text.to_vec()).ok()?);
+            rest = &tail[len..];
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        let concept_id = strings.pop()?;
+        let title_key = strings.pop()?;
+        let attack_key = strings.pop()?;
+        Some(CatalogKey {
+            rank,
+            kind,
+            no_attack: flags & 1 != 0,
+            attack_key,
+            no_title: flags & 2 != 0,
+            title_key,
+            concept_id,
+        })
+    }
+}
+
+/// A catalog read: what to select and which page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogRequest {
+    pub filter: CatalogFilter,
+    pub limit: NonZeroUsize,
+    pub after: Option<CatalogKey>,
+}
+
+impl CatalogRequest {
+    /// A request for `limit` rows (default [`DEFAULT_STIX_PAGE`]) after `after`,
+    /// refused when `limit` is 0 or over [`MAX_STIX_PAGE`].
+    pub fn new(
+        filter: CatalogFilter,
+        limit: Option<usize>,
+        after: Option<CatalogKey>,
+    ) -> Result<CatalogRequest, DetectError> {
+        let limit = NonZeroUsize::new(limit.unwrap_or(DEFAULT_STIX_PAGE))
+            .filter(|n| n.get() <= MAX_STIX_PAGE)
+            .ok_or_else(|| {
+                DetectError::invalid(
+                    "limit",
+                    format!("'limit' must be from 1 to {MAX_STIX_PAGE}"),
+                )
+            })?;
+        Ok(CatalogRequest {
+            filter,
+            limit,
+            after,
+        })
+    }
 }
 
 #[cfg(test)]

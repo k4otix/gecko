@@ -54,6 +54,7 @@
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
+mod catalog;
 mod detections;
 mod error;
 mod matrix;
@@ -67,6 +68,7 @@ mod telemetry;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use catalog::stix_catalog;
 pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
@@ -76,8 +78,9 @@ pub use navigator::{
 };
 pub use report::*;
 pub use request::{
-    ClaimRequest, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS,
-    PrecisionRequest, PrecisionWindow,
+    CatalogFilter, CatalogKey, CatalogRequest, ClaimRequest, DEFAULT_STIX_PAGE,
+    DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, MAX_STIX_PAGE, MAX_STIX_TEXT,
+    MAX_WINDOW_SECONDS, PrecisionRequest, PrecisionWindow, StixKind,
 };
 pub use sensors_read::sensors;
 use telemetry::{
