@@ -1072,16 +1072,18 @@ settings parses `gecko.toml`, or its own file, itself.
   keys its datasets; the full version is in the layer's `attack_version` metadata and the
   matrix's `attack_version`. The layer is written for Navigator 5.3.2 and layer format 4.5,
   checked against MITRE's prose spec in tests; MITRE publishes no JSON Schema for it.
-- **A re-sync removes dropped `uses` links only.** STIX ingest skips relationships marked
-  `revoked` or `x_mitre_deprecated`, and a re-sync deletes every `uses` link whose source
-  is in the bundle but whose pair the bundle no longer asserts. Dropped links of the other
-  relation types (`mitigates`, `indicates`, `attributed-to`, `targets`, and the generic
-  concept-links) survive a re-sync until N30, which reads them.
+- **A re-sync removes dropped `uses`, `mitigates`, `indicates` and `attributed-to`
+  links.** STIX ingest skips relationships marked `revoked` or `x_mitre_deprecated`, and a
+  re-sync deletes every link of those four relations whose source is in the bundle but
+  whose pair the bundle no longer asserts. `targets` is never cleaned, since a STIX sync
+  never writes it. The generic concept-links survive a re-sync, and no cyber read uses
+  them.
 - **Measured on Enterprise ATT&CK 20.1** (local TypeDB, opt-in
   `matrix_latency_on_a_full_bundle` and `stix_full_bundle_resync_is_stable`): the matrix
   over 706 cells reads in 91 ms with no claims, 97 ms with 50, and 101–110 ms with an
   overlay; the collection read behind `versions.attack` takes 4 ms. An unchanged re-sync
-  takes 2.50 s with the `uses` diff against 2.24 s without it, a re-sync that drops 1000
+  takes 2.48 s with the `uses` diff alone and 2.51 s with the four-relation diff, against
+  2.24 s without any, a re-sync that drops 1000
   `uses` relationships takes 2.32 s (`stix_full_bundle_resync_drops_many_uses_links`),
   and the first sync about 160 s either way. 20.1's matrix lists 15 tactics.
 

@@ -264,7 +264,7 @@ impl Database {
             &extensions,
             &manifest,
             &writes,
-            Some(&cyber_gecko::stix::UsesResync(&rels)),
+            Some(&cyber_gecko::stix::StixLinkResync(&rels)),
         )
         .await
         .map_err(|e| stix_collision_guidance(self.inner.with_mode(e)))?;
