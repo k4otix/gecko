@@ -419,6 +419,9 @@ impl Database {
         let now = Utc::now();
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
         let window = opts.window.unwrap_or(PrecisionWindow::DEFAULT);
+        window
+            .cutoff(point.valid_at())
+            .map_err(|e| self.detect_error(e, doing))?;
         let mut db = self.inner.router(&self.name);
         let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let reader = self.snapshot(doing).await?;
@@ -465,6 +468,9 @@ impl Database {
         let now = Utc::now();
         let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
         let window = opts.window.unwrap_or(PrecisionWindow::DEFAULT);
+        window
+            .cutoff(point.valid_at())
+            .map_err(|e| self.detect_error(e, doing))?;
         let mut db = self.inner.router(&self.name);
         let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let reader = self.snapshot(doing).await?;
@@ -577,6 +583,26 @@ mod tests {
             ErrorCode::TypedbUnreachable,
             "{err:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_window_before_the_earliest_time_is_refused_before_connecting() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let exts: crate::Extensions = vec![mem_gecko::extension(), cyber_gecko::extension()].into();
+        assert!(rt.inner.extensions.set(exts).is_ok());
+        let db = rt.database("d");
+        let opts = || DetectionOpts {
+            window: Some(PrecisionWindow::new(60).expect("a window")),
+            as_of: Some(DateTime::<Utc>::MIN_UTC),
+            known_at: None,
+        };
+        let err = db.cyber_detections(opts()).await.expect_err("a list");
+        assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
+        let err = db
+            .cyber_detection("detections/missing", opts())
+            .await
+            .expect_err("a rule");
+        assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

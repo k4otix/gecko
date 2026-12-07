@@ -567,6 +567,19 @@ async fn detections_window_zero_is_invalid() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn detections_window_before_the_earliest_time_is_invalid() {
+    let db = seeded().await;
+    let earliest =
+        chrono::DateTime::<chrono::Utc>::MIN_UTC.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for route in ["detections?", "detection?id=detections/missing&"] {
+        let tail = format!("{route}as_of={earliest}&window=60");
+        let (status, body) = cyber(Method::GET, &db.0, &tail, None).await;
+        assert_eq!(status, 400, "{tail}: {body}");
+        assert_eq!(body["error"]["field"], "window", "{tail}: {body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn detection_unknown_id_is_404() {
     let db = seeded().await;
     let (status, body) = cyber(Method::GET, &db.0, "detection?id=detections/nope", None).await;

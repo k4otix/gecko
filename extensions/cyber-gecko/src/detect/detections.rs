@@ -3,6 +3,7 @@
 //! batched reads.
 
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDateTime;
@@ -20,7 +21,7 @@ use super::{
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
     RuleClaimCell, RulePrecision, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, field, live, live_replacements, opt_str, window_cutoff,
+    TechniqueTelemetry, field, live, live_replacements, opt_str,
 };
 
 /// The most verdicts a rule's detail lists.
@@ -107,7 +108,7 @@ pub async fn detections(
     point: &BitemporalPoint,
     window: PrecisionWindow,
 ) -> Result<Detections, DetectError> {
-    let cut = window_cutoff(point.valid_at(), window.seconds())?;
+    let cut = window.cutoff(point.valid_at())?;
     let params = Params::new(point, actor);
     let mut members: BTreeSet<String> = graph
         .read(TAGGED_RULES, &[], &[])
@@ -239,7 +240,7 @@ pub async fn detection(
     window: PrecisionWindow,
     logic_id: &str,
 ) -> Result<DetectionDetail, DetectError> {
-    let cut = window_cutoff(point.valid_at(), window.seconds())?;
+    let cut = window.cutoff(point.valid_at())?;
     let mut params = Params::new(point, actor);
     params.push("l", "string", GraphValue::from(logic_id));
     let on_logic = "match $d isa concept, has concept-id $dcid; $dcid == $l; \
@@ -359,14 +360,14 @@ pub async fn detection(
             (
                 a.entrenchment,
                 a.confidence,
-                &a.technique.concept_id,
-                &a.belief_id,
+                a.technique.concept_id.as_str(),
+                a.belief_id.as_str(),
             ),
             (
                 b.entrenchment,
                 b.confidence,
-                &b.technique.concept_id,
-                &b.belief_id,
+                b.technique.concept_id.as_str(),
+                b.belief_id.as_str(),
             ),
         )
     });
@@ -402,10 +403,13 @@ pub async fn detection(
     for row in &step1 {
         let at = required_dt(row, "at")?;
         let entry = (parse_verdict(row)?, at);
-        match held.get(&field(row, "belief_id")?) {
-            Some((_, kept)) if *kept >= at => {}
-            _ => {
-                held.insert(field(row, "belief_id")?, entry);
+        match held.entry(field(row, "belief_id")?) {
+            Entry::Occupied(kept) if kept.get().1 >= at => {}
+            Entry::Occupied(mut kept) => {
+                kept.insert(entry);
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(entry);
             }
         }
     }
@@ -555,8 +559,18 @@ fn summary(
     let mut cells: Vec<&RuleClaimCell> = claims.iter().map(|c| &c.cell).collect();
     cells.sort_by(|a, b| {
         rule_claim_order(
-            (a.entrenchment, a.confidence, &a.technique, &a.belief_id),
-            (b.entrenchment, b.confidence, &b.technique, &b.belief_id),
+            (
+                a.entrenchment,
+                a.confidence,
+                a.technique.as_str(),
+                a.belief_id.as_str(),
+            ),
+            (
+                b.entrenchment,
+                b.confidence,
+                b.technique.as_str(),
+                b.belief_id.as_str(),
+            ),
         )
     });
     let techniques: BTreeMap<&str, Option<String>> = claims
@@ -596,11 +610,11 @@ fn rule_status<'a>(
     declared: &[String],
     evaluated: &BTreeMap<Pair, PairTelemetry>,
 ) -> RuleStatus {
-    let techniques: Vec<&TechniqueRef> = techniques.collect();
-    if techniques.is_empty() {
+    let mut techniques = techniques.peekable();
+    if techniques.peek().is_none() {
         return RuleStatus::Unmapped;
     }
-    let statuses = techniques.iter().flat_map(|t| {
+    let statuses = techniques.flat_map(|t| {
         declared.iter().map(move |p| {
             if t.live {
                 evaluated
@@ -621,8 +635,8 @@ fn rule_status<'a>(
 /// Strongest first: by entrenchment strength (none below `llm`), then higher
 /// confidence (none last), then technique concept id, then belief id.
 fn rule_claim_order(
-    a: (Option<Entrenchment>, Option<f64>, &String, &String),
-    b: (Option<Entrenchment>, Option<f64>, &String, &String),
+    a: (Option<Entrenchment>, Option<f64>, &str, &str),
+    b: (Option<Entrenchment>, Option<f64>, &str, &str),
 ) -> Ordering {
     let strength = |e: Option<Entrenchment>| e.map_or(-1, |e| i16::from(e.strength()));
     strength(b.0)
@@ -861,7 +875,7 @@ fn technique(row: &Value) -> Result<TechniqueRef, DetectError> {
             ))),
         }
     };
-    let retired_at = !matches!(row.get("retired_at"), None | Some(Value::Null));
+    let retired_at = parse_dt(row, "retired_at")?.is_some();
     Ok(TechniqueRef {
         concept_id: field(row, "technique_concept_id")?,
         attack_id: opt_str(row, "attack_id"),
@@ -1372,6 +1386,16 @@ mod tests {
             (EndReason::Superseded, Some(t(600)))
         );
         assert_eq!(end_reason(&[], &[]), (EndReason::Expired, None));
+    }
+
+    #[test]
+    fn a_technique_retired_at_must_be_a_datetime() {
+        let mut row = claim("detections/a", "b1", "techniques/t", Value::Null);
+        assert!(technique(&row).expect("a technique").live);
+        row["retired_at"] = json!(ts(5));
+        assert!(!technique(&row).expect("a technique").live);
+        row["retired_at"] = json!(true);
+        assert!(matches!(technique(&row), Err(DetectError::Malformed(_))));
     }
 
     fn dt(s: &str) -> gecko_extension_api::DateTime {

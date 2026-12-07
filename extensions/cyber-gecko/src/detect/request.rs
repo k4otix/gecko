@@ -82,6 +82,15 @@ impl PrecisionWindow {
     pub fn seconds(&self) -> u64 {
         self.0.get()
     }
+
+    /// The start of this window when it ends at `end`, refused when chrono cannot
+    /// represent it.
+    pub fn cutoff(
+        &self,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> Result<chrono::DateTime<chrono::Utc>, DetectError> {
+        super::window_cutoff(end, self.seconds())
+    }
 }
 
 /// The refusal of the `window` written as `shown`.
