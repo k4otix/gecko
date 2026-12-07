@@ -1053,13 +1053,14 @@ pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId, now:
     ))
 }
 
-/// `canonical-entity($rec)` of record `rec`.
-pub(crate) fn canonical_entity_read(rec: &ConceptId) -> Read {
+/// `canonical-entity-at($rec, $t)` of record `rec` at world time `at`.
+pub(crate) fn canonical_entity_read(rec: &ConceptId, at: DateTime) -> Read {
     let mut p = Params::new();
     p.s("rid", rec.0.clone());
+    p.dt("t", at);
     p.read(
         "match $r isa concept, has concept-id $rc; $rc == $rid;
-               let $o in canonical-entity($r);
+               let $o in canonical-entity-at($r, $t);
                $o has concept-id $oid;
          fetch { \"id\": $oid };",
     )

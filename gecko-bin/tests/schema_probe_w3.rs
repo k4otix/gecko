@@ -203,14 +203,14 @@ const REDEF_CHANGED_BLAST: &str = r#"define
 "#;
 
 /// A shipped mem function, byte-identical to its text in `mem_functions.tql`.
-const SHIPPED_CANONICAL_STEP: &str = r#"define
-  fun canonical-step($rec: concept) -> { concept } @doc("The source records an asserted, provable resolution belief resolves $rec directly to, in either record role."):
+const SHIPPED_CANONICAL_STEP_AT: &str = r#"define
+  fun canonical-step-at($rec: concept, $t: datetime) -> { concept } @doc("The source records a provable resolution belief currently believed to hold at world time $t resolves $rec directly to, in either record role."):
       match
-          $res isa resolution, has belief-state "asserted";
+          $res isa resolution;
+          true == holds-at($res, $t);
           true == provably-derived($res);
           { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
-          or
-          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
+          or { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
       return { $other };
 "#;
 
@@ -261,14 +261,14 @@ async fn shipped_function_mutation_requires_redefine_not_define() {
     );
 
     // 2. Byte-identical raw `define`: also refused.
-    let shipped_body = SHIPPED_CANONICAL_STEP
+    let shipped_body = SHIPPED_CANONICAL_STEP_AT
         .strip_prefix("define\n")
         .expect("a define block");
     assert!(
         MemGecko::new().schema().contains(shipped_body),
-        "SHIPPED_CANONICAL_STEP drifted from mem_functions.tql"
+        "SHIPPED_CANONICAL_STEP_AT drifted from mem_functions.tql"
     );
-    let msg = raw_define_error(&db, SHIPPED_CANONICAL_STEP).await;
+    let msg = raw_define_error(&db, SHIPPED_CANONICAL_STEP_AT).await;
     assert!(
         msg.contains("FUN5") || msg.contains("already exists"),
         "an identical raw define of an existing fun must also be refused; got {msg}"

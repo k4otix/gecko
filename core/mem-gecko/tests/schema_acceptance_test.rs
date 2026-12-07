@@ -216,14 +216,14 @@ async fn provable_resolution_canonicalizes_without_merge() {
     .await
     .expect("insert two source records + provable resolution");
 
-    // canonical-entity() returns the transitive-closure equivalence class (the
+    // canonical-entity-at() returns the transitive-closure equivalence class (the
     // fixpoint includes the queried record itself). Both source seams collapse to
     // ONE canonical view: querying either seam yields the same {src-a, src-b} class.
     let mut canon_from_a: Vec<String> = fetch(
         &mut router,
         r#"match
              $r isa concept, has concept-id "src-a/evil.com";
-             let $o in canonical-entity($r);
+             let $o in canonical-entity-at($r, 2026-06-01T00:00:00);
            fetch { "o": $o.concept-id };"#,
     )
     .await
@@ -243,7 +243,7 @@ async fn provable_resolution_canonicalizes_without_merge() {
         &mut router,
         r#"match
              $r isa concept, has concept-id "src-b/evil.com";
-             let $o in canonical-entity($r);
+             let $o in canonical-entity-at($r, 2026-06-01T00:00:00);
            fetch { "o": $o.concept-id };"#,
     )
     .await

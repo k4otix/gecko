@@ -133,21 +133,6 @@ define
   # transitive closure over PROVABLE resolution beliefs; MUST NOT collapse probabilistic
   #   PROVABLE-ness lives on the resolution belief's `derivation` relation (derivation-method),
   #   NOT on the belief itself — join through derivation to read the method.
-  fun canonical-entity($rec: concept) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec, following only provable (type-join/cardinality/functional-dependency) resolution beliefs."):
-      match
-          { let $other in canonical-step($rec); }
-          or { let $mid in canonical-step($rec); let $other in canonical-entity($mid); };
-      return { $other };
-
-  fun canonical-step($rec: concept) -> { concept } @doc("The source records an asserted, provable resolution belief resolves $rec directly to, in either record role."):
-      match
-          $res isa resolution, has belief-state "asserted";
-          true == provably-derived($res);
-          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
-          or
-          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
-      return { $other };
-
   fun provably-derived($res: resolution) -> boolean @doc("True iff resolution belief $res is derived by a provable method: type-join, cardinality or functional-dependency."):
       match
           derivation (derived: $res, source: $src), has derivation-method $dm;
@@ -155,9 +140,9 @@ define
       return check;
 
   # ── As-of-t identity variants (read off belief-validity intervals) ───────────
-  #   The present-state canonical-entity above stays as the fast path; these $t-taking
-  #   variants answer as-of-t by gating on the resolution's currently believed
-  #   intervals, never on belief-state — which mutates on supersession.
+  #   These variants gate on the resolution's believed intervals, never on belief-state,
+  #   which mutates on supersession; the present state is canonical-entity-at at the
+  #   current time.
   fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs currently believed to hold at world time $t."):
       match
           { let $other in canonical-step-at($rec, $t); }
@@ -226,6 +211,7 @@ define
           not { $v has valid-to $vto; $vto <= $vt; };
           not { $v has recorded-to $rt; };
           let $start = $vf;
+          sort $start asc;
       return first $start;
 
   fun held-since-as-of($b: belief, $vt: datetime, $tt: datetime) -> datetime @doc("The valid-from of the interval of belief $b that, as recorded at system time $tt, contains world time $vt."):
@@ -236,6 +222,7 @@ define
           $rf <= $tt;
           not { $v has recorded-to $rt; $rt <= $tt; };
           let $start = $vf;
+          sort $start asc;
       return first $start;
 
   fun knowledge-diff($vt: datetime, $tt: datetime) -> { belief, string } @doc("The beliefs whose holding at world time $vt differs between what was recorded at system time $tt and what is believed now: 'dropped' if believed then but not now (retracted or corrected), 'added' if believed now but not then (learned late)."):

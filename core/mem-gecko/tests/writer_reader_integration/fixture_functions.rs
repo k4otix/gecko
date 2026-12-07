@@ -8,6 +8,7 @@ use gecko_extension_api::{
 };
 use mem_gecko::MemWriter;
 
+use super::provenance::SEED_AGENT;
 use super::support::{Fixture, StubEmbedder, StubIndex, belief, ctx_at, dt, storage_msg};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -82,6 +83,54 @@ async fn canonical_entity_reads_the_resolution_closure() {
             ConceptId::new("src-b/evil.com")
         ],
         "provable resolution collapses both seams into one canonical class"
+    );
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect() {
+    use gecko_extension_api::{EpistemicWriter, SupersedeMode};
+
+    let fx = Fixture::new().await;
+    // The writer's own clock is the system clock, which `canonical_entity` reads.
+    let w = fx.writer(None, None);
+
+    fx.raw_seed(
+        r#"insert
+             $ra isa concept, has concept-id "src-a/host";
+             $rb isa concept, has concept-id "src-b/host";
+             $res isa resolution, has concept-id "mem/bel/res", has belief-state "asserted";
+             $ep isa episode, has concept-id "mem/ep/rs",
+                 has event-time 2026-01-01T00:00:00, has ingest-time 2026-01-01T00:00:00;
+             derivation (derived: $res, source: $ep), has derivation-method "type-join";
+             resolves (resolution-belief: $res, record-a: $ra, record-b: $rb);"#,
+    )
+    .await;
+
+    // The resolution is replaced by a world change that takes effect tomorrow.
+    let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
+    let mut replacement = belief("a replacement", SEED_AGENT, 0.5);
+    replacement.valid_from = Some(tomorrow);
+    w.supersede(
+        &ctx_at(SEED_AGENT, chrono::Utc::now()),
+        MemId::new("mem/bel/res"),
+        replacement,
+        "the hosts diverge tomorrow",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .unwrap();
+
+    let mut canon = w
+        .canonical_entity(&ConceptId::new("src-a/host"))
+        .await
+        .unwrap();
+    canon.sort();
+    assert_eq!(
+        canon,
+        vec![ConceptId::new("src-a/host"), ConceptId::new("src-b/host")],
+        "the resolution still holds today"
     );
 
     fx.drop_db().await;

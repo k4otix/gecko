@@ -102,10 +102,11 @@ impl MemWriter {
             .collect()
     }
 
-    /// `canonical-entity($rec)` — the transitive closure over **provable**
-    /// resolutions (probabilistic ones are never collapsed).
+    /// `canonical-entity-at($rec, now)` — the transitive closure over **provable**
+    /// resolutions that hold at the writer clock's now (probabilistic ones are never
+    /// collapsed).
     pub async fn canonical_entity(&self, rec: &ConceptId) -> Result<Vec<ConceptId>> {
-        let (q, v, r) = tql::canonical_entity_read(rec);
+        let (q, v, r) = tql::canonical_entity_read(rec, self.clock.now());
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, ConceptId))
     }
