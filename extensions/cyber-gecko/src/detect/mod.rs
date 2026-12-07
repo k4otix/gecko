@@ -54,6 +54,7 @@
 //!
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
+mod detections;
 mod error;
 mod matrix;
 mod navigator;
@@ -66,6 +67,7 @@ mod telemetry;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use detections::{MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, detection, detections};
 pub use error::DetectError;
 pub use matrix::{MatrixRequest, matrix};
 pub use navigator::{

@@ -129,6 +129,15 @@ pub(crate) async fn telemetry(
     graph: &dyn GraphReader,
     pairs: &BTreeSet<Pair>,
 ) -> Result<BTreeMap<Pair, PairTelemetry>, DetectError> {
+    Ok(telemetry_with_titles(graph, pairs).await?.0)
+}
+
+/// [`telemetry`], with the title of every live sensor it read, by concept id (none
+/// when no pair has a live analytic, since no sensor is then read).
+pub(crate) async fn telemetry_with_titles(
+    graph: &dyn GraphReader,
+    pairs: &BTreeSet<Pair>,
+) -> Result<SensorTelemetry, DetectError> {
     let pair_rows: Vec<Vec<&str>> = pairs
         .iter()
         .map(|(technique, platform)| vec![technique.as_str(), platform.as_str()])
@@ -179,7 +188,10 @@ pub(crate) async fn telemetry(
         .map(|(_, id)| id.as_str())
         .collect();
     if analytic_ids.is_empty() {
-        return Ok(evaluate(pairs, &analytics, &BTreeMap::new(), &[]));
+        return Ok((
+            evaluate(pairs, &analytics, &BTreeMap::new(), &[]),
+            BTreeMap::new(),
+        ));
     }
     let id_rows: Vec<Vec<&str>> = analytic_ids.iter().map(|id| vec![*id]).collect();
     let requirement_rows = read_rows(
@@ -226,8 +238,18 @@ pub(crate) async fn telemetry(
         .map(live_sensor)
         .collect::<Result<Vec<_>, _>>()
         .map_err(DetectError::Malformed)?;
-    Ok(evaluate(pairs, &analytics, &requirements, &sensors))
+    let titles = sensors
+        .iter()
+        .map(|s| (s.concept_id.clone(), s.title.clone()))
+        .collect();
+    Ok((evaluate(pairs, &analytics, &requirements, &sensors), titles))
 }
+
+/// Each pair's evaluation, and each live sensor's title by concept id.
+pub(crate) type SensorTelemetry = (
+    BTreeMap<Pair, PairTelemetry>,
+    BTreeMap<String, Option<String>>,
+);
 
 /// A requirement read's row; the component's title is trimmed.
 fn requirement_row(row: &Value) -> Result<RequirementRow, String> {
