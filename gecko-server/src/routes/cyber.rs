@@ -7,16 +7,17 @@
 
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
+use chrono::{DateTime, Utc};
 use gecko_runtime::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
     DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, KebabVisibility,
-    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource,
-    SourceRecommendationOutcome, Visibility, kebab,
+    MatrixOpts, MatrixOutcome, NavigatorLayer, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
+    ProvenanceSource, SensorsOutcome, SourceRecommendationOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::db::{ReadDb, WriteDb};
+use crate::db::{PlainDb, ReadDb, WriteDb};
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldGuard, HoldKind, Holder};
@@ -37,8 +38,9 @@ const READ_ERRORS: [&str; 7] = [
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
-/// Errors a blindness read can answer with: a cyber read's, plus `NOT_FOUND` while
-/// the database holds no sensor file or no ATT&CK detection strategies.
+/// Errors a blindness or matrix read can answer with: a cyber read's, plus
+/// `NOT_FOUND` while the database holds no sensor file or no ATT&CK detection
+/// strategies (blindness), or when a matrix overlay names no ATT&CK object.
 const JUDGED_READ_ERRORS: [&str; 8] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
@@ -72,6 +74,31 @@ pub struct PrecisionQuery {
     pub id: String,
     /// The trailing window, in whole seconds, whose verdicts count.
     pub window: u64,
+}
+
+/// What a matrix read narrows to and marks, and the point its claims are read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct MatrixQuery {
+    /// Narrows the cells and the evaluation to one platform, spelled as ATT&CK or
+    /// the sensor file spells it.
+    pub platform: Option<String>,
+    /// Marks the techniques an adversary uses, by STIX id or ATT&CK id (e.g. `G0016`).
+    pub overlay: Option<String>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads the claims as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+impl From<MatrixQuery> for MatrixOpts {
+    fn from(q: MatrixQuery) -> Self {
+        MatrixOpts {
+            platform: q.platform,
+            overlay: q.overlay,
+            as_of: q.as_of,
+            known_at: q.known_at,
+        }
+    }
 }
 
 /// A claim that a detection logic detects a technique.
@@ -160,6 +187,36 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         precision,
     )
+    .get(
+        "/api/v0/db/{db}/cyber/sensors",
+        Op {
+            id: "cyberSensors",
+            summary: "The declared platforms, the live sensors and their fallback components that match no data component",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        sensors,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/matrix",
+        Op {
+            id: "cyberMatrix",
+            summary: "The ATT&CK matrix: every live technique, its status from the claims visible to the reader at a point, and an optional threat overlay",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        matrix,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/matrix/navigator",
+        Op {
+            id: "cyberMatrixNavigator",
+            summary: "The ATT&CK matrix as an ATT&CK Navigator layer (format 4.5), with no envelope",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        navigator,
+    )
     .post(
         "/api/v0/db/{db}/cyber/claim",
         Op {
@@ -232,6 +289,26 @@ async fn recommend_sources(
     ReadDb { db, .. }: ReadDb,
 ) -> ApiResult<SourceRecommendationOutcome> {
     Ok(ApiJson(db.recommend_sources().await?))
+}
+
+async fn sensors(_: CyberEnabled, PlainDb(db): PlainDb) -> ApiResult<SensorsOutcome> {
+    Ok(ApiJson(db.cyber_sensors().await?))
+}
+
+async fn matrix(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<MatrixQuery>,
+) -> ApiResult<MatrixOutcome> {
+    Ok(ApiJson(db.cyber_matrix(q.into()).await?))
+}
+
+async fn navigator(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<MatrixQuery>,
+) -> ApiResult<NavigatorLayer> {
+    Ok(ApiJson(db.cyber_navigator(q.into()).await?))
 }
 
 async fn precision(

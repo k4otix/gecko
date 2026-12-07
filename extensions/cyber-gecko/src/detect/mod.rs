@@ -55,19 +55,29 @@
 //! [`GeckoExtension::call_import`]: gecko_extension_api::GeckoExtension::call_import
 
 mod error;
+mod matrix;
+mod navigator;
+mod overlay;
 mod recommend;
 mod report;
 mod request;
+mod sensors_read;
 mod telemetry;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 pub use error::DetectError;
+pub use matrix::{MatrixRequest, matrix};
+pub use navigator::{
+    LAYER_VERSION, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
+    NavigatorMetadata, NavigatorTechnique, NavigatorVersions, layer,
+};
 pub use report::*;
 pub use request::{
     ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
     PrecisionWindow,
 };
+pub use sensors_read::sensors;
 use telemetry::{
     AnalyticCheck, PairTelemetry, PlatformStatus, RequirementCheck, RequirementStatus,
 };

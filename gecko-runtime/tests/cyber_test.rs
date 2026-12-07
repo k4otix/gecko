@@ -209,6 +209,109 @@ async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
     assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_sensors_lists_the_walkthrough_sensors() {
+    let name = unique("gecko_cyber_sensors");
+    let _cleanup = Cleanup(name.clone());
+    let db = cyber_runtime().database(&name);
+    let _tmp = seed(&db, true).await;
+
+    let outcome = db.cyber_sensors().await.expect("sensors");
+    assert_eq!(outcome.database, name);
+    assert_eq!(outcome.sensors.declared_platforms, ["Windows"]);
+    let ids: Vec<&str> = outcome
+        .sensors
+        .sensors
+        .iter()
+        .map(|s| s.concept_id.as_str())
+        .collect();
+    assert_eq!(ids, ["sensors/sensor/windows-sysmon"]);
+    assert_eq!(
+        outcome.sensors.sensors[0].log_sources,
+        ["WinEventLog:PowerShell", "WinEventLog:Sysmon"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_sensors_without_a_sensor_file_is_empty() {
+    let name = unique("gecko_cyber_sensors_none");
+    let _cleanup = Cleanup(name.clone());
+    let db = cyber_runtime().database(&name);
+    let _tmp = seed(&db, false).await;
+
+    let outcome = db
+        .cyber_sensors()
+        .await
+        .expect("no sensor file is not an error");
+    assert!(outcome.sensors.declared_platforms.is_empty());
+    assert!(outcome.sensors.sensors.is_empty());
+    assert!(outcome.sensors.stale_components.is_empty());
+}
+
+mod stix_resync {
+    use super::*;
+    use gecko_runtime::{QueryOpts, QueryPayload};
+    use serde_json::{Value, json};
+
+    const GROUP: &str = "intrusion-set--00000000-0000-4000-8000-0000000000f1";
+    const T1: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f2";
+    const T2: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f3";
+
+    fn object(ty: &str, id: &str, attack_id: &str) -> Value {
+        json!({ "type": ty, "id": id, "name": attack_id,
+                "external_references": [{ "source_name": "mitre-attack", "external_id": attack_id }] })
+    }
+
+    fn uses(n: u32, target: &str) -> Value {
+        json!({ "type": "relationship",
+                "id": format!("relationship--00000000-0000-4000-8000-{n:012}"),
+                "relationship_type": "uses", "source_ref": GROUP, "target_ref": target })
+    }
+
+    fn bundle(sros: Vec<Value>) -> String {
+        let mut objects = vec![
+            object("intrusion-set", GROUP, "G0001"),
+            object("attack-pattern", T1, "T0001"),
+            object("attack-pattern", T2, "T0002"),
+        ];
+        objects.extend(sros);
+        json!({ "type": "bundle", "objects": objects }).to_string()
+    }
+
+    async fn uses_links(db: &Database) -> usize {
+        match db
+            .query(
+                "match $g isa intrusion-set; $r isa uses, links (user: $g, used: $t);",
+                QueryOpts::default(),
+            )
+            .await
+            .expect("query")
+            .payload
+        {
+            QueryPayload::Rows { rows } => rows.len(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_stix_resync_drops_a_removed_uses_link() {
+        let name = unique("gecko_cyber_uses_resync");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let first = tmp.path().join("first.json");
+        std::fs::write(&first, bundle(vec![uses(1, T1), uses(2, T2)])).expect("write");
+        db.sync_stix(&first, None).await.expect("first sync");
+        assert_eq!(uses_links(&db).await, 2);
+
+        let second = tmp.path().join("second.json");
+        std::fs::write(&second, bundle(vec![uses(1, T1)])).expect("write");
+        db.sync_stix(&second, None).await.expect("re-sync");
+        assert_eq!(uses_links(&db).await, 1);
+    }
+}
+
 mod writes {
     use gecko_runtime::config::SemanticIndexConfig;
     use gecko_runtime::{
@@ -876,4 +979,633 @@ async fn agent_playbook_that_catches_a_refusal_is_still_refused() {
     let outcome = run(&agent, "probes/sneaky", json!({})).await;
     refused(&outcome);
     assert_eq!(user_stated(&db).await, 0);
+}
+
+mod matrix_reads {
+    use chrono::{DateTime, Utc};
+    use gecko_runtime::{
+        CellStatus, ClaimOpts, DerivationMethod, MatrixOpts, MatrixOutcome, ProvenanceSource,
+        QueryOpts, QueryPayload, RetractOpts, Visibility,
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+    const TASK: &str = "detections/scheduled_task_persistence";
+
+    fn claim_opts(logic: &str, technique: &str) -> ClaimOpts {
+        ClaimOpts {
+            logic_id: logic.into(),
+            technique_id: technique.into(),
+            method: DerivationMethod::LlmSynthesis,
+            confidence: 0.8,
+            evidence: vec![],
+            visibility: Visibility::Private,
+            source: ProvenanceSource::Tool {
+                name: "cyber_claim".into(),
+            },
+        }
+    }
+
+    async fn claim(db: &Database, logic: &str, technique: &str) -> String {
+        db.mem_session()
+            .claim(claim_opts(logic, technique))
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    async fn read(db: &Database, opts: MatrixOpts) -> MatrixOutcome {
+        db.cyber_matrix(opts).await.expect("matrix")
+    }
+
+    fn status(m: &MatrixOutcome, attack_id: &str) -> CellStatus {
+        m.matrix
+            .techniques
+            .iter()
+            .find(|c| c.attack_id.as_deref() == Some(attack_id))
+            .unwrap_or_else(|| panic!("no cell {attack_id}"))
+            .status
+    }
+
+    /// The walkthrough bundle plus an `enterprise-attack` matrix whose tactic order
+    /// reverses the attack-ids, a collection at `20.1`, `T1070` on Windows and Linux
+    /// in execution, and the group `G0016`, which uses `T1059.001` directly and
+    /// `T1053.005` through the tool `S0002`; it also uses the revoked tool `S9999`,
+    /// which uses `T1059`.
+    pub(crate) fn with_matrix_extras() -> String {
+        let mut bundle: Value = serde_json::from_str(&walkthrough::bundle()).unwrap();
+        let objects = bundle["objects"].as_array_mut().unwrap();
+        let by_attack_id = |objects: &[Value], aid: &str| -> String {
+            objects
+                .iter()
+                .find(|o| o["external_references"][0]["external_id"] == aid)
+                .unwrap_or_else(|| panic!("{aid}"))["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let execution = by_attack_id(objects, "TA0002");
+        let persistence = by_attack_id(objects, "TA0003");
+        let t1059_001 = by_attack_id(objects, "T1059.001");
+        let t1053_005 = by_attack_id(objects, "T1053.005");
+        let t1059 = by_attack_id(objects, "T1059");
+        let ext = |id: &str| json!([{ "source_name": "mitre-attack", "external_id": id }]);
+        let group = "intrusion-set--71000000-0000-4000-8000-000000000003";
+        let tool = "tool--71000000-0000-4000-8000-000000000004";
+        let revoked_tool = "tool--71000000-0000-4000-8000-000000000006";
+        let sro = |n: u32, source: &str, target: &str| {
+            json!({ "type": "relationship",
+                    "id": format!("relationship--71000000-0000-4000-8000-{n:012}"),
+                    "relationship_type": "uses", "source_ref": source, "target_ref": target })
+        };
+        objects.extend([
+            json!({ "type": "x-mitre-matrix",
+                    "id": "x-mitre-matrix--71000000-0000-4000-8000-000000000001",
+                    "name": "Enterprise ATT&CK", "external_references": ext("enterprise-attack"),
+                    "tactic_refs": [persistence, execution] }),
+            json!({ "type": "x-mitre-collection",
+                    "id": "x-mitre-collection--71000000-0000-4000-8000-000000000002",
+                    "name": "Enterprise ATT&CK", "x_mitre_version": "20.1" }),
+            json!({ "type": "attack-pattern",
+                    "id": "attack-pattern--71000000-0000-4000-8000-000000000005",
+                    "name": "Indicator Removal", "external_references": ext("T1070"),
+                    "x_mitre_platforms": ["Windows", "Linux"],
+                    "kill_chain_phases": [{ "kill_chain_name": "mitre-attack",
+                                            "phase_name": "execution" }] }),
+            json!({ "type": "intrusion-set", "id": group, "name": "APT32",
+                    "external_references": ext("G0016") }),
+            json!({ "type": "tool", "id": tool, "name": "Tool",
+                    "external_references": ext("S0002") }),
+            sro(10, group, &t1059_001),
+            sro(11, group, tool),
+            sro(12, tool, &t1053_005),
+            json!({ "type": "tool", "id": revoked_tool, "name": "Old Tool", "revoked": true,
+                    "external_references": ext("S9999") }),
+            sro(13, group, revoked_tool),
+            sro(14, revoked_tool, &t1059),
+        ]);
+        bundle.to_string()
+    }
+
+    /// `db` with the cyber schema, `with_matrix_extras`, the sample sensors and the
+    /// sample detections.
+    pub(crate) async fn seed_extras(db: &Database) -> tempfile::TempDir {
+        db.schema_init(None).await.expect("schema with cyber");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stix = tmp.path().join("attack.json");
+        std::fs::write(&stix, with_matrix_extras()).expect("write the fixture");
+        db.sync_stix(&stix, None).await.expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        tmp
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_shows_the_walkthrough_covered_and_blind() {
+        let name = unique("gecko_cyber_matrix");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+        claim(&db, TASK, "T1053.005").await;
+
+        let m = read(&db, MatrixOpts::default()).await;
+        assert_eq!(m.database, name);
+        assert_eq!(m.actor, "system");
+        assert_eq!(status(&m, "T1059.001"), CellStatus::Covered);
+        assert_eq!(status(&m, "T1053.005"), CellStatus::Blind);
+        assert_eq!(status(&m, "T1059"), CellStatus::Undetected);
+        assert_eq!(m.matrix.declared_platforms, ["Windows"]);
+        assert_eq!(m.matrix.totals.counts.live, 4);
+        assert!(m.matrix.notes.is_empty(), "{:?}", m.matrix.notes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_orders_tactics_by_the_stored_matrix() {
+        let name = unique("gecko_cyber_matrix_order");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+
+        let m = read(&db, MatrixOpts::default()).await;
+        let order: Vec<Option<&str>> = m
+            .matrix
+            .tactics
+            .iter()
+            .map(|t| t.attack_id.as_deref())
+            .collect();
+        assert_eq!(order, [Some("TA0003"), Some("TA0002")]);
+        assert_eq!(m.matrix.domains, ["enterprise-attack"]);
+        assert_eq!(m.matrix.attack_version.as_deref(), Some("20.1"));
+    }
+
+    async fn agents_named(db: &Database, agent: &str) -> usize {
+        let tql = format!("match $a isa agent, has agent-id \"{agent}\";");
+        match db
+            .query(&tql, QueryOpts::default())
+            .await
+            .expect("query")
+            .payload
+        {
+            QueryPayload::Rows { rows } => rows.len(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_hides_another_actors_private_claim() {
+        let name = unique("gecko_cyber_matrix_private");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let other =
+            db.with_actor(gecko_runtime::ActorName::try_from("matrix-b".to_string()).unwrap());
+        let theirs = read(&other, MatrixOpts::default()).await;
+        assert_eq!(theirs.actor, "matrix-b");
+        assert_eq!(status(&theirs, "T1059.001"), CellStatus::Undetected);
+        assert_eq!(
+            agents_named(&db, "matrix-b").await,
+            0,
+            "a read writes no agent"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_as_of_before_the_claim_is_undetected() {
+        let name = unique("gecko_cyber_matrix_asof");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let before = Utc::now() - chrono::Duration::hours(1);
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let past = read(
+            &db,
+            MatrixOpts {
+                as_of: Some(before),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(status(&past, "T1059.001"), CellStatus::Undetected);
+        assert_eq!(past.as_of, Some(before));
+        assert_eq!(
+            serde_json::to_value(past.matrix.basis).unwrap()["claims"],
+            "as-of"
+        );
+        let now = read(&db, MatrixOpts::default()).await;
+        assert_eq!(status(&now, "T1059.001"), CellStatus::Covered);
+    }
+
+    async fn retract(db: &Database, id: &str) {
+        db.mem_session()
+            .retract(RetractOpts {
+                id: id.into(),
+                reason: Some("wrong".into()),
+                max_entrenchment: None,
+                source: ProvenanceSource::Tool {
+                    name: "retract".into(),
+                },
+            })
+            .await
+            .expect("retract");
+    }
+
+    /// A claim made, an instant recorded, then the claim retracted.
+    async fn claimed_then_retracted(db: &Database) -> DateTime<Utc> {
+        let belief = claim(db, POWERSHELL, "T1059.001").await;
+        let known = Utc::now();
+        retract(db, &belief).await;
+        known
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_known_at_before_a_retract_still_shows_the_claim() {
+        let name = unique("gecko_cyber_matrix_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let known = claimed_then_retracted(&db).await;
+
+        let now = read(&db, MatrixOpts::default()).await;
+        assert_eq!(status(&now, "T1059.001"), CellStatus::Undetected);
+        let then = read(
+            &db,
+            MatrixOpts {
+                known_at: Some(known),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(status(&then, "T1059.001"), CellStatus::Covered);
+        assert_eq!(then.known_at, Some(known));
+    }
+
+    /// Ends belief `belief`'s world-time validity at `end`, as if the claim had been
+    /// recorded with that end: a test-only write straight to its interval.
+    async fn end_validity(name: &str, belief: &str, end: DateTime<Utc>) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        let end = end.format("%Y-%m-%dT%H:%M:%S%.3f");
+        tx.query(format!(
+            "match $b isa belief, has concept-id \"{belief}\"; \
+                   $v isa belief-validity, links (subject: $b); \
+             insert $v has valid-to {end};"
+        ))
+        .await
+        .expect("end the validity");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_known_at_alone_equals_as_of_and_known_at_equal() {
+        let name = unique("gecko_cyber_matrix_known_alone");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        // A claim valid until just after `known`, so reading the world at `known`
+        // and reading it now give different matrices.
+        let belief = claim(&db, POWERSHELL, "T1059.001").await;
+        let known = Utc::now();
+        end_validity(&name, &belief, known + chrono::Duration::milliseconds(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let alone = read(
+            &db,
+            MatrixOpts {
+                known_at: Some(known),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        let both = read(
+            &db,
+            MatrixOpts {
+                as_of: Some(known),
+                known_at: Some(known),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(alone.matrix, both.matrix);
+        assert_eq!(status(&alone, "T1059.001"), CellStatus::Covered);
+        let now = read(&db, MatrixOpts::default()).await;
+        assert_eq!(status(&now, "T1059.001"), CellStatus::Undetected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_without_a_sensor_file_is_ok_and_unassessed() {
+        let name = unique("gecko_cyber_matrix_nosensors");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let m = read(&db, MatrixOpts::default()).await;
+        assert_eq!(status(&m, "T1059.001"), CellStatus::Unassessed);
+        assert!(m.matrix.declared_platforms.is_empty());
+        assert_eq!(m.matrix.notes.len(), 1, "{:?}", m.matrix.notes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_without_the_cyber_schema_is_a_storage_error() {
+        let name = unique("gecko_cyber_matrix_noschema");
+        let _cleanup = Cleanup(name.clone());
+        runtime_at(LIVE, config(&[]))
+            .database(&name)
+            .schema_init(None)
+            .await
+            .expect("core schema");
+
+        let err = cyber_runtime()
+            .database(&name)
+            .cyber_matrix(MatrixOpts::default())
+            .await
+            .expect_err("no cyber schema");
+        assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
+    }
+
+    fn invalid_platform(err: RuntimeError) -> String {
+        match err {
+            RuntimeError::InvalidInput { field, message } => {
+                assert_eq!(field, "platform");
+                message
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_platform_validation() {
+        let name = unique("gecko_cyber_matrix_platform");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1070").await;
+        let on = |p: &str| MatrixOpts {
+            platform: Some(p.into()),
+            ..MatrixOpts::default()
+        };
+
+        invalid_platform(db.cyber_matrix(on(" Windows")).await.expect_err("padded"));
+        invalid_platform(db.cyber_matrix(on("")).await.expect_err("blank"));
+        let hint = invalid_platform(db.cyber_matrix(on("windows")).await.expect_err("case"));
+        assert!(hint.contains("'Windows'"), "{hint}");
+        invalid_platform(db.cyber_matrix(on("Nope")).await.expect_err("unknown"));
+
+        let linux = read(&db, on("Linux")).await;
+        assert_eq!(linux.matrix.platform.as_deref(), Some("Linux"));
+        assert_eq!(status(&linux, "T1070"), CellStatus::Unassessed);
+        assert_eq!(linux.matrix.techniques.len(), 1, "only T1070 runs on Linux");
+        assert!(
+            linux.matrix.notes.iter().any(|n| n.contains("Linux")),
+            "{:?}",
+            linux.matrix.notes
+        );
+        let windows = read(&db, on("Windows")).await;
+        assert_eq!(windows.matrix.techniques.len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_overlay_marks_without_filtering() {
+        let name = unique("gecko_cyber_matrix_overlay");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let plain = read(&db, MatrixOpts::default()).await;
+        let marked = read(
+            &db,
+            MatrixOpts {
+                overlay: Some("G0016".into()),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            marked.matrix.techniques.len(),
+            plain.matrix.techniques.len()
+        );
+        let overlay_of = |aid: &str| {
+            marked
+                .matrix
+                .techniques
+                .iter()
+                .find(|c| c.attack_id.as_deref() == Some(aid))
+                .unwrap()
+                .overlay
+        };
+        assert_eq!(
+            overlay_of("T1059.001"),
+            Some(gecko_runtime::OverlayMatch {
+                direct: true,
+                via_software: false
+            })
+        );
+        assert_eq!(
+            overlay_of("T1053.005"),
+            Some(gecko_runtime::OverlayMatch {
+                direct: false,
+                via_software: true
+            })
+        );
+        // `T1059` is used only through the revoked tool `S9999`.
+        assert_eq!(overlay_of("T1059"), None);
+        let summary = marked.matrix.overlay.expect("summary");
+        assert_eq!(summary.r#type, "intrusion-set");
+        assert_eq!(summary.attack_id.as_deref(), Some("G0016"));
+        assert_eq!(summary.direct.techniques, 1);
+        assert_eq!(summary.direct.covered, 1);
+        assert_eq!(summary.any.techniques, 2);
+
+        let by_stix = read(
+            &db,
+            MatrixOpts {
+                overlay: Some("intrusion-set--71000000-0000-4000-8000-000000000003".into()),
+                ..MatrixOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(
+            by_stix.matrix.overlay.unwrap().concept_id,
+            summary.concept_id
+        );
+
+        for (id, want) in [
+            ("G9999", ErrorCode::NotFound),
+            ("T1059", ErrorCode::InvalidInput),
+            (" ", ErrorCode::InvalidInput),
+        ] {
+            let err = db
+                .cyber_matrix(MatrixOpts {
+                    overlay: Some(id.into()),
+                    ..MatrixOpts::default()
+                })
+                .await
+                .expect_err(id);
+            assert_eq!(code(&err), want, "{id}: {err:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn navigator_renders_the_matrix_as_a_layer() {
+        let name = unique("gecko_cyber_navigator");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001").await;
+
+        let layer = db
+            .cyber_navigator(MatrixOpts {
+                overlay: Some("G0016".into()),
+                ..MatrixOpts::default()
+            })
+            .await
+            .expect("navigator");
+        assert_eq!(layer.versions.layer, "4.5");
+        assert_eq!(layer.versions.attack.as_deref(), Some("20"));
+        assert_eq!(layer.domain, "enterprise-attack");
+        let ids: Vec<&str> = layer
+            .techniques
+            .iter()
+            .map(|t| t.technique_id.as_str())
+            .collect();
+        assert_eq!(ids, ["T1053", "T1053.005", "T1059", "T1059.001"]);
+        let parent = layer
+            .techniques
+            .iter()
+            .find(|t| t.technique_id == "T1059")
+            .unwrap();
+        assert!(parent.show_subtechniques && parent.color.is_none());
+    }
+
+    /// The time `f` takes, and its value.
+    async fn timed<T>(f: impl std::future::Future<Output = T>) -> (T, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let out = f.await;
+        (out, start.elapsed())
+    }
+
+    /// Opt-in: times the matrix over a full ATT&CK bundle (`GECKO_ATTACK_BUNDLE`, e.g.
+    /// Enterprise 20.1) with no claims and with 50, each with and without an overlay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn matrix_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_matrix_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        let (synced, sync_time) = timed(db.sync_stix(Path::new(&path), None)).await;
+        synced.expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        eprintln!("first STIX sync: {sync_time:?}");
+
+        let (collection, collection_time) = timed(db.query(
+            "match $m isa cyber-object, has concept-type $ct, has metadata-json $j; \
+                   $ct == \"x-mitre-collection\"; fetch { \"j\": $j };",
+            QueryOpts::default(),
+        ))
+        .await;
+        collection.expect("collection read");
+        eprintln!("collection read: {collection_time:?}");
+
+        let group = match db
+            .query(
+                "match $g isa intrusion-set, has attack-id $a; \
+                       not { $g has revoked true; }; not { $g has deprecated true; }; \
+                 sort $a; limit 1; fetch { \"a\": $a };",
+                QueryOpts::default(),
+            )
+            .await
+            .expect("a group")
+            .payload
+        {
+            QueryPayload::Documents { documents } => documents[0]["a"]
+                .as_str()
+                .expect("an attack-id")
+                .to_string(),
+            other => panic!("expected documents, got {other:?}"),
+        };
+        let overlay = || MatrixOpts {
+            overlay: Some(group.clone()),
+            ..MatrixOpts::default()
+        };
+
+        let mut times = Vec::new();
+        let (empty, t) = timed(read(&db, MatrixOpts::default())).await;
+        times.push(("0 claims", t));
+        assert_eq!(empty.matrix.domains, ["enterprise-attack"]);
+        // Every tactic the bundle's matrix lists is a column (Enterprise 20.1 lists 15,
+        // with Stealth and Defense Impairment in place of Defense Evasion).
+        let stix: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+            .expect("the bundle is JSON");
+        let listed = stix["objects"]
+            .as_array()
+            .expect("objects")
+            .iter()
+            .filter(|o| o["type"] == "x-mitre-matrix")
+            .flat_map(|m| m["tactic_refs"].as_array().expect("tactic_refs"))
+            .count();
+        assert_eq!(empty.matrix.tactics.len(), listed);
+        let (_, t) = timed(read(&db, overlay())).await;
+        times.push(("0 claims, overlay", t));
+
+        let techniques: Vec<String> = empty
+            .matrix
+            .techniques
+            .iter()
+            .filter_map(|c| c.attack_id.clone())
+            .take(50)
+            .collect();
+        assert_eq!(techniques.len(), 50);
+        for t in &techniques {
+            claim(&db, POWERSHELL, t).await;
+        }
+        let (claimed, t) = timed(read(&db, MatrixOpts::default())).await;
+        times.push(("50 claims", t));
+        assert_eq!(
+            claimed
+                .matrix
+                .techniques
+                .iter()
+                .filter(|c| !c.claims.is_empty())
+                .count(),
+            50
+        );
+        let (_, t) = timed(read(&db, overlay())).await;
+        times.push(("50 claims, overlay", t));
+
+        eprintln!(
+            "matrix over {} cells, overlay {group}: {times:?}",
+            empty.matrix.techniques.len()
+        );
+        for (what, t) in times {
+            assert!(t < std::time::Duration::from_secs(5), "{what}: {t:?}");
+        }
+    }
 }

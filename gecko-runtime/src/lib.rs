@@ -29,8 +29,16 @@ pub use config::{ActorName, ActorNameError, GeckoConfig};
 pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
     DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
-    PrecisionWindow, RetiredTechnique, SourceRecommendation, SourceStep, StaleComponent,
-    SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim, UnfixableReason,
+    PrecisionWindow, RetiredTechnique, SensorRow, Sensors, SourceRecommendation, SourceStep,
+    StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim,
+    UnfixableReason,
+};
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{
+    CellStatus, ClaimCell, LAYER_VERSION, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
+    MatrixTotals, NAVIGATOR_VERSION, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
+    NavigatorMetadata, NavigatorTechnique, NavigatorVersions, OverlayCounts, OverlayMatch,
+    OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
@@ -38,7 +46,7 @@ pub use gecko_engine::db::surface::BeliefTierChange;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
-pub use gecko_extension_api::{BeliefState, Visibility};
+pub use gecko_extension_api::{BeliefState, ClaimsBasis, Visibility};
 pub use gecko_extension_api::{
     DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, WritePolicy, shown,
 };
@@ -69,7 +77,8 @@ pub use ops::beliefs::{
 #[cfg(feature = "cyber")]
 pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DispositionOpts,
-    DispositionOutcome, PrecisionOpts, PrecisionOutcome, SourceRecommendationOutcome,
+    DispositionOutcome, MatrixOpts, MatrixOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome,
+    SourceRecommendationOutcome,
 };
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptLink,

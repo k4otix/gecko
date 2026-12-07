@@ -1,5 +1,6 @@
 //! What the detect operations return, in the JSON a playbook reads.
 
+use gecko_extension_api::{ClaimsBasis, Entrenchment};
 use serde::{Deserialize, Serialize};
 
 use super::DetectionVerdict;
@@ -116,6 +117,33 @@ pub struct BlindAnalytic {
 pub struct MissingLogSource {
     pub log_source: String,
     pub data_components: Vec<String>,
+}
+
+/// The sensors panel: what the synced sensor file declares, and its fallback
+/// components that match no live data component. Every list is empty when no
+/// sensor file is synced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Sensors {
+    /// The platforms the monitored environment declares, sorted.
+    pub declared_platforms: Vec<String>,
+    /// Every live sensor, by concept id.
+    pub sensors: Vec<SensorRow>,
+    pub stale_components: Vec<StaleComponent>,
+}
+
+/// One live sensor as its sensor file describes it; every list is sorted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SensorRow {
+    pub concept_id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub platforms: Vec<String>,
+    /// The log sources it collects, as the sensor file spells them.
+    pub log_sources: Vec<String>,
+    /// The data components it covers when no log source matches, as spelled.
+    pub fallback_components: Vec<String>,
 }
 
 /// A sensor's fallback component that matches no live data component.
@@ -332,4 +360,206 @@ mod tests {
                     "reason": "no-analytic" })
         );
     }
+}
+
+/// One ATT&CK tactic column of the matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixTactic {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub shortname: Option<String>,
+    pub name: Option<String>,
+    /// The column's rows in display order; every cell in the column is in exactly one.
+    pub rows: Vec<MatrixRow>,
+    /// Over the column's cells, sub-techniques included.
+    pub counts: StatusCounts,
+}
+
+/// A row of a tactic column: a technique and its sub-techniques in that column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixRow {
+    /// The row's technique concept id.
+    pub technique: String,
+    /// Its live sub-techniques in the same column, by concept id, in display order.
+    pub sub_techniques: Vec<String>,
+}
+
+/// One live technique or sub-technique of the matrix, listed once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixCell {
+    pub concept_id: String,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// The parent technique's concept id, when the parent is a cell.
+    pub parent: Option<String>,
+    /// The sub-techniques that are cells, by concept id, in display order.
+    pub sub_techniques: Vec<String>,
+    /// The columns it is in, by tactic attack-id, or concept id without one.
+    pub tactics: Vec<String>,
+    pub status: CellStatus,
+    /// Its status on each evaluation platform; empty when undetected.
+    pub platforms: Vec<PlatformCell>,
+    /// The number of distinct detection logics claiming it.
+    pub rule_count: u32,
+    /// Whether any claim is user-stated or an axiom.
+    pub human_verified: bool,
+    /// The first of `claims`.
+    pub strongest: Option<ClaimCell>,
+    /// Every visible claim holding at the point, strongest first.
+    pub claims: Vec<ClaimCell>,
+    pub overlay: Option<OverlayMatch>,
+}
+
+/// A cell's detection status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CellStatus {
+    /// Claimed, not blind anywhere, and covered on some evaluation platform.
+    Covered,
+    /// Claimed and blind on some evaluation platform.
+    Blind,
+    /// Claimed, with no evaluation platform covered or blind.
+    Unassessed,
+    /// No visible claim holds on it.
+    Undetected,
+}
+
+/// Cells by status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StatusCounts {
+    pub live: u64,
+    pub covered: u64,
+    pub blind: u64,
+    pub unassessed: u64,
+    pub undetected: u64,
+}
+
+/// One detection claim on a cell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ClaimCell {
+    pub belief_id: String,
+    pub logic_id: String,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    pub confidence: Option<f64>,
+}
+
+/// A claimed cell's status on one evaluation platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PlatformCell {
+    pub platform: String,
+    pub status: CellStatus,
+}
+
+/// How the overlay's adversary uses a cell's technique; both may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OverlayMatch {
+    /// The adversary uses the technique itself.
+    pub direct: bool,
+    /// The adversary uses live software that uses the technique.
+    pub via_software: bool,
+}
+
+/// The overlay's adversary and the cells it marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OverlaySummary {
+    pub concept_id: String,
+    pub stix_id: Option<String>,
+    pub attack_id: Option<String>,
+    pub name: Option<String>,
+    /// Its STIX type: `intrusion-set`, `campaign`, `threat-actor`, `malware` or `tool`.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// The cells it uses directly.
+    pub direct: OverlayCounts,
+    /// The cells it uses directly or through software.
+    pub any: OverlayCounts,
+}
+
+/// Marked cells by status, each cell counted once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OverlayCounts {
+    pub techniques: u64,
+    pub covered: u64,
+    pub blind: u64,
+    pub unassessed: u64,
+    pub undetected: u64,
+}
+
+/// The ATT&CK coverage matrix at a bitemporal point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Matrix {
+    pub basis: MatrixBasis,
+    /// The platform the cells and the evaluation are narrowed to.
+    pub platform: Option<String>,
+    /// The platforms the monitored environment declares, sorted.
+    pub declared_platforms: Vec<String>,
+    /// The stored matrices' external ids, e.g. `enterprise-attack`.
+    pub domains: Vec<String>,
+    /// The stored ATT&CK collection's version, e.g. `20.1`.
+    pub attack_version: Option<String>,
+    /// Every live tactic, in the stored matrix order.
+    pub tactics: Vec<MatrixTactic>,
+    /// Every cell once, by concept id.
+    pub techniques: Vec<MatrixCell>,
+    pub totals: MatrixTotals,
+    pub overlay: Option<OverlaySummary>,
+    /// The visible claims holding at the point on a technique that is not live.
+    pub retired_claims: Vec<RetiredClaim>,
+    pub notes: Vec<String>,
+}
+
+/// What each part of a matrix was read at: the claims move in time, while ATT&CK
+/// and the sensors are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixBasis {
+    pub claims: ClaimsBasis,
+    pub attack: ReferenceBasis,
+    pub sensors: ReferenceBasis,
+}
+
+/// The basis of the data a sync overwrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ReferenceBasis {
+    /// As currently synced.
+    Current,
+}
+
+/// Cells by status over the whole matrix, each cell once, and the claims on
+/// techniques that are not live.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MatrixTotals {
+    #[serde(flatten)]
+    pub counts: StatusCounts,
+    pub claims_on_retired_techniques: u64,
+}
+
+/// A visible claim holding at the point on a revoked, deprecated or retired
+/// technique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RetiredClaim {
+    pub belief_id: String,
+    pub logic_id: String,
+    pub technique_concept_id: String,
+    pub retired_attack_id: Option<String>,
 }

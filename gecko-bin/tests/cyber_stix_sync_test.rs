@@ -13,13 +13,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cyber_gecko::stix::{cyber_post_sync, to_okf, typed_relation_players};
+use cyber_gecko::stix::{UsesResync, cyber_post_sync, to_okf, typed_relation_players};
 use futures_util::StreamExt;
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::extension::GeckoExtension;
-use gecko_engine::syncer::bundle::{SyncResult, sync_bundle};
+use gecko_engine::syncer::bundle::{SyncResult, sync_bundle, sync_bundle_with};
 use mem_gecko::MemGecko;
 use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
@@ -447,13 +447,15 @@ fn bundle_without(stix_id: &str) -> String {
     bundle.to_string()
 }
 
-/// Syncs a STIX bundle through the record path.
+/// Syncs a STIX bundle through the record path, with the re-sync hook the runtime
+/// passes.
 async fn sync_stix(db: &mut TypeDbRouter, stix: &str) -> SyncResult {
     let (manifest, rels) = to_okf(stix).expect("to_okf");
-    sync_bundle(
+    sync_bundle_with(
         db,
         &manifest,
         &cyber_post_sync(&rels),
+        Some(&UsesResync(&rels)),
         mem_gecko::BELIEF_TIER_ROOT,
     )
     .await
@@ -2005,4 +2007,218 @@ async fn a_database_holding_a_one_player_technique_detection_fails_schema_init_n
     let tx = db.begin_read().await.expect("begin read");
     assert_eq!(count(&tx, "match $r isa technique-detection;").await, 1);
     assert_eq!(count(&tx, "match $r isa uses;").await, 1);
+}
+
+const USES_GROUP: &str = "intrusion-set--00000000-0000-4000-8000-0000000000e1";
+const USES_OTHER_GROUP: &str = "intrusion-set--00000000-0000-4000-8000-0000000000e2";
+const USES_T1: &str = "attack-pattern--00000000-0000-4000-8000-0000000000e3";
+const USES_T2: &str = "attack-pattern--00000000-0000-4000-8000-0000000000e4";
+const USES_T3: &str = "attack-pattern--00000000-0000-4000-8000-0000000000e5";
+
+/// A `uses` relationship numbered `n`.
+fn uses_sro(n: u32, source: &str, target: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "relationship",
+        "id": format!("relationship--00000000-0000-4000-8000-{n:012}"),
+        "relationship_type": "uses",
+        "source_ref": source,
+        "target_ref": target,
+    })
+}
+
+/// A STIX bundle of `objects`.
+fn stix_of(objects: Vec<serde_json::Value>) -> String {
+    serde_json::json!({ "type": "bundle", "objects": objects }).to_string()
+}
+
+/// The group, its two techniques and whichever `uses` relationships are given.
+fn group_bundle(sros: Vec<serde_json::Value>) -> String {
+    let mut objects = vec![
+        stix_objects::object("intrusion-set", USES_GROUP, "Group", "G0001"),
+        stix_objects::object("attack-pattern", USES_T1, "One", "T0001"),
+        stix_objects::object("attack-pattern", USES_T2, "Two", "T0002"),
+    ];
+    objects.extend(sros);
+    stix_of(objects)
+}
+
+/// Every stored `uses` link as (user STIX id suffix, used STIX id suffix).
+async fn uses_pairs(db: &mut TypeDbRouter) -> BTreeSet<(String, String)> {
+    let tx = db.begin_read().await.expect("begin read");
+    select_rows(
+        &tx,
+        "match $r isa uses, links (user: $u, used: $t); \
+               $u has concept-id $ui; $t has concept-id $ti; select $ui, $ti;",
+    )
+    .await
+    .iter()
+    .map(|row| (string_column(row, "ui"), string_column(row, "ti")))
+    .collect()
+}
+
+fn cid(stix_id: &str) -> String {
+    let (ty, uuid) = stix_id.split_once("--").expect("a STIX id");
+    format!("stix/{ty}/{uuid}")
+}
+
+fn link(source: &str, target: &str) -> (String, String) {
+    (cid(source), cid(target))
+}
+
+#[tokio::test]
+async fn a_resync_removes_a_dropped_uses_link_and_keeps_the_rest() {
+    let test_db = TestDb::new("gecko_test_stix_uses_resync");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    sync_stix(
+        &mut db,
+        &group_bundle(vec![
+            uses_sro(1, USES_GROUP, USES_T1),
+            uses_sro(2, USES_GROUP, USES_T2),
+        ]),
+    )
+    .await;
+    assert_eq!(uses_pairs(&mut db).await.len(), 2);
+
+    sync_stix(
+        &mut db,
+        &group_bundle(vec![uses_sro(1, USES_GROUP, USES_T1)]),
+    )
+    .await;
+    assert_eq!(
+        uses_pairs(&mut db).await,
+        [link(USES_GROUP, USES_T1)].into()
+    );
+}
+
+#[tokio::test]
+async fn a_resync_drops_every_link_of_a_source_with_no_uses_left() {
+    let test_db = TestDb::new("gecko_test_stix_uses_none_left");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    sync_stix(
+        &mut db,
+        &group_bundle(vec![
+            uses_sro(1, USES_GROUP, USES_T1),
+            uses_sro(2, USES_GROUP, USES_T2),
+        ]),
+    )
+    .await;
+
+    sync_stix(&mut db, &group_bundle(vec![])).await;
+    assert!(uses_pairs(&mut db).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_resync_drops_a_uses_link_marked_deprecated() {
+    let test_db = TestDb::new("gecko_test_stix_uses_deprecated");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    sync_stix(
+        &mut db,
+        &group_bundle(vec![
+            uses_sro(1, USES_GROUP, USES_T1),
+            uses_sro(2, USES_GROUP, USES_T2),
+        ]),
+    )
+    .await;
+
+    let mut deprecated = uses_sro(2, USES_GROUP, USES_T2);
+    deprecated["x_mitre_deprecated"] = serde_json::Value::Bool(true);
+    sync_stix(
+        &mut db,
+        &group_bundle(vec![uses_sro(1, USES_GROUP, USES_T1), deprecated]),
+    )
+    .await;
+    assert_eq!(
+        uses_pairs(&mut db).await,
+        [link(USES_GROUP, USES_T1)].into()
+    );
+}
+
+#[tokio::test]
+async fn a_resync_keeps_uses_of_sources_outside_the_bundle() {
+    let test_db = TestDb::new("gecko_test_stix_uses_other_bundle");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    // The group and its techniques live in a second bundle of the same database.
+    let (mut other, other_rels) =
+        to_okf(&group_bundle(vec![uses_sro(1, USES_GROUP, USES_T1)])).expect("to_okf");
+    other.bundle_name = "stix-other".into();
+    other.bundle_path = "stix-other".into();
+    sync_bundle_with(
+        &mut db,
+        &other,
+        &cyber_post_sync(&other_rels),
+        Some(&UsesResync(&other_rels)),
+        mem_gecko::BELIEF_TIER_ROOT,
+    )
+    .await
+    .expect("sync the other bundle");
+
+    let stix = stix_of(vec![
+        stix_objects::object("intrusion-set", USES_OTHER_GROUP, "Other", "G0002"),
+        stix_objects::object("attack-pattern", USES_T3, "Three", "T0003"),
+        uses_sro(3, USES_OTHER_GROUP, USES_T3),
+    ]);
+    sync_stix(&mut db, &stix).await;
+    sync_stix(&mut db, &stix).await;
+    assert_eq!(
+        uses_pairs(&mut db).await,
+        [link(USES_GROUP, USES_T1), link(USES_OTHER_GROUP, USES_T3)].into()
+    );
+}
+
+/// Opt-in (`GECKO_ATTACK_BUNDLE`): a re-sync of a full bundle whose next release
+/// drops 1000 `uses` relationships deletes exactly those links, within the time a
+/// release upgrade can afford.
+#[tokio::test]
+async fn stix_full_bundle_resync_drops_many_uses_links() {
+    let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+        eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+        return;
+    };
+    let stix = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut next: serde_json::Value = serde_json::from_str(&stix).expect("the bundle is JSON");
+    let objects = next["objects"].as_array_mut().expect("objects");
+    let mut dropped = 0;
+    objects.retain(|o| {
+        let drop = dropped < 1000
+            && o["type"] == "relationship"
+            && o["relationship_type"] == "uses"
+            && o["revoked"] != true
+            && o["x_mitre_deprecated"] != true;
+        dropped += usize::from(drop);
+        !drop
+    });
+    let next = next.to_string();
+    let uses_in = |stix: &str| {
+        let (_, rels) = to_okf(stix).expect("to_okf");
+        rels.typed
+            .iter()
+            .filter(|r| r.rel_type == "uses")
+            .map(|r| (r.source.clone(), r.target.clone()))
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let expected = uses_in(&next);
+
+    let test_db = TestDb::new("gecko_test_stix_full_drop");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    sync_stix(&mut db, &stix).await;
+    let before = graph_counts(&mut db).await["uses"];
+
+    let start = Instant::now();
+    sync_stix(&mut db, &next).await;
+    let resync = start.elapsed();
+    let after = graph_counts(&mut db).await["uses"];
+
+    eprintln!("re-sync dropping {dropped} uses SROs: {resync:?}, uses {before} -> {after}");
+    assert_eq!(
+        after, expected,
+        "the stored uses links match the new bundle"
+    );
+    assert!(after < before);
+    assert!(resync.as_secs() < 30, "re-sync took {resync:?}");
 }

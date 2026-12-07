@@ -24,7 +24,7 @@ use typedb_driver::answer::QueryAnswer;
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
-use crate::db::router::{DbError, GraphHandle, TypeDbRouter, query_failed};
+use crate::db::router::{DbError, GraphHandle, TypeDbRouter, classify, query_failed};
 use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
@@ -391,6 +391,67 @@ impl GraphReader for TransactionReader {
             collect_documents(answer).await
         };
         read.await.map_err(|e| self.op_error(e))
+    }
+}
+
+/// A [`GraphReader`] over a transaction borrowed from its owner, such as a sync's
+/// write transaction, so a reader sees that transaction's own uncommitted writes.
+pub(crate) struct TxReader<'a>(pub(crate) &'a Transaction);
+
+impl TxReader<'_> {
+    /// A lost server stays [`EpistemicError::Unreachable`]; the transaction's owner
+    /// reports it to its router.
+    fn op_error(err: GraphOpError) -> EpistemicError {
+        match err {
+            GraphOpError::Driver(e) => match classify(*e, DbError::Query) {
+                DbError::Unreachable(message) => EpistemicError::Unreachable(message),
+                other => store_err(other),
+            },
+            GraphOpError::Refused(e) => e,
+        }
+    }
+}
+
+#[async_trait]
+impl GraphReader for TxReader<'_> {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        let read = async {
+            let answer = if vars.is_empty() {
+                self.0.query(query).await?
+            } else {
+                let mut given = GivenRows::new(vars.to_vec(), 1);
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+                self.0.query_with_rows(query, given).await?
+            };
+            collect_documents(answer).await
+        };
+        read.await.map_err(Self::op_error)
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        validate_read_rows(vars, rows)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = async {
+            let mut given = GivenRows::new(vars.to_vec(), rows.len());
+            for row in rows {
+                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+            }
+            let answer = self.0.query_with_rows(query, given).await?;
+            collect_documents(answer).await
+        };
+        read.await.map_err(Self::op_error)
     }
 }
 

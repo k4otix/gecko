@@ -26,11 +26,17 @@ use gecko_runtime::{
     ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
     RecallRanking, RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome,
     RetractionView, RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent,
-    StatusOutcome, SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink,
-    SurfacedView, SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage,
-    TypeCategory, UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus,
-    Verification, Visibility, Watermark,
+    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
+    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
+    SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, SyncOkfOutcome, SyncResult,
+    SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Visibility, Watermark,
+};
+use gecko_runtime::{
+    CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
+    MatrixTactic, MatrixTotals, NavigatorFilters, NavigatorLayer, NavigatorLegendItem,
+    NavigatorMetadata, NavigatorTechnique, NavigatorVersions, OverlayCounts, OverlayMatch,
+    OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
 use gecko_runtime::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunDetail, RunEpisode,
@@ -928,6 +934,276 @@ fn blinded_detection() -> BlindedDetection {
     }
 }
 
+/// The matrix and Navigator layer components: every variant of each enum and both
+/// sides of each optional field.
+fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
+    for status in [
+        CellStatus::Covered,
+        CellStatus::Blind,
+        CellStatus::Unassessed,
+        CellStatus::Undetected,
+    ] {
+        add("CellStatus", v(status));
+    }
+    for basis in [
+        ClaimsBasis::Current,
+        ClaimsBasis::AsOf,
+        ClaimsBasis::AsRecorded,
+    ] {
+        add("ClaimsBasis", v(basis));
+    }
+    add("ReferenceBasis", v(ReferenceBasis::Current));
+    let basis = MatrixBasis {
+        claims: ClaimsBasis::AsOf,
+        attack: ReferenceBasis::Current,
+        sensors: ReferenceBasis::Current,
+    };
+    add("MatrixBasis", v(basis));
+    let claim = ClaimCell {
+        belief_id: "mem/bel/1".into(),
+        logic_id: "detections/encoded_powershell".into(),
+        entrenchment: Some(Entrenchment::UserStated),
+        confidence: Some(0.9),
+    };
+    add("ClaimCell", v(claim.clone()));
+    add(
+        "ClaimCell",
+        v(ClaimCell {
+            entrenchment: None,
+            confidence: None,
+            ..claim.clone()
+        }),
+    );
+    let platform = PlatformCell {
+        platform: "Windows".into(),
+        status: CellStatus::Covered,
+    };
+    add("PlatformCell", v(platform.clone()));
+    let used = OverlayMatch {
+        direct: true,
+        via_software: false,
+    };
+    add("OverlayMatch", v(used));
+    let counts = StatusCounts {
+        live: 4,
+        covered: 1,
+        blind: 1,
+        unassessed: 0,
+        undetected: 2,
+    };
+    add("StatusCounts", v(counts));
+    let row = MatrixRow {
+        technique: "stix/attack-pattern/t1059".into(),
+        sub_techniques: strings(&["stix/attack-pattern/t1059-001"]),
+    };
+    add("MatrixRow", v(row.clone()));
+    let tactic = MatrixTactic {
+        concept_id: "stix/x-mitre-tactic/ta0002".into(),
+        attack_id: Some("TA0002".into()),
+        shortname: Some("execution".into()),
+        name: Some("Execution".into()),
+        rows: vec![row],
+        counts,
+    };
+    add("MatrixTactic", v(tactic.clone()));
+    add(
+        "MatrixTactic",
+        v(MatrixTactic {
+            attack_id: None,
+            shortname: None,
+            name: None,
+            rows: vec![],
+            ..tactic.clone()
+        }),
+    );
+    let cell = MatrixCell {
+        concept_id: "stix/attack-pattern/t1059-001".into(),
+        attack_id: Some("T1059.001".into()),
+        name: Some("PowerShell".into()),
+        parent: Some("stix/attack-pattern/t1059".into()),
+        sub_techniques: vec![],
+        tactics: strings(&["TA0002"]),
+        status: CellStatus::Covered,
+        platforms: vec![platform],
+        rule_count: 1,
+        human_verified: true,
+        strongest: Some(claim.clone()),
+        claims: vec![claim],
+        overlay: Some(used),
+    };
+    add("MatrixCell", v(cell.clone()));
+    let undetected = MatrixCell {
+        concept_id: "stix/attack-pattern/t1059".into(),
+        attack_id: None,
+        name: None,
+        parent: None,
+        sub_techniques: strings(&["stix/attack-pattern/t1059-001"]),
+        status: CellStatus::Undetected,
+        platforms: vec![],
+        rule_count: 0,
+        human_verified: false,
+        strongest: None,
+        claims: vec![],
+        overlay: None,
+        ..cell.clone()
+    };
+    add("MatrixCell", v(undetected.clone()));
+    let totals = MatrixTotals {
+        counts,
+        claims_on_retired_techniques: 1,
+    };
+    add("MatrixTotals", v(totals));
+    let retired = RetiredClaim {
+        belief_id: "mem/bel/2".into(),
+        logic_id: "detections/old".into(),
+        technique_concept_id: "stix/attack-pattern/t9999".into(),
+        retired_attack_id: Some("T9999".into()),
+    };
+    add("RetiredClaim", v(retired.clone()));
+    add(
+        "RetiredClaim",
+        v(RetiredClaim {
+            retired_attack_id: None,
+            ..retired.clone()
+        }),
+    );
+    let overlay_counts = OverlayCounts {
+        techniques: 2,
+        covered: 1,
+        blind: 0,
+        unassessed: 0,
+        undetected: 1,
+    };
+    add("OverlayCounts", v(overlay_counts));
+    let overlay = OverlaySummary {
+        concept_id: "stix/intrusion-set/g0016".into(),
+        stix_id: Some("intrusion-set--g0016".into()),
+        attack_id: Some("G0016".into()),
+        name: Some("APT32".into()),
+        r#type: "intrusion-set".into(),
+        direct: overlay_counts,
+        any: overlay_counts,
+    };
+    add("OverlaySummary", v(overlay.clone()));
+    add(
+        "OverlaySummary",
+        v(OverlaySummary {
+            stix_id: None,
+            attack_id: None,
+            name: None,
+            ..overlay.clone()
+        }),
+    );
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let matrix = Matrix {
+        basis,
+        platform: Some("Windows".into()),
+        declared_platforms: strings(&["Windows"]),
+        domains: strings(&["enterprise-attack"]),
+        attack_version: Some("20.1".into()),
+        tactics: vec![tactic],
+        techniques: vec![cell, undetected],
+        totals,
+        overlay: Some(overlay),
+        retired_claims: vec![retired],
+        notes: strings(&["no sensor file declares platform 'Linux'"]),
+    };
+    add(
+        "MatrixOutcome",
+        v(MatrixOutcome {
+            database: "gecko_example".into(),
+            actor: "alice".into(),
+            as_of: Some(at),
+            known_at: Some(at),
+            matrix: matrix.clone(),
+        }),
+    );
+    add(
+        "MatrixOutcome",
+        v(MatrixOutcome {
+            database: "gecko_example".into(),
+            actor: "alice".into(),
+            as_of: None,
+            known_at: None,
+            matrix: Matrix {
+                platform: None,
+                attack_version: None,
+                overlay: None,
+                ..matrix.clone()
+            },
+        }),
+    );
+
+    let metadata = NavigatorMetadata {
+        name: "database".into(),
+        value: "gecko_example".into(),
+    };
+    add("NavigatorMetadata", v(metadata.clone()));
+    let versions = NavigatorVersions {
+        attack: Some("20".into()),
+        navigator: "5.3.2".into(),
+        layer: "4.5".into(),
+    };
+    add("NavigatorVersions", v(versions.clone()));
+    add(
+        "NavigatorVersions",
+        v(NavigatorVersions {
+            attack: None,
+            ..versions.clone()
+        }),
+    );
+    let filters = NavigatorFilters {
+        platforms: strings(&["Windows"]),
+    };
+    add("NavigatorFilters", v(filters.clone()));
+    let legend = NavigatorLegendItem {
+        label: "Covered".into(),
+        color: "#2ECC81".into(),
+    };
+    add("NavigatorLegendItem", v(legend.clone()));
+    let technique = NavigatorTechnique {
+        technique_id: "T1059.001".into(),
+        color: Some("#2ECC81".into()),
+        comment: Some("covered · user-stated 0.90 · 1 rule".into()),
+        enabled: true,
+        show_subtechniques: false,
+        metadata: vec![NavigatorMetadata {
+            name: "overlay".into(),
+            value: "direct".into(),
+        }],
+    };
+    add("NavigatorTechnique", v(technique.clone()));
+    let parent = NavigatorTechnique {
+        technique_id: "T1059".into(),
+        color: None,
+        comment: None,
+        enabled: true,
+        show_subtechniques: true,
+        metadata: vec![],
+    };
+    add("NavigatorTechnique", v(parent.clone()));
+    let layer = NavigatorLayer {
+        name: "GECKO coverage — gecko_example".into(),
+        versions,
+        domain: "enterprise-attack".into(),
+        description: "Detection claims holding now visible to alice.".into(),
+        filters: Some(filters),
+        techniques: vec![parent, technique],
+        legend_items: vec![legend],
+        metadata: vec![metadata],
+    };
+    add("NavigatorLayer", v(layer.clone()));
+    add(
+        "NavigatorLayer",
+        v(NavigatorLayer {
+            filters: None,
+            ..layer
+        }),
+    );
+}
+
 fn stale_component() -> StaleComponent {
     StaleComponent {
         sensor: "edr".into(),
@@ -1545,6 +1821,34 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         }),
     );
     add("StaleComponent", v(stale_component()));
+    matrix_fixtures(&mut add);
+    let sensor = SensorRow {
+        concept_id: "sensors/sensor/edr".into(),
+        title: "edr".into(),
+        kind: Some("edr".into()),
+        platforms: vec!["Windows".into()],
+        log_sources: vec!["WinEventLog:Sysmon".into()],
+        fallback_components: vec!["Process Creation".into()],
+    };
+    add("SensorRow", v(sensor.clone()));
+    add(
+        "SensorRow",
+        v(SensorRow {
+            kind: None,
+            ..sensor.clone()
+        }),
+    );
+    add(
+        "SensorsOutcome",
+        v(SensorsOutcome {
+            database: db(),
+            sensors: Sensors {
+                declared_platforms: vec!["Windows".into()],
+                sensors: vec![sensor],
+                stale_components: vec![stale_component()],
+            },
+        }),
+    );
     add(
         "BlindedOutcome",
         v(BlindedOutcome {

@@ -1035,3 +1035,52 @@ settings parses `gecko.toml`, or its own file, itself.
   query or belief spanning domains needs two databases.
 - **Validated against Enterprise ATT&CK 20.1** (`stix_full_bundle_resync_is_stable`,
   opt-in); other releases are untested.
+
+## cyber-gecko matrix and Navigator
+
+`GET /cyber/matrix`, `GET /cyber/matrix/navigator` and `GET /cyber/sensors`
+(`Database::cyber_matrix`, `cyber_navigator`, `cyber_sensors`).
+
+- **Only the claims move in time.** ATT&CK objects and sensors are overwritten by each
+  sync, so `?as_of=` and `?known_at=` read past claims judged against the current ATT&CK
+  and the current sensors. Every matrix and layer says so in `basis`
+  (`{ claims: current | as-of | as-recorded, attack: current, sensors: current }`); an
+  explicit `as_of` equal to now is still `as-of`. `known_at` alone reads the world as it
+  was then (`as_of = known_at`). A visible claim on a technique that is no longer live has
+  no cell; it is counted in `totals.claims_on_retired_techniques` and listed in
+  `retired_claims`.
+- **The overlay has two scopes.** `?overlay=` (a STIX id, or an ATT&CK id such as
+  `G0016`) marks the cells its adversary uses directly and, for an intrusion set,
+  campaign or threat actor, through live malware or tools it uses; a cell may carry both,
+  and the summary counts `direct` and `any` apart. `direct` counts only the adversary's
+  own `uses` links: techniques of a campaign attributed to a group are not followed
+  (there is no `attributed-to` hop). The overlay marks cells and filters none.
+- **No sensor file is not an error.** `/cyber/sensors` answers `200` with empty lists, and
+  the matrix answers `200` with every claimed technique `unassessed` and a note. Without
+  the cyber schema both are `500 STORAGE_ERROR`; run `schema-init`.
+- **`?platform=` narrows the technique list, not only the status.** Only techniques whose
+  ATT&CK platforms include it are cells, as Navigator's platform filter does. A platform
+  ATT&CK knows but no sensor file declares is accepted, with claimed cells `unassessed`
+  and a note; one that matches a known spelling only ignoring case is refused, naming the
+  spelling.
+- **The Navigator layer has no score or gradient.** Colors carry status (covered
+  `#2ECC81`, blind `#E89B25`, unassessed `#8A94A6`, undetected and used by the overlay
+  `#5B6270`). Undetected cells are left out unless the overlay uses them, cells without a
+  valid ATT&CK technique id (`T####` or `T####.###`) are skipped and counted in the layer's
+  metadata, and an unclaimed parent of a listed sub-technique gets a bare entry so
+  Navigator opens it. `versions.attack` is the major version (`20` for 20.1), as Navigator
+  keys its datasets; the full version is in the layer's `attack_version` metadata and the
+  matrix's `attack_version`. The layer is written for Navigator 5.3.2 and layer format 4.5,
+  checked against MITRE's prose spec in tests; MITRE publishes no JSON Schema for it.
+- **A re-sync removes dropped `uses` links only.** STIX ingest skips relationships marked
+  `revoked` or `x_mitre_deprecated`, and a re-sync deletes every `uses` link whose source
+  is in the bundle but whose pair the bundle no longer asserts. Dropped links of the other
+  relation types (`mitigates`, `indicates`, `attributed-to`, `targets`, and the generic
+  concept-links) survive a re-sync until N30, which reads them.
+- **Measured on Enterprise ATT&CK 20.1** (local TypeDB, opt-in
+  `matrix_latency_on_a_full_bundle` and `stix_full_bundle_resync_is_stable`): the matrix
+  over 706 cells reads in 91 ms with no claims, 97 ms with 50, and 101–110 ms with an
+  overlay; the collection read behind `versions.attack` takes 4 ms. An unchanged re-sync
+  takes 2.50 s with the `uses` diff against 2.24 s without it, a re-sync that drops 1000
+  `uses` relationships takes 2.32 s (`stix_full_bundle_resync_drops_many_uses_links`),
+  and the first sync about 160 s either way. 20.1's matrix lists 15 tactics.
