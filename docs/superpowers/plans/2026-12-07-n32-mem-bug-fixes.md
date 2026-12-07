@@ -92,7 +92,7 @@
   - **Keep calling the schema function, passing `$aid`:** `gated_candidate_read`, `gate_read` and `select_for_context_read` drop their `$ag isa agent` bind and call `gate($b, $aid, $now)` / `select-for-context($aid, $now)`. These are the schema functions' only Rust callers.
   - `retrieval_event_ops` has no visibility check; no change.
   - Exit criterion: `grep -n 'isa agent' core/mem-gecko/src` leaves only `ensure_agent`, the role-player binds in writes (`observe_ops`, `insert_belief_ops`, `retraction_ops`, `contest_ops`, `rests_on_ops`, the retrieval-event and resolution-episode ops), and `reads/list.rs`'s owner filter. `grep -n 'visible-to(' core/mem-gecko/src` leaves only the doc comments.
-- Modify: `CLAUDE.md` (the "Visibility reads" convention names `VISIBLE_TO_AID`; point it at `visible_to_actor` / `gate($b, $aid, $now)`)
+- Modify: `CLAUDE.md`, an edit the user explicitly requested (the "Visibility reads" convention names `VISIBLE_TO_AID`; point it at `visible_to_actor` / `gate($b, $aid, $now)`)
 - Modify: `core/mem-gecko/src/writer/reader.rs` (doc comments on fresh actors)
 - Modify: `docs/refactor/KNOWN-LIMITATIONS.md` (the fresh-actor note, ~line 403)
 - Test: `core/mem-gecko/tests/writer_reader_integration/recall.rs`, `gate_visibility.rs`, `supersede.rs`, `retract.rs`; `core/mem-gecko/tests/bitemporal_api_test.rs`
@@ -114,7 +114,7 @@
   - `knowledge_diff_for_a_fresh_actor_sees_shared_beliefs`, in `core/mem-gecko/tests/bitemporal_api_test.rs` next to the existing `knowledge_diff` tests (`--test bitemporal_api_test`).
   - `fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor`: actor A asserts shared `b`, then supersedes it with shared `c`. A fresh actor B supersedes `b`. The refusal names `c`; today it reads `NotCurrent`.
   - `fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor`: same setup as above, but B retracts `b`. The refusal names `c` (today it is `NotCurrent`). Also assert, as a guard, that no `agent` node exists for B afterwards (`raw_fetch`).
-  - `current_rows_read_returns_one_row_per_interval`: add `#[doc(hidden)] pub async fn current_rows_for_test(&self, id: &MemId, actor: &ActorId) -> Result<Vec<(DateTime, Option<DateTime>)>>` on `MemWriter` (the CLAUDE.md accessor convention) wrapping `current_rows`. A shared single-interval belief owned by A, read as A, yields exactly 1 row. This is the duplicate-row bug.
+  - `current_rows_read_returns_one_row_per_interval` (if it passes on main because TypeDB collapses the `or`, `TYPEDB-NOTES.md` ~line 154, label it a regression test and move on): add `#[doc(hidden)] pub async fn current_rows_for_test(&self, id: &MemId, actor: &ActorId) -> Result<Vec<(DateTime, Option<DateTime>)>>` on `MemWriter` (the CLAUDE.md accessor convention) wrapping `current_rows`. A shared single-interval belief owned by A, read as A, yields exactly 1 row. This is the duplicate-row bug.
   - `visibility_parity_test.rs::rust_clause_and_schema_function_agree`. Seed items: beliefs and an episode × {private, team, shared} × owner A. Actors: A, an existing agent B, and fresh actor C. For each (item, actor), `match $x … ; {visible_to_actor clause}` and `match $x …; true == visible-to($x, $aid);` return the same membership. Build the clause through `gecko_extension_api::visibility::visible_to_actor(var, tag, "aid")`.
 - [ ] **Step 2: Run them and confirm the fresh-actor ones fail** (empty results, `NotCurrent`), and that the parity test fails to compile its query (old signature).
 - [ ] **Step 3: Implement** the schema signatures and the `tql.rs` conversions. Doc comments that said a fresh actor matches nothing now say it reads team and shared items. Update `KNOWN-LIMITATIONS.md`.
@@ -163,17 +163,18 @@
 pub(crate) enum SupersedeResolution {
     /// Keeps old's rows that start before `eff`, truncated at `eff`.
     WorldChange { eff: DateTime },
+    /// A world change at `eff` that found no row starting before it: closes every
+    /// current row of old, stored as a correction.
+    DowngradedCorrection { eff: DateTime },
     /// Closes every current row of old; copies them onto new when `inherit`.
-    /// `requested_eff` is set when a world change at that time found no row
-    /// starting before it.
-    Correction { inherit: bool, requested_eff: Option<DateTime> },
+    Correction { inherit: bool },
 }
 ```
 
 - Produces: `tql::supersession_ops(actor, old, new_id, reason, res: SupersedeResolution) -> Vec<GraphWrite>`. Its link op carries:
-  - `holds-at($o, $eff)` whenever there is an `eff` (`WorldChange`, or a `Correction` with `requested_eff`).
+  - `holds-at($o, $eff)` for `WorldChange` and `DowngradedCorrection`.
   - For `WorldChange`: `not { not { $vk isa belief-validity, links (subject: $o), has valid-from $vkf; not { $vk has recorded-to $vkr; }; $vkf < $eff; }; };`.
-  - For a `Correction` with `requested_eff`: `not { $vk isa belief-validity, links (subject: $o), has valid-from $vkf; not { $vk has recorded-to $vkr; }; $vkf < $eff; };`.
+  - For `DowngradedCorrection`: `not { $vk isa belief-validity, links (subject: $o), has valid-from $vkf; not { $vk has recorded-to $vkr; }; $vkf < $eff; };`.
   - It inserts `has supersession-mode "world-change", has effective-at == $eff` or `has supersession-mode "correction"`.
 - `SupersedeEffect::WorldChange { effective_at: DateTime }` (no `Option`).
 - `enum Refusal` gains `ConcurrentChange`, worded `"{id} changed while this supersede was written; retry"`.
@@ -229,7 +230,7 @@ pub(crate) enum SupersedeResolution {
 **Files:**
 - Modify: `core/mem-gecko/src/tql.rs`: add `believed_source(point: &BitemporalPoint, p: &mut Params) -> &'static str`. It returns `"let $b in believed-at($vt);"` for `Present`/`AsOf`, or `"let $b in believed-as-of($vt, $tt);"` for `AsRecorded`, binding `vt`/`tt`. `believed_at_chunks_read` and `believed_as_of_chunks_read` become one `believed_chunks_read(point, actor)`, which picks `held-since` or `held-since-as-of` by the point.
 - Modify: `core/mem-gecko/src/writer/reader.rs` (`recall`: `BitemporalPoint::resolve` only when `as_of` or `known_at` is set)
-- Modify: `core/mem-gecko/src/reads/list.rs` (`page_ids`: `(None, None)` keeps the unfiltered match; otherwise use `believed_source`. `contested_clause` references `$kt`: rename it to `$tt` in the same step.)
+- Modify: `core/mem-gecko/src/reads/list.rs` (`page_ids`: `(None, None)` keeps the unfiltered match; otherwise use `believed_source`. `contested_clause` references `$kt`: rename it to `$tt`, and rename the `p.dt("kt", …)` binding in both `page_ids` and `rows` (~line 280) in the same step.)
 - Modify: `core/mem-gecko/src/reads/diff.rs` (`side` uses `believed_source` with `AsRecorded`)
 - Test: `core/mem-gecko/tests/writer_reader_integration/reads_list.rs`
 
@@ -247,13 +248,13 @@ pub(crate) enum SupersedeResolution {
 ### Task 8: Close N32
 
 **Files:**
-- Modify: `docs/refactor/OWED-WORK-LEDGER.md`: mark N32 landed in "Next up". Record its Open items as resolved (mode stored; `visible-to`/`gate` take `$aid: string`; `skew_guard` unchanged, with cross-process step-back moved to N38/N39), and the assert ceiling rule.
+- Modify: `docs/refactor/OWED-WORK-LEDGER.md`: move the N32 row from "Next up" to "Landed since the review", naming the design doc and its pinning tests; update `KNOWN-LIMITATIONS.md`. Record its Open items as resolved (mode stored; `visible-to`/`gate` take `$aid: string`; `skew_guard` unchanged, with cross-process step-back moved to N38/N39), and the assert ceiling rule.
 - Modify: `docs/refactor/TYPEDB-NOTES.md` only if Task 4's `sort`-in-function probe taught something new.
 
 - [ ] **Step 1: Run the CI set and confirm it is green:**
 
 ```bash
-cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber
+cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber -j 1
 cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber
 cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings
 cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets -- -D warnings
