@@ -423,8 +423,11 @@ impl EpistemicWriter for MemWriter {
                 validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
             }
         }
-        let old_raw = self.read_entrenchment(&old, &ctx.actor).await?;
-        let old_tier = old_raw.as_deref().and_then(Entrenchment::from_str);
+        let old_tier = self
+            .read_entrenchment(&old, &ctx.actor)
+            .await?
+            .as_deref()
+            .and_then(Entrenchment::from_str);
         if capped_tier.is_some() && old_tier.is_none() {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "cannot supersede {}: its entrenchment is not readable as this actor",
@@ -439,13 +442,14 @@ impl EpistemicWriter for MemWriter {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
         // An unknown or absent old tier ranks least, so it never blocks a supersede.
-        if let (Some(tier), Some(old_ent)) = (new_tier, &old_raw)
-            && tier.strength() < old_tier.map_or(0, |t| t.strength())
+        if let (Some(tier), Some(old_ent)) = (new_tier, old_tier)
+            && tier.strength() < old_ent.strength()
         {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "a '{}' belief cannot supersede a more-entrenched \
-                     '{old_ent}' belief (invariant 7)",
-                new_entrenchment.as_str()
+                     '{}' belief (invariant 7)",
+                new_entrenchment.as_str(),
+                old_ent.as_str()
             )));
         }
         // A world change at `eff` keeps old's rows that start before `eff`, truncated

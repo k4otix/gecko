@@ -407,6 +407,66 @@ async fn a_memory_item_with_two_ownerships_is_refused_at_commit() {
     drop_db(router, &name).await;
 }
 
+/// Seeds two beliefs, `mem/bel/old` and `mem/bel/new`, for a supersession to link.
+async fn seed_two_beliefs(router: &mut TypeDbRouter) {
+    write_seed(
+        router,
+        r#"insert
+          $o isa belief, has concept-id "mem/bel/old", has belief-state "asserted";
+          $n isa belief, has concept-id "mem/bel/new", has belief-state "asserted";"#,
+    )
+    .await
+    .expect("two beliefs commit");
+}
+
+/// Inserts a supersession from `mem/bel/old` to `mem/bel/new` with `attrs` appended.
+async fn insert_supersession(router: &mut TypeDbRouter, attrs: &str) -> Result<(), String> {
+    write(
+        router,
+        &format!(
+            r#"match
+              $o isa belief, has concept-id "mem/bel/old";
+              $n isa belief, has concept-id "mem/bel/new";
+            insert supersession (superseded: $o, superseding: $n),
+                has created-at 2026-01-02T00:00:00{attrs};"#
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_supersession_with_an_unknown_mode_is_refused() {
+    let (mut router, name) = fresh_db().await;
+    seed_two_beliefs(&mut router).await;
+
+    let err = insert_supersession(&mut router, r#", has supersession-mode "sideways""#)
+        .await
+        .expect_err("supersession-mode @values rejects \"sideways\"");
+    assert!(names_values_violation(&err, "supersession-mode"), "{err}");
+
+    insert_supersession(&mut router, r#", has supersession-mode "correction""#)
+        .await
+        .expect("a legal supersession-mode commits");
+
+    drop_db(router, &name).await;
+}
+
+#[tokio::test]
+async fn a_supersession_with_no_mode_is_refused_at_commit() {
+    let (mut router, name) = fresh_db().await;
+    seed_two_beliefs(&mut router).await;
+
+    let err = insert_supersession(&mut router, "")
+        .await
+        .expect_err("a supersession with no supersession-mode commits");
+    assert!(
+        err.contains("supersession-mode"),
+        "the refusal does not name supersession-mode: {err}"
+    );
+
+    drop_db(router, &name).await;
+}
+
 #[tokio::test]
 async fn a_memory_item_with_no_source_link_is_refused_at_commit() {
     let (mut router, name) = fresh_db().await;

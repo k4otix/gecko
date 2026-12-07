@@ -42,6 +42,9 @@ fn stored_effect(d: &Value) -> Result<SupersedeEffect> {
         (None, _) => Err(EpistemicError::Storage(format!(
             "a supersession has no readable mode: {d}"
         ))),
+        (Some(other), _) if other != "world-change" && other != "correction" => Err(
+            EpistemicError::Storage(format!("unknown supersession-mode '{other}': {d}")),
+        ),
         _ => Err(EpistemicError::Storage(format!(
             "a supersession's mode and effective time disagree: {d}"
         ))),
@@ -352,6 +355,17 @@ mod tests {
         );
         let row = json!({"mode": "correction", "eff": null});
         assert_eq!(stored_effect(&row).unwrap(), SupersedeEffect::Correction);
+    }
+
+    #[test]
+    fn an_unknown_mode_is_named_as_unknown() {
+        let row = json!({"mode": "sideways", "eff": null});
+        match stored_effect(&row) {
+            Err(EpistemicError::Storage(m)) => {
+                assert!(m.contains("unknown supersession-mode 'sideways'"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
