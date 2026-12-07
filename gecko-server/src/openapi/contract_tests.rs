@@ -7,6 +7,12 @@ use chrono::{DateTime, Utc};
 use gecko_runtime::config::TypedbMode;
 use gecko_runtime::doctor::{CheckResult, DoctorReport, Status};
 use gecko_runtime::{
+    ActiveClaim, AnalyticReport, ConceptDoc, DetectionBasis, DetectionDetail, DetectionOutcome,
+    DetectionRow, DetectionsOutcome, Disposition, EndReason, EndedClaim, PlatformCheckStatus,
+    PlatformTelemetry, RequirementMet, RequirementReport, RuleClaimCell, RulePrecision, RuleStatus,
+    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry,
+};
+use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
     BeliefDiff, DiffOutcome, RemovedBelief, RemovedCause, SupersedeEffect, TimelineEvent,
     TimelineOutcome, TimelinePage,
@@ -934,6 +940,369 @@ fn blinded_detection() -> BlindedDetection {
     }
 }
 
+/// `detail`'s document: every field but the database, the actor and the linked
+/// beliefs.
+fn concept_doc(detail: ConceptDetail) -> ConceptDoc {
+    ConceptDoc {
+        row: detail.row,
+        body: detail.body,
+        code_blocks: detail.code_blocks,
+        program: detail.program,
+        engine: detail.engine,
+        scopes: detail.scopes,
+        resource_uri: detail.resource_uri,
+        timestamp: detail.timestamp,
+        synced_at: detail.synced_at,
+        file_hash: detail.file_hash,
+        generated_by: detail.generated_by,
+        timeout: detail.timeout,
+        metadata: detail.metadata,
+        metadata_raw: detail.metadata_raw,
+        verifications: detail.verifications,
+        superseded_by: detail.superseded_by,
+        supersedes: detail.supersedes,
+        citations: detail.citations,
+        cited_by: detail.cited_by,
+        links_out: detail.links_out,
+        links_in: detail.links_in,
+        parents: detail.parents,
+        children: detail.children,
+    }
+}
+
+/// The detections workbench components: every variant of each enum and both sides
+/// of each optional field.
+fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
+    for status in [
+        RuleStatus::Unmapped,
+        RuleStatus::Covered,
+        RuleStatus::Blind,
+        RuleStatus::Unassessed,
+    ] {
+        add("RuleStatus", v(status));
+    }
+    for reason in [
+        EndReason::Retracted,
+        EndReason::Superseded,
+        EndReason::Expired,
+    ] {
+        add("EndReason", v(reason));
+    }
+    for status in [
+        PlatformCheckStatus::Covered,
+        PlatformCheckStatus::Blind,
+        PlatformCheckStatus::Unassessed,
+    ] {
+        add("PlatformCheckStatus", v(status));
+    }
+    let basis = DetectionBasis {
+        claims: ClaimsBasis::AsRecorded,
+        verdicts: ClaimsBasis::AsRecorded,
+        documents: ReferenceBasis::Current,
+        attack: ReferenceBasis::Current,
+        sensors: ReferenceBasis::Current,
+    };
+    add("DetectionBasis", v(basis));
+    let precision = RulePrecision {
+        true_positives: 3,
+        false_positives: 1,
+        benign_true: 1,
+        precision: Some(0.75),
+    };
+    add("RulePrecision", v(precision));
+    let no_precision = RulePrecision {
+        true_positives: 0,
+        false_positives: 0,
+        benign_true: 2,
+        precision: None,
+    };
+    add("RulePrecision", v(no_precision));
+    let cell = RuleClaimCell {
+        belief_id: "mem/bel/1".into(),
+        technique: "stix/attack-pattern/t1059-001".into(),
+        entrenchment: Some(Entrenchment::UserStated),
+        confidence: Some(0.9),
+    };
+    add("RuleClaimCell", v(cell.clone()));
+    add(
+        "RuleClaimCell",
+        v(RuleClaimCell {
+            entrenchment: None,
+            confidence: None,
+            ..cell.clone()
+        }),
+    );
+    let brief = TechniqueBrief {
+        concept_id: "stix/attack-pattern/t1059-001".into(),
+        attack_id: Some("T1059.001".into()),
+    };
+    add("TechniqueBrief", v(brief.clone()));
+    add(
+        "TechniqueBrief",
+        v(TechniqueBrief {
+            attack_id: None,
+            ..brief.clone()
+        }),
+    );
+    let summary = RuleSummary {
+        status: RuleStatus::Covered,
+        techniques: vec![brief],
+        claim_count: 1,
+        strongest: Some(cell),
+        human_verified: true,
+        precision,
+    };
+    let bare_summary = RuleSummary {
+        status: RuleStatus::Unmapped,
+        techniques: vec![],
+        claim_count: 0,
+        strongest: None,
+        human_verified: false,
+        precision: no_precision,
+    };
+    let rows = vec![
+        DetectionRow {
+            row: concept_row("detections/encoded_powershell"),
+            summary: summary.clone(),
+        },
+        DetectionRow {
+            row: concept_rows().remove(1),
+            summary: bare_summary,
+        },
+    ];
+    for row in &rows {
+        add("DetectionRow", v(row.clone()));
+    }
+    let list = DetectionsOutcome {
+        database: "gecko_example".into(),
+        actor: "alice".into(),
+        as_of: Some(at("2026-12-01T00:00:00Z")),
+        known_at: Some(at("2026-12-02T00:00:00Z")),
+        basis,
+        window_seconds: 604_800,
+        declared_platforms: strings(&["Windows"]),
+        rules: rows,
+        notes: strings(&["no sensor file is synced"]),
+    };
+    add("DetectionsOutcome", v(list.clone()));
+    add(
+        "DetectionsOutcome",
+        v(DetectionsOutcome {
+            as_of: None,
+            known_at: None,
+            ..list
+        }),
+    );
+
+    let technique = TechniqueRef {
+        concept_id: "stix/attack-pattern/t1059-001".into(),
+        attack_id: Some("T1059.001".into()),
+        name: Some("PowerShell".into()),
+        live: true,
+        retired_attack_id: None,
+        replaced_by: None,
+    };
+    add("TechniqueRef", v(technique.clone()));
+    let dead = TechniqueRef {
+        concept_id: "stix/attack-pattern/t1086".into(),
+        attack_id: None,
+        name: None,
+        live: false,
+        retired_attack_id: Some("T1086".into()),
+        replaced_by: Some("T1059.001".into()),
+    };
+    add("TechniqueRef", v(dead.clone()));
+    let active = ActiveClaim {
+        belief_id: "mem/bel/1".into(),
+        technique: technique.clone(),
+        entrenchment: Some(Entrenchment::UserStated),
+        confidence: Some(0.9),
+        visibility: Visibility::Team,
+        owners: strings(&["alice"]),
+        method: Some(DerivationMethod::HumanAssertion),
+        run_id: Some("run-1".into()),
+        valid_from: at("2026-12-01T00:00:00Z"),
+    };
+    add("ActiveClaim", v(active.clone()));
+    let bare_active = ActiveClaim {
+        entrenchment: None,
+        confidence: None,
+        visibility: Visibility::Private,
+        method: None,
+        run_id: None,
+        technique: dead.clone(),
+        ..active.clone()
+    };
+    add("ActiveClaim", v(bare_active));
+    let ended = EndedClaim {
+        belief_id: "mem/bel/2".into(),
+        technique: technique.clone(),
+        entrenchment: Some(Entrenchment::Llm),
+        confidence: Some(0.5),
+        visibility: Visibility::Shared,
+        owners: strings(&["agent"]),
+        run_id: Some("run-2".into()),
+        valid_from: at("2026-11-01T00:00:00Z"),
+        valid_to: Some(at("2026-11-15T00:00:00Z")),
+        reason: EndReason::Superseded,
+        ended_recorded_at: Some(at("2026-11-10T00:00:00Z")),
+    };
+    add("EndedClaim", v(ended.clone()));
+    let expired = EndedClaim {
+        entrenchment: None,
+        confidence: None,
+        run_id: None,
+        valid_to: None,
+        reason: EndReason::Expired,
+        ended_recorded_at: None,
+        ..ended.clone()
+    };
+    add("EndedClaim", v(expired));
+    let sensor = SensorRef {
+        concept_id: "sensors/sensor/edr".into(),
+        title: Some("EDR".into()),
+    };
+    add("SensorRef", v(sensor.clone()));
+    add(
+        "SensorRef",
+        v(SensorRef {
+            title: None,
+            ..sensor.clone()
+        }),
+    );
+    let mets = [
+        RequirementMet::CollectedByLogSource {
+            sensors: vec![sensor.clone()],
+        },
+        RequirementMet::CoveredByFallback {
+            sensors: vec![sensor],
+        },
+        RequirementMet::Missing,
+    ];
+    for met in &mets {
+        add("RequirementMet", v(met.clone()));
+    }
+    let requirement = RequirementReport {
+        name: "WinEventLog:Security".into(),
+        key: "wineventlog:security".into(),
+        channels: strings(&["4688"]),
+        component: Some("Process Creation".into()),
+        component_key: Some("process creation".into()),
+        met_by: mets[0].clone(),
+    };
+    add("RequirementReport", v(requirement.clone()));
+    add(
+        "RequirementReport",
+        v(RequirementReport {
+            component: None,
+            component_key: None,
+            met_by: RequirementMet::Missing,
+            ..requirement.clone()
+        }),
+    );
+    let analytic = AnalyticReport {
+        analytic: Some("AN0001".into()),
+        concept_id: "stix/x-mitre-analytic/an0001".into(),
+        status: PlatformCheckStatus::Covered,
+        requirements: vec![requirement],
+    };
+    add("AnalyticReport", v(analytic.clone()));
+    add(
+        "AnalyticReport",
+        v(AnalyticReport {
+            analytic: None,
+            status: PlatformCheckStatus::Blind,
+            requirements: vec![],
+            ..analytic.clone()
+        }),
+    );
+    let platform = PlatformTelemetry {
+        platform: "Windows".into(),
+        status: PlatformCheckStatus::Covered,
+        analytics: vec![analytic],
+    };
+    add("PlatformTelemetry", v(platform.clone()));
+    let checklist = TechniqueTelemetry {
+        technique: "stix/attack-pattern/t1059-001".into(),
+        platforms: vec![platform],
+    };
+    add("TechniqueTelemetry", v(checklist.clone()));
+    let disposition = Disposition {
+        belief_id: "mem/bel/3".into(),
+        verdict: DetectionVerdict::TruePositive,
+        at: at("2026-12-01T14:21:00Z"),
+        entrenchment: Some(Entrenchment::UserStated),
+        visibility: Visibility::Team,
+        owners: strings(&["alice"]),
+        run_id: Some("run-3".into()),
+        rests_on: strings(&["mem/bel/1"]),
+    };
+    add("Disposition", v(disposition.clone()));
+    add(
+        "Disposition",
+        v(Disposition {
+            entrenchment: None,
+            run_id: None,
+            rests_on: vec![],
+            ..disposition.clone()
+        }),
+    );
+    let detail = DetectionDetail {
+        basis,
+        window_seconds: 604_800,
+        declared_platforms: strings(&["Windows"]),
+        status: RuleStatus::Covered,
+        claims: vec![active],
+        ended_claims: vec![ended],
+        ended_claims_total: 1,
+        ended_claims_truncated: false,
+        telemetry: vec![checklist],
+        precision,
+        dispositions: vec![disposition],
+        dispositions_total: 101,
+        dispositions_truncated: true,
+        notes: vec![],
+    };
+    let mut details = concept_details().into_iter();
+    let full = details.next().expect("a full detail");
+    let bare = details.last().expect("a bare detail");
+    add(
+        "DetectionOutcome",
+        v(DetectionOutcome {
+            database: "gecko_example".into(),
+            actor: "alice".into(),
+            as_of: Some(at("2026-12-01T00:00:00Z")),
+            known_at: None,
+            rule: concept_doc(full),
+            detail: detail.clone(),
+        }),
+    );
+    add(
+        "DetectionOutcome",
+        v(DetectionOutcome {
+            database: "gecko_example".into(),
+            actor: "bob".into(),
+            as_of: None,
+            known_at: Some(at("2026-12-02T00:00:00Z")),
+            rule: concept_doc(bare.clone()),
+            detail: DetectionDetail {
+                status: RuleStatus::Unmapped,
+                claims: vec![],
+                ended_claims: vec![],
+                ended_claims_total: 0,
+                telemetry: vec![],
+                precision: no_precision,
+                dispositions: vec![],
+                dispositions_total: 0,
+                dispositions_truncated: false,
+                notes: strings(&["no ATT&CK techniques are synced"]),
+                ..detail
+            },
+        }),
+    );
+    add("ConceptDoc", v(concept_doc(bare)));
+}
+
 /// The matrix and Navigator layer components: every variant of each enum and both
 /// sides of each optional field.
 fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
@@ -1822,6 +2191,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
     add("StaleComponent", v(stale_component()));
     matrix_fixtures(&mut add);
+    detections_fixtures(&mut add);
     let sensor = SensorRow {
         concept_id: "sensors/sensor/edr".into(),
         title: "edr".into(),

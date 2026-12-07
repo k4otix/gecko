@@ -9,10 +9,11 @@ use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod,
-    DetectionVerdict, DispositionOpts, DispositionOutcome, KebabDerivationMethod, KebabVisibility,
-    MatrixOpts, MatrixOutcome, NavigatorLayer, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    ProvenanceSource, SensorsOutcome, SourceRecommendationOutcome, Visibility, kebab,
+    BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DerivationMethod, DetectionOpts,
+    DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
+    KebabDerivationMethod, KebabVisibility, MatrixOpts, MatrixOutcome, NavigatorLayer,
+    PrecisionOpts, PrecisionOutcome, PrecisionWindow, ProvenanceSource, SensorsOutcome,
+    SourceRecommendationOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -99,6 +100,50 @@ impl From<MatrixQuery> for MatrixOpts {
             known_at: q.known_at,
         }
     }
+}
+
+/// The point a detections read evaluates claims and verdicts at, and the window
+/// whose verdicts count.
+#[derive(Deserialize, JsonSchema)]
+pub struct DetectionsQuery {
+    /// The trailing window, in whole seconds, whose verdicts count; 7 days when absent.
+    pub window: Option<u64>,
+    /// Reads the claims and verdicts holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The detection rule read in full, and the point and window it is read at.
+#[derive(Deserialize, JsonSchema)]
+pub struct DetectionQuery {
+    /// The rule's concept id.
+    pub id: String,
+    /// The trailing window, in whole seconds, whose verdicts count; 7 days when absent.
+    pub window: Option<u64>,
+    /// Reads the claims and verdicts holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The detections options of `window`, `as_of` and `known_at`; a present `window`
+/// outside its range is `400 INVALID_INPUT` on `window`, never the default.
+fn detection_opts(
+    window: Option<u64>,
+    as_of: Option<DateTime<Utc>>,
+    known_at: Option<DateTime<Utc>>,
+) -> Result<DetectionOpts, ApiError> {
+    let window = window
+        .map(|w| {
+            PrecisionWindow::new(w).map_err(|e| ApiError::invalid_input("window", e.to_string()))
+        })
+        .transpose()?;
+    Ok(DetectionOpts {
+        window,
+        as_of,
+        known_at,
+    })
 }
 
 /// A claim that a detection logic detects a technique.
@@ -217,6 +262,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         },
         navigator,
     )
+    .get(
+        "/api/v0/db/{db}/cyber/detections",
+        Op {
+            id: "cyberDetections",
+            summary: "Every detection rule with its status, holding claims and precision over a window, from the claims and verdicts visible to the reader at a point",
+            tag: TAG,
+            errors: &READ_ERRORS,
+        },
+        detections,
+    )
+    .get(
+        "/api/v0/db/{db}/cyber/detection",
+        Op {
+            id: "cyberDetection",
+            summary: "One detection rule in full: its document, holding and ended claims, telemetry checklists, verdicts in a window and precision, as visible to the reader at a point",
+            tag: TAG,
+            errors: &JUDGED_READ_ERRORS,
+        },
+        detection,
+    )
     .post(
         "/api/v0/db/{db}/cyber/claim",
         Op {
@@ -309,6 +374,25 @@ async fn navigator(
     ApiQuery(q): ApiQuery<MatrixQuery>,
 ) -> ApiResult<NavigatorLayer> {
     Ok(ApiJson(db.cyber_navigator(q.into()).await?))
+}
+
+async fn detections(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<DetectionsQuery>,
+) -> ApiResult<DetectionsOutcome> {
+    let opts = detection_opts(q.window, q.as_of, q.known_at)?;
+    Ok(ApiJson(db.cyber_detections(opts).await?))
+}
+
+async fn detection(
+    _: CyberEnabled,
+    ReadDb { db, .. }: ReadDb,
+    ApiQuery(q): ApiQuery<DetectionQuery>,
+) -> ApiResult<DetectionOutcome> {
+    let id = required_id(&q.id)?;
+    let opts = detection_opts(q.window, q.as_of, q.known_at)?;
+    Ok(ApiJson(db.cyber_detection(id, opts).await?))
 }
 
 async fn precision(
