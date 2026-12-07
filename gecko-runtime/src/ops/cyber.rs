@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
     self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
     CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
-    DispositionRequest, Matrix, MatrixRequest, NavigatorLayer, Precision, PrecisionRequest,
-    PrecisionWindow, RuleSummary, Sensors, SourceRecommendation, StixRow,
+    DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
+    NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
+    RuleSummary, Sensors, SourceRecommendation, StixRow, Truncation,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
@@ -281,6 +282,46 @@ pub struct DetectionOutcome {
     pub rule: ConceptDoc,
     #[serde(flatten)]
     pub detail: DetectionDetail,
+}
+
+/// The arguments of [`Database::cyber_neighborhood`].
+#[derive(Debug, Clone, Default)]
+pub struct NeighborhoodOpts {
+    /// `1` or `2`; `1` when absent.
+    pub hops: Option<u8>,
+    /// Comma-separated edge kinds; the default set when absent.
+    pub edges: Option<String>,
+    /// Admits revoked, deprecated and retired neighbors over any edge.
+    pub include_retired: Option<bool>,
+    /// The node cap, the seed included.
+    pub max_nodes: Option<usize>,
+    pub max_edges: Option<usize>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The typed ego-graph around one concept at the requested point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NeighborhoodOutcome {
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    pub basis: NeighborhoodBasis,
+    /// The seed's concept id.
+    pub seed: String,
+    pub hops: u8,
+    /// By hop, then concept id; the seed first.
+    pub nodes: Vec<GraphNode>,
+    /// By kind priority, then source, then target.
+    pub edges: Vec<GraphEdge>,
+    pub truncated: Truncation,
 }
 
 /// The arguments of [`Database::cyber_stix`].
@@ -584,6 +625,44 @@ impl Database {
             known_at: opts.known_at,
             rule,
             detail,
+        })
+    }
+
+    /// The typed ego-graph around the concept `id` at the requested point. Any
+    /// concept answers as a seed, retired or not; anything else is not found.
+    pub async fn cyber_neighborhood(
+        &self,
+        id: &str,
+        opts: NeighborhoodOpts,
+    ) -> Result<NeighborhoodOutcome, RuntimeError> {
+        let doing = "reading a STIX neighborhood";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = NeighborhoodRequest::new(
+            id,
+            opts.hops,
+            opts.edges.as_deref(),
+            opts.include_retired,
+            opts.max_nodes,
+            opts.max_edges,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let now = Utc::now();
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
+        let reader = self.snapshot(doing).await?;
+        let found = detect::neighborhood(&reader, &ActorId::new(self.actor.as_str()), &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(NeighborhoodOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            basis: found.basis,
+            seed: found.seed,
+            hops: found.hops,
+            nodes: found.nodes,
+            edges: found.edges,
+            truncated: found.truncated,
         })
     }
 

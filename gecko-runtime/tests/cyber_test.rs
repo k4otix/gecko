@@ -2076,7 +2076,7 @@ mod detection_reads {
     }
 
     /// Copies the sample bundle into a fresh directory.
-    fn sample_copy() -> tempfile::TempDir {
+    pub(crate) fn sample_copy() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         let from = repo("extensions/cyber-gecko/sample-bundle");
         for dir in ["", "detections", "playbooks"] {
@@ -2094,7 +2094,7 @@ mod detection_reads {
 
     /// `db` with the cyber schema, the walkthrough ATT&CK, the sample sensors and
     /// `bundle` synced.
-    async fn seed_with(db: &Database, bundle: &Path) -> tempfile::TempDir {
+    pub(crate) async fn seed_with(db: &Database, bundle: &Path) -> tempfile::TempDir {
         db.schema_init(None).await.expect("schema with cyber");
         let tmp = tempfile::tempdir().expect("tempdir");
         let stix = tmp.path().join("attack.json");
@@ -2268,6 +2268,7 @@ mod detection_reads {
 }
 
 mod stix_reads {
+    use chrono::Utc;
     use gecko_runtime::{StixCatalogOpts, StixCatalogOutcome, StixKind, StixRow};
     use serde_json::{Value, json};
 
@@ -2444,5 +2445,254 @@ mod stix_reads {
         let out = page(&db, StixCatalogOpts::default()).await;
         assert_eq!(out.total, 0);
         assert!(out.rows.is_empty() && !out.has_more && out.next_cursor.is_none());
+    }
+
+    // The neighborhood op.
+
+    use gecko_runtime::{
+        ClaimOpts, DerivationMethod, NeighborhoodOpts, NeighborhoodOutcome, ProvenanceSource,
+        Visibility,
+    };
+
+    use super::detection_reads::{sample_copy, seed_with};
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+
+    async fn concept_of(db: &Database, attack_id: &str) -> String {
+        let out = page(
+            db,
+            StixCatalogOpts {
+                q: Some(attack_id.to_string()),
+                include_retired: true,
+                ..StixCatalogOpts::default()
+            },
+        )
+        .await;
+        out.rows
+            .iter()
+            .find(|r| r.attack_id.as_deref() == Some(attack_id))
+            .unwrap_or_else(|| panic!("no row {attack_id}"))
+            .concept_id
+            .clone()
+    }
+
+    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Visibility) -> String {
+        db.mem_session()
+            .claim(ClaimOpts {
+                logic_id: logic.into(),
+                technique_id: technique.into(),
+                method: DerivationMethod::LlmSynthesis,
+                confidence: 0.8,
+                evidence: vec![],
+                visibility,
+                source: ProvenanceSource::Tool {
+                    name: "neighborhood_test".into(),
+                },
+            })
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    async fn around(db: &Database, id: &str, hops: u8) -> NeighborhoodOutcome {
+        db.cyber_neighborhood(
+            id,
+            NeighborhoodOpts {
+                hops: Some(hops),
+                ..NeighborhoodOpts::default()
+            },
+        )
+        .await
+        .expect("neighborhood")
+    }
+
+    fn has_node(out: &NeighborhoodOutcome, id: &str) -> bool {
+        out.nodes.iter().any(|n| n.concept_id == id)
+    }
+
+    fn detection_edges(out: &NeighborhoodOutcome) -> usize {
+        out.edges
+            .iter()
+            .filter(|e| matches!(e, gecko_runtime::GraphEdge::TechniqueDetection { .. }))
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_pivots_group_to_rules() {
+        let name = unique("gecko_cyber_nbr_pivot");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        let group = concept_of(&db, "G0016").await;
+        let technique = concept_of(&db, "T1059.001").await;
+
+        let out = around(&db, &group, 2).await;
+        assert_eq!(out.seed, group);
+        assert_eq!(out.hops, 2);
+        assert_eq!(out.nodes[0].concept_id, group);
+        assert_eq!(out.nodes[0].hop, 0);
+        let tech = out.nodes.iter().find(|n| n.concept_id == technique);
+        assert_eq!(tech.map(|n| n.hop), Some(1), "{out:?}");
+        let rule = out.nodes.iter().find(|n| n.concept_id == POWERSHELL);
+        assert_eq!(rule.map(|n| n.hop), Some(2), "{out:?}");
+        assert_eq!(rule.map(|n| n.entity_type.as_str()), Some("concept"));
+        assert!(
+            out.edges.iter().any(|e| matches!(
+                e,
+                gecko_runtime::GraphEdge::TechniqueDetection { source, target, .. }
+                    if source == POWERSHELL && *target == technique
+            )),
+            "{:?}",
+            out.edges
+        );
+
+        // Claim-out: from the rule, the technique it detects.
+        let from_rule = around(&db, POWERSHELL, 1).await;
+        assert!(has_node(&from_rule, &technique), "{from_rule:?}");
+        assert_eq!(detection_edges(&from_rule), 1);
+        // Claim-in at the frontier: from the technique, the rule.
+        let from_tech = around(&db, &technique, 1).await;
+        assert!(has_node(&from_tech, POWERSHELL), "{from_tech:?}");
+        // The exact-type label fetch.
+        let types: Vec<&str> = from_tech
+            .nodes
+            .iter()
+            .map(|n| n.entity_type.as_str())
+            .collect();
+        assert!(
+            types.contains(&"attack-pattern") && types.contains(&"concept"),
+            "{types:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_hides_a_private_claim_from_another_reader() {
+        let name = unique("gecko_cyber_nbr_private");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+
+        let mine = around(&db, POWERSHELL, 1).await;
+        assert_eq!(detection_edges(&mine), 1, "{mine:?}");
+        let other = db.with_actor(gecko_runtime::ActorName::try_from("nbr-b".to_string()).unwrap());
+        let theirs = around(&other, POWERSHELL, 1).await;
+        assert_eq!(theirs.actor, "nbr-b");
+        assert_eq!(theirs.nodes.len(), 1, "{theirs:?}");
+        assert!(theirs.edges.is_empty(), "{theirs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_before_a_claim_was_known_hides_it() {
+        let name = unique("gecko_cyber_nbr_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        let technique = concept_of(&db, "T1059.001").await;
+        let before = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        let then = db
+            .cyber_neighborhood(
+                &technique,
+                NeighborhoodOpts {
+                    known_at: Some(before),
+                    ..NeighborhoodOpts::default()
+                },
+            )
+            .await
+            .expect("neighborhood");
+        assert_eq!(then.known_at, Some(before));
+        assert!(!has_node(&then, POWERSHELL), "{then:?}");
+        let now = around(&db, &technique, 1).await;
+        assert!(has_node(&now, POWERSHELL), "{now:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_unknown_or_belief_seed_is_not_found() {
+        let name = unique("gecko_cyber_nbr_missing");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        let belief = claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        for id in ["stix/attack-pattern/missing", belief.as_str()] {
+            let err = db
+                .cyber_neighborhood(id, NeighborhoodOpts::default())
+                .await
+                .expect_err("not a concept");
+            assert!(matches!(err, RuntimeError::NotFound { .. }), "{err:?}");
+        }
+        let err = db
+            .cyber_neighborhood(
+                POWERSHELL,
+                NeighborhoodOpts {
+                    hops: Some(3),
+                    ..NeighborhoodOpts::default()
+                },
+            )
+            .await
+            .expect_err("hops out of range");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "hops"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_accepts_a_retired_rule_seed() {
+        let name = unique("gecko_cyber_nbr_retired");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let bundle = sample_copy();
+        let _tmp = seed_with(&db, bundle.path()).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
+            .expect("delete the rule");
+        db.sync_okf(bundle.path()).await.expect("re-sync");
+
+        let out = around(&db, POWERSHELL, 1).await;
+        assert_eq!(out.nodes[0].concept_id, POWERSHELL);
+        assert!(!out.nodes[0].live, "{out:?}");
+    }
+
+    /// Opt-in: times 2-hop neighborhoods around a group and a technique over a full
+    /// ATT&CK bundle (`GECKO_ATTACK_BUNDLE`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_nbr_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        for attack_id in ["G0016", "T1059"] {
+            let id = concept_of(&db, attack_id).await;
+            let start = std::time::Instant::now();
+            let out = around(&db, &id, 2).await;
+            eprintln!(
+                "neighborhood {attack_id} hops=2: {:?} ({} nodes, {} edges, truncated {:?})",
+                start.elapsed(),
+                out.nodes.len(),
+                out.edges.len(),
+                out.truncated
+            );
+        }
     }
 }
