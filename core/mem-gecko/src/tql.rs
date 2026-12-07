@@ -1251,19 +1251,33 @@ pub(crate) fn canonical_entity_as_of_read(rec: &ConceptId, vt: DateTime, tt: Dat
     )
 }
 
-/// One recall candidate's title, `retrieval-score` and `last-access`, matched only
-/// when it passes `gate` for `actor` at `now`.
-pub(crate) fn gated_candidate_read(cid: &ConceptId, actor: &ActorId, now: DateTime) -> Read {
+/// The recall candidates `ids`' ids, titles, `retrieval-score`s and `last-access`es,
+/// one `given` row per id, matching only those that pass `gate` for `actor` at `now`.
+pub(crate) fn gated_candidates_query(
+    actor: &ActorId,
+    now: DateTime,
+    ids: &[String],
+) -> (String, Vec<String>, Vec<Vec<GraphValue>>) {
     let mut p = Params::new();
-    p.s("cid", cid.0.clone());
+    // The `$cid` slot comes first; each row fills it with one candidate id.
+    p.s("cid", String::new());
     p.s("aid", actor.0.clone());
     p.dt("now", now);
-    p.read(
+    let (query, vars, first) = p.read(
         "match $b isa belief, has concept-id $bc; $bc == $cid;
                true == gate($b, $aid, $now);
                let $act in retrieval-score($b, $now);
-         fetch { \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
-    )
+         fetch { \"id\": $bc, \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
+    );
+    let rows = ids
+        .iter()
+        .map(|id| {
+            let mut row = first.clone();
+            row[0] = GraphValue::String(id.clone());
+            row
+        })
+        .collect();
+    (query, vars, rows)
 }
 
 // ── Belief edges ──────────────────────────────────────────────────────────────

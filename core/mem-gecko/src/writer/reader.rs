@@ -2,11 +2,10 @@
 //! and the [`EpistemicReader`] implementation. The recency/ACT-R decay TypeQL
 //! cannot express is layered on here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gecko_extension_api::{
     ActorId, BeliefState, Chunk, ConceptId, ContextBudget, DateTime, Embedder, EpistemicError,
     EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery, RowCountMismatch, RunContext,
@@ -21,9 +20,6 @@ use crate::tql;
 /// this single substrate-wide half-life to every item; per-item half-lives are not
 /// currently read.
 pub(super) const DEFAULT_HALF_LIFE_HOURS: f64 = 168.0;
-
-/// Bounds how many gated-candidate fetches `recall` runs concurrently.
-const RECALL_FETCH_CONCURRENCY: usize = 8;
 
 /// Clamps an index similarity to the cosine range `[-1, 1]` the schema's
 /// `similarity-score` allows; the index's f32 `1 - distance` can land just outside.
@@ -137,14 +133,15 @@ impl MemWriter {
     // ── Retrieval-provenance write path ──────────────────────────────────────
 
     /// Mints a stamped `retrieval-event` for a semantic recall, creates a `surfaced`
-    /// edge (with similarity score, `was-used=false`) per gated candidate, and
-    /// records `(event, gated candidate ids)` on the run's scratch so a later
-    /// `assert_belief` in the same run can correlate by evidence overlap.
-    async fn record_retrieval(&self, ctx: &RunContext, gated: &[(Chunk, f64)]) -> Result<()> {
+    /// edge (with similarity score, `was-used=false`) per returned chunk, and records
+    /// `(event, returned chunk ids)` on the run's scratch so a later `assert_belief` in
+    /// the same run can correlate by evidence overlap; `candidate-count` is the number
+    /// of returned chunks.
+    async fn record_retrieval(&self, ctx: &RunContext, returned: &[Chunk]) -> Result<()> {
         let ev_id = mint("mem/ep");
-        let surfaced: Vec<(ConceptId, f32)> = gated
+        let surfaced: Vec<(ConceptId, f32)> = returned
             .iter()
-            .map(|(c, _)| (ConceptId(c.id.0.clone()), c.score))
+            .map(|c| (ConceptId(c.id.0.clone()), c.score))
             .collect();
         self.graph
             .write(&tql::retrieval_event_ops(
@@ -188,27 +185,10 @@ impl MemWriter {
             .collect()
     }
 
-    /// Fetches a single gated candidate authoritatively. Returns `None` when the
-    /// candidate does NOT pass `gate` (superseded · invalid · out-of-scope) — this
-    /// is where an ANN-surfaced-but-gateable id is dropped.
-    async fn fetch_gated(
-        &self,
-        cid: &ConceptId,
-        actor: &ActorId,
-        now: DateTime,
-    ) -> Result<Option<(String, f64)>> {
-        let (q, v, r) = tql::gated_candidate_read(cid, actor, now);
-        let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs.first().map(|d| {
-            let rank = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
-            (str_field(d, "title"), rank)
-        }))
-    }
-
     /// Index-seeded present-state recall: the ANN generates candidates, then every
-    /// candidate is fetched authoritatively + gated (invariant 8, the crux). The
-    /// gated fetches run concurrently (bounded by [`RECALL_FETCH_CONCURRENCY`]); the
-    /// hits are collected, then sorted by score descending and truncated to budget.
+    /// distinct candidate is fetched authoritatively and gated in one read (invariant 8,
+    /// the crux). Hits are ordered by rank, then similarity, both descending, then id
+    /// ascending, and truncated to budget; only the returned chunks are recorded.
     async fn recall_indexed(
         &self,
         ctx: &RunContext,
@@ -238,49 +218,72 @@ impl MemWriter {
             EpistemicError::Index(format!("recall's embed and index query failed: {e}"))
         })??;
 
-        // AUTHORITATIVE fetch + gate per candidate, run concurrently. An ANN-surfaced
-        // but gateable id yields no row and is dropped. A fetch error aborts recall,
-        // exactly as the sequential path did.
-        let fetched: Vec<Option<(Chunk, f64)>> = stream::iter(cand)
-            .map(|(cid, sim)| async move {
-                let gated = self.fetch_gated(&cid, &ctx.actor, now).await?;
-                Ok::<_, EpistemicError>(gated.map(|(title, rank)| {
-                    (
-                        Chunk {
-                            id: MemId(cid.0),
-                            text: title,
-                            score: clamp_similarity(sim),
-                        },
-                        rank,
-                    )
-                }))
-            })
-            .buffer_unordered(RECALL_FETCH_CONCURRENCY)
-            .try_collect()
-            .await?;
-        let mut scored: Vec<(Chunk, f64)> = fetched.into_iter().flatten().collect();
+        // One similarity per distinct candidate id; a repeated id keeps its highest.
+        let mut similarity: HashMap<String, f32> = HashMap::new();
+        for (cid, sim) in cand {
+            similarity
+                .entry(cid.0)
+                .and_modify(|s| *s = s.max(sim))
+                .or_insert(sim);
+        }
+        if similarity.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = similarity.keys().cloned().collect();
+
+        // AUTHORITATIVE fetch + gate of every candidate in one snapshot. An
+        // ANN-surfaced but gated-out id yields no document and is dropped.
+        let (query, vars, rows) = tql::gated_candidates_query(&ctx.actor, now, &ids);
+        let docs = self.graph.read_rows(&query, &vars, &rows).await?;
+        // A candidate matching several rows keeps its highest rank.
+        let mut best: HashMap<String, (Chunk, f64)> = HashMap::new();
+        for d in &docs {
+            let id = required_str(d, "id")?;
+            let sim = *similarity.get(&id).ok_or_else(|| {
+                EpistemicError::Storage(format!("recall fetched a non-candidate `{id}`"))
+            })?;
+            let rank = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
+            if best
+                .get(&id)
+                .is_some_and(|(_, r)| r.total_cmp(&rank).is_ge())
+            {
+                continue;
+            }
+            let chunk = Chunk {
+                id: MemId(id.clone()),
+                text: str_field(d, "title"),
+                score: clamp_similarity(sim),
+            };
+            best.insert(id, (chunk, rank));
+        }
+        let mut scored: Vec<(Chunk, f64)> = best.into_values().collect();
+        scored.sort_by(|(a, ar), (b, br)| {
+            br.total_cmp(ar)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        let returned: Vec<Chunk> = scored
+            .into_iter()
+            .take(budget.max_chunks)
+            .map(|(c, _)| c)
+            .collect();
 
         // Record the retrieval as episodic provenance (authoritative, stamped) —
         // DISTINCT from the best-effort index upsert. Gated by config; off ⇒ no
         // retrieval-events, no flags (no-drag preserved).
-        if self.record_retrieval_provenance && !scored.is_empty() {
-            self.record_retrieval(ctx, &scored).await?;
+        if self.record_retrieval_provenance && !returned.is_empty() {
+            self.record_retrieval(ctx, &returned).await?;
         }
-
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(scored
-            .into_iter()
-            .take(budget.max_chunks)
-            .map(|(c, _)| c)
-            .collect())
+        Ok(returned)
     }
 
     /// Non-vector present-state recall (no index / NoopIndex): recent + salient +
-    /// scoped beliefs via `select-for-context`, sorted by score descending.
+    /// scoped beliefs via `select-for-context`, sorted by score descending, then id
+    /// ascending.
     async fn recall_fallback(&self, ctx: &RunContext, budget: ContextBudget) -> Result<Vec<Chunk>> {
         let now = ctx.occurred_at;
         let mut scored = self.scored_for_context(&ctx.actor, now).await?;
-        scored.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.0.cmp(&b.0.0)));
         Ok(scored
             .into_iter()
             .take(budget.max_chunks)

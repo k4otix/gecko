@@ -72,6 +72,8 @@ struct RecordingGraphStore {
     read_reply: Vec<Value>,
     /// How many `read` calls were made.
     reads: Mutex<usize>,
+    /// The `rows` of each `read_rows` call, one entry per call.
+    read_rows_calls: Mutex<Vec<Vec<Vec<gecko_extension_api::GraphValue>>>>,
     /// When set, every `read` fails.
     fail_read: bool,
     /// When set, every `read` fails as a lost server.
@@ -118,6 +120,27 @@ impl GraphReader for RecordingGraphStore {
         }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
+        }
+        Ok(self.read_reply.clone())
+    }
+
+    /// Records the rows and returns `read_reply` once for the whole batch.
+    async fn read_rows(
+        &self,
+        _query: &str,
+        vars: &[String],
+        rows: &[Vec<gecko_extension_api::GraphValue>],
+    ) -> Result<Vec<Value>> {
+        gecko_extension_api::validate_read_rows(vars, rows)?;
+        self.read_rows_calls.lock().unwrap().push(rows.to_vec());
+        if self.unreachable_read {
+            return Err(EpistemicError::Unreachable("connection reset".into()));
+        }
+        if self.fail_read {
+            return Err(EpistemicError::Storage("read failed".into()));
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
         Ok(self.read_reply.clone())
     }
@@ -218,7 +241,9 @@ impl SemanticIndex for OneCandidateIndex {
 async fn a_retrieval_event_mismatch_names_the_event() {
     let store = Arc::new(RecordingGraphStore {
         mismatch_at: Some(|ops| ops.len() - 1),
-        read_reply: vec![serde_json::json!({ "title": "t", "act": 1.0 })],
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/vanishing", "title": "t", "act": 1.0 }),
+        ],
         ..Default::default()
     });
     let w = MemWriter::new(
@@ -243,6 +268,181 @@ async fn a_retrieval_event_mismatch_names_the_event() {
     for want in ["retrieval-event mem/ep/", "nothing was committed"] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
+}
+
+/// An index whose `query` returns its scripted candidates verbatim.
+struct CandidatesIndex(Vec<(ConceptId, f32)>);
+impl SemanticIndex for CandidatesIndex {
+    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: ConceptId) -> Result<()> {
+        Ok(())
+    }
+    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        Ok(self.0.clone())
+    }
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+}
+
+/// A writer over `store` whose index surfaces `cands` as `(id, similarity)`.
+fn indexed_writer(store: Arc<RecordingGraphStore>, cands: &[(&str, f32)]) -> MemWriter {
+    let cands = cands
+        .iter()
+        .map(|(id, s)| (ConceptId((*id).into()), *s))
+        .collect();
+    MemWriter::new(
+        store,
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(CandidatesIndex(cands))),
+    )
+}
+
+fn present(text: &str) -> RecallQuery {
+    RecallQuery {
+        text: text.into(),
+        as_of: None,
+        known_at: None,
+    }
+}
+
+fn ids(chunks: &[gecko_extension_api::Chunk]) -> Vec<&str> {
+    chunks.iter().map(|c| c.id.0.as_str()).collect()
+}
+
+#[tokio::test]
+async fn indexed_recall_gates_in_one_read() {
+    let names = [
+        "mem/bel/a",
+        "mem/bel/b",
+        "mem/bel/c",
+        "mem/bel/d",
+        "mem/bel/e",
+    ];
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: names
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let cands: Vec<(&str, f32)> = names.iter().map(|id| (*id, 0.5)).collect();
+    let w = indexed_writer(store.clone(), &cands);
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(
+        store.read_rows_calls.lock().unwrap().len(),
+        1,
+        "one read_rows"
+    );
+    assert_eq!(*store.reads.lock().unwrap(), 0, "no per-candidate read");
+}
+
+#[tokio::test]
+async fn indexed_recall_dedups_repeated_candidates() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.5 }),
+        ],
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store.clone(),
+        &[("mem/bel/a", 0.9), ("mem/bel/a", 0.8), ("mem/bel/b", 0.7)],
+    );
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
+    let calls = store.read_rows_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].len(), 2, "one row per distinct candidate");
+}
+
+#[tokio::test]
+async fn indexed_recall_orders_ties_by_similarity_then_id() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: ["mem/bel/c", "mem/bel/b", "mem/bel/a"]
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store,
+        &[("mem/bel/c", 0.5), ("mem/bel/b", 0.9), ("mem/bel/a", 0.9)],
+    );
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
+}
+
+#[tokio::test]
+async fn indexed_recall_records_only_returned_chunks() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5 }),
+        ],
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store.clone(),
+        &[("mem/bel/a", 0.9), ("mem/bel/b", 0.8), ("mem/bel/c", 0.7)],
+    )
+    .with_retrieval_provenance(true);
+    let ctx = ctx();
+    let got = w
+        .recall(&ctx, present("q"), ContextBudget { max_chunks: 1 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/b"]);
+    let writes = store.writes.lock().unwrap();
+    let event: Vec<&GraphWrite> = writes
+        .iter()
+        .filter(|op| op.query.contains("isa retrieval-event"))
+        .collect();
+    assert_eq!(event.len(), 1, "one retrieval-event write");
+    assert_eq!(
+        event[0].query.matches("surfaced (").count(),
+        1,
+        "only the returned chunk is surfaced"
+    );
+    let all = [
+        MemId::new("mem/bel/a"),
+        MemId::new("mem/bel/b"),
+        MemId::new("mem/bel/c"),
+    ];
+    let matched = ctx.matched_retrievals(&all);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].1, vec![MemId::new("mem/bel/b")]);
+}
+
+#[tokio::test]
+async fn fallback_recall_breaks_rank_ties_by_id() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: ["mem/bel/c", "mem/bel/a", "mem/bel/b"]
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "score": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let w = MemWriter::new(store, None, None);
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
 }
 
 #[tokio::test]
