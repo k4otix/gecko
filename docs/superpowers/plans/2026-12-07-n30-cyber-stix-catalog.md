@@ -67,6 +67,10 @@ before any task; this plan does not repeat its rationale.
   collection ~L314/482, `STORED_USES`/`DELETE_USES`/`uses_removals`/`UsesResync`
   ~L934–1000, tests ~L2021)
 - Modify: `gecko-runtime/src/ops/sync.rs:267`
+- Modify: `gecko-bin/tests/cyber_stix_sync_test.rs:16`, `:458` (the `sync_stix` helper),
+  `:2153` (uses of `UsesResync`); unit tests `uses_sources_lists_every_user_in_the_bundle`
+  (`stix/mod.rs:1999`, becomes `link_sources_lists_every_source_in_the_bundle`) and
+  `no_dropped_pairs_no_write` (`:2042`)
 - Test: `gecko-bin/tests/cyber_stix_sync_test.rs` (next to
   `a_resync_removes_a_dropped_uses_link_and_keeps_the_rest` ~L2069)
 - Modify: `docs/refactor/KNOWN-LIMITATIONS.md` (entry "A re-sync removes dropped `uses`
@@ -83,8 +87,10 @@ before any task; this plan does not repeat its rationale.
 
 - [ ] **Step 0: Time the gate before changing anything.** With `GECKO_ATTACK_BUNDLE` set
   to Enterprise 20.1, run
-  `cargo nextest run -p gecko-bin --no-default-features --features cyber --test cyber_stix_sync_test stix_full_bundle_resync_is_stable -j1`
-  and record the re-sync time for the PR.
+  `cargo nextest run -p gecko-bin --no-default-features --features cyber --test cyber_stix_sync_test stix_full_bundle_resync_is_stable -j1 --no-capture`
+  and record the re-sync time it prints for the PR. The test silently skips when
+  `GECKO_ATTACK_BUNDLE` is unset, and a skip reads as a pass: if the variable is not set,
+  stop and ask the user for the Enterprise 20.1 bundle path.
 - [ ] **Step 1: Write failing unit tests** in `stix/mod.rs` tests (rename
   `uses_removals_deletes_only_dropped_pairs` → `link_removals_deletes_only_dropped_pairs`):
   - `link_removals_deletes_only_dropped_pairs`: stored pairs for each of the four
@@ -102,7 +108,8 @@ before any task; this plan does not repeat its rationale.
   delete (as `DELETE_USES`) of the sorted dropped pairs. Switch `sync.rs:267` to
   `StixLinkResync`.
 - [ ] **Step 4: Run** unit tests → PASS.
-- [ ] **Step 5: Write live tests** in `cyber_stix_sync_test.rs`:
+- [ ] **Step 5: Write live tests** in `cyber_stix_sync_test.rs`. No fixture has these
+  SROs: build the bundles in the test, as `group_bundle`/`uses_sro` do (~L2019–2045).
   - `a_resync_removes_dropped_mitigates_indicates_and_attributed_to_links`: a bundle with
     one SRO of each type plus a kept one of each; a second bundle drops one of each →
     the dropped three are gone, the kept three remain.
@@ -110,7 +117,7 @@ before any task; this plan does not repeat its rationale.
     link from a bundle group (as the existing insert at ~L1890), re-sync → the link
     survives.
 - [ ] **Step 6: Run** `cargo nextest run -p gecko-bin --no-default-features --features cyber --test cyber_stix_sync_test resync -j1` → PASS (needs TypeDB).
-- [ ] **Step 7: Re-run the Step 0 gate** and record the time. It must stay within a few
+- [ ] **Step 7: Re-run the Step 0 gate** (same command, `--no-capture`) and record the time. It must stay within a few
   seconds of Step 0; if not, stop and report to the user.
 - [ ] **Step 8: Rewrite the `KNOWN-LIMITATIONS.md` entry**: a re-sync removes dropped
   `uses`, `mitigates`, `indicates` and `attributed-to` links; `targets` is never cleaned
@@ -147,8 +154,11 @@ before any task; this plan does not repeat its rationale.
     and `include_retired` as `"true"`/`"false"`.
   - `pub struct CatalogKey { rank: u8, kind: StixKind, no_attack: bool, attack_key:
     String, no_title: bool, title_key: String, concept_id: String }`, deriving
-    `Ord` in that field order, with `pub fn to_bytes(&self) -> Vec<u8>` (serde_json) and
-    `pub fn from_bytes(b: &[u8]) -> Option<CatalogKey>`.
+    `Ord` in that field order, with `pub fn to_bytes(&self) -> Vec<u8>` (a compact binary
+    encoding: `rank`, kind index, flags, then each string as a `u16` big-endian length
+    and its UTF-8 bytes; no JSON, so control characters do not grow) and
+    `pub fn from_bytes(b: &[u8]) -> Option<CatalogKey>` (any malformed or trailing byte →
+    `None`).
   - `pub struct CatalogRequest { pub filter: CatalogFilter, pub limit: NonZeroUsize,
     pub after: Option<CatalogKey> }` with `pub fn new(filter, limit: Option<usize>,
     after: Option<CatalogKey>) -> Result<CatalogRequest, DetectError>` (0 or >
@@ -166,9 +176,10 @@ before any task; this plan does not repeat its rationale.
 Reads, in order (the tests script them in this order): one slim scan per selected kind
 in `StixKind` order (`isa!` that label; fetch `concept-id`, `title`, `attack-id`,
 `retired-attack-id`, `stix-id`, `revoked`, `deprecated`, `retired-at`, plus `platform`
-when `owns_platform`); when `tactic` is set and `AttackPattern` is selected, one read of
-the techniques `technique-tactic`-linked to the tactic whose `attack-id` matches
-(case-insensitively, compared in Rust over the tactics' ids, or bound uppercased); then
+when `owns_platform`); when `tactic` is set and `AttackPattern` is selected, one unparameterized read of every
+`technique-tactic` pair as (technique concept id, tactic `attack-id`), the tactic id
+compared to the filter in Rust after uppercasing both (never bound, since a stored id
+need not be uppercase); then
 the page enrichment as `read_rows` over the page's ids (description; for techniques the
 tactic ATT&CK ids and the parent; `revoked-by` replacement), one reply per id under
 `ScriptedReader`. No page rows means no enrichment read.
@@ -197,6 +208,10 @@ matched only when `include_retired`.
     an unknown tactic id returns `total 0`, not an error.
   - `catalog_pages_by_key`: `limit=2` over 5 rows → `total 5`, 2 rows, `last` set;
     resuming with `after = last` returns rows 3–4; the last page has `last: None`.
+  - `catalog_key_round_trips_and_refuses_garbage`: `from_bytes(to_bytes(k)) == Some(k)`
+    for a key with non-ASCII and control characters; a truncated or extended byte string
+    → `None`; a key with a 64-byte attack key, 256-byte title key and a 100-byte concept id
+    encodes in ≤ 2048 bytes.
   - `catalog_enriches_only_the_page`: with 5 matches and `limit=2`, the enrichment read
     is called for exactly the 2 page ids (assert via `ScriptedReader::calls`).
 - [ ] **Step 2: Run** `cargo nextest run -p cyber-gecko --no-default-features catalog` → FAIL.
@@ -209,10 +224,11 @@ matched only when `include_retired`.
 ### Task 3: Catalog runtime op and cursor
 
 **Files:**
-- Modify: `gecko-runtime/src/ops/cursor.rs` (`CursorDomain::Stix`: name `"stix"`,
+- Modify: `gecko-runtime/src/ops/cursor.rs` (`CursorDomain::Stix`: `tag()` `"stix"`,
   `max_position` 2048)
 - Modify: `gecko-runtime/src/ops/cyber.rs` (opts, outcome, `cyber_stix`)
-- Modify: `gecko-runtime/src/lib.rs` (re-export as `DetectionOpts` is)
+- Modify: `gecko-runtime/src/lib.rs` (re-export the opts, outcome, `StixRow` and
+  `StixKind`, as `DetectionOpts` is)
 - Test: `gecko-runtime/tests/cyber_test.rs` (new `mod stix_reads`)
 
 **Interfaces:**
@@ -227,21 +243,30 @@ matched only when `include_retired`.
   cyber_stix(&self, opts: StixCatalogOpts) -> Result<StixCatalogOutcome, RuntimeError> }`.
 
 `cyber_stix`: `require_cyber`; build `CatalogFilter` (errors via `self.detect_error`);
-`CursorScope { domain: Stix, database: &self.name, reader: "", filters: &filter.cursor_filters() }`;
+bind `let owned = filter.cursor_filters();` then
+`let filters: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();` (as
+`runs.rs:140-150`), and
+`CursorScope { domain: CursorDomain::Stix, database: &self.name, reader: "", filters: &filters }`;
 open the cursor and decode with `CatalogKey::from_bytes` (undecodable → `invalid_cursor()`);
 build `CatalogRequest`; then `self.snapshot(doing)` and `stix_catalog`; seal `page.last`.
 `has_more == next_cursor.is_some()`.
 
-- [ ] **Step 1: Write failing live tests** in `mod stix_reads` (seed with the existing
-  fixture STIX bundle the detection tests sync; `cyber_runtime()`, `unique`, `Cleanup`):
-  - `stix_catalog_lists_only_catalog_kinds`: after `sync_stix` + `sync_sensors`, no row
-    has a `sensor`/`monitored-environment` concept id; every `kind` is a `StixKind`.
-  - `stix_catalog_pages_with_a_sealed_cursor`: `limit=1` pages through all rows with no
-    duplicate; `has_more` false on the last page.
-  - `stix_catalog_cursor_survives_a_removed_row`: take page 1 (`limit=1`), re-sync a
-    bundle without page 1's row, fetch page 2 with the cursor → `Ok`, no repeat.
-  - `stix_catalog_refuses_a_cursor_for_other_filters`: a cursor from `type=tool` used with
-    `type=malware` → `RuntimeError::InvalidInput { field: "cursor", .. }`.
+- [ ] **Step 1: Write failing live tests** in `mod stix_reads` (`cyber_runtime()`,
+  `unique`, `Cleanup`). The cursor seal key is per `GeckoRuntime`, so each cursor test
+  keeps **one** `db` handle across pages and re-syncs (a second `cyber_runtime()` would
+  refuse the cursor):
+  - `stix_catalog_lists_only_catalog_kinds`: seed with `matrix_reads::with_matrix_extras`
+    (`cyber_test.rs:1038-1107`, has an `x-mitre-matrix`) plus `sync_sensors` → no row
+    has a `sensor`/`monitored-environment`/`x-mitre-matrix` concept id; every `kind` is a
+    `StixKind`.
+  - `stix_catalog_pages_with_a_sealed_cursor`: `walkthrough::bundle()`, `limit=1` pages
+    through all rows with no duplicate; `has_more` false on the last page.
+  - `stix_catalog_cursor_survives_a_removed_row`: `type=attack-pattern&limit=1` gives
+    page 1 (T1053, first by ATT&CK id); parse `walkthrough::bundle()`, drop that object,
+    re-sync it on the same `db`, fetch page 2 with the cursor → `Ok`, no repeat.
+  - `stix_catalog_refuses_a_cursor_for_other_filters`: the cursor from
+    `type=attack-pattern&limit=1` replayed with `type=tactic` →
+    `RuntimeError::InvalidInput { field: "cursor", .. }`.
   - `stix_catalog_is_empty_without_stix`: schema only → `total 0`, no rows.
 - [ ] **Step 2: Run** `cargo nextest run -p gecko-runtime --no-default-features --features cyber --test cyber_test stix_reads -j1` → FAIL.
 - [ ] **Step 3: Implement** `CursorDomain::Stix` (add a case to the domain round-trip
@@ -295,7 +320,15 @@ build `CatalogRequest`; then `self.snapshot(doing)` and `stix_catalog`; seal `pa
   Result<Neighborhood, DetectError>`; an unknown seed is `DetectError::NotFound {
   resource: "concept", .. }`.
 
-Read order (scripted in this order): seed read (`concept-id`, `entity_type` via
+Every walk read binds the frontier variable with a type, never a bare
+`$f has concept-id`: `isa cyber-object` for typed-relation reads, `isa concept` for the
+outgoing claim read, `isa attack-pattern` for the incoming claim read (the typed join
+`detect/telemetry.rs:147-148` uses; an untyped per-row lookup costs a scan per row,
+`stix/mod.rs:934-936`).
+
+Under `ScriptedReader`, `read_rows` is one `read` per row, so every walk read needs one
+scripted reply per frontier id in its bucket (e.g. 3 hop-1 techniques × each planned
+read). Read order (scripted in this order): seed read (`concept-id`, `entity_type` via
 `isa!`-label fetch, `retired-at` on `concept`); per hop, the planned reads in `EdgeKind`
 order, outgoing before incoming, each a `read_rows` over its bucket (one scripted reply
 per id); after the walk, the title read over all admitted ids, then the `cyber-object`
@@ -311,8 +344,11 @@ confidence }`.
     `max_nodes=501`, `max_edges=0`, `max_edges=2001` → each names its field.
   - `a_rule_seed_issues_one_walk_read`: seed `entity_type: "concept"`, default edges,
     `hops=1` → exactly one walk read (outgoing claims), then the two enrichment reads.
-  - `a_group_seed_plans_by_subtype`: an `intrusion-set` seed issues reads only for
-    `attributed-to` (both directions) and `uses` (outgoing), and no claim read.
+  - `a_group_seed_plans_by_subtype`: an `intrusion-set` seed, default edges, `hops=1`,
+    issues exactly these 7 walk reads in this order: claim outgoing, `revoked-by` out,
+    `revoked-by` in, `attributed-to` out, `attributed-to` in, `uses` out, `indicates` in;
+    and none for claim incoming, `subtechnique-of`, `mitigates` or `technique-tactic`.
+    (`intrusion-set` plays both `revoked-by` roles and `indicates:indicated`.)
   - `hop_two_keeps_rules_over_other_users`: group seed, `hops=2`, `max_nodes=6`, hop 1
     admits 3 techniques; hop 2 offers 2 rules (claims) and 5 other groups (`uses`) →
     both rules admitted before any other group.
@@ -351,7 +387,9 @@ confidence }`.
 ### Task 5: Neighborhood runtime op
 
 **Files:**
-- Modify: `gecko-runtime/src/ops/cyber.rs`, `gecko-runtime/src/lib.rs`
+- Modify: `gecko-runtime/src/ops/cyber.rs`, `gecko-runtime/src/lib.rs` (re-export the
+  opts, outcome and `GraphNode`, `GraphEdge`, `EdgeClaim`, `Truncation`,
+  `NeighborhoodBasis`, `EdgeKind`)
 - Test: `gecko-runtime/tests/cyber_test.rs` (`mod stix_reads`)
 
 **Interfaces:**
@@ -370,9 +408,12 @@ Shape as `cyber_detection`: `require_cyber`, validate via `NeighborhoodRequest::
 before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, errors via
 `detect_read_error` (a `NotFound` becomes `RuntimeError::NotFound`).
 
-- [ ] **Step 1: Write failing live tests** in `mod stix_reads` (fixture bundle + sample
-  detections, claims via `mem_session().claim` as `detection_reads` does):
-  - `neighborhood_pivots_group_to_rules`: a group using T1059.001, a team claim from a
+- [ ] **Step 1: Write failing live tests** in `mod stix_reads` (claims via
+  `mem_session().claim` as `detection_reads` does). For the group pivot, seed with
+  `matrix_reads::with_matrix_extras` / `seed_extras` (G0016 uses T1059.001). For the
+  retired-rule seed, make `detection_reads::sample_copy` and `seed_with` (~L2079, L2097)
+  `pub(crate)` and use them:
+  - `neighborhood_pivots_group_to_rules`: G0016 using T1059.001, a team claim from a
     rule on T1059.001; `hops=2` from the group → nodes include the technique (hop 1) and
     the rule (hop 2) and a `technique-detection` edge.
   - `neighborhood_hides_a_private_claim_from_another_reader`: a private claim; seed the
@@ -387,7 +428,13 @@ before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, error
 - [ ] **Step 2: Run** `cargo nextest run -p gecko-runtime --no-default-features --features cyber --test cyber_test stix_reads -j1` → FAIL.
 - [ ] **Step 3: Implement** `cyber_neighborhood`.
 - [ ] **Step 4: Run** → PASS.
-- [ ] **Step 5: Commit** `runtime: the STIX neighborhood op`.
+- [ ] **Step 5: Time the walk early.** Write `neighborhood_latency_on_a_full_bundle`
+  (gated on `GECKO_ATTACK_BUNDLE` as `matrix_latency_on_a_full_bundle`; if unset, ask the
+  user for the path rather than reading a skip as a pass): `hops=2` around APT29
+  (`G0016`'s concept id) and T1059 with default caps, run with `--no-capture`. Over
+  500 ms: switch the slow typed-relation reads to one unparameterized read of every pair
+  of that relation filtered in Rust (as `STORED_USES`), re-time, and report both numbers.
+- [ ] **Step 6: Commit** `runtime: the STIX neighborhood op`.
 
 ---
 
@@ -420,12 +467,18 @@ before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, error
   - `neighborhood_accepts_view_as_and_names_the_actor`.
   - `neighborhood_unknown_seed_is_404`; `neighborhood_blank_seed_is_400` (`id=%20`).
   - `neighborhood_bad_params_are_400`: `hops=3`, `edges=uses,uses`, `edges=`.
+  - `stix_catalog_foreign_cursor_is_400`: a cursor from `type=attack-pattern&limit=1`
+    replayed with `type=tactic` → `400`, field `cursor`.
   - `stix_routes_are_403_without_cyber`: both routes → `403 FEATURE_DISABLED`.
 - [ ] **Step 2: Run** `cargo nextest run -p gecko-server --no-default-features --features cyber --test cyber_test stix neighborhood -j1` → FAIL.
-- [ ] **Step 3: Implement** the handlers and registry entries; add `fixtures()` entries
-  for `StixCatalogOutcome` (one row with every optional field set, one with none) and
-  `NeighborhoodOutcome` (one node per optional-field shape, one edge of **every**
-  `GraphEdge` variant, `strongest.entrenchment` both set and `None`); run `just openapi`.
+- [ ] **Step 3: Implement** the handlers and registry entries; run `just openapi`. Add
+  `fixtures()` entries (following `matrix_fixtures`, `contract_tests.rs:1308`) named for
+  **every** reachable component, or `every_response_schema_has_a_fixture` fails:
+  `StixCatalogOutcome`, `StixRow` (every optional field set, and none), `StixKind` (each
+  variant), `NeighborhoodOutcome`, `GraphNode` (each optional-field shape), `GraphEdge`
+  (every variant), `EdgeClaim` (`entrenchment` set and `None`), `Truncation`,
+  `NeighborhoodBasis`. The server imports these only through `gecko_runtime`, so Tasks 3
+  and 5 re-export them from `gecko-runtime/src/lib.rs`.
 - [ ] **Step 4: Run** the HTTP tests, then the drift and wire-conformance tests:
   `cargo nextest run -p gecko-server --no-default-features --features cyber` → PASS.
 - [ ] **Step 5: Commit** `server: the STIX catalog and neighborhood routes` (include
@@ -443,12 +496,15 @@ before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, error
 
 - [ ] **Step 1: Write** `stix_reads_latency_on_a_full_bundle`, gated on
   `GECKO_ATTACK_BUNDLE` exactly as `matrix_latency_on_a_full_bundle`: sync Enterprise
-  20.1 + sample sensors + sample bundle, claim 50 techniques, then time and print: the
-  catalog with no filter (`limit=200`), `q=power`, and `hops=2` neighborhoods around
-  APT29 (`G0016`'s concept id) and T1059 with default caps.
+  20.1 + sample sensors + sample bundle, claim 50 techniques, then time and print the
+  catalog with no filter (`limit=200`) and with `q=power`. (The neighborhood timings are
+  Task 5 Step 5's; re-run that test here too.)
 - [ ] **Step 2: Run** it with `GECKO_ATTACK_BUNDLE` set, `-j1 --no-capture`. Target: each
   under 500 ms. Record the numbers in `KNOWN-LIMITATIONS.md`'s "Measured on Enterprise
   ATT&CK 20.1" entry. A miss is reported to the user, not hidden.
+  Add one `KNOWN-LIMITATIONS.md` entry: a malformed STIX id over about 1.6 KB on a
+  catalog page boundary makes the catalog cursor fail to seal (`500`); conformant ids
+  (`type--UUID`) cannot.
 - [ ] **Step 3: Update the ledger**: move N30 from "Next up" to the done table with its
   tests named (as N29b's row), mark Stage 3 closed, bump "Last reconciled".
 - [ ] **Step 4: Full CI verification**:

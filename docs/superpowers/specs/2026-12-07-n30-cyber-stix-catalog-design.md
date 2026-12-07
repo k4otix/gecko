@@ -186,9 +186,11 @@ Each matching row has a sort key `(rank, kind, attack_key, title_key, concept_id
 
 ### Cursor
 
-A new `CursorDomain::Stix` sealing the last row's sort key, `max_position` 2048 (the cut
-key parts plus a derived concept id fit with room to spare, so sealing a catalog key
-never reaches the `500` in `CursorSeal::seal`). `CursorScope` binds the canonicalized filters,
+A new `CursorDomain::Stix` sealing the last row's sort key in a compact binary encoding,
+`max_position` 2048. The cut key parts plus a derived concept id fit with room to spare
+for any conformant STIX id (`type--UUID`). `derive_id` does not bound a malformed id, so a
+bundle with a STIX id over about 1.6 KB on a page boundary makes sealing fail with a
+`500`; this is recorded in `KNOWN-LIMITATIONS.md` rather than guarded. `CursorScope` binds the canonicalized filters,
 positionally: the sorted, deduplicated kind list, the trimmed lowercased `q`, the
 lowercased `platform`, the uppercased `tactic`, and `include_retired`. The scope's reader is `""`
 (the catalog is viewer-independent, so a cursor is not bound to an actor). A cursor from
@@ -300,8 +302,9 @@ is still expanded and reaches its replacement over `revoked-by`):
    is in `source_players`, and the incoming read only for those in `target_players`;
    skip empty buckets. For `technique-detection`, run the incoming read (rules claiming
    it) for frontier `attack-pattern`s and the outgoing read (techniques it claims) for
-   every frontier node (any concept can be claimed logic). A group seed runs about 3–4
-   queries at hop 1; a rule seed runs 1.
+   every frontier node (any concept can be claimed logic). A group seed runs 7 reads at
+   hop 1 with the default edges (claims out, `revoked-by` both ways, `attributed-to`
+   both ways, `uses` out, `indicates` in); a rule seed runs 1.
 3. **Read slim.** Each read is one `read_rows` over the bucket's concept ids. A typed
    STIX read returns `(frontier_id, neighbor_id, neighbor entity_type, revoked,
    deprecated, retired-at)`: every typed-relation player is a `cyber-object`, so these
