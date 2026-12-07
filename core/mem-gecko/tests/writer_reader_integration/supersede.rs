@@ -1,11 +1,14 @@
 //! Supersede entrenchment guards, refusals over missing or already-replaced beliefs, missing-id link ops, predictions, and contest.
 
 use gecko_extension_api::{
-    DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
-    SupersedeMode,
+    ActorId, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
+    SupersedeMode, Visibility,
 };
 
-use super::support::{Fixture, belief, belief_ent, ctx_at, dt, storage_msg, supersessions_of};
+use super::support::{
+    Fixture, agents_named, belief, belief_ent, belief_vis, ctx_at, dt, storage_msg,
+    superseded_shared, supersessions_of,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // invariant-7 entrenchment guard — a lower-entrenchment belief is
@@ -644,5 +647,60 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
         agents.is_empty(),
         "a refused supersede writes nothing: {agents:?}"
     );
+    fx.drop_db().await;
+}
+
+/// A fresh actor's refused supersede of a superseded shared belief names the successor
+/// it can see, and writes no `agent` node.
+#[tokio::test]
+async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let (old, successor) = superseded_shared(&w, "agent-a").await;
+    let msg = storage_msg(
+        w.supersede(
+            &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
+            old.clone(),
+            belief_vis("third view", "agent-fresh", 0.8, Visibility::Shared),
+            "r",
+            SupersedeMode::Correction,
+        )
+        .await
+        .map(|s| s.id)
+        .expect_err("a superseded belief cannot be superseded again"),
+    );
+    assert!(
+        msg.contains(&format!("its latest visible successor is {}", successor.0)),
+        "{msg}"
+    );
+    assert_eq!(supersessions_of(&fx, &old).await, 1);
+    let agents = agents_named(&fx, "agent-fresh").await;
+    assert!(
+        agents.is_empty(),
+        "a refused supersede writes nothing: {agents:?}"
+    );
+    fx.drop_db().await;
+}
+
+/// A belief both shared and owned by the reader yields one row per interval, not one
+/// per visibility branch that holds.
+#[tokio::test]
+async fn current_rows_read_returns_one_row_per_interval() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            belief_vis("shared and mine", "agent-a", 0.8, Visibility::Shared),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let rows = w
+        .current_rows_for_test(&b, &ActorId::new("agent-a"))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(dt("2026-01-01T00:00:00Z"), None)]);
     fx.drop_db().await;
 }

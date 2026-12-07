@@ -40,8 +40,9 @@ impl MemWriter {
         Ok(!self.graph.read(&q, &v, &r).await?.is_empty())
     }
 
-    /// `gate($n,$agent,$now)` — `$n` holds at `$now` and is in `$agent`'s scope. Every
-    /// retrieved candidate passes through this.
+    /// `gate($n,$aid,$now)` — `$n` holds at `$now` and is in `agent`'s scope. Every
+    /// retrieved candidate passes through this. An actor with no `agent` node passes
+    /// team and shared beliefs.
     pub async fn gate(&self, n: &MemId, agent: &ActorId, now: DateTime) -> Result<bool> {
         let (q, v, r) = tql::gate_read(n, agent, now);
         Ok(!self.graph.read(&q, &v, &r).await?.is_empty())
@@ -65,8 +66,9 @@ impl MemWriter {
             .and_then(|d| f64_field(d, "s").map(|base| base * decay_of(d, now))))
     }
 
-    /// `select-for-context($agent,$now)` — the gated + scored belief stream, with
-    /// the Rust recency decay applied (the non-vector recall fallback source).
+    /// `select-for-context($aid,$now)` — the gated + scored belief stream, with
+    /// the Rust recency decay applied (the non-vector recall fallback source). An actor
+    /// with no `agent` node reads team and shared beliefs.
     pub async fn select_for_context(
         &self,
         agent: &ActorId,
@@ -166,9 +168,10 @@ impl MemWriter {
 
     // ── Recall paths (invariant 8) ───────────────────────────────────────────
 
-    /// As-of recall: the beliefs `visible-to` the run's actor that `read` returns,
-    /// newest start of the answering interval first and truncated to budget. It
-    /// **never touches the index** (present-state only).
+    /// As-of recall: the beliefs visible to the run's actor that `read` returns,
+    /// newest start of the answering interval first and truncated to budget; an actor
+    /// with no `agent` node reads team and shared beliefs. It **never touches the
+    /// index** (present-state only).
     async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
         let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;

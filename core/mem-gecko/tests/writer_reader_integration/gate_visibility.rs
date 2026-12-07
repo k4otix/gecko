@@ -73,10 +73,6 @@ async fn gate_composes_visibility_across_owners() {
     // under `owner_ctx` are owned by "owner-agent".
     let owner_ctx = ctx_at("owner-agent", dt("2026-01-01T00:00:00Z"));
     let other = ActorId::new("other-agent");
-    // The querying agent must exist as a node (the `gate` wrapper matches `$ag isa
-    // agent`); in a live run the actor always exists. Seed it for this fixture.
-    fx.raw_write(r#"insert $a isa agent, has agent-id "other-agent";"#)
-        .await;
 
     // TEAM-visibility belief owned by owner-agent ⇒ visible to a DIFFERENT agent.
     let team = w
@@ -129,6 +125,39 @@ async fn gate_composes_visibility_across_owners() {
             .unwrap(),
         "a private belief passes gate for its owner"
     );
+
+    fx.drop_db().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// gate reads team visibility for an actor with no agent node, and writes none.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+async fn gate_passes_a_team_belief_for_a_fresh_actor() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let team = w
+        .assert_belief(
+            &ctx_at("owner-agent", dt("2026-01-01T00:00:00Z")),
+            belief_vis("team belief", "owner-agent", 0.7, Visibility::Team),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let fresh = ActorId::new("agent-never-wrote");
+    assert!(
+        w.gate(&team, &fresh, dt("2026-01-02T00:00:00Z"))
+            .await
+            .unwrap(),
+        "a team belief passes gate for a fresh actor"
+    );
+    let agents = fx
+        .raw_fetch(
+            r#"match $a isa agent, has agent-id "agent-never-wrote"; fetch { "a": $a.agent-id };"#,
+        )
+        .await;
+    assert!(agents.is_empty(), "a read writes no agent: {agents:?}");
 
     fx.drop_db().await;
 }

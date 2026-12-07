@@ -400,8 +400,9 @@ warning.
 
 ## Bitemporal recall
 
-Recall returns only beliefs visible to the caller (an actor with no agent node gets an
-empty result). A belief's validity is a set of `belief-validity` rows on two axes: world
+Recall returns only beliefs visible to the caller; an actor with no agent node yet sees
+team and shared beliefs (`as_of_recall_for_a_fresh_actor_sees_shared_beliefs`,
+`present_recall_for_a_fresh_actor_sees_shared_beliefs`). A belief's validity is a set of `belief-validity` rows on two axes: world
 time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A committed
 `valid-from`/`valid-to` is never rewritten; an ending only closes `recorded-to`
 (`a_world_change_never_rewrites_a_committed_valid_to`).
@@ -519,8 +520,12 @@ a source's offset is not kept
 
 ## Writes act only on what the caller can see
 
-A caller may only act on beliefs visible to it (`visible-to`: team or shared visibility, or
-owned by the caller). The rule binds every `MemWriter` caller, not only the guest: the caller
+A caller may only act on beliefs visible to it (team or shared visibility, or owned by the
+caller; one rule, `gecko_extension_api::visibility::visible_to_actor`, inlined in every read
+and write and mirrored by the schema's `visible-to`). It never needs the caller's `agent`
+node, so a caller that has never written reads team and shared items, and a refused write
+is worded by its real cause (`fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor`,
+`fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor`). The rule binds every `MemWriter` caller, not only the guest: the caller
 is the `RunContext` actor, which the host stamps and the sandbox cannot forge, and it covers
 cyber's belief-edge seam (`assert_belief_with_edges`), whose evidence ids come from the guest.
 Each write enforces it inside its own write, so a refused write commits nothing:

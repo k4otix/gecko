@@ -483,6 +483,37 @@ async fn payroll_q4_knowledge_diff_reports_dropped_and_added() {
     fx.drop_db().await;
 }
 
+/// A fresh actor's knowledge diff reads another agent's shared beliefs and hides its
+/// private ones.
+#[tokio::test]
+async fn knowledge_diff_for_a_fresh_actor_sees_shared_beliefs() {
+    let fx = Fixture::new().await;
+    let mar15 = dt("2026-03-15T00:00:00Z");
+    let feb1 = Some(dt("2026-02-01T00:00:00Z"));
+    let w = fx.writer_at(mar15).await;
+    let shared = BeliefDraft {
+        visibility: Visibility::Shared,
+        ..draft("host y is exposed", "agent-1", feb1, None)
+    };
+    let late = assert_as(&w, "agent-1", mar15, shared).await;
+    assert_as(
+        &w,
+        "agent-1",
+        mar15,
+        draft("host w is exposed", "agent-1", feb1, None),
+    )
+    .await;
+
+    let feb10 = dt("2026-02-10T00:00:00Z");
+    let fresh = ctx_at("agent-never-wrote", dt("2026-06-01T00:00:00Z"));
+    assert_eq!(
+        w.knowledge_diff(&fresh, feb10, feb10).await.unwrap(),
+        vec![(late, KnowledgeChange::Added)],
+        "the shared belief learned late, never the private one"
+    );
+    fx.drop_db().await;
+}
+
 // ── Corrections ──────────────────────────────────────────────────────────────
 
 #[tokio::test]

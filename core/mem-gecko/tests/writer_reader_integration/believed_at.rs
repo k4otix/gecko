@@ -386,17 +386,18 @@ async fn believed_at_returns_a_team_belief_to_another_agent() {
 }
 
 #[tokio::test]
-async fn believed_at_for_an_actor_with_no_history_is_empty() {
+async fn believed_at_for_a_fresh_actor_sees_shared_beliefs() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
-    w.assert_belief(
-        &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-        belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
-        &[],
-        DerivationMethod::HumanAssertion,
-    )
-    .await
-    .unwrap();
+    let shared = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
 
     let got = w
         .believed_at(
@@ -405,7 +406,7 @@ async fn believed_at_for_an_actor_with_no_history_is_empty() {
         )
         .await
         .unwrap();
-    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(got, vec![shared], "a fresh actor reads shared beliefs");
 
     fx.drop_db().await;
 }

@@ -484,3 +484,37 @@ pub(crate) async fn rewrite_rows(
         .await;
     }
 }
+
+/// Agent `owner` asserts a shared belief at Jan 1 and supersedes it on Feb 1 with a
+/// shared successor. Returns the superseded belief and its successor.
+pub(crate) async fn superseded_shared(w: &MemWriter, owner: &str) -> (MemId, MemId) {
+    let old = w
+        .assert_belief(
+            &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
+            belief_vis("first shared view", owner, 0.8, Visibility::Shared),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let successor = w
+        .supersede(
+            &ctx_at(owner, dt("2026-02-01T00:00:00Z")),
+            old.clone(),
+            belief_vis("second shared view", owner, 0.8, Visibility::Shared),
+            "revised",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .unwrap()
+        .id;
+    (old, successor)
+}
+
+/// The `agent` nodes whose agent-id is `actor`.
+pub(crate) async fn agents_named(fx: &Fixture, actor: &str) -> Vec<serde_json::Value> {
+    fx.raw_fetch(&format!(
+        r#"match $a isa agent, has agent-id "{actor}"; fetch {{ "a": $a.agent-id }};"#
+    ))
+    .await
+}

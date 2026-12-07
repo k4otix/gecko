@@ -24,7 +24,7 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
     }
 }
 
-/// Reads the stored `entrenchment` attribute of a belief `visible-to` `actor`, by
+/// Reads the stored `entrenchment` attribute of a belief visible to `actor`, by
 /// concept-id (invariant-7 guard input). `None` when the belief is absent, not
 /// visible to `actor`, or carries no entrenchment.
 pub(crate) fn read_entrenchment_read(
@@ -36,8 +36,9 @@ pub(crate) fn read_entrenchment_read(
     p.s("aid", actor.0.clone());
     p.read(&format!(
         "match $b isa belief, has concept-id $bc, has entrenchment $e; $bc == $bid;
-               {VISIBLE_TO_AID}
-         fetch {{ \"e\": $e }};"
+               {}
+         fetch {{ \"e\": $e }};",
+        visible_to_actor("$b", "b")
     ))
 }
 
@@ -205,19 +206,11 @@ fn ensure_agent(ctx: &RunContext) -> GraphWrite {
     p.write("put $ag isa agent, has agent-id == $aid;")
 }
 
-/// Matches when belief `$b` is visible to the actor whose id is `$aid`: the same
-/// rule as the `visible-to` function (team or shared, or owned by the actor), written
-/// out so it holds for an actor with no `agent` node yet. A read whose answer an
-/// actor's first write depends on uses it, so that write never has to create the
-/// node before reading.
-const VISIBLE_TO_AID: &str = "{ $own isa ownership, links (owned: $b), has visibility $vis;
-             { $vis == \"team\"; } or { $vis == \"shared\"; }; }
-           or { $ag isa agent, has agent-id $aa; $aa == $aid;
-             $mine isa ownership, links (owned: $b, owner: $ag); };";
-
 /// A match clause requiring memory item `var` to be visible to the actor whose id is
 /// the `$aid` parameter: [`gecko_extension_api::visibility::visible_to_actor`] bound
-/// to mem's actor parameter name.
+/// to mem's actor parameter name. It never binds the actor's `agent`, so it holds for
+/// an actor with no `agent` node yet, and a refused write never has to create one
+/// before its check. Each use in one query needs its own `tag`.
 pub(crate) fn visible_to_actor(var: &str, tag: &str) -> String {
     gecko_extension_api::visibility::visible_to_actor(var, tag, "aid")
 }
@@ -410,10 +403,9 @@ pub(crate) fn inherit_validity_ops(old: &MemId, new_id: &MemId) -> Vec<GraphWrit
 /// `derivation-chain` / `blast-radius` traverse them). Returns `None` for an
 /// evidence-less belief — `derivation relates source @card(1..)` forbids a
 /// sourceless derivation, and a belief with no evidence is a root, not a derived
-/// claim. Every piece of evidence must be visible to `actor`: a belief through
-/// `visible-to`, any other memory item by the same rule applied to its ownership
-/// (team or shared visibility, or owned by `actor`). Non-belief items carry no
-/// visibility, so in practice they are visible only to their owners.
+/// claim. Every piece of evidence must be visible to `actor` ([`visible_to_actor`]:
+/// team or shared visibility, or owned by `actor`). Episodes carry no visibility, so
+/// in practice they are visible only to their owners.
 pub(crate) fn derivation_op(
     id: &MemId,
     actor: &ActorId,
@@ -428,9 +420,7 @@ pub(crate) fn derivation_op(
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
     p.s("dm", method.as_str());
-    let mut match_lines = String::from(
-        "$b isa belief, has concept-id $bc; $bc == $bid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
-    );
+    let mut match_lines = String::from("$b isa belief, has concept-id $bc; $bc == $bid;\n");
     let mut source_roles = String::new();
     for (i, var) in bind_id_list(
         &mut p,
@@ -444,7 +434,7 @@ pub(crate) fn derivation_op(
     .into_iter()
     .enumerate()
     {
-        match_lines.push_str(&visible_item_clause(&var, &i.to_string()));
+        match_lines.push_str(&visible_to_actor(&var, &format!("e{i}")));
         source_roles.push_str(&format!(", source: {var}"));
     }
     let conf_frag = if let Some(c) = confidence {
@@ -488,7 +478,7 @@ pub(crate) enum SupersessionWindow {
 /// truncates old's currently believed row that contains `eff` there and closes its
 /// rows from `eff` on; as a correction, it copies old's currently believed rows onto
 /// new when `inherit` is set, then closes them all. The link matches only a currently
-/// asserted `old` that is `visible-to` `actor` and whose open rows were all recorded
+/// asserted `old` visible to `actor` and whose open rows were all recorded
 /// at or before the write stamp, and, for a world change, one of which contains
 /// `eff`; any other `old` matches no row and rolls the whole batch back.
 pub(crate) fn supersession_ops(
@@ -515,12 +505,11 @@ pub(crate) fn supersession_ops(
         .write(&format!(
             "match
            $o isa belief, has concept-id $oc, has belief-state \"asserted\"; $oc == $oid;
-           $ag isa agent, has agent-id $aa; $aa == $aid;
-           true == visible-to($o, $ag);
-           {skew}{window_guard}
+           {visible}           {skew}{window_guard}
            $n isa belief, has concept-id $nc; $nc == $nid;
          insert supersession (superseded: $o, superseding: $n),
              has supersession-reason == $reason, has created-at == $now;",
+            visible = visible_to_actor("$o", "o"),
             skew = skew_guard("$o")
         ))
         .expecting(1);
@@ -554,7 +543,7 @@ pub(crate) fn supersession_ops(
 /// write stamp, flips its belief-state to "retracted" and closes every currently
 /// believed row of it at the stamp.
 ///
-/// The link matches only a currently asserted `id` that is `visible-to` the actor and
+/// The link matches only a currently asserted `id` visible to the actor and
 /// whose open rows were all recorded at or before the write stamp, so retracting a
 /// superseded, retracted, missing or out-of-scope belief, or one recorded after the
 /// stamp, matches no row and rolls the whole batch back. An absent `reason` writes no
@@ -578,10 +567,10 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
            $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $id;
            $ag isa agent, has agent-id $aa; $aa == $aid;
            $run isa doc-run, has run-id $rr; $rr == $rid;
-           true == visible-to($b, $ag);
-           {skew}
+           {visible}           {skew}
          insert retraction (retracted: $b, retractor: $ag, run: $run),
              has created-at == $now{reason_frag};",
+            visible = visible_to_actor("$b", "b"),
             skew = skew_guard("$b")
         ))
         .expecting(1);
@@ -610,7 +599,7 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
 
 /// `contest`: a `contradiction` → `anomaly` hub over `claims` (2..), run + actor
 /// stamped, with the contradiction's `created-at` at the write stamp. Every claim
-/// must be `visible-to` the actor.
+/// must be visible to the actor ([`visible_to_actor`]).
 pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -> LinkedOps {
     let mut p = Params::new();
     p.s("anid", anomaly.0.clone());
@@ -622,7 +611,7 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
         "$run isa doc-run, has run-id $rr; $rr == $rid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
     );
     let mut claim_roles = String::new();
-    for var in bind_id_list(
+    for (i, var) in bind_id_list(
         &mut p,
         &mut match_lines,
         claims.iter().map(|c| c.0.clone()),
@@ -630,8 +619,11 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
         "cl",
         "cc",
         "c",
-    ) {
-        match_lines.push_str(&format!("           true == visible-to({var}, $ag);\n"));
+    )
+    .into_iter()
+    .enumerate()
+    {
+        match_lines.push_str(&visible_to_actor(&var, &format!("c{i}")));
         claim_roles.push_str(&format!(", claim: {var}"));
     }
     // Strip the leading ", " so the role list starts clean.
@@ -654,23 +646,6 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
     )
 }
 
-/// A match line requiring memory item `var` to be visible to the actor bound as
-/// `$ag`: a belief through `visible-to`, any other memory item through its
-/// `ownership` (team or shared visibility, or owned by the actor). `tag` suffixes the
-/// clause's own variables, so the clause can appear once per item in one query.
-fn visible_item_clause(var: &str, tag: &str) -> String {
-    format!(
-        "           {{ {var} isa belief; true == visible-to({var}, $ag); }} or {{
-             not {{ {var} isa belief; }};
-             not {{ not {{
-               {{ $vo{tag} isa ownership, links (owned: {var}), has visibility $vv{tag};
-                 {{ $vv{tag} == \"team\"; }} or {{ $vv{tag} == \"shared\"; }}; }}
-               or {{ $vp{tag} isa ownership, links (owned: {var}, owner: $ag); }};
-             }}; }};
-           }};\n"
-    )
-}
-
 /// `rests_on`: a `rests-on` edge (resting depends on assumptions 1..), stamped with
 /// the declaring agent, the run and the write stamp. The link op matches only when the
 /// resting item and every assumption are visible to the actor, so it is
@@ -686,7 +661,7 @@ pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[Mem
            $ag isa agent, has agent-id $aa; $aa == $aid;
            $r isa memory-item, has concept-id $rc; $rc == $res;\n",
     );
-    match_lines.push_str(&visible_item_clause("$r", "r"));
+    match_lines.push_str(&visible_to_actor("$r", "r"));
     let mut roles = String::new();
     for (k, var) in bind_id_list(
         &mut p,
@@ -700,7 +675,7 @@ pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[Mem
     .into_iter()
     .enumerate()
     {
-        match_lines.push_str(&visible_item_clause(&var, &format!("as{k}")));
+        match_lines.push_str(&visible_to_actor(&var, &format!("as{k}")));
         roles.push_str(&format!(", assumption: {var}"));
     }
     let body = format!(
@@ -985,7 +960,7 @@ pub(crate) fn is_superseded_read(b: &MemId) -> Read {
     )
 }
 
-/// Matches belief `n` when `gate($n, $agent, $now)` holds.
+/// Matches belief `n` when `gate($n, $aid, $now)` holds for actor `agent`.
 pub(crate) fn gate_read(n: &MemId, agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("nid", n.0.clone());
@@ -993,8 +968,7 @@ pub(crate) fn gate_read(n: &MemId, agent: &ActorId, now: DateTime) -> Read {
     p.dt("now", now);
     p.read(
         "match $b isa belief, has concept-id $bc; $bc == $nid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == gate($b, $ag, $now);
+               true == gate($b, $aid, $now);
          fetch { \"ok\": $bc };",
     )
 }
@@ -1024,14 +998,14 @@ pub(crate) fn retrieval_score_read(m: &MemId, now: DateTime) -> Read {
     )
 }
 
-/// `select-for-context($agent, $now)`: each belief id, title, score and `last-access`.
+/// `select-for-context($aid, $now)` for actor `agent`: each belief id, title, score and
+/// `last-access`.
 pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("aid", agent.0.clone());
     p.dt("now", now);
     p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b, $score in select-for-context($ag, $now);
+        "match let $b, $score in select-for-context($aid, $now);
                $b has concept-id $bid;
          fetch { \"id\": $bid, \"title\": $b.title, \"score\": $score, \"la\": $b.last-access };",
     )
@@ -1115,55 +1089,54 @@ pub(crate) fn derivation_chain_read(b: &MemId) -> Read {
     )
 }
 
-/// `believed-at($t)` restricted to beliefs `visible-to` `actor`: each belief's id and
+/// `believed-at($t)` restricted to beliefs visible to `actor`: each belief's id and
 /// title for as-of recall, newest start of the interval that answered first, ties
-/// broken by concept id. An actor with no `agent` node matches nothing, so its as-of
-/// recall is empty, as with `gated_candidate_read`.
+/// broken by concept id. An actor with no `agent` node reads team and shared beliefs.
 pub(crate) fn believed_at_chunks_read(at: DateTime, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.dt("t", at);
     p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b in believed-at($t);
-               true == visible-to($b, $ag);
+    p.read(&format!(
+        "match let $b in believed-at($t);
+               {}
                $b has concept-id $bid;
                let $vf in held-since($b, $t);
          sort $vf desc, $bid asc;
-         fetch { \"id\": $bid, \"title\": $b.title };",
-    )
+         fetch {{ \"id\": $bid, \"title\": $b.title }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
-/// `believed-as-of($vt, $tt)` restricted to beliefs `visible-to` `actor`, read and
+/// `believed-as-of($vt, $tt)` restricted to beliefs visible to `actor`, read and
 /// ordered as [`believed_at_chunks_read`] reads `believed-at`.
 pub(crate) fn believed_as_of_chunks_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.dt("vt", vt);
     p.dt("tt", tt);
     p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b in believed-as-of($vt, $tt);
-               true == visible-to($b, $ag);
+    p.read(&format!(
+        "match let $b in believed-as-of($vt, $tt);
+               {}
                $b has concept-id $bid;
                let $vf in held-since-as-of($b, $vt, $tt);
          sort $vf desc, $bid asc;
-         fetch { \"id\": $bid, \"title\": $b.title };",
-    )
+         fetch {{ \"id\": $bid, \"title\": $b.title }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
-/// The belief-state of belief `id` when it is `visible-to` `actor`: the first
-/// condition a refused supersede or retract is worded by.
+/// The belief-state of belief `id` when it is visible to `actor`: the first condition
+/// a refused supersede or retract is worded by.
 pub(crate) fn visible_belief_state_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $b isa belief, has concept-id $bc, has belief-state $s; $bc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == visible-to($b, $ag);
-         fetch { \"state\": $s };",
-    )
+               {}
+         fetch {{ \"state\": $s }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
 /// Matches belief `id` when `holds-at($b, $t)`: a world change at `t` passes the
@@ -1180,51 +1153,52 @@ pub(crate) fn holds_at_read(id: &MemId, t: DateTime) -> Read {
 }
 
 /// The `valid-from` and `valid-to` (null when absent) of each currently believed row
-/// of belief `id`, when `id` is `visible-to` `actor`.
+/// of belief `id`, one per row, when `id` is visible to `actor`.
 pub(crate) fn current_rows_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
     p.read(&format!(
         "match $b isa belief, has concept-id $bc; $bc == $bid;
-               {VISIBLE_TO_AID}
+               {}
                $v isa belief-validity, links (subject: $b), has valid-from $vf;
                not {{ $v has recorded-to $rt; }};
-         fetch {{ \"vf\": $vf, \"vt\": $v.valid-to }};"
+         fetch {{ \"vf\": $vf, \"vt\": $v.valid-to }};",
+        visible_to_actor("$b", "b")
     ))
 }
 
-/// The belief that supersedes belief `id`, when both are `visible-to` `actor`.
+/// The belief that supersedes belief `id`, when both are visible to `actor`.
 pub(crate) fn visible_successor_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $o isa belief, has concept-id $oc; $oc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
                supersession (superseded: $o, superseding: $n);
                $n isa belief, has concept-id $nc;
-               true == visible-to($o, $ag);
-               true == visible-to($n, $ag);
-         fetch { \"id\": $nc };",
-    )
+               {}               {}
+         fetch {{ \"id\": $nc }};",
+        visible_to_actor("$o", "o"),
+        visible_to_actor("$n", "n")
+    ))
 }
 
-/// `knowledge-diff($vt, $tt)` restricted to beliefs `visible-to` `actor`: each
+/// `knowledge-diff($vt, $tt)` restricted to beliefs visible to `actor`: each
 /// belief's id and its change, sorted by id.
 pub(crate) fn knowledge_diff_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.dt("vt", vt);
     p.dt("tt", tt);
     p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b, $change in knowledge-diff($vt, $tt);
-               true == visible-to($b, $ag);
+    p.read(&format!(
+        "match let $b, $change in knowledge-diff($vt, $tt);
+               {}
                $b has concept-id $bid;
          sort $bid asc;
-         fetch { \"id\": $bid, \"change\": $change };",
-    )
+         fetch {{ \"id\": $bid, \"change\": $change }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
 /// `canonical-entity-as-of($rec, $vt, $tt)` of record `rec`.
@@ -1250,8 +1224,7 @@ pub(crate) fn gated_candidate_read(cid: &ConceptId, actor: &ActorId, now: DateTi
     p.dt("now", now);
     p.read(
         "match $b isa belief, has concept-id $bc; $bc == $cid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == gate($b, $ag, $now);
+               true == gate($b, $aid, $now);
                let $act in retrieval-score($b, $now);
          fetch { \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
     )

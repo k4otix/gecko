@@ -678,6 +678,13 @@ impl MemWriter {
             .collect()
     }
 
+    /// The `(valid-from, valid-to)` of each currently believed row of belief `id`
+    /// visible to `actor`, one per row, for integration tests.
+    #[doc(hidden)]
+    pub async fn current_rows_for_test(&self, id: &MemId, actor: &ActorId) -> Result<Vec<Window>> {
+        self.current_rows(id, actor).await
+    }
+
     /// The latest visible successor of belief `id`: the last belief reached by
     /// following its successors while each step is visible to `actor`. It may itself
     /// be superseded by a belief `actor` cannot see, or retracted. `None` when `id`
