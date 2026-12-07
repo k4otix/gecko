@@ -39,6 +39,9 @@ fn stored_effect(d: &Value) -> Result<SupersedeEffect> {
             Ok(SupersedeEffect::WorldChange { effective_at })
         }
         (Some("correction"), None) => Ok(SupersedeEffect::Correction),
+        (None, _) => Err(EpistemicError::Storage(format!(
+            "a supersession has no readable mode: {d}"
+        ))),
         _ => Err(EpistemicError::Storage(format!(
             "a supersession's mode and effective time disagree: {d}"
         ))),

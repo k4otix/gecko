@@ -11,7 +11,7 @@
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BitemporalPoint, ConceptId, DateTime,
     DerivationMethod, Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource,
-    RunContext,
+    RunContext, SupersedeMode,
 };
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:
@@ -319,8 +319,8 @@ pub(crate) fn belief_validity_insert_op(
 /// Truncates belief `old`'s currently believed row that contains `eff` and starts
 /// before it: closes the row's `recorded-to` at the write stamp and appends a row with
 /// the same `valid-from`, ending at `eff`, recorded from the stamp. It matches at most
-/// one row and carries no row expectation, so it must follow a `visible-to`-gated
-/// `expecting(1)` op on `old` in the same batch.
+/// one row and carries no row expectation, so it must follow the link op's
+/// visibility-gated `expecting(1)` match on `old` in the same batch.
 pub(crate) fn truncate_validity_op(old: &MemId, eff: DateTime) -> GraphWrite {
     let mut p = Params::new();
     p.s("oid", old.0.clone());
@@ -341,7 +341,7 @@ pub(crate) fn truncate_validity_op(old: &MemId, eff: DateTime) -> GraphWrite {
 
 /// Closes, at the write stamp, every currently believed row of belief `old` that
 /// starts at or after `eff`. It carries no row expectation, so it must follow a
-/// `visible-to`-gated `expecting(1)` op on `old` in the same batch.
+/// link op's visibility-gated `expecting(1)` match on `old` in the same batch.
 pub(crate) fn close_validity_from_op(old: &MemId, eff: DateTime) -> GraphWrite {
     let mut p = Params::new();
     p.s("oid", old.0.clone());
@@ -358,8 +358,8 @@ pub(crate) fn close_validity_from_op(old: &MemId, eff: DateTime) -> GraphWrite {
 }
 
 /// Closes, at the write stamp, every currently believed row of belief `id`. It
-/// carries no row expectation, so it must follow a `visible-to`-gated `expecting(1)`
-/// op on `id` in the same batch.
+/// carries no row expectation, so it must follow the link op's
+/// visibility-gated `expecting(1)` match on `id` in the same batch.
 pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
     let mut p = Params::new();
     p.s("id", id.0.clone());
@@ -376,8 +376,8 @@ pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
 /// Copies every currently believed row of belief `old` onto belief `new_id`, keeping
 /// each row's world-time window and recording the copy from the write stamp. Rows with
 /// a `valid-to` and rows without one are copied by separate ops, so no `try` is
-/// needed. Neither carries a row expectation, so they must follow a
-/// `visible-to`-gated `expecting(1)` op on `old` in the same batch, and precede the
+/// needed. Neither carries a row expectation, so they must follow the link op's
+/// visibility-gated `expecting(1)` match on `old` in the same batch, and precede the
 /// close of `old`'s rows.
 pub(crate) fn inherit_validity_ops(old: &MemId, new_id: &MemId) -> Vec<GraphWrite> {
     let op = |row: &str, vto: &str| {
@@ -483,6 +483,15 @@ impl SupersedeResolution {
             SupersedeResolution::WorldChange { eff }
             | SupersedeResolution::DowngradedCorrection { eff } => Some(eff),
             SupersedeResolution::Correction { .. } => None,
+        }
+    }
+
+    /// The mode the supersession is stored with.
+    pub(crate) fn applied_mode(self) -> SupersedeMode {
+        match self {
+            SupersedeResolution::WorldChange { .. } => SupersedeMode::WorldChange,
+            SupersedeResolution::DowngradedCorrection { .. }
+            | SupersedeResolution::Correction { .. } => SupersedeMode::Correction,
         }
     }
 }
@@ -827,7 +836,7 @@ pub(crate) fn knowledge_watermark_read() -> &'static str {
 // ── Retrieval-provenance write path ───────────────────────────────────────────
 
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval
-/// happened, plus a `surfaced` edge per gated candidate (with its similarity score
+/// happened, plus a `surfaced` edge per returned chunk (with its similarity score
 /// and `was-used=false`). This is an authoritative episodic write, DISTINCT from
 /// the best-effort index upsert (invariant 8 — two ledgers). The last op must match
 /// exactly one row, so a candidate that vanished since it was gated fails the write.

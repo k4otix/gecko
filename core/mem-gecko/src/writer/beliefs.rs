@@ -501,13 +501,9 @@ impl EpistemicWriter for MemWriter {
             (false, false) => self.best_effort_remove(ConceptId(old.0.clone())).await,
             (true, _) => self.index_new_belief(&new_id, &new, new_vf, now).await,
         }
-        let applied = match res {
-            tql::SupersedeResolution::WorldChange { .. } => SupersedeMode::WorldChange,
-            _ => SupersedeMode::Correction,
-        };
         Ok(Superseded {
             id: new_id,
-            mode: applied,
+            mode: res.applied_mode(),
         })
     }
 

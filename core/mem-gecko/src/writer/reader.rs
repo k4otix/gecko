@@ -205,7 +205,7 @@ impl MemWriter {
             valid_from: now,
         };
         // Over-fetch (k*4) so gating has candidates to survive on.
-        let k = budget.max_chunks.max(1).saturating_mul(4);
+        let k = budget.max_chunks.saturating_mul(4);
         // Embedding the query (BGE query-prefix path) and the ANN search are CPU work
         // under the index's lock: one blocking task runs both.
         let (emb, idx, text) = (Arc::clone(emb), Arc::clone(idx), q.text.clone());
