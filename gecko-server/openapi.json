@@ -271,10 +271,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the queue can show.",
-            "type": "string"
           }
         },
         "required": [
@@ -1463,10 +1459,6 @@
             },
             "type": "array"
           },
-          "linked_beliefs_note": {
-            "description": "Why the linked beliefs could not be read, when they could not.",
-            "type": "string"
-          },
           "linked_beliefs_truncated": {
             "description": "Whether more linked beliefs are visible than are listed.",
             "type": "boolean"
@@ -2562,10 +2554,6 @@
             "type": "integer"
           },
           "database": {
-            "type": "string"
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the diff can show.",
             "type": "string"
           },
           "removed": {
@@ -6284,10 +6272,6 @@
           "database": {
             "type": "string"
           },
-          "note": {
-            "description": "Set when the database's schema limits what the page can show.",
-            "type": "string"
-          },
           "run": {
             "$ref": "#/components/schemas/RunView"
           }
@@ -6374,10 +6358,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the list can show.",
-            "type": "string"
           },
           "runs": {
             "items": {
@@ -8387,10 +8367,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the timeline can show.",
-            "type": "string"
           }
         },
         "required": [

@@ -17,7 +17,6 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
-use crate::ops::knowledge::ConceptAttrs;
 use crate::ops::playbooks::{check_retired, first_program};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
@@ -350,35 +349,22 @@ async fn fetch_playbook(
     concept_id: &str,
 ) -> Result<FetchedPlaybook, RuntimeError> {
     let db_err = |e, context| inner.db_error(e, Some(context));
-    // A database whose schema lacks `retired-at` has no retired concept, and one
-    // lacking `timeout-ms` stores no timeout, so each projection is omitted there.
-    let attrs = ConceptAttrs::read(inner, db).await?;
-    let retired_projection = if attrs.retired_at {
-        r#","retired": [ $c.retired-at ]"#
-    } else {
-        ""
-    };
-    let timeout_projection = if attrs.timeout_ms {
-        r#","timeout": [ $c.timeout-ms ]"#
-    } else {
-        ""
-    };
     let tx = db
         .begin_read()
         .await
         .map_err(|e| db_err(e, "Failed to begin read transaction"))?;
 
-    let query = format!(
-        r#"
+    let query = r#"
         given $id: string;
         match $c isa concept, has concept-id $cid; $cid == $id;
-        fetch {{
+        fetch {
             "engine": $c.engine,
             "code": [ $c.code-block ],
-            "scopes": [ $c.scope ]{retired_projection}{timeout_projection}
-        }};
-    "#
-    );
+            "scopes": [ $c.scope ],
+            "retired": [ $c.retired-at ],
+            "timeout": [ $c.timeout-ms ]
+        };
+    "#;
     let mut given = GivenRows::new(vec!["id".to_string()], 1);
     given
         .push_row(vec![GivenRowEntry::Value(Value::String(
@@ -387,7 +373,7 @@ async fn fetch_playbook(
         .map_err(|e| RuntimeError::internal("Failed to bind the concept id", e))?;
 
     let answer = tx
-        .query_with_rows(&query, given)
+        .query_with_rows(query, given)
         .await
         .map_err(|e| inner.stream_error(db, "Query failed", e))?;
 
@@ -1121,7 +1107,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn run_playbook_announces_the_run_then_reports_the_schema_read_failure() {
+    async fn run_playbook_announces_the_run_then_reports_the_read_failure() {
         let recording = Arc::new(RecordingObserver::default());
         let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
             .database("d")
@@ -1138,8 +1124,10 @@ mod tests {
             "{err}"
         );
         assert!(
-            err.to_string()
-                .contains("(or set `[typedb] mode` to external/compose): Failed to read schema: "),
+            err.to_string().contains(
+                "(or set `[typedb] mode` to external/compose): \
+                     Failed to begin read transaction: ",
+            ),
             "{err}"
         );
         assert!(

@@ -960,11 +960,7 @@ mod card_edges {
         let reader = TransactionReader::open(handle).await.unwrap();
         let actor = ActorId::new("agent-1");
         let scope = ReadScope::new(&reader, &actor, chrono::Utc::now()).with_key_hints(&hints);
-        let schema = reads::RunSchema {
-            facts: true,
-            retired_at: true,
-        };
-        let page = reads::run_page(&scope, &ctx.run_id.to_string(), schema)
+        let page = reads::run_page(&scope, &ctx.run_id.to_string())
             .await
             .unwrap()
             .expect("the run is visible to its author");

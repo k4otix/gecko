@@ -5,7 +5,7 @@
 mod common;
 use common::TestDb;
 
-use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
+use gecko_engine::db::run_graph_writes;
 use gecko_extension_api::{GraphValue, GraphWrite};
 
 use std::path::Path;
@@ -264,49 +264,6 @@ async fn a_stored_timeout_out_of_range_fails_the_run() {
             && output.contains("edit the playbook"),
         "{output}"
     );
-}
-
-#[tokio::test]
-async fn a_playbook_runs_on_a_schema_without_timeout_ms() {
-    let db = TestDb::new("run_no_timeout_attr");
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let legacy_schema = CORE_SCHEMA
-        .replace("    owns timeout-ms @card(0..1),\n", "")
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("attribute timeout-ms"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !legacy_schema.contains("timeout-ms"),
-        "the legacy schema still names timeout-ms"
-    );
-    db.router()
-        .apply_schema(&legacy_schema)
-        .await
-        .expect("apply the schema without timeout-ms");
-    db.router()
-        .apply_schema(mem_gecko::extension().schema())
-        .await
-        .expect("apply the mem schema");
-    let mut router = db.router();
-    let tx = router.begin_write().await.expect("write tx");
-    run_graph_writes(
-        &tx,
-        &[GraphWrite::single(
-            "given $id: string, $code: string; \
-             insert $c isa concept, has concept-id == $id, has code-block == $code, \
-                    has engine \"javascript\";",
-            vec!["id".into(), "code".into()],
-            vec!["playbooks/legacy".into(), "({ ok: true })".into()],
-        )
-        .expecting(1)],
-    )
-    .await
-    .expect("insert the playbook concept");
-    tx.commit().await.expect("commit");
-
-    let out = run(&db, tmp.path(), "playbooks/legacy").await;
-    assert_eq!(run_output(&out), serde_json::json!({ "ok": true }));
 }
 
 #[tokio::test]

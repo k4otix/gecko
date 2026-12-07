@@ -7,9 +7,9 @@ use gecko_extension_api::ActorId;
 use serde::{Deserialize, Serialize};
 
 use super::super::{ReadScope, Result};
+use super::RunFacts;
 use super::page::facts;
 use super::sections::{Kind, keys};
-use super::{RunFacts, RunSchema};
 use crate::writer::required_str;
 
 /// The page size of a [`RunQuery::default`].
@@ -115,8 +115,8 @@ pub struct RunPage {
 /// at least one item the reader can see, until the page is full or the scan has read
 /// its most batches. A scan that stops at its bound returns the page it has, possibly
 /// empty, with `has_more` and a cursor below the last run it read.
-pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) -> Result<RunPage> {
-    run_list_within(scope, q, schema, SCAN).await
+pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery) -> Result<RunPage> {
+    run_list_within(scope, q, SCAN).await
 }
 
 /// [`run_list`] scanning within `bounds`.
@@ -124,17 +124,8 @@ pub async fn run_list(scope: &ReadScope<'_>, q: &RunQuery, schema: RunSchema) ->
 pub async fn run_list_within(
     scope: &ReadScope<'_>,
     q: &RunQuery,
-    schema: RunSchema,
     bounds: ScanBounds,
 ) -> Result<RunPage> {
-    let filtered = q.actor.is_some() || q.kind.is_some() || q.concept_id.is_some();
-    if filtered && !schema.facts {
-        return Ok(RunPage {
-            runs: Vec::new(),
-            has_more: false,
-            next_cursor: None,
-        });
-    }
     let want = q.limit.get().saturating_add(1);
     let mut kept: Vec<(String, RunCounts)> = Vec::new();
     let mut below = q.cursor.clone();
@@ -168,7 +159,7 @@ pub async fn run_list_within(
     let has_more = kept.len() > q.limit.get() || stopped_at.is_some();
     kept.truncate(q.limit.get());
     let ids: Vec<String> = kept.iter().map(|(id, _)| id.clone()).collect();
-    let mut all_facts = facts(scope, &ids, schema).await?;
+    let mut all_facts = facts(scope, &ids).await?;
     let runs = kept
         .into_iter()
         .map(|(id, counts)| RunRow {

@@ -1,6 +1,6 @@
 //! The audit reads over a live TypeDB (`localhost:1729`): the timeline, the belief
-//! diff and the anomaly queue, as another actor, on databases whose schema predates
-//! them, and with their sealed cursors. Each test uses a throwaway database; the real
+//! diff and the anomaly queue, as another actor, on an empty memory, and with their
+//! sealed cursors. Each test uses a throwaway database; the real
 //! `gecko` database is never reached.
 
 use std::num::NonZeroUsize;
@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration, Utc};
-use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::run_graph_writes;
 use gecko_extension_api::{GraphValue, GraphWrite};
@@ -20,8 +19,6 @@ use gecko_runtime::{
 };
 
 const LIVE: &str = "127.0.0.1:1729";
-const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
-     run schema-init or a sync to migrate it";
 
 fn unique(prefix: &str) -> String {
     let ts = SystemTime::now()
@@ -70,17 +67,6 @@ fn runtime_at(address: &str) -> GeckoRuntime {
 
 fn as_actor(db: &Database, actor: &str) -> Database {
     db.with_actor(ActorName::try_from(actor.to_string()).unwrap())
-}
-
-/// A database holding `parts` of schema and nothing else.
-async fn raw_db(prefix: &str, parts: &[&str]) -> (String, Cleanup) {
-    let name = unique(prefix);
-    let cleanup = Cleanup(name.clone());
-    let mut router = shared().router(&name);
-    for part in parts {
-        router.apply_schema(part).await.expect("schema part");
-    }
-    (name, cleanup)
 }
 
 /// Makes belief `id` visible to the team.
@@ -224,7 +210,6 @@ async fn audit_reads_answer_as_view_as() {
     let theirs = bob.memory_timeline(TimelineOpts::default()).await.unwrap();
     assert_eq!(theirs.actor, "bob");
     assert_eq!(theirs.database, name);
-    assert_eq!(theirs.note, None);
     let mut seen: Vec<String> = theirs.page.events.iter().map(subject).collect();
     seen.sort();
     let mut want = vec![moved.clone(), wrong.clone()];
@@ -249,7 +234,6 @@ async fn audit_reads_answer_as_view_as() {
         .await
         .unwrap();
     assert_eq!(diff.actor, "bob");
-    assert_eq!(diff.note, None);
     let added: Vec<_> = diff
         .diff
         .added
@@ -296,7 +280,6 @@ async fn audit_reads_answer_as_view_as() {
     // Anomalies: bob sees only the contest of two team beliefs.
     let queue = bob.anomaly_list(AnomalyListOpts::default()).await.unwrap();
     assert_eq!(queue.actor, "bob");
-    assert_eq!(queue.note, None);
     assert_eq!(queue.page.anomalies.len(), 1);
     assert_eq!(queue.page.anomalies[0].id, team_anomaly);
     assert_eq!(queue.page.anomalies[0].status, AnomalyStatus::Active);
@@ -393,12 +376,13 @@ async fn bad_inputs_are_refused_before_io() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_memory_schema_gives_empty_results() {
-    let (name, _cleanup) = raw_db("gecko_audit_core_only", &[CORE_SCHEMA]).await;
+async fn an_empty_memory_gives_empty_results() {
+    let name = unique("gecko_audit_empty");
+    let _cleanup = Cleanup(name.clone());
     let db = runtime_at(LIVE).database(&name);
+    db.schema_init(None).await.expect("schema");
     let timeline = db.memory_timeline(TimelineOpts::default()).await.unwrap();
     assert!(timeline.page.events.is_empty());
-    assert_eq!(timeline.note, None);
     let now = Utc::now();
     let diff = db
         .memory_diff(DiffOpts {
@@ -409,41 +393,8 @@ async fn no_memory_schema_gives_empty_results() {
         .await
         .unwrap();
     assert_eq!((diff.diff.added_total, diff.diff.removed_total), (0, 0));
-    assert_eq!(diff.note, None);
     let anomalies = db.anomaly_list(AnomalyListOpts::default()).await.unwrap();
     assert!(anomalies.page.anomalies.is_empty());
-    assert_eq!(anomalies.note, None);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pre_bitemporal_schema_gives_the_note() {
-    let (name, _cleanup) = raw_db(
-        "gecko_audit_pre_bt",
-        &[
-            CORE_SCHEMA,
-            include_str!("fixtures/mem_types_pre_bitemporal.tql"),
-            include_str!("fixtures/mem_functions_pre_bitemporal.tql"),
-        ],
-    )
-    .await;
-    let db = runtime_at(LIVE).database(&name);
-    let timeline = db.memory_timeline(TimelineOpts::default()).await.unwrap();
-    assert!(timeline.page.events.is_empty());
-    assert_eq!(timeline.note.as_deref(), Some(PRE_BITEMPORAL_NOTE));
-    let now = Utc::now();
-    let diff = db
-        .memory_diff(DiffOpts {
-            from: now - Duration::hours(1),
-            to: now,
-            as_of: None,
-        })
-        .await
-        .unwrap();
-    assert!(diff.diff.added.is_empty() && diff.diff.removed.is_empty());
-    assert_eq!(diff.note.as_deref(), Some(PRE_BITEMPORAL_NOTE));
-    let anomalies = db.anomaly_list(AnomalyListOpts::default()).await.unwrap();
-    assert!(anomalies.page.anomalies.is_empty());
-    assert_eq!(anomalies.note.as_deref(), Some(PRE_BITEMPORAL_NOTE));
 }
 
 /// A fresh database where `alice` retracted three beliefs and contested three pairs.

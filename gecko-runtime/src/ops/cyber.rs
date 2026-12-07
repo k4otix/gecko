@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
 use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
-use crate::ops::knowledge::{ConceptAttrs, ConceptDoc, ConceptRow};
+use crate::ops::knowledge::{ConceptDoc, ConceptRow};
 use crate::ops::non_blank;
 use crate::ops::session::MemSession;
 use crate::ops::sync::require_cyber;
@@ -556,14 +556,12 @@ impl Database {
         window
             .cutoff(point.valid_at())
             .map_err(|e| self.detect_error(e, doing))?;
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let reader = self.snapshot(doing).await?;
         let found = detect::detections(&reader, &ActorId::new(self.actor.as_str()), &point, window)
             .await
             .map_err(|e| self.detect_read_error(e, doing))?;
         let ids = found.rules.keys().cloned().collect();
-        let mut rows = self.concept_rows_on(&reader, attrs, &ids, now).await?;
+        let mut rows = self.concept_rows_on(&reader, &ids, now).await?;
         let rules = found
             .rules
             .into_iter()
@@ -605,11 +603,9 @@ impl Database {
         window
             .cutoff(point.valid_at())
             .map_err(|e| self.detect_error(e, doing))?;
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let reader = self.snapshot(doing).await?;
         let rule = self
-            .concept_doc_on(&reader, attrs, id, now)
+            .concept_doc_on(&reader, id, now)
             .await?
             .ok_or_else(|| RuntimeError::NotFound {
                 resource: "concept".to_string(),

@@ -11,8 +11,7 @@ use super::super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
 use super::sections::{Kind, keys};
 use super::{
     ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
-    RunRestsOn, RunRetraction, RunRetrieval, RunSchema, RunSupersession, RunView, Section,
-    started_at,
+    RunRestsOn, RunRetraction, RunRetrieval, RunSupersession, RunView, Section, started_at,
 };
 use crate::tql::visible_to_actor;
 use crate::writer::{dt_field, f64_field, required_str};
@@ -20,11 +19,7 @@ use gecko_extension_api::DateTime;
 
 /// The page of run `run_id`; `None` when the run does not exist or holds nothing the
 /// reader may see.
-pub async fn run_page(
-    scope: &ReadScope<'_>,
-    run_id: &str,
-    schema: RunSchema,
-) -> Result<Option<RunView>> {
+pub async fn run_page(scope: &ReadScope<'_>, run_id: &str) -> Result<Option<RunView>> {
     let ids = [run_id.to_string()];
     let mut found: HashMap<Kind, BTreeSet<String>> = HashMap::new();
     for kind in Kind::ALL {
@@ -35,12 +30,12 @@ pub async fn run_page(
     if found.values().all(BTreeSet::is_empty) {
         return Ok(None);
     }
-    let facts = facts(scope, &ids, schema)
+    let facts = facts(scope, &ids)
         .await?
         .remove(run_id)
         .unwrap_or_else(|| bare_facts(run_id));
     let concept = match &facts.concept_id {
-        Some(id) => Some(concept(scope, id, schema).await?),
+        Some(id) => Some(concept(scope, id).await?),
         None => None,
     };
     let page = |kind| capped(found.get(&kind));
@@ -94,15 +89,11 @@ pub(super) fn bare_facts(run_id: &str) -> RunFacts {
     }
 }
 
-/// The recorded facts of each run in `runs`; none are read when the schema has none.
+/// The recorded facts of each run in `runs`.
 pub(super) async fn facts(
     scope: &ReadScope<'_>,
     runs: &[String],
-    schema: RunSchema,
 ) -> Result<HashMap<String, RunFacts>> {
-    if !schema.facts {
-        return Ok(runs.iter().map(|r| (r.clone(), bare_facts(r))).collect());
-    }
     let docs = per_id(
         scope,
         runs,
@@ -137,18 +128,11 @@ pub(super) async fn facts(
 }
 
 /// The concept a playbook run executed, as the graph holds it now.
-async fn concept(scope: &ReadScope<'_>, id: &str, schema: RunSchema) -> Result<RunConcept> {
-    let retired = if schema.retired_at {
-        ", \"retired\": $c.retired-at"
-    } else {
-        ""
-    };
-    let body = format!(
-        "match $c isa concept, has concept-id $cid; $cid == $id;
-         fetch {{ \"id\": $cid, \"title\": $c.title{retired} }};"
-    );
+async fn concept(scope: &ReadScope<'_>, id: &str) -> Result<RunConcept> {
+    let body = "match $c isa concept, has concept-id $cid; $cid == $id;
+         fetch { \"id\": $cid, \"title\": $c.title, \"retired\": $c.retired-at };";
     let ids = [id.to_string()];
-    let docs = per_id(scope, &ids, IdParams::new(), &body).await?;
+    let docs = per_id(scope, &ids, IdParams::new(), body).await?;
     let Some(d) = docs.get(id).and_then(|d| d.first()) else {
         return Ok(RunConcept {
             id: id.to_string(),

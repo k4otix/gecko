@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use typedb_driver::concept::Value;
 
-use super::{ConceptAttrs, datetime, optional_str, required};
+use super::{datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::playbooks::{
@@ -126,14 +126,8 @@ struct ListFilter {
     bindings: Vec<(&'static str, Value)>,
 }
 
-/// The guards of `opts` over `$c`/`$cid`, naming only the labels `attrs` says are
-/// defined; `now` is the instant `stale` compares with. A filter on an undefined label
-/// behaves as if no concept had it: `None` when that matches nothing.
-fn list_filter(
-    opts: ConceptListOpts,
-    attrs: ConceptAttrs,
-    now: DateTime<Utc>,
-) -> Option<ListFilter> {
+/// The guards of `opts` over `$c`/`$cid`; `now` is the instant `stale` compares with.
+fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
     let (mut guards, mut bindings) = (String::new(), Vec::new());
     let mut bind = |var: &'static str, value: String| {
         bindings.push((var, Value::String(value)));
@@ -155,43 +149,30 @@ fn list_filter(
         guards.push_str("not { not { $c has tag $tg; $tg == $tag; }; };\n");
     }
     if let Some(tier) = opts.trust_tier {
-        let absent_matches = tier == TrustTierFilter::Unverified;
-        if attrs.trust_tier {
-            bind("tier", tier.as_str().to_string());
-            guards.push_str(if absent_matches {
-                "not { $c has trust-tier $tt; $tt != $tier; };\n"
-            } else {
-                "not { not { $c has trust-tier $tt; $tt == $tier; }; };\n"
-            });
-        } else if !absent_matches {
-            return None;
-        }
+        bind("tier", tier.as_str().to_string());
+        guards.push_str(if tier == TrustTierFilter::Unverified {
+            "not { $c has trust-tier $tt; $tt != $tier; };\n"
+        } else {
+            "not { not { $c has trust-tier $tt; $tt == $tier; }; };\n"
+        });
     }
     if let Some(status) = opts.okf_status {
         let absent_matches = status == "stable";
-        if attrs.okf_status {
-            bind("status", status);
-            guards.push_str(if absent_matches {
-                "not { $c has okf-status $st; $st != $status; };\n"
-            } else {
-                "not { not { $c has okf-status $st; $st == $status; }; };\n"
-            });
-        } else if !absent_matches {
-            return None;
-        }
+        bind("status", status);
+        guards.push_str(if absent_matches {
+            "not { $c has okf-status $st; $st != $status; };\n"
+        } else {
+            "not { not { $c has okf-status $st; $st == $status; }; };\n"
+        });
     }
     if let Some(stale) = opts.stale {
-        if attrs.stale_after {
-            bindings.push(("now", Value::Datetime(now.naive_utc())));
-            let past = "$c has stale-after $sa; $sa <= $now;";
-            guards.push_str(&if stale {
-                format!("not {{ not {{ {past} }}; }};\n")
-            } else {
-                format!("not {{ {past} }};\n")
-            });
-        } else if stale {
-            return None;
-        }
+        bindings.push(("now", Value::Datetime(now.naive_utc())));
+        let past = "$c has stale-after $sa; $sa <= $now;";
+        guards.push_str(&if stale {
+            format!("not {{ not {{ {past} }}; }};\n")
+        } else {
+            format!("not {{ {past} }};\n")
+        });
     }
     match opts.has_program {
         Some(true) => guards.push_str(&executable_guard()),
@@ -199,37 +180,24 @@ fn list_filter(
         None => {}
     }
     if let Some(retired) = opts.retired {
-        if attrs.retired_at {
-            guards.push_str(if retired {
-                "not { not { $c has retired-at $r; }; };\n"
-            } else {
-                "not { $c has retired-at $r; };\n"
-            });
-        } else if retired {
-            return None;
-        }
+        guards.push_str(if retired {
+            "not { not { $c has retired-at $r; }; };\n"
+        } else {
+            "not { $c has retired-at $r; };\n"
+        });
     }
-    Some(ListFilter { guards, bindings })
+    ListFilter { guards, bindings }
 }
 
 /// The `fetch` stage of the concept list: the [`row_fields`].
-fn row_fetch(attrs: ConceptAttrs) -> String {
-    format!("fetch {{\n{}\n}};", row_fields(attrs))
+fn row_fetch() -> String {
+    format!("fetch {{\n{}\n}};", row_fields())
 }
 
 /// The `fetch` entries of a [`ConceptRow`] over `$c`, `$cid` and the exact type label
-/// `$et`, naming only the labels `attrs` says are defined, with the count of runnable
-/// programs rather than their text. [`concept_row`] reads them.
-pub(super) fn row_fields(attrs: ConceptAttrs) -> String {
-    let optional = [
-        (attrs.trust_tier, r#", "trust_tier": $c.trust-tier"#),
-        (attrs.okf_status, r#", "okf_status": $c.okf-status"#),
-        (attrs.stale_after, r#", "stale_after": $c.stale-after"#),
-        (attrs.retired_at, r#", "retired_at": $c.retired-at"#),
-    ]
-    .into_iter()
-    .filter_map(|(defined, entry)| defined.then_some(entry))
-    .collect::<String>();
+/// `$et`, with the count of runnable programs rather than their text. [`concept_row`]
+/// reads them.
+pub(super) fn row_fields() -> String {
     format!(
         r#"  "id": $cid,
   "entity_type": $et,
@@ -239,7 +207,11 @@ pub(super) fn row_fields(attrs: ConceptAttrs) -> String {
   "bundles": [ match $sk isa containment, links (container: $sb, member: $c);
                $sb has bundle-name $sbn; fetch {{ "n": $sbn }}; ],
   "tags": [ $c.tag ],
-  "programs": ( match $c has code-block $pcb; $pcb like {NON_BLANK}; return count; ){optional}"#
+  "programs": ( match $c has code-block $pcb; $pcb like {NON_BLANK}; return count; ),
+  "trust_tier": $c.trust-tier,
+  "okf_status": $c.okf-status,
+  "stale_after": $c.stale-after,
+  "retired_at": $c.retired-at"#
     )
 }
 
@@ -279,7 +251,6 @@ impl Database {
     pub(crate) async fn concept_rows_on(
         &self,
         reader: &gecko_engine::db::TransactionReader,
-        attrs: ConceptAttrs,
         ids: &std::collections::BTreeSet<String>,
         now: DateTime<Utc>,
     ) -> Result<std::collections::BTreeMap<String, ConceptRow>, RuntimeError> {
@@ -294,7 +265,7 @@ impl Database {
                     "given $id: string;\n\
                      match $c isa concept, has concept-id $cid; $cid == $id;\n\
                      $c isa! $t; let $et = label($t);\n{}",
-                    row_fetch(attrs)
+                    row_fetch()
                 ),
                 &["id".to_string()],
                 &rows,
@@ -343,17 +314,8 @@ impl Database {
         at_most("limit", limit, MAX_CONCEPT_PAGE)?;
 
         let now = Utc::now();
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
-        let empty = ConceptListOutcome {
-            database: self.name.clone(),
-            concepts: Vec::new(),
-            has_more: false,
-            next_cursor: None,
-        };
-        let Some(filter) = list_filter(opts, attrs, now) else {
-            return Ok(empty);
-        };
+        let db = self.inner.router(&self.name);
+        let filter = list_filter(opts, now);
         let (preamble, given) = given_row(filter.bindings)?;
         // `limit` is a validated integer; TypeQL takes it inline. One row past the
         // page says whether more follow.
@@ -363,7 +325,7 @@ impl Database {
              sort $cid asc; limit {};\n{}",
             filter.guards,
             limit + 1,
-            row_fetch(attrs)
+            row_fetch()
         );
 
         let open = self.open_query_on(db, &tql, given, refused_read).await?;
@@ -390,10 +352,10 @@ impl Database {
             None
         };
         Ok(ConceptListOutcome {
+            database: self.name.clone(),
             concepts,
             has_more: read.truncated,
             next_cursor,
-            ..empty
         })
     }
 }
@@ -404,75 +366,22 @@ mod tests {
     use crate::ops::lifecycle::tests::assert_shape;
     use serde_json::json;
 
-    fn current() -> ConceptAttrs {
-        ConceptAttrs::from_schema(gecko_engine::db::CORE_SCHEMA)
-    }
-
-    fn pre_o2() -> ConceptAttrs {
-        ConceptAttrs::from_schema(include_str!(
-            "../../../tests/fixtures/core_schema_pre_o2.tql"
-        ))
-    }
-
-    fn filter(opts: ConceptListOpts, attrs: ConceptAttrs) -> Option<ListFilter> {
-        list_filter(opts, attrs, Utc::now())
-    }
-
-    #[test]
-    fn undefined_labels_filter_as_absent() {
-        let old = pre_o2();
-        let tier = |t| ConceptListOpts {
-            trust_tier: Some(t),
-            ..ConceptListOpts::default()
-        };
-        let all = filter(tier(TrustTierFilter::Unverified), old).expect("matches all");
-        assert!(all.guards.is_empty() && all.bindings.is_empty());
-        assert!(filter(tier(TrustTierFilter::HumanReviewed), old).is_none());
-        let status = |s: &str| ConceptListOpts {
-            okf_status: Some(s.into()),
-            ..ConceptListOpts::default()
-        };
-        assert!(filter(status("stable"), old).unwrap().guards.is_empty());
-        assert!(filter(status("draft"), old).is_none());
-        let stale = |s| ConceptListOpts {
-            stale: Some(s),
-            ..ConceptListOpts::default()
-        };
-        assert!(filter(stale(false), old).unwrap().guards.is_empty());
-        assert!(filter(stale(true), old).is_none());
-        let retired = |r| ConceptListOpts {
-            retired: Some(r),
-            ..ConceptListOpts::default()
-        };
-        let no_retired = ConceptAttrs {
-            retired_at: false,
-            ..current()
-        };
-        assert!(
-            filter(retired(false), no_retired)
-                .unwrap()
-                .guards
-                .is_empty()
-        );
-        assert!(filter(retired(true), no_retired).is_none());
+    fn filter(opts: ConceptListOpts) -> ListFilter {
+        list_filter(opts, Utc::now())
     }
 
     #[test]
     fn filters_bind_values_and_guard_existence() {
-        let f = filter(
-            ConceptListOpts {
-                bundle: Some("b".into()),
-                concept_type: Some("t".into()),
-                tag: Some("g".into()),
-                okf_status: Some("draft".into()),
-                trust_tier: Some(TrustTierFilter::MachineConfirmed),
-                stale: Some(true),
-                cursor: Some("c".into()),
-                ..ConceptListOpts::default()
-            },
-            current(),
-        )
-        .unwrap();
+        let f = filter(ConceptListOpts {
+            bundle: Some("b".into()),
+            concept_type: Some("t".into()),
+            tag: Some("g".into()),
+            okf_status: Some("draft".into()),
+            trust_tier: Some(TrustTierFilter::MachineConfirmed),
+            stale: Some(true),
+            cursor: Some("c".into()),
+            ..ConceptListOpts::default()
+        });
         let vars: Vec<&str> = f.bindings.iter().map(|(v, _)| *v).collect();
         assert_eq!(
             vars,
@@ -485,16 +394,12 @@ mod tests {
     }
 
     #[test]
-    fn row_fetch_names_only_defined_labels() {
-        let now = row_fetch(current());
+    fn row_fetch_names_the_okf_fields_and_no_body_or_code() {
+        let fetch = row_fetch();
         for label in ["trust-tier", "okf-status", "stale-after", "retired-at"] {
-            assert!(now.contains(label), "{label}: {now}");
+            assert!(fetch.contains(label), "{label}: {fetch}");
         }
-        assert!(!now.contains("$c.body") && !now.contains("[ $c.code-block ]"));
-        let old = row_fetch(pre_o2());
-        for label in ["trust-tier", "okf-status", "stale-after"] {
-            assert!(!old.contains(label), "{label}: {old}");
-        }
+        assert!(!fetch.contains("$c.body") && !fetch.contains("[ $c.code-block ]"));
     }
 
     #[test]

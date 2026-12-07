@@ -6,7 +6,7 @@ use gecko_engine::db::router::TypeDbRouter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::{ConceptAttrs, datetime, optional_str, read_schema};
+use super::{datetime, optional_str, read_schema};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::query::{document_json, drain_limited};
@@ -55,49 +55,28 @@ pub struct SchemaOutcome {
     pub schema: String,
 }
 
-/// The bundle read: one document per bundle, its counts `return count` sub-queries,
-/// naming only the labels `attrs` says are defined.
-fn bundles_query(attrs: ConceptAttrs) -> String {
-    let member = "match $k isa containment, links (container: $b, member: $c);";
-    let (live, retired) = if attrs.retired_at {
-        (
-            format!("( {member} not {{ $c has retired-at $r; }}; return count; )"),
-            format!(r#", "retired": ( {member} $c has retired-at $r; return count; )"#),
-        )
-    } else {
-        (format!("( {member} return count; )"), String::new())
-    };
-    let version = if attrs.okf_version {
-        r#", "okf_version": $b.okf-version"#
-    } else {
-        ""
-    };
-    let license = if attrs.okf_license {
-        r#", "okf_license": $b.okf-license"#
-    } else {
-        ""
-    };
-    format!(
-        r#"match $b isa bundle, has bundle-name $name;
-fetch {{
+/// The bundle read: one document per bundle, its counts `return count` sub-queries.
+const BUNDLES_QUERY: &str = r#"match $b isa bundle, has bundle-name $name;
+fetch {
   "name": $name,
   "path": $b.bundle-path,
   "title": $b.title,
   "description": $b.description,
-  "synced_at": $b.synced-at{version}{license},
-  "live": {live}{retired}
-}};"#
-    )
-}
+  "synced_at": $b.synced-at,
+  "okf_version": $b.okf-version,
+  "okf_license": $b.okf-license,
+  "live": ( match $k isa containment, links (container: $b, member: $c);
+            not { $c has retired-at $r; }; return count; ),
+  "retired": ( match $k isa containment, links (container: $b, member: $c);
+               $c has retired-at $r; return count; )
+};"#;
 
 /// The noun naming a bundle document in a read error.
 const BUNDLE: &str = "bundle";
 
-/// The count `field` of a bundle document. An absent one is 0 when `absent_is_zero`
-/// (the query emits it only when its label is defined), an internal error otherwise.
-fn count(doc: &Json, field: &str, absent_is_zero: bool) -> Result<u64, RuntimeError> {
+/// The count `field` of a bundle document; absent or not a count is an internal error.
+fn count(doc: &Json, field: &str) -> Result<u64, RuntimeError> {
     match doc.get(field) {
-        None if absent_is_zero => Ok(0),
         None => Err(RuntimeError::Internal {
             message: format!("bundle field `{field}` is missing: {doc}"),
             source: None,
@@ -109,7 +88,7 @@ fn count(doc: &Json, field: &str, absent_is_zero: bool) -> Result<u64, RuntimeEr
     }
 }
 
-/// A document of [`bundles_query`] as a [`BundleInfo`].
+/// A document of [`BUNDLES_QUERY`] as a [`BundleInfo`].
 fn bundle_info(doc: &Json) -> Result<BundleInfo, RuntimeError> {
     let name = optional_str(doc, "name", BUNDLE)?.ok_or_else(|| RuntimeError::Internal {
         message: format!("bundle document without a name: {doc}"),
@@ -123,8 +102,8 @@ fn bundle_info(doc: &Json) -> Result<BundleInfo, RuntimeError> {
         okf_version: optional_str(doc, "okf_version", BUNDLE)?,
         okf_license: optional_str(doc, "okf_license", BUNDLE)?,
         synced_at: datetime(doc, "synced_at")?,
-        live_concepts: count(doc, "live", false)?,
-        retired_concepts: count(doc, "retired", true)?,
+        live_concepts: count(doc, "live")?,
+        retired_concepts: count(doc, "retired")?,
     })
 }
 
@@ -145,10 +124,10 @@ impl Database {
     /// Every bundle of this database, in `name` order, with its stored metadata and
     /// its live and retired concept counts.
     pub async fn bundles(&self) -> Result<BundleListOutcome, RuntimeError> {
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
-        let tql = bundles_query(attrs);
-        let open = self.open_query_on(db, &tql, None, refused_read).await?;
+        let db = self.inner.router(&self.name);
+        let open = self
+            .open_query_on(db, BUNDLES_QUERY, None, refused_read)
+            .await?;
         if !open.answer.is_document_stream() {
             return Err(RuntimeError::Internal {
                 message: "the bundle query returned no document stream".to_string(),
@@ -190,31 +169,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bundles_query_names_only_defined_labels() {
-        let now = bundles_query(ConceptAttrs::from_schema(gecko_engine::db::CORE_SCHEMA));
-        assert!(
-            now.contains("okf-version") && now.contains("okf-license"),
-            "{now}"
-        );
-        assert!(
-            now.contains("retired-at") && now.contains(r#""retired""#),
-            "{now}"
-        );
-        let old = bundles_query(ConceptAttrs::from_schema(include_str!(
-            "../../../tests/fixtures/core_schema_pre_o2.tql"
-        )));
-        assert!(
-            !old.contains("okf-version") && !old.contains("okf-license"),
-            "{old}"
-        );
-        let bare = bundles_query(ConceptAttrs {
-            retired_at: false,
-            ..ConceptAttrs::from_schema(gecko_engine::db::CORE_SCHEMA)
-        });
-        assert!(!bare.contains("retired"), "{bare}");
-    }
-
-    #[test]
     fn bundle_info_reads_a_document() {
         let info = bundle_info(&json!({
             "name": "kb", "path": null, "title": "T", "synced_at": "2026-12-04T02:50:23",
@@ -224,7 +178,6 @@ mod tests {
         assert_eq!(info.title.as_deref(), Some("T"));
         assert_eq!((info.live_concepts, info.retired_concepts), (2, 1));
         assert!(info.synced_at.is_some() && info.path.is_none());
-        assert_eq!(count(&json!({}), "retired", true).unwrap(), 0);
         match bundle_info(&json!({ "name": "kb" })) {
             Err(RuntimeError::Internal { message, .. }) => {
                 assert!(message.contains("`live`"), "{message}")

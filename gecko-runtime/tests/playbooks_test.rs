@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
+use gecko_engine::db::run_graph_writes;
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
     ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookListOpts,
@@ -511,46 +511,6 @@ async fn a_cursor_past_a_deleted_concept_continues() {
         .await
         .expect("list");
     assert_eq!(listed_ids(&out), ["playbooks/a2", "playbooks/b1"]);
-}
-
-/// `CORE_SCHEMA` without `retired-at`, `timeout-ms` and `okf-status`: a database
-/// synced before they existed.
-fn legacy_schema() -> String {
-    let gone = ["retired-at", "timeout-ms", "okf-status"];
-    let schema: String = CORE_SCHEMA
-        .lines()
-        .filter(|l| {
-            let l = l.trim_start();
-            !gone.iter().any(|a| {
-                l.starts_with(&format!("attribute {a} ")) || l.starts_with(&format!("owns {a} "))
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    for a in gone {
-        assert!(!schema.contains(a), "the legacy schema still names {a}");
-    }
-    schema
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lists_on_a_schema_without_the_newer_attributes() {
-    let name = unique("gecko_pb_legacy");
-    let _cleanup = Cleanup(name.clone());
-    let mut router = shared().router(&name);
-    router
-        .apply_schema(&legacy_schema())
-        .await
-        .expect("legacy schema");
-    insert_concept(&name, "playbooks/legacy", &["1"]).await;
-
-    let db = runtime().database(&name);
-    let out = db.playbook_list(page(None, 50, None)).await.expect("list");
-    assert_eq!(listed_ids(&out), ["playbooks/legacy"]);
-    assert_eq!(out.playbooks[0].timeout, PlaybookTimeout::Default);
-    assert_eq!(out.playbooks[0].okf_status, None);
-    let detail = db.playbook("playbooks/legacy").await.expect("open");
-    assert_eq!(detail.playbook.timeout, PlaybookTimeout::Default);
 }
 
 #[tokio::test(flavor = "multi_thread")]
