@@ -13,8 +13,6 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
-use gecko_extension_api::{MigrationPhase, SchemaMigration};
-
 use super::schema_apply;
 use super::surface::BeliefTierChange;
 use super::write_stamp::{SystemClock, WriteClock, WriteStamper};
@@ -854,30 +852,15 @@ impl TypeDbRouter {
     /// which TypeDB refuses (`[FUN5]`); new functions are `define`d; unchanged ones
     /// are skipped. Functions are written callee-first (see [`schema_apply`]).
     /// Everything runs in one schema transaction. Functions the database holds but
-    /// the fragment omits are left in place. A changed type annotation needs a
-    /// [`SchemaMigration`]; see [`apply_schema_with_migrations`](Self::apply_schema_with_migrations).
+    /// the fragment omits are left in place. A changed type annotation is refused by
+    /// TypeDB: during alpha a schema change is met by dropping and re-initializing the
+    /// database, never by migrating it in place.
     pub async fn apply_schema(&mut self, schema_content: &str) -> Result<(), DbError> {
-        self.apply_schema_with_migrations(schema_content, &[]).await
-    }
-
-    /// [`apply_schema`](Self::apply_schema) with the migrations whose `applies_when`
-    /// text is present in the database's schema before the transaction opens. In one
-    /// schema transaction, the pending `BeforeDefine` migrations run in order, then
-    /// the schema, then the pending `AfterDefine` migrations in order.
-    pub async fn apply_schema_with_migrations(
-        &mut self,
-        schema_content: &str,
-        migrations: &[SchemaMigration],
-    ) -> Result<(), DbError> {
         self.ensure_database().await?;
         let db_name = self.config.database.clone();
         let driver = self.driver().await?;
 
         let current = self.database_schema().await?;
-        let pending: Vec<&SchemaMigration> = migrations
-            .iter()
-            .filter(|m| current.contains(m.applies_when))
-            .collect();
         let stored = schema_apply::stored_functions(&current).map_err(DbError::Schema)?;
         let queries =
             schema_apply::plan_queries(schema_content, &stored).map_err(DbError::Schema)?;
@@ -886,33 +869,13 @@ impl TypeDbRouter {
             .transaction(&db_name, TransactionType::Schema)
             .await
             .map_err(driver.failed(DbError::Schema))?;
-
-        let in_phase = |phase| pending.iter().filter(move |m| m.phase == phase);
-        for m in in_phase(MigrationPhase::BeforeDefine) {
-            tx.query(m.tql).await.map_err(|e| {
-                driver.connection_failure(&e).unwrap_or_else(|| {
-                    DbError::Schema(format!("schema migration '{}' failed: {e}", m.id))
-                })
-            })?;
-        }
         for query in &queries {
             tx.query(query.as_str())
                 .await
                 .map_err(driver.failed(DbError::Schema))?;
         }
-        for m in in_phase(MigrationPhase::AfterDefine) {
-            tx.query(m.tql).await.map_err(|e| {
-                driver.connection_failure(&e).unwrap_or_else(|| {
-                    DbError::Schema(format!("schema migration '{}' failed: {e}", m.id))
-                })
-            })?;
-        }
-
         tx.commit().await.map_err(driver.failed(DbError::Schema))?;
 
-        for m in &pending {
-            info!(database = %db_name, migration = m.id, "Schema migration applied");
-        }
         info!(database = %db_name, "Schema applied");
         Ok(())
     }

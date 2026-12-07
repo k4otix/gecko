@@ -11,7 +11,7 @@
 //! `base-activation` and `last-access`, and to have a `belief-validity` interval;
 //! each belief lacking one gets the value of [`SEED_TIME`] or the writer's default,
 //! and each belief with no interval gets one open interval valid and recorded from
-//! [`SEED_TIME`]. [`seed_legacy_provenance`] seeds a schema without intervals.
+//! [`SEED_TIME`].
 //!
 //! Its twin is `gecko-bin/tests/common/provenance.rs`; keep the two files identical.
 
@@ -33,7 +33,7 @@ pub const SEED_TIME: &str = "2026-01-01T00:00:00";
 /// an interval. Run them in the transaction that inserts the raw items, before its
 /// commit. The twin of this function is in `gecko-bin/tests/common/provenance.rs`.
 pub fn seed_provenance() -> Vec<GraphWrite> {
-    let mut writes = seed_legacy_provenance();
+    let mut writes = seed_fields();
     writes.push(GraphWrite::single(
         "given $t: datetime; \
          match $b isa belief; not { belief-validity (subject: $b); }; \
@@ -44,9 +44,8 @@ pub fn seed_provenance() -> Vec<GraphWrite> {
     writes
 }
 
-/// [`seed_provenance`] for a schema whose beliefs have no `belief-validity`
-/// intervals: the ownership, source-link and required belief fields, and no interval.
-pub fn seed_legacy_provenance() -> Vec<GraphWrite> {
+/// The ownership, source-link and required belief fields of [`seed_provenance`].
+fn seed_fields() -> Vec<GraphWrite> {
     vec![
         GraphWrite::single(
             "given $aid: string; put $ag isa agent, has agent-id == $aid;",

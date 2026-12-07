@@ -68,12 +68,6 @@ async fn write_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> 
     write_with(router, tql, provenance::seed_provenance()).await
 }
 
-/// [`write_seed`] for a schema without intervals, through
-/// [`provenance::seed_legacy_provenance`].
-async fn write_legacy_seed(router: &mut TypeDbRouter, tql: &str) -> Result<(), String> {
-    write_with(router, tql, provenance::seed_legacy_provenance()).await
-}
-
 async fn write_with(
     router: &mut TypeDbRouter,
     tql: &str,
@@ -705,90 +699,6 @@ missing_role_refused! {
     a_surfaced_missing_its_item_is_refused_at_commit: SURFACED, "item";
     a_informs_synthesis_missing_its_retrieval_is_refused_at_commit: INFORMS_SYNTHESIS, "retrieval";
     a_informs_synthesis_missing_its_synthesized_is_refused_at_commit: INFORMS_SYNTHESIS, "synthesized";
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Acceptance: a database written under the schema before roles were required,
-// holding one-player rows, upgrades to the shipped schema. The upgrade deletes
-// the one-player rows and keeps the fully-played ones.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The core and mem schemas as released before mem's roles were required.
-const PRE_CORE: &str =
-    include_str!("../../../gecko-bin/tests/fixtures/schemas_pre_tightening/core_schema.tql");
-const PRE_MEM_TYPES: &str =
-    include_str!("../../../gecko-bin/tests/fixtures/schemas_pre_tightening/mem_types.tql");
-const PRE_MEM_FUNCTIONS: &str =
-    include_str!("../../../gecko-bin/tests/fixtures/schemas_pre_tightening/mem_functions.tql");
-
-/// The pre-change mem types and functions as one `define`, composed as mem-gecko
-/// composes its shipped schema.
-fn pre_mem_schema() -> String {
-    let functions = PRE_MEM_FUNCTIONS
-        .trim_start()
-        .strip_prefix("define")
-        .expect("the functions fragment starts with define");
-    format!("{}\n{functions}", PRE_MEM_TYPES.trim_end())
-}
-
-#[tokio::test]
-async fn a_database_holding_a_one_player_row_upgrades() {
-    let name = format!("memtest_{}", Ulid::generate().to_string().to_lowercase());
-    let mut router = TypeDbRouter::new(DbConfig {
-        address: "localhost:1729".to_string(),
-        database: name.clone(),
-        username: "admin".to_string(),
-        password: "password".to_string(),
-        tls: TlsMode::Disabled,
-    });
-    router
-        .apply_schema(PRE_CORE)
-        .await
-        .expect("pre-change core");
-    router
-        .apply_schema(&pre_mem_schema())
-        .await
-        .expect("pre-change mem");
-    write_legacy_seed(
-        &mut router,
-        r#"
-        insert
-          $b isa belief, has concept-id "mem/bel/up", has belief-state "asserted",
-              has valid-from 2026-01-01T00:00:00;
-          $ep isa episode, has concept-id "mem/ep/up",
-              has event-time 2026-01-01T00:00:00, has ingest-time 2026-01-01T00:00:00;
-          derivation (derived: $b, source: $ep), has derivation-method "type-join";
-          derivation (source: $ep), has derivation-method "type-join";
-        "#,
-    )
-    .await
-    .expect("the pre-change schema holds one-player rows");
-
-    let mem = MemGecko::new();
-    for _ in 0..2 {
-        router
-            .apply_schema_with_migrations(CORE_SCHEMA, gecko_engine::db::CORE_MIGRATIONS)
-            .await
-            .expect("core upgrades");
-        router
-            .apply_schema_with_migrations(mem.schema(), mem.schema_migrations())
-            .await
-            .expect("mem upgrades over one-player rows");
-    }
-
-    let all = fetch(
-        &mut router,
-        r#"match $r isa derivation; fetch { "kind": "row" };"#,
-    )
-    .await;
-    let played = fetch(
-        &mut router,
-        r#"match $r isa derivation, links (derived: $x, source: $y); fetch { "kind": "row" };"#,
-    )
-    .await;
-    assert_eq!(all.len(), 1, "only the fully-played derivation is left");
-    assert_eq!(played.len(), 1, "the fully-played derivation survives");
-    drop_db(router, &name).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

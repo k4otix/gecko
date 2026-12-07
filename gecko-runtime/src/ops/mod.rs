@@ -132,53 +132,78 @@ pub(crate) async fn sync_bundle_applied(
     .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
 }
 
+/// The sentence a failed schema apply gains when the database already held a schema.
+pub(crate) const STALE_SCHEMA_HINT: &str = "this database may hold an earlier alpha schema, \
+     which GECKO does not migrate: drop it (`gecko drop <db>`) and run `gecko schema-init`";
+
 /// Applies the core schema (embedded or a custom file) plus every extension
 /// schema, and runs each extension's init hook. Safe to re-run on every sync:
-/// unchanged types re-`define` idempotently, functions the database already holds
-/// are `redefine`d, and each extension's pending schema migrations bring changed
-/// type annotations forward first.
+/// unchanged types re-`define` idempotently and functions the database already holds
+/// are `redefine`d. A custom core schema must be a superset of the embedded one, which
+/// every read assumes.
+///
+/// When the database held a GECKO schema before the call and an apply of the embedded
+/// schemas fails, the error gains [`STALE_SCHEMA_HINT`]. The hint is best-effort:
+/// `define` is additive, so a database from an earlier alpha often applies cleanly.
 pub(crate) async fn apply_all_schemas(
     db: &mut TypeDbRouter,
     extensions: &[Box<dyn GeckoExtension>],
     custom_schema: Option<&Path>,
 ) -> Result<(), RuntimeError> {
-    // A custom core schema may still carry text a migration replaces, which the
-    // migration would then make `define` refuse, so only the embedded one migrates.
-    let (core_schema, core_migrations) = if let Some(path) = custom_schema {
-        let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+    let core_schema = if let Some(path) = custom_schema {
+        tokio::fs::read_to_string(path).await.map_err(|e| {
             RuntimeError::io(
                 &format!("Failed to read schema file: {}", path.display()),
                 e,
             )
-        })?;
-        (text, &[][..])
+        })?
     } else {
-        (
-            gecko_engine::db::CORE_SCHEMA.to_string(),
-            gecko_engine::db::CORE_MIGRATIONS,
-        )
+        gecko_engine::db::CORE_SCHEMA.to_string()
     };
 
     check_extension_schemas(&core_schema, extensions)?;
 
     let address = db.address().to_string();
-    db.apply_schema_with_migrations(&core_schema, core_migrations)
+    let failed = |context: &str| {
+        let address = address.clone();
+        let context = context.to_string();
+        move |e| RuntimeError::from_db(e, &address, Some(&context))
+    };
+    // Whether the database already held GECKO's core types, read only when the hint
+    // could apply.
+    let held_schema = if custom_schema.is_none() {
+        db.ensure_database()
+            .await
+            .map_err(failed("Failed to apply core schema"))?;
+        let current = db
+            .database_schema()
+            .await
+            .map_err(failed("Failed to apply core schema"))?;
+        gecko_engine::db::required::defines_entity(&current, "concept")
+    } else {
+        false
+    };
+    let hinted = |e: RuntimeError| match e {
+        RuntimeError::Schema { message, source } if held_schema => RuntimeError::Schema {
+            message: format!("{message}; {STALE_SCHEMA_HINT}"),
+            source,
+        },
+        other => other,
+    };
+
+    db.apply_schema(&core_schema)
         .await
-        .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
+        .map_err(failed("Failed to apply core schema"))
+        .map_err(hinted)?;
     info!("Core schema applied");
 
     for ext in extensions {
         let schema = ext.schema();
         if !schema.trim().is_empty() {
-            db.apply_schema_with_migrations(schema, ext.schema_migrations())
+            db.apply_schema(schema)
                 .await
-                .map_err(|e| {
-                    RuntimeError::from_db(
-                        e,
-                        &address,
-                        Some(&format!("Failed to apply {} schema", ext.name())),
-                    )
-                })?;
+                .map_err(failed(&format!("Failed to apply {} schema", ext.name())))
+                .map_err(hinted)?;
             info!(extension = ext.name(), "Extension schema applied");
         }
 

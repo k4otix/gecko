@@ -5,13 +5,11 @@
 //! Provides domain-specific TypeDB schema types (indicators, assets, threat actors)
 //! and host-imported functions for security operations (e.g., host isolation).
 pub mod detect;
-pub mod migrations;
 pub mod sensors;
 pub mod stix;
 
 use gecko_extension_api::{
     AttrDecl, AttrValueType, BeliefEdgeDecl, GeckoExtension, HostImportDef, RoleDecl,
-    SchemaMigration,
 };
 
 /// The cyber-gecko TypeQL schema: cyber entities and relations subtyping the
@@ -89,10 +87,6 @@ impl GeckoExtension for CyberGecko {
         &self.schema_string
     }
 
-    fn schema_migrations(&self) -> &[SchemaMigration] {
-        &migrations::CYBER_MIGRATIONS
-    }
-
     fn belief_edges(&self) -> &[BeliefEdgeDecl] {
         &CYBER_BELIEF_EDGES
     }
@@ -146,20 +140,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shipped_cyber_schema_declares_no_cut_labels() {
-        use gecko_extension_api::migration::deleted_labels_present;
-        let schema = format!("{CYBER_SCHEMA}\n{CYBER_FUNCTIONS}");
-        let found = deleted_labels_present(
-            &schema,
-            &["entity sighting", "relation sighting-of", "sighting-of:"],
-        );
-        assert!(
-            found.is_empty(),
-            "the shipped cyber schema still declares {found:?}"
-        );
-    }
-
-    #[test]
     fn shipped_queries_use_current_relation_syntax() {
         use gecko_extension_api::relation_syntax::deprecated_relation_lines;
         for (file, text) in [
@@ -168,7 +148,6 @@ mod tests {
             ("src/detect/mod.rs", include_str!("detect/mod.rs")),
             ("src/stix/mod.rs", include_str!("stix/mod.rs")),
             ("src/sensors.rs", include_str!("sensors.rs")),
-            ("src/migrations.rs", include_str!("migrations.rs")),
         ] {
             let lines = deprecated_relation_lines(text);
             assert!(

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gecko_extension_api::{BeliefEdgeDecl, GeckoExtension, SchemaMigration};
+use gecko_extension_api::{BeliefEdgeDecl, GeckoExtension};
 
 use super::scan::{Mode, Statement, statements};
 
@@ -21,7 +21,6 @@ const MEMORY_ITEM: &str = "memory-item";
 pub struct ExtensionFragment<'a> {
     pub name: &'a str,
     pub schema: &'a str,
-    pub migrations: &'a [SchemaMigration],
     pub decls: &'a [BeliefEdgeDecl],
 }
 
@@ -31,18 +30,13 @@ impl<'a> ExtensionFragment<'a> {
         Self {
             name: ext.name(),
             schema: ext.schema(),
-            migrations: ext.schema_migrations(),
             decls: ext.belief_edges(),
         }
     }
 
-    /// The statements of the schema and of every migration.
+    /// The statements of the schema.
     fn statements(&self) -> Vec<Statement> {
-        let mut stmts = statements(self.schema);
-        for m in self.migrations {
-            stmts.extend(statements(m.tql));
-        }
-        stmts
+        statements(self.schema)
     }
 }
 
@@ -99,11 +93,11 @@ pub enum RegistryError {
     )]
     ReparentedType { extension: String, label: String },
     #[error(
-        "extension `{extension}` has an `alias` token in its schema or a migration; the belief-edge registry cannot resolve aliased types"
+        "extension `{extension}` has an `alias` token in its schema; the belief-edge registry cannot resolve aliased types"
     )]
     AliasUnsupported { extension: String },
     #[error(
-        "extension `{extension}` renames a type or role with `label` in its schema or a migration; the belief-edge registry resolves types by their declared labels"
+        "extension `{extension}` renames a type or role with `label` in its schema; the belief-edge registry resolves types by their declared labels"
     )]
     RenameUnsupported { extension: String },
     #[error("extension `{extension}` {}", modifies_base_detail(.mode, .label))]
@@ -206,9 +200,8 @@ impl BeliefEdgeRegistry {
         Ok(Self { by_relation })
     }
 
-    /// Builds the registry from the registered extensions, taking mem's schema and
-    /// migrations from the `mem-gecko` extension and every other extension as a declaring
-    /// fragment.
+    /// Builds the registry from the registered extensions, taking mem's schema from the
+    /// `mem-gecko` extension and every other extension as a declaring fragment.
     pub fn from_extensions(
         core_schema: &str,
         extensions: &[Box<dyn GeckoExtension>],
@@ -219,18 +212,12 @@ impl BeliefEdgeRegistry {
             .ok_or_else(|| RegistryError::MemMissing {
                 extension: MEM_EXTENSION.to_owned(),
             })?;
-        // Each text is closed with its own `;` so no statement runs into the next text.
-        let mut mem_text = format!("{}\n;\n", mem.schema());
-        for m in mem.schema_migrations() {
-            mem_text.push_str(m.tql);
-            mem_text.push_str("\n;\n");
-        }
         let fragments: Vec<ExtensionFragment> = extensions
             .iter()
             .filter(|e| e.name() != MEM_EXTENSION)
             .map(|e| ExtensionFragment::of(e.as_ref()))
             .collect();
-        Self::build(core_schema, &mem_text, &fragments)
+        Self::build(core_schema, mem.schema(), &fragments)
     }
 
     /// The declaration of `relation`, if `extension` owns it.
@@ -524,7 +511,7 @@ fn check_players(
 mod tests {
     use super::*;
     use crate::MemGecko;
-    use gecko_extension_api::{AttrDecl, AttrValueType, HostImportDef, RoleDecl, before};
+    use gecko_extension_api::{AttrDecl, AttrValueType, HostImportDef, RoleDecl};
 
     const CORE: &str = include_str!("../../../gecko-engine/schema/core_schema.tql");
 
@@ -573,7 +560,6 @@ mod tests {
         ExtensionFragment {
             name,
             schema,
-            migrations: &[],
             decls,
         }
     }
@@ -642,14 +628,9 @@ mod tests {
             ),
         ];
         for (text, mode, label) in rows {
-            let migration = [before("probe/modify", "", text)];
+            let with_probe = with_extra(PROBE_SCHEMA, Some(text));
             let fragment = if text.contains("probe-link") {
-                ExtensionFragment {
-                    name: "probe-ext",
-                    schema: PROBE_SCHEMA,
-                    migrations: &migration,
-                    decls: &decls,
-                }
+                frag("probe-ext", &with_probe, &decls)
             } else {
                 frag("probe-ext", text, &[])
             };
@@ -671,25 +652,14 @@ mod tests {
     #[test]
     fn accepts_an_extension_that_modifies_only_its_own_types() {
         let decls = [decl("probe-link")];
-        let migrations = [
-            before(
-                "probe/undefine",
-                "",
-                "undefine owns probe-note from probe-link;",
+        let schema = with_extra(
+            &with_extra(
+                PROBE_SCHEMA,
+                Some("undefine owns probe-note from probe-link;"),
             ),
-            before(
-                "probe/redefine",
-                "",
-                "redefine relation probe-link @abstract;",
-            ),
-        ];
-        let fragment = ExtensionFragment {
-            name: "probe-ext",
-            schema: PROBE_SCHEMA,
-            migrations: &migrations,
-            decls: &decls,
-        };
-        build(&[fragment]).expect("builds");
+            Some("redefine relation probe-link @abstract;"),
+        );
+        build(&[frag("probe-ext", &schema, &decls)]).expect("builds");
     }
 
     #[test]
@@ -930,7 +900,7 @@ mod tests {
         assert_alias_unsupported(&err, "probe-ext");
 
         let plain = format!("{PROBE_SCHEMA}  entity foo;\n");
-        let err = build_with_migration(
+        let err = build_with_extra(
             "probe-ext",
             &plain,
             Some("define belief alias b2; b2 sub foo;"),
@@ -980,9 +950,9 @@ mod tests {
         // A rename of the declarer's own relation, which its declaration names by label.
         let err = build_x_and_y("redefine\n  x-link label y-link;\n", "").unwrap_err();
         assert_rename_unsupported(&err, "x-ext");
-        // A rename carried by a migration.
+        // A rename carried by a later statement.
         let probe = [decl("probe-link")];
-        let err = build_with_migration(
+        let err = build_with_extra(
             "probe-ext",
             PROBE_SCHEMA,
             Some("redefine concept label thing-x;"),
@@ -1033,7 +1003,7 @@ mod tests {
     #[test]
     fn refuses_a_subtype_relation() {
         let decls = [decl("my-edge")];
-        for (schema, migration) in [
+        for (schema, later) in [
             (
                 "define relation my-edge sub supersession, relates claim, relates subject;",
                 None,
@@ -1059,10 +1029,10 @@ mod tests {
                 None,
             ),
         ] {
-            let err = build_with_migration("probe-ext", schema, migration, &decls).unwrap_err();
+            let err = build_with_extra("probe-ext", schema, later, &decls).unwrap_err();
             assert!(
                 matches!(err, RegistryError::SubtypedRelation { .. }),
-                "{schema} / {migration:?}: {err:?}"
+                "{schema} / {later:?}: {err:?}"
             );
         }
     }
@@ -1071,7 +1041,7 @@ mod tests {
     fn refuses_a_relates_as_role() {
         let decls = [decl("my-edge")];
         let base = "define relation my-edge, relates claim, relates subject;";
-        for (schema, migration) in [
+        for (schema, later) in [
             (
                 "define relation my-edge, relates claim, relates subject as superseded;",
                 None,
@@ -1089,30 +1059,30 @@ mod tests {
                 None,
             ),
         ] {
-            let err = build_with_migration("probe-ext", schema, migration, &decls).unwrap_err();
+            let err = build_with_extra("probe-ext", schema, later, &decls).unwrap_err();
             assert!(
                 matches!(err, RegistryError::RoleAlias { .. }),
-                "{schema} / {migration:?}: {err:?}"
+                "{schema} / {later:?}: {err:?}"
             );
         }
     }
 
-    fn build_with_migration(
+    /// `schema` followed by the statement `extra`, each closed with its own `;` so neither
+    /// runs into the other.
+    fn with_extra(schema: &str, extra: Option<&str>) -> String {
+        match extra {
+            Some(extra) => format!("{schema}\n;\n{extra}\n;\n"),
+            None => schema.to_string(),
+        }
+    }
+
+    fn build_with_extra(
         name: &str,
         schema: &str,
-        migration: Option<&'static str>,
+        extra: Option<&'static str>,
         decls: &[BeliefEdgeDecl],
     ) -> Result<BeliefEdgeRegistry, RegistryError> {
-        let migrations: Vec<SchemaMigration> = migration
-            .into_iter()
-            .map(|tql| before("probe/m", "never", tql))
-            .collect();
-        build(&[ExtensionFragment {
-            name,
-            schema,
-            migrations: &migrations,
-            decls,
-        }])
+        build(&[frag(name, &with_extra(schema, extra), decls)])
     }
 
     #[test]
@@ -1151,7 +1121,7 @@ mod tests {
 
     #[test]
     fn refuses_memory_item_players() {
-        for (extra, migration) in [
+        for (extra, later) in [
             ("  entity sighting sub execution-episode;\n", None),
             (
                 "  entity sighting;\n  sighting sub execution-episode;\n",
@@ -1180,15 +1150,14 @@ mod tests {
                 "sighting",
             ] {
                 let decls = [decl_with_player("probe-link", player)];
-                let err =
-                    build_with_migration("probe-ext", &schema, migration, &decls).unwrap_err();
+                let err = build_with_extra("probe-ext", &schema, later, &decls).unwrap_err();
                 assert!(
                     matches!(err, RegistryError::MemoryItemPlayer { .. }),
-                    "{extra} / {migration:?} / {player}: {err:?}"
+                    "{extra} / {later:?} / {player}: {err:?}"
                 );
             }
             let decls = [decl_with_player("probe-link", "concept")];
-            build_with_migration("probe-ext", &schema, migration, &decls)
+            build_with_extra("probe-ext", &schema, later, &decls)
                 .expect("concept is not a memory item");
         }
 
@@ -1253,7 +1222,7 @@ mod tests {
     fn refuses_an_extension_that_reparents_a_core_or_mem_type() {
         let foo = [decl_with_player("probe-link", "foo")];
         let concept = [decl("probe-link")];
-        for (extra, migration, decls, label) in [
+        for (extra, later, decls, label) in [
             ("  entity foo;\n  belief sub foo;\n", None, &foo, "belief"),
             (
                 "  entity foo;\n  concept sub foo;\n",
@@ -1275,7 +1244,7 @@ mod tests {
             ),
         ] {
             let schema = format!("{PROBE_SCHEMA}{extra}");
-            let err = build_with_migration("probe-ext", &schema, migration, decls).unwrap_err();
+            let err = build_with_extra("probe-ext", &schema, later, decls).unwrap_err();
             match &err {
                 RegistryError::ReparentedType {
                     extension,
@@ -1284,7 +1253,7 @@ mod tests {
                     assert_eq!(extension, "probe-ext");
                     assert_eq!(got, label);
                 }
-                other => panic!("{extra} / {migration:?}: {other:?}"),
+                other => panic!("{extra} / {later:?}: {other:?}"),
             }
             assert!(err.to_string().contains(label), "{err}");
         }
@@ -1325,24 +1294,6 @@ mod tests {
         )
         .unwrap_err();
         assert_alias_unsupported(&err, "x-ext");
-    }
-
-    #[test]
-    fn migration_text_counts_as_the_extensions_fragment() {
-        let migrations = [before(
-            "probe/add-link",
-            "never",
-            "define relation late-link, relates claim, relates subject;",
-        )];
-        let decls = [decl("late-link")];
-        let fragment = ExtensionFragment {
-            name: "probe-ext",
-            schema: "define attribute probe-note, value string;",
-            migrations: &migrations,
-            decls: &decls,
-        };
-        let reg = build(&[fragment]).expect("builds");
-        assert_eq!(reg.owner("late-link"), Some("probe-ext"));
     }
 
     struct ProbeExt;

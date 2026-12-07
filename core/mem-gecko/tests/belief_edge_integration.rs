@@ -385,7 +385,6 @@ fn registry(schema: &'static str, decls: &'static [BeliefEdgeDecl]) -> BeliefEdg
         &[ExtensionFragment {
             name: "probe-ext",
             schema,
-            migrations: &[],
             decls,
         }],
     )
