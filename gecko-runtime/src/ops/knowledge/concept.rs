@@ -3,6 +3,7 @@
 //! transaction.
 
 use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::db::TransactionReader;
@@ -257,9 +258,10 @@ pub struct ConceptDoc {
 /// The `fetch` stage of the detail read over `$c`. A citation target's concept id is a
 /// sub-query of its own: the target may be an external resource, which owns no
 /// `concept-id`.
-fn detail_fetch() -> String {
-    format!(
-        r#"fetch {{
+fn detail_fetch() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"fetch {{
 {row},
   "body": $c.body,
   "code": [ $c.code-block ],
@@ -305,8 +307,10 @@ fn detail_fetch() -> String {
   "children": [ match $hc isa hierarchy, links (parent: $c, child: $hcc);
                 $hcc has concept-id $hcid; fetch {{ "id": $hcid }}; ]
 }};"#,
-        row = row_fields()
-    )
+            row = row_fields()
+        )
+    });
+    &TEXT
 }
 
 /// The list `field` of the `noun` document `doc`: absent or null is empty; anything

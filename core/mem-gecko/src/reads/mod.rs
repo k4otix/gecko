@@ -155,6 +155,20 @@ pub(super) fn need_dt(d: &Value, k: &str, what: &str) -> Result<DateTime> {
     dt_field(d, k).ok_or_else(|| EpistemicError::Storage(format!("{what} lacks `{k}`: {d}")))
 }
 
+/// The earliest contradiction `created-at` (`at`) among the `claims` entries of the
+/// anomaly document `d`; a storage error when an entry has none or there are none.
+pub(super) fn earliest_claim_at(d: &Value) -> Result<DateTime> {
+    d.get("claims")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .try_fold(None, |earliest: Option<DateTime>, c| {
+            let at = need_dt(c, "at", "a contradiction")?;
+            Ok(Some(earliest.map_or(at, |e| e.min(at))))
+        })?
+        .ok_or_else(|| EpistemicError::Storage(format!("anomaly lists no claim: {d}")))
+}
+
 /// The required field `k` of `d` parsed as a belief state.
 fn state_of(d: &Value, k: &str) -> Result<BeliefState> {
     let s = required_str(d, k)?;

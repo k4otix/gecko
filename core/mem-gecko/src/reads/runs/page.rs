@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::super::edges::domain_edges_many;
 use super::super::list::{Contested, rows};
 use super::super::provenance::SurfacedView;
-use super::super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
+use super::super::{IdParams, ReadScope, Result, earliest_claim_at, need_dt, per_id, sub_strings};
 use super::sections::{Kind, keys};
 use super::{
     ConceptStatus, RUN_SECTION_CAP, RunBelief, RunConcept, RunContradiction, RunEpisode, RunFacts,
@@ -207,20 +207,8 @@ async fn contradictions(scope: &ReadScope<'_>, ids: &[String]) -> Result<Vec<Run
     ids.iter()
         .filter_map(|id| docs.get(id).and_then(|d| d.first()))
         .map(|d| {
-            let listed = d.get("claims").and_then(Value::as_array);
             // An anomaly hubs one contradiction; were there more, the earliest time.
-            let created_at = listed
-                .into_iter()
-                .flatten()
-                .map(|c| need_dt(c, "at", "a contradiction"))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .min()
-                .ok_or_else(|| {
-                    gecko_extension_api::EpistemicError::Storage(format!(
-                        "anomaly lists no claim: {d}"
-                    ))
-                })?;
+            let created_at = earliest_claim_at(d)?;
             let mut claims = sub_strings(d, "claims", "id");
             claims.sort();
             claims.dedup();

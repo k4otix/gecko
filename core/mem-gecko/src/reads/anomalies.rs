@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::list::{BeliefRow, Contested, rows};
-use super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
+use super::{IdParams, ReadScope, Result, earliest_claim_at, per_id, sub_strings};
 use crate::tql::visible_to_actor;
 use crate::writer::required_str;
 
@@ -92,16 +92,7 @@ pub async fn anomaly_list(scope: &ReadScope<'_>, q: &AnomalyQuery) -> Result<Ano
             .get(id)
             .and_then(|d| d.first())
             .ok_or_else(|| EpistemicError::Storage(format!("anomaly `{id}` has no row")))?;
-        let created_at = d
-            .get("claims")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|c| need_dt(c, "at", "a contradiction"))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .min()
-            .ok_or_else(|| EpistemicError::Storage(format!("anomaly `{id}` has no claim")))?;
+        let created_at = earliest_claim_at(d)?;
         let mut claim_ids = sub_strings(d, "claims", "id");
         claim_ids.sort();
         claim_ids.dedup();

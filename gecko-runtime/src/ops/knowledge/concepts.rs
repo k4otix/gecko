@@ -2,6 +2,7 @@
 //! row without its body or code.
 
 use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::db::router::TypeDbRouter;
@@ -190,16 +191,18 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
 }
 
 /// The `fetch` stage of the concept list: the [`row_fields`].
-fn row_fetch() -> String {
-    format!("fetch {{\n{}\n}};", row_fields())
+fn row_fetch() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| format!("fetch {{\n{}\n}};", row_fields()));
+    &TEXT
 }
 
 /// The `fetch` entries of a [`ConceptRow`] over `$c`, `$cid` and the exact type label
 /// `$et`, with the count of runnable programs rather than their text. [`concept_row`]
 /// reads them.
-pub(super) fn row_fields() -> String {
-    format!(
-        r#"  "id": $cid,
+pub(super) fn row_fields() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"  "id": $cid,
   "entity_type": $et,
   "concept_type": $c.concept-type,
   "title": $c.title,
@@ -212,7 +215,9 @@ pub(super) fn row_fields() -> String {
   "okf_status": $c.okf-status,
   "stale_after": $c.stale-after,
   "retired_at": $c.retired-at"#
-    )
+        )
+    });
+    &TEXT
 }
 
 /// A document of [`row_fetch`] as a [`ConceptRow`], `is_stale` judged against `now`.
