@@ -2903,6 +2903,42 @@
         ],
         "type": "object"
       },
+      "EdgeClaim": {
+        "description": "The strongest holding claim behind a detection edge.",
+        "properties": {
+          "belief_id": {
+            "type": "string"
+          },
+          "confidence": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "entrenchment": {
+            "default": null,
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief_id",
+          "entrenchment",
+          "confidence"
+        ],
+        "type": "object"
+      },
       "EndReason": {
         "description": "Why a claim that existed at the point no longer holds there.",
         "oneOf": [
@@ -3171,6 +3207,227 @@
             "type": "string"
           }
         ]
+      },
+      "GraphEdge": {
+        "description": "One edge of a neighborhood, in its canonical direction.",
+        "oneOf": [
+          {
+            "description": "A rule's holding, visible claims on a technique, one edge per pair.",
+            "properties": {
+              "claim_count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "human_verified": {
+                "description": "Any of the claims is `user-stated` or `axiom`.",
+                "type": "boolean"
+              },
+              "kind": {
+                "const": "technique-detection",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "strongest": {
+                "$ref": "#/components/schemas/EdgeClaim"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target",
+              "claim_count",
+              "human_verified",
+              "strongest"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "subtechnique-of",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "revoked-by",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "attributed-to",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "uses",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "mitigates",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "indicates",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "technique-tactic",
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "source",
+              "target"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "GraphNode": {
+        "description": "One node of a neighborhood.",
+        "properties": {
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "entity_type": {
+            "description": "The exact schema type, e.g. `intrusion-set` or `concept`.",
+            "type": "string"
+          },
+          "hop": {
+            "description": "Its distance from the seed: 0, 1 or 2.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live": {
+            "description": "Not revoked, not deprecated and not retired.",
+            "type": "boolean"
+          },
+          "retired_attack_id": {
+            "description": "A dead object's ATT&CK id.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "entity_type",
+          "live",
+          "hop"
+        ],
+        "type": "object"
       },
       "Health": {
         "description": "What the server is and how it is configured, read without reaching TypeDB.",
@@ -4344,6 +4601,100 @@
         "required": [
           "navigator",
           "layer"
+        ],
+        "type": "object"
+      },
+      "NeighborhoodBasis": {
+        "description": "What each part of a neighborhood was read at: the claims move in time, while\nATT&CK and the rule documents are always as currently synced.",
+        "properties": {
+          "attack": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          },
+          "claims": {
+            "$ref": "#/components/schemas/ClaimsBasis"
+          },
+          "documents": {
+            "$ref": "#/components/schemas/ReferenceBasis"
+          }
+        },
+        "required": [
+          "claims",
+          "attack",
+          "documents"
+        ],
+        "type": "object"
+      },
+      "NeighborhoodOutcome": {
+        "description": "The typed ego-graph around one concept at the requested point.",
+        "properties": {
+          "actor": {
+            "description": "The actor the read ran as.",
+            "type": "string"
+          },
+          "as_of": {
+            "description": "The world time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "basis": {
+            "$ref": "#/components/schemas/NeighborhoodBasis",
+            "description": "What each part of the graph was read at."
+          },
+          "database": {
+            "description": "The database the read ran against.",
+            "type": "string"
+          },
+          "edges": {
+            "description": "By kind priority, then source, then target.",
+            "items": {
+              "$ref": "#/components/schemas/GraphEdge"
+            },
+            "type": "array"
+          },
+          "hops": {
+            "description": "The hops requested.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "known_at": {
+            "description": "The recorded time asked for, if any.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nodes": {
+            "description": "By hop, then concept id; the seed first.",
+            "items": {
+              "$ref": "#/components/schemas/GraphNode"
+            },
+            "type": "array"
+          },
+          "seed": {
+            "description": "The seed's concept id.",
+            "type": "string"
+          },
+          "truncated": {
+            "$ref": "#/components/schemas/Truncation"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "as_of",
+          "known_at",
+          "basis",
+          "seed",
+          "hops",
+          "nodes",
+          "edges",
+          "truncated"
         ],
         "type": "object"
       },
@@ -7245,6 +7596,133 @@
         ],
         "type": "object"
       },
+      "StixCatalogOutcome": {
+        "description": "One page of the STIX catalog of one database.",
+        "properties": {
+          "database": {
+            "description": "The database the read ran against.",
+            "type": "string"
+          },
+          "has_more": {
+            "description": "True exactly when `next_cursor` is set.",
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "The cursor of the next page, set exactly when more rows follow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "description": "This page's objects, in catalog order.",
+            "items": {
+              "$ref": "#/components/schemas/StixRow"
+            },
+            "type": "array"
+          },
+          "total": {
+            "description": "Every match, not only this page.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "database",
+          "total",
+          "has_more",
+          "next_cursor",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "StixKind": {
+        "description": "A kind of STIX object the catalog lists, declared in display order.",
+        "enum": [
+          "intrusion-set",
+          "threat-actor",
+          "campaign",
+          "malware",
+          "tool",
+          "attack-pattern",
+          "course-of-action",
+          "tactic"
+        ],
+        "type": "string"
+      },
+      "StixRow": {
+        "description": "One STIX object of the catalog.",
+        "properties": {
+          "attack_id": {
+            "type": "string"
+          },
+          "concept_id": {
+            "type": "string"
+          },
+          "deprecated": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/StixKind"
+          },
+          "live": {
+            "description": "Not revoked, not deprecated and not retired.",
+            "type": "boolean"
+          },
+          "parent": {
+            "description": "A sub-technique's parent technique, by concept id.",
+            "type": "string"
+          },
+          "platforms": {
+            "description": "Its platforms, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replaced_by": {
+            "description": "The object that replaced a revoked one, by concept id.",
+            "type": "string"
+          },
+          "retired_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "retired_attack_id": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "stix_id": {
+            "type": "string"
+          },
+          "tactics": {
+            "description": "The ATT&CK ids of a technique's tactics, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "concept_id",
+          "kind",
+          "live",
+          "revoked",
+          "deprecated",
+          "platforms",
+          "tactics"
+        ],
+        "type": "object"
+      },
       "StixSyncBody": {
         "additionalProperties": false,
         "description": "A request to sync the STIX 2.1 bundle file at `path`.",
@@ -7921,6 +8399,38 @@
           "events",
           "has_more",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "Truncation": {
+        "description": "What the caps left out: candidates found but not returned, a lower bound on what\nexists. Edges to nodes cut by `max_nodes` are not counted.",
+        "properties": {
+          "edges": {
+            "description": "Whether any edge among the returned nodes was cut by `max_edges`.",
+            "type": "boolean"
+          },
+          "nodes": {
+            "description": "Whether any node was cut by `max_nodes`, or a requested hop was skipped because\nthe cap was already full.",
+            "type": "boolean"
+          },
+          "omitted_edges": {
+            "description": "Edges among the returned nodes cut by `max_edges`; edges to nodes cut by\n`max_nodes` are not counted.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_nodes": {
+            "description": "Neighbors found and cut by `max_nodes`, a lower bound; 0 with `nodes: true` means\na hop was skipped because the cap was full.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "nodes",
+          "edges",
+          "omitted_nodes",
+          "omitted_edges"
         ],
         "type": "object"
       },
@@ -10384,6 +10894,383 @@
           }
         },
         "summary": "The declared platforms, the live sensors and their fallback components that match no data component",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/stix": {
+      "get": {
+        "operationId": "cyberStix",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The previous page's `next_cursor`.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Includes revoked, deprecated and retired objects; `false` when absent.",
+            "in": "query",
+            "name": "include_retired",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The page size, `1..=200`; 50 when absent.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A stored platform value, compared case-insensitively.",
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A tactic's ATT&CK id: lists the techniques linked to it.",
+            "in": "query",
+            "name": "tactic",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated STIX kinds to list: intrusion-set, threat-actor, campaign, malware, tool, attack-pattern, course-of-action, tactic; all when absent.",
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StixCatalogOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "A page of the synced STIX objects, filtered by kind, text, platform and tactic",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/stix/neighborhood": {
+      "get": {
+        "operationId": "cyberStixNeighborhood",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read as this actor instead of the configured one.",
+            "in": "query",
+            "name": "view_as",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Reads the claims holding at this world time.",
+            "in": "query",
+            "name": "as_of",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated edge kinds to walk: technique-detection, subtechnique-of, revoked-by, attributed-to, uses, mitigates, indicates, technique-tactic; all but technique-tactic when absent.",
+            "in": "query",
+            "name": "edges",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The hops to walk, `1` or `2`; `1` when absent.",
+            "in": "query",
+            "name": "hops",
+            "required": false,
+            "schema": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The seed's concept id.",
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Admits revoked, deprecated and retired neighbors over any edge.",
+            "in": "query",
+            "name": "include_retired",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Reads them as recorded at this time; alone, also the world time.",
+            "in": "query",
+            "name": "known_at",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The edge cap, `1..=2000`; 600 when absent.",
+            "in": "query",
+            "name": "max_edges",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The node cap, the seed included, `2..=500`; 150 when absent.",
+            "in": "query",
+            "name": "max_nodes",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NeighborhoodOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "The typed ego-graph around one concept, with detection edges from the claims visible to the reader at a point",
         "tags": [
           "cyber"
         ]

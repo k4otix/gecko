@@ -4,10 +4,11 @@
 
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
-    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionBasis,
-    DetectionDetail, DetectionVerdict, DispositionReply, DispositionRequest, Matrix, MatrixRequest,
-    NavigatorLayer, Precision, PrecisionRequest, PrecisionWindow, RuleSummary, Sensors,
-    SourceRecommendation,
+    self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
+    CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
+    DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
+    NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
+    RuleSummary, Sensors, SourceRecommendation, StixRow, Truncation,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
@@ -15,6 +16,7 @@ use gecko_extension_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
 use crate::ops::knowledge::{ConceptAttrs, ConceptDoc, ConceptRow};
 use crate::ops::non_blank;
 use crate::ops::session::MemSession;
@@ -282,6 +284,85 @@ pub struct DetectionOutcome {
     pub detail: DetectionDetail,
 }
 
+/// The arguments of [`Database::cyber_neighborhood`].
+#[derive(Debug, Clone, Default)]
+pub struct NeighborhoodOpts {
+    /// `1` or `2`; `1` when absent.
+    pub hops: Option<u8>,
+    /// Comma-separated edge kinds; the default set when absent.
+    pub edges: Option<String>,
+    /// Admits revoked, deprecated and retired neighbors over any edge.
+    pub include_retired: Option<bool>,
+    /// The node cap, the seed included.
+    pub max_nodes: Option<usize>,
+    /// The edge cap.
+    pub max_edges: Option<usize>,
+    /// Reads the claims holding at this world time.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Reads them as recorded at this time; alone, also the world time.
+    pub known_at: Option<DateTime<Utc>>,
+}
+
+/// The typed ego-graph around one concept at the requested point.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NeighborhoodOutcome {
+    /// The database the read ran against.
+    pub database: String,
+    /// The actor the read ran as.
+    pub actor: String,
+    /// The world time asked for, if any.
+    pub as_of: Option<DateTime<Utc>>,
+    /// The recorded time asked for, if any.
+    pub known_at: Option<DateTime<Utc>>,
+    /// What each part of the graph was read at.
+    pub basis: NeighborhoodBasis,
+    /// The seed's concept id.
+    pub seed: String,
+    /// The hops requested.
+    pub hops: u8,
+    /// By hop, then concept id; the seed first.
+    pub nodes: Vec<GraphNode>,
+    /// By kind priority, then source, then target.
+    pub edges: Vec<GraphEdge>,
+    pub truncated: Truncation,
+}
+
+/// The arguments of [`Database::cyber_stix`].
+#[derive(Debug, Clone, Default)]
+pub struct StixCatalogOpts {
+    /// Comma-separated kinds; every kind when absent.
+    pub kinds: Option<String>,
+    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
+    pub q: Option<String>,
+    /// A stored platform value, compared case-insensitively.
+    pub platform: Option<String>,
+    /// A tactic's ATT&CK id: the techniques linked to it.
+    pub tactic: Option<String>,
+    /// Includes revoked, deprecated and retired objects.
+    pub include_retired: bool,
+    /// The page size; the default when absent.
+    pub limit: Option<usize>,
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
+
+/// One page of the STIX catalog of one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StixCatalogOutcome {
+    /// The database the read ran against.
+    pub database: String,
+    /// Every match, not only this page.
+    pub total: u64,
+    /// True exactly when `next_cursor` is set.
+    pub has_more: bool,
+    /// The cursor of the next page, set exactly when more rows follow.
+    pub next_cursor: Option<String>,
+    /// This page's objects, in catalog order.
+    pub rows: Vec<StixRow>,
+}
+
 /// The arguments of [`Database::precision`].
 #[derive(Debug, Clone)]
 pub struct PrecisionOpts {
@@ -292,6 +373,59 @@ pub struct PrecisionOpts {
 }
 
 impl Database {
+    /// A page of the synced STIX objects that match `opts`, in catalog order. A
+    /// database with no STIX synced has no rows.
+    pub async fn cyber_stix(
+        &self,
+        opts: StixCatalogOpts,
+    ) -> Result<StixCatalogOutcome, RuntimeError> {
+        let doing = "reading the STIX catalog";
+        require_cyber(&self.inner.extensions()?)?;
+        let filter = CatalogFilter::new(
+            opts.kinds.as_deref(),
+            opts.q.as_deref(),
+            opts.platform.as_deref(),
+            opts.tactic.as_deref(),
+            opts.include_retired,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let owned = filter.cursor_filters();
+        let filters: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+        let scope = CursorScope {
+            domain: CursorDomain::Stix,
+            database: &self.name,
+            reader: "",
+            filters: &filters,
+        };
+        let seal = self.inner.cursor_seal()?;
+        let after = opts
+            .cursor
+            .as_deref()
+            .map(|c| {
+                let bytes = seal.open(&scope, c)?;
+                CatalogKey::from_bytes(&bytes).ok_or_else(invalid_cursor)
+            })
+            .transpose()?;
+        let req = CatalogRequest::new(filter, opts.limit, after)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let page = detect::stix_catalog(&reader, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let next_cursor = page
+            .last
+            .as_ref()
+            .map(|key| seal.seal(&scope, &key.to_bytes()))
+            .transpose()?;
+        Ok(StixCatalogOutcome {
+            database: self.name.clone(),
+            total: page.total,
+            has_more: next_cursor.is_some(),
+            next_cursor,
+            rows: page.rows,
+        })
+    }
+
     /// The live techniques no claim holding now detects, and coverage by tactic.
     pub async fn coverage_gaps(&self) -> Result<CoverageGapsOutcome, RuntimeError> {
         let doing = "reading coverage gaps";
@@ -501,6 +635,44 @@ impl Database {
         })
     }
 
+    /// The typed ego-graph around the concept `id` at the requested point. Any
+    /// concept answers as a seed, retired or not; anything else is not found.
+    pub async fn cyber_neighborhood(
+        &self,
+        id: &str,
+        opts: NeighborhoodOpts,
+    ) -> Result<NeighborhoodOutcome, RuntimeError> {
+        let doing = "reading a STIX neighborhood";
+        require_cyber(&self.inner.extensions()?)?;
+        let req = NeighborhoodRequest::new(
+            id,
+            opts.hops,
+            opts.edges.as_deref(),
+            opts.include_retired,
+            opts.max_nodes,
+            opts.max_edges,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let now = Utc::now();
+        let point = BitemporalPoint::resolve(opts.as_of, opts.known_at, now);
+        let reader = self.snapshot(doing).await?;
+        let found = detect::neighborhood(&reader, &ActorId::new(self.actor.as_str()), &point, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        Ok(NeighborhoodOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            as_of: opts.as_of,
+            known_at: opts.known_at,
+            basis: found.basis,
+            seed: found.seed,
+            hops: found.hops,
+            nodes: found.nodes,
+            edges: found.edges,
+            truncated: found.truncated,
+        })
+    }
+
     /// The runtime error for a detect failure while `doing`.
     pub(crate) fn detect_error(&self, err: DetectError, doing: &str) -> RuntimeError {
         detect_error(&self.inner, &self.name, err, doing)
@@ -603,6 +775,62 @@ mod tests {
             .await
             .expect_err("a rule");
         assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_stix_read_input_is_refused_before_connecting() {
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let exts: crate::Extensions = vec![mem_gecko::extension(), cyber_gecko::extension()].into();
+        assert!(rt.inner.extensions.set(exts).is_ok());
+        let db = rt.database("d");
+        for opts in [
+            StixCatalogOpts {
+                limit: Some(0),
+                ..Default::default()
+            },
+            StixCatalogOpts {
+                kinds: Some("no-such-kind".into()),
+                ..Default::default()
+            },
+            StixCatalogOpts {
+                cursor: Some("not-a-cursor".into()),
+                ..Default::default()
+            },
+        ] {
+            let err = db.cyber_stix(opts.clone()).await.expect_err("a catalog");
+            assert_eq!(
+                err.to_envelope().code,
+                ErrorCode::InvalidInput,
+                "{opts:?}: {err:?}"
+            );
+        }
+        for (id, opts) in [
+            ("", NeighborhoodOpts::default()),
+            (
+                "stix/attack-pattern/t1",
+                NeighborhoodOpts {
+                    hops: Some(3),
+                    ..Default::default()
+                },
+            ),
+            (
+                "stix/attack-pattern/t1",
+                NeighborhoodOpts {
+                    edges: Some("uses,no-such-edge".into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = db
+                .cyber_neighborhood(id, opts.clone())
+                .await
+                .expect_err("a neighborhood");
+            assert_eq!(
+                err.to_envelope().code,
+                ErrorCode::InvalidInput,
+                "{id:?} {opts:?}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cyber_gecko::stix::{UsesResync, cyber_post_sync, to_okf, typed_relation_players};
+use cyber_gecko::stix::{StixLinkResync, cyber_post_sync, to_okf, typed_relation_players};
 use futures_util::StreamExt;
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
@@ -455,7 +455,7 @@ async fn sync_stix(db: &mut TypeDbRouter, stix: &str) -> SyncResult {
         db,
         &manifest,
         &cyber_post_sync(&rels),
-        Some(&UsesResync(&rels)),
+        Some(&StixLinkResync(&rels)),
         mem_gecko::BELIEF_TIER_ROOT,
     )
     .await
@@ -2150,7 +2150,7 @@ async fn a_resync_keeps_uses_of_sources_outside_the_bundle() {
         &mut db,
         &other,
         &cyber_post_sync(&other_rels),
-        Some(&UsesResync(&other_rels)),
+        Some(&StixLinkResync(&other_rels)),
         mem_gecko::BELIEF_TIER_ROOT,
     )
     .await
@@ -2166,6 +2166,145 @@ async fn a_resync_keeps_uses_of_sources_outside_the_bundle() {
     assert_eq!(
         uses_pairs(&mut db).await,
         [link(USES_GROUP, USES_T1), link(USES_OTHER_GROUP, USES_T3)].into()
+    );
+}
+
+const LINK_GROUP: &str = "intrusion-set--00000000-0000-4000-8000-0000000000f1";
+const LINK_ACTOR_1: &str = "intrusion-set--00000000-0000-4000-8000-0000000000f2";
+const LINK_ACTOR_2: &str = "intrusion-set--00000000-0000-4000-8000-0000000000f3";
+const LINK_T1: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f4";
+const LINK_T2: &str = "attack-pattern--00000000-0000-4000-8000-0000000000f5";
+const LINK_COA: &str = "course-of-action--00000000-0000-4000-8000-0000000000f6";
+const LINK_INDICATOR: &str = "indicator--00000000-0000-4000-8000-0000000000f7";
+
+/// A relationship numbered `n` of `relationship_type`.
+fn sro(n: u32, relationship_type: &str, source: &str, target: &str) -> serde_json::Value {
+    let mut sro = uses_sro(n, source, target);
+    sro["relationship_type"] = relationship_type.into();
+    sro
+}
+
+/// A bundle holding a group with two attributions, a mitigation with two
+/// techniques and an indicator with two techniques, each with the relationships
+/// `sros` assert.
+fn link_bundle(sros: Vec<serde_json::Value>) -> String {
+    let mut indicator = stix_objects::object("indicator", LINK_INDICATOR, "Bad IP", "I0001");
+    indicator["pattern"] = "[ipv4-addr:value = '1.1.1.1']".into();
+    let mut objects = vec![
+        stix_objects::object("intrusion-set", LINK_GROUP, "Group", "G0010"),
+        stix_objects::object("intrusion-set", LINK_ACTOR_1, "Actor one", "G0011"),
+        stix_objects::object("intrusion-set", LINK_ACTOR_2, "Actor two", "G0012"),
+        stix_objects::object("attack-pattern", LINK_T1, "One", "T0010"),
+        stix_objects::object("attack-pattern", LINK_T2, "Two", "T0011"),
+        stix_objects::object("course-of-action", LINK_COA, "Mitigation", "M0010"),
+        indicator,
+    ];
+    objects.extend(sros);
+    stix_of(objects)
+}
+
+/// Every stored link of `relation` as (source, target) concept ids.
+async fn link_pairs(
+    db: &mut TypeDbRouter,
+    relation: &str,
+    source_role: &str,
+    target_role: &str,
+) -> BTreeSet<(String, String)> {
+    let tx = db.begin_read().await.expect("begin read");
+    select_rows(
+        &tx,
+        &format!(
+            "match $r isa {relation}, links ({source_role}: $u, {target_role}: $t); \
+                   $u has concept-id $ui; $t has concept-id $ti; select $ui, $ti;"
+        ),
+    )
+    .await
+    .iter()
+    .map(|row| (string_column(row, "ui"), string_column(row, "ti")))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_resync_removes_dropped_mitigates_indicates_and_attributed_to_links() {
+    let test_db = TestDb::new("gecko_test_stix_other_links_resync");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    sync_stix(
+        &mut db,
+        &link_bundle(vec![
+            sro(1, "attributed-to", LINK_GROUP, LINK_ACTOR_1),
+            sro(2, "attributed-to", LINK_GROUP, LINK_ACTOR_2),
+            sro(3, "mitigates", LINK_COA, LINK_T1),
+            sro(4, "mitigates", LINK_COA, LINK_T2),
+            sro(5, "indicates", LINK_INDICATOR, LINK_T1),
+            sro(6, "indicates", LINK_INDICATOR, LINK_T2),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        link_pairs(&mut db, "attributed-to", "attributee", "actor")
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(
+        link_pairs(&mut db, "mitigates", "mitigation", "mitigated")
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(
+        link_pairs(&mut db, "indicates", "indicator-source", "indicated")
+            .await
+            .len(),
+        2
+    );
+
+    sync_stix(
+        &mut db,
+        &link_bundle(vec![
+            sro(1, "attributed-to", LINK_GROUP, LINK_ACTOR_1),
+            sro(3, "mitigates", LINK_COA, LINK_T1),
+            sro(5, "indicates", LINK_INDICATOR, LINK_T1),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        link_pairs(&mut db, "attributed-to", "attributee", "actor").await,
+        [link(LINK_GROUP, LINK_ACTOR_1)].into()
+    );
+    assert_eq!(
+        link_pairs(&mut db, "mitigates", "mitigation", "mitigated").await,
+        [link(LINK_COA, LINK_T1)].into()
+    );
+    assert_eq!(
+        link_pairs(&mut db, "indicates", "indicator-source", "indicated").await,
+        [link(LINK_INDICATOR, LINK_T1)].into()
+    );
+}
+
+#[tokio::test]
+async fn a_resync_never_deletes_a_targets_link() {
+    let test_db = TestDb::new("gecko_test_stix_targets_kept");
+    let mut db = test_db.router();
+    apply_cyber_schema(&mut db).await;
+    let stix = link_bundle(vec![sro(1, "attributed-to", LINK_GROUP, LINK_ACTOR_1)]);
+    sync_stix(&mut db, &stix).await;
+    write_query(
+        &mut db,
+        &format!(
+            "match $g isa intrusion-set, has concept-id \"{}\"; \
+             insert $h isa host-asset, has concept-id \"targets/ha\"; \
+                    targets (threat-source: $g, target: $h);",
+            cid(LINK_GROUP)
+        ),
+    )
+    .await;
+
+    sync_stix(&mut db, &stix).await;
+    assert_eq!(
+        link_pairs(&mut db, "targets", "threat-source", "target").await,
+        [(cid(LINK_GROUP), "targets/ha".to_string())].into()
     );
 }
 

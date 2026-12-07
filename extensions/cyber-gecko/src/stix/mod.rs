@@ -128,9 +128,10 @@ pub struct StixRelations {
     /// The concept id of every attack-pattern, intrusion set, malware and tool in
     /// the bundle, sorted: the objects a `revoked-by` can retire.
     pub revocable: Vec<String>,
-    /// The concept id of every object in the bundle that may play `uses:user`,
-    /// sorted: the sources whose `uses` links a re-sync replaces.
-    pub uses_sources: Vec<String>,
+    /// For each relation in [`RESYNC_RELATIONS`], the concept id of every object in
+    /// the bundle that may play its source role, sorted: the sources whose links a
+    /// re-sync replaces. A relation with no such object has no entry.
+    pub link_sources: BTreeMap<&'static str, Vec<String>>,
 }
 
 /// The version of the STIX-to-graph mapping, folded into every concept's content
@@ -311,10 +312,11 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
     let mut strategies = Vec::new();
     let mut techniques = Vec::new();
     let mut revocable = Vec::new();
-    let mut uses_sources = Vec::new();
-    let uses_players = sro_shape("uses")
-        .expect("the cyber schema models uses")
-        .source_players;
+    let mut link_sources: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let resync_shapes: Vec<RelShape> = RESYNC_RELATIONS
+        .iter()
+        .map(|rel| sro_shape(rel).expect("the cyber schema models every re-synced relation"))
+        .collect();
     let tactics = tactic_index(objects)?;
     // Technique-to-tactic relations, resolved from kill-chain phases through
     // `tactics`; both ends are in-bundle, so they need no type resolution.
@@ -478,8 +480,13 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
         if REVOKED_BY.source_players.contains(&type_hint) {
             revocable.push(concept_id.clone());
         }
-        if uses_players.contains(&type_hint) {
-            uses_sources.push(concept_id.clone());
+        for shape in &resync_shapes {
+            if shape.source_players.contains(&type_hint) {
+                link_sources
+                    .entry(shape.relation)
+                    .or_default()
+                    .push(concept_id.clone());
+            }
         }
         id_types.insert(concept_id.clone(), type_hint);
 
@@ -634,7 +641,10 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
             strategies: sorted(strategies),
             techniques: sorted(techniques),
             revocable: sorted(revocable),
-            uses_sources: sorted(uses_sources),
+            link_sources: link_sources
+                .into_iter()
+                .map(|(rel, ids)| (rel, sorted(ids)))
+                .collect(),
         },
     ))
 }
@@ -642,12 +652,12 @@ pub fn to_okf(bundle_json: &str) -> Result<(OkfBundle, StixRelations), String> {
 /// A resolved relation shape: the TypeDB relation label, its source and target
 /// role labels, and the cyber subtypes that play each role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RelShape {
-    relation: &'static str,
-    source_role: &'static str,
-    target_role: &'static str,
-    source_players: &'static [&'static str],
-    target_players: &'static [&'static str],
+pub(crate) struct RelShape {
+    pub(crate) relation: &'static str,
+    pub(crate) source_role: &'static str,
+    pub(crate) target_role: &'static str,
+    pub(crate) source_players: &'static [&'static str],
+    pub(crate) target_players: &'static [&'static str],
 }
 
 impl RelShape {
@@ -808,6 +818,17 @@ fn typed_shapes() -> impl Iterator<Item = &'static RelShape> {
     ])
 }
 
+/// The shape of the STIX relation whose schema label is `relation`: a
+/// [`REL_SHAPES`] entry, `subtechnique-of`, `revoked-by` or `technique-tactic`.
+pub(crate) fn relation_shape(relation: &str) -> Option<RelShape> {
+    REL_SHAPES
+        .iter()
+        .map(|(_, s)| s)
+        .chain([&SUBTECHNIQUE_OF, &REVOKED_BY, &TECHNIQUE_TACTIC])
+        .find(|s| s.relation == relation)
+        .copied()
+}
+
 /// Resolves a STIX/ATT&CK relationship type to its relation shape.
 fn rel_roles(rel_type: &str) -> Option<RelShape> {
     REL_SHAPES
@@ -931,71 +952,96 @@ pub fn cyber_post_sync(rels: &StixRelations) -> Vec<GraphWrite> {
     writes
 }
 
-/// Every stored `uses` link, by its two players' concept ids. One unparameterized
-/// read: a per-source lookup by concept id costs a scan per row, which over a
-/// full ATT&CK bundle outlasts the sync's transaction.
-const STORED_USES: &str = "match $r isa uses, links (user: $u, used: $t); \
-           $u has concept-id $uid; $t has concept-id $tid; \
-     fetch { \"src\": $uid, \"tgt\": $tid };";
+/// The relations a re-sync replaces: the links a bundle asserts that a later
+/// bundle can drop. `targets` is not among them, since a STIX sync never writes it.
+pub const RESYNC_RELATIONS: [&str; 4] = ["attributed-to", "indicates", "mitigates", "uses"];
 
-/// Deletes the `uses` link between the two concepts a row names.
-const DELETE_USES: &str = "given $src: string, $tgt: string; \
+/// Every stored link of `shape`, by its two players' concept ids. One
+/// unparameterized read: a per-source lookup by concept id costs a scan per row,
+/// which over a full ATT&CK bundle outlasts the sync's transaction. The labels are
+/// fixed schema identifiers, never user data.
+fn stored_links_query(shape: &RelShape) -> String {
+    format!(
+        "match $r isa {rel}, links ({src}: $u, {tgt}: $t); \
+           $u has concept-id $uid; $t has concept-id $tid; \
+     fetch {{ \"src\": $uid, \"tgt\": $tid }};",
+        rel = shape.relation,
+        src = shape.source_role,
+        tgt = shape.target_role,
+    )
+}
+
+/// Deletes the link of `shape` between the two concepts a row names.
+fn delete_link_query(shape: &RelShape) -> String {
+    format!(
+        "given $src: string, $tgt: string; \
      match $s has concept-id $sid; $sid == $src; \
            $t has concept-id $tid; $tid == $tgt; \
-           $r isa uses, links (user: $s, used: $t); \
-     delete $r;";
+           $r isa {rel}, links ({src}: $s, {tgt}: $t); \
+     delete $r;",
+        rel = shape.relation,
+        src = shape.source_role,
+        tgt = shape.target_role,
+    )
+}
 
-/// The write deleting every stored `uses` link whose source is in the bundle but
-/// whose pair the bundle no longer asserts, or no write when there is none. The
-/// typed `uses` inserts are additive, so this is what drops a link MITRE removed,
-/// revoked or deprecated.
-pub async fn uses_removals(
+/// One write per relation in [`RESYNC_RELATIONS`] deleting every stored link whose
+/// source is in the bundle but whose pair the bundle no longer asserts; a relation
+/// with no source in the bundle, or no dropped pair, issues nothing. The typed
+/// inserts are additive, so this is what drops a link MITRE removed, revoked or
+/// deprecated.
+pub async fn link_removals(
     graph: &dyn GraphReader,
     rels: &StixRelations,
 ) -> Result<Vec<GraphWrite>, EpistemicError> {
-    if rels.uses_sources.is_empty() {
-        return Ok(Vec::new());
-    }
-    let kept: BTreeSet<(&str, &str)> = rels
-        .typed
-        .iter()
-        .filter(|r| r.rel_type == "uses")
-        .map(|r| (r.source.as_str(), r.target.as_str()))
-        .collect();
-    let sources: BTreeSet<&str> = rels.uses_sources.iter().map(String::as_str).collect();
-    let stored = graph.read(STORED_USES, &[], &[]).await?;
-    let mut dropped = BTreeSet::new();
-    for doc in &stored {
-        let (Some(src), Some(tgt)) = (get_str(doc, "src"), get_str(doc, "tgt")) else {
-            return Err(EpistemicError::Storage(format!(
-                "a stored uses pair without string src and tgt: {doc}"
-            )));
+    let mut writes = Vec::new();
+    for relation in RESYNC_RELATIONS {
+        let Some(sources) = rels.link_sources.get(relation).filter(|s| !s.is_empty()) else {
+            continue;
         };
-        if sources.contains(src) && !kept.contains(&(src, tgt)) {
-            dropped.insert((src, tgt));
+        let shape = sro_shape(relation).expect("the cyber schema models every re-synced relation");
+        let kept: BTreeSet<(&str, &str)> = rels
+            .typed
+            .iter()
+            .filter(|r| r.rel_type == relation)
+            .map(|r| (r.source.as_str(), r.target.as_str()))
+            .collect();
+        let sources: BTreeSet<&str> = sources.iter().map(String::as_str).collect();
+        let stored = graph.read(&stored_links_query(&shape), &[], &[]).await?;
+        let mut dropped = BTreeSet::new();
+        for doc in &stored {
+            let (Some(src), Some(tgt)) = (get_str(doc, "src"), get_str(doc, "tgt")) else {
+                return Err(EpistemicError::Storage(format!(
+                    "a stored {relation} pair without string src and tgt: {doc}"
+                )));
+            };
+            if sources.contains(src) && !kept.contains(&(src, tgt)) {
+                dropped.insert((src, tgt));
+            }
         }
+        if dropped.is_empty() {
+            continue;
+        }
+        writes.push(GraphWrite {
+            query: delete_link_query(&shape),
+            vars: vec!["src".to_string(), "tgt".to_string()],
+            rows: dropped
+                .into_iter()
+                .map(|(src, tgt)| vec![GraphValue::from(src), GraphValue::from(tgt)])
+                .collect(),
+            expect_rows: None,
+        });
     }
-    if dropped.is_empty() {
-        return Ok(Vec::new());
-    }
-    Ok(vec![GraphWrite {
-        query: DELETE_USES.to_string(),
-        vars: vec!["src".to_string(), "tgt".to_string()],
-        rows: dropped
-            .into_iter()
-            .map(|(src, tgt)| vec![GraphValue::from(src), GraphValue::from(tgt)])
-            .collect(),
-        expect_rows: None,
-    }])
+    Ok(writes)
 }
 
-/// The sync hook of a STIX import: [`uses_removals`] for its relations.
-pub struct UsesResync<'a>(pub &'a StixRelations);
+/// The sync hook of a STIX import: [`link_removals`] for its relations.
+pub struct StixLinkResync<'a>(pub &'a StixRelations);
 
 #[async_trait::async_trait]
-impl SyncHook for UsesResync<'_> {
+impl SyncHook for StixLinkResync<'_> {
     async fn writes(&self, graph: &dyn GraphReader) -> Result<Vec<GraphWrite>, EpistemicError> {
-        uses_removals(graph, self.0).await
+        link_removals(graph, self.0).await
     }
 }
 
@@ -1996,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_sources_lists_every_user_in_the_bundle() {
+    fn link_sources_lists_every_source_in_the_bundle() {
         let (_, rels) = to_okf(&bundle(vec![
             serde_json::json!({ "type": "intrusion-set", "id": INTRUSION_SET }),
             serde_json::json!({ "type": "tool", "id": TOOL }),
@@ -2004,9 +2050,15 @@ mod tests {
         ]))
         .expect("to_okf");
         assert_eq!(
-            rels.uses_sources,
+            rels.link_sources["uses"],
             sorted(vec![derive_id(INTRUSION_SET), derive_id(TOOL)])
         );
+        assert_eq!(
+            rels.link_sources["attributed-to"],
+            vec![derive_id(INTRUSION_SET)]
+        );
+        assert!(!rels.link_sources.contains_key("indicates"));
+        assert!(!rels.link_sources.contains_key("mitigates"));
     }
 
     fn pair(src: &str, tgt: &str) -> Value {
@@ -2017,49 +2069,116 @@ mod tests {
         vec![GraphValue::from(src), GraphValue::from(tgt)]
     }
 
-    #[tokio::test]
-    async fn uses_removals_deletes_only_dropped_pairs() {
-        let rels = StixRelations {
-            typed: vec![rel("g1", "t1", "intrusion-set", "attack-pattern", "uses")],
-            uses_sources: vec!["g1".into(), "sw".into()],
-            ..StixRelations::default()
-        };
-        // One read of every stored pair; `other` is no source of this bundle.
-        let graph = crate::detect::testing::ScriptedReader::new(vec![vec![
-            pair("g1", "t1"),
-            pair("g1", "t2"),
-            pair("sw", "t3"),
-            pair("other", "t4"),
-        ]]);
-        let writes = uses_removals(&graph, &rels).await.expect("removals");
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].vars, ["src", "tgt"]);
-        assert!(writes[0].query.contains("delete $r;"));
-        assert_eq!(writes[0].rows, [row("g1", "t2"), row("sw", "t3")]);
+    fn sources(pairs: &[(&'static str, &[&str])]) -> BTreeMap<&'static str, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(rel, ids)| (*rel, ids.iter().map(|s| s.to_string()).collect()))
+            .collect()
     }
 
     #[tokio::test]
-    async fn no_dropped_pairs_no_write() {
+    async fn link_removals_deletes_only_dropped_pairs() {
         let rels = StixRelations {
-            typed: vec![rel("g1", "t1", "intrusion-set", "attack-pattern", "uses")],
-            uses_sources: vec!["g1".into()],
+            typed: vec![
+                rel(
+                    "g1",
+                    "t1",
+                    "intrusion-set",
+                    "intrusion-set",
+                    "attributed-to",
+                ),
+                rel("i1", "t1", "indicator", "attack-pattern", "indicates"),
+                rel(
+                    "c1",
+                    "t1",
+                    "course-of-action",
+                    "attack-pattern",
+                    "mitigates",
+                ),
+                rel("g1", "t1", "intrusion-set", "attack-pattern", "uses"),
+            ],
+            link_sources: sources(&[
+                ("attributed-to", &["g1"]),
+                ("indicates", &["i1"]),
+                ("mitigates", &["c1"]),
+                ("uses", &["g1", "sw"]),
+            ]),
             ..StixRelations::default()
         };
+        // One read per relation, in RESYNC_RELATIONS order; `other` is no source of
+        // this bundle.
+        let graph = crate::detect::testing::ScriptedReader::new(vec![
+            vec![pair("g1", "t1"), pair("g1", "t2"), pair("other", "t9")],
+            vec![pair("i1", "t1"), pair("i1", "t2"), pair("other", "t9")],
+            vec![pair("c1", "t1"), pair("c1", "t2"), pair("other", "t9")],
+            vec![
+                pair("g1", "t1"),
+                pair("g1", "t2"),
+                pair("sw", "t3"),
+                pair("other", "t4"),
+            ],
+        ]);
+        let writes = link_removals(&graph, &rels).await.expect("removals");
+        assert_eq!(writes.len(), 4);
+        for (write, relation) in writes.iter().zip(RESYNC_RELATIONS) {
+            assert_eq!(write.vars, ["src", "tgt"]);
+            assert!(write.query.contains("delete $r;"));
+            assert!(
+                write.query.contains(&format!("$r isa {relation},")),
+                "{}",
+                write.query
+            );
+        }
+        assert_eq!(writes[0].rows, [row("g1", "t2")]);
+        assert_eq!(writes[1].rows, [row("i1", "t2")]);
+        assert_eq!(writes[2].rows, [row("c1", "t2")]);
+        assert_eq!(writes[3].rows, [row("g1", "t2"), row("sw", "t3")]);
+    }
+
+    #[tokio::test]
+    async fn link_removals_skips_a_relation_with_no_sources() {
+        let rels = StixRelations {
+            typed: vec![rel("g1", "t1", "intrusion-set", "attack-pattern", "uses")],
+            link_sources: sources(&[("uses", &["g1"])]),
+            ..StixRelations::default()
+        };
+        // A read for any other relation would panic as unscripted.
         let graph = crate::detect::testing::ScriptedReader::new(vec![vec![pair("g1", "t1")]]);
         assert!(
-            uses_removals(&graph, &rels)
+            link_removals(&graph, &rels)
                 .await
                 .expect("removals")
                 .is_empty()
         );
+        let calls = graph.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.contains("isa uses,"));
         let none = StixRelations::default();
         let unread = crate::detect::testing::ScriptedReader::new(vec![]);
         assert!(
-            uses_removals(&unread, &none)
+            link_removals(&unread, &none)
                 .await
                 .expect("removals")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn link_removals_never_reads_targets() {
+        let rels = StixRelations {
+            link_sources: sources(&[
+                ("attributed-to", &["g1"]),
+                ("indicates", &["i1"]),
+                ("mitigates", &["c1"]),
+                ("uses", &["g1"]),
+            ]),
+            ..StixRelations::default()
+        };
+        let graph = crate::detect::testing::ScriptedReader::new(vec![vec![]; 4]);
+        link_removals(&graph, &rels).await.expect("removals");
+        let calls = graph.calls();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|(q, _)| !q.contains("isa targets")));
     }
 
     #[test]

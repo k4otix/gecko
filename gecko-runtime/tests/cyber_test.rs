@@ -2076,7 +2076,7 @@ mod detection_reads {
     }
 
     /// Copies the sample bundle into a fresh directory.
-    fn sample_copy() -> tempfile::TempDir {
+    pub(crate) fn sample_copy() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().expect("tempdir");
         let from = repo("extensions/cyber-gecko/sample-bundle");
         for dir in ["", "detections", "playbooks"] {
@@ -2094,7 +2094,7 @@ mod detection_reads {
 
     /// `db` with the cyber schema, the walkthrough ATT&CK, the sample sensors and
     /// `bundle` synced.
-    async fn seed_with(db: &Database, bundle: &Path) -> tempfile::TempDir {
+    pub(crate) async fn seed_with(db: &Database, bundle: &Path) -> tempfile::TempDir {
         db.schema_init(None).await.expect("schema with cyber");
         let tmp = tempfile::tempdir().expect("tempdir");
         let stix = tmp.path().join("attack.json");
@@ -2264,5 +2264,506 @@ mod detection_reads {
         assert_eq!(then.detail.window_seconds, 3600);
         let now = detail(&db, POWERSHELL, DetectionOpts::default()).await;
         assert_eq!(now.detail.precision.precision, Some(0.5));
+    }
+}
+
+mod stix_reads {
+    use chrono::Utc;
+    use gecko_runtime::{StixCatalogOpts, StixCatalogOutcome, StixKind, StixRow};
+    use serde_json::{Value, json};
+
+    use super::matrix_reads::seed_extras;
+    use super::*;
+
+    fn kind_of(row: &StixRow) -> String {
+        json!(row.kind).as_str().expect("a kind name").to_string()
+    }
+
+    async fn page(db: &Database, opts: StixCatalogOpts) -> StixCatalogOutcome {
+        db.cyber_stix(opts).await.expect("catalog page")
+    }
+
+    fn type_only(kinds: &str, limit: usize, cursor: Option<String>) -> StixCatalogOpts {
+        StixCatalogOpts {
+            kinds: Some(kinds.to_string()),
+            limit: Some(limit),
+            cursor,
+            ..StixCatalogOpts::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_lists_only_catalog_kinds() {
+        let name = unique("gecko_cyber_stix_kinds");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+
+        let all = page(
+            &db,
+            StixCatalogOpts {
+                include_retired: true,
+                limit: Some(200),
+                ..StixCatalogOpts::default()
+            },
+        )
+        .await;
+        assert!(!all.rows.is_empty() && !all.has_more, "{all:?}");
+        assert_eq!(all.total as usize, all.rows.len());
+        let allowed: Vec<String> = StixKind::ALL
+            .iter()
+            .map(|k| json!(k).as_str().unwrap().to_string())
+            .collect();
+        for row in &all.rows {
+            assert!(allowed.contains(&kind_of(row)), "{row:?}");
+            for banned in ["sensor", "monitored-environment", "x-mitre-matrix"] {
+                assert!(!row.concept_id.contains(banned), "{row:?}");
+            }
+        }
+        assert!(all.rows.iter().any(|r| r.kind == StixKind::Tactic));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_pages_with_a_sealed_cursor() {
+        let name = unique("gecko_cyber_stix_pages");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+
+        let everything = page(&db, StixCatalogOpts::default()).await;
+        assert!(!everything.has_more);
+        let expected: Vec<String> = everything
+            .rows
+            .iter()
+            .map(|r| r.concept_id.clone())
+            .collect();
+        assert!(expected.len() > 3, "{expected:?}");
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = page(
+                &db,
+                StixCatalogOpts {
+                    limit: Some(1),
+                    cursor: cursor.clone(),
+                    ..StixCatalogOpts::default()
+                },
+            )
+            .await;
+            assert_eq!(p.total as usize, expected.len());
+            assert_eq!(p.rows.len(), 1);
+            assert_eq!(p.has_more, p.next_cursor.is_some());
+            seen.push(p.rows[0].concept_id.clone());
+            match p.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected, "paging reproduces the unpaged order");
+
+        // The page enrichment against live data: a technique's tactics and a
+        // sub-technique's parent.
+        let techniques = page(&db, type_only("attack-pattern", 200, None)).await;
+        let row = |attack: &str| {
+            techniques
+                .rows
+                .iter()
+                .find(|r| r.attack_id.as_deref() == Some(attack))
+                .unwrap_or_else(|| panic!("no row {attack}"))
+        };
+        assert_eq!(row("T1059").tactics, ["TA0002"]);
+        assert_eq!(row("T1053").tactics, ["TA0002", "TA0003"]);
+        assert!(row("T1059").parent.is_none());
+        assert_eq!(
+            row("T1059.001").parent.as_deref(),
+            Some(row("T1059").concept_id.as_str())
+        );
+        assert_eq!(
+            row("T1053.005").parent.as_deref(),
+            Some(row("T1053").concept_id.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_cursor_survives_a_removed_row() {
+        let name = unique("gecko_cyber_stix_removed");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let tmp = seed(&db, false).await;
+
+        let first = page(&db, type_only("attack-pattern", 1, None)).await;
+        assert_eq!(first.rows[0].attack_id.as_deref(), Some("T1053"));
+        let cursor = first.next_cursor.clone().expect("a second page");
+
+        let mut bundle: Value = serde_json::from_str(&walkthrough::bundle()).unwrap();
+        let removed = first.rows[0].stix_id.clone().expect("a stix id");
+        bundle["objects"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["id"] != removed.as_str() && o["source_ref"] != removed.as_str());
+        let path = tmp.path().join("without.json");
+        std::fs::write(&path, bundle.to_string()).expect("write");
+        db.sync_stix(&path, None).await.expect("re-sync");
+
+        let fresh = page(&db, type_only("attack-pattern", 200, None)).await;
+        assert_eq!(fresh.total, first.total - 1);
+        assert!(
+            fresh
+                .rows
+                .iter()
+                .all(|r| r.attack_id.as_deref() != Some("T1053")),
+            "T1053 survived the re-sync"
+        );
+
+        let second = page(&db, type_only("attack-pattern", 1, Some(cursor))).await;
+        assert_eq!(second.rows.len(), 1);
+        assert_ne!(second.rows[0].concept_id, first.rows[0].concept_id);
+        assert!(
+            second.rows[0].attack_id.as_deref() > Some("T1053"),
+            "{:?}",
+            second.rows[0]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_refuses_a_cursor_for_other_filters() {
+        let name = unique("gecko_cyber_stix_scope");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+
+        let first = page(&db, type_only("attack-pattern", 1, None)).await;
+        let cursor = first.next_cursor.expect("a second page");
+        let err = db
+            .cyber_stix(type_only("tactic", 1, Some(cursor)))
+            .await
+            .expect_err("a cursor for other filters");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "cursor"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_is_empty_without_stix() {
+        let name = unique("gecko_cyber_stix_empty");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+
+        let out = page(&db, StixCatalogOpts::default()).await;
+        assert_eq!(out.total, 0);
+        assert!(out.rows.is_empty() && !out.has_more && out.next_cursor.is_none());
+    }
+
+    // The neighborhood op.
+
+    use gecko_runtime::{
+        ClaimOpts, DerivationMethod, NeighborhoodOpts, NeighborhoodOutcome, ProvenanceSource,
+        Visibility,
+    };
+
+    use super::detection_reads::{sample_copy, seed_with};
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+
+    async fn concept_of(db: &Database, attack_id: &str) -> String {
+        let out = page(
+            db,
+            StixCatalogOpts {
+                q: Some(attack_id.to_string()),
+                include_retired: true,
+                ..StixCatalogOpts::default()
+            },
+        )
+        .await;
+        out.rows
+            .iter()
+            .find(|r| r.attack_id.as_deref() == Some(attack_id))
+            .unwrap_or_else(|| panic!("no row {attack_id}"))
+            .concept_id
+            .clone()
+    }
+
+    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Visibility) -> String {
+        db.mem_session()
+            .claim(ClaimOpts {
+                logic_id: logic.into(),
+                technique_id: technique.into(),
+                method: DerivationMethod::LlmSynthesis,
+                confidence: 0.8,
+                evidence: vec![],
+                visibility,
+                source: ProvenanceSource::Tool {
+                    name: "neighborhood_test".into(),
+                },
+            })
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    async fn around(db: &Database, id: &str, hops: u8) -> NeighborhoodOutcome {
+        db.cyber_neighborhood(
+            id,
+            NeighborhoodOpts {
+                hops: Some(hops),
+                ..NeighborhoodOpts::default()
+            },
+        )
+        .await
+        .expect("neighborhood")
+    }
+
+    fn has_node(out: &NeighborhoodOutcome, id: &str) -> bool {
+        out.nodes.iter().any(|n| n.concept_id == id)
+    }
+
+    fn detection_edges(out: &NeighborhoodOutcome) -> usize {
+        out.edges
+            .iter()
+            .filter(|e| matches!(e, gecko_runtime::GraphEdge::TechniqueDetection { .. }))
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_pivots_group_to_rules() {
+        let name = unique("gecko_cyber_nbr_pivot");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        let group = concept_of(&db, "G0016").await;
+        let technique = concept_of(&db, "T1059.001").await;
+
+        let out = around(&db, &group, 2).await;
+        assert_eq!(out.seed, group);
+        assert_eq!(out.hops, 2);
+        assert_eq!(out.nodes[0].concept_id, group);
+        assert_eq!(out.nodes[0].hop, 0);
+        let tech = out.nodes.iter().find(|n| n.concept_id == technique);
+        assert_eq!(tech.map(|n| n.hop), Some(1), "{out:?}");
+        let rule = out.nodes.iter().find(|n| n.concept_id == POWERSHELL);
+        assert_eq!(rule.map(|n| n.hop), Some(2), "{out:?}");
+        assert_eq!(rule.map(|n| n.entity_type.as_str()), Some("concept"));
+        assert!(
+            out.edges.iter().any(|e| matches!(
+                e,
+                gecko_runtime::GraphEdge::TechniqueDetection { source, target, .. }
+                    if source == POWERSHELL && *target == technique
+            )),
+            "{:?}",
+            out.edges
+        );
+
+        // Claim-out: from the rule, the technique it detects.
+        let from_rule = around(&db, POWERSHELL, 1).await;
+        assert!(has_node(&from_rule, &technique), "{from_rule:?}");
+        assert_eq!(detection_edges(&from_rule), 1);
+        // Claim-in at the frontier: from the technique, the rule.
+        let from_tech = around(&db, &technique, 1).await;
+        assert!(has_node(&from_tech, POWERSHELL), "{from_tech:?}");
+        // The exact-type label fetch.
+        let types: Vec<&str> = from_tech
+            .nodes
+            .iter()
+            .map(|n| n.entity_type.as_str())
+            .collect();
+        assert!(
+            types.contains(&"attack-pattern") && types.contains(&"concept"),
+            "{types:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_hides_a_private_claim_from_another_reader() {
+        let name = unique("gecko_cyber_nbr_private");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+
+        let mine = around(&db, POWERSHELL, 1).await;
+        assert_eq!(detection_edges(&mine), 1, "{mine:?}");
+        let other = db.with_actor(gecko_runtime::ActorName::try_from("nbr-b".to_string()).unwrap());
+        let theirs = around(&other, POWERSHELL, 1).await;
+        assert_eq!(theirs.actor, "nbr-b");
+        assert_eq!(theirs.nodes.len(), 1, "{theirs:?}");
+        assert!(theirs.edges.is_empty(), "{theirs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_before_a_claim_was_known_hides_it() {
+        let name = unique("gecko_cyber_nbr_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        let technique = concept_of(&db, "T1059.001").await;
+        let before = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        let then = db
+            .cyber_neighborhood(
+                &technique,
+                NeighborhoodOpts {
+                    known_at: Some(before),
+                    ..NeighborhoodOpts::default()
+                },
+            )
+            .await
+            .expect("neighborhood");
+        assert_eq!(then.known_at, Some(before));
+        assert!(!has_node(&then, POWERSHELL), "{then:?}");
+        let now = around(&db, &technique, 1).await;
+        assert!(has_node(&now, POWERSHELL), "{now:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_unknown_or_belief_seed_is_not_found() {
+        let name = unique("gecko_cyber_nbr_missing");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+        let belief = claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        for id in ["stix/attack-pattern/missing", belief.as_str()] {
+            let err = db
+                .cyber_neighborhood(id, NeighborhoodOpts::default())
+                .await
+                .expect_err("not a concept");
+            assert!(matches!(err, RuntimeError::NotFound { .. }), "{err:?}");
+        }
+        let err = db
+            .cyber_neighborhood(
+                POWERSHELL,
+                NeighborhoodOpts {
+                    hops: Some(3),
+                    ..NeighborhoodOpts::default()
+                },
+            )
+            .await
+            .expect_err("hops out of range");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "hops"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_accepts_a_retired_rule_seed() {
+        let name = unique("gecko_cyber_nbr_retired");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let bundle = sample_copy();
+        let _tmp = seed_with(&db, bundle.path()).await;
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+        std::fs::remove_file(bundle.path().join("detections/encoded_powershell.md"))
+            .expect("delete the rule");
+        db.sync_okf(bundle.path()).await.expect("re-sync");
+
+        let out = around(&db, POWERSHELL, 1).await;
+        assert_eq!(out.nodes[0].concept_id, POWERSHELL);
+        assert!(!out.nodes[0].live, "{out:?}");
+    }
+
+    /// Opt-in: times 2-hop neighborhoods around a group and a technique over a full
+    /// ATT&CK bundle (`GECKO_ATTACK_BUNDLE`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn neighborhood_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_nbr_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+        claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        for attack_id in ["G0016", "T1059"] {
+            let id = concept_of(&db, attack_id).await;
+            let start = std::time::Instant::now();
+            let out = around(&db, &id, 2).await;
+            eprintln!(
+                "neighborhood {attack_id} hops=2: {:?} ({} nodes, {} edges, truncated {:?})",
+                start.elapsed(),
+                out.nodes.len(),
+                out.edges.len(),
+                out.truncated
+            );
+        }
+    }
+
+    async fn timed<T>(f: impl std::future::Future<Output = T>) -> (T, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let out = f.await;
+        (out, start.elapsed())
+    }
+
+    /// Opt-in: times the catalog over a full ATT&CK bundle (`GECKO_ATTACK_BUNDLE`) with no
+    /// filter and with a query, after 50 techniques are claimed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_reads_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_stix_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+
+        let techniques = page(&db, type_only("attack-pattern", 50, None)).await;
+        assert_eq!(techniques.rows.len(), 50);
+        for row in &techniques.rows {
+            let attack_id = row.attack_id.as_deref().expect("a technique attack-id");
+            claim(&db, POWERSHELL, attack_id, Visibility::Team).await;
+        }
+
+        let all_opts = || StixCatalogOpts {
+            limit: Some(200),
+            ..StixCatalogOpts::default()
+        };
+        let q_opts = || StixCatalogOpts {
+            q: Some("power".into()),
+            limit: Some(200),
+            ..StixCatalogOpts::default()
+        };
+        let (all, all_time) = timed(db.cyber_stix(all_opts())).await;
+        let all = all.expect("unfiltered catalog");
+        let (q, q_time) = timed(db.cyber_stix(q_opts())).await;
+        let q = q.expect("q=power catalog");
+        eprintln!(
+            "catalog no filter limit=200: {all_time:?} ({} of {} rows); q=power: {q_time:?} ({} of {} rows)",
+            all.rows.len(),
+            all.total,
+            q.rows.len(),
+            q.total
+        );
+        assert!(!q.rows.is_empty(), "{q:?}");
+        for (what, t) in [("no filter", all_time), ("q=power", q_time)] {
+            assert!(t < std::time::Duration::from_secs(5), "{what}: {t:?}");
+        }
     }
 }

@@ -1072,18 +1072,37 @@ settings parses `gecko.toml`, or its own file, itself.
   keys its datasets; the full version is in the layer's `attack_version` metadata and the
   matrix's `attack_version`. The layer is written for Navigator 5.3.2 and layer format 4.5,
   checked against MITRE's prose spec in tests; MITRE publishes no JSON Schema for it.
-- **A re-sync removes dropped `uses` links only.** STIX ingest skips relationships marked
-  `revoked` or `x_mitre_deprecated`, and a re-sync deletes every `uses` link whose source
-  is in the bundle but whose pair the bundle no longer asserts. Dropped links of the other
-  relation types (`mitigates`, `indicates`, `attributed-to`, `targets`, and the generic
-  concept-links) survive a re-sync until N30, which reads them.
+- **A re-sync removes dropped `uses`, `mitigates`, `indicates` and `attributed-to`
+  links.** STIX ingest skips relationships marked `revoked` or `x_mitre_deprecated`, and a
+  re-sync deletes every link of those four relations whose source is in the bundle but
+  whose pair the bundle no longer asserts. `targets` is never cleaned, since a STIX sync
+  never writes it. The generic concept-links survive a re-sync, and no cyber read uses
+  them.
 - **Measured on Enterprise ATT&CK 20.1** (local TypeDB, opt-in
   `matrix_latency_on_a_full_bundle` and `stix_full_bundle_resync_is_stable`): the matrix
   over 706 cells reads in 91 ms with no claims, 97 ms with 50, and 101–110 ms with an
   overlay; the collection read behind `versions.attack` takes 4 ms. An unchanged re-sync
-  takes 2.50 s with the `uses` diff against 2.24 s without it, a re-sync that drops 1000
-  `uses` relationships takes 2.32 s (`stix_full_bundle_resync_drops_many_uses_links`),
-  and the first sync about 160 s either way. 20.1's matrix lists 15 tactics.
+  takes 2.48 s with the `uses` diff alone and 2.51 s with the four-relation diff, against
+  2.24 s without any, a re-sync that drops 1000 `uses` relationships takes 2.32 s
+  (`stix_full_bundle_resync_drops_many_uses_links`), and the first sync about 160 s either
+  way. 20.1's matrix lists 15 tactics. The STIX catalog (`stix_reads_latency_on_a_full_bundle`,
+  50 techniques claimed) reads a 200-row page of its 1842 objects in 56 ms and `q=power`
+  (19 matches) in 46 ms. A 2-hop neighborhood (`neighborhood_latency_on_a_full_bundle`)
+  around G0016 reads in 122 ms and around T1059 in 62 ms, each cut at the 150-node cap.
+
+## cyber-gecko STIX catalog and neighborhood
+
+`GET /cyber/stix` and `GET /cyber/stix/neighborhood` (`Database::cyber_stix`,
+`cyber_neighborhood`).
+
+- **A malformed STIX id can stop the catalog cursor from sealing.** The cursor holds the last
+  row's sort key and concept id within 2048 bytes. A STIX id over about 1.6 KB that falls
+  on a page boundary makes sealing fail with `500`. Conformant ids (`type--UUID`) cannot;
+  the bundle is not checked for it.
+- **A neighborhood's omitted counts are lower bounds.** `omitted_nodes` counts neighbors
+  found and cut by `max_nodes`, and is 0 with `nodes: true` when a requested hop was
+  skipped because the cap was full. `omitted_edges` counts only edges among the returned
+  nodes cut by `max_edges`, not edges to nodes cut by `max_nodes`.
 
 ## cyber-gecko Detection Rules workbench
 

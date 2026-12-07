@@ -22,6 +22,8 @@ pub(crate) enum CursorDomain {
     Runs,
     Timeline,
     Anomalies,
+    #[cfg(feature = "cyber")]
+    Stix,
 }
 
 impl CursorDomain {
@@ -31,6 +33,8 @@ impl CursorDomain {
             CursorDomain::Runs => "runs",
             CursorDomain::Timeline => "timeline",
             CursorDomain::Anomalies => "anomalies",
+            #[cfg(feature = "cyber")]
+            CursorDomain::Stix => "stix",
         }
     }
 
@@ -39,6 +43,8 @@ impl CursorDomain {
         match self {
             CursorDomain::Runs => MAX_RUN_ID_LEN,
             CursorDomain::Timeline | CursorDomain::Anomalies => 1024,
+            #[cfg(feature = "cyber")]
+            CursorDomain::Stix => 2048,
         }
     }
 
@@ -391,6 +397,8 @@ mod tests {
             CursorDomain::Runs,
             CursorDomain::Timeline,
             CursorDomain::Anomalies,
+            #[cfg(feature = "cyber")]
+            CursorDomain::Stix,
         ] {
             assert!(!domain.within_bounds(MIN_TOKEN - 1), "{domain:?}");
             assert!(domain.within_bounds(MIN_TOKEN), "{domain:?}");
@@ -402,6 +410,11 @@ mod tests {
             2 * (NONCE_LEN + MAX_RUN_ID_LEN + TAG_LEN)
         );
         assert!(CursorDomain::Timeline.max_token() > CursorDomain::Runs.max_token());
+        #[cfg(feature = "cyber")]
+        {
+            assert_eq!(CursorDomain::Stix.tag(), "stix");
+            assert_eq!(CursorDomain::Stix.max_position(), 2048);
+        }
     }
 
     #[test]

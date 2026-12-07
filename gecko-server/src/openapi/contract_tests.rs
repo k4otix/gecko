@@ -49,6 +49,10 @@ use gecko_runtime::{
     RunFacts, RunListOutcome, RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow,
     RunSupersession, RunView, Section,
 };
+use gecko_runtime::{
+    EdgeClaim, GraphEdge, GraphNode, NeighborhoodBasis, NeighborhoodOutcome, StixCatalogOutcome,
+    StixKind, StixRow, Truncation,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1303,6 +1307,183 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     add("ConceptDoc", v(concept_doc(bare)));
 }
 
+/// The STIX catalog and neighborhood components: every variant of each enum and both
+/// sides of each optional field.
+fn stix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
+    for kind in StixKind::ALL {
+        add("StixKind", v(kind));
+    }
+    let retired_at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let full = StixRow {
+        concept_id: "stix/attack-pattern/t1059-001".into(),
+        kind: StixKind::AttackPattern,
+        attack_id: Some("T1059.001".into()),
+        retired_attack_id: Some("T1059.999".into()),
+        stix_id: Some("attack-pattern--60000000-0000-4000-8000-000000000001".into()),
+        title: Some("PowerShell".into()),
+        description: Some("Adversaries may abuse PowerShell.".into()),
+        live: false,
+        revoked: true,
+        deprecated: true,
+        retired_at: Some(retired_at),
+        platforms: strings(&["Windows"]),
+        tactics: strings(&["TA0002"]),
+        parent: Some("stix/attack-pattern/t1059".into()),
+        replaced_by: Some("stix/attack-pattern/t1059-002".into()),
+    };
+    add("StixRow", v(full.clone()));
+    let bare = StixRow {
+        concept_id: "stix/tool/s0001".into(),
+        kind: StixKind::Tool,
+        attack_id: None,
+        retired_attack_id: None,
+        stix_id: None,
+        title: None,
+        description: None,
+        live: true,
+        revoked: false,
+        deprecated: false,
+        retired_at: None,
+        platforms: vec![],
+        tactics: vec![],
+        parent: None,
+        replaced_by: None,
+    };
+    add("StixRow", v(bare.clone()));
+    add(
+        "StixCatalogOutcome",
+        v(StixCatalogOutcome {
+            database: "d".into(),
+            total: 3,
+            has_more: true,
+            next_cursor: Some("sealed".into()),
+            rows: vec![full],
+        }),
+    );
+    add(
+        "StixCatalogOutcome",
+        v(StixCatalogOutcome {
+            database: "d".into(),
+            total: 1,
+            has_more: false,
+            next_cursor: None,
+            rows: vec![bare],
+        }),
+    );
+    let node = GraphNode {
+        concept_id: "stix/attack-pattern/t1059".into(),
+        entity_type: "attack-pattern".into(),
+        title: Some("Command and Scripting Interpreter".into()),
+        attack_id: Some("T1059".into()),
+        retired_attack_id: Some("T1059.999".into()),
+        live: true,
+        hop: 0,
+    };
+    add("GraphNode", v(node.clone()));
+    let plain = GraphNode {
+        concept_id: "detections/encoded_powershell".into(),
+        entity_type: "concept".into(),
+        title: None,
+        attack_id: None,
+        retired_attack_id: None,
+        live: true,
+        hop: 1,
+    };
+    add("GraphNode", v(plain.clone()));
+    let claim = EdgeClaim {
+        belief_id: "mem/bel/1".into(),
+        entrenchment: Some(Entrenchment::UserStated),
+        confidence: Some(0.9),
+    };
+    add("EdgeClaim", v(claim.clone()));
+    let unrated = EdgeClaim {
+        belief_id: "mem/bel/2".into(),
+        entrenchment: None,
+        confidence: None,
+    };
+    add("EdgeClaim", v(unrated.clone()));
+    let pair = |source: &str, target: &str| (source.to_string(), target.to_string());
+    let simple = |make: fn(String, String) -> GraphEdge| {
+        let (source, target) = pair("stix/a", "stix/b");
+        make(source, target)
+    };
+    let edges = vec![
+        GraphEdge::TechniqueDetection {
+            source: "detections/encoded_powershell".into(),
+            target: "stix/attack-pattern/t1059".into(),
+            claim_count: 2,
+            human_verified: true,
+            strongest: claim,
+        },
+        GraphEdge::TechniqueDetection {
+            source: "detections/other".into(),
+            target: "stix/attack-pattern/t1059".into(),
+            claim_count: 1,
+            human_verified: false,
+            strongest: unrated,
+        },
+        simple(|source, target| GraphEdge::SubtechniqueOf { source, target }),
+        simple(|source, target| GraphEdge::RevokedBy { source, target }),
+        simple(|source, target| GraphEdge::AttributedTo { source, target }),
+        simple(|source, target| GraphEdge::Uses { source, target }),
+        simple(|source, target| GraphEdge::Mitigates { source, target }),
+        simple(|source, target| GraphEdge::Indicates { source, target }),
+        simple(|source, target| GraphEdge::TechniqueTactic { source, target }),
+    ];
+    for edge in &edges {
+        add("GraphEdge", v(edge));
+    }
+    let truncated = Truncation {
+        nodes: true,
+        edges: true,
+        omitted_nodes: 4,
+        omitted_edges: 9,
+    };
+    add("Truncation", v(truncated));
+    add("Truncation", v(Truncation::default()));
+    let basis = NeighborhoodBasis {
+        claims: ClaimsBasis::AsOf,
+        attack: ReferenceBasis::Current,
+        documents: ReferenceBasis::Current,
+    };
+    add("NeighborhoodBasis", v(basis));
+    add(
+        "NeighborhoodOutcome",
+        v(NeighborhoodOutcome {
+            database: "d".into(),
+            actor: "alice".into(),
+            as_of: Some(retired_at),
+            known_at: Some(retired_at),
+            basis,
+            seed: "stix/attack-pattern/t1059".into(),
+            hops: 2,
+            nodes: vec![node, plain],
+            edges,
+            truncated,
+        }),
+    );
+    add(
+        "NeighborhoodOutcome",
+        v(NeighborhoodOutcome {
+            database: "d".into(),
+            actor: "alice".into(),
+            as_of: None,
+            known_at: None,
+            basis: NeighborhoodBasis {
+                claims: ClaimsBasis::Current,
+                ..basis
+            },
+            seed: "stix/tool/s0001".into(),
+            hops: 1,
+            nodes: vec![],
+            edges: vec![],
+            truncated: Truncation::default(),
+        }),
+    );
+}
+
 /// The matrix and Navigator layer components: every variant of each enum and both
 /// sides of each optional field.
 fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
@@ -2191,6 +2372,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
     add("StaleComponent", v(stale_component()));
     matrix_fixtures(&mut add);
+    stix_fixtures(&mut add);
     detections_fixtures(&mut add);
     let sensor = SensorRow {
         concept_id: "sensors/sensor/edr".into(),

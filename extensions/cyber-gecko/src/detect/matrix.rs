@@ -14,8 +14,8 @@ use super::overlay;
 use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
-    MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field, live,
-    opt_str, read,
+    MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field,
+    is_human_verified, live, opt_str, read,
 };
 
 /// What a matrix read asks for beyond the point.
@@ -130,12 +130,7 @@ pub async fn matrix(
             .len()
             .try_into()
             .unwrap_or(u32::MAX);
-        cell.human_verified = claims.iter().any(|c| {
-            matches!(
-                c.entrenchment,
-                Some(Entrenchment::UserStated | Entrenchment::Axiom)
-            )
-        });
+        cell.human_verified = claims.iter().any(|c| is_human_verified(c.entrenchment));
         cell.strongest = claims.first().cloned();
         cell.claims = claims;
     }
@@ -253,7 +248,7 @@ fn cell_status(status: PlatformStatus) -> CellStatus {
 
 /// Strongest first: by entrenchment strength (none below `llm`), then higher
 /// confidence (none last), then logic id, then belief id.
-fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
+pub(crate) fn claim_order(a: &ClaimCell, b: &ClaimCell) -> Ordering {
     let strength = |c: &ClaimCell| c.entrenchment.map_or(-1, |e| i16::from(e.strength()));
     strength(b)
         .cmp(&strength(a))

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use gecko_extension_api::{ClaimsBasis, DateTime, DerivationMethod, Entrenchment, Visibility};
 use serde::{Deserialize, Serialize};
 
-use super::DetectionVerdict;
+use super::{CatalogKey, DetectionVerdict, StixKind};
 
 /// A committed detection claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -908,4 +908,170 @@ mod workbench_tests {
                                 "sensors": [{ "concept_id": "sensors/s", "title": null }] })
         );
     }
+}
+
+/// One STIX object of the catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StixRow {
+    pub concept_id: String,
+    pub kind: StixKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_attack_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stix_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Not revoked, not deprecated and not retired.
+    pub live: bool,
+    pub revoked: bool,
+    pub deprecated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<DateTime>,
+    /// Its platforms, sorted.
+    pub platforms: Vec<String>,
+    /// The ATT&CK ids of a technique's tactics, sorted.
+    pub tactics: Vec<String>,
+    /// A sub-technique's parent technique, by concept id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The object that replaced a revoked one, by concept id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+}
+
+/// One page of the STIX catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogPage {
+    /// Every match, not only this page.
+    pub total: u64,
+    pub rows: Vec<StixRow>,
+    /// The last row's key, set exactly when more rows follow.
+    pub last: Option<CatalogKey>,
+}
+
+/// One node of a neighborhood.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GraphNode {
+    pub concept_id: String,
+    /// The exact schema type, e.g. `intrusion-set` or `concept`.
+    pub entity_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_id: Option<String>,
+    /// A dead object's ATT&CK id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_attack_id: Option<String>,
+    /// Not revoked, not deprecated and not retired.
+    pub live: bool,
+    /// Its distance from the seed: 0, 1 or 2.
+    pub hop: u8,
+}
+
+/// The strongest holding claim behind a detection edge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EdgeClaim {
+    pub belief_id: String,
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    pub confidence: Option<f64>,
+}
+
+/// One edge of a neighborhood, in its canonical direction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum GraphEdge {
+    /// A rule's holding, visible claims on a technique, one edge per pair.
+    TechniqueDetection {
+        source: String,
+        target: String,
+        claim_count: u32,
+        /// Any of the claims is `user-stated` or `axiom`.
+        human_verified: bool,
+        strongest: EdgeClaim,
+    },
+    SubtechniqueOf {
+        source: String,
+        target: String,
+    },
+    RevokedBy {
+        source: String,
+        target: String,
+    },
+    AttributedTo {
+        source: String,
+        target: String,
+    },
+    Uses {
+        source: String,
+        target: String,
+    },
+    Mitigates {
+        source: String,
+        target: String,
+    },
+    Indicates {
+        source: String,
+        target: String,
+    },
+    TechniqueTactic {
+        source: String,
+        target: String,
+    },
+}
+
+/// What the caps left out: candidates found but not returned, a lower bound on what
+/// exists. Edges to nodes cut by `max_nodes` are not counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Truncation {
+    /// Whether any node was cut by `max_nodes`, or a requested hop was skipped because
+    /// the cap was already full.
+    pub nodes: bool,
+    /// Whether any edge among the returned nodes was cut by `max_edges`.
+    pub edges: bool,
+    /// Neighbors found and cut by `max_nodes`, a lower bound; 0 with `nodes: true` means
+    /// a hop was skipped because the cap was full.
+    pub omitted_nodes: u32,
+    /// Edges among the returned nodes cut by `max_edges`; edges to nodes cut by
+    /// `max_nodes` are not counted.
+    pub omitted_edges: u32,
+}
+
+/// What each part of a neighborhood was read at: the claims move in time, while
+/// ATT&CK and the rule documents are always as currently synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NeighborhoodBasis {
+    pub claims: ClaimsBasis,
+    pub attack: ReferenceBasis,
+    pub documents: ReferenceBasis,
+}
+
+/// The typed ego-graph around a seed concept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Neighborhood {
+    pub basis: NeighborhoodBasis,
+    /// The seed's concept id.
+    pub seed: String,
+    /// The hops requested.
+    pub hops: u8,
+    /// By hop, then concept id; the seed first.
+    pub nodes: Vec<GraphNode>,
+    /// By kind priority, then source, then target.
+    pub edges: Vec<GraphEdge>,
+    pub truncated: Truncation,
 }
