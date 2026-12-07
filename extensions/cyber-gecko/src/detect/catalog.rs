@@ -243,7 +243,6 @@ async fn enrich(graph: &dyn GraphReader, rows: &mut [StixRow]) -> Result<(), Det
         "given $id: string; \
          match $o isa cyber-object, has concept-id $c; $c == $id; \
          fetch { \"concept_id\": $c, \"description\": $o.description, \
-                 \"platforms\": [ $o.platform ], \
                  \"tactics\": [ match technique-tactic (technique: $o, tactic: $x); \
                                 $x has attack-id $a; fetch { \"id\": $a }; ], \
                  \"parent\": [ match subtechnique-of (subtechnique: $o, parent: $p); \
@@ -263,10 +262,8 @@ async fn enrich(graph: &dyn GraphReader, rows: &mut [StixRow]) -> Result<(), Det
             continue;
         };
         row.description = opt_str(doc, "description");
-        let mut platforms = strings(doc, "platforms").map_err(DetectError::Malformed)?;
-        platforms.sort();
-        platforms.dedup();
-        row.platforms = platforms;
+        row.platforms.sort();
+        row.platforms.dedup();
         let mut tactics = ids_of(doc, "tactics")?;
         tactics.sort();
         tactics.dedup();
@@ -645,15 +642,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_never_fetches_platform_on_cyber_object() {
+        let graph = ScriptedReader::new(vec![
+            vec![with(obj("t", Some("T"), None, "s"), "platforms", json!([]))],
+            vec![],
+        ]);
+        stix_catalog(&graph, &req(filter("tool", None, false), 5, None))
+            .await
+            .expect("page");
+        let calls = graph.calls();
+        assert_eq!(calls.len(), 2);
+        for (query, _) in calls {
+            assert!(
+                !(query.contains("cyber-object") && query.contains("platform")),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn catalog_enrichment_fills_the_row() {
         let scan = vec![with(
             obj("t", Some("T"), Some("T1"), "ap--t"),
             "platforms",
-            json!(["Windows"]),
+            json!(["Windows", "Linux"]),
         )];
         let doc = json!({
             "concept_id": "t", "description": "does things",
-            "platforms": ["Windows", "Linux"],
             "tactics": [{ "id": "TA0002" }, { "id": "TA0001" }],
             "parent": [{ "id": "stix/attack-pattern/p" }],
             "replaced_by": []
