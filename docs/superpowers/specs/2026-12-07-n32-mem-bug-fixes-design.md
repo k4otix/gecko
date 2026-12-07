@@ -127,8 +127,11 @@ Write (`writer/beliefs.rs`, `tql::supersession_ops`):
   requires an open row of `$o` with `valid-from < $eff`; a world change downgraded to a
   correction (`Resolved::Correction { inherit: false, downgraded_from: Some(eff) }` or
   similar) requires that no open row of `$o` has `valid-from < $eff`. A requested
-  correction adds no row guard. A mismatch with the pre-read matches no row and rolls
-  back, so the stored mode can never disagree with the rows.
+  correction adds no row guard. Each row guard is an existence check wrapped as
+  `not { not { … }; };` (`TYPEDB-NOTES.md`), never a bare match: a multi-interval belief
+  with several open rows before `$eff` would otherwise yield several rows and fail
+  `expecting(1)`. A mismatch with the pre-read matches no row and rolls back, so the
+  stored mode can never disagree with the rows.
 - Refusal wording for that race (my call): `refusal_reason` re-reads the old belief's
   current rows and re-resolves; when the resolution differs from the one written, the
   refusal is a new `Refusal::ConcurrentChange` ("… changed while this supersede was
@@ -136,6 +139,8 @@ Write (`writer/beliefs.rs`, `tql::supersession_ops`):
   `ClockSkew`. A test drives it by resolving against a stale pre-read (e.g. a
   `GraphStore` wrapper that returns a stale `current_rows` reply).
 - Every raw `supersession (…)` seed in tests gains `has supersession-mode`.
+- `BELIEF_ATTRS` in `gecko-bin/tests/no_drag_test.rs` gains `supersession-mode` and
+  `effective-at`.
 
 Read (`reads/timeline.rs`):
 
@@ -145,8 +150,10 @@ Read (`reads/timeline.rs`):
   correction with one, unknown mode) is `EpistemicError::Storage`.
 - `legacy_supersede_shapes_are_classified` is deleted; `just openapi` regenerates
   `gecko-server/openapi.json`; the contract test that pins the effect shape is updated.
-- Regression test (watched failing on main first): a bounded belief asserted and
-  corrected at the same world instant, read back as `Correction`.
+- Regression test (watched failing on main first): a bounded belief (`valid_to` set)
+  asserted, then corrected at the **same recorded stamp** by a second writer handle
+  (`writer_stamping_at(t)` twice, as in `interval_reads.rs`), read back as `Correction`.
+  One writer would stamp `T` and `T + 1µs` and never reach main's Case 1.
 
 ### Bug 3 — fresh-actor visibility, one rule
 
@@ -210,7 +217,10 @@ Read (`reads/timeline.rs`):
 ### `BitemporalPoint` reuse
 
 - The duplicated `(as_of, known_at)` dispatch in `reads/list.rs`, `writer/reader.rs`
-  (`recall`), and `reads/diff.rs` goes through `BitemporalPoint::resolve`; Rust-built
+  (`recall`), and `reads/diff.rs` goes through `BitemporalPoint::resolve` — only when
+  `as_of` or `known_at` is set. In `list.rs`, `(None, None)` means no temporal filter (all
+  beliefs, retracted and expired included) and must stay distinct from
+  `BitemporalPoint::Present`; Rust-built
   interval clauses use `BitemporalPoint::held_at_clause`/`recorded_by_clause` where they
   match. `believed-at`/`believed-as-of` keep their inlined schema windows.
 
