@@ -1615,7 +1615,7 @@ mod detection_reads {
     use gecko_runtime::{
         ClaimOpts, DerivationMethod, DetectionOpts, DetectionOutcome, DetectionVerdict,
         DetectionsOutcome, DispositionOpts, EndReason, PrecisionWindow, ProvenanceSource,
-        RestsOnOpts, RetractOpts, RuleStatus, Visibility,
+        RestsOnOpts, RetractOpts, RuleStatus, SupersedeMode, SupersedeOpts, Visibility,
     };
 
     use super::*;
@@ -1868,6 +1868,211 @@ mod detection_reads {
         assert_eq!(ended.reason, EndReason::Retracted);
         assert!(ended.ended_recorded_at.is_some_and(|t| t > known));
         assert_eq!(now.detail.status, RuleStatus::Unmapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_known_at_after_a_retraction_shows_it_ended() {
+        let name = unique("gecko_cyber_det_ret_known");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let before = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        pause().await;
+        let after = Utc::now();
+        pause().await;
+        claim(&db, POWERSHELL).await;
+
+        let d = detail(&db, POWERSHELL, at(None, Some(after))).await;
+        assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        let ended = &d.detail.ended_claims[0];
+        assert_eq!(ended.belief_id, belief);
+        assert_eq!(ended.reason, EndReason::Retracted);
+        assert!(
+            ended
+                .ended_recorded_at
+                .is_some_and(|t| t > before && t < after)
+        );
+        assert_eq!(d.detail.status, RuleStatus::Unmapped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detection_as_of_with_known_at_reads_both_axes() {
+        let name = unique("gecko_cyber_det_both");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let mid = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        pause().await;
+        let after = Utc::now();
+
+        let then = detail(&db, POWERSHELL, at(Some(mid), Some(mid))).await;
+        assert_eq!(then.detail.claims.len(), 1);
+        assert!(then.detail.ended_claims.is_empty());
+        assert_eq!((then.as_of, then.known_at), (Some(mid), Some(mid)));
+        let listed = list(&db, at(Some(mid), Some(mid))).await;
+        let row = listed
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("listed");
+        assert_eq!(row.summary.status, RuleStatus::Covered);
+
+        let corrected = detail(&db, POWERSHELL, at(Some(mid), Some(after))).await;
+        assert!(corrected.detail.claims.is_empty());
+        assert_eq!(corrected.detail.ended_claims.len(), 1);
+        assert_eq!(
+            corrected.detail.ended_claims[0].reason,
+            EndReason::Retracted
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_superseded_claim_is_ended_as_superseded() {
+        let name = unique("gecko_cyber_det_sup");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let before = Utc::now();
+        pause().await;
+        db.mem_session()
+            .supersede(SupersedeOpts {
+                old: belief.clone(),
+                text: "the rule no longer detects PowerShell".into(),
+                reason: Some("rewritten".into()),
+                confidence: None,
+                valid_from: None,
+                valid_to: None,
+                mode: SupersedeMode::Correction,
+                entrenchment: None,
+                source: source(),
+            })
+            .await
+            .expect("supersede");
+        pause().await;
+        let after = Utc::now();
+
+        for opts in [DetectionOpts::default(), at(None, Some(after))] {
+            let d = detail(&db, POWERSHELL, opts).await;
+            assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+            assert_eq!(d.detail.ended_claims.len(), 1);
+            let ended = &d.detail.ended_claims[0];
+            assert_eq!(ended.belief_id, belief);
+            assert_eq!(ended.reason, EndReason::Superseded);
+            assert!(
+                ended
+                    .ended_recorded_at
+                    .is_some_and(|t| t > before && t < after)
+            );
+        }
+        let d = detail(&db, POWERSHELL, at(None, Some(before))).await;
+        assert_eq!(d.detail.claims.len(), 1);
+        assert!(d.detail.ended_claims.is_empty());
+    }
+
+    /// Closes the open world-time interval of `belief` at `at`, as a claim with a
+    /// stated end leaves it, with no ending edge.
+    async fn close_valid_to(name: &str, belief: &str, at: DateTime<Utc>) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        let at = at.naive_utc().format("%Y-%m-%dT%H:%M:%S%.9f");
+        tx.query(format!(
+            "match $b isa belief, has concept-id \"{belief}\"; \
+                   $v isa belief-validity, links (subject: $b); \
+                   not {{ $v has valid-to $vt; }}; not {{ $v has recorded-to $rt; }}; \
+             insert $v has valid-to {at};"
+        ))
+        .await
+        .expect("close the row");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_past_its_valid_to_is_ended_as_expired() {
+        let name = unique("gecko_cyber_det_exp");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let belief = claim(&db, POWERSHELL).await;
+        pause().await;
+        let mid = Utc::now();
+        pause().await;
+        let end = Utc::now();
+        close_valid_to(&name, &belief, end).await;
+        pause().await;
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        let ended = &d.detail.ended_claims[0];
+        assert_eq!(ended.belief_id, belief);
+        assert_eq!(ended.reason, EndReason::Expired);
+        assert_eq!(ended.ended_recorded_at, None);
+        assert!(ended.valid_to.is_some());
+        assert_eq!(d.detail.status, RuleStatus::Unmapped);
+
+        let then = detail(&db, POWERSHELL, at(Some(mid), None)).await;
+        assert_eq!(then.detail.claims.len(), 1);
+        assert!(then.detail.ended_claims.is_empty());
+
+        let known = Utc::now();
+        pause().await;
+        retract(&db, &belief).await;
+        let d = detail(&db, POWERSHELL, at(None, Some(known))).await;
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        assert_eq!(
+            d.detail.ended_claims[0].reason,
+            EndReason::Expired,
+            "a retraction after known_at is not seen"
+        );
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.ended_claims[0].reason, EndReason::Retracted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_claims_on_one_technique_share_one_checklist() {
+        let name = unique("gecko_cyber_det_two");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let first = claim(&db, POWERSHELL).await;
+        let second = claim(&db, POWERSHELL).await;
+        assert_ne!(first, second);
+
+        let d = detail(&db, POWERSHELL, DetectionOpts::default()).await;
+        assert_eq!(d.detail.claims.len(), 2);
+        assert_eq!(d.detail.telemetry.len(), 1);
+        let checklist = serde_json::to_value(&d.detail.telemetry).expect("json");
+        let text = checklist.to_string();
+        assert!(
+            text.contains("\"sensors\"") && text.contains("\"title\":\""),
+            "a sensor with its title: {checklist}"
+        );
+        let out = list(&db, DetectionOpts::default()).await;
+        let row = out
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("listed");
+        assert_eq!(row.summary.claim_count, 2);
+        assert_eq!(row.summary.techniques.len(), 1);
     }
 
     /// Copies the sample bundle into a fresh directory.
