@@ -174,6 +174,9 @@ impl Database {
             actor: self.actor.as_str().to_string(),
             diff,
         };
+        // Opened before the empty case returns, so a lost server or a missing database
+        // fails every diff alike.
+        let reader = self.snapshot(doing).await?;
         if opts.from == opts.to {
             return Ok(outcome(BeliefDiff {
                 added: Vec::new(),
@@ -183,7 +186,6 @@ impl Database {
                 truncated: false,
             }));
         }
-        let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
         let query = DiffQuery {
@@ -252,6 +254,27 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty diff (`from == to`) still opens its snapshot, so a lost server is
+    /// reported as it is for every other diff.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_diff_still_reaches_the_server() {
+        let db =
+            crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default()).database("d");
+        let at = Utc::now();
+        let err = db
+            .memory_diff(DiffOpts {
+                from: at,
+                to: at,
+                as_of: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
 
     fn timeline() -> CursorScope<'static> {
         CursorScope {
