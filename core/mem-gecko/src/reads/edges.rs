@@ -64,7 +64,7 @@ const COMPACT_FIELDS: [&str; 3] = ["concept-id", "title", "retired-at"];
 /// Mem's own relations, which are never domain edges.
 static MEM_RELATIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
     use gecko_extension_api::GeckoExtension;
-    crate::belief_edge::relation_labels(crate::MemGecko::new().schema(), &[])
+    crate::belief_edge::relation_labels(crate::MemGecko::new().schema())
         .into_iter()
         .collect()
 });

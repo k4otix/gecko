@@ -191,7 +191,7 @@ pub enum RuntimeError {
         source: Option<BoxError>,
     },
 
-    /// A schema failed to check, apply or migrate.
+    /// A schema failed to check or apply.
     #[error("{message}")]
     Schema {
         message: String,
