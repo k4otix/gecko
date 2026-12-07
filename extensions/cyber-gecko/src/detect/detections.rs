@@ -121,7 +121,9 @@ pub async fn detections(
             &format!(
                 "match technique-detection (detecting-logic: $d, detected-technique: $t, \
                                             detection-claim: $b); {} {} \
-                 fetch {{ \"logic_id\": $d.concept-id }};",
+                       $d has concept-id $lid; \
+                 select $lid; distinct; \
+                 fetch {{ \"logic_id\": $lid }};",
                 point.recorded_by_clause("$b", "e"),
                 visible_to_actor("$b", "c", "actor")
             ),
@@ -158,7 +160,9 @@ pub async fn detections(
             &format!(
                 "match alert-disposition (dispositioned-logic: $d, disposition-belief: $b); \
                        {} {} \
-                 fetch {{ \"logic_id\": $d.concept-id }};",
+                       $d has concept-id $lid; \
+                 select $lid; distinct; \
+                 fetch {{ \"logic_id\": $lid }};",
                 point.recorded_by_clause("$b", "e"),
                 visible_to_actor("$b", "c", "actor")
             ),
@@ -1030,6 +1034,27 @@ mod tests {
         assert!(tagged.contains("concept-type"), "{tagged}");
         assert_eq!(d.rules["playbooks/p"].status, RuleStatus::Unassessed);
         assert_eq!(d.rules["playbooks/p"].claim_count, 1);
+    }
+
+    #[tokio::test]
+    async fn membership_reads_return_each_rule_once() {
+        let graph = ScriptedReader::new(vec![
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            probe(),
+            vec![],
+        ]);
+        detections(&graph, &alice(), &present(), PrecisionWindow::DEFAULT)
+            .await
+            .expect("detections");
+        let calls = graph.calls();
+        for (i, what) in [(1, "claims"), (3, "verdicts")] {
+            let q = &calls[i].0;
+            assert!(q.contains("select $lid; distinct;"), "{what}: {q}");
+        }
     }
 
     #[tokio::test]

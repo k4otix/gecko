@@ -1110,5 +1110,8 @@ settings parses `gecko.toml`, or its own file, itself.
 - **Ended claims** are capped at 100 (`MAX_ENDED_CLAIMS`) with an exact total. Their
   `reason` follows `GET /memory/diff`: the earliest retraction or supersession recorded by
   the point (a supersession on a tie), else `expired`.
-- **`/cyber/detections` is unpaged;** it is bounded by the number of rules in the
-  database. Studio filters it client-side.
+- **`/cyber/detections` is unpaged;** its response is bounded by the number of rules in
+  the database, and Studio filters it client-side. Its membership reads still evaluate
+  every claim and verdict that existed at the point (deduplicated to one row per rule in
+  the database), and its precision read every verdict holding in the window, so the cost
+  of a list read grows with the verdict history.
