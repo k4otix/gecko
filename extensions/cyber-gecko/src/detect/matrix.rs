@@ -15,7 +15,7 @@ use super::telemetry::{self, PlatformStatus, strings};
 use super::{
     CellStatus, ClaimCell, DetectError, Matrix, MatrixBasis, MatrixCell, MatrixRow, MatrixTactic,
     MatrixTotals, Pair, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts, field, live,
-    opt_str,
+    opt_str, read,
 };
 
 /// What a matrix read asks for beyond the point.
@@ -55,7 +55,7 @@ pub async fn matrix(
     let mut notes = Vec::new();
     if let Some(p) = platform {
         check_platform(p, &declared, &skeleton.attack_platforms)?;
-        if !declared.contains(p) {
+        if !declared.is_empty() && !declared.contains(p) {
             notes.push(format!(
                 "no sensor file declares platform '{p}', so claimed techniques on it are unassessed"
             ));
@@ -127,7 +127,9 @@ pub async fn matrix(
             .iter()
             .map(|c| c.logic_id.as_str())
             .collect::<BTreeSet<_>>()
-            .len() as u32;
+            .len()
+            .try_into()
+            .unwrap_or(u32::MAX);
         cell.human_verified = claims.iter().any(|c| {
             matches!(
                 c.entrenchment,
@@ -226,10 +228,15 @@ fn check_platform(
 /// A cell's status from its statuses on the evaluation platforms: any blind is
 /// blind, else any covered is covered, else unassessed (no platforms included).
 pub(crate) fn roll_up(statuses: impl IntoIterator<Item = PlatformStatus>) -> CellStatus {
-    let statuses: Vec<PlatformStatus> = statuses.into_iter().collect();
-    if statuses.contains(&PlatformStatus::Blind) {
-        CellStatus::Blind
-    } else if statuses.contains(&PlatformStatus::Covered) {
+    let mut covered = false;
+    for status in statuses {
+        match status {
+            PlatformStatus::Blind => return CellStatus::Blind,
+            PlatformStatus::Covered => covered = true,
+            PlatformStatus::Unassessed => {}
+        }
+    }
+    if covered {
         CellStatus::Covered
     } else {
         CellStatus::Unassessed
@@ -274,6 +281,21 @@ fn count<'a>(cells: impl Iterator<Item = &'a MatrixCell>) -> StatusCounts {
     counts
 }
 
+/// `row`'s optional `name`: `None` when absent or null, the value when `get` reads
+/// it, and a malformed-row error for any other JSON type.
+fn typed<'a, T>(
+    row: &'a Value,
+    name: &str,
+    get: impl Fn(&'a Value) -> Option<T>,
+) -> Result<Option<T>, DetectError> {
+    match row.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => get(v).map(Some).ok_or_else(|| {
+            DetectError::Malformed(format!("a claim row has a wrongly typed `{name}`: {row}"))
+        }),
+    }
+}
+
 /// A visible claim holding at the point.
 struct PointClaim {
     cell: ClaimCell,
@@ -314,8 +336,9 @@ async fn point_claims(
         .await?;
     rows.iter()
         .map(|row| {
-            let flag = |name: &str| row.get(name).and_then(Value::as_bool) == Some(true);
-            let retired_at = row.get("retired_at").is_some_and(|v| !v.is_null());
+            let flag =
+                |name: &str| Ok::<_, DetectError>(typed(row, name, Value::as_bool)? == Some(true));
+            let retired_at = typed(row, "retired_at", Value::as_str)?.is_some();
             let entrenchment = match opt_str(row, "entrenchment") {
                 None => None,
                 Some(e) => Some(Entrenchment::from_str(&e).ok_or_else(|| {
@@ -327,10 +350,10 @@ async fn point_claims(
                     belief_id: field(row, "belief_id")?,
                     logic_id: field(row, "logic_id")?,
                     entrenchment,
-                    confidence: row.get("confidence").and_then(Value::as_f64),
+                    confidence: typed(row, "confidence", Value::as_f64)?,
                 },
                 technique: field(row, "technique_concept_id")?,
-                live: !flag("revoked") && !flag("deprecated") && !retired_at,
+                live: !flag("revoked")? && !flag("deprecated")? && !retired_at,
                 retired_attack_id: opt_str(row, "retired"),
             })
         })
@@ -374,15 +397,23 @@ async fn read_all(graph: &dyn GraphReader, query: String) -> Result<Vec<Value>, 
     Ok(graph.read(&query, &[], &[]).await?)
 }
 
-/// The live stored objects of STIX type `stix_type`, with their `metadata-json`.
-fn stored_objects_query(stix_type: &str) -> String {
+/// The live stored objects whose STIX type is `$st`, with their `metadata-json`.
+fn stored_objects_query() -> String {
     format!(
-        "match $m isa cyber-object, has concept-type $ct, has concept-id $mc; \
-               $ct == \"{stix_type}\"; {} \
+        "given $st: string; \
+         match $m isa cyber-object, has concept-type $ct, has concept-id $mc; $ct == $st; {} \
          fetch {{ \"concept_id\": $mc, \"attack_id\": $m.attack-id, \
                  \"metadata\": $m.metadata-json }};",
         live("m")
     )
+}
+
+/// The live stored objects of STIX type `stix_type`.
+async fn stored_objects(
+    graph: &dyn GraphReader,
+    stix_type: &str,
+) -> Result<Vec<Value>, DetectError> {
+    read(graph, &stored_objects_query(), &["st"], &[stix_type]).await
 }
 
 struct TacticRow {
@@ -400,8 +431,8 @@ pub(crate) async fn skeleton(
     graph: &dyn GraphReader,
     platform: Option<&str>,
 ) -> Result<Skeleton, DetectError> {
-    let matrix_rows = read_all(graph, stored_objects_query("x-mitre-matrix")).await?;
-    let collection_rows = read_all(graph, stored_objects_query("x-mitre-collection")).await?;
+    let matrix_rows = stored_objects(graph, "x-mitre-matrix").await?;
+    let collection_rows = stored_objects(graph, "x-mitre-collection").await?;
     let tactic_rows = read_all(
         graph,
         format!(
@@ -560,9 +591,13 @@ pub(crate) async fn skeleton(
             cell.parent = Some(parent);
         }
     }
-    let key_of = |cells: &BTreeMap<String, MatrixCell>, id: &str| -> (bool, String, String) {
-        let attack = cells.get(id).and_then(|c| c.attack_id.clone());
-        (attack.is_none(), attack.unwrap_or_default(), id.to_string())
+    let attack_ids: HashMap<String, Option<String>> = cells
+        .values()
+        .map(|c| (c.concept_id.clone(), c.attack_id.clone()))
+        .collect();
+    let key_of = |id: &String| -> (bool, String, String) {
+        let attack = attack_ids.get(id).cloned().flatten();
+        (attack.is_none(), attack.unwrap_or_default(), id.clone())
     };
     let children: Vec<(String, String)> = cells
         .values()
@@ -573,9 +608,8 @@ pub(crate) async fn skeleton(
             cell.sub_techniques.push(child);
         }
     }
-    let snapshot = cells.clone();
     for cell in cells.values_mut() {
-        cell.sub_techniques.sort_by_key(|id| key_of(&snapshot, id));
+        cell.sub_techniques.sort_by_key(&key_of);
     }
 
     // Columns: each tactic's cells, nested under a parent in the same column.
@@ -602,18 +636,18 @@ pub(crate) async fn skeleton(
         let mut row_heads: Vec<&String> = column
             .iter()
             .filter(|id| {
-                snapshot[*id]
+                cells[*id]
                     .parent
                     .as_ref()
                     .is_none_or(|p| !column.contains(p))
             })
             .collect();
-        row_heads.sort_by_key(|id| key_of(&snapshot, id));
+        row_heads.sort_by_key(|id| key_of(id));
         let rows = row_heads
             .into_iter()
             .map(|head| MatrixRow {
                 technique: head.clone(),
-                sub_techniques: snapshot[head]
+                sub_techniques: cells[head]
                     .sub_techniques
                     .iter()
                     .filter(|s| column.contains(*s))
@@ -825,6 +859,25 @@ mod tests {
         assert_eq!(s.cells["t"].sub_techniques, ["sub1", "sub2"]);
         assert_eq!(s.cells["sub1"].parent.as_deref(), Some("t"));
         assert_eq!(s.cells["t"].status, CellStatus::Undetected);
+    }
+
+    #[tokio::test]
+    async fn sub_techniques_follow_attack_id_not_concept_id() {
+        // Concept ids sort opposite to the attack-ids, as STIX UUIDs do.
+        let fx = Fx {
+            tactics: vec![tactic("ta2", "x--2", Some("TA0002"))],
+            techniques: vec![
+                tech("t", Some("T1059"), &["Windows"]),
+                tech("sub/z", Some("T1059.001"), &["Windows"]),
+                tech("sub/a", Some("T1059.002"), &["Windows"]),
+            ],
+            technique_tactics: vec![tt("t", "ta2"), tt("sub/z", "ta2"), tt("sub/a", "ta2")],
+            subs: vec![sub("sub/a", "t"), sub("sub/z", "t")],
+            ..Fx::default()
+        };
+        let s = skeleton(&fx.reader(), None).await.expect("skeleton");
+        assert_eq!(s.cells["t"].sub_techniques, ["sub/z", "sub/a"]);
+        assert_eq!(s.tactics[0].rows, [row("t", &["sub/z", "sub/a"])]);
     }
 
     #[tokio::test]
@@ -1176,6 +1229,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wrongly_typed_claim_field_is_malformed() {
+        for (name, value) in [
+            ("revoked", json!("yes")),
+            ("deprecated", json!(1)),
+            ("confidence", json!("high")),
+            ("retired_at", json!(true)),
+        ] {
+            let mut row = claim("b1", "logic/a", "t", Some("llm"), Some(0.5));
+            row[name] = value;
+            let graph = script(one_column(), vec![row], vec![], vec![]);
+            let got = matrix(
+                &graph,
+                &ActorId::new("alice"),
+                &present(),
+                &MatrixRequest::default(),
+            )
+            .await;
+            assert!(
+                matches!(got, Err(DetectError::Malformed(_))),
+                "{name}: {got:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn totals_count_a_multi_tactic_technique_once() {
         let fx = Fx {
             tactics: vec![
@@ -1248,6 +1326,14 @@ mod tests {
             }
             other => panic!("expected InvalidInput, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn no_sensor_file_and_a_platform_give_one_note() {
+        let m = on(one_column(), vec![], "Linux")
+            .await
+            .expect("attack platform");
+        assert_eq!(m.notes.len(), 1, "{:?}", m.notes);
     }
 
     #[tokio::test]

@@ -1767,10 +1767,6 @@ mod tests {
         }
     }
 
-    /// Invariants 1/2/8 guardrail: the record path must never reach into the
-    /// belief-write path or the semantic accelerator. This module names none of
-    /// those types (the guardrail doc-comment above is worded to avoid them, so
-    /// this is a real check, not a tautology).
     #[test]
     fn a_hook_error_keeps_unreachable_typed() {
         use gecko_extension_api::EpistemicError;
@@ -1784,6 +1780,10 @@ mod tests {
         ));
     }
 
+    /// Invariants 1/2/8 guardrail: the record path must never reach into the
+    /// belief-write path or the semantic accelerator. This module names none of
+    /// those types (the guardrail doc-comment above is worded to avoid them, so
+    /// this is a real check, not a tautology).
     #[test]
     fn syncer_stays_on_the_record_path() {
         // Scan only the production code (everything before this `#[cfg(test)]`

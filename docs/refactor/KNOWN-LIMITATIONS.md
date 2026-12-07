@@ -1065,11 +1065,13 @@ settings parses `gecko.toml`, or its own file, itself.
   spelling.
 - **The Navigator layer has no score or gradient.** Colors carry status (covered
   `#2ECC81`, blind `#E89B25`, unassessed `#8A94A6`, undetected and used by the overlay
-  `#5B6270`). Undetected cells are left out unless the overlay uses them, cells without an
-  ATT&CK id are skipped and counted in the layer's metadata, and an unclaimed parent of a
-  listed sub-technique gets a bare entry so Navigator opens it. The layer is written for
-  Navigator 5.3.2 and layer format 4.5, checked against MITRE's prose spec in tests; MITRE
-  publishes no JSON Schema for it.
+  `#5B6270`). Undetected cells are left out unless the overlay uses them, cells without a
+  valid ATT&CK technique id (`T####` or `T####.###`) are skipped and counted in the layer's
+  metadata, and an unclaimed parent of a listed sub-technique gets a bare entry so
+  Navigator opens it. `versions.attack` is the major version (`20` for 20.1), as Navigator
+  keys its datasets; the full version is in the layer's `attack_version` metadata and the
+  matrix's `attack_version`. The layer is written for Navigator 5.3.2 and layer format 4.5,
+  checked against MITRE's prose spec in tests; MITRE publishes no JSON Schema for it.
 - **A re-sync removes dropped `uses` links only.** STIX ingest skips relationships marked
   `revoked` or `x_mitre_deprecated`, and a re-sync deletes every `uses` link whose source
   is in the bundle but whose pair the bundle no longer asserts. Dropped links of the other

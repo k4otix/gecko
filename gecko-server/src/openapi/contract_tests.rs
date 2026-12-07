@@ -1142,7 +1142,7 @@ fn matrix_fixtures(add: &mut impl FnMut(&'static str, Value)) {
     };
     add("NavigatorMetadata", v(metadata.clone()));
     let versions = NavigatorVersions {
-        attack: Some("20.1".into()),
+        attack: Some("20".into()),
         navigator: "5.3.2".into(),
         layer: "4.5".into(),
     };

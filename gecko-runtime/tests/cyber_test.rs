@@ -1033,7 +1033,8 @@ mod matrix_reads {
     /// The walkthrough bundle plus an `enterprise-attack` matrix whose tactic order
     /// reverses the attack-ids, a collection at `20.1`, `T1070` on Windows and Linux
     /// in execution, and the group `G0016`, which uses `T1059.001` directly and
-    /// `T1053.005` through the tool `S0002`.
+    /// `T1053.005` through the tool `S0002`; it also uses the revoked tool `S9999`,
+    /// which uses `T1059`.
     pub(crate) fn with_matrix_extras() -> String {
         let mut bundle: Value = serde_json::from_str(&walkthrough::bundle()).unwrap();
         let objects = bundle["objects"].as_array_mut().unwrap();
@@ -1050,9 +1051,11 @@ mod matrix_reads {
         let persistence = by_attack_id(objects, "TA0003");
         let t1059_001 = by_attack_id(objects, "T1059.001");
         let t1053_005 = by_attack_id(objects, "T1053.005");
+        let t1059 = by_attack_id(objects, "T1059");
         let ext = |id: &str| json!([{ "source_name": "mitre-attack", "external_id": id }]);
         let group = "intrusion-set--71000000-0000-4000-8000-000000000003";
         let tool = "tool--71000000-0000-4000-8000-000000000004";
+        let revoked_tool = "tool--71000000-0000-4000-8000-000000000006";
         let sro = |n: u32, source: &str, target: &str| {
             json!({ "type": "relationship",
                     "id": format!("relationship--71000000-0000-4000-8000-{n:012}"),
@@ -1079,6 +1082,10 @@ mod matrix_reads {
             sro(10, group, &t1059_001),
             sro(11, group, tool),
             sro(12, tool, &t1053_005),
+            json!({ "type": "tool", "id": revoked_tool, "name": "Old Tool", "revoked": true,
+                    "external_references": ext("S9999") }),
+            sro(13, group, revoked_tool),
+            sro(14, revoked_tool, &t1059),
         ]);
         bundle.to_string()
     }
@@ -1243,13 +1250,41 @@ mod matrix_reads {
         assert_eq!(then.known_at, Some(known));
     }
 
+    /// Ends belief `belief`'s world-time validity at `end`, as if the claim had been
+    /// recorded with that end: a test-only write straight to its interval.
+    async fn end_validity(name: &str, belief: &str, end: DateTime<Utc>) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        let end = end.format("%Y-%m-%dT%H:%M:%S%.3f");
+        tx.query(format!(
+            "match $b isa belief, has concept-id \"{belief}\"; \
+                   $v isa belief-validity, links (subject: $b); \
+             insert $v has valid-to {end};"
+        ))
+        .await
+        .expect("end the validity");
+        tx.commit().await.expect("commit");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn matrix_known_at_alone_equals_as_of_and_known_at_equal() {
         let name = unique("gecko_cyber_matrix_known_alone");
         let _cleanup = Cleanup(name.clone());
         let db = cyber_runtime().database(&name);
         let _tmp = seed(&db, true).await;
-        let known = claimed_then_retracted(&db).await;
+        // A claim valid until just after `known`, so reading the world at `known`
+        // and reading it now give different matrices.
+        let belief = claim(&db, POWERSHELL, "T1059.001").await;
+        let known = Utc::now();
+        end_validity(&name, &belief, known + chrono::Duration::milliseconds(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
         let alone = read(
             &db,
@@ -1269,6 +1304,9 @@ mod matrix_reads {
         )
         .await;
         assert_eq!(alone.matrix, both.matrix);
+        assert_eq!(status(&alone, "T1059.001"), CellStatus::Covered);
+        let now = read(&db, MatrixOpts::default()).await;
+        assert_eq!(status(&now, "T1059.001"), CellStatus::Undetected);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1388,6 +1426,7 @@ mod matrix_reads {
                 via_software: true
             })
         );
+        // `T1059` is used only through the revoked tool `S9999`.
         assert_eq!(overlay_of("T1059"), None);
         let summary = marked.matrix.overlay.expect("summary");
         assert_eq!(summary.r#type, "intrusion-set");
@@ -1441,7 +1480,7 @@ mod matrix_reads {
             .await
             .expect("navigator");
         assert_eq!(layer.versions.layer, "4.5");
-        assert_eq!(layer.versions.attack.as_deref(), Some("20.1"));
+        assert_eq!(layer.versions.attack.as_deref(), Some("20"));
         assert_eq!(layer.domain, "enterprise-attack");
         let ids: Vec<&str> = layer
             .techniques

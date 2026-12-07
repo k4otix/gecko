@@ -472,6 +472,12 @@ async fn matrix_bad_platform_is_400() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
     assert_eq!(body["error"]["field"], "platform", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'Windows'")),
+        "{body}"
+    );
     let (status, body) = cyber(Method::GET, &db.0, "matrix?platform=Windows", None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["platform"], "Windows", "{body}");

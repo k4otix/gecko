@@ -96,6 +96,24 @@ pub struct NavigatorMetadata {
     pub value: String,
 }
 
+/// Whether `id` is an ATT&CK technique id, `T` and four digits, optionally `.` and
+/// three: the only `techniqueID` Navigator matches.
+pub(crate) fn is_attack_id(id: &str) -> bool {
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    match id.strip_prefix('T') {
+        Some(rest) => match rest.split_once('.') {
+            Some((main, sub)) => digits(main, 4) && digits(sub, 3),
+            None => digits(rest, 4),
+        },
+        None => false,
+    }
+}
+
+/// The ATT&CK major version, as Navigator keys its datasets: `20` for `20.1`.
+fn major_version(version: &str) -> String {
+    version.split('.').next().unwrap_or(version).to_string()
+}
+
 fn item(name: &str, value: impl Into<String>) -> NavigatorMetadata {
     NavigatorMetadata {
         name: name.into(),
@@ -190,21 +208,22 @@ pub fn layer(
     matrix: &Matrix,
 ) -> NavigatorLayer {
     let wanted = |c: &MatrixCell| c.status != CellStatus::Undetected || used(c);
+    let valid_id = |c: &MatrixCell| c.attack_id.as_deref().is_some_and(is_attack_id);
     let listed: BTreeSet<&str> = matrix
         .techniques
         .iter()
-        .filter(|c| c.attack_id.is_some() && wanted(c))
+        .filter(|c| valid_id(c) && wanted(c))
         .map(|c| c.concept_id.as_str())
         .collect();
     let skipped = matrix
         .techniques
         .iter()
-        .filter(|c| c.attack_id.is_none() && wanted(c))
+        .filter(|c| !valid_id(c) && wanted(c))
         .count();
 
     let mut techniques = Vec::new();
     for cell in &matrix.techniques {
-        let Some(technique_id) = cell.attack_id.clone() else {
+        let Some(technique_id) = cell.attack_id.clone().filter(|id| is_attack_id(id)) else {
             continue;
         };
         let shows = cell
@@ -239,10 +258,13 @@ pub fn layer(
 
     let mut metadata = vec![item("database", database), item("actor", actor)];
     if let Some(t) = as_of {
-        metadata.push(item("as of", stamp(t)));
+        metadata.push(item("as_of", stamp(t)));
     }
     if let Some(t) = known_at {
-        metadata.push(item("known at", stamp(t)));
+        metadata.push(item("known_at", stamp(t)));
+    }
+    if let Some(version) = &matrix.attack_version {
+        metadata.push(item("attack_version", version.clone()));
     }
     metadata.push(item(
         "basis",
@@ -300,7 +322,7 @@ pub fn layer(
         });
     }
     metadata.push(item(
-        "cells skipped without an attack-id",
+        "cells skipped without a valid attack-id",
         skipped.to_string(),
     ));
 
@@ -317,7 +339,7 @@ pub fn layer(
     NavigatorLayer {
         name,
         versions: NavigatorVersions {
-            attack: matrix.attack_version.clone(),
+            attack: matrix.attack_version.as_deref().map(major_version),
             navigator: NAVIGATOR_VERSION.into(),
             layer: LAYER_VERSION.into(),
         },
@@ -437,8 +459,13 @@ mod tests {
         let l = render(&matrix(vec![]));
         assert_eq!(l.versions.navigator, "5.3.2");
         assert_eq!(l.versions.layer, "4.5");
-        assert_eq!(l.versions.attack.as_deref(), Some("20.1"));
+        // Navigator keys its ATT&CK datasets by major version; the full one is metadata.
+        assert_eq!(l.versions.attack.as_deref(), Some("20"));
+        assert_eq!(meta(&l.metadata, "attack_version"), Some("20.1"));
         assert_eq!(l.domain, "enterprise-attack");
+        let mut major = matrix(vec![]);
+        major.attack_version = Some("18".into());
+        assert_eq!(render(&major).versions.attack.as_deref(), Some("18"));
         let mut m = matrix(vec![]);
         m.attack_version = None;
         let json = serde_json::to_value(render(&m)).unwrap();
@@ -494,7 +521,7 @@ mod tests {
         ]));
         assert_eq!(ids(&l), ["T1000"]);
         assert_eq!(
-            meta(&l.metadata, "cells skipped without an attack-id"),
+            meta(&l.metadata, "cells skipped without a valid attack-id"),
             Some("1")
         );
     }
@@ -528,14 +555,6 @@ mod tests {
 
     #[test]
     fn every_technique_id_matches_the_attack_pattern() {
-        fn is_attack_id(id: &str) -> bool {
-            let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
-            match id.strip_prefix('T').map(|r| r.split_once('.')) {
-                Some(Some((main, sub))) => digits(main, 4) && digits(sub, 3),
-                Some(None) => digits(&id[1..], 4),
-                None => false,
-            }
-        }
         let mut parent = cell("p", Some("T1059"), CellStatus::Undetected);
         parent.sub_techniques = vec!["s".into()];
         let mut sub = claimed("s", "T1059.001", CellStatus::Covered);
@@ -544,10 +563,19 @@ mod tests {
             parent,
             sub,
             claimed("a", "T1000", CellStatus::Blind),
+            claimed("c", "CUSTOM-1", CellStatus::Covered),
+            claimed("d", "T10000", CellStatus::Covered),
         ]));
-        assert!(!l.techniques.is_empty());
-        for t in &l.techniques {
-            assert!(is_attack_id(&t.technique_id), "{}", t.technique_id);
+        assert_eq!(ids(&l), ["T1000", "T1059", "T1059.001"]);
+        assert_eq!(
+            meta(&l.metadata, "cells skipped without a valid attack-id"),
+            Some("2")
+        );
+        for id in ["T1059", "T1059.001"] {
+            assert!(is_attack_id(id), "{id}");
+        }
+        for id in ["CUSTOM-1", "T10000", "T1059.01", "t1059", "T1059.", ""] {
+            assert!(!is_attack_id(id), "{id}");
         }
     }
 
@@ -668,10 +696,8 @@ mod tests {
             l.description
         );
         assert_eq!(meta(&l.metadata, "database"), Some("db"));
-        assert_eq!(
-            meta(&l.metadata, "as_of").or(meta(&l.metadata, "as of")),
-            Some("2026-01-01T00:00:00Z")
-        );
+        assert_eq!(meta(&l.metadata, "as_of"), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(meta(&l.metadata, "known_at"), Some("2026-01-01T00:00:00Z"));
         assert!(meta(&l.metadata, "basis").unwrap().contains("as-recorded"));
         assert!(l.name.starts_with("GECKO coverage — db"), "{}", l.name);
     }
