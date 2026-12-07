@@ -107,14 +107,15 @@ impl MemWriter {
     }
 
     /// The checks a belief assertion passes before any graph I/O: the write policy's
-    /// method and tier caps, then the confidence, evidence and validity window.
+    /// method and tier caps, the method's own tier ceiling, then the confidence,
+    /// evidence and validity window. Returns the tier and window start to write.
     pub(super) fn precheck_assert(
         &self,
         ctx: &RunContext,
         draft: &BeliefDraft,
         evidence: &[MemId],
         method: DerivationMethod,
-    ) -> Result<()> {
+    ) -> Result<CheckedAssert> {
         if !self.write_policy.allows_method(method) {
             let allowed: Vec<&str> = WritePolicy::AGENT_METHODS
                 .iter()
@@ -126,13 +127,32 @@ impl MemWriter {
                 allowed.join(", ")
             )));
         }
-        if let Some(tier) = draft.entrenchment {
-            self.check_tier(tier)?;
+        let entrenchment = draft
+            .entrenchment
+            .unwrap_or_else(|| Entrenchment::for_method(method));
+        let ceiling = assert_ceiling(method);
+        if entrenchment.strength() > ceiling.strength() {
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "a belief derived by '{}' may claim at most '{}', not '{}'",
+                method.as_str(),
+                ceiling.as_str(),
+                entrenchment.as_str()
+            )));
         }
-        validate_confidence(draft.confidence, Some(method))?;
+        self.check_tier(entrenchment)?;
+        let confidence_method = if entrenchment == Entrenchment::Llm {
+            DerivationMethod::LlmSynthesis
+        } else {
+            method
+        };
+        validate_confidence(draft.confidence, Some(confidence_method))?;
         validate_evidence(evidence)?;
-        let vf = draft_valid_from(ctx, draft);
-        validate_window(vf, draft.valid_to)
+        let valid_from = draft_valid_from(ctx, draft);
+        validate_window(valid_from, draft.valid_to)?;
+        Ok(CheckedAssert {
+            entrenchment,
+            valid_from,
+        })
     }
 
     /// Refuses writing a belief at `tier` above the write policy's tier cap.
@@ -171,9 +191,10 @@ impl MemWriter {
         id: &MemId,
         evidence: &[MemId],
         method: DerivationMethod,
+        checked: &CheckedAssert,
     ) -> BeliefOps {
-        let window = Some((draft_valid_from(ctx, b), b.valid_to));
-        let mut ops = tql::insert_belief_ops(ctx, b, id, tql::entrenchment_for(method), window);
+        let window = Some((checked.valid_from, b.valid_to));
+        let mut ops = tql::insert_belief_ops(ctx, b, id, checked.entrenchment, window);
         let derivation =
             tql::derivation_op(id, &ctx.actor, evidence, method, b.confidence).map(|deriv| {
                 ops.push(deriv);
@@ -214,6 +235,22 @@ impl MemWriter {
             derivation,
             provenance,
         }
+    }
+}
+
+/// What [`MemWriter::precheck_assert`] settled for an assertion: the tier it is
+/// written at and the start of its world-time window.
+pub(super) struct CheckedAssert {
+    pub(super) entrenchment: Entrenchment,
+    pub(super) valid_from: DateTime,
+}
+
+/// The highest tier a belief derived by `method` may claim: a human assertion may
+/// claim any tier, every other method its own.
+fn assert_ceiling(method: DerivationMethod) -> Entrenchment {
+    match method {
+        DerivationMethod::HumanAssertion => Entrenchment::Axiom,
+        other => Entrenchment::for_method(other),
     }
 }
 
@@ -329,15 +366,15 @@ impl EpistemicWriter for MemWriter {
         evidence: &[MemId],
         method: DerivationMethod,
     ) -> Result<MemId> {
-        self.precheck_assert(ctx, &b, evidence, method)?;
-        let vf = draft_valid_from(ctx, &b);
+        let checked = self.precheck_assert(ctx, &b, evidence, method)?;
+        let vf = checked.valid_from;
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
             ops,
             derivation,
             provenance,
-        } = self.belief_ops(ctx, &b, &id, evidence, method);
+        } = self.belief_ops(ctx, &b, &id, evidence, method, &checked);
         let stamp = self.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             name_missing_provenance(e, &provenance, &id)
@@ -402,12 +439,9 @@ impl EpistemicWriter for MemWriter {
         }
         // `None` inherits the old tier as stored, which can never rank below it.
         let new_tier = capped_tier.or(new.entrenchment);
-        let new_entrenchment: &str = match new_tier {
-            Some(tier) => tier.as_str(),
-            None => old_raw.as_deref().unwrap_or("inferred"),
-        };
+        let new_entrenchment = new_tier.or(old_tier).unwrap_or(Entrenchment::Inferred);
         // A capped tier's confidence was checked before the read.
-        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm.as_str() {
+        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
         // An unknown or absent old tier ranks least, so it never blocks a supersede.
@@ -415,8 +449,9 @@ impl EpistemicWriter for MemWriter {
             && tier.strength() < old_tier.map_or(0, |t| t.strength())
         {
             return Err(EpistemicError::EntrenchmentViolation(format!(
-                "a '{new_entrenchment}' belief cannot supersede a more-entrenched \
-                     '{old_ent}' belief (invariant 7)"
+                "a '{}' belief cannot supersede a more-entrenched \
+                     '{old_ent}' belief (invariant 7)",
+                new_entrenchment.as_str()
             )));
         }
         let eff = match window {

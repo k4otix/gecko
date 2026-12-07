@@ -24,12 +24,6 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
     }
 }
 
-/// Entrenchment tier implied by a derivation method (invariant 7 flavour: how
-/// defeasible the resulting belief is).
-pub(crate) fn entrenchment_for(method: DerivationMethod) -> &'static str {
-    Entrenchment::for_method(method).as_str()
-}
-
 /// Reads the stored `entrenchment` attribute of a belief `visible-to` `actor`, by
 /// concept-id (invariant-7 guard input). `None` when the belief is absent, not
 /// visible to `actor`, or carries no entrenchment.
@@ -265,7 +259,7 @@ pub(crate) fn insert_belief_ops(
     ctx: &RunContext,
     b: &BeliefDraft,
     id: &MemId,
-    entrenchment: &str,
+    entrenchment: Entrenchment,
     window: Option<(DateTime, Option<DateTime>)>,
 ) -> Vec<GraphWrite> {
     let mut p = Params::new();
@@ -276,7 +270,7 @@ pub(crate) fn insert_belief_ops(
     p.s("aid", ctx.actor.0.clone());
     p.s("kind", origin_kind(&ctx.source));
     p.s("vis", b.visibility.as_str());
-    p.s("ent", entrenchment);
+    p.s("ent", entrenchment.as_str());
     p.f("sal", b.confidence.unwrap_or(0.5));
     p.f("ba", 1.0);
     let conf_frag = if let Some(c) = b.confidence {

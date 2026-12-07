@@ -119,8 +119,9 @@ pub struct BeliefDraft {
     /// [`supersede`](EpistemicWriter::supersede): when set, it is the new belief's
     /// entrenchment (and the supersede is rejected if it ranks *below* the belief it
     /// would replace). When `None`, `supersede` inherits the old belief's tier (a
-    /// revision preserves entrenchment) and `assert_belief` derives it from the
-    /// [`DerivationMethod`].
+    /// revision preserves entrenchment). The tier to write; on assert it may not rank
+    /// above the derivation method's tier, except that a human assertion may claim
+    /// `axiom`, and `None` takes the method's tier.
     #[serde(default)]
     pub entrenchment: Option<Entrenchment>,
     /// Start of the world-time window; `None` is the run's `occurred_at`.

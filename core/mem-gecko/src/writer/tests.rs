@@ -494,14 +494,17 @@ fn belief_ops_reports_the_derivation_index() {
         .with_retrieval_provenance(true);
     let id = MemId::new("mem/bel/1");
     let ev = [MemId::new("mem/ep/1")];
-    let built = w.belief_ops(&ctx(), &belief(), &id, &ev, LlmSynthesis);
+    let checked = w
+        .precheck_assert(&ctx(), &belief(), &ev, LlmSynthesis)
+        .unwrap();
+    let built = w.belief_ops(&ctx(), &belief(), &id, &ev, LlmSynthesis, &checked);
     let at = built.derivation.expect("evidence ⇒ a derivation op");
     assert_eq!(
         built.ops[at],
         crate::tql::derivation_op(&id, &ctx().actor, &ev, LlmSynthesis, belief().confidence)
             .unwrap()
     );
-    let none = w.belief_ops(&ctx(), &belief(), &id, &[], LlmSynthesis);
+    let none = w.belief_ops(&ctx(), &belief(), &id, &[], LlmSynthesis, &checked);
     assert_eq!(none.derivation, None);
 }
 
@@ -1119,8 +1122,18 @@ mod edges {
         let calls = store.write_calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "one transaction");
         let ops = &calls[0];
+        let checked = w
+            .precheck_assert(&c, &belief(), &[], DerivationMethod::TypeJoin)
+            .unwrap();
         let base = w
-            .belief_ops(&c, &belief(), &id, &[], DerivationMethod::TypeJoin)
+            .belief_ops(
+                &c,
+                &belief(),
+                &id,
+                &[],
+                DerivationMethod::TypeJoin,
+                &checked,
+            )
             .ops;
         assert_eq!(ops.len(), base.len() + 2);
         assert_eq!(queries(&ops[..base.len()]), queries(&base));
@@ -2717,6 +2730,45 @@ mod write_policy {
             assert!(violation(err).contains(e.as_str()));
             untouched(&s);
         }
+    }
+
+    #[tokio::test]
+    async fn assert_refuses_a_tier_above_the_method_ceiling() {
+        use DerivationMethod::*;
+        let cases = [
+            (LlmSynthesis, Entrenchment::ToolDerived),
+            (LlmSynthesis, Entrenchment::Inferred),
+            (ExternalTool, Entrenchment::UserStated),
+        ];
+        for (m, e) in cases {
+            for policy in [WritePolicy::Unrestricted, WritePolicy::Agent] {
+                let s = store(vec![]);
+                let w = MemWriter::without_index(s.clone()).with_write_policy(policy);
+                let err = w
+                    .assert_belief(&ctx(), tiered(e), &[], m)
+                    .await
+                    .expect_err("refused");
+                let msg = violation(err);
+                assert!(msg.contains(e.as_str()), "{msg}");
+                nothing_written(&s);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn assert_refuses_full_confidence_at_the_llm_tier() {
+        let s = store(vec![]);
+        let draft = BeliefDraft {
+            entrenchment: Some(Entrenchment::Llm),
+            confidence: Some(1.0),
+            ..belief()
+        };
+        let err = MemWriter::without_index(s.clone())
+            .assert_belief(&ctx(), draft, &[], DerivationMethod::HumanAssertion)
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+        nothing_written(&s);
     }
 
     async fn supersede(w: &MemWriter, draft: BeliefDraft) -> Result<Superseded> {
