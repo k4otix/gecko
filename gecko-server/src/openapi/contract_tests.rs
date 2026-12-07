@@ -364,7 +364,6 @@ fn concept_detail() -> ConceptDetail {
         children: strings(&["playbooks/a/child"]),
         linked_beliefs: linked_beliefs(),
         linked_beliefs_truncated: true,
-        linked_beliefs_note: None,
     }
 }
 
@@ -375,11 +374,6 @@ fn concept_details() -> Vec<ConceptDetail> {
         metadata_raw: Some("[1, 2]".into()),
         linked_beliefs: Vec::new(),
         linked_beliefs_truncated: false,
-        linked_beliefs_note: Some(
-            "the memory schema predates belief-validity intervals; run schema-init or a \
-             sync to migrate it"
-                .into(),
-        ),
         ..concept_detail()
     };
     let bare = ConceptDetail {
@@ -410,7 +404,6 @@ fn concept_details() -> Vec<ConceptDetail> {
         children: Vec::new(),
         linked_beliefs: Vec::new(),
         linked_beliefs_truncated: false,
-        linked_beliefs_note: None,
     };
     vec![concept_detail(), raw, bare]
 }
@@ -449,7 +442,7 @@ fn belief_rows() -> Vec<BeliefRow> {
         ),
         row(
             "b-4",
-            BeliefState::Contested,
+            BeliefState::Asserted,
             Some(Entrenchment::Inferred),
             Visibility::Shared,
         ),
@@ -548,7 +541,7 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
         AnomalyRow {
             id: "a-2".into(),
             condition: Some("the cache is warm and cold".into()),
-            created_at: Some(at("2026-12-02T10:00:00Z")),
+            created_at: at("2026-12-02T10:00:00Z"),
             status: AnomalyStatus::Active,
             claims: rows[..2].to_vec(),
             run_id: Some("run-1".into()),
@@ -556,7 +549,7 @@ fn anomaly_rows() -> Vec<AnomalyRow> {
         AnomalyRow {
             id: "a-1".into(),
             condition: None,
-            created_at: None,
+            created_at: at("2026-12-02T09:00:00Z"),
             status: AnomalyStatus::Resolved,
             claims: rows[2..4].to_vec(),
             run_id: None,
@@ -584,7 +577,7 @@ fn supersession() -> SupersessionLink {
 fn contradiction() -> ContradictionView {
     ContradictionView {
         peers: strings(&["b-9"]),
-        created_at: Some(at("2026-12-01T11:00:00Z")),
+        created_at: at("2026-12-01T11:00:00Z"),
     }
 }
 
@@ -812,13 +805,13 @@ fn run_contradictions() -> Vec<RunContradiction> {
             anomaly: "mem/anom/1".into(),
             condition: Some("same host".into()),
             claims: strings(&["b-1", "b-2"]),
-            created_at: Some(at("2026-12-01T12:00:00Z")),
+            created_at: at("2026-12-01T12:00:00Z"),
         },
         RunContradiction {
             anomaly: "mem/anom/2".into(),
             condition: None,
             claims: strings(&["b-1", "b-3"]),
-            created_at: None,
+            created_at: at("2026-12-01T13:00:00Z"),
         },
     ]
 }
@@ -2166,10 +2159,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     add("RunRestsOnSection", v(&view.rests_on));
     add("RunContradictionSection", v(&view.contradictions));
     add("RunView", v(&view));
-    for note in [
-        None,
-        Some("this database's memory schema predates run facts".to_string()),
-    ] {
+    for more in [true, false] {
         add(
             "RunListOutcome",
             v(RunListOutcome {
@@ -2183,10 +2173,9 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                             counts: run_counts(),
                         })
                         .collect(),
-                    has_more: note.is_none(),
-                    next_cursor: note.is_none().then(|| "01J00000000000000000000000".into()),
+                    has_more: more,
+                    next_cursor: more.then(|| "01J00000000000000000000000".into()),
                 },
-                note: note.clone(),
             }),
         );
         add(
@@ -2195,7 +2184,6 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 database: db(),
                 actor: actor(),
                 run: run_view(),
-                note,
             }),
         );
     }
@@ -2218,11 +2206,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
         add("AnomalyStatus", v(a.status));
         add("AnomalyRow", v(a));
     }
-    for note in [
-        None,
-        Some("the memory schema predates belief-validity intervals".to_string()),
-    ] {
-        let more = note.is_none();
+    for more in [true, false] {
         add(
             "TimelineOutcome",
             v(TimelineOutcome {
@@ -2233,7 +2217,6 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                     has_more: more,
                     next_cursor: more.then(|| "00ff".into()),
                 },
-                note: note.clone(),
             }),
         );
         add(
@@ -2248,7 +2231,6 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                     removed_total: if more { 150 } else { 0 },
                     truncated: more,
                 },
-                note: note.clone(),
             }),
         );
         add(
@@ -2261,7 +2243,6 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                     has_more: more,
                     next_cursor: more.then(|| "00ff".into()),
                 },
-                note,
             }),
         );
     }

@@ -5,14 +5,13 @@ use std::num::NonZeroUsize;
 
 use chrono::Utc;
 use gecko_extension_api::ActorId;
-use mem_gecko::reads::{self, ReadScope, RunPage, RunQuery, RunSchema, RunView};
+use mem_gecko::reads::{self, ReadScope, RunPage, RunQuery, RunView};
 use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::config::ActorName;
 use crate::error::RuntimeError;
 use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
-use crate::ops::knowledge::{ConceptAttrs, PRE_BITEMPORAL_NOTE};
 use crate::ops::{at_most, non_blank};
 
 /// The most runs one list page may ask for.
@@ -21,10 +20,6 @@ pub const MAX_RUN_PAGE: usize = 100;
 pub const DEFAULT_RUN_PAGE: usize = reads::DEFAULT_RUN_PAGE.get();
 /// The longest run id a read accepts.
 pub const MAX_RUN_ID_LEN: usize = 256;
-
-/// The note on a database whose memory schema records no run facts.
-const RUN_FACTS_NOTE: &str = "this database's memory schema predates run facts; \
-     run `gecko schema-init` or a sync to record and filter them";
 
 /// What to list. Each filter matches a run's recorded facts, and they combine with
 /// AND.
@@ -51,9 +46,6 @@ pub struct RunListOutcome {
     pub actor: String,
     #[serde(flatten)]
     pub page: RunPage,
-    /// Set when the database's schema limits what the list can show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 /// One run's page.
@@ -64,30 +56,6 @@ pub struct RunDetail {
     /// The actor the page is read as; the run's own actor is `run.actor`.
     pub actor: String,
     pub run: RunView,
-    /// Set when the database's schema limits what the page can show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-/// How a run read answers on a schema with `attrs`.
-enum RunMode {
-    /// No memory schema: nothing to read.
-    NoBeliefTier,
-    /// A memory schema the reads cannot run on: nothing to read, and the note.
-    PreBitemporal,
-    /// Read, with what the schema lets the reads show.
-    Read(RunSchema),
-}
-
-fn run_mode(attrs: &ConceptAttrs) -> RunMode {
-    match (attrs.belief_tier, attrs.belief_validity) {
-        (false, _) => RunMode::NoBeliefTier,
-        (true, false) => RunMode::PreBitemporal,
-        (true, true) => RunMode::Read(RunSchema {
-            facts: attrs.run_facts,
-            retired_at: attrs.retired_at,
-        }),
-    }
 }
 
 /// The one answer for a run the actor cannot open, whatever the reason.
@@ -157,24 +125,6 @@ impl Database {
             })
             .transpose()?;
         let doing = "listing runs";
-        let mut router = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
-        let outcome = |page: RunPage, note: Option<&str>| RunListOutcome {
-            database: self.name.clone(),
-            actor: self.actor.as_str().to_string(),
-            page,
-            note: note.map(str::to_string),
-        };
-        let empty = RunPage {
-            runs: Vec::new(),
-            has_more: false,
-            next_cursor: None,
-        };
-        let schema = match run_mode(&attrs) {
-            RunMode::NoBeliefTier => return Ok(outcome(empty, None)),
-            RunMode::PreBitemporal => return Ok(outcome(empty, Some(PRE_BITEMPORAL_NOTE))),
-            RunMode::Read(schema) => schema,
-        };
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
@@ -185,7 +135,7 @@ impl Database {
             limit,
             cursor,
         };
-        let mut page = reads::run_list(&scope, &query, schema)
+        let mut page = reads::run_list(&scope, &query)
             .await
             .map_err(|e| self.read_error(e, doing))?;
         // Every cursor leaves sealed, so none names a run, hidden or not.
@@ -193,31 +143,22 @@ impl Database {
             .next_cursor
             .map(|c| seal.seal(&bound, c.as_bytes()))
             .transpose()?;
-        Ok(outcome(page, (!schema.facts).then_some(RUN_FACTS_NOTE)))
+        Ok(RunListOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            page,
+        })
     }
 
     /// The page of run `run_id`, as this handle's actor sees it.
     pub async fn run_detail(&self, run_id: &str) -> Result<RunDetail, RuntimeError> {
         valid_run_id(run_id)?;
         let doing = "reading a run";
-        let mut router = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
-        let schema = match run_mode(&attrs) {
-            RunMode::NoBeliefTier => return Err(not_found(run_id)),
-            RunMode::PreBitemporal => {
-                return Err(RuntimeError::NotFound {
-                    resource: "run".to_string(),
-                    id: run_id.to_string(),
-                    message: format!("run `{run_id}` not found: {PRE_BITEMPORAL_NOTE}"),
-                });
-            }
-            RunMode::Read(schema) => schema,
-        };
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope =
             ReadScope::new(&reader, &actor, Utc::now()).with_key_hints(self.inner.key_hints());
-        let run = reads::run_page(&scope, run_id, schema)
+        let run = reads::run_page(&scope, run_id)
             .await
             .map_err(|e| self.read_error(e, doing))?
             .ok_or_else(|| not_found(run_id))?;
@@ -225,7 +166,6 @@ impl Database {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
             run,
-            note: (!schema.facts).then(|| RUN_FACTS_NOTE.to_string()),
         })
     }
 }

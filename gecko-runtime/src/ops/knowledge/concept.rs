@@ -3,6 +3,7 @@
 //! transaction.
 
 use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::db::TransactionReader;
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
 use super::concepts::{CONCEPT, ConceptRow, concept_row, row_fields};
-use super::{ConceptAttrs, PRE_BITEMPORAL_NOTE, datetime, optional_str, required};
+use super::{datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::non_blank;
@@ -27,17 +28,6 @@ pub const MAX_LINKED_BELIEFS: usize = 100;
 const LINKED_BELIEF_CAP: NonZeroUsize =
     NonZeroUsize::new(MAX_LINKED_BELIEFS).expect("MAX_LINKED_BELIEFS is not zero");
 
-/// How a concept detail answers its linked beliefs, by what the schema defines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkedBeliefMode {
-    /// No belief tier: an empty list and no note.
-    NoBeliefTier,
-    /// A belief tier the belief rows cannot be read from: an empty list and the note.
-    Note(&'static str),
-    /// Read the linked beliefs.
-    Read,
-}
-
 /// Classifies a failed belief-tier surface read on the server at `address`: a
 /// connection failure keeps its own class, and any other failure is a storage
 /// error, since the surface queries are the runtime's own.
@@ -47,15 +37,6 @@ fn surface_error(err: DbError, address: &str, doing: &str) -> RuntimeError {
             RuntimeError::from_db(err, address, Some(doing))
         }
         other => RuntimeError::storage(doing, other),
-    }
-}
-
-/// How the linked beliefs are answered on a schema with `attrs`.
-fn linked_belief_mode(attrs: ConceptAttrs) -> LinkedBeliefMode {
-    match (attrs.belief_tier, attrs.belief_validity) {
-        (false, _) => LinkedBeliefMode::NoBeliefTier,
-        (true, false) => LinkedBeliefMode::Note(PRE_BITEMPORAL_NOTE),
-        (true, true) => LinkedBeliefMode::Read,
     }
 }
 
@@ -215,9 +196,6 @@ pub struct ConceptDetail {
     pub linked_beliefs: Vec<LinkedBelief>,
     /// Whether more linked beliefs are visible than are listed.
     pub linked_beliefs_truncated: bool,
-    /// Why the linked beliefs could not be read, when they could not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_beliefs_note: Option<String>,
 }
 
 /// A concept's document: everything a [`ConceptDetail`] carries but the database,
@@ -277,58 +255,13 @@ pub struct ConceptDoc {
     pub children: Vec<String>,
 }
 
-/// `entry` when `defined`, else nothing.
-fn when(defined: bool, entry: &str) -> &str {
-    if defined { entry } else { "" }
-}
-
-/// The `fetch` stage of the detail read over `$c`, naming only the labels and role
-/// plays `attrs` says are defined; a section that needs an undefined one is left out
-/// and reads as empty.
-fn detail_fetch(attrs: ConceptAttrs) -> String {
-    let generated_by = when(attrs.generated_by, r#", "generated_by": $c.generated-by"#);
-    let timeout = when(attrs.timeout_ms, r#", "timeout": [ $c.timeout-ms ]"#);
-    let verifications = when(
-        attrs.verification,
-        r#",
-  "verifications": [ match $v isa verification, links (verified-concept: $c),
-                       has verified-by $vb, has verified-at $va;
-                     fetch { "by": $vb, "at": $va }; ]"#,
-    );
-    let supersession = when(
-        attrs.supersession,
-        r#",
-  "superseded_by": [ match $so isa concept-supersession,
-                       links (superseded-concept: $c, replacing-concept: $sr);
-                       $sr has concept-id $srid; fetch { "id": $srid }; ],
-  "supersedes": [ match $si isa concept-supersession,
-                    links (superseded-concept: $sd, replacing-concept: $c);
-                    $sd has concept-id $sdid; fetch { "id": $sdid }; ]"#,
-    );
-    let signals = when(
-        attrs.citation_signals,
-        r#",
-        "source_id": $ci.source-id, "source_title": $ci.source-title,
-        "source_author": $ci.source-author, "usage_count": $ci.usage-count,
-        "source_last_modified": $ci.source-last-modified,
-        "usage_window_from": $ci.usage-window-from,
-        "usage_window_to": $ci.usage-window-to"#,
-    );
-    // A concept target's id is a sub-query of its own: the target may be an
-    // external resource, which owns no `concept-id`.
-    let concept_target = when(
-        attrs.concept_cited,
-        r#",
-        "concept": [ match $ct has concept-id $ctid; fetch { "id": $ctid }; ]"#,
-    );
-    let cited_by = when(
-        attrs.concept_cited,
-        r#",
-  "cited_by": [ match $cb isa citation, links (citing-concept: $cs, cited-resource: $c);
-                $cs has concept-id $csid; fetch { "id": $csid }; ]"#,
-    );
-    format!(
-        r#"fetch {{
+/// The `fetch` stage of the detail read over `$c`. A citation target's concept id is a
+/// sub-query of its own: the target may be an external resource, which owns no
+/// `concept-id`.
+fn detail_fetch() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            r#"fetch {{
 {row},
   "body": $c.body,
   "code": [ $c.code-block ],
@@ -338,12 +271,31 @@ fn detail_fetch(attrs: ConceptAttrs) -> String {
   "timestamp": $c.timestamp,
   "synced_at": $c.synced-at,
   "file_hash": $c.file-hash,
-  "metadata": $c.metadata-json{generated_by}{timeout}{verifications}{supersession},
+  "metadata": $c.metadata-json,
+  "generated_by": $c.generated-by,
+  "timeout": [ $c.timeout-ms ],
+  "verifications": [ match $v isa verification, links (verified-concept: $c),
+                       has verified-by $vb, has verified-at $va;
+                     fetch {{ "by": $vb, "at": $va }}; ],
+  "superseded_by": [ match $so isa concept-supersession,
+                       links (superseded-concept: $c, replacing-concept: $sr);
+                       $sr has concept-id $srid; fetch {{ "id": $srid }}; ],
+  "supersedes": [ match $si isa concept-supersession,
+                    links (superseded-concept: $sd, replacing-concept: $c);
+                    $sd has concept-id $sdid; fetch {{ "id": $sdid }}; ],
   "citations": [ match $ci isa citation, links (citing-concept: $c, cited-resource: $ct);
     fetch {{
-        "url": [ match $ct has target-url $ctu; fetch {{ "u": $ctu }}; ]{concept_target},
-        "link_text": $ci.link-text{signals}
-    }}; ]{cited_by},
+        "url": [ match $ct has target-url $ctu; fetch {{ "u": $ctu }}; ],
+        "concept": [ match $ct has concept-id $ctid; fetch {{ "id": $ctid }}; ],
+        "link_text": $ci.link-text,
+        "source_id": $ci.source-id, "source_title": $ci.source-title,
+        "source_author": $ci.source-author, "usage_count": $ci.usage-count,
+        "source_last_modified": $ci.source-last-modified,
+        "usage_window_from": $ci.usage-window-from,
+        "usage_window_to": $ci.usage-window-to
+    }}; ],
+  "cited_by": [ match $cb isa citation, links (citing-concept: $cs, cited-resource: $c);
+                $cs has concept-id $csid; fetch {{ "id": $csid }}; ],
   "links_out": [ match $lo isa concept-link, links (source: $c, target: $lot);
                  $lot has concept-id $lotid;
                  fetch {{ "id": $lotid, "text": $lo.link-text }}; ],
@@ -355,8 +307,10 @@ fn detail_fetch(attrs: ConceptAttrs) -> String {
   "children": [ match $hc isa hierarchy, links (parent: $c, child: $hcc);
                 $hcc has concept-id $hcid; fetch {{ "id": $hcid }}; ]
 }};"#,
-        row = row_fields(attrs)
-    )
+            row = row_fields()
+        )
+    });
+    &TEXT
 }
 
 /// The list `field` of the `noun` document `doc`: absent or null is empty; anything
@@ -553,7 +507,6 @@ impl ConceptDetail {
             children,
             linked_beliefs: Vec::new(),
             linked_beliefs_truncated: false,
-            linked_beliefs_note: None,
         }
     }
 }
@@ -564,7 +517,6 @@ impl Database {
     pub(crate) async fn concept_doc_on(
         &self,
         reader: &TransactionReader,
-        attrs: ConceptAttrs,
         id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<ConceptDoc>, RuntimeError> {
@@ -573,7 +525,7 @@ impl Database {
             "given $id: string;\n\
              match $c isa concept, has concept-id $cid; $cid == $id;\n\
              $c isa! $t; let $et = label($t);\n{}",
-            detail_fetch(attrs)
+            detail_fetch()
         );
         let docs = reader
             .read(
@@ -599,7 +551,6 @@ impl Database {
         let doing = "reading a concept";
         let now = Utc::now();
         let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
         let handle = db
             .graph_handle()
             .await
@@ -608,7 +559,7 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;
         let doc = self
-            .concept_doc_on(&reader, attrs, id, now)
+            .concept_doc_on(&reader, id, now)
             .await?
             .ok_or_else(|| RuntimeError::NotFound {
                 resource: "concept".to_string(),
@@ -617,31 +568,24 @@ impl Database {
             })?;
         let mut detail =
             ConceptDetail::from_doc(self.name.clone(), self.actor.as_str().to_string(), doc);
-        match linked_belief_mode(attrs) {
-            LinkedBeliefMode::NoBeliefTier => {}
-            LinkedBeliefMode::Note(note) => detail.linked_beliefs_note = Some(note.to_string()),
-            LinkedBeliefMode::Read => {
-                let doing = "reading linked beliefs";
-                // The surface is schema, not data, so it is read in its own transaction.
-                let surface = async {
-                    let tx = handle.begin_read().await?;
-                    belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT).await
-                }
-                .await
-                .map_err(|e| {
-                    self.inner
-                        .with_mode(surface_error(e, &self.inner.address, doing))
-                })?;
-                let actor = ActorId::new(self.actor.as_str());
-                let scope = ReadScope::new(&reader, &actor, now);
-                let linked =
-                    reads::linked_beliefs(&scope, id, &surface.relations, LINKED_BELIEF_CAP)
-                        .await
-                        .map_err(|e| self.read_error(e, doing))?;
-                detail.linked_beliefs = linked.beliefs;
-                detail.linked_beliefs_truncated = linked.truncated;
-            }
+        let doing = "reading linked beliefs";
+        // The surface is schema, not data, so it is read in its own transaction.
+        let surface = async {
+            let tx = handle.begin_read().await?;
+            belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT).await
         }
+        .await
+        .map_err(|e| {
+            self.inner
+                .with_mode(surface_error(e, &self.inner.address, doing))
+        })?;
+        let actor = ActorId::new(self.actor.as_str());
+        let scope = ReadScope::new(&reader, &actor, now);
+        let linked = reads::linked_beliefs(&scope, id, &surface.relations, LINKED_BELIEF_CAP)
+            .await
+            .map_err(|e| self.read_error(e, doing))?;
+        detail.linked_beliefs = linked.beliefs;
+        detail.linked_beliefs_truncated = linked.truncated;
         Ok(detail)
     }
 }
@@ -650,16 +594,6 @@ impl Database {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn current() -> ConceptAttrs {
-        ConceptAttrs::from_schema(gecko_engine::db::CORE_SCHEMA)
-    }
-
-    fn pre_o2() -> ConceptAttrs {
-        ConceptAttrs::from_schema(include_str!(
-            "../../../tests/fixtures/core_schema_pre_o2.tql"
-        ))
-    }
 
     #[test]
     fn a_failed_surface_read_is_a_storage_error_unless_the_server_is_lost() {
@@ -688,8 +622,8 @@ mod tests {
     }
 
     #[test]
-    fn detail_fetch_names_only_defined_labels() {
-        let now = detail_fetch(current());
+    fn detail_fetch_names_every_section() {
+        let now = detail_fetch();
         for label in [
             "verification",
             "concept-supersession",
@@ -701,21 +635,6 @@ mod tests {
         ] {
             assert!(now.contains(label), "{label}: {now}");
         }
-        let old = detail_fetch(pre_o2());
-        for label in [
-            "verification",
-            "concept-supersession",
-            "source-id",
-            "generated-by",
-            "$ctid",
-            "cited_by",
-        ] {
-            assert!(!old.contains(label), "{label}: {old}");
-        }
-        assert!(
-            old.contains("target-url") && old.contains("timeout-ms"),
-            "{old}"
-        );
     }
 
     #[test]
@@ -860,32 +779,6 @@ mod tests {
         assert!(
             bad_citation.starts_with("citation field `url`"),
             "{bad_citation}"
-        );
-    }
-
-    #[test]
-    fn linked_belief_mode_follows_the_schema() {
-        let attrs = |belief_tier, belief_validity| ConceptAttrs {
-            belief_tier,
-            belief_validity,
-            ..current()
-        };
-        assert_eq!(
-            linked_belief_mode(attrs(false, false)),
-            LinkedBeliefMode::NoBeliefTier
-        );
-        assert_eq!(
-            linked_belief_mode(attrs(true, false)),
-            LinkedBeliefMode::Note(PRE_BITEMPORAL_NOTE)
-        );
-        assert_eq!(
-            linked_belief_mode(attrs(true, true)),
-            LinkedBeliefMode::Read
-        );
-        assert_eq!(
-            PRE_BITEMPORAL_NOTE,
-            "the memory schema predates belief-validity intervals; \
-             run schema-init or a sync to migrate it"
         );
     }
 

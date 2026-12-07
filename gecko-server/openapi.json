@@ -147,8 +147,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -271,10 +270,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the queue can show.",
-            "type": "string"
           }
         },
         "required": [
@@ -303,12 +298,9 @@
             ]
           },
           "created_at": {
-            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim; `None` when none is dated.",
+            "description": "The earliest `created-at` among the counted contradictions with a visible\nclaim.",
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "id": {
             "type": "string"
@@ -559,8 +551,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -711,8 +702,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -853,8 +843,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           }
@@ -1463,10 +1452,6 @@
             },
             "type": "array"
           },
-          "linked_beliefs_note": {
-            "description": "Why the linked beliefs could not be read, when they could not.",
-            "type": "string"
-          },
           "linked_beliefs_truncated": {
             "description": "Whether more linked beliefs are visible than are listed.",
             "type": "boolean"
@@ -2072,10 +2057,7 @@
         "properties": {
           "created_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "peers": {
             "items": {
@@ -2562,10 +2544,6 @@
             "type": "integer"
           },
           "database": {
-            "type": "string"
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the diff can show.",
             "type": "string"
           },
           "removed": {
@@ -3976,8 +3954,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -5156,7 +5133,6 @@
               "asserted",
               "retracted",
               "superseded",
-              "contested",
               null
             ],
             "type": [
@@ -5544,8 +5520,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -6074,8 +6049,7 @@
             "enum": [
               "asserted",
               "retracted",
-              "superseded",
-              "contested"
+              "superseded"
             ],
             "type": "string"
           },
@@ -6188,12 +6162,8 @@
             ]
           },
           "created_at": {
-            "description": "Absent on a contradiction recorded before its time was kept.",
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -6284,10 +6254,6 @@
           "database": {
             "type": "string"
           },
-          "note": {
-            "description": "Set when the database's schema limits what the page can show.",
-            "type": "string"
-          },
           "run": {
             "$ref": "#/components/schemas/RunView"
           }
@@ -6374,10 +6340,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the list can show.",
-            "type": "string"
           },
           "runs": {
             "items": {
@@ -8387,10 +8349,6 @@
               "string",
               "null"
             ]
-          },
-          "note": {
-            "description": "Set when the database's schema limits what the timeline can show.",
-            "type": "string"
           }
         },
         "required": [
@@ -12059,8 +12017,7 @@
               "enum": [
                 "asserted",
                 "retracted",
-                "superseded",
-                "contested"
+                "superseded"
               ],
               "type": "string"
             }

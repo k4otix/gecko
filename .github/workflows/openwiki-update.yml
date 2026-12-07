@@ -1,9 +1,10 @@
 name: OpenWiki Update
 
+# Manual only: it needs an `OPENAI_API_KEY` repository secret for the provider below (or
+# `OPENWIKI_PROVIDER`/`OPENWIKI_MODEL_ID` pointed at Claude with an `ANTHROPIC_API_KEY`).
+# Without one, run `openwiki code --update` locally.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 8 * * *"
 
 permissions:
   contents: write

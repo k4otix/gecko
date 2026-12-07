@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use gecko_extension_api::{GeckoExtension, HostImportDef, SchemaMigration};
+use gecko_extension_api::{GeckoExtension, HostImportDef};
 
 pub mod belief_edge;
 pub mod reads;
@@ -34,8 +34,6 @@ static MEM_SCHEMA: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or(MEM_FUNCTIONS);
     format!("{}\n{}", MEM_TYPES.trim_end(), functions_body)
 });
-
-pub use tql::{LEGACY_BELIEF_WINDOW_TRIGGER, MEM_MIGRATIONS};
 
 /// The root type of the belief tier mem's writer owns.
 pub const BELIEF_TIER_ROOT: &str = "memory-item";
@@ -72,10 +70,6 @@ impl GeckoExtension for MemGecko {
         &MEM_SCHEMA
     }
 
-    fn schema_migrations(&self) -> &[SchemaMigration] {
-        MEM_MIGRATIONS
-    }
-
     fn host_imports(&self) -> Vec<HostImportDef> {
         vec![]
     }
@@ -95,116 +89,6 @@ impl GeckoExtension for MemGecko {
 mod tests {
     use super::*;
 
-    use gecko_extension_api::before;
-    use gecko_extension_api::migration::deleted_labels_present;
-
-    #[test]
-    fn shipped_mem_schema_has_no_population_labels() {
-        let schema: &str = &MEM_SCHEMA;
-        let found = deleted_labels_present(
-            schema,
-            &[
-                "entity population",
-                "relation scoped",
-                "relation population-member",
-                "isa population",
-                "isa scoped",
-                "scoped:",
-                "population-member:",
-                "scoped-belief",
-                "spec-dialect",
-                "spec-text",
-                "spec-hash",
-                "computed-at",
-                "population-members",
-                "population-members-at",
-                "blast-radius-at",
-                "blast-step-at",
-            ],
-        );
-        assert!(
-            found.is_empty(),
-            "the shipped mem schema still declares {found:?}"
-        );
-        assert!(schema.contains("fun blast-radius($r: memory-item) -> { memory-item }"));
-    }
-
-    #[test]
-    fn shipped_mem_schema_declares_no_consolidation_labels() {
-        let found = deleted_labels_present(
-            &MEM_SCHEMA,
-            &[
-                "consolidation-state",
-                "consolidation-action",
-                "relation consolidation-step",
-                "consolidation-step:",
-            ],
-        );
-        assert!(
-            found.is_empty(),
-            "the shipped mem schema still declares {found:?}"
-        );
-    }
-
-    #[test]
-    fn shipped_mem_schema_declares_no_divergence_labels() {
-        let found = deleted_labels_present(
-            &MEM_SCHEMA,
-            &[
-                "entity divergence-exception",
-                "relation divergence-precedence",
-                "divergence-precedence:",
-                "exception-scope",
-                "exception-belief",
-            ],
-        );
-        assert!(
-            found.is_empty(),
-            "the shipped mem schema still declares {found:?}"
-        );
-    }
-
-    #[test]
-    fn shipped_mem_schema_declares_no_diet_labels() {
-        let found = deleted_labels_present(
-            &MEM_SCHEMA,
-            &[
-                "entity intention",
-                "entity working-set",
-                "entity playbook",
-                "entity learned-constraint",
-                "relation goal-hierarchy",
-                "relation execution",
-                "relation tool-invocation",
-                "relation contextualizes",
-                "relation evidence",
-                "relation justification",
-                "relation support",
-                "relation attack",
-                "goal-hierarchy:",
-                "execution:",
-                "tool-invocation:",
-                "contextualizes:",
-                "evidence:",
-                "justification:",
-                "support:",
-                "attack:",
-                "execution-status",
-                "stability-tier",
-                "corroboration-count",
-                "justification-status",
-                "tool-name",
-                "attribute deadline",
-                "owns deadline",
-                "has deadline",
-            ],
-        );
-        assert!(
-            found.is_empty(),
-            "the shipped mem schema still declares {found:?}"
-        );
-    }
-
     #[test]
     fn shipped_queries_use_current_relation_syntax() {
         use gecko_extension_api::relation_syntax::deprecated_relation_lines;
@@ -219,44 +103,6 @@ mod tests {
                 "{file} writes a role list before `isa` at lines {lines:?}; write `rel (roles)`"
             );
         }
-    }
-
-    #[test]
-    fn mem_migrations_pass_check_migrations() {
-        // Each cleanup deletes only rows missing a role the shipped schema requires,
-        // each update clamps a ranged attribute, each `undefine @doc` clears text the
-        // shipped `define` replaces, and each `redefine` installs shipped text.
-        gecko_extension_api::migration::check_migrations(MEM_MIGRATIONS, &MEM_SCHEMA)
-            .unwrap_or_else(|e| {
-                panic!("a mem migration is out of step with the shipped schema: {e}")
-            });
-    }
-
-    fn shape_of(tql: &'static str) -> Result<(), String> {
-        let m = before("mem/test-entry", "text no schema holds", tql);
-        gecko_extension_api::migration::check_migrations(&[m], &MEM_SCHEMA)
-    }
-
-    #[test]
-    fn a_cleanup_naming_an_optional_shipped_role_is_rejected() {
-        let err = shape_of(
-            "match $r isa prediction-resolution; not { $r links (predicted-belief: $x); }; delete $r;",
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("does not require role predicted-belief"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn an_update_reaches_a_range_through_the_supertype_and_refuses_an_unranged_one() {
-        shape_of("match $r isa belief, has access-count $c; $c < 0; update $r has access-count 0;")
-            .expect("memory-item's `owns access-count` carries a @range");
-        let err =
-            shape_of("match $r isa belief, has salience $s; $s > 1.0; update $r has salience 1.0;")
-                .unwrap_err();
-        assert!(err.contains("carries no `@range`"), "{err}");
     }
 
     #[test]
@@ -298,7 +144,7 @@ mod tests {
         let schema: &str = &MEM_SCHEMA;
         // belief-state enum.
         assert!(schema.contains(
-            r#"attribute belief-state value string @values("asserted", "retracted", "superseded", "contested");"#
+            r#"attribute belief-state value string @values("asserted", "retracted", "superseded");"#
         ));
         // derivation-method: the exact 7 kebab strings the Rust enum serializes
         // to (this is the contract). Assert each is present and the count is exactly 7.

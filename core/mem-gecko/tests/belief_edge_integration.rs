@@ -286,7 +286,7 @@ async fn expect_rows_counts_an_update() {
     let op = GraphWrite::single(
         "given $id: string;
          match $b isa belief, has concept-id $bc; $bc == $id;
-         update $b has belief-state \"contested\";",
+         update $b has belief-state \"superseded\";",
         vec!["id".into()],
         vec![GraphValue::String(id.0.clone())],
     )
@@ -304,7 +304,7 @@ async fn expect_rows_counts_an_update() {
         ))
         .await;
     assert_eq!(state.len(), 1);
-    assert_eq!(state[0]["s"], "contested");
+    assert_eq!(state[0]["s"], "superseded");
 
     fx.drop_db().await;
 }
@@ -385,7 +385,6 @@ fn registry(schema: &'static str, decls: &'static [BeliefEdgeDecl]) -> BeliefEdg
         &[ExtensionFragment {
             name: "probe-ext",
             schema,
-            migrations: &[],
             decls,
         }],
     )
@@ -961,11 +960,7 @@ mod card_edges {
         let reader = TransactionReader::open(handle).await.unwrap();
         let actor = ActorId::new("agent-1");
         let scope = ReadScope::new(&reader, &actor, chrono::Utc::now()).with_key_hints(&hints);
-        let schema = reads::RunSchema {
-            facts: true,
-            retired_at: true,
-        };
-        let page = reads::run_page(&scope, &ctx.run_id.to_string(), schema)
+        let page = reads::run_page(&scope, &ctx.run_id.to_string())
             .await
             .unwrap()
             .expect("the run is visible to its author");

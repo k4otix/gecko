@@ -12,7 +12,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::knowledge::{ConceptAttrs, optional_str};
+use crate::ops::knowledge::optional_str;
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
 use crate::ops::{at_most, non_blank};
@@ -206,17 +206,7 @@ pub(crate) fn bundle_guard() -> &'static str {
 
 /// The `fetch` stage of a playbook read: the summary fields, with `extra` entries
 /// (each starting with a comma) appended.
-fn summary_fetch(attrs: ConceptAttrs, extra: &str) -> String {
-    let status = if attrs.okf_status {
-        r#", "status": $c.okf-status"#
-    } else {
-        ""
-    };
-    let timeout = if attrs.timeout_ms {
-        r#", "timeout": [ $c.timeout-ms ]"#
-    } else {
-        ""
-    };
+fn summary_fetch(extra: &str) -> String {
     format!(
         r#"fetch {{
   "id": $cid,
@@ -224,7 +214,9 @@ fn summary_fetch(attrs: ConceptAttrs, extra: &str) -> String {
   "description": $c.description,
   "scopes": [ $c.scope ],
   "bundles": [ match $sk isa containment, links (container: $sb, member: $c);
-               $sb has bundle-name $sbn; fetch {{ "n": $sbn }}; ]{status}{timeout}{extra}
+               $sb has bundle-name $sbn; fetch {{ "n": $sbn }}; ],
+  "status": $c.okf-status,
+  "timeout": [ $c.timeout-ms ]{extra}
 }};"#
     )
 }
@@ -345,8 +337,7 @@ impl Database {
         let limit = opts.limit.map_or(DEFAULT_PLAYBOOK_PAGE, NonZeroUsize::get);
         at_most("limit", limit, MAX_PLAYBOOK_PAGE)?;
 
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
+        let db = self.inner.router(&self.name);
         let (mut bindings, mut guards) = (Vec::new(), String::new());
         if let Some(cursor) = opts.cursor {
             bindings.push(("cursor", Value::String(cursor)));
@@ -356,9 +347,7 @@ impl Database {
             bindings.push(("bundle", Value::String(bundle)));
             guards.push_str(bundle_guard());
         }
-        if attrs.retired_at {
-            guards.push_str("not { $c has retired-at $r; };\n");
-        }
+        guards.push_str("not { $c has retired-at $r; };\n");
         guards.push_str(&executable_guard());
         let (preamble, given) = given_row(bindings)?;
         // `limit` is a validated integer; TypeQL takes it inline. One row past the
@@ -367,7 +356,7 @@ impl Database {
             "{preamble}match $c isa concept, has concept-id $cid;\n{guards}\
              sort $cid asc; limit {};\n{}",
             limit + 1,
-            summary_fetch(attrs, "")
+            summary_fetch("")
         );
 
         let open = self.open_query_on(db, &tql, given, refused_read).await?;
@@ -406,18 +395,11 @@ impl Database {
     /// refuse is reported in its `timeout`, not as an error.
     pub async fn playbook(&self, concept_id: &str) -> Result<PlaybookDetail, RuntimeError> {
         non_blank("concept_id", concept_id)?;
-        let mut db = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut db).await?;
-        let retired = if attrs.retired_at {
-            r#", "retired": [ $c.retired-at ]"#
-        } else {
-            ""
-        };
+        let db = self.inner.router(&self.name);
         let tql = format!(
             "given $id: string;\nmatch $c isa concept, has concept-id $cid; $cid == $id;\n{}",
             summary_fetch(
-                attrs,
-                &format!(r#", "body": $c.body, "code": [ $c.code-block ]{retired}"#)
+                r#", "body": $c.body, "code": [ $c.code-block ], "retired": [ $c.retired-at ]"#
             )
         );
         let (_, given) = given_row(vec![("id", Value::String(concept_id.to_string()))])?;

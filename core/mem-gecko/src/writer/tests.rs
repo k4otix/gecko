@@ -772,13 +772,11 @@ mod edges {
                 ExtensionFragment {
                     name: "probe-ext",
                     schema: PROBE_SCHEMA,
-                    migrations: &[],
                     decls: PROBE_DECLS,
                 },
                 ExtensionFragment {
                     name: "y",
                     schema: Y_SCHEMA,
-                    migrations: &[],
                     decls: Y_DECLS,
                 },
             ],

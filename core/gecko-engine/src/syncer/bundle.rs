@@ -47,7 +47,7 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use gecko_extension_api::{EpistemicError, GraphWrite, SyncHook};
 
 use crate::db::graph_store::{TxReader, run_writes};
-use crate::db::required::{defines_attribute, defines_relation, required_attributes};
+use crate::db::required::required_attributes;
 use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
@@ -272,16 +272,6 @@ async fn sync_in_one_transaction(
     }) {
         return Err(DbError::InvalidTimeout { concept_id, value });
     }
-    // One schema read serves the retirement step and the OKF guards: a library
-    // caller may sync against a schema that predates `verification`, `okf-version`,
-    // `concept-supersession`, `okf-license` or `source-id`, and a query naming an
-    // undefined type fails to parse.
-    let schema = db.database_schema().await?;
-    let has_verification = defines_attribute(&schema, "verified-by");
-    let has_okf_version = defines_attribute(&schema, "okf-version");
-    let has_supersession = defines_relation(&schema, "concept-supersession");
-    let has_okf_license = defines_attribute(&schema, "okf-license");
-    let has_source_id = defines_attribute(&schema, "source-id");
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
@@ -383,7 +373,7 @@ async fn sync_in_one_transaction(
     }
 
     // 4. Ensure the bundle entity and its metadata.
-    upsert_bundle(&tx, manifest, has_okf_version, has_okf_license, now).await?;
+    upsert_bundle(&tx, manifest, now).await?;
 
     // 5. Garbage-collect orphans: retire those this bundle owns alone that a
     //    belief edge references (unless already retired), delete the rest it owns
@@ -404,7 +394,9 @@ async fn sync_in_one_transaction(
         .filter(|id| !stored.get(*id).is_some_and(|s| s.retired))
         .collect();
     if !retire_ids.is_empty() {
-        let required = required_attributes(&schema)?;
+        // Only a retirement needs the schema: it keeps the attributes each concept's
+        // type requires, including those of extension subtypes.
+        let required = required_attributes(&db.database_schema().await?)?;
         retire_concepts(&tx, &retire_ids, &surface, &required, now).await?;
     }
     delete_concepts_gc(&tx, &delete_ids, &surface).await?;
@@ -421,7 +413,7 @@ async fn sync_in_one_transaction(
         .iter()
         .map(|&i| manifest.concepts[i].concept_id.as_str())
         .collect();
-    clear_concept_content(&tx, &update_ids, has_verification, has_supersession).await?;
+    clear_concept_content(&tx, &update_ids).await?;
 
     insert_concept_entities(&tx, &new_concepts).await?;
     attach_concept_content(&tx, &write_concepts).await?;
@@ -437,7 +429,7 @@ async fn sync_in_one_transaction(
     // 8. Hierarchy, links, citations (idempotent via not-exists guards).
     create_hierarchy(&tx, manifest).await?;
     let links_attempted = create_links(&tx, manifest).await?;
-    let citations_attempted = create_citations(&tx, manifest, has_source_id).await?;
+    let citations_attempted = create_citations(&tx, manifest).await?;
     let supersessions_attempted = create_supersessions(&tx, manifest).await?;
 
     // 9. Extension writes share the transaction, so they commit or roll back with it.
@@ -530,15 +522,10 @@ async fn run_rows(
 /// Ensures this sync's bundle entity exists (keyed on bundle-name), sets its
 /// `bundle-path` once (machine-local provenance), and replaces its `title`,
 /// `description`, `okf-version` and `okf-license` with the values the bundle declares
-/// now. `has_okf_version` and `has_okf_license` say whether the schema defines those
-/// attributes; without one, its delete is skipped, and a bundle that declares the
-/// value fails the sync on the insert. It also replaces `synced-at` with `now`, so
-/// every sync leaves exactly one stamp.
+/// now. It also replaces `synced-at` with `now`, so every sync leaves exactly one stamp.
 async fn upsert_bundle(
     tx: &Transaction,
     manifest: &OkfBundle,
-    has_okf_version: bool,
-    has_okf_license: bool,
     now: DateTime<Utc>,
 ) -> Result<(), DbError> {
     run_rows(
@@ -564,13 +551,13 @@ async fn upsert_bundle(
     )
     .await?;
 
-    for (attr, value, defined) in [
-        ("title", &manifest.bundle_title, true),
-        ("description", &manifest.bundle_description, true),
-        ("okf-version", &manifest.okf_version, has_okf_version),
-        ("okf-license", &manifest.bundle_license, has_okf_license),
+    for (attr, value) in [
+        ("title", &manifest.bundle_title),
+        ("description", &manifest.bundle_description),
+        ("okf-version", &manifest.okf_version),
+        ("okf-license", &manifest.bundle_license),
     ] {
-        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref(), defined).await?;
+        replace_bundle_attr(tx, &manifest.bundle_name, attr, value.as_deref()).await?;
     }
 
     run_rows(
@@ -595,30 +582,27 @@ async fn upsert_bundle(
     Ok(())
 }
 
-/// Replaces the bundle `name`'s `attr` with `value`: deletes the stored value when the
-/// schema defines `attr` (`defined`), then inserts `value` when there is one. `attr`
-/// is one of [`upsert_bundle`]'s fixed labels, never input.
+/// Replaces the bundle `name`'s `attr` with `value`: deletes the stored value, then
+/// inserts `value` when there is one. `attr` is one of [`upsert_bundle`]'s fixed
+/// labels, never input.
 async fn replace_bundle_attr(
     tx: &Transaction,
     name: &str,
     attr: &str,
     value: Option<&str>,
-    defined: bool,
 ) -> Result<(), DbError> {
-    if defined {
-        run_rows(
-            tx,
-            &format!(
-                "given $name: string; \
-                 match $b isa bundle, has bundle-name $bn; $bn == $name; \
-                       $b has {attr} $v; \
-                 delete has $v of $b;"
-            ),
-            &["name"],
-            vec![vec![str_entry(name)]],
-        )
-        .await?;
-    }
+    run_rows(
+        tx,
+        &format!(
+            "given $name: string; \
+             match $b isa bundle, has bundle-name $bn; $bn == $name; \
+                   $b has {attr} $v; \
+             delete has $v of $b;"
+        ),
+        &["name"],
+        vec![vec![str_entry(name)]],
+    )
+    .await?;
     if let Some(value) = value {
         run_rows(
             tx,
@@ -1007,12 +991,7 @@ async fn retire_concepts(
 /// concept's OUTGOING links/citations; attributes are re-attached from the
 /// current file by [`attach_concept_content`] and outgoing links/citations are
 /// re-derived by [`create_links`] and [`create_citations`].
-async fn clear_concept_content(
-    tx: &Transaction,
-    ids: &[&str],
-    has_verification: bool,
-    has_supersession: bool,
-) -> Result<(), DbError> {
+async fn clear_concept_content(tx: &Transaction, ids: &[&str]) -> Result<(), DbError> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -1055,32 +1034,28 @@ async fn clear_concept_content(
 
     // Remove outgoing supersessions (re-derived from the new frontmatter). Incoming
     // ones are left intact.
-    if has_supersession {
-        run_rows(
-            tx,
-            "given $id: string; \
-             match $c isa concept, has concept-id $cid; $cid == $id; \
-                   $s isa concept-supersession, links (superseded-concept: $c); \
-             delete $s;",
-            &["id"],
-            rows(),
-        )
-        .await?;
-    }
+    run_rows(
+        tx,
+        "given $id: string; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+               $s isa concept-supersession, links (superseded-concept: $c); \
+         delete $s;",
+        &["id"],
+        rows(),
+    )
+    .await?;
 
     // Remove the verification events (re-derived from the new frontmatter).
-    if has_verification {
-        run_rows(
-            tx,
-            "given $id: string; \
-             match $c isa concept, has concept-id $cid; $cid == $id; \
-                   $v isa verification, links (verified-concept: $c); \
-             delete $v;",
-            &["id"],
-            rows(),
-        )
-        .await?;
-    }
+    run_rows(
+        tx,
+        "given $id: string; \
+         match $c isa concept, has concept-id $cid; $cid == $id; \
+               $v isa verification, links (verified-concept: $c); \
+         delete $v;",
+        &["id"],
+        rows(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1322,9 +1297,7 @@ async fn attach_verifications(tx: &Transaction, concepts: &[&OkfConcept]) -> Res
 }
 
 /// Attaches the integer attribute `attr` to each concept `value` gives one. A concept
-/// with none is skipped, and no query runs when none has one: a sync into a database
-/// whose schema lacks `attr` succeeds only while no concept carries it (`gecko sync`
-/// applies the schemas first, so it always has `attr`).
+/// with none is skipped, and no query runs when none has one.
 async fn attach_integer(
     tx: &Transaction,
     concepts: &[&OkfConcept],
@@ -1515,14 +1488,8 @@ async fn create_supersessions(tx: &Transaction, manifest: &OkfBundle) -> Result<
 /// attempted.
 ///
 /// The parser already gives one citation per key; the dedup here keeps one write
-/// from carrying two rows the `not` guard cannot tell apart. `has_source_id` says
-/// whether the schema defines `source-id`: the guard for an edge without one names
-/// it only then, so a body-link citation still syncs against an older schema.
-async fn create_citations(
-    tx: &Transaction,
-    manifest: &OkfBundle,
-    has_source_id: bool,
-) -> Result<usize, DbError> {
+/// from carrying two rows the `not` guard cannot tell apart.
+async fn create_citations(tx: &Transaction, manifest: &OkfBundle) -> Result<usize, DbError> {
     let mut seen: BTreeSet<(&str, bool, &str, Option<&str>)> = BTreeSet::new();
     let edges: Vec<&OkfCitation> = manifest
         .citations
@@ -1551,12 +1518,8 @@ async fn create_citations(
     )
     .await?;
 
-    let unkeyed_guard = if has_source_id {
-        "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
-               not { $cit has source-id $x; }; };"
-    } else {
-        "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); };"
-    };
+    let unkeyed_guard = "not { $cit isa citation, links (citing-concept: $s, cited-resource: $t); \
+                               not { $cit has source-id $x; }; };";
     for concept_target in [true, false] {
         let target_match = if concept_target {
             "$t isa concept, has concept-id $tid; $tid == $tgt;"

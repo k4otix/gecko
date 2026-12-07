@@ -24,7 +24,6 @@ constructor the Assembler can register:
 | --- | --- |
 | `name()` | Stable identifier, e.g. `"cyber-gecko"`. Used for host-call routing and the S3 scope prefix. |
 | `schema()` | The extension's TypeQL, applied after core + mem in registration order. Return `""` for none. |
-| `schema_migrations()` | Migrations that bring an earlier version of the schema forward on an existing database, applied before `schema()`. |
 | `belief_edges()` | Declares the relations this extension writes alongside a belief, through `BeliefEdgeWriter`. |
 | `host_imports()` | Declares the callable host functions (`HostImportDef { name, description }`). |
 | `call_import(name, args)` | **Synchronous** dispatch for host imports that need nothing but their arguments. |
@@ -118,18 +117,20 @@ is written, so a layer reports it to the playbook as the call's error.
   greenfield sentence (no plan/epic tags). Attribute-level `@doc` is currently left to
   the source `#` comments; type/role/function coverage is the convention.
 - **`alias` is a reserved word.** The belief-edge registry refuses an extension fragment
-  (or migration) that contains the token `alias` anywhere, so don't use it as a label.
-- **No type or role renames.** The registry also refuses a fragment or migration that
+  that contains the token `alias` anywhere, so don't use it as a label.
+- **No type or role renames.** The registry also refuses a fragment that
   renames a type or role (`redefine <type> label <new>;`,
   `redefine <relation>:<role> label <new>;`), including the extension's own types: it
   resolves every type by the label the fragments declare.
-- **No modifying core or mem.** The registry refuses an extension fragment or migration
+- **No modifying core or mem.** The registry refuses an extension fragment
   that `undefine`s or `redefine`s anything core or mem introduces, or that defines a
   function with a core or mem function name. It runs before any extension schema is
   applied (`schema-init`, `sync`, `sync-stix`) and again when `run` builds the bridge.
-- **Changing your own functions.** Edit them in your `define` fragment; the engine
-  redefines changed functions itself. An explicit `redefine fun` whose body names a core
-  or mem type is refused.
+- **A schema is a `define` fragment.** The registry refuses any `undefine` or `redefine`
+  statement in it. There are no schema migrations during alpha (D-ALPHA): edit your
+  `define` fragment, and a database built on the earlier text is dropped and
+  re-initialized (`gecko drop <db>`, `gecko schema-init --database <db>`). Functions are
+  the exception: the engine redefines changed functions itself on an existing database.
 - **A domain function never reads `belief-state` or interval attributes to decide whether
   a claim counts.** It calls mem's `holds-at($b, $now)` (present state) or
   `held-as-of($b, $vt, $tt)` (as of a recorded time), and takes `$now` as a parameter
@@ -146,7 +147,7 @@ is written, so a layer reports it to the playbook as the call's error.
   declaration names. Never a player's other attributes, so a document's `body` stays
   off the card.
 - **Retiring a belief edge** cannot be done from an extension fragment. It is a reviewed
-  change to the fragments, applied to a fresh database or by a migration that mem reviews.
+  change to the fragments, applied to a rebuilt database.
 - **`@meta("key","value")` (client-readable schema metadata) is deliberately unused.**
   It only pays off when an *unknown-at-compile-time* client reads the schema; GECKO
   composes its schema at compile time and its current clients never introspect it. Two

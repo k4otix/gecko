@@ -24,15 +24,6 @@ pub use page::run_page;
 /// The most items one section of a run page holds.
 pub const RUN_SECTION_CAP: usize = 100;
 
-/// What the database's schema lets a run view read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunSchema {
-    /// `doc-run` owns the run facts (`run-actor` and the rest).
-    pub facts: bool,
-    /// `concept` owns `retired-at`.
-    pub retired_at: bool,
-}
-
 /// What a run recorded about itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -165,8 +156,7 @@ pub struct RunContradiction {
     pub condition: Option<String>,
     /// The visible claims, sorted; at least two.
     pub claims: Vec<String>,
-    /// Absent on a contradiction recorded before its time was kept.
-    pub created_at: Option<DateTime>,
+    pub created_at: DateTime,
 }
 
 /// One run and everything it wrote that the reader can see.

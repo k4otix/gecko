@@ -518,7 +518,7 @@ pub(crate) fn build_extensions(
 }
 
 /// Builds the belief-edge registry from the core schema and every extension, refusing
-/// any extension schema or migration that modifies what core or mem introduces. Run
+/// any extension schema that modifies what core or mem introduces. Run
 /// before any extension schema reaches the database.
 pub(crate) fn check_extension_schemas(
     core_schema: &str,
@@ -528,7 +528,7 @@ pub(crate) fn check_extension_schemas(
         .map_err(|e| RuntimeError::schema("extension schema check", e))
 }
 
-/// An extension whose migration undefines the `belief` type, for registry-refusal tests.
+/// An extension whose schema undefines the `belief` type, for registry-refusal tests.
 #[cfg(test)]
 pub(crate) struct BadExt;
 
@@ -539,16 +539,7 @@ impl GeckoExtension for BadExt {
     }
 
     fn schema(&self) -> &str {
-        "define entity bad-thing;"
-    }
-
-    fn schema_migrations(&self) -> &[gecko_extension_api::SchemaMigration] {
-        const MIGRATIONS: &[gecko_extension_api::SchemaMigration] = &[gecko_extension_api::before(
-            "bad-ext/undefine-belief",
-            "entity belief",
-            "undefine belief;",
-        )];
-        MIGRATIONS
+        "define entity bad-thing;\nundefine belief;"
     }
 
     fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {

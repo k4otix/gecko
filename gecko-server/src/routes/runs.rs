@@ -20,7 +20,7 @@ use crate::state::AppState;
 const TAG: &str = "runs";
 
 /// What a run list page asks for. Each filter matches a run's recorded facts, so a
-/// run recorded before they were kept matches none; they combine with AND.
+/// run with none recorded matches no filter; they combine with AND.
 #[derive(Deserialize, JsonSchema)]
 pub struct RunListQuery {
     /// Runs this actor ran.

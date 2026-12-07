@@ -9,32 +9,23 @@ use gecko_extension_api::{
     EpistemicWriter, MemId, ProvenanceSource, RecallQuery, RunContext, RunId, Visibility,
 };
 use mem_gecko::MemWriter;
-use mem_gecko::reads::{self, ConceptStatus, ReadScope, RunSchema, RunView};
+use mem_gecko::reads::{self, ConceptStatus, ReadScope, RunView};
 
 use super::support::{Fixture, StubEmbedder, StubIndex, belief_vis, ctx_at, dt};
 
 pub(crate) const NOW: &str = "2026-06-01T00:00:00Z";
 pub(crate) const AT: &str = "2026-02-01T00:00:00Z";
-pub(crate) const FULL: RunSchema = RunSchema {
-    facts: true,
-    retired_at: true,
-};
 
-pub(crate) async fn page_with(
-    fx: &Fixture,
-    actor: &str,
-    run: &str,
-    schema: RunSchema,
-) -> Option<RunView> {
+pub(crate) async fn page_with(fx: &Fixture, actor: &str, run: &str) -> Option<RunView> {
     let handle = fx.shared.lock().await.graph_handle().await.unwrap();
     let reader = TransactionReader::open(handle).await.unwrap();
     let actor = ActorId::new(actor);
     let scope = ReadScope::new(&reader, &actor, dt(NOW));
-    reads::run_page(&scope, run, schema).await.unwrap()
+    reads::run_page(&scope, run).await.unwrap()
 }
 
 pub(crate) async fn page_as(fx: &Fixture, actor: &str, ctx: &RunContext) -> Option<RunView> {
-    page_with(fx, actor, &ctx.run_id.to_string(), FULL).await
+    page_with(fx, actor, &ctx.run_id.to_string()).await
 }
 
 pub(crate) async fn assert_in(
@@ -129,7 +120,6 @@ async fn a_run_page_shows_its_beliefs_episodes_and_contradictions() {
         v.sort();
         v
     });
-    assert!(c.created_at.is_some());
     assert!(!page.beliefs.has_more);
     fx.drop_db().await;
 }
@@ -199,7 +189,7 @@ async fn a_run_with_only_hidden_items_is_none() {
 async fn an_unknown_run_is_none() {
     let fx = Fixture::new().await;
     assert!(
-        page_with(&fx, "agent-1", &RunId::new().to_string(), FULL)
+        page_with(&fx, "agent-1", &RunId::new().to_string())
             .await
             .is_none()
     );
@@ -239,19 +229,6 @@ async fn concept_status_is_live_retired_or_missing() {
     assert!(retired.concept.unwrap().retired_at.is_some());
     let gone = page_as(&fx, "agent-1", &runs[2]).await.unwrap();
     assert_eq!(status(&gone), Some(ConceptStatus::Missing));
-    let no_retired_at = page_with(
-        &fx,
-        "agent-1",
-        &runs[1].run_id.to_string(),
-        RunSchema {
-            facts: true,
-            retired_at: false,
-        },
-    )
-    .await
-    .unwrap();
-    let c = no_retired_at.concept.unwrap();
-    assert_eq!((c.status, c.retired_at), (ConceptStatus::Live, None));
     fx.drop_db().await;
 }
 
@@ -518,7 +495,7 @@ async fn list_as(fx: &Fixture, actor: &str, q: &reads::RunQuery) -> reads::RunPa
     let reader = TransactionReader::open(handle).await.unwrap();
     let actor = ActorId::new(actor);
     let scope = ReadScope::new(&reader, &actor, dt(NOW));
-    reads::run_list(&scope, q, FULL).await.unwrap()
+    reads::run_list(&scope, q).await.unwrap()
 }
 
 fn query(limit: usize) -> reads::RunQuery {
@@ -568,9 +545,7 @@ async fn runs_list_newest_first_with_counts() {
     assert!(!page.has_more);
     assert_eq!(page.next_cursor, None);
     for row in &page.runs {
-        let view = page_with(&fx, "agent-2", &row.facts.run_id, FULL)
-            .await
-            .unwrap();
+        let view = page_with(&fx, "agent-2", &row.facts.run_id).await.unwrap();
         assert_eq!(row.counts.beliefs as usize, view.beliefs.items.len());
         assert_eq!(row.counts.episodes, 0, "the episodes are private");
         assert_eq!(row.facts.actor.as_deref(), Some("agent-1"));
@@ -740,9 +715,7 @@ async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
             let reader = TransactionReader::open(handle).await.unwrap();
             let actor = ActorId::new("agent-2");
             let scope = ReadScope::new(&reader, &actor, dt(NOW));
-            reads::run_list_within(&scope, &q, FULL, bounds)
-                .await
-                .unwrap()
+            reads::run_list_within(&scope, &q, bounds).await.unwrap()
         }
     };
 
@@ -820,9 +793,7 @@ async fn bounded_pages(fx: &Fixture, limit: usize, bounds: reads::ScanBounds) ->
         let reader = TransactionReader::open(handle).await.unwrap();
         let actor = ActorId::new("agent-2");
         let scope = ReadScope::new(&reader, &actor, dt(NOW));
-        let page = reads::run_list_within(&scope, &q, FULL, bounds)
-            .await
-            .unwrap();
+        let page = reads::run_list_within(&scope, &q, bounds).await.unwrap();
         pages.push(run_ids(&page));
         match page.next_cursor {
             Some(c) => q.cursor = Some(c),

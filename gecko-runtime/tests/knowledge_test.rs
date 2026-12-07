@@ -1,5 +1,5 @@
 //! Knowledge and schema reads over a live TypeDB (`localhost:1729`): bundles,
-//! concepts and the schema text, on current and older schemas. Each test uses a
+//! concepts and the schema text. Each test uses a
 //! throwaway database; the real `gecko` database is never reached.
 
 use std::collections::BTreeSet;
@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
-use gecko_extension_api::{GraphValue, GraphWrite};
+use gecko_extension_api::{GeckoExtension, GraphValue, GraphWrite};
 use gecko_runtime::{
     ActorName, BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts,
     ConceptListOutcome, ConnectionOpts, Database, DerivationMethod, DeriveOpts, GeckoConfig,
@@ -19,11 +19,6 @@ use gecko_runtime::{
 };
 
 const LIVE: &str = "127.0.0.1:1729";
-
-/// A core schema with no OKF status, trust tier, staleness, provenance, version,
-/// license, verification, supersession or citation-signal labels, and no
-/// `concept plays citation:cited-resource` role-play.
-const PRE_O2_SCHEMA: &str = include_str!("fixtures/core_schema_pre_o2.tql");
 
 fn unique(prefix: &str) -> String {
     let ts = SystemTime::now()
@@ -133,26 +128,6 @@ async fn retire(db: &str, id: &str) {
     .await;
 }
 
-/// `CORE_SCHEMA` without `retired-at`, `timeout-ms` and `okf-status`: a database
-/// synced before they existed.
-fn legacy_schema() -> String {
-    let gone = ["retired-at", "timeout-ms", "okf-status"];
-    let schema: String = CORE_SCHEMA
-        .lines()
-        .filter(|l| {
-            let l = l.trim_start();
-            !gone.iter().any(|a| {
-                l.starts_with(&format!("attribute {a} ")) || l.starts_with(&format!("owns {a} "))
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    for a in gone {
-        assert!(!schema.contains(a), "the legacy schema still names {a}");
-    }
-    schema
-}
-
 /// Writes an OKF bundle `name` under `dir` with a root `index.md` declaring its
 /// metadata and one concept per entry of `concepts`, and returns its root.
 fn write_bundle(dir: &Path, name: &str, concepts: &[&str]) -> PathBuf {
@@ -227,23 +202,25 @@ async fn bundles_lists_metadata_and_counts() {
     );
 }
 
-/// A bundle and one contained concept, raw-inserted into a database on `schema`.
-async fn raw_rig(prefix: &str, schema: &str) -> (String, Cleanup) {
+/// A bundle and one contained concept with no OKF fields, raw-inserted into a database
+/// holding the core and mem schemas.
+async fn raw_rig(prefix: &str) -> (String, Cleanup) {
     let name = unique(prefix);
     let cleanup = Cleanup(name.clone());
-    shared()
-        .router(&name)
-        .apply_schema(schema)
+    let mut router = shared().router(&name);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    router
+        .apply_schema(mem_gecko::MemGecko::new().schema())
         .await
-        .expect("schema");
+        .expect("mem schema");
     insert_concept(&name, "notes/x").await;
     contain(&name, "raw", "notes/x").await;
     (name, cleanup)
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn bundles_on_a_pre_o2_schema() {
-    let (name, _cleanup) = raw_rig("gecko_kn_pre_o2", PRE_O2_SCHEMA).await;
+async fn a_raw_bundle_lists_without_metadata() {
+    let (name, _cleanup) = raw_rig("gecko_kn_raw_bundle").await;
     let out = runtime().database(&name).bundles().await.expect("bundles");
     assert_eq!(out.bundles.len(), 1, "{out:?}");
     let raw = &out.bundles[0];
@@ -254,20 +231,6 @@ async fn bundles_on_a_pre_o2_schema() {
     );
     assert_eq!((raw.live_concepts, raw.retired_concepts), (1, 0));
     assert_eq!(raw.synced_at, None);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn bundles_without_retired_at() {
-    let (name, _cleanup) = raw_rig("gecko_kn_legacy", &legacy_schema()).await;
-    let out = runtime().database(&name).bundles().await.expect("bundles");
-    assert_eq!(out.bundles.len(), 1, "{out:?}");
-    assert_eq!(
-        (
-            out.bundles[0].live_concepts,
-            out.bundles[0].retired_concepts
-        ),
-        (1, 0)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -765,8 +728,8 @@ async fn entity_type_names_the_exact_type() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concept_list_on_a_pre_o2_schema() {
-    let (name, _cleanup) = raw_rig("gecko_kn_list_pre_o2", PRE_O2_SCHEMA).await;
+async fn a_concept_without_okf_fields_lists_by_the_absence_rules() {
+    let (name, _cleanup) = raw_rig("gecko_kn_list_bare").await;
     raw_write(
         &name,
         "given $id: string; match $c isa concept, has concept-id == $id; \
@@ -807,19 +770,6 @@ async fn concept_list_on_a_pre_o2_schema() {
         (None, None, None)
     );
     assert!(!row.is_stale && !row.has_program, "{row:?}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn concept_list_without_retired_at() {
-    let (name, _cleanup) = raw_rig("gecko_kn_list_legacy", &legacy_schema()).await;
-    let db = runtime().database(&name);
-    let x = just(&["notes/x"]);
-    assert_eq!(ids_of(&db, retired(true)).await, just(&[]));
-    assert_eq!(ids_of(&db, retired(false)).await, x);
-    assert_eq!(ids_of(&db, ConceptListOpts::default()).await, x);
-    assert_eq!(ids_of(&db, status("stable")).await, x);
-    let out = db.concept_list(ConceptListOpts::default()).await.unwrap();
-    assert_eq!(out.concepts[0].retired_at, None);
 }
 
 /// Every id `opts` lists, paged one row at a time, asserting no page repeats or skips.
@@ -1099,7 +1049,7 @@ async fn metadata_falls_back_to_raw() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retired_concept_is_returned() {
-    let (name, _cleanup) = raw_rig("gecko_kn_retired", CORE_SCHEMA).await;
+    let (name, _cleanup) = raw_rig("gecko_kn_retired").await;
     retire(&name, "notes/x").await;
     let detail = runtime()
         .database(&name)
@@ -1112,7 +1062,7 @@ async fn a_retired_concept_is_returned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_or_blank_id_is_refused() {
-    let (name, _cleanup) = raw_rig("gecko_kn_unknown", CORE_SCHEMA).await;
+    let (name, _cleanup) = raw_rig("gecko_kn_unknown").await;
     let db = runtime().database(&name);
     match db.concept("notes/nope").await {
         Err(RuntimeError::NotFound { resource, id, .. }) => {
@@ -1129,8 +1079,8 @@ async fn an_unknown_or_blank_id_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concept_on_a_pre_o2_schema() {
-    let (name, _cleanup) = raw_rig("gecko_kn_detail_pre_o2", PRE_O2_SCHEMA).await;
+async fn a_concept_without_okf_fields_reads_its_external_citation() {
+    let (name, _cleanup) = raw_rig("gecko_kn_detail_bare").await;
     raw_write(
         &name,
         "insert $e isa external-resource, has target-url \"https://example.com/x\";",
@@ -1152,7 +1102,7 @@ async fn concept_on_a_pre_o2_schema() {
         .database(&name)
         .concept("notes/x")
         .await
-        .expect("concept on a pre-O2 schema");
+        .expect("a concept without OKF fields");
     assert_eq!(detail.citations.len(), 1, "{detail:?}");
     let citation = &detail.citations[0];
     assert_eq!(
@@ -1169,24 +1119,6 @@ async fn concept_on_a_pre_o2_schema() {
     );
     assert_eq!(detail.generated_by, None);
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn concept_without_retired_at_or_timeout() {
-    let (name, _cleanup) = raw_rig("gecko_kn_detail_legacy", &legacy_schema()).await;
-    let detail = runtime()
-        .database(&name)
-        .concept("notes/x")
-        .await
-        .expect("concept on a legacy schema");
-    assert_eq!(detail.row.retired_at, None);
-    assert_eq!(detail.timeout, PlaybookTimeout::Default);
-    assert_eq!(detail.row.okf_status, None);
-}
-
-/// The memory schema as it stood before belief-validity intervals.
-const MEM_TYPES_PRE_BITEMPORAL: &str = include_str!("fixtures/mem_types_pre_bitemporal.tql");
-const MEM_FUNCTIONS_PRE_BITEMPORAL: &str =
-    include_str!("fixtures/mem_functions_pre_bitemporal.tql");
 
 /// A `source-link` from the belief `belief` to the concept `concept`.
 async fn source_link(db: &str, belief: &str, concept: &str) {
@@ -1240,7 +1172,6 @@ async fn concept_lists_its_linked_belief() {
         Some("plain is plain")
     );
     assert!(!detail.linked_beliefs_truncated);
-    assert_eq!(detail.linked_beliefs_note, None);
 
     let bob = db.with_actor(ActorName::try_from("bob".to_string()).unwrap());
     let as_bob = bob
@@ -1249,46 +1180,16 @@ async fn concept_lists_its_linked_belief() {
         .expect("notes/plain as bob");
     assert_eq!(as_bob.actor, "bob");
     assert!(as_bob.linked_beliefs.is_empty(), "{as_bob:?}");
-    assert_eq!(as_bob.linked_beliefs_note, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_belief_tier_gives_an_empty_list() {
-    let (name, _cleanup) = raw_rig("gecko_kn_no_tier", CORE_SCHEMA).await;
+async fn a_concept_no_belief_names_has_an_empty_list() {
+    let (name, _cleanup) = raw_rig("gecko_kn_no_beliefs").await;
     let detail = runtime()
         .database(&name)
         .concept("notes/x")
         .await
-        .expect("concept without a belief tier");
+        .expect("a concept no belief names");
     assert!(detail.linked_beliefs.is_empty(), "{detail:?}");
     assert!(!detail.linked_beliefs_truncated);
-    assert_eq!(detail.linked_beliefs_note, None);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pre_bitemporal_memory_schema_gives_the_note() {
-    let (name, _cleanup) = raw_rig("gecko_kn_pre_bitemporal", CORE_SCHEMA).await;
-    let mut router = shared().router(&name);
-    router
-        .apply_schema(MEM_TYPES_PRE_BITEMPORAL)
-        .await
-        .expect("pre-bitemporal mem types");
-    router
-        .apply_schema(MEM_FUNCTIONS_PRE_BITEMPORAL)
-        .await
-        .expect("pre-bitemporal mem functions");
-    let detail = runtime()
-        .database(&name)
-        .concept("notes/x")
-        .await
-        .expect("concept on a pre-bitemporal memory schema");
-    assert!(detail.linked_beliefs.is_empty(), "{detail:?}");
-    assert!(!detail.linked_beliefs_truncated);
-    assert_eq!(
-        detail.linked_beliefs_note.as_deref(),
-        Some(
-            "the memory schema predates belief-validity intervals; \
-             run schema-init or a sync to migrate it"
-        )
-    );
 }

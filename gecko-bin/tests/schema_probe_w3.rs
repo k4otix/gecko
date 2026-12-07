@@ -319,7 +319,8 @@ async fn composed_schema_is_define_clean_with_cyber() {
              $hub isa anomaly, has concept-id "comp/c/hub";
              $bp isa belief, has concept-id "comp/c/BP", has belief-state "asserted";
              $bi isa belief, has concept-id "comp/c/BI", has belief-state "asserted";
-             contradiction (hub: $hub, claim: $bp, claim: $bi);"#,
+             contradiction (hub: $hub, claim: $bp, claim: $bi),
+               has created-at 2026-01-01T00:00:00;"#,
     )
     .await;
     let contradicting = read_concept_ids(

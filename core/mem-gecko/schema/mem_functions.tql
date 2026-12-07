@@ -251,7 +251,7 @@ define
           };
       return { $b, $change };
 
-  fun contested-as-of($b: belief, $tt: datetime) -> boolean @doc("True iff belief $b was a claim of a contradiction recorded at or before system time $tt; a contradiction with no created-at is not counted."):
+  fun contested-as-of($b: belief, $tt: datetime) -> boolean @doc("True iff belief $b was a claim of a contradiction recorded at or before system time $tt."):
       match
           $c isa contradiction, links (claim: $b), has created-at $ca;
           $ca <= $tt;

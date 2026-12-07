@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::Database;
 use crate::error::RuntimeError;
 use crate::ops::cursor::{CursorDomain, CursorScope, CursorSeal, invalid_cursor};
-use crate::ops::knowledge::{ConceptAttrs, PRE_BITEMPORAL_NOTE};
 use crate::ops::{at_most, non_blank};
 
 /// The most entries one timeline or anomaly page may ask for.
@@ -44,9 +43,6 @@ pub struct TimelineOutcome {
     pub actor: String,
     #[serde(flatten)]
     pub page: TimelinePage,
-    /// Set when the database's schema limits what the timeline can show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 /// The two recorded times to compare.
@@ -70,9 +66,6 @@ pub struct DiffOutcome {
     pub actor: String,
     #[serde(flatten)]
     pub diff: BeliefDiff,
-    /// Set when the database's schema limits what the diff can show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
 }
 
 /// Which page of the anomaly queue to read.
@@ -99,19 +92,6 @@ pub struct AnomalyListOutcome {
     pub actor: String,
     #[serde(flatten)]
     pub page: AnomalyPage,
-    /// Set when the database's schema limits what the queue can show.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
-/// How an audit read answers on a schema with `attrs`: `Err` with the note (if any)
-/// to return an empty result with, `Ok` to read.
-fn audit_mode(attrs: &ConceptAttrs) -> Result<(), Option<&'static str>> {
-    match (attrs.belief_tier, attrs.belief_validity) {
-        (false, _) => Err(None),
-        (true, false) => Err(Some(PRE_BITEMPORAL_NOTE)),
-        (true, true) => Ok(()),
-    }
 }
 
 /// Refuses a blank cursor and a limit over [`MAX_AUDIT_PAGE`]; the page size.
@@ -161,22 +141,6 @@ impl Database {
             .map(|c| open_timeline_cursor(seal, &bound, c))
             .transpose()?;
         let doing = "reading the timeline";
-        let mut router = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
-        let outcome = |page: TimelinePage, note: Option<&str>| TimelineOutcome {
-            database: self.name.clone(),
-            actor: self.actor.as_str().to_string(),
-            page,
-            note: note.map(str::to_string),
-        };
-        if let Err(note) = audit_mode(&attrs) {
-            let empty = TimelinePage {
-                events: Vec::new(),
-                has_more: false,
-                next_cursor: None,
-            };
-            return Ok(outcome(empty, note));
-        }
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
@@ -188,7 +152,11 @@ impl Database {
             .next_cursor
             .map(|c| seal.seal(&bound, c.as_bytes()))
             .transpose()?;
-        Ok(outcome(page, None))
+        Ok(TimelineOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            page,
+        })
     }
 
     /// The beliefs visible to this handle's actor that were added and removed between
@@ -201,28 +169,23 @@ impl Database {
             });
         }
         let doing = "reading the belief diff";
-        let mut router = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
-        let outcome = |diff: BeliefDiff, note: Option<&str>| DiffOutcome {
+        let outcome = |diff: BeliefDiff| DiffOutcome {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
             diff,
-            note: note.map(str::to_string),
         };
-        let empty = || BeliefDiff {
-            added: Vec::new(),
-            removed: Vec::new(),
-            added_total: 0,
-            removed_total: 0,
-            truncated: false,
-        };
-        if let Err(note) = audit_mode(&attrs) {
-            return Ok(outcome(empty(), note));
-        }
-        if opts.from == opts.to {
-            return Ok(outcome(empty(), None));
-        }
+        // Opened before the empty case returns, so a lost server or a missing database
+        // fails every diff alike.
         let reader = self.snapshot(doing).await?;
+        if opts.from == opts.to {
+            return Ok(outcome(BeliefDiff {
+                added: Vec::new(),
+                removed: Vec::new(),
+                added_total: 0,
+                removed_total: 0,
+                truncated: false,
+            }));
+        }
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
         let query = DiffQuery {
@@ -233,7 +196,7 @@ impl Database {
         let diff = reads::belief_diff(&scope, &query)
             .await
             .map_err(|e| self.read_error(e, doing))?;
-        Ok(outcome(diff, None))
+        Ok(outcome(diff))
     }
 
     /// The anomalies with at least two claims visible to this handle's actor that
@@ -263,22 +226,6 @@ impl Database {
             })
             .transpose()?;
         let doing = "listing anomalies";
-        let mut router = self.inner.router(&self.name);
-        let attrs = ConceptAttrs::read(&self.inner, &mut router).await?;
-        let outcome = |page: AnomalyPage, note: Option<&str>| AnomalyListOutcome {
-            database: self.name.clone(),
-            actor: self.actor.as_str().to_string(),
-            page,
-            note: note.map(str::to_string),
-        };
-        if let Err(note) = audit_mode(&attrs) {
-            let empty = AnomalyPage {
-                anomalies: Vec::new(),
-                has_more: false,
-                next_cursor: None,
-            };
-            return Ok(outcome(empty, note));
-        }
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
@@ -296,13 +243,38 @@ impl Database {
             .next_cursor
             .map(|c| seal.seal(&bound, c.as_bytes()))
             .transpose()?;
-        Ok(outcome(page, None))
+        Ok(AnomalyListOutcome {
+            database: self.name.clone(),
+            actor: self.actor.as_str().to_string(),
+            page,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty diff (`from == to`) still opens its snapshot, so a lost server is
+    /// reported as it is for every other diff.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_diff_still_reaches_the_server() {
+        let db =
+            crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default()).database("d");
+        let at = Utc::now();
+        let err = db
+            .memory_diff(DiffOpts {
+                from: at,
+                to: at,
+                as_of: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
 
     fn timeline() -> CursorScope<'static> {
         CursorScope {

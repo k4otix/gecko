@@ -5,7 +5,7 @@ define
   # ══════════════════════════════════════════════════════════════════
 
   # ── State enums ───────────────────────────────────────────────────
-  attribute belief-state value string @values("asserted", "retracted", "superseded", "contested");
+  attribute belief-state value string @values("asserted", "retracted", "superseded");
   attribute derivation-method value string @values("type-join", "cardinality", "functional-dependency", "type-db-function", "external-tool", "human-assertion", "llm-synthesis");
   attribute entrenchment value string @values("axiom", "user-stated", "tool-derived", "inferred", "llm");
   attribute visibility value string @values("private", "team", "shared");
@@ -117,10 +117,10 @@ define
       owns condition @card(0..1),
       plays contradiction:hub;
 
-  relation contradiction @doc("Groups two or more mutually inconsistent claims under an anomaly hub, with the system time it was recorded at when that is known."),
+  relation contradiction @doc("Groups two or more mutually inconsistent claims under an anomaly hub, with the system time it was recorded at."),
       relates hub @card(1) @doc("The anomaly node collecting the conflicting claims."),
       relates claim @card(2..) @doc("A memory item that conflicts with the other claims."),
-      owns created-at @card(0..1);
+      owns created-at @card(1);
 
   # deprecation / supersession
   relation supersession @doc("Records that one memory item supersedes (deprecates) another, with a reason and the time it happened."),

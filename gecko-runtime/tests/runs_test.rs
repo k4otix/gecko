@@ -1,24 +1,17 @@
 //! The run reads over a live TypeDB (`localhost:1729`): the run list and a run's
-//! page, as another actor, and on databases whose schema predates them. Each test
+//! page, as another actor, and on an empty memory. Each test
 //! uses a throwaway database; the real `gecko` database is never reached.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
-use gecko_engine::db::run_graph_writes;
-use gecko_extension_api::GraphWrite;
 use gecko_runtime::{
     ActorName, ConnectionOpts, Database, DerivationMethod, DeriveOpts, ErrorEnvelope, GeckoConfig,
     GeckoRuntime, ProvenanceSource, RunListOpts, RuntimeError,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
-const RUN_FACTS_NOTE: &str = "this database's memory schema predates run facts; \
-     run `gecko schema-init` or a sync to record and filter them";
-const PRE_BITEMPORAL_NOTE: &str = "the memory schema predates belief-validity intervals; \
-     run schema-init or a sync to migrate it";
 
 fn unique(prefix: &str) -> String {
     let ts = SystemTime::now()
@@ -95,26 +88,6 @@ fn shape(envelope: ErrorEnvelope, id: &str) -> String {
         .replace(id, "<id>")
 }
 
-/// A database holding `parts` of schema and nothing else.
-async fn raw_db(prefix: &str, parts: &[&str]) -> (String, Cleanup) {
-    let name = unique(prefix);
-    let cleanup = Cleanup(name.clone());
-    let mut router = shared().router(&name);
-    for part in parts {
-        router.apply_schema(part).await.expect("schema part");
-    }
-    (name, cleanup)
-}
-
-async fn raw_write(db: &str, tql: &str) {
-    let mut router = shared().router(db);
-    let tx = router.begin_write().await.expect("write tx");
-    run_graph_writes(&tx, &[GraphWrite::single(tql, vec![], vec![])])
-        .await
-        .unwrap_or_else(|e| panic!("raw write failed: {e}\n{tql}"));
-    tx.commit().await.expect("commit");
-}
-
 fn some_ulid() -> String {
     gecko_extension_api::RunId::new().to_string()
 }
@@ -130,7 +103,6 @@ async fn run_list_and_detail_answer_as_view_as() {
     let alice = as_actor(&db, "alice");
     let listed = alice.run_list(RunListOpts::default()).await.unwrap();
     assert_eq!(listed.actor, "alice");
-    assert_eq!(listed.note, None);
     assert_eq!(listed.page.runs.len(), 1);
     assert_eq!(listed.page.runs[0].facts.run_id, run);
     assert_eq!(listed.page.runs[0].facts.tools, vec!["derive".to_string()]);
@@ -175,89 +147,13 @@ async fn a_hidden_run_errors_like_a_missing_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pre_run_facts_schema_reads_with_the_note() {
-    let (name, _cleanup) = raw_db(
-        "gecko_runs_pre_facts",
-        &[
-            CORE_SCHEMA,
-            include_str!("fixtures/mem_types_pre_run_facts.tql"),
-            include_str!("fixtures/mem_functions_pre_run_facts.tql"),
-        ],
-    )
-    .await;
-    let run = some_ulid();
-    raw_write(
-        &name,
-        &format!(
-            "insert $run isa doc-run, has run-id \"{run}\";
-                    $ag isa agent, has agent-id \"alice\";
-                    $b isa belief, has concept-id \"mem/bel/old\", has title \"old\",
-                      has belief-state \"asserted\", has salience 0.5,
-                      has base-activation 1.0, has last-access 2026-01-01T00:00:00;
-                    belief-validity (subject: $b), has valid-from 2026-01-01T00:00:00,
-                      has recorded-from 2026-01-01T00:00:00;
-                    source-link (memory: $b, origin: $run), has origin-kind \"manual\";
-                    ownership (owned: $b, owner: $ag), has visibility \"team\";"
-        ),
-    )
-    .await;
+async fn an_empty_memory_gives_an_empty_page() {
+    let name = unique("gecko_runs_empty");
+    let _cleanup = Cleanup(name.clone());
     let db = runtime_at(LIVE).database(&name);
-    let listed = db.run_list(RunListOpts::default()).await.unwrap();
-    assert_eq!(listed.note.as_deref(), Some(RUN_FACTS_NOTE));
-    assert_eq!(listed.page.runs.len(), 1);
-    let row = &listed.page.runs[0];
-    assert_eq!(
-        (row.facts.actor.as_deref(), row.facts.kind.as_deref()),
-        (None, None)
-    );
-    assert_eq!(row.counts.beliefs, 1);
-    let filtered = db
-        .run_list(RunListOpts {
-            actor: Some(ActorName::try_from("alice".to_string()).unwrap()),
-            ..RunListOpts::default()
-        })
-        .await
-        .unwrap();
-    assert!(filtered.page.runs.is_empty());
-    assert_eq!(filtered.note.as_deref(), Some(RUN_FACTS_NOTE));
-    let detail = db.run_detail(&run).await.unwrap();
-    assert_eq!(detail.note.as_deref(), Some(RUN_FACTS_NOTE));
-    assert_eq!(detail.run.beliefs.items[0].row.id, "mem/bel/old");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pre_bitemporal_schema_gives_the_note_and_not_found() {
-    let (name, _cleanup) = raw_db(
-        "gecko_runs_pre_bt",
-        &[
-            CORE_SCHEMA,
-            include_str!("fixtures/mem_types_pre_bitemporal.tql"),
-            include_str!("fixtures/mem_functions_pre_bitemporal.tql"),
-        ],
-    )
-    .await;
-    let db = runtime_at(LIVE).database(&name);
+    db.schema_init(None).await.expect("schema");
     let listed = db.run_list(RunListOpts::default()).await.unwrap();
     assert!(listed.page.runs.is_empty());
-    assert_eq!(listed.note.as_deref(), Some(PRE_BITEMPORAL_NOTE));
-    let a = some_ulid();
-    let b = some_ulid();
-    let ea = db.run_detail(&a).await.unwrap_err();
-    assert!(matches!(ea, RuntimeError::NotFound { .. }));
-    assert!(ea.to_string().contains("schema-init"), "{ea}");
-    assert_eq!(
-        shape(ea.to_envelope(), &a),
-        shape(db.run_detail(&b).await.unwrap_err().to_envelope(), &b)
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn no_memory_schema_gives_an_empty_page() {
-    let (name, _cleanup) = raw_db("gecko_runs_core_only", &[CORE_SCHEMA]).await;
-    let db = runtime_at(LIVE).database(&name);
-    let listed = db.run_list(RunListOpts::default()).await.unwrap();
-    assert!(listed.page.runs.is_empty());
-    assert_eq!(listed.note, None);
     assert!(matches!(
         db.run_detail(&some_ulid()).await.unwrap_err(),
         RuntimeError::NotFound { .. }

@@ -56,8 +56,8 @@ async fn run_against_a_missing_database_fails_and_does_not_create_it() {
     // `TestDb` deletes the database on drop, so a failed assertion leaves nothing behind.
     assert!(!ok, "gecko run succeeded against a missing database");
     assert!(
-        output.contains("Failed to read schema"),
-        "the failure did not come from the schema read:\n{output}"
+        output.contains("Failed to begin read transaction") && output.contains("not found"),
+        "the failure did not come from opening the read:\n{output}"
     );
     assert!(!created, "gecko run created the missing database");
 }

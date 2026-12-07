@@ -439,25 +439,14 @@ async fn contested_needs_a_visible_peer() {
 }
 
 #[tokio::test]
-async fn as_of_contested_ignores_later_and_undated_contradictions() {
+async fn as_of_contested_ignores_later_contradictions() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let t5 = assert_as(&w, "a", "t5", Visibility::Team).await;
     let t6 = assert_as(&w, "a", "t6", Visibility::Team).await;
-    let t7 = assert_as(&w, "a", "t7", Visibility::Team).await;
-    let t8 = assert_as(&w, "a", "t8", Visibility::Team).await;
     let before = chrono::Utc::now();
     let actx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     w.contest(&actx, &[t5.clone(), t6.clone()]).await.unwrap();
-    fx.raw_seed(&format!(
-        "match $x isa belief, has concept-id \"{}\"; $y isa belief, has concept-id \"{}\";
-         insert $an isa anomaly, has concept-id \"mem/an/{}\";
-                contradiction (hub: $an, claim: $x, claim: $y);",
-        t7.0,
-        t8.0,
-        Ulid::generate()
-    ))
-    .await;
     let after = chrono::Utc::now();
 
     let contested_at = |known_at: Option<DateTime>| BeliefQuery {
@@ -467,8 +456,8 @@ async fn as_of_contested_ignores_later_and_undated_contradictions() {
     };
     assert_eq!(
         sorted(ids(&list_as(&fx, "a", &contested_at(None)).await)),
-        sorted(vec![t5.0.clone(), t6.0.clone(), t7.0.clone(), t8.0.clone()]),
-        "present-state counts dated and undated contradictions"
+        sorted(vec![t5.0.clone(), t6.0.clone()]),
+        "present-state counts every contradiction"
     );
     assert_eq!(
         ids(&list_as(&fx, "a", &contested_at(Some(before))).await),
@@ -478,7 +467,7 @@ async fn as_of_contested_ignores_later_and_undated_contradictions() {
     assert_eq!(
         sorted(ids(&list_as(&fx, "a", &contested_at(Some(after))).await)),
         sorted(vec![t5.0.clone(), t6.0.clone()]),
-        "an undated contradiction is excluded as of a known time"
+        "a contradiction recorded earlier counts"
     );
 
     fx.drop_db().await;
