@@ -74,8 +74,8 @@ pub use navigator::{
 };
 pub use report::*;
 pub use request::{
-    ClaimRequest, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS, PrecisionRequest,
-    PrecisionWindow,
+    ClaimRequest, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, MAX_WINDOW_SECONDS,
+    PrecisionRequest, PrecisionWindow,
 };
 pub use sensors_read::sensors;
 use telemetry::{
