@@ -194,7 +194,7 @@ pub(crate) enum SupersedeResolution {
   - Delete `fetch_gated` and `RECALL_FETCH_CONCURRENCY`, and drop the `futures_util::stream` import if it becomes unused.
   - `recall_fallback`: ties broken by id.
   - `record_retrieval`: doc says "returned chunks".
-- Modify: `core/mem-gecko/src/tql.rs`: `gated_candidate_read` becomes `gated_candidates_query(actor, now) -> (String, Vec<String>)`, the query text plus the `given` var names, with `$cid` per row. It fetches `"id": $bc, "title", "act", "la"`.
+- Modify: `core/mem-gecko/src/tql.rs`: `gated_candidate_read` becomes `gated_candidates_query` (signature under Interfaces). It fetches `"id": $bc, "title", "act", "la"`.
 - Test: `core/mem-gecko/src/writer/tests.rs` (`read_reply` gains `"id"`; `RecordingGraphStore` counts `read_rows` calls)
 
 **Interfaces:**
