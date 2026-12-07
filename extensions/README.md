@@ -126,11 +126,11 @@ is written, so a layer reports it to the playbook as the call's error.
   that `undefine`s or `redefine`s anything core or mem introduces, or that defines a
   function with a core or mem function name. It runs before any extension schema is
   applied (`schema-init`, `sync`, `sync-stix`) and again when `run` builds the bridge.
-- **Changing your schema.** There are no schema migrations during alpha (D-ALPHA):
-  edit your `define` fragment, and a database built on the earlier text is dropped and
-  re-initialized (`gecko drop <db>`, `gecko schema-init`). Functions are the exception:
-  the engine redefines changed functions itself on an existing database. An explicit
-  `redefine fun` whose body names a core or mem type is refused.
+- **A schema is a `define` fragment.** The registry refuses any `undefine` or `redefine`
+  statement in it. There are no schema migrations during alpha (D-ALPHA): edit your
+  `define` fragment, and a database built on the earlier text is dropped and
+  re-initialized (`gecko drop <db>`, `gecko schema-init --database <db>`). Functions are
+  the exception: the engine redefines changed functions itself on an existing database.
 - **A domain function never reads `belief-state` or interval attributes to decide whether
   a claim counts.** It calls mem's `holds-at($b, $now)` (present state) or
   `held-as-of($b, $vt, $tt)` (as of a recorded time), and takes `$now` as a parameter

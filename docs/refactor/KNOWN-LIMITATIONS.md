@@ -76,24 +76,30 @@ proven through the real sandbox against live TypeDB.
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time
   compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run
-  `gecko schema-init` (or a sync, which applies the schema first) and repopulate it.
+  `gecko schema-init --database <db>` (or a sync, which applies the schema first) and
+  repopulate it. `gecko drop` refuses the reserved `gecko` database; delete that one with a
+  TypeDB client such as TypeDB Console.
   Every read and sync assumes the database holds the current core and mem schemas,
   so a stale database fails with TypeDB's own error naming the unknown or changed label.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
-  alpha schema … drop it (`gecko drop <db>`) and run `gecko schema-init`" to the error
-  (`an_earlier_alpha_schema_fails_with_the_rebuild_hint`); a failure to open the schema
-  transaction or to plan the fragment gets no hint
-  (`only_a_refused_schema_gets_the_rebuild_hint`). `define` is additive,
+  alpha schema … drop it (`gecko drop <db>`) and run `gecko schema-init --database <db>`"
+  to the error, naming a TypeDB client in place of `gecko drop` for the reserved `gecko`
+  database (`an_earlier_alpha_schema_fails_with_the_rebuild_hint`,
+  `a_refused_extension_schema_over_an_earlier_alpha_gets_the_hint`). A failure to open
+  the schema transaction or to plan the fragment gets no hint
+  (`only_a_refused_schema_gets_the_rebuild_hint`), nor does a refusal on a database that
+  held no schema (`a_refused_extension_on_a_fresh_database_has_no_rebuild_hint`). `define` is additive,
   so many stale databases apply cleanly and keep cut types, ownerships and functions as
   inert leftovers; only a change `define` refuses (a changed annotation, a tightened
   card over violating rows) fails and gets the hint. `doctor` does not compare schemas.
 - **A custom core schema must be a superset of the embedded one.** `gecko schema-init
   --schema <file>` applies the file in place of the embedded core schema, and every read
-  names the embedded schema's labels. With a custom core no failure gets the rebuild
-  hint, the mem and extension applies' included
-  (`a_custom_schema_failure_has_no_rebuild_hint`).
+  names the embedded schema's labels. A refused custom core gets no rebuild hint
+  (`a_custom_schema_failure_has_no_rebuild_hint`); a refused mem or extension schema
+  applied after it still does
+  (`a_refused_extension_schema_under_a_custom_core_gets_the_hint`).
 - **The schema enforces required roles, ownership and recall fields.** Every relation
   role the design lists is required (the bare roles of `pivot` and
   `prediction-resolution` stay optional), a memory item needs one ownership and a
