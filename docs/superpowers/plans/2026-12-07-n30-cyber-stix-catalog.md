@@ -460,7 +460,10 @@ before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, error
   op id `cyberStixNeighborhood`, `ReadDb`, `JUDGED_READ_ERRORS`, `required_id(&q.id)`.
   Both take `CyberEnabled`.
 
-- [ ] **Step 1: Write failing HTTP tests** in `gecko-server/tests/cyber_test.rs`:
+- [ ] **Step 1: Write failing HTTP tests** in `gecko-server/tests/cyber_test.rs`. The
+  `cyber(...)` helper (L50-58) builds a fresh runtime per call and the cursor seal key is
+  per runtime, so the two cursor tests build one `AppState` and send every request
+  through it:
   - `stix_catalog_lists_and_pages`: `200`, `has_more`/`next_cursor` agree.
   - `stix_catalog_refuses_view_as`: `?view_as=x` → `400`.
   - `stix_catalog_bad_type_is_400`: `?type=sensor` → `400`, field `type`.
@@ -509,9 +512,10 @@ before any handle, one `now`, `BitemporalPoint::resolve`, `self.snapshot`, error
   tests named (as N29b's row), mark Stage 3 closed, bump "Last reconciled".
 - [ ] **Step 4: Full CI verification**:
   ```bash
-  cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber
+  cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber -j 1
   cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber
   cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings
+  cargo clippy --workspace --exclude js-sandbox --no-default-features --features cyber --all-targets -- -D warnings
   cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets -- -D warnings
   cargo fmt --all -- --check
   scripts/check-extension-deps.sh
