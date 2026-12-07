@@ -1,11 +1,12 @@
-//! The audit timeline: supersedes and retracts newest first, each supersede's effect
-//! read from the superseded belief's intervals, visibility, and keyset paging.
+//! The audit timeline: supersedes and retracts newest first, each supersede's stored
+//! effect, visibility, and keyset paging.
 
 use std::num::NonZeroUsize;
 
 use gecko_engine::db::TransactionReader;
 use gecko_extension_api::{
-    ActorId, DateTime, EpistemicWriter, MemId, RunContext, SupersedeMode, Visibility,
+    ActorId, BeliefDraft, DateTime, DerivationMethod, EpistemicWriter, MemId, RunContext,
+    SupersedeMode, Visibility,
 };
 use mem_gecko::reads::{
     self, ReadScope, SupersedeEffect, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery,
@@ -17,7 +18,7 @@ use super::support::{Fixture, belief_vis, ctx_at, dt, rewrite_rows};
 const JAN1: &str = "2026-01-01T00:00:00Z";
 
 /// One timeline page as `actor`.
-async fn timeline_as(fx: &Fixture, actor: &str, q: &TimelineQuery) -> TimelinePage {
+pub(crate) async fn timeline_as(fx: &Fixture, actor: &str, q: &TimelineQuery) -> TimelinePage {
     let handle = fx.shared.lock().await.graph_handle().await.unwrap();
     let reader = TransactionReader::open(handle).await.unwrap();
     let actor = ActorId::new(actor);
@@ -25,7 +26,7 @@ async fn timeline_as(fx: &Fixture, actor: &str, q: &TimelineQuery) -> TimelinePa
     reads::timeline(&scope, q).await.unwrap()
 }
 
-fn first_page(limit: usize) -> TimelineQuery {
+pub(crate) fn first_page(limit: usize) -> TimelineQuery {
     TimelineQuery {
         limit: NonZeroUsize::new(limit).unwrap(),
         after: None,
@@ -118,7 +119,7 @@ async fn events_come_newest_first_with_both_kinds() {
                 superseded: a.0.clone(),
                 superseding: a2.0.clone(),
                 effect: SupersedeEffect::WorldChange {
-                    effective_at: Some(dt("2026-02-15T00:00:00Z")),
+                    effective_at: dt("2026-02-15T00:00:00Z"),
                 },
                 reason: Some("changed".into()),
                 run_id: Some(sup.run_id.to_string()),
@@ -172,7 +173,7 @@ async fn a_correction_and_a_start_aligned_world_change_are_classified() {
     assert_eq!(
         effect_of(&page.events[0]),
         &SupersedeEffect::WorldChange {
-            effective_at: Some(dt("2026-02-10T00:00:00Z"))
+            effective_at: dt("2026-02-10T00:00:00Z"),
         }
     );
     assert_eq!(effect_of(&page.events[1]), &SupersedeEffect::Correction);
@@ -180,42 +181,37 @@ async fn a_correction_and_a_start_aligned_world_change_are_classified() {
 }
 
 #[tokio::test]
-async fn legacy_supersede_shapes_are_classified() {
+async fn same_stamp_correction_of_a_bounded_belief_is_a_correction() {
     let fx = Fixture::new().await;
-    fx.raw_seed(
-        r#"insert
-          $oa isa belief, has concept-id "mem/bel/legacy-a-old", has belief-state "superseded";
-          belief-validity (subject: $oa), has valid-from 2026-01-01T00:00:00,
-              has recorded-from 2026-01-01T00:00:00;
-          $na isa belief, has concept-id "mem/bel/legacy-a-new", has belief-state "asserted";
-          supersession (superseded: $oa, superseding: $na),
-              has created-at 2026-03-01T00:00:00;
-          $ob isa belief, has concept-id "mem/bel/legacy-b-old", has belief-state "superseded";
-          belief-validity (subject: $ob), has valid-from 2026-01-01T00:00:00,
-              has recorded-from 2026-01-01T00:00:00, has recorded-to 2026-01-01T00:00:00;
-          $nb isa belief, has concept-id "mem/bel/legacy-b-new", has belief-state "asserted";
-          supersession (superseded: $ob, superseding: $nb),
-              has created-at 2026-03-02T00:00:00;"#,
-    )
-    .await;
+    let t = dt(JAN1);
+    let asserter = fx.writer_stamping_at(t).await;
+    let corrector = fx.writer_stamping_at(t).await;
+    let old = asserter
+        .assert_belief(
+            &ctx_at("alice", t),
+            BeliefDraft {
+                valid_to: Some(t + chrono::Duration::days(30)),
+                ..belief_vis("bounded", "alice", 0.8, Visibility::Team)
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .expect("assert commits");
+    corrector
+        .supersede(
+            &ctx_at("alice", t),
+            old,
+            belief_vis("corrected", "alice", 0.8, Visibility::Team),
+            "wrong",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("correction commits");
 
-    let page = timeline_as(&fx, "seed-agent", &first_page(25)).await;
-    assert_eq!(page.events.len(), 2, "{:?}", page.events);
-    assert_eq!(
-        page.events[0],
-        TimelineEvent::Supersede {
-            created_at: dt("2026-03-02T00:00:00Z"),
-            superseded: "mem/bel/legacy-b-old".into(),
-            superseding: "mem/bel/legacy-b-new".into(),
-            effect: SupersedeEffect::Correction,
-            reason: None,
-            run_id: Some("seed-run".into()),
-        }
-    );
-    assert_eq!(
-        effect_of(&page.events[1]),
-        &SupersedeEffect::WorldChange { effective_at: None }
-    );
+    let page = timeline_as(&fx, "alice", &first_page(25)).await;
+    assert_eq!(page.events.len(), 1, "{:?}", page.events);
+    assert_eq!(effect_of(&page.events[0]), &SupersedeEffect::Correction);
     fx.drop_db().await;
 }
 
@@ -301,7 +297,7 @@ async fn equal_stamps_page_without_drop_or_duplicate() {
           $o isa belief, has concept-id "mem/bel/eq-s", has belief-state "superseded";
           $n isa belief, has concept-id "mem/bel/eq-n", has belief-state "asserted";
           supersession (superseded: $o, superseding: $n),
-              has created-at 2026-03-01T00:00:00.123456789;
+              has created-at 2026-03-01T00:00:00.123456789, has supersession-mode "correction";
           $r1 isa belief, has concept-id "mem/bel/eq-r1", has belief-state "retracted";
           retraction (retracted: $r1, retractor: $ag, run: $run),
               has created-at 2026-03-01T00:00:00.123456789;

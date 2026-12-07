@@ -82,41 +82,42 @@ define
           };
       return { $m };
 
-  # visible-to($n,$agent) -> bool  (the scope rule shared by gate and as-of recall)
-  #   A belief is visible to $agent iff:
-  #     • visibility "team" or "shared" ⇒ visible regardless of owner;
-  #     • visibility "private" (or absent — the restrictive default) ⇒ $agent must own it.
+  # visible-to($n,$aid) -> bool  (the scope rule gate reads)
+  #   A memory item is visible to the actor whose agent-id is $aid iff:
+  #     • its ownership visibility is "team" or "shared" ⇒ visible to any actor;
+  #     • otherwise ("private", or absent: the restrictive default) ⇒ the actor owns it.
   #   Visibility lives on the `ownership` relation (`ownership owns visibility`), so the
-  #   scope test joins through ownership, never the belief entity. The two branches are a
-  #   disjunction: a private belief owned by a DIFFERENT agent satisfies neither and is
-  #   not visible; a team/shared belief satisfies the first branch for ANY agent.
-  fun visible-to($n: belief, $agent: agent) -> boolean @doc("True iff belief $n is in $agent's scope: its ownership visibility is team or shared, or $agent owns it."):
+  #   scope test joins through ownership. The owner's `agent` is matched inside its
+  #   branch, so an actor with no `agent` node still sees team and shared items. The
+  #   inlined twin of this rule is `gecko_extension_api::visibility::visible_to_actor`.
+  fun visible-to($n: memory-item, $aid: string) -> boolean @doc("True iff memory item $n is in the scope of the actor whose agent-id is $aid: its ownership visibility is team or shared, or that actor owns it."):
       match
           {
-              $own isa ownership, links (owned: $n);
-              $own has visibility $vis;
+              $own isa ownership, links (owned: $n), has visibility $vis;
               { $vis == "team"; } or { $vis == "shared"; };
           } or {
-              $own2 isa ownership, links (owned: $n, owner: $agent);
+              $own2 isa ownership, links (owned: $n, owner: $ag);
+              $ag isa agent, has agent-id $ai;
+              $ai == $aid;
           };
       return check;
 
-  # gate($n,$agent,$now) -> bool  (composes holds-at + visible-to)
+  # gate($n,$aid,$now) -> bool  (composes holds-at + visible-to)
   #   A belief passes gate iff a currently believed interval of it contains $now and it
-  #   is visible-to $agent; belief-state is not read, so a belief superseded by a
+  #   is visible-to the actor $aid; belief-state is not read, so a belief superseded by a
   #   future-effective world change passes until the change takes effect.
-  fun gate($n: belief, $agent: agent, $now: datetime) -> boolean @doc("Access predicate for present-state recall: true iff belief $n is currently believed to hold at $now and is visible to $agent."):
+  fun gate($n: belief, $aid: string, $now: datetime) -> boolean @doc("Access predicate for present-state recall: true iff belief $n is currently believed to hold at $now and is visible to the actor whose agent-id is $aid."):
       match
           $n isa belief;
           true == holds-at($n, $now);
-          true == visible-to($n, $agent);
+          true == visible-to($n, $aid);
       return check;
 
-  # select-for-context($agent,$now) -> {belief, double}  (tuple stream)
-  fun select-for-context($agent: agent, $now: datetime) -> { belief, double } @doc("Returns each belief visible to $agent at $now paired with its retrieval score; the gated, scored candidate set for context assembly."):
+  # select-for-context($aid,$now) -> {belief, double}  (tuple stream)
+  fun select-for-context($aid: string, $now: datetime) -> { belief, double } @doc("Returns each belief that passes gate for the actor whose agent-id is $aid at $now, paired with its retrieval score; the gated, scored candidate set for context assembly."):
       match
           $b isa belief;
-          true == gate($b, $agent, $now);
+          true == gate($b, $aid, $now);
           let $score in retrieval-score($b, $now);
       return { $b, $score };
 
@@ -132,21 +133,6 @@ define
   # transitive closure over PROVABLE resolution beliefs; MUST NOT collapse probabilistic
   #   PROVABLE-ness lives on the resolution belief's `derivation` relation (derivation-method),
   #   NOT on the belief itself — join through derivation to read the method.
-  fun canonical-entity($rec: concept) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec, following only provable (type-join/cardinality/functional-dependency) resolution beliefs."):
-      match
-          { let $other in canonical-step($rec); }
-          or { let $mid in canonical-step($rec); let $other in canonical-entity($mid); };
-      return { $other };
-
-  fun canonical-step($rec: concept) -> { concept } @doc("The source records an asserted, provable resolution belief resolves $rec directly to, in either record role."):
-      match
-          $res isa resolution, has belief-state "asserted";
-          true == provably-derived($res);
-          { resolves (resolution-belief: $res, record-a: $rec, record-b: $other); }
-          or
-          { resolves (resolution-belief: $res, record-a: $other, record-b: $rec); };
-      return { $other };
-
   fun provably-derived($res: resolution) -> boolean @doc("True iff resolution belief $res is derived by a provable method: type-join, cardinality or functional-dependency."):
       match
           derivation (derived: $res, source: $src), has derivation-method $dm;
@@ -154,9 +140,9 @@ define
       return check;
 
   # ── As-of-t identity variants (read off belief-validity intervals) ───────────
-  #   The present-state canonical-entity above stays as the fast path; these $t-taking
-  #   variants answer as-of-t by gating on the resolution's currently believed
-  #   intervals, never on belief-state — which mutates on supersession.
+  #   These variants gate on the resolution's believed intervals, never on belief-state,
+  #   which mutates on supersession; the present state is canonical-entity-at at the
+  #   current time.
   fun canonical-entity-at($rec: concept, $t: datetime) -> { concept } @doc("Transitive closure of source records resolved to the same entity as $rec as of time $t, following provable resolution beliefs currently believed to hold at world time $t."):
       match
           { let $other in canonical-step-at($rec, $t); }
@@ -225,6 +211,7 @@ define
           not { $v has valid-to $vto; $vto <= $vt; };
           not { $v has recorded-to $rt; };
           let $start = $vf;
+          sort $start asc;
       return first $start;
 
   fun held-since-as-of($b: belief, $vt: datetime, $tt: datetime) -> datetime @doc("The valid-from of the interval of belief $b that, as recorded at system time $tt, contains world time $vt."):
@@ -235,6 +222,7 @@ define
           $rf <= $tt;
           not { $v has recorded-to $rt; $rt <= $tt; };
           let $start = $vf;
+          sort $start asc;
       return first $start;
 
   fun knowledge-diff($vt: datetime, $tt: datetime) -> { belief, string } @doc("The beliefs whose holding at world time $vt differs between what was recorded at system time $tt and what is believed now: 'dropped' if believed then but not now (retracted or corrected), 'added' if believed now but not then (learned late)."):

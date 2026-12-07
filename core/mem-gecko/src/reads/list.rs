@@ -2,14 +2,16 @@
 
 use std::num::NonZeroUsize;
 
-use gecko_extension_api::{ActorId, BeliefState, DateTime, Entrenchment, Visibility, kebab};
+use gecko_extension_api::{
+    ActorId, BeliefState, BitemporalPoint, DateTime, Entrenchment, Visibility, kebab,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
     IdParams, ReadScope, Result, opt_parsed, per_id, state_of, sub_datetimes, sub_strings,
     widest_visibility,
 };
-use crate::tql::visible_to_actor;
+use crate::tql::{believed_source, visible_to_actor};
 use crate::writer::{f64_field, required_str};
 use gecko_extension_api::EpistemicError;
 
@@ -129,17 +131,14 @@ pub async fn belief_list(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Belie
 /// window instead of calling a check function per belief.
 async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>> {
     let mut p = scope.params();
-    let mut body = match (q.as_of, q.known_at) {
-        (None, None) => String::from("match $b isa belief, has concept-id $bid;\n"),
-        (Some(vt), None) => {
-            p.dt("vt", vt);
-            String::from("match let $b in believed-at($vt);\n$b has concept-id $bid;\n")
-        }
-        (vt, Some(kt)) => {
-            p.dt("vt", vt.unwrap_or(kt));
-            p.dt("kt", kt);
-            String::from("match let $b in believed-as-of($vt, $kt);\n$b has concept-id $bid;\n")
-        }
+    let mut body = if q.as_of.is_none() && q.known_at.is_none() {
+        String::from("match $b isa belief, has concept-id $bid;\n")
+    } else {
+        let point = BitemporalPoint::resolve(q.as_of, q.known_at, scope.now);
+        format!(
+            "match {}\n$b has concept-id $bid;\n",
+            believed_source(&point, &mut p)
+        )
     };
     body.push_str(&visible_to_actor("$b", "v"));
     if let Some(state) = q.state {
@@ -203,10 +202,10 @@ async fn page_ids(scope: &ReadScope<'_>, q: &BeliefQuery) -> Result<Vec<String>>
 }
 
 /// A contradiction over `$b` with another claim visible to the actor; when `dated`,
-/// one recorded at or before `$kt`.
+/// one recorded at or before `$tt`.
 fn contested_clause(dated: bool) -> String {
     let date = if dated {
-        "$cc has created-at $cca; $cca <= $kt;\n"
+        "$cc has created-at $cca; $cca <= $tt;\n"
     } else {
         ""
     };
@@ -277,7 +276,7 @@ pub(super) async fn rows(
             let mut p = IdParams::new();
             p.s("aid", scope.actor.0.clone());
             if let Some(kt) = known_at {
-                p.dt("kt", kt);
+                p.dt("tt", kt);
             }
             per_id(
                 scope,

@@ -107,14 +107,15 @@ impl MemWriter {
     }
 
     /// The checks a belief assertion passes before any graph I/O: the write policy's
-    /// method and tier caps, then the confidence, evidence and validity window.
+    /// method and tier caps, the method's own tier ceiling, then the confidence,
+    /// evidence and validity window. Returns the tier and window start to write.
     pub(super) fn precheck_assert(
         &self,
         ctx: &RunContext,
         draft: &BeliefDraft,
         evidence: &[MemId],
         method: DerivationMethod,
-    ) -> Result<()> {
+    ) -> Result<CheckedAssert> {
         if !self.write_policy.allows_method(method) {
             let allowed: Vec<&str> = WritePolicy::AGENT_METHODS
                 .iter()
@@ -126,13 +127,32 @@ impl MemWriter {
                 allowed.join(", ")
             )));
         }
-        if let Some(tier) = draft.entrenchment {
-            self.check_tier(tier)?;
+        let entrenchment = draft
+            .entrenchment
+            .unwrap_or_else(|| Entrenchment::for_method(method));
+        let ceiling = assert_ceiling(method);
+        if entrenchment.strength() > ceiling.strength() {
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "a belief derived by '{}' may claim at most '{}', not '{}'",
+                method.as_str(),
+                ceiling.as_str(),
+                entrenchment.as_str()
+            )));
         }
-        validate_confidence(draft.confidence, Some(method))?;
+        self.check_tier(entrenchment)?;
+        let confidence_method = if entrenchment == Entrenchment::Llm {
+            DerivationMethod::LlmSynthesis
+        } else {
+            method
+        };
+        validate_confidence(draft.confidence, Some(confidence_method))?;
         validate_evidence(evidence)?;
-        let vf = draft_valid_from(ctx, draft);
-        validate_window(vf, draft.valid_to)
+        let valid_from = draft_valid_from(ctx, draft);
+        validate_window(valid_from, draft.valid_to)?;
+        Ok(CheckedAssert {
+            entrenchment,
+            valid_from,
+        })
     }
 
     /// Refuses writing a belief at `tier` above the write policy's tier cap.
@@ -171,9 +191,10 @@ impl MemWriter {
         id: &MemId,
         evidence: &[MemId],
         method: DerivationMethod,
+        checked: &CheckedAssert,
     ) -> BeliefOps {
-        let window = Some((draft_valid_from(ctx, b), b.valid_to));
-        let mut ops = tql::insert_belief_ops(ctx, b, id, tql::entrenchment_for(method), window);
+        let window = Some((checked.valid_from, b.valid_to));
+        let mut ops = tql::insert_belief_ops(ctx, b, id, checked.entrenchment, window);
         let derivation =
             tql::derivation_op(id, &ctx.actor, evidence, method, b.confidence).map(|deriv| {
                 ops.push(deriv);
@@ -214,6 +235,22 @@ impl MemWriter {
             derivation,
             provenance,
         }
+    }
+}
+
+/// What [`MemWriter::precheck_assert`] settled for an assertion: the tier it is
+/// written at and the start of its world-time window.
+pub(super) struct CheckedAssert {
+    pub(super) entrenchment: Entrenchment,
+    pub(super) valid_from: DateTime,
+}
+
+/// The highest tier a belief derived by `method` may claim: a human assertion may
+/// claim any tier, every other method its own.
+fn assert_ceiling(method: DerivationMethod) -> Entrenchment {
+    match method {
+        DerivationMethod::HumanAssertion => Entrenchment::Axiom,
+        other => Entrenchment::for_method(other),
     }
 }
 
@@ -329,15 +366,15 @@ impl EpistemicWriter for MemWriter {
         evidence: &[MemId],
         method: DerivationMethod,
     ) -> Result<MemId> {
-        self.precheck_assert(ctx, &b, evidence, method)?;
-        let vf = draft_valid_from(ctx, &b);
+        let checked = self.precheck_assert(ctx, &b, evidence, method)?;
+        let vf = checked.valid_from;
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
             ops,
             derivation,
             provenance,
-        } = self.belief_ops(ctx, &b, &id, evidence, method);
+        } = self.belief_ops(ctx, &b, &id, evidence, method, &checked);
         let stamp = self.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             name_missing_provenance(e, &provenance, &id)
@@ -360,14 +397,8 @@ impl EpistemicWriter for MemWriter {
         // The new belief's window: a world change starts it at `eff`; a correction
         // takes the draft's bounds, or inherits old's rows when the draft gives none.
         let explicit = new.valid_from.is_some() || new.valid_to.is_some();
-        let window = match mode {
-            SupersedeMode::WorldChange => {
-                tql::SupersessionWindow::WorldChange(draft_valid_from(ctx, &new))
-            }
-            SupersedeMode::Correction => tql::SupersessionWindow::Correction { inherit: !explicit },
-        };
-        let new_rows = match window {
-            tql::SupersessionWindow::Correction { inherit: true } => None,
+        let new_rows = match mode {
+            SupersedeMode::Correction if !explicit => None,
             _ => {
                 let vf = draft_valid_from(ctx, &new);
                 validate_window(vf, new.valid_to)?;
@@ -392,8 +423,11 @@ impl EpistemicWriter for MemWriter {
                 validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
             }
         }
-        let old_raw = self.read_entrenchment(&old, &ctx.actor).await?;
-        let old_tier = old_raw.as_deref().and_then(Entrenchment::from_str);
+        let old_tier = self
+            .read_entrenchment(&old, &ctx.actor)
+            .await?
+            .as_deref()
+            .and_then(Entrenchment::from_str);
         if capped_tier.is_some() && old_tier.is_none() {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "cannot supersede {}: its entrenchment is not readable as this actor",
@@ -402,39 +436,36 @@ impl EpistemicWriter for MemWriter {
         }
         // `None` inherits the old tier as stored, which can never rank below it.
         let new_tier = capped_tier.or(new.entrenchment);
-        let new_entrenchment: &str = match new_tier {
-            Some(tier) => tier.as_str(),
-            None => old_raw.as_deref().unwrap_or("inferred"),
-        };
+        let new_entrenchment = new_tier.or(old_tier).unwrap_or(Entrenchment::Inferred);
         // A capped tier's confidence was checked before the read.
-        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm.as_str() {
+        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm {
             validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
         }
         // An unknown or absent old tier ranks least, so it never blocks a supersede.
-        if let (Some(tier), Some(old_ent)) = (new_tier, &old_raw)
-            && tier.strength() < old_tier.map_or(0, |t| t.strength())
+        if let (Some(tier), Some(old_ent)) = (new_tier, old_tier)
+            && tier.strength() < old_ent.strength()
         {
             return Err(EpistemicError::EntrenchmentViolation(format!(
-                "a '{new_entrenchment}' belief cannot supersede a more-entrenched \
-                     '{old_ent}' belief (invariant 7)"
+                "a '{}' belief cannot supersede a more-entrenched \
+                     '{}' belief (invariant 7)",
+                new_entrenchment.as_str(),
+                old_ent.as_str()
             )));
         }
-        let eff = match window {
-            tql::SupersessionWindow::WorldChange(eff) => Some(eff),
-            tql::SupersessionWindow::Correction { .. } => None,
-        };
         // A world change at `eff` keeps old's rows that start before `eff`, truncated
         // at `eff`; when none does, it closes every row, which is a correction. The
-        // pre-read of old's rows only words the reply and picks the index hook; the
-        // link op still guards the write.
-        let kept = match eff {
-            Some(eff) => world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff),
-            None => Vec::new(),
-        };
-        let applied = if kept.is_empty() {
-            SupersedeMode::Correction
-        } else {
-            SupersedeMode::WorldChange
+        // resolution is read from old's rows here and proved again by the link op, so
+        // a concurrent change to those rows rolls the write back.
+        let (res, kept) = match mode {
+            SupersedeMode::WorldChange => {
+                let eff = draft_valid_from(ctx, &new);
+                let kept = world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff);
+                (resolve_world_change(&kept, eff), kept)
+            }
+            SupersedeMode::Correction => (
+                tql::SupersedeResolution::Correction { inherit: !explicit },
+                Vec::new(),
+            ),
         };
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
@@ -442,7 +473,7 @@ impl EpistemicWriter for MemWriter {
         let mut ops = tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, new_rows);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(
-            &ctx.actor, &old, &new_id, reason, window,
+            &ctx.actor, &old, &new_id, reason, res,
         ));
         let now = match self.graph.write(&ops).await {
             Ok(stamp) => self.committed_at(stamp),
@@ -450,7 +481,7 @@ impl EpistemicWriter for MemWriter {
                 return match RowCountMismatch::from_error(&e) {
                     Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
                         let why = self
-                            .refusal_reason(&old, &ctx.actor, eff)
+                            .refusal_reason(&old, &ctx.actor, Some(res))
                             .await
                             .map_err(|re| unexplained_refusal(&e, "supersede", &old, &re))?;
                         Err(refusal(&e, "supersede", &old, why))
@@ -476,7 +507,7 @@ impl EpistemicWriter for MemWriter {
         }
         Ok(Superseded {
             id: new_id,
-            mode: applied,
+            mode: res.applied_mode(),
         })
     }
 
@@ -601,6 +632,9 @@ enum Refusal {
     ClockSkew,
     /// A world change's effective time lies outside every current row of the belief.
     Window(DateTime),
+    /// The belief's current rows changed between the supersede's read of them and its
+    /// write, so the resolution written no longer matches them.
+    ConcurrentChange,
 }
 
 /// A belief-validity row's world window: its `valid-from` and optional `valid-to`.
@@ -614,6 +648,16 @@ pub(super) fn world_change_kept_rows(rows: &[Window], eff: DateTime) -> Vec<Wind
         .filter(|&&(vf, _)| vf < eff)
         .map(|&(vf, vt)| (vf, Some(vt.map_or(eff, |vt| vt.min(eff)))))
         .collect()
+}
+
+/// A requested world change at `eff`, resolved from the rows it keeps: a world change
+/// when it keeps any, else a correction that closes every row.
+fn resolve_world_change(kept: &[Window], eff: DateTime) -> tql::SupersedeResolution {
+    if kept.is_empty() {
+        tql::SupersedeResolution::DowngradedCorrection { eff }
+    } else {
+        tql::SupersedeResolution::WorldChange { eff }
+    }
 }
 
 /// The longest supersession lineage a refusal walks to name a successor.
@@ -643,6 +687,13 @@ impl MemWriter {
             .collect()
     }
 
+    /// The `(valid-from, valid-to)` of each currently believed row of belief `id`
+    /// visible to `actor`, one per row, for integration tests.
+    #[doc(hidden)]
+    pub async fn current_rows_for_test(&self, id: &MemId, actor: &ActorId) -> Result<Vec<Window>> {
+        self.current_rows(id, actor).await
+    }
+
     /// The latest visible successor of belief `id`: the last belief reached by
     /// following its successors while each step is visible to `actor`. It may itself
     /// be superseded by a belief `actor` cannot see, or retracted. `None` when `id`
@@ -662,16 +713,17 @@ impl MemWriter {
         Ok(latest)
     }
 
-    /// Re-reads belief `id` after its link op
-    /// matched no row and words the refusal, in this order: not a current belief
-    /// visible to `actor`, naming its latest visible successor when it was superseded
-    /// and `actor` can see a successor; then, when `eff` is given, a world change at `eff`
-    /// that the belief does not hold at; otherwise clock skew, the one condition left.
+    /// Re-reads belief `id` after its link op matched no row and words the refusal, in
+    /// this order: not a current belief visible to `actor`, naming its latest visible
+    /// successor when it was superseded and `actor` can see a successor; then, for a
+    /// supersede `written` as a requested world change at `eff`, a time the belief does
+    /// not hold at, then current rows that now resolve differently from `written`;
+    /// otherwise clock skew, the one condition left.
     async fn refusal_reason(
         &self,
         id: &MemId,
         actor: &ActorId,
-        eff: Option<DateTime>,
+        written: Option<tql::SupersedeResolution>,
     ) -> Result<Refusal> {
         let (q, v, r) = tql::visible_belief_state_read(id, actor);
         let states = self
@@ -691,10 +743,16 @@ impl MemWriter {
             }
             _ => return Ok(Refusal::NotCurrent),
         }
-        if let Some(eff) = eff {
+        if let Some(written) = written
+            && let Some(eff) = written.requested_eff()
+        {
             let (q, v, r) = tql::holds_at_read(id, eff);
             if self.graph.read(&q, &v, &r).await?.is_empty() {
                 return Ok(Refusal::Window(eff));
+            }
+            let kept = world_change_kept_rows(&self.current_rows(id, actor).await?, eff);
+            if resolve_world_change(&kept, eff) != written {
+                return Ok(Refusal::ConcurrentChange);
             }
         }
         Ok(Refusal::ClockSkew)
@@ -722,6 +780,9 @@ fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> Episte
             id.0,
             eff.to_rfc3339()
         ),
+        Refusal::ConcurrentChange => {
+            format!("{} changed while this supersede was written; retry", id.0)
+        }
     };
     EpistemicError::Storage(format!(
         "{verb} of {}: {reason}; nothing was committed: {msg}",

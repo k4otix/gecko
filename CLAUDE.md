@@ -87,7 +87,7 @@ Hold new code to these — they encode recurring pitfalls specific to this codeb
 
 **Lock poisoning on best-effort or `Drop` paths** uses `.unwrap_or_else(|e| e.into_inner())`, not `.expect()`/`.unwrap()` — a panic in one task must not cascade into every later access (or abort the process from a `Drop`).
 
-**Visibility reads must work for an actor with no `agent` node.** `visible-to($b, $ag)` requires an existing `agent` entity, so binding `$ag` first returns nothing for a fresh actor — even on `team`/`shared` beliefs — causing a guard that treats "none" as "unconstrained" to fail open. Never write an `agent` node before the check either (a refused write must write nothing). Use the read-only `VISIBLE_TO_AID` fragment in `core/mem-gecko/src/tql.rs`.
+**Visibility reads must work for an actor with no `agent` node.** Binding the actor's `agent` (`$ag isa agent`) before a visibility check returns nothing for a fresh actor — even on `team`/`shared` beliefs — causing a guard that treats "none" as "unconstrained" to fail open. Never write an `agent` node before the check either (a refused write must write nothing). Check visibility by actor id: inline `tql::visible_to_actor(var, tag)` (`gecko_extension_api::visibility::visible_to_actor` bound to `$aid`), or call the schema's `gate($b, $aid, $now)` / `visible-to($n, $aid)`.
 
 **Assembler wiring.** Assemble extensions lazily on `GeckoRuntime` only for operations that need them (`schema_init`/`sync`/`run_playbook`); a typo in `[extensions] enabled` must not break `up`/`down`/`databases`/`drop`/`status`/`query`/`recall` or direct memory writes (pinned by `server_and_read_ops_never_assemble_extensions`). The engine refuses to delete the reserved `gecko` database.
 

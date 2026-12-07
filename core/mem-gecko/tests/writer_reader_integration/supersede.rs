@@ -1,11 +1,17 @@
 //! Supersede entrenchment guards, refusals over missing or already-replaced beliefs, missing-id link ops, predictions, and contest.
 
 use gecko_extension_api::{
-    DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
-    SupersedeMode,
+    ActorId, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter, MemId,
+    SupersedeMode, Visibility,
 };
 
-use super::support::{Fixture, belief, belief_ent, ctx_at, dt, storage_msg, supersessions_of};
+use mem_gecko::reads::{SupersedeEffect, TimelineEvent};
+
+use super::reads_timeline::{first_page, timeline_as};
+use super::support::{
+    Fixture, agents_named, belief, belief_ent, belief_vis, ctx_at, dt, rewrite_rows, storage_msg,
+    superseded_shared, supersessions_of,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // invariant-7 entrenchment guard — a lower-entrenchment belief is
@@ -643,6 +649,188 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
     assert!(
         agents.is_empty(),
         "a refused supersede writes nothing: {agents:?}"
+    );
+    fx.drop_db().await;
+}
+
+/// A fresh actor's refused supersede of a superseded shared belief names the successor
+/// it can see, and writes no `agent` node.
+#[tokio::test]
+async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let (old, successor) = superseded_shared(&w, "agent-a").await;
+    let msg = storage_msg(
+        w.supersede(
+            &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
+            old.clone(),
+            belief_vis("third view", "agent-fresh", 0.8, Visibility::Shared),
+            "r",
+            SupersedeMode::Correction,
+        )
+        .await
+        .map(|s| s.id)
+        .expect_err("a superseded belief cannot be superseded again"),
+    );
+    assert!(
+        msg.contains(&format!("its latest visible successor is {}", successor.0)),
+        "{msg}"
+    );
+    assert_eq!(supersessions_of(&fx, &old).await, 1);
+    let agents = agents_named(&fx, "agent-fresh").await;
+    assert!(
+        agents.is_empty(),
+        "a refused supersede writes nothing: {agents:?}"
+    );
+    fx.drop_db().await;
+}
+
+/// A belief both shared and owned by the reader yields one row per interval, not one
+/// per visibility branch that holds.
+#[tokio::test]
+async fn current_rows_read_returns_one_row_per_interval() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let b = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            belief_vis("shared and mine", "agent-a", 0.8, Visibility::Shared),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let rows = w
+        .current_rows_for_test(&b, &ActorId::new("agent-a"))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(dt("2026-01-01T00:00:00Z"), None)]);
+    fx.drop_db().await;
+}
+
+/// The one supersede on the timeline as `actor`, and its effect.
+async fn only_effect(fx: &Fixture, actor: &str) -> SupersedeEffect {
+    let page = timeline_as(fx, actor, &first_page(25)).await;
+    match page.events.as_slice() {
+        [TimelineEvent::Supersede { effect, .. }] => effect.clone(),
+        other => panic!("expected one supersede, got {other:?}"),
+    }
+}
+
+/// A belief with two currently believed rows that both start before `eff` is
+/// superseded by one world change at `eff`, which records `eff`.
+#[tokio::test]
+async fn world_change_over_two_open_rows_commits_once() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            belief_vis("two spells", "agent-a", 0.8, Visibility::Team),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    rewrite_rows(
+        &fx,
+        &old,
+        "2026-01-10T00:00:00",
+        &[
+            ("2026-01-01T00:00:00", Some("2026-02-01T00:00:00")),
+            ("2026-02-10T00:00:00", None),
+        ],
+    )
+    .await;
+    let eff = dt("2026-03-01T00:00:00Z");
+    let done = w
+        .supersede(
+            &ctx_at("agent-a", eff),
+            old.clone(),
+            belief_vis("changed", "agent-a", 0.8, Visibility::Team),
+            "changed",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .expect("a world change over two open rows commits");
+    assert_eq!(done.mode, SupersedeMode::WorldChange);
+    assert_eq!(supersessions_of(&fx, &old).await, 1);
+    assert_eq!(
+        only_effect(&fx, "agent-a").await,
+        SupersedeEffect::WorldChange { effective_at: eff }
+    );
+    fx.drop_db().await;
+}
+
+/// A world change at a time before every row of the belief is refused as a time the
+/// belief does not hold at.
+#[tokio::test]
+async fn world_change_before_every_row_is_still_refused_by_window() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-02-01T00:00:00Z")),
+            belief_vis("from february", "agent-a", 0.8, Visibility::Team),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let msg = storage_msg(
+        w.supersede(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            old.clone(),
+            belief_vis("earlier", "agent-a", 0.8, Visibility::Team),
+            "changed",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .map(|s| s.id)
+        .expect_err("the belief does not hold on Jan 1"),
+    );
+    assert!(msg.contains("does not hold at the effective time"), "{msg}");
+    assert_eq!(supersessions_of(&fx, &old).await, 0);
+    fx.drop_db().await;
+}
+
+/// A world change at the start of the belief's only row keeps no row, so it closes
+/// the row and is replied and recorded as a correction.
+#[tokio::test]
+async fn downgraded_world_change_is_stored_as_correction() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let old = w
+        .assert_belief(
+            &ctx_at("agent-a", at),
+            belief_vis("from january", "agent-a", 0.8, Visibility::Team),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let done = w
+        .supersede(
+            &ctx_at("agent-a", at),
+            old.clone(),
+            belief_vis("never so", "agent-a", 0.8, Visibility::Team),
+            "changed",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .expect("a world change at the row's start commits");
+    assert_eq!(done.mode, SupersedeMode::Correction);
+    assert_eq!(
+        only_effect(&fx, "agent-a").await,
+        SupersedeEffect::Correction
+    );
+    assert!(
+        w.current_rows_for_test(&old, &ActorId::new("agent-a"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "the correction closes every row"
     );
     fx.drop_db().await;
 }

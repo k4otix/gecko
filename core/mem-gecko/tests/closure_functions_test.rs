@@ -2,7 +2,7 @@
 //! random graphs:
 //! - `blast-radius` of each belief matches [`reachable`], a Rust reachability over
 //!   the graph's `rests-on` and `derivation` edges (resolutions included);
-//! - `canonical-entity` and `canonical-entity-at` of each concept match their
+//! - `canonical-entity-at` of each concept matches its
 //!   reference bodies in `tests/fixtures/closure_canonical_ref.tql`, written as one
 //!   recursive function each, without step functions.
 //!
@@ -275,7 +275,7 @@ async fn closures_match_their_reference_bodies() {
         }
         for i in 0..CONCEPTS {
             let id = format!("{p}/k{i}");
-            let mut checks = vec![("canonical-entity", String::new())];
+            let mut checks = Vec::new();
             for t in AT {
                 checks.push(("canonical-entity-at", format!(", {t}")));
             }

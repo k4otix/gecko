@@ -81,6 +81,11 @@ proven through the real sandbox against live TypeDB.
   TypeDB client such as TypeDB Console.
   Every read and sync assumes the database holds the current core and mem schemas,
   so a stale database fails with TypeDB's own error naming the unknown or changed label.
+- **A database with supersessions written before `supersession-mode` must be rebuilt.**
+  `supersession` owns `supersession-mode` as a required attribute (`@card(1)`; `effective-at`
+  is `@card(0..1)`), so a database holding older supersessions fails the schema, and a
+  `timeline` read of one fails with mem's `Storage` error "a supersession has no readable
+  mode"; rebuild it as above.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
@@ -400,11 +405,12 @@ warning.
 
 ## Bitemporal recall
 
-Recall returns only beliefs visible to the caller (an actor with no agent node gets an
-empty result). A belief's validity is a set of `belief-validity` rows on two axes: world
-time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A committed
-`valid-from`/`valid-to` is never rewritten; an ending only closes `recorded-to`
-(`a_world_change_never_rewrites_a_committed_valid_to`).
+Recall returns only beliefs visible to the caller; an actor with no agent node yet sees
+team and shared beliefs (`as_of_recall_for_a_fresh_actor_sees_shared_beliefs`,
+`present_recall_for_a_fresh_actor_sees_shared_beliefs`). A belief's validity is a set of
+`belief-validity` rows on two axes: world time `[valid-from, valid-to)` and system time
+`[recorded-from, recorded-to)`. A committed `valid-from`/`valid-to` is never rewritten; an
+ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_valid_to`).
 
 - **Four questions, four reads.**
 
@@ -450,6 +456,26 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   draft window, and a `validTo` alone at or before the default start, are refused
   (`an_inverted_or_empty_draft_window_is_refused`,
   `a_valid_to_at_or_before_the_default_start_is_refused`).
+- **The effect of a supersede is stored, not inferred.** The `supersession` records its
+  mode (`world-change` or `correction`) and effective time, and `timeline` reads them, so a
+  same-stamp correction of a bounded belief reports as a correction
+  (`same_stamp_correction_of_a_bounded_belief_is_a_correction`). A world change over a
+  belief with several open rows commits once
+  (`world_change_over_two_open_rows_commits_once`). A world-change supersede
+  whose pre-read of the old belief's rows went stale before its write is refused as a
+  concurrent change, not as a missing or invisible belief
+  (`stale_pre_read_is_refused_as_concurrent_change`); a retract and a requested correction
+  make no such pre-read.
+- **Indexed recall reads one snapshot.** Every ANN candidate is gated in one read, so no
+  candidate sees a different supersede state from another; ties order by similarity then id,
+  only the returned chunks get a `retrieval-event`, and a zero-chunk budget reads and
+  writes nothing (`indexed_recall_gates_in_one_read`,
+  `indexed_recall_orders_ties_by_similarity_then_id`,
+  `indexed_recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
+- **Entity resolution reads the world at now.** `MemWriter::canonical_entity` follows
+  `canonical-entity-at` at the current time, so a resolution whose world change is not yet
+  effective still holds
+  (`canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect`).
 - **Future-effective beliefs and `gate`.** `gate` reads intervals, never `belief-state`. A
   belief whose window starts later is not returned until it holds
   (`a_future_effective_belief_is_excluded_from_gate_until_it_holds`), a world change
@@ -483,10 +509,13 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
     then refuses the write and commits nothing, rather than writing an inverted window
     (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
     process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
+    Equal stamps pass the guard, and `assert_belief`, `contest` and `rests_on` carry no
+    clock step-back guard across processes (owed to N38/N39).
   - **A refusal for both skew and the world-change window reports the window.** The reason
-    is inferred in the order not visible, then window, then skew, so a write that fails both
-    guards is worded as a window refusal. The wording never reveals a belief the caller
-    cannot see (`the_skew_refusal_does_not_reveal_an_invisible_belief`).
+    is inferred in the order not visible, then window, then concurrent change, then skew,
+    so a write that fails both guards is worded as a window refusal. The wording never
+    reveals a belief the caller cannot see
+    (`the_skew_refusal_does_not_reveal_an_invisible_belief`).
 - **`knownAt = occurred_at` does not see the run's own writes.** A run's writes are stamped
   after `occurred_at`, so a recall in the same run with `knownAt` equal to it misses them
   (`known_at_occurred_at_does_not_see_the_runs_own_writes`).
@@ -506,6 +535,11 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   (`contest_stamps_created_at_and_contested_as_of_reads_it`), and the schema refuses a
   contradiction without one (`a_contradiction_has_exactly_one_created_at`).
 
+`assert` writes the entrenchment tier the caller requests, capped by the ceiling of its
+derivation method: a tier above it is refused, not lowered, and `HumanAssertion` may claim
+`axiom` (`assert_refuses_a_tier_above_the_method_ceiling`,
+`human_assertion_may_assert_an_axiom`).
+
 A supersede or a retract requires a currently asserted belief; superseding or retracting a
 retracted or already superseded belief is refused (`superseding_a_retracted_belief_is_refused`,
 `retracting_a_superseded_belief_is_refused`, `retracting_twice_is_refused`).
@@ -519,11 +553,18 @@ a source's offset is not kept
 
 ## Writes act only on what the caller can see
 
-A caller may only act on beliefs visible to it (`visible-to`: team or shared visibility, or
-owned by the caller). The rule binds every `MemWriter` caller, not only the guest: the caller
-is the `RunContext` actor, which the host stamps and the sandbox cannot forge, and it covers
-cyber's belief-edge seam (`assert_belief_with_edges`), whose evidence ids come from the guest.
-Each write enforces it inside its own write, so a refused write commits nothing:
+A caller may only act on beliefs visible to it (team or shared visibility, or owned by the
+caller; one rule, `gecko_extension_api::visibility::visible_to_actor`, inlined in the
+writes and the as-of reads; the schema's `visible-to` expresses it for `gate` and
+`select-for-context`, and so for gated present-state recall). It never needs the caller's
+`agent` node, so a caller that has never written reads team and shared items, and a
+refused write is worded by its real cause
+(`fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor`,
+`fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor`). The rule binds
+every `MemWriter` caller, not only the guest: the caller is the `RunContext` actor, which
+the host stamps and the sandbox cannot forge, and it covers cyber's belief-edge seam
+(`assert_belief_with_edges`), whose evidence ids come from the guest. Each write enforces
+it inside its own write, so a refused write commits nothing:
 
 - **`supersede`** requires the old belief to be asserted and visible to the caller; another
   agent's private belief is refused like a missing one, and the entrenchment guard reads only
@@ -836,12 +877,6 @@ lands in the `llm` or `tool-derived` tier.
   can see a team belief leave a diff as `superseded` while the timeline shows no event for
   it, because its successor is another actor's private belief
   (`a_supersede_with_a_private_successor_is_hidden`).
-- **A supersede may have no effective time, or read as a correction.** A supersede
-  whose belief's world window ended before the supersede was recorded shows
-  `effect: {mode: "world-change", effective_at: null}`, since no effective time was
-  recorded. One that superseded a belief before its window started held for no
-  recorded time, so it shows as `correction`, which is what any as-of read shows of it
-  (`legacy_supersede_shapes_are_classified`).
 - **A supersede's `run_id` is the superseding belief's run.** A supersession edge records
   no run, so the timeline names the run the successor is sourced from, and `null` when it
   has none (`a_supersede_names_its_successors_run`). A retract's `run_id` is its own.

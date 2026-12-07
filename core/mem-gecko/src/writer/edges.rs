@@ -11,7 +11,7 @@ use gecko_extension_api::{
     GraphValue, MemId, RowCountMismatch, RunContext,
 };
 
-use super::beliefs::{BeliefOps, draft_valid_from, name_missing_evidence, name_missing_provenance};
+use super::beliefs::{BeliefOps, name_missing_evidence, name_missing_provenance};
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
 use crate::tql;
@@ -81,8 +81,8 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .iter()
             .map(|e| validate_edge(&self.writer.belief_edges, &self.extension, e))
             .collect::<Result<Vec<_>>>()?;
-        self.writer.precheck_assert(ctx, &draft, evidence, method)?;
-        let vf = draft_valid_from(ctx, &draft);
+        let checked = self.writer.precheck_assert(ctx, &draft, evidence, method)?;
+        let vf = checked.valid_from;
 
         let mut seen = HashSet::new();
         for decl in &decls {
@@ -96,7 +96,9 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             mut ops,
             derivation,
             provenance,
-        } = self.writer.belief_ops(ctx, &draft, &id, evidence, method);
+        } = self
+            .writer
+            .belief_ops(ctx, &draft, &id, evidence, method, &checked);
         let first_edge = ops.len();
         ops.extend(
             decls

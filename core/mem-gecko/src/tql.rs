@@ -9,8 +9,9 @@
 //! sources, how many claims), never a value.
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, ConceptId, DateTime, DerivationMethod,
-    Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource, RunContext,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BitemporalPoint, ConceptId, DateTime,
+    DerivationMethod, Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource,
+    RunContext, SupersedeMode,
 };
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:
@@ -24,13 +25,7 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
     }
 }
 
-/// Entrenchment tier implied by a derivation method (invariant 7 flavour: how
-/// defeasible the resulting belief is).
-pub(crate) fn entrenchment_for(method: DerivationMethod) -> &'static str {
-    Entrenchment::for_method(method).as_str()
-}
-
-/// Reads the stored `entrenchment` attribute of a belief `visible-to` `actor`, by
+/// Reads the stored `entrenchment` attribute of a belief visible to `actor`, by
 /// concept-id (invariant-7 guard input). `None` when the belief is absent, not
 /// visible to `actor`, or carries no entrenchment.
 pub(crate) fn read_entrenchment_read(
@@ -42,8 +37,9 @@ pub(crate) fn read_entrenchment_read(
     p.s("aid", actor.0.clone());
     p.read(&format!(
         "match $b isa belief, has concept-id $bc, has entrenchment $e; $bc == $bid;
-               {VISIBLE_TO_AID}
-         fetch {{ \"e\": $e }};"
+               {}
+         fetch {{ \"e\": $e }};",
+        visible_to_actor("$b", "b")
     ))
 }
 
@@ -211,19 +207,11 @@ fn ensure_agent(ctx: &RunContext) -> GraphWrite {
     p.write("put $ag isa agent, has agent-id == $aid;")
 }
 
-/// Matches when belief `$b` is visible to the actor whose id is `$aid`: the same
-/// rule as the `visible-to` function (team or shared, or owned by the actor), written
-/// out so it holds for an actor with no `agent` node yet. A read whose answer an
-/// actor's first write depends on uses it, so that write never has to create the
-/// node before reading.
-const VISIBLE_TO_AID: &str = "{ $own isa ownership, links (owned: $b), has visibility $vis;
-             { $vis == \"team\"; } or { $vis == \"shared\"; }; }
-           or { $ag isa agent, has agent-id $aa; $aa == $aid;
-             $mine isa ownership, links (owned: $b, owner: $ag); };";
-
 /// A match clause requiring memory item `var` to be visible to the actor whose id is
 /// the `$aid` parameter: [`gecko_extension_api::visibility::visible_to_actor`] bound
-/// to mem's actor parameter name.
+/// to mem's actor parameter name. It never binds the actor's `agent`, so it holds for
+/// an actor with no `agent` node yet, and a refused write never has to create one
+/// before its check. Each use in one query needs its own `tag`.
 pub(crate) fn visible_to_actor(var: &str, tag: &str) -> String {
     gecko_extension_api::visibility::visible_to_actor(var, tag, "aid")
 }
@@ -265,7 +253,7 @@ pub(crate) fn insert_belief_ops(
     ctx: &RunContext,
     b: &BeliefDraft,
     id: &MemId,
-    entrenchment: &str,
+    entrenchment: Entrenchment,
     window: Option<(DateTime, Option<DateTime>)>,
 ) -> Vec<GraphWrite> {
     let mut p = Params::new();
@@ -276,7 +264,7 @@ pub(crate) fn insert_belief_ops(
     p.s("aid", ctx.actor.0.clone());
     p.s("kind", origin_kind(&ctx.source));
     p.s("vis", b.visibility.as_str());
-    p.s("ent", entrenchment);
+    p.s("ent", entrenchment.as_str());
     p.f("sal", b.confidence.unwrap_or(0.5));
     p.f("ba", 1.0);
     let conf_frag = if let Some(c) = b.confidence {
@@ -331,8 +319,8 @@ pub(crate) fn belief_validity_insert_op(
 /// Truncates belief `old`'s currently believed row that contains `eff` and starts
 /// before it: closes the row's `recorded-to` at the write stamp and appends a row with
 /// the same `valid-from`, ending at `eff`, recorded from the stamp. It matches at most
-/// one row and carries no row expectation, so it must follow a `visible-to`-gated
-/// `expecting(1)` op on `old` in the same batch.
+/// one row and carries no row expectation, so it must follow the link op's
+/// visibility-gated `expecting(1)` match on `old` in the same batch.
 pub(crate) fn truncate_validity_op(old: &MemId, eff: DateTime) -> GraphWrite {
     let mut p = Params::new();
     p.s("oid", old.0.clone());
@@ -353,7 +341,7 @@ pub(crate) fn truncate_validity_op(old: &MemId, eff: DateTime) -> GraphWrite {
 
 /// Closes, at the write stamp, every currently believed row of belief `old` that
 /// starts at or after `eff`. It carries no row expectation, so it must follow a
-/// `visible-to`-gated `expecting(1)` op on `old` in the same batch.
+/// link op's visibility-gated `expecting(1)` match on `old` in the same batch.
 pub(crate) fn close_validity_from_op(old: &MemId, eff: DateTime) -> GraphWrite {
     let mut p = Params::new();
     p.s("oid", old.0.clone());
@@ -370,8 +358,8 @@ pub(crate) fn close_validity_from_op(old: &MemId, eff: DateTime) -> GraphWrite {
 }
 
 /// Closes, at the write stamp, every currently believed row of belief `id`. It
-/// carries no row expectation, so it must follow a `visible-to`-gated `expecting(1)`
-/// op on `id` in the same batch.
+/// carries no row expectation, so it must follow the link op's
+/// visibility-gated `expecting(1)` match on `id` in the same batch.
 pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
     let mut p = Params::new();
     p.s("id", id.0.clone());
@@ -388,8 +376,8 @@ pub(crate) fn close_open_validity_op(id: &MemId) -> GraphWrite {
 /// Copies every currently believed row of belief `old` onto belief `new_id`, keeping
 /// each row's world-time window and recording the copy from the write stamp. Rows with
 /// a `valid-to` and rows without one are copied by separate ops, so no `try` is
-/// needed. Neither carries a row expectation, so they must follow a
-/// `visible-to`-gated `expecting(1)` op on `old` in the same batch, and precede the
+/// needed. Neither carries a row expectation, so they must follow the link op's
+/// visibility-gated `expecting(1)` match on `old` in the same batch, and precede the
 /// close of `old`'s rows.
 pub(crate) fn inherit_validity_ops(old: &MemId, new_id: &MemId) -> Vec<GraphWrite> {
     let op = |row: &str, vto: &str| {
@@ -416,10 +404,9 @@ pub(crate) fn inherit_validity_ops(old: &MemId, new_id: &MemId) -> Vec<GraphWrit
 /// `derivation-chain` / `blast-radius` traverse them). Returns `None` for an
 /// evidence-less belief — `derivation relates source @card(1..)` forbids a
 /// sourceless derivation, and a belief with no evidence is a root, not a derived
-/// claim. Every piece of evidence must be visible to `actor`: a belief through
-/// `visible-to`, any other memory item by the same rule applied to its ownership
-/// (team or shared visibility, or owned by `actor`). Non-belief items carry no
-/// visibility, so in practice they are visible only to their owners.
+/// claim. Every piece of evidence must be visible to `actor` ([`visible_to_actor`]:
+/// team or shared visibility, or owned by `actor`). Episodes carry no visibility, so
+/// in practice they are visible only to their owners.
 pub(crate) fn derivation_op(
     id: &MemId,
     actor: &ActorId,
@@ -434,9 +421,7 @@ pub(crate) fn derivation_op(
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
     p.s("dm", method.as_str());
-    let mut match_lines = String::from(
-        "$b isa belief, has concept-id $bc; $bc == $bid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
-    );
+    let mut match_lines = String::from("$b isa belief, has concept-id $bc; $bc == $bid;\n");
     let mut source_roles = String::new();
     for (i, var) in bind_id_list(
         &mut p,
@@ -450,7 +435,7 @@ pub(crate) fn derivation_op(
     .into_iter()
     .enumerate()
     {
-        match_lines.push_str(&visible_item_clause(&var, &i.to_string()));
+        match_lines.push_str(&visible_to_actor(&var, &format!("e{i}")));
         source_roles.push_str(&format!(", source: {var}"));
     }
     let conf_frag = if let Some(c) = confidence {
@@ -478,31 +463,56 @@ fn skew_guard(var: &str) -> String {
 /// The index of [`supersession_ops`]' link op, the op a refused supersede fails on.
 pub(crate) const SUPERSESSION_LINK_OP: usize = 0;
 
-/// What a supersede does to the old belief's intervals.
+/// What a supersede does to the old belief's intervals, resolved once from the
+/// requested mode and old's currently believed rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupersessionWindow {
-    /// The world changed at `eff`: the old belief must hold there, and its intervals
-    /// end at `eff`.
-    WorldChange(DateTime),
-    /// The old belief was wrong all along: its currently believed intervals close,
-    /// first copied onto the new belief when `inherit` is set.
+pub(crate) enum SupersedeResolution {
+    /// Keeps old's rows that start before `eff`, truncated at `eff`.
+    WorldChange { eff: DateTime },
+    /// A world change at `eff` that found no row starting before it: closes every
+    /// current row of old, stored as a correction.
+    DowngradedCorrection { eff: DateTime },
+    /// Closes every current row of old; copies them onto new when `inherit`.
     Correction { inherit: bool },
 }
 
-/// `supersede`: links old → new with the supersession stamped at the write stamp and
-/// flips old's belief-state to "superseded". As a world change at `eff`, it then
-/// truncates old's currently believed row that contains `eff` there and closes its
-/// rows from `eff` on; as a correction, it copies old's currently believed rows onto
-/// new when `inherit` is set, then closes them all. The link matches only a currently
-/// asserted `old` that is `visible-to` `actor` and whose open rows were all recorded
-/// at or before the write stamp, and, for a world change, one of which contains
-/// `eff`; any other `old` matches no row and rolls the whole batch back.
+impl SupersedeResolution {
+    /// The effective time of the world change the caller requested, if it was one.
+    pub(crate) fn requested_eff(self) -> Option<DateTime> {
+        match self {
+            SupersedeResolution::WorldChange { eff }
+            | SupersedeResolution::DowngradedCorrection { eff } => Some(eff),
+            SupersedeResolution::Correction { .. } => None,
+        }
+    }
+
+    /// The mode the supersession is stored with.
+    pub(crate) fn applied_mode(self) -> SupersedeMode {
+        match self {
+            SupersedeResolution::WorldChange { .. } => SupersedeMode::WorldChange,
+            SupersedeResolution::DowngradedCorrection { .. }
+            | SupersedeResolution::Correction { .. } => SupersedeMode::Correction,
+        }
+    }
+}
+
+/// `supersede`: links old → new with the supersession stamped at the write stamp,
+/// recording its mode (and, for a world change, its effective time), and flips old's
+/// belief-state to "superseded". A world change at `eff` then truncates old's
+/// currently believed row that contains `eff` there and closes its rows from `eff`
+/// on; a correction copies old's currently believed rows onto new when `inherit` is
+/// set, then closes them all. The link matches only a currently asserted `old`
+/// visible to `actor` whose open rows were all recorded at or before the write stamp;
+/// a requested world change also needs `holds-at(old, eff)` and old's open rows to
+/// match the resolution: some open row starts before `eff` for a world change, none
+/// does for a downgraded one. Any other `old` matches no row and rolls the whole
+/// batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
     old: &MemId,
     new_id: &MemId,
     reason: &str,
-    window: SupersessionWindow,
+    res: SupersedeResolution,
 ) -> Vec<GraphWrite> {
     let mut link = Params::new();
     link.s("oid", old.0.clone());
@@ -510,23 +520,38 @@ pub(crate) fn supersession_ops(
     link.s("reason", reason);
     link.stamp("now");
     link.s("aid", actor.0.clone());
-    let window_guard = match window {
-        SupersessionWindow::WorldChange(eff) => {
-            link.dt("eff", eff);
-            "\n           true == holds-at($o, $eff);"
+    const ROW_BEFORE_EFF: &str =
+        "$vk isa belief-validity, links (subject: $o), has valid-from $vkf;
+               not { $vk has recorded-to $vkr; }; $vkf < $eff;";
+    if let Some(eff) = res.requested_eff() {
+        link.dt("eff", eff);
+    }
+    let (guard, mode) = match res {
+        SupersedeResolution::WorldChange { .. } => (
+            format!(
+                "\n           true == holds-at($o, $eff);\n           not {{ not {{ {ROW_BEFORE_EFF} }}; }};"
+            ),
+            "has supersession-mode \"world-change\", has effective-at == $eff",
+        ),
+        SupersedeResolution::DowngradedCorrection { .. } => (
+            format!(
+                "\n           true == holds-at($o, $eff);\n           not {{ {ROW_BEFORE_EFF} }};"
+            ),
+            "has supersession-mode \"correction\"",
+        ),
+        SupersedeResolution::Correction { .. } => {
+            (String::new(), "has supersession-mode \"correction\"")
         }
-        SupersessionWindow::Correction { .. } => "",
     };
     let link_op = link
         .write(&format!(
             "match
            $o isa belief, has concept-id $oc, has belief-state \"asserted\"; $oc == $oid;
-           $ag isa agent, has agent-id $aa; $aa == $aid;
-           true == visible-to($o, $ag);
-           {skew}{window_guard}
+           {visible}           {skew}{guard}
            $n isa belief, has concept-id $nc; $nc == $nid;
          insert supersession (superseded: $o, superseding: $n),
-             has supersession-reason == $reason, has created-at == $now;",
+             has supersession-reason == $reason, has created-at == $now, {mode};",
+            visible = visible_to_actor("$o", "o"),
             skew = skew_guard("$o")
         ))
         .expecting(1);
@@ -541,12 +566,15 @@ pub(crate) fn supersession_ops(
         .expecting(1);
 
     let mut ops = vec![link_op, flip_op];
-    match window {
-        SupersessionWindow::WorldChange(eff) => {
+    match res {
+        SupersedeResolution::WorldChange { eff } => {
             ops.push(truncate_validity_op(old, eff));
             ops.push(close_validity_from_op(old, eff));
         }
-        SupersessionWindow::Correction { inherit } => {
+        SupersedeResolution::DowngradedCorrection { .. } => {
+            ops.push(close_open_validity_op(old));
+        }
+        SupersedeResolution::Correction { inherit } => {
             if inherit {
                 ops.extend(inherit_validity_ops(old, new_id));
             }
@@ -560,7 +588,7 @@ pub(crate) fn supersession_ops(
 /// write stamp, flips its belief-state to "retracted" and closes every currently
 /// believed row of it at the stamp.
 ///
-/// The link matches only a currently asserted `id` that is `visible-to` the actor and
+/// The link matches only a currently asserted `id` visible to the actor and
 /// whose open rows were all recorded at or before the write stamp, so retracting a
 /// superseded, retracted, missing or out-of-scope belief, or one recorded after the
 /// stamp, matches no row and rolls the whole batch back. An absent `reason` writes no
@@ -584,10 +612,10 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
            $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $id;
            $ag isa agent, has agent-id $aa; $aa == $aid;
            $run isa doc-run, has run-id $rr; $rr == $rid;
-           true == visible-to($b, $ag);
-           {skew}
+           {visible}           {skew}
          insert retraction (retracted: $b, retractor: $ag, run: $run),
              has created-at == $now{reason_frag};",
+            visible = visible_to_actor("$b", "b"),
             skew = skew_guard("$b")
         ))
         .expecting(1);
@@ -616,7 +644,7 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
 
 /// `contest`: a `contradiction` → `anomaly` hub over `claims` (2..), run + actor
 /// stamped, with the contradiction's `created-at` at the write stamp. Every claim
-/// must be `visible-to` the actor.
+/// must be visible to the actor ([`visible_to_actor`]).
 pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -> LinkedOps {
     let mut p = Params::new();
     p.s("anid", anomaly.0.clone());
@@ -628,7 +656,7 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
         "$run isa doc-run, has run-id $rr; $rr == $rid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
     );
     let mut claim_roles = String::new();
-    for var in bind_id_list(
+    for (i, var) in bind_id_list(
         &mut p,
         &mut match_lines,
         claims.iter().map(|c| c.0.clone()),
@@ -636,8 +664,11 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
         "cl",
         "cc",
         "c",
-    ) {
-        match_lines.push_str(&format!("           true == visible-to({var}, $ag);\n"));
+    )
+    .into_iter()
+    .enumerate()
+    {
+        match_lines.push_str(&visible_to_actor(&var, &format!("c{i}")));
         claim_roles.push_str(&format!(", claim: {var}"));
     }
     // Strip the leading ", " so the role list starts clean.
@@ -660,23 +691,6 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
     )
 }
 
-/// A match line requiring memory item `var` to be visible to the actor bound as
-/// `$ag`: a belief through `visible-to`, any other memory item through its
-/// `ownership` (team or shared visibility, or owned by the actor). `tag` suffixes the
-/// clause's own variables, so the clause can appear once per item in one query.
-fn visible_item_clause(var: &str, tag: &str) -> String {
-    format!(
-        "           {{ {var} isa belief; true == visible-to({var}, $ag); }} or {{
-             not {{ {var} isa belief; }};
-             not {{ not {{
-               {{ $vo{tag} isa ownership, links (owned: {var}), has visibility $vv{tag};
-                 {{ $vv{tag} == \"team\"; }} or {{ $vv{tag} == \"shared\"; }}; }}
-               or {{ $vp{tag} isa ownership, links (owned: {var}, owner: $ag); }};
-             }}; }};
-           }};\n"
-    )
-}
-
 /// `rests_on`: a `rests-on` edge (resting depends on assumptions 1..), stamped with
 /// the declaring agent, the run and the write stamp. The link op matches only when the
 /// resting item and every assumption are visible to the actor, so it is
@@ -692,7 +706,7 @@ pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[Mem
            $ag isa agent, has agent-id $aa; $aa == $aid;
            $r isa memory-item, has concept-id $rc; $rc == $res;\n",
     );
-    match_lines.push_str(&visible_item_clause("$r", "r"));
+    match_lines.push_str(&visible_to_actor("$r", "r"));
     let mut roles = String::new();
     for (k, var) in bind_id_list(
         &mut p,
@@ -706,7 +720,7 @@ pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[Mem
     .into_iter()
     .enumerate()
     {
-        match_lines.push_str(&visible_item_clause(&var, &format!("as{k}")));
+        match_lines.push_str(&visible_to_actor(&var, &format!("as{k}")));
         roles.push_str(&format!(", assumption: {var}"));
     }
     let body = format!(
@@ -822,7 +836,7 @@ pub(crate) fn knowledge_watermark_read() -> &'static str {
 // ── Retrieval-provenance write path ───────────────────────────────────────────
 
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval
-/// happened, plus a `surfaced` edge per gated candidate (with its similarity score
+/// happened, plus a `surfaced` edge per returned chunk (with its similarity score
 /// and `was-used=false`). This is an authoritative episodic write, DISTINCT from
 /// the best-effort index upsert (invariant 8 — two ledgers). The last op must match
 /// exactly one row, so a candidate that vanished since it was gated fails the write.
@@ -991,7 +1005,7 @@ pub(crate) fn is_superseded_read(b: &MemId) -> Read {
     )
 }
 
-/// Matches belief `n` when `gate($n, $agent, $now)` holds.
+/// Matches belief `n` when `gate($n, $aid, $now)` holds for actor `agent`.
 pub(crate) fn gate_read(n: &MemId, agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("nid", n.0.clone());
@@ -999,8 +1013,7 @@ pub(crate) fn gate_read(n: &MemId, agent: &ActorId, now: DateTime) -> Read {
     p.dt("now", now);
     p.read(
         "match $b isa belief, has concept-id $bc; $bc == $nid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == gate($b, $ag, $now);
+               true == gate($b, $aid, $now);
          fetch { \"ok\": $bc };",
     )
 }
@@ -1030,14 +1043,14 @@ pub(crate) fn retrieval_score_read(m: &MemId, now: DateTime) -> Read {
     )
 }
 
-/// `select-for-context($agent, $now)`: each belief id, title, score and `last-access`.
+/// `select-for-context($aid, $now)` for actor `agent`: each belief id, title, score and
+/// `last-access`.
 pub(crate) fn select_for_context_read(agent: &ActorId, now: DateTime) -> Read {
     let mut p = Params::new();
     p.s("aid", agent.0.clone());
     p.dt("now", now);
     p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b, $score in select-for-context($ag, $now);
+        "match let $b, $score in select-for-context($aid, $now);
                $b has concept-id $bid;
          fetch { \"id\": $bid, \"title\": $b.title, \"score\": $score, \"la\": $b.last-access };",
     )
@@ -1085,13 +1098,14 @@ pub(crate) fn visible_blast_radius_read(retracted: &MemId, actor: &ActorId, now:
     ))
 }
 
-/// `canonical-entity($rec)` of record `rec`.
-pub(crate) fn canonical_entity_read(rec: &ConceptId) -> Read {
+/// `canonical-entity-at($rec, $t)` of record `rec` at world time `at`.
+pub(crate) fn canonical_entity_read(rec: &ConceptId, at: DateTime) -> Read {
     let mut p = Params::new();
     p.s("rid", rec.0.clone());
+    p.dt("t", at);
     p.read(
         "match $r isa concept, has concept-id $rc; $rc == $rid;
-               let $o in canonical-entity($r);
+               let $o in canonical-entity-at($r, $t);
                $o has concept-id $oid;
          fetch { \"id\": $oid };",
     )
@@ -1121,55 +1135,55 @@ pub(crate) fn derivation_chain_read(b: &MemId) -> Read {
     )
 }
 
-/// `believed-at($t)` restricted to beliefs `visible-to` `actor`: each belief's id and
+/// The `let $b in …;` statement binding `$b` to the beliefs holding at `point`, with
+/// its `$vt` (and, when recorded time is fixed, `$tt`) bound into `p`. `believed-at`
+/// and `believed-as-of` inline the interval window instead of calling a check
+/// function per belief.
+pub(crate) fn believed_source(point: &BitemporalPoint, p: &mut Params) -> &'static str {
+    p.dt("vt", point.valid_at());
+    match point.recorded_at() {
+        Some(tt) => {
+            p.dt("tt", tt);
+            "let $b in believed-as-of($vt, $tt);"
+        }
+        None => "let $b in believed-at($vt);",
+    }
+}
+
+/// The beliefs holding at `point` that are visible to `actor`: each belief's id and
 /// title for as-of recall, newest start of the interval that answered first, ties
-/// broken by concept id. An actor with no `agent` node matches nothing, so its as-of
-/// recall is empty, as with `gated_candidate_read`.
-pub(crate) fn believed_at_chunks_read(at: DateTime, actor: &ActorId) -> Read {
+/// broken by concept id. An actor with no `agent` node reads team and shared beliefs.
+pub(crate) fn believed_chunks_read(point: BitemporalPoint, actor: &ActorId) -> Read {
     let mut p = Params::new();
-    p.dt("t", at);
+    let source = believed_source(&point, &mut p);
     p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b in believed-at($t);
-               true == visible-to($b, $ag);
+    let since = match point {
+        BitemporalPoint::AsRecorded { .. } => "held-since-as-of($b, $vt, $tt)",
+        BitemporalPoint::Present { .. } | BitemporalPoint::AsOf { .. } => "held-since($b, $vt)",
+    };
+    p.read(&format!(
+        "match {source}
+               {}
                $b has concept-id $bid;
-               let $vf in held-since($b, $t);
+               let $vf in {since};
          sort $vf desc, $bid asc;
-         fetch { \"id\": $bid, \"title\": $b.title };",
-    )
+         fetch {{ \"id\": $bid, \"title\": $b.title }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
-/// `believed-as-of($vt, $tt)` restricted to beliefs `visible-to` `actor`, read and
-/// ordered as [`believed_at_chunks_read`] reads `believed-at`.
-pub(crate) fn believed_as_of_chunks_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
-    let mut p = Params::new();
-    p.dt("vt", vt);
-    p.dt("tt", tt);
-    p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b in believed-as-of($vt, $tt);
-               true == visible-to($b, $ag);
-               $b has concept-id $bid;
-               let $vf in held-since-as-of($b, $vt, $tt);
-         sort $vf desc, $bid asc;
-         fetch { \"id\": $bid, \"title\": $b.title };",
-    )
-}
-
-/// The belief-state of belief `id` when it is `visible-to` `actor`: the first
-/// condition a refused supersede or retract is worded by.
+/// The belief-state of belief `id` when it is visible to `actor`: the first condition
+/// a refused supersede or retract is worded by.
 pub(crate) fn visible_belief_state_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $b isa belief, has concept-id $bc, has belief-state $s; $bc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == visible-to($b, $ag);
-         fetch { \"state\": $s };",
-    )
+               {}
+         fetch {{ \"state\": $s }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
 /// Matches belief `id` when `holds-at($b, $t)`: a world change at `t` passes the
@@ -1186,51 +1200,52 @@ pub(crate) fn holds_at_read(id: &MemId, t: DateTime) -> Read {
 }
 
 /// The `valid-from` and `valid-to` (null when absent) of each currently believed row
-/// of belief `id`, when `id` is `visible-to` `actor`.
+/// of belief `id`, one per row, when `id` is visible to `actor`.
 pub(crate) fn current_rows_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
     p.read(&format!(
         "match $b isa belief, has concept-id $bc; $bc == $bid;
-               {VISIBLE_TO_AID}
+               {}
                $v isa belief-validity, links (subject: $b), has valid-from $vf;
                not {{ $v has recorded-to $rt; }};
-         fetch {{ \"vf\": $vf, \"vt\": $v.valid-to }};"
+         fetch {{ \"vf\": $vf, \"vt\": $v.valid-to }};",
+        visible_to_actor("$b", "b")
     ))
 }
 
-/// The belief that supersedes belief `id`, when both are `visible-to` `actor`.
+/// The belief that supersedes belief `id`, when both are visible to `actor`.
 pub(crate) fn visible_successor_read(id: &MemId, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.s("bid", id.0.clone());
     p.s("aid", actor.0.clone());
-    p.read(
+    p.read(&format!(
         "match $o isa belief, has concept-id $oc; $oc == $bid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
                supersession (superseded: $o, superseding: $n);
                $n isa belief, has concept-id $nc;
-               true == visible-to($o, $ag);
-               true == visible-to($n, $ag);
-         fetch { \"id\": $nc };",
-    )
+               {}               {}
+         fetch {{ \"id\": $nc }};",
+        visible_to_actor("$o", "o"),
+        visible_to_actor("$n", "n")
+    ))
 }
 
-/// `knowledge-diff($vt, $tt)` restricted to beliefs `visible-to` `actor`: each
+/// `knowledge-diff($vt, $tt)` restricted to beliefs visible to `actor`: each
 /// belief's id and its change, sorted by id.
 pub(crate) fn knowledge_diff_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
     let mut p = Params::new();
     p.dt("vt", vt);
     p.dt("tt", tt);
     p.s("aid", actor.0.clone());
-    p.read(
-        "match $ag isa agent, has agent-id $aa; $aa == $aid;
-               let $b, $change in knowledge-diff($vt, $tt);
-               true == visible-to($b, $ag);
+    p.read(&format!(
+        "match let $b, $change in knowledge-diff($vt, $tt);
+               {}
                $b has concept-id $bid;
          sort $bid asc;
-         fetch { \"id\": $bid, \"change\": $change };",
-    )
+         fetch {{ \"id\": $bid, \"change\": $change }};",
+        visible_to_actor("$b", "b")
+    ))
 }
 
 /// `canonical-entity-as-of($rec, $vt, $tt)` of record `rec`.
@@ -1247,20 +1262,33 @@ pub(crate) fn canonical_entity_as_of_read(rec: &ConceptId, vt: DateTime, tt: Dat
     )
 }
 
-/// One recall candidate's title, `retrieval-score` and `last-access`, matched only
-/// when it passes `gate` for `actor` at `now`.
-pub(crate) fn gated_candidate_read(cid: &ConceptId, actor: &ActorId, now: DateTime) -> Read {
+/// The recall candidates `ids`' ids, titles, `retrieval-score`s and `last-access`es,
+/// one `given` row per id, matching only those that pass `gate` for `actor` at `now`.
+pub(crate) fn gated_candidates_query(
+    actor: &ActorId,
+    now: DateTime,
+    ids: &[String],
+) -> (String, Vec<String>, Vec<Vec<GraphValue>>) {
     let mut p = Params::new();
-    p.s("cid", cid.0.clone());
+    // The `$cid` slot comes first; each row fills it with one candidate id.
+    p.s("cid", String::new());
     p.s("aid", actor.0.clone());
     p.dt("now", now);
-    p.read(
+    let (query, vars, first) = p.read(
         "match $b isa belief, has concept-id $bc; $bc == $cid;
-               $ag isa agent, has agent-id $aa; $aa == $aid;
-               true == gate($b, $ag, $now);
+               true == gate($b, $aid, $now);
                let $act in retrieval-score($b, $now);
-         fetch { \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
-    )
+         fetch { \"id\": $bc, \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
+    );
+    let rows = ids
+        .iter()
+        .map(|id| {
+            let mut row = first.clone();
+            row[0] = GraphValue::String(id.clone());
+            row
+        })
+        .collect();
+    (query, vars, rows)
 }
 
 // ── Belief edges ──────────────────────────────────────────────────────────────

@@ -72,6 +72,8 @@ struct RecordingGraphStore {
     read_reply: Vec<Value>,
     /// How many `read` calls were made.
     reads: Mutex<usize>,
+    /// The `rows` of each `read_rows` call, one entry per call.
+    read_rows_calls: Mutex<Vec<Vec<Vec<gecko_extension_api::GraphValue>>>>,
     /// When set, every `read` fails.
     fail_read: bool,
     /// When set, every `read` fails as a lost server.
@@ -118,6 +120,27 @@ impl GraphReader for RecordingGraphStore {
         }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
+        }
+        Ok(self.read_reply.clone())
+    }
+
+    /// Records the rows and returns `read_reply` once for the whole batch.
+    async fn read_rows(
+        &self,
+        _query: &str,
+        vars: &[String],
+        rows: &[Vec<gecko_extension_api::GraphValue>],
+    ) -> Result<Vec<Value>> {
+        gecko_extension_api::validate_read_rows(vars, rows)?;
+        self.read_rows_calls.lock().unwrap().push(rows.to_vec());
+        if self.unreachable_read {
+            return Err(EpistemicError::Unreachable("connection reset".into()));
+        }
+        if self.fail_read {
+            return Err(EpistemicError::Storage("read failed".into()));
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
         Ok(self.read_reply.clone())
     }
@@ -218,7 +241,9 @@ impl SemanticIndex for OneCandidateIndex {
 async fn a_retrieval_event_mismatch_names_the_event() {
     let store = Arc::new(RecordingGraphStore {
         mismatch_at: Some(|ops| ops.len() - 1),
-        read_reply: vec![serde_json::json!({ "title": "t", "act": 1.0 })],
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/vanishing", "title": "t", "act": 1.0 }),
+        ],
         ..Default::default()
     });
     let w = MemWriter::new(
@@ -243,6 +268,181 @@ async fn a_retrieval_event_mismatch_names_the_event() {
     for want in ["retrieval-event mem/ep/", "nothing was committed"] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
+}
+
+/// An index whose `query` returns its scripted candidates verbatim.
+struct CandidatesIndex(Vec<(ConceptId, f32)>);
+impl SemanticIndex for CandidatesIndex {
+    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: ConceptId) -> Result<()> {
+        Ok(())
+    }
+    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        Ok(self.0.clone())
+    }
+    fn model_id(&self) -> &str {
+        "test-embedder"
+    }
+}
+
+/// A writer over `store` whose index surfaces `cands` as `(id, similarity)`.
+fn indexed_writer(store: Arc<RecordingGraphStore>, cands: &[(&str, f32)]) -> MemWriter {
+    let cands = cands
+        .iter()
+        .map(|(id, s)| (ConceptId((*id).into()), *s))
+        .collect();
+    MemWriter::new(
+        store,
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(CandidatesIndex(cands))),
+    )
+}
+
+fn present(text: &str) -> RecallQuery {
+    RecallQuery {
+        text: text.into(),
+        as_of: None,
+        known_at: None,
+    }
+}
+
+fn ids(chunks: &[gecko_extension_api::Chunk]) -> Vec<&str> {
+    chunks.iter().map(|c| c.id.0.as_str()).collect()
+}
+
+#[tokio::test]
+async fn indexed_recall_gates_in_one_read() {
+    let names = [
+        "mem/bel/a",
+        "mem/bel/b",
+        "mem/bel/c",
+        "mem/bel/d",
+        "mem/bel/e",
+    ];
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: names
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let cands: Vec<(&str, f32)> = names.iter().map(|id| (*id, 0.5)).collect();
+    let w = indexed_writer(store.clone(), &cands);
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(
+        store.read_rows_calls.lock().unwrap().len(),
+        1,
+        "one read_rows"
+    );
+    assert_eq!(*store.reads.lock().unwrap(), 0, "no per-candidate read");
+}
+
+#[tokio::test]
+async fn indexed_recall_dedups_repeated_candidates() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.5 }),
+        ],
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store.clone(),
+        &[("mem/bel/a", 0.9), ("mem/bel/a", 0.8), ("mem/bel/b", 0.7)],
+    );
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
+    let calls = store.read_rows_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].len(), 2, "one row per distinct candidate");
+}
+
+#[tokio::test]
+async fn indexed_recall_orders_ties_by_similarity_then_id() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: ["mem/bel/c", "mem/bel/b", "mem/bel/a"]
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store,
+        &[("mem/bel/c", 0.5), ("mem/bel/b", 0.9), ("mem/bel/a", 0.9)],
+    );
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
+}
+
+#[tokio::test]
+async fn indexed_recall_records_only_returned_chunks() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5 }),
+        ],
+        ..Default::default()
+    });
+    let w = indexed_writer(
+        store.clone(),
+        &[("mem/bel/a", 0.9), ("mem/bel/b", 0.8), ("mem/bel/c", 0.7)],
+    )
+    .with_retrieval_provenance(true);
+    let ctx = ctx();
+    let got = w
+        .recall(&ctx, present("q"), ContextBudget { max_chunks: 1 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/b"]);
+    let writes = store.writes.lock().unwrap();
+    let event: Vec<&GraphWrite> = writes
+        .iter()
+        .filter(|op| op.query.contains("isa retrieval-event"))
+        .collect();
+    assert_eq!(event.len(), 1, "one retrieval-event write");
+    assert_eq!(
+        event[0].query.matches("surfaced (").count(),
+        1,
+        "only the returned chunk is surfaced"
+    );
+    let all = [
+        MemId::new("mem/bel/a"),
+        MemId::new("mem/bel/b"),
+        MemId::new("mem/bel/c"),
+    ];
+    let matched = ctx.matched_retrievals(&all);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].1, vec![MemId::new("mem/bel/b")]);
+}
+
+#[tokio::test]
+async fn fallback_recall_breaks_rank_ties_by_id() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: ["mem/bel/c", "mem/bel/a", "mem/bel/b"]
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "title": "t", "score": 1.0 }))
+            .collect(),
+        ..Default::default()
+    });
+    let w = MemWriter::new(store, None, None);
+    let got = w
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
 }
 
 #[tokio::test]
@@ -494,14 +694,17 @@ fn belief_ops_reports_the_derivation_index() {
         .with_retrieval_provenance(true);
     let id = MemId::new("mem/bel/1");
     let ev = [MemId::new("mem/ep/1")];
-    let built = w.belief_ops(&ctx(), &belief(), &id, &ev, LlmSynthesis);
+    let checked = w
+        .precheck_assert(&ctx(), &belief(), &ev, LlmSynthesis)
+        .unwrap();
+    let built = w.belief_ops(&ctx(), &belief(), &id, &ev, LlmSynthesis, &checked);
     let at = built.derivation.expect("evidence ⇒ a derivation op");
     assert_eq!(
         built.ops[at],
         crate::tql::derivation_op(&id, &ctx().actor, &ev, LlmSynthesis, belief().confidence)
             .unwrap()
     );
-    let none = w.belief_ops(&ctx(), &belief(), &id, &[], LlmSynthesis);
+    let none = w.belief_ops(&ctx(), &belief(), &id, &[], LlmSynthesis, &checked);
     assert_eq!(none.derivation, None);
 }
 
@@ -1119,8 +1322,18 @@ mod edges {
         let calls = store.write_calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "one transaction");
         let ops = &calls[0];
+        let checked = w
+            .precheck_assert(&c, &belief(), &[], DerivationMethod::TypeJoin)
+            .unwrap();
         let base = w
-            .belief_ops(&c, &belief(), &id, &[], DerivationMethod::TypeJoin)
+            .belief_ops(
+                &c,
+                &belief(),
+                &id,
+                &[],
+                DerivationMethod::TypeJoin,
+                &checked,
+            )
             .ops;
         assert_eq!(ops.len(), base.len() + 2);
         assert_eq!(queries(&ops[..base.len()]), queries(&base));
@@ -1456,7 +1669,7 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         &MemId::new("mem/bel/old"),
         &MemId::new("mem/bel/new"),
         "revised",
-        crate::tql::SupersessionWindow::WorldChange(eff),
+        crate::tql::SupersedeResolution::WorldChange { eff },
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
     assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
@@ -1470,6 +1683,17 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
     assert!(
         link.query.contains("true == holds-at($o, $eff)"),
         "the link carries the window guard: {}",
+        link.query
+    );
+    assert!(
+        link.query.contains("not { not { $vk isa belief-validity"),
+        "a world change proves an open row starts before eff, as one row: {}",
+        link.query
+    );
+    assert!(
+        link.query
+            .contains("has supersession-mode \"world-change\", has effective-at == $eff"),
+        "the link records the mode and effective time: {}",
         link.query
     );
     assert!(
@@ -1493,6 +1717,155 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         ops[3],
         crate::tql::close_validity_from_op(&MemId::new("mem/bel/old"), eff)
     );
+}
+
+#[test]
+fn supersession_ops_record_each_resolution_with_its_row_guard() {
+    let eff = utc("2026-03-01T00:00:00Z");
+    let link_of = |res| {
+        crate::tql::supersession_ops(
+            &ActorId::new("agent-1"),
+            &MemId::new("mem/bel/old"),
+            &MemId::new("mem/bel/new"),
+            "revised",
+            res,
+        )
+        .swap_remove(crate::tql::SUPERSESSION_LINK_OP)
+        .query
+    };
+    let downgraded = link_of(crate::tql::SupersedeResolution::DowngradedCorrection { eff });
+    assert!(
+        downgraded.contains("true == holds-at($o, $eff)"),
+        "{downgraded}"
+    );
+    assert!(
+        downgraded.contains("not { $vk isa belief-validity")
+            && !downgraded.contains("not { not { $vk"),
+        "a downgraded world change proves no open row starts before eff: {downgraded}"
+    );
+    assert!(
+        downgraded.contains("has supersession-mode \"correction\";"),
+        "{downgraded}"
+    );
+    assert!(!downgraded.contains("effective-at"), "{downgraded}");
+    for inherit in [true, false] {
+        let corr = link_of(crate::tql::SupersedeResolution::Correction { inherit });
+        assert!(!corr.contains("$eff") && !corr.contains("$vk"), "{corr}");
+        assert!(
+            corr.contains("has supersession-mode \"correction\";"),
+            "{corr}"
+        );
+    }
+}
+
+/// A currently believed row's `(valid-from, valid-to)`.
+type RowWindow = (
+    gecko_extension_api::DateTime,
+    Option<gecko_extension_api::DateTime>,
+);
+
+/// A graph that answers a supersede's reads by query text, as a writer racing another
+/// would see them: the old belief's entrenchment, its state `state`, one row for the
+/// `holds-at` read, and its currently believed rows from `rows`, one reply per read
+/// (the last repeats). Its write fails at the supersession's link op.
+struct ScriptedReadsGraph {
+    state: Option<&'static str>,
+    rows: Mutex<Vec<Vec<RowWindow>>>,
+}
+#[async_trait]
+impl GraphStore for ScriptedReadsGraph {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
+        let op = ops
+            .iter()
+            .position(|o| o.query.contains("insert supersession"))
+            .expect("a supersede writes its link op");
+        Err(gecko_extension_api::RowCountMismatch {
+            op,
+            expected: 1,
+            got: 0,
+        }
+        .into_error("match $o isa belief;"))
+    }
+}
+#[async_trait]
+impl GraphReader for ScriptedReadsGraph {
+    async fn read(
+        &self,
+        query: &str,
+        _vars: &[String],
+        _row: &[gecko_extension_api::GraphValue],
+    ) -> Result<Vec<Value>> {
+        if query.contains("\"e\":") {
+            return Ok(vec![serde_json::json!({ "e": "inferred" })]);
+        }
+        if query.contains("\"state\":") {
+            return Ok(self
+                .state
+                .map(|s| serde_json::json!({ "state": s }))
+                .into_iter()
+                .collect());
+        }
+        if query.contains("holds-at") {
+            return Ok(vec![serde_json::json!({ "ok": "mem/bel/OLD" })]);
+        }
+        if query.contains("\"vt\":") {
+            let mut replies = self.rows.lock().unwrap();
+            let rows = if replies.len() > 1 {
+                replies.remove(0)
+            } else {
+                replies[0].clone()
+            };
+            return Ok(rows
+                .iter()
+                .map(|(vf, vt)| {
+                    serde_json::json!({ "vf": vf.to_rfc3339(), "vt": vt.map(|t| t.to_rfc3339()) })
+                })
+                .collect());
+        }
+        Ok(vec![])
+    }
+}
+
+/// A world change at `eff` whose pre-read found a row before `eff`, written as a
+/// world change, against rows that no longer have one.
+async fn supersede_against_stale_rows(state: Option<&'static str>) -> EpistemicError {
+    let eff = utc("2026-03-01T00:00:00Z");
+    let graph = Arc::new(ScriptedReadsGraph {
+        state,
+        rows: Mutex::new(vec![vec![(eff - chrono::Duration::days(30), None)], vec![]]),
+    });
+    let w = MemWriter::new(graph, None, None);
+    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, eff);
+    w.supersede(
+        &run,
+        MemId::new("mem/bel/OLD"),
+        belief(),
+        "changed",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .expect_err("the link op matched no row")
+}
+
+#[tokio::test]
+async fn stale_pre_read_is_refused_as_concurrent_change() {
+    let err = supersede_against_stale_rows(Some("asserted"))
+        .await
+        .to_string();
+    assert!(
+        err.contains("mem/bel/OLD changed while this supersede was written; retry"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_change_is_not_reported_for_an_invisible_belief() {
+    let err = supersede_against_stale_rows(None).await.to_string();
+    assert!(
+        err.contains("not a current belief visible to the caller"),
+        "{err}"
+    );
+    assert!(!err.contains("changed while"), "{err}");
 }
 
 #[test]
@@ -2719,6 +3092,45 @@ mod write_policy {
         }
     }
 
+    #[tokio::test]
+    async fn assert_refuses_a_tier_above_the_method_ceiling() {
+        use DerivationMethod::*;
+        let cases = [
+            (LlmSynthesis, Entrenchment::ToolDerived),
+            (LlmSynthesis, Entrenchment::Inferred),
+            (ExternalTool, Entrenchment::UserStated),
+        ];
+        for (m, e) in cases {
+            for policy in [WritePolicy::Unrestricted, WritePolicy::Agent] {
+                let s = store(vec![]);
+                let w = MemWriter::without_index(s.clone()).with_write_policy(policy);
+                let err = w
+                    .assert_belief(&ctx(), tiered(e), &[], m)
+                    .await
+                    .expect_err("refused");
+                let msg = violation(err);
+                assert!(msg.contains(e.as_str()), "{msg}");
+                nothing_written(&s);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn assert_refuses_full_confidence_at_the_llm_tier() {
+        let s = store(vec![]);
+        let draft = BeliefDraft {
+            entrenchment: Some(Entrenchment::Llm),
+            confidence: Some(1.0),
+            ..belief()
+        };
+        let err = MemWriter::without_index(s.clone())
+            .assert_belief(&ctx(), draft, &[], DerivationMethod::HumanAssertion)
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+        nothing_written(&s);
+    }
+
     async fn supersede(w: &MemWriter, draft: BeliefDraft) -> Result<Superseded> {
         w.supersede(
             &ctx(),
@@ -2992,4 +3404,36 @@ fn stamp_ops_follow_the_source() {
         assert_eq!(q.contains("run-concept"), concept, "{label}: {q}");
         assert_eq!(q.contains("run-tool"), tool, "{label}: {q}");
     }
+}
+
+#[tokio::test]
+async fn zero_chunk_recall_reads_and_writes_nothing() {
+    let t = gecko_extension_api::DateTime::from_timestamp(1_700_000_000, 0).expect("valid time");
+    let queries = [(None, None), (Some(t), None), (None, Some(t))];
+    let budget = ContextBudget { max_chunks: 0 };
+    let store = Arc::new(RecordingGraphStore::default());
+    let indexed = MemWriter::new(
+        store.clone(),
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(OkIndex::default())),
+    );
+    for (as_of, known_at) in queries {
+        let q = RecallQuery {
+            text: "q".into(),
+            as_of,
+            known_at,
+        };
+        let got = indexed.recall(&ctx(), q, budget).await.expect("recall");
+        assert!(got.is_empty());
+    }
+    let fallback = MemWriter::new(store.clone(), None, None);
+    let q = RecallQuery {
+        text: "q".into(),
+        as_of: None,
+        known_at: None,
+    };
+    let got = fallback.recall(&ctx(), q, budget).await.expect("recall");
+    assert!(got.is_empty());
+    assert_eq!(*store.reads.lock().unwrap(), 0, "no read");
+    assert!(store.write_calls.lock().unwrap().is_empty(), "no write");
 }

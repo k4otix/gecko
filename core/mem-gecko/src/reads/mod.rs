@@ -49,8 +49,7 @@ pub use runs::{
     RunRow, RunSupersession, RunView, ScanBounds, Section, run_list, run_list_within, run_page,
 };
 pub use timeline::{
-    EventKind, SupersedeEffect, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery,
-    supersede_effect, timeline,
+    EventKind, SupersedeEffect, TimelineEvent, TimelineKey, TimelinePage, TimelineQuery, timeline,
 };
 pub use watermark::{KnowledgeWatermark, knowledge_watermark};
 

@@ -301,20 +301,22 @@ async fn as_of_recall_is_newest_first_and_truncates_deterministically() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// An actor that has never written has no agent node, so its as-of recall is empty.
+// An actor that has never written has no agent node, and its as-of recall still
+// returns another agent's shared belief.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
-async fn as_of_recall_for_an_actor_with_no_history_is_empty() {
+async fn as_of_recall_for_a_fresh_actor_sees_shared_beliefs() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
-    w.assert_belief(
-        &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-        belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
-        &[],
-        DerivationMethod::HumanAssertion,
-    )
-    .await
-    .unwrap();
+    let shared = w
+        .assert_belief(
+            &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
+            belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
 
     let got = recall_as_of(
         &w,
@@ -324,7 +326,56 @@ async fn as_of_recall_for_an_actor_with_no_history_is_empty() {
         5,
     )
     .await;
-    assert!(got.is_empty(), "{got:?}");
+    assert_eq!(got, vec![shared], "a fresh actor reads shared beliefs");
+
+    fx.drop_db().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Present-state recall without an index reads team and shared beliefs for an actor
+// with no agent node, and still hides private ones.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+async fn present_recall_for_a_fresh_actor_sees_shared_beliefs() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let mut visible = Vec::new();
+    for vis in [Visibility::Team, Visibility::Shared] {
+        visible.push(
+            w.assert_belief(
+                &ctx_at("agent-a", at),
+                belief_vis("a's visible belief", "agent-a", 0.8, vis),
+                &[],
+                DerivationMethod::HumanAssertion,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    w.assert_belief(
+        &ctx_at("agent-a", at),
+        belief_vis("a's private belief", "agent-a", 0.8, Visibility::Private),
+        &[],
+        DerivationMethod::HumanAssertion,
+    )
+    .await
+    .unwrap();
+
+    let mut got: Vec<_> = w
+        .recall(
+            &ctx_at("agent-never-wrote", dt("2026-01-02T00:00:00Z")),
+            RecallQuery::now("x"),
+            ContextBudget { max_chunks: 10 },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    got.sort();
+    visible.sort();
+    assert_eq!(got, visible, "team and shared, never private");
 
     fx.drop_db().await;
 }

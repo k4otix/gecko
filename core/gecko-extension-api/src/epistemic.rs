@@ -115,12 +115,13 @@ pub struct BeliefDraft {
     pub visibility: Visibility,
     /// Optional confidence in `[0.0, 1.0]`; provable methods may reach 1.0.
     pub confidence: Option<f64>,
-    /// Optional explicit entrenchment tier. Governs the invariant-7 guard in
-    /// [`supersede`](EpistemicWriter::supersede): when set, it is the new belief's
-    /// entrenchment (and the supersede is rejected if it ranks *below* the belief it
-    /// would replace). When `None`, `supersede` inherits the old belief's tier (a
-    /// revision preserves entrenchment) and `assert_belief` derives it from the
-    /// [`DerivationMethod`].
+    /// Optional explicit entrenchment tier. On assert it is the tier to write: it may
+    /// not rank above the derivation method's tier, except that a human assertion may
+    /// claim `axiom`, and `None` takes the method's tier. On
+    /// [`supersede`](EpistemicWriter::supersede) it is the new belief's entrenchment,
+    /// and the invariant-7 guard rejects it when it ranks *below* the belief it would
+    /// replace; `None` inherits the old belief's tier (a revision preserves
+    /// entrenchment).
     #[serde(default)]
     pub entrenchment: Option<Entrenchment>,
     /// Start of the world-time window; `None` is the run's `occurred_at`.

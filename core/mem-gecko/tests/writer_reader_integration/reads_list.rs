@@ -474,6 +474,92 @@ async fn as_of_contested_ignores_later_contradictions() {
 }
 
 #[tokio::test]
+async fn list_without_a_time_includes_retracted_beliefs() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let kept = assert_as(&w, "a", "kept", Visibility::Team).await;
+    let gone = assert_as(&w, "a", "gone", Visibility::Team).await;
+    let expired = w
+        .assert_belief(
+            &ctx_at("a", dt("2026-01-01T00:00:00Z")),
+            team_window(
+                "expired",
+                "a",
+                "2020-01-01T00:00:00Z",
+                Some("2021-01-01T00:00:00Z"),
+            ),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    w.retract(&ctx_at("a", dt("2026-01-02T00:00:00Z")), gone.clone(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &query(10)).await)),
+        sorted(vec![kept.0.clone(), gone.0.clone(), expired.0.clone()]),
+        "no time: retracted and expired beliefs are listed"
+    );
+    let at_now = BeliefQuery {
+        as_of: Some(dt(NOW)),
+        ..query(10)
+    };
+    assert_eq!(
+        ids(&list_as(&fx, "a", &at_now).await),
+        vec![kept.0.clone()],
+        "a time filter drops them"
+    );
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn list_known_at_with_contested_filters_by_the_recorded_time() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let a = assert_as(&w, "a", "a1", Visibility::Team).await;
+    let b = assert_as(&w, "a", "a2", Visibility::Team).await;
+    let before = chrono::Utc::now();
+    w.contest(
+        &ctx_at("a", dt("2026-01-01T00:00:00Z")),
+        &[a.clone(), b.clone()],
+    )
+    .await
+    .unwrap();
+    let after = chrono::Utc::now();
+
+    let contested_known = |as_of: Option<&str>, known_at: DateTime| BeliefQuery {
+        contested: Some(true),
+        as_of: as_of.map(dt),
+        known_at: Some(known_at),
+        ..query(10)
+    };
+    assert!(
+        ids(&list_as(&fx, "a", &contested_known(None, before)).await).is_empty(),
+        "a contradiction recorded after known_at does not count"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(&fx, "a", &contested_known(None, after)).await)),
+        sorted(vec![a.0.clone(), b.0.clone()]),
+        "a contradiction recorded before known_at counts"
+    );
+    assert_eq!(
+        sorted(ids(&list_as(
+            &fx,
+            "a",
+            &contested_known(Some("2026-01-01T00:00:00Z"), after)
+        )
+        .await)),
+        sorted(vec![a.0.clone(), b.0.clone()]),
+        "with as_of too"
+    );
+
+    fx.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_huge_limit_lists_everything_without_overflow() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);

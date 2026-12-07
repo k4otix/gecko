@@ -11,8 +11,8 @@ use gecko_extension_api::{
 use mem_gecko::MemWriter;
 
 use super::support::{
-    Fixture, assert_at, belief, belief_state, belief_vis, closed_at, ctx_at, dt, observe_as,
-    recall_as_of, retractions_of, storage_msg, validity_rows,
+    Fixture, agents_named, assert_at, belief, belief_state, belief_vis, closed_at, ctx_at, dt,
+    observe_as, recall_as_of, retractions_of, storage_msg, superseded_shared, validity_rows,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,6 +313,35 @@ async fn retracting_a_superseded_belief_is_refused() {
     );
     assert_eq!(belief_state(&fx, &old).await, "superseded");
     assert!(retractions_of(&fx, &old).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// A fresh actor's refused retract of a superseded shared belief names the successor
+/// it can see, and writes no `agent` node.
+#[tokio::test]
+async fn fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let (old, successor) = superseded_shared(&w, "agent-a").await;
+    let msg = storage_msg(
+        w.retract(
+            &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
+            old.clone(),
+            None,
+        )
+        .await
+        .expect_err("a superseded belief cannot be retracted"),
+    );
+    assert!(
+        msg.contains(&format!("its latest visible successor is {}", successor.0)),
+        "{msg}"
+    );
+    assert!(retractions_of(&fx, &old).await.is_empty());
+    let agents = agents_named(&fx, "agent-fresh").await;
+    assert!(
+        agents.is_empty(),
+        "a refused retract writes nothing: {agents:?}"
+    );
     fx.drop_db().await;
 }
 

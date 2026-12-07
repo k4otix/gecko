@@ -376,7 +376,7 @@ async fn a_second_supersession_of_one_belief_is_refused_at_commit() {
         format!(
             "match $o isa belief, has concept-id \"{}\"; $n isa belief, has concept-id \"{}\"; \
              insert supersession (superseded: $o, superseding: $n), \
-                    has created-at 2026-03-01T00:00:00;",
+                    has created-at 2026-03-01T00:00:00, has supersession-mode \"correction\";",
             old.0, by.0
         )
     };

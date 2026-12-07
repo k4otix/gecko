@@ -214,8 +214,7 @@ mod tests {
         assert!(schema.contains("fun believed-at($t: datetime) -> { belief }"));
         assert!(schema.contains("fun derivation-chain($b: memory-item) -> { memory-item }"));
         assert!(schema.contains("fun blast-radius($r: memory-item) -> { memory-item }"));
-        // Resolution functions — present-state fast path and as-of-t variant.
-        assert!(schema.contains("fun canonical-entity($rec: concept) -> { concept }"));
+        // Resolution functions, read at a world time.
         assert!(
             schema.contains("fun canonical-entity-at($rec: concept, $t: datetime) -> { concept }")
         );

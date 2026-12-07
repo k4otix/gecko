@@ -114,6 +114,8 @@ const BELIEF_ATTRS: &[&str] = &[
     "recorded-from",
     "recorded-to",
     "supersession-reason",
+    "supersession-mode",
+    "effective-at",
     "retraction-reason",
 ];
 
