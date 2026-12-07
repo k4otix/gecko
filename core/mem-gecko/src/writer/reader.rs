@@ -297,6 +297,9 @@ impl EpistemicReader for MemWriter {
         q: RecallQuery,
         budget: ContextBudget,
     ) -> Result<Vec<Chunk>> {
+        if budget.max_chunks == 0 {
+            return Ok(Vec::new());
+        }
         // Either time set ⇒ temporal path; SKIP the index entirely (invariant 8).
         // `as_of` alone is current knowledge about it, `known_at` alone is as known
         // then about then, and both read world time `as_of` as recorded at `known_at`.

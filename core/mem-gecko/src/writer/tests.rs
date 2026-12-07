@@ -2993,3 +2993,35 @@ fn stamp_ops_follow_the_source() {
         assert_eq!(q.contains("run-tool"), tool, "{label}: {q}");
     }
 }
+
+#[tokio::test]
+async fn zero_chunk_recall_reads_and_writes_nothing() {
+    let t = gecko_extension_api::DateTime::from_timestamp(1_700_000_000, 0).expect("valid time");
+    let queries = [(None, None), (Some(t), None), (None, Some(t))];
+    let budget = ContextBudget { max_chunks: 0 };
+    let store = Arc::new(RecordingGraphStore::default());
+    let indexed = MemWriter::new(
+        store.clone(),
+        Some(Arc::new(OkEmbedder)),
+        Some(Arc::new(OkIndex::default())),
+    );
+    for (as_of, known_at) in queries {
+        let q = RecallQuery {
+            text: "q".into(),
+            as_of,
+            known_at,
+        };
+        let got = indexed.recall(&ctx(), q, budget).await.expect("recall");
+        assert!(got.is_empty());
+    }
+    let fallback = MemWriter::new(store.clone(), None, None);
+    let q = RecallQuery {
+        text: "q".into(),
+        as_of: None,
+        known_at: None,
+    };
+    let got = fallback.recall(&ctx(), q, budget).await.expect("recall");
+    assert!(got.is_empty());
+    assert_eq!(*store.reads.lock().unwrap(), 0, "no read");
+    assert!(store.write_calls.lock().unwrap().is_empty(), "no write");
+}
