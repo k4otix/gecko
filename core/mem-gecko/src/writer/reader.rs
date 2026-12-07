@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    ActorId, BeliefState, Chunk, ConceptId, ContextBudget, DateTime, Embedder, EpistemicError,
-    EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery, RowCountMismatch, RunContext,
-    SemanticIndex, Visibility,
+    ActorId, BeliefState, BitemporalPoint, Chunk, ConceptId, ContextBudget, DateTime, Embedder,
+    EpistemicError, EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery,
+    RowCountMismatch, RunContext, SemanticIndex, Visibility,
 };
 use serde_json::Value;
 
@@ -310,15 +310,10 @@ impl EpistemicReader for MemWriter {
         // Either time set ⇒ temporal path; SKIP the index entirely (invariant 8).
         // `as_of` alone is current knowledge about it, `known_at` alone is as known
         // then about then, and both read world time `as_of` as recorded at `known_at`.
-        let as_of_read = match (q.as_of, q.known_at) {
-            (None, None) => None,
-            (Some(vt), None) => Some(tql::believed_at_chunks_read(vt, &ctx.actor)),
-            (vt, Some(tt)) => Some(tql::believed_as_of_chunks_read(
-                vt.unwrap_or(tt),
-                tt,
-                &ctx.actor,
-            )),
-        };
+        let as_of_read = (q.as_of.is_some() || q.known_at.is_some()).then(|| {
+            let point = BitemporalPoint::resolve(q.as_of, q.known_at, ctx.occurred_at);
+            tql::believed_chunks_read(point, &ctx.actor)
+        });
         if let Some(read) = as_of_read {
             return self.recall_as_of(read, budget).await;
         }
@@ -338,7 +333,8 @@ impl EpistemicReader for MemWriter {
 
     async fn believed_at(&self, ctx: &RunContext, at: DateTime) -> Result<Vec<MemId>> {
         // Temporal path; the index is NEVER consulted (invariant 8).
-        let (q, v, r) = tql::believed_at_chunks_read(at, &ctx.actor);
+        let (q, v, r) =
+            tql::believed_chunks_read(BitemporalPoint::AsOf { valid_at: at }, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
     }
@@ -350,7 +346,13 @@ impl EpistemicReader for MemWriter {
         tt: DateTime,
     ) -> Result<Vec<MemId>> {
         // Temporal path; the index is NEVER consulted (invariant 8).
-        let (q, v, r) = tql::believed_as_of_chunks_read(vt, tt, &ctx.actor);
+        let (q, v, r) = tql::believed_chunks_read(
+            BitemporalPoint::AsRecorded {
+                valid_at: vt,
+                recorded_at: tt,
+            },
+            &ctx.actor,
+        );
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
     }

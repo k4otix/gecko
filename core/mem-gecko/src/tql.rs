@@ -9,8 +9,9 @@
 //! sources, how many claims), never a value.
 
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, ConceptId, DateTime, DerivationMethod,
-    Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource, RunContext,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BitemporalPoint, ConceptId, DateTime,
+    DerivationMethod, Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource,
+    RunContext,
 };
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:
@@ -1125,36 +1126,37 @@ pub(crate) fn derivation_chain_read(b: &MemId) -> Read {
     )
 }
 
-/// `believed-at($t)` restricted to beliefs visible to `actor`: each belief's id and
-/// title for as-of recall, newest start of the interval that answered first, ties
-/// broken by concept id. An actor with no `agent` node reads team and shared beliefs.
-pub(crate) fn believed_at_chunks_read(at: DateTime, actor: &ActorId) -> Read {
-    let mut p = Params::new();
-    p.dt("t", at);
-    p.s("aid", actor.0.clone());
-    p.read(&format!(
-        "match let $b in believed-at($t);
-               {}
-               $b has concept-id $bid;
-               let $vf in held-since($b, $t);
-         sort $vf desc, $bid asc;
-         fetch {{ \"id\": $bid, \"title\": $b.title }};",
-        visible_to_actor("$b", "b")
-    ))
+/// The `let $b in …;` statement binding `$b` to the beliefs holding at `point`, with
+/// its `$vt` (and, when recorded time is fixed, `$tt`) bound into `p`. `believed-at`
+/// and `believed-as-of` inline the interval window instead of calling a check
+/// function per belief.
+pub(crate) fn believed_source(point: &BitemporalPoint, p: &mut Params) -> &'static str {
+    p.dt("vt", point.valid_at());
+    match point.recorded_at() {
+        Some(tt) => {
+            p.dt("tt", tt);
+            "let $b in believed-as-of($vt, $tt);"
+        }
+        None => "let $b in believed-at($vt);",
+    }
 }
 
-/// `believed-as-of($vt, $tt)` restricted to beliefs visible to `actor`, read and
-/// ordered as [`believed_at_chunks_read`] reads `believed-at`.
-pub(crate) fn believed_as_of_chunks_read(vt: DateTime, tt: DateTime, actor: &ActorId) -> Read {
+/// The beliefs holding at `point` that are visible to `actor`: each belief's id and
+/// title for as-of recall, newest start of the interval that answered first, ties
+/// broken by concept id. An actor with no `agent` node reads team and shared beliefs.
+pub(crate) fn believed_chunks_read(point: BitemporalPoint, actor: &ActorId) -> Read {
     let mut p = Params::new();
-    p.dt("vt", vt);
-    p.dt("tt", tt);
+    let source = believed_source(&point, &mut p);
     p.s("aid", actor.0.clone());
+    let since = match point {
+        BitemporalPoint::AsRecorded { .. } => "held-since-as-of($b, $vt, $tt)",
+        BitemporalPoint::Present { .. } | BitemporalPoint::AsOf { .. } => "held-since($b, $vt)",
+    };
     p.read(&format!(
-        "match let $b in believed-as-of($vt, $tt);
+        "match {source}
                {}
                $b has concept-id $bid;
-               let $vf in held-since-as-of($b, $vt, $tt);
+               let $vf in {since};
          sort $vf desc, $bid asc;
          fetch {{ \"id\": $bid, \"title\": $b.title }};",
         visible_to_actor("$b", "b")

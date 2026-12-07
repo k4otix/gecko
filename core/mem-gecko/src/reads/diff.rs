@@ -3,13 +3,13 @@
 
 use std::collections::BTreeSet;
 
-use gecko_extension_api::{DateTime, EpistemicError};
+use gecko_extension_api::{BitemporalPoint, DateTime, EpistemicError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::list::{BeliefRow, Contested, rows};
 use super::{IdParams, ReadScope, Result, per_id, sub_datetimes};
-use crate::tql::visible_to_actor;
+use crate::tql::{believed_source, visible_to_actor};
 use crate::writer::required_str;
 
 /// The most entries each list of a [`BeliefDiff`] holds.
@@ -154,12 +154,15 @@ fn kept<'a>(set: impl Iterator<Item = &'a String>) -> (Vec<String>, usize) {
 /// world time `vt`.
 async fn side(scope: &ReadScope<'_>, vt: DateTime, tt: DateTime) -> Result<BTreeSet<String>> {
     let mut p = scope.params();
-    p.dt("vt", vt);
-    p.dt("tt", tt);
+    let point = BitemporalPoint::AsRecorded {
+        valid_at: vt,
+        recorded_at: tt,
+    };
     let body = format!(
-        "match let $b in believed-as-of($vt, $tt);
+        "match {}
                $b has concept-id $bid;
                {}fetch {{ \"id\": $bid }};",
+        believed_source(&point, &mut p),
         visible_to_actor("$b", "d")
     );
     let (query, vars, row) = p.read(&body);
