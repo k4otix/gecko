@@ -81,6 +81,10 @@ proven through the real sandbox against live TypeDB.
   TypeDB client such as TypeDB Console.
   Every read and sync assumes the database holds the current core and mem schemas,
   so a stale database fails with TypeDB's own error naming the unknown or changed label.
+- **A database with supersessions written before `supersession-mode` must be rebuilt.**
+  `supersession` owns `supersession-mode` and `effective-at` as required attributes
+  (`@card(1)`), so a database holding older supersessions fails the schema or reads with
+  TypeDB's own error; rebuild it as above.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
@@ -451,6 +455,24 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
   draft window, and a `validTo` alone at or before the default start, are refused
   (`an_inverted_or_empty_draft_window_is_refused`,
   `a_valid_to_at_or_before_the_default_start_is_refused`).
+- **The effect of a supersede is stored, not inferred.** The `supersession` records its
+  mode (`world-change` or `correction`) and effective time, and `timeline` reads them, so a
+  same-stamp correction of a bounded belief reports as a correction
+  (`same_stamp_correction_of_a_bounded_belief_is_a_correction`). A world change over a
+  belief with several open rows commits once
+  (`world_change_over_two_open_rows_commits_once`). A supersede or retract whose pre-read
+  went stale before its write is refused as a concurrent change, not as a missing or
+  invisible belief (`stale_pre_read_is_refused_as_concurrent_change`).
+- **Indexed recall reads one snapshot.** Every ANN candidate is gated in one read, so no
+  candidate sees a different supersede state from another; ties order by similarity then id,
+  only the returned chunks get a `retrieval-event`, and a zero-chunk budget reads and
+  writes nothing (`indexed_recall_gates_in_one_read`,
+  `indexed_recall_orders_ties_by_similarity_then_id`,
+  `indexed_recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
+- **Entity resolution reads the world at now.** `MemWriter::canonical_entity` follows
+  `canonical-entity-at` at the current time, so a resolution whose world change is not yet
+  effective still holds
+  (`canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect`).
 - **Future-effective beliefs and `gate`.** `gate` reads intervals, never `belief-state`. A
   belief whose window starts later is not returned until it holds
   (`a_future_effective_belief_is_excluded_from_gate_until_it_holds`), a world change
@@ -484,6 +506,8 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
     then refuses the write and commits nothing, rather than writing an inverted window
     (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
     process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
+    Equal stamps pass the guard, and `assert_belief`, `contest` and `rests_on` carry no
+    clock step-back guard across processes (owed to N38/N39).
   - **A refusal for both skew and the world-change window reports the window.** The reason
     is inferred in the order not visible, then window, then skew, so a write that fails both
     guards is worded as a window refusal. The wording never reveals a belief the caller
@@ -506,6 +530,11 @@ time `[valid-from, valid-to)` and system time `[recorded-from, recorded-to)`. A 
 - **A contradiction has exactly one `created-at`.** `contest` stamps it
   (`contest_stamps_created_at_and_contested_as_of_reads_it`), and the schema refuses a
   contradiction without one (`a_contradiction_has_exactly_one_created_at`).
+
+`assert` writes the entrenchment tier the caller requests, capped by the ceiling of its
+derivation method: a tier above it is refused, not lowered, and `HumanAssertion` may claim
+`axiom` (`assert_refuses_a_tier_above_the_method_ceiling`,
+`human_assertion_may_assert_an_axiom`).
 
 A supersede or a retract requires a currently asserted belief; superseding or retracting a
 retracted or already superseded belief is refused (`superseding_a_retracted_belief_is_refused`,

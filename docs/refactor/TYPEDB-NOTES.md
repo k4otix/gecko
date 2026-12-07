@@ -180,3 +180,5 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   `not { not { $c has code-block $cb; $cb like …; }; }` and bundle names projected by a fetch
   list subquery, a concept with two code blocks and two bundles yields one document, both
   with and without a `given` preamble (`guards_yield_one_row_per_concept`).
+- **`sort` works inside a function body** (3.15.0, observed 2026-12-07). `sort $x asc;
+  return first $x;` picks deterministically; `held-since` and `held-since-as-of` use it.
