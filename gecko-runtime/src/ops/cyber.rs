@@ -4,10 +4,10 @@
 
 use chrono::{DateTime, Utc};
 use cyber_gecko::detect::{
-    self, Blinded, ClaimReply, ClaimRequest, CoverageGaps, DetectError, DetectionBasis,
-    DetectionDetail, DetectionVerdict, DispositionReply, DispositionRequest, Matrix, MatrixRequest,
-    NavigatorLayer, Precision, PrecisionRequest, PrecisionWindow, RuleSummary, Sensors,
-    SourceRecommendation,
+    self, Blinded, CatalogFilter, CatalogKey, CatalogRequest, ClaimReply, ClaimRequest,
+    CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
+    DispositionRequest, Matrix, MatrixRequest, NavigatorLayer, Precision, PrecisionRequest,
+    PrecisionWindow, RuleSummary, Sensors, SourceRecommendation, StixRow,
 };
 use gecko_extension_api::{
     ActorId, BitemporalPoint, DerivationMethod, MemId, ProvenanceSource, Visibility,
@@ -15,6 +15,7 @@ use gecko_extension_api::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::ops::cursor::{CursorDomain, CursorScope, invalid_cursor};
 use crate::ops::knowledge::{ConceptAttrs, ConceptDoc, ConceptRow};
 use crate::ops::non_blank;
 use crate::ops::session::MemSession;
@@ -282,6 +283,38 @@ pub struct DetectionOutcome {
     pub detail: DetectionDetail,
 }
 
+/// The arguments of [`Database::cyber_stix`].
+#[derive(Debug, Clone, Default)]
+pub struct StixCatalogOpts {
+    /// Comma-separated kinds; every kind when absent.
+    pub kinds: Option<String>,
+    /// A case-insensitive substring of the title, ATT&CK id or STIX id.
+    pub q: Option<String>,
+    /// A stored platform value, compared case-insensitively.
+    pub platform: Option<String>,
+    /// A tactic's ATT&CK id: the techniques linked to it.
+    pub tactic: Option<String>,
+    /// Includes revoked, deprecated and retired objects.
+    pub include_retired: bool,
+    /// The page size; the default when absent.
+    pub limit: Option<usize>,
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
+
+/// One page of the STIX catalog of one database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StixCatalogOutcome {
+    pub database: String,
+    /// Every match, not only this page.
+    pub total: u64,
+    /// True exactly when `next_cursor` is set.
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub rows: Vec<StixRow>,
+}
+
 /// The arguments of [`Database::precision`].
 #[derive(Debug, Clone)]
 pub struct PrecisionOpts {
@@ -292,6 +325,59 @@ pub struct PrecisionOpts {
 }
 
 impl Database {
+    /// A page of the synced STIX objects that match `opts`, in catalog order. A
+    /// database with no STIX synced has no rows.
+    pub async fn cyber_stix(
+        &self,
+        opts: StixCatalogOpts,
+    ) -> Result<StixCatalogOutcome, RuntimeError> {
+        let doing = "reading the STIX catalog";
+        require_cyber(&self.inner.extensions()?)?;
+        let filter = CatalogFilter::new(
+            opts.kinds.as_deref(),
+            opts.q.as_deref(),
+            opts.platform.as_deref(),
+            opts.tactic.as_deref(),
+            opts.include_retired,
+        )
+        .map_err(|e| self.detect_error(e, doing))?;
+        let owned = filter.cursor_filters();
+        let filters: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+        let scope = CursorScope {
+            domain: CursorDomain::Stix,
+            database: &self.name,
+            reader: "",
+            filters: &filters,
+        };
+        let seal = self.inner.cursor_seal()?;
+        let after = opts
+            .cursor
+            .as_deref()
+            .map(|c| {
+                let bytes = seal.open(&scope, c)?;
+                CatalogKey::from_bytes(&bytes).ok_or_else(invalid_cursor)
+            })
+            .transpose()?;
+        let req = CatalogRequest::new(filter, opts.limit, after)
+            .map_err(|e| self.detect_error(e, doing))?;
+        let reader = self.snapshot(doing).await?;
+        let page = detect::stix_catalog(&reader, &req)
+            .await
+            .map_err(|e| self.detect_read_error(e, doing))?;
+        let next_cursor = page
+            .last
+            .as_ref()
+            .map(|key| seal.seal(&scope, &key.to_bytes()))
+            .transpose()?;
+        Ok(StixCatalogOutcome {
+            database: self.name.clone(),
+            total: page.total,
+            has_more: next_cursor.is_some(),
+            next_cursor,
+            rows: page.rows,
+        })
+    }
+
     /// The live techniques no claim holding now detects, and coverage by tactic.
     pub async fn coverage_gaps(&self) -> Result<CoverageGapsOutcome, RuntimeError> {
         let doing = "reading coverage gaps";

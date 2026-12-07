@@ -2266,3 +2266,183 @@ mod detection_reads {
         assert_eq!(now.detail.precision.precision, Some(0.5));
     }
 }
+
+mod stix_reads {
+    use gecko_runtime::{StixCatalogOpts, StixCatalogOutcome, StixKind, StixRow};
+    use serde_json::{Value, json};
+
+    use super::matrix_reads::seed_extras;
+    use super::*;
+
+    fn kind_of(row: &StixRow) -> String {
+        json!(row.kind).as_str().expect("a kind name").to_string()
+    }
+
+    async fn page(db: &Database, opts: StixCatalogOpts) -> StixCatalogOutcome {
+        db.cyber_stix(opts).await.expect("catalog page")
+    }
+
+    fn type_only(kinds: &str, limit: usize, cursor: Option<String>) -> StixCatalogOpts {
+        StixCatalogOpts {
+            kinds: Some(kinds.to_string()),
+            limit: Some(limit),
+            cursor,
+            ..StixCatalogOpts::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_lists_only_catalog_kinds() {
+        let name = unique("gecko_cyber_stix_kinds");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed_extras(&db).await;
+
+        let all = page(
+            &db,
+            StixCatalogOpts {
+                include_retired: true,
+                limit: Some(200),
+                ..StixCatalogOpts::default()
+            },
+        )
+        .await;
+        assert!(!all.rows.is_empty() && !all.has_more, "{all:?}");
+        assert_eq!(all.total as usize, all.rows.len());
+        let allowed: Vec<String> = StixKind::ALL
+            .iter()
+            .map(|k| json!(k).as_str().unwrap().to_string())
+            .collect();
+        for row in &all.rows {
+            assert!(allowed.contains(&kind_of(row)), "{row:?}");
+            for banned in ["sensor", "monitored-environment", "x-mitre-matrix"] {
+                assert!(!row.concept_id.contains(banned), "{row:?}");
+            }
+        }
+        assert!(all.rows.iter().any(|r| r.kind == StixKind::Tactic));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_pages_with_a_sealed_cursor() {
+        let name = unique("gecko_cyber_stix_pages");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+
+        let everything = page(&db, StixCatalogOpts::default()).await;
+        assert!(!everything.has_more);
+        let expected: Vec<String> = everything
+            .rows
+            .iter()
+            .map(|r| r.concept_id.clone())
+            .collect();
+        assert!(expected.len() > 3, "{expected:?}");
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = page(
+                &db,
+                StixCatalogOpts {
+                    limit: Some(1),
+                    cursor: cursor.clone(),
+                    ..StixCatalogOpts::default()
+                },
+            )
+            .await;
+            assert_eq!(p.total as usize, expected.len());
+            assert_eq!(p.rows.len(), 1);
+            assert_eq!(p.has_more, p.next_cursor.is_some());
+            seen.push(p.rows[0].concept_id.clone());
+            match p.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen, expected, "paging reproduces the unpaged order");
+
+        // The page enrichment against live data: a technique's tactics and a
+        // sub-technique's parent.
+        let techniques = page(&db, type_only("attack-pattern", 200, None)).await;
+        let row = |attack: &str| {
+            techniques
+                .rows
+                .iter()
+                .find(|r| r.attack_id.as_deref() == Some(attack))
+                .unwrap_or_else(|| panic!("no row {attack}"))
+        };
+        assert_eq!(row("T1059").tactics, ["TA0002"]);
+        assert_eq!(row("T1053").tactics, ["TA0002", "TA0003"]);
+        assert!(row("T1059").parent.is_none());
+        assert_eq!(
+            row("T1059.001").parent.as_deref(),
+            Some(row("T1059").concept_id.as_str())
+        );
+        assert_eq!(
+            row("T1053.005").parent.as_deref(),
+            Some(row("T1053").concept_id.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_cursor_survives_a_removed_row() {
+        let name = unique("gecko_cyber_stix_removed");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let tmp = seed(&db, false).await;
+
+        let first = page(&db, type_only("attack-pattern", 1, None)).await;
+        assert_eq!(first.rows[0].attack_id.as_deref(), Some("T1053"));
+        let cursor = first.next_cursor.clone().expect("a second page");
+
+        let mut bundle: Value = serde_json::from_str(&walkthrough::bundle()).unwrap();
+        let removed = first.rows[0].stix_id.clone().expect("a stix id");
+        bundle["objects"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["id"] != removed.as_str() && o["source_ref"] != removed.as_str());
+        let path = tmp.path().join("without.json");
+        std::fs::write(&path, bundle.to_string()).expect("write");
+        db.sync_stix(&path, None).await.expect("re-sync");
+
+        let second = page(&db, type_only("attack-pattern", 1, Some(cursor))).await;
+        assert_eq!(second.rows.len(), 1);
+        assert_ne!(second.rows[0].concept_id, first.rows[0].concept_id);
+        assert!(
+            second.rows[0].attack_id.as_deref() > Some("T1053"),
+            "{:?}",
+            second.rows[0]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_refuses_a_cursor_for_other_filters() {
+        let name = unique("gecko_cyber_stix_scope");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, false).await;
+
+        let first = page(&db, type_only("attack-pattern", 1, None)).await;
+        let cursor = first.next_cursor.expect("a second page");
+        let err = db
+            .cyber_stix(type_only("tactic", 1, Some(cursor)))
+            .await
+            .expect_err("a cursor for other filters");
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "cursor"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_catalog_is_empty_without_stix() {
+        let name = unique("gecko_cyber_stix_empty");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+
+        let out = page(&db, StixCatalogOpts::default()).await;
+        assert_eq!(out.total, 0);
+        assert!(out.rows.is_empty() && !out.has_more && out.next_cursor.is_none());
+    }
+}

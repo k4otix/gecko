@@ -47,6 +47,8 @@ pub use cyber_gecko::detect::{
     NavigatorMetadata, NavigatorTechnique, NavigatorVersions, OverlayCounts, OverlayMatch,
     OverlaySummary, PlatformCell, ReferenceBasis, RetiredClaim, StatusCounts,
 };
+#[cfg(feature = "cyber")]
+pub use cyber_gecko::detect::{DEFAULT_STIX_PAGE, MAX_STIX_PAGE, StixKind, StixRow};
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
@@ -86,6 +88,7 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
     MatrixOutcome, PrecisionOpts, PrecisionOutcome, SensorsOutcome, SourceRecommendationOutcome,
+    StixCatalogOpts, StixCatalogOutcome,
 };
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
