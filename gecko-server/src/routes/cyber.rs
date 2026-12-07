@@ -106,10 +106,10 @@ impl From<MatrixQuery> for MatrixOpts {
 /// What the STIX catalog lists: the filters, the page size and the page to resume at.
 #[derive(Deserialize, JsonSchema)]
 pub struct StixQuery {
-    /// Comma-separated STIX kinds to list; every kind when absent.
+    /// Comma-separated STIX kinds to list: intrusion-set, threat-actor, campaign, malware, tool, attack-pattern, course-of-action, tactic; all when absent.
     #[serde(rename = "type")]
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title, ATT&CK id or STIX id.
+    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,
@@ -117,7 +117,7 @@ pub struct StixQuery {
     pub tactic: Option<String>,
     /// Includes revoked, deprecated and retired objects; `false` when absent.
     pub include_retired: Option<bool>,
-    /// The page size; 50 when absent, at most 200.
+    /// The page size, `1..=200`; 50 when absent.
     pub limit: Option<usize>,
     /// The previous page's `next_cursor`.
     pub cursor: Option<String>,
@@ -143,15 +143,15 @@ impl From<StixQuery> for StixCatalogOpts {
 pub struct NeighborhoodQuery {
     /// The seed's concept id.
     pub id: String,
-    /// `1` or `2`; `1` when absent.
+    /// The hops to walk, `1` or `2`; `1` when absent.
     pub hops: Option<u8>,
-    /// Comma-separated edge kinds to walk; the default set when absent.
+    /// Comma-separated edge kinds to walk: technique-detection, subtechnique-of, revoked-by, attributed-to, uses, mitigates, indicates, technique-tactic; all but technique-tactic when absent.
     pub edges: Option<String>,
     /// Admits revoked, deprecated and retired neighbors over any edge.
     pub include_retired: Option<bool>,
-    /// The node cap, the seed included.
+    /// The node cap, the seed included, `2..=500`; 150 when absent.
     pub max_nodes: Option<usize>,
-    /// The edge cap.
+    /// The edge cap, `1..=2000`; 600 when absent.
     pub max_edges: Option<usize>,
     /// Reads the claims holding at this world time.
     pub as_of: Option<DateTime<Utc>>,

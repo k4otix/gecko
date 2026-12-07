@@ -20,7 +20,8 @@ use super::{
 };
 use crate::stix::{RelShape, relation_shape};
 
-/// The exact type of a plain document concept.
+/// The type of a plain document concept; matched as a supertype in a query and compared
+/// as an exact type when classifying a node.
 const PLAIN_CONCEPT: &str = "concept";
 
 /// The exact type of an ATT&CK technique, the only player of `detected-technique`.

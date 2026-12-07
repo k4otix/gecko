@@ -319,7 +319,7 @@ pub struct NeighborhoodOutcome {
     pub basis: NeighborhoodBasis,
     /// The seed's concept id.
     pub seed: String,
-    /// The hops walked from the seed.
+    /// The hops requested.
     pub hops: u8,
     /// By hop, then concept id; the seed first.
     pub nodes: Vec<GraphNode>,
@@ -333,7 +333,7 @@ pub struct NeighborhoodOutcome {
 pub struct StixCatalogOpts {
     /// Comma-separated kinds; every kind when absent.
     pub kinds: Option<String>,
-    /// A case-insensitive substring of the title, ATT&CK id or STIX id.
+    /// A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.
     pub q: Option<String>,
     /// A stored platform value, compared case-insensitively.
     pub platform: Option<String>,

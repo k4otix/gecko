@@ -173,13 +173,18 @@ async fn technique_tactics(
     Ok(by_technique)
 }
 
-/// Whether the lowercase `q` is in the row's title, ATT&CK id or STIX id, or in its
-/// retired ATT&CK id when retired rows are included.
+/// Whether the lowercase `q` is in the row's title or ATT&CK id, or in its retired
+/// ATT&CK id when retired rows are included. The STIX id matches only when it equals
+/// `q`, or by substring when `q` contains `--`, so a UUID's hex digits do not match.
 fn matches_q(row: &StixRow, q: &str, include_retired: bool) -> bool {
     let has = |v: &Option<String>| v.as_ref().is_some_and(|v| v.to_lowercase().contains(q));
+    let stix_id = row.stix_id.as_ref().is_some_and(|v| {
+        let v = v.to_lowercase();
+        v == q || (q.contains("--") && v.contains(q))
+    });
     has(&row.title)
         || has(&row.attack_id)
-        || has(&row.stix_id)
+        || stix_id
         || (include_retired && has(&row.retired_attack_id))
 }
 
@@ -231,8 +236,7 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Fills the page's rows with what the scan left out. A row the read no longer
-/// finds stays as scanned.
+/// Fills the page's rows with what the scan left out.
 async fn enrich(graph: &dyn GraphReader, rows: &mut [StixRow]) -> Result<(), DetectError> {
     if rows.is_empty() {
         return Ok(());
@@ -334,6 +338,42 @@ mod tests {
             DetectError::InvalidInput { field, .. } => field,
             other => panic!("not an InvalidInput: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn q_matches_a_stix_id_only_exactly_or_with_a_double_dash() {
+        let uuid = "intrusion-set--c2c2c2c2-0000-4000-8000-000000000001";
+        let scan = || {
+            vec![vec![
+                obj("g/one", Some("Alpha"), Some("G0001"), uuid),
+                obj(
+                    "g/two",
+                    Some("Beta"),
+                    Some("G0002"),
+                    "intrusion-set--11111111-0000-4000-8000-000000000002",
+                ),
+            ]]
+        };
+        let by = |q: &'static str, rows: usize| async move {
+            let r = req(filter("intrusion-set", Some(q), false), 10, None);
+            let page = run(scan(), rows, &r).await.expect("page");
+            ids(&page).iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert!(by("c2", 0).await.is_empty());
+        assert_eq!(by("intrusion-set--c2c2", 1).await, vec!["g/one"]);
+        assert_eq!(by(uuid, 1).await, vec!["g/one"]);
+        let ranked = vec![vec![
+            obj(
+                "g/title",
+                Some("c2 tooling"),
+                Some("G0003"),
+                "intrusion-set--zzz",
+            ),
+            obj("g/exact", Some("Zed"), Some("G0004"), "c2"),
+        ]];
+        let r = req(filter("intrusion-set", Some("c2"), false), 10, None);
+        let page = run(ranked, 2, &r).await.expect("page");
+        assert_eq!(ids(&page), ["g/exact", "g/title"]);
     }
 
     #[test]
@@ -454,7 +494,8 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        assert_eq!(hits("needle", false, 2).await, ["t", "s"]);
+        assert_eq!(hits("needle", false, 1).await, ["t"]);
+        assert_eq!(hits("--zz-needle", false, 1).await, ["s"]);
         assert_eq!(hits("g0099", false, 1).await, ["a"]);
         assert!(hits("g0001", false, 0).await.is_empty());
         assert_eq!(hits("g0001", true, 1).await, ["r"]);

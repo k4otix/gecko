@@ -2406,6 +2406,16 @@ mod stix_reads {
         std::fs::write(&path, bundle.to_string()).expect("write");
         db.sync_stix(&path, None).await.expect("re-sync");
 
+        let fresh = page(&db, type_only("attack-pattern", 200, None)).await;
+        assert_eq!(fresh.total, first.total - 1);
+        assert!(
+            fresh
+                .rows
+                .iter()
+                .all(|r| r.attack_id.as_deref() != Some("T1053")),
+            "T1053 survived the re-sync"
+        );
+
         let second = page(&db, type_only("attack-pattern", 1, Some(cursor))).await;
         assert_eq!(second.rows.len(), 1);
         assert_ne!(second.rows[0].concept_id, first.rows[0].concept_id);

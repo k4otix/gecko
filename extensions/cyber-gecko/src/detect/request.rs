@@ -9,6 +9,17 @@ use serde::{Deserialize, Serialize};
 
 use super::DetectError;
 
+/// The longest rejected token an error message repeats, in chars.
+const MAX_ECHOED_TOKEN: usize = 64;
+
+/// `token` cut to [`MAX_ECHOED_TOKEN`] chars, with an ellipsis when it was cut.
+fn echo(token: &str) -> String {
+    match token.char_indices().nth(MAX_ECHOED_TOKEN) {
+        Some((end, _)) => format!("{}...", &token[..end]),
+        None => token.to_string(),
+    }
+}
+
 /// The longest `precision` window: 100 Julian years (`100 * 365.25 * 86_400` seconds).
 pub const MAX_WINDOW_SECONDS: u64 = 3_155_760_000;
 
@@ -318,15 +329,16 @@ impl CatalogFilter {
                         DetectError::invalid(
                             "type",
                             format!(
-                                "'type' must be a comma-separated list of {}, got `{token}`",
-                                StixKind::ALL.map(StixKind::as_str).join(", ")
+                                "'type' must be a comma-separated list of {}, got `{}`",
+                                StixKind::ALL.map(StixKind::as_str).join(", "),
+                                echo(token)
                             ),
                         )
                     })?;
                     if !kinds.insert(kind) {
                         return Err(DetectError::invalid(
                             "type",
-                            format!("'type' names `{token}` more than once"),
+                            format!("'type' names `{}` more than once", echo(token)),
                         ));
                     }
                 }
@@ -638,15 +650,16 @@ impl NeighborhoodRequest {
                         DetectError::invalid(
                             "edges",
                             format!(
-                                "'edges' must be a comma-separated list of {}, got `{token}`",
-                                EdgeKind::ALL.map(EdgeKind::as_str).join(", ")
+                                "'edges' must be a comma-separated list of {}, got `{}`",
+                                EdgeKind::ALL.map(EdgeKind::as_str).join(", "),
+                                echo(token)
                             ),
                         )
                     })?;
                     if !kinds.insert(kind) {
                         return Err(DetectError::invalid(
                             "edges",
-                            format!("'edges' names `{token}` more than once"),
+                            format!("'edges' names `{}` more than once", echo(token)),
                         ));
                     }
                 }
@@ -683,6 +696,22 @@ mod tests {
 
     use super::*;
     use crate::detect::DetectError;
+
+    #[test]
+    fn a_bad_type_or_edges_token_is_echoed_bounded() {
+        let huge = "x".repeat(10_000);
+        let err = CatalogFilter::new(Some(&huge), None, None, None, false).expect_err("bad type");
+        let (field, message) = field_of(err);
+        assert_eq!(field, "type");
+        assert!(message.len() < 400, "{}", message.len());
+        assert!(message.contains("..."));
+
+        let err = NeighborhoodRequest::new("seed", None, Some(&huge), None, None, None)
+            .expect_err("bad edges");
+        let (field, message) = field_of(err);
+        assert_eq!(field, "edges");
+        assert!(message.len() < 400, "{}", message.len());
+    }
 
     fn ids(raw: &[&str]) -> Vec<MemId> {
         raw.iter().map(|s| MemId::new(*s)).collect()

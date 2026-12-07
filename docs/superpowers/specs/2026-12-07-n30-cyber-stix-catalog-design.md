@@ -50,7 +50,7 @@ survive a re-sync, or the explorer would draw edges MITRE removed.
   can only come from another writer, and a re-sync deleting it would lose that writer's
   data. When a host-asset writer exists, `targets` joins the edge set and its writer owns
   its cleanup.
-- No full-text or semantic search; `q` is a substring match.
+- No full-text or semantic search; `q` is a substring match (a STIX id only exactly, or by substring when `q` contains `--`).
 - No history of STIX objects: only claims move in time. No `as_of` on the catalog.
 - No server-side layout, no 3-hop walks, no edges between two hop-2 nodes.
 
@@ -147,7 +147,7 @@ detection strategies and analytics are out (telemetry; see Non-goals).
 | Param | Meaning | Default / bounds |
 |---|---|---|
 | `type` | comma-separated `StixKind`s | all kinds |
-| `q` | case-insensitive substring of the title, ATT&CK id, STIX id, and (when retired rows are included) `retired-attack-id` | none; trimmed, `1..=200` chars after trim, blank is `400` |
+| `q` | case-insensitive substring of the title and ATT&CK id, and (when retired rows are included) `retired-attack-id`; a STIX id matches exactly, or by substring when `q` contains `--` | none; trimmed, `1..=200` chars after trim, blank is `400` |
 | `platform` | a stored `platform` value, compared case-insensitively | none; a kind without platforms never matches |
 | `tactic` | a tactic's ATT&CK id (`TA0002`), compared case-insensitively: techniques linked to it by `technique-tactic` | none; non-techniques never match. An unknown tactic id matches nothing (`200`, empty) |
 | `include_retired` | include revoked, deprecated and retired objects | `false` |

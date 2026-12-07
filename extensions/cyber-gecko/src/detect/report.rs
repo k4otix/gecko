@@ -1033,13 +1033,20 @@ pub enum GraphEdge {
 }
 
 /// What the caps left out: candidates found but not returned, a lower bound on what
-/// exists.
+/// exists. Edges to nodes cut by `max_nodes` are not counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Truncation {
+    /// Whether any node was cut by `max_nodes`, or a requested hop was skipped because
+    /// the cap was already full.
     pub nodes: bool,
+    /// Whether any edge among the returned nodes was cut by `max_edges`.
     pub edges: bool,
+    /// Neighbors found and cut by `max_nodes`, a lower bound; 0 with `nodes: true` means
+    /// a hop was skipped because the cap was full.
     pub omitted_nodes: u32,
+    /// Edges among the returned nodes cut by `max_edges`; edges to nodes cut by
+    /// `max_nodes` are not counted.
     pub omitted_edges: u32,
 }
 
@@ -1060,6 +1067,7 @@ pub struct Neighborhood {
     pub basis: NeighborhoodBasis,
     /// The seed's concept id.
     pub seed: String,
+    /// The hops requested.
     pub hops: u8,
     /// By hop, then concept id; the seed first.
     pub nodes: Vec<GraphNode>,

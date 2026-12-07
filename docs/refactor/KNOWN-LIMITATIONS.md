@@ -1099,6 +1099,10 @@ settings parses `gecko.toml`, or its own file, itself.
   row's sort key and concept id within 2048 bytes. A STIX id over about 1.6 KB that falls
   on a page boundary makes sealing fail with `500`. Conformant ids (`type--UUID`) cannot;
   the bundle is not checked for it.
+- **A neighborhood's omitted counts are lower bounds.** `omitted_nodes` counts neighbors
+  found and cut by `max_nodes`, and is 0 with `nodes: true` when a requested hop was
+  skipped because the cap was full. `omitted_edges` counts only edges among the returned
+  nodes cut by `max_edges`, not edges to nodes cut by `max_nodes`.
 
 ## cyber-gecko Detection Rules workbench
 

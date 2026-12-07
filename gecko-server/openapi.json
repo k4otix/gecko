@@ -4655,7 +4655,7 @@
             "type": "array"
           },
           "hops": {
-            "description": "The hops walked from the seed.",
+            "description": "The hops requested.",
             "format": "uint8",
             "maximum": 255,
             "minimum": 0,
@@ -8403,20 +8403,24 @@
         "type": "object"
       },
       "Truncation": {
-        "description": "What the caps left out: candidates found but not returned, a lower bound on what\nexists.",
+        "description": "What the caps left out: candidates found but not returned, a lower bound on what\nexists. Edges to nodes cut by `max_nodes` are not counted.",
         "properties": {
           "edges": {
+            "description": "Whether any edge among the returned nodes was cut by `max_edges`.",
             "type": "boolean"
           },
           "nodes": {
+            "description": "Whether any node was cut by `max_nodes`, or a requested hop was skipped because\nthe cap was already full.",
             "type": "boolean"
           },
           "omitted_edges": {
+            "description": "Edges among the returned nodes cut by `max_edges`; edges to nodes cut by\n`max_nodes` are not counted.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
           },
           "omitted_nodes": {
+            "description": "Neighbors found and cut by `max_nodes`, a lower bound; 0 with `nodes: true` means\na hop was skipped because the cap was full.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -10926,7 +10930,7 @@
             }
           },
           {
-            "description": "The page size; 50 when absent, at most 200.",
+            "description": "The page size, `1..=200`; 50 when absent.",
             "in": "query",
             "name": "limit",
             "required": false,
@@ -10946,7 +10950,7 @@
             }
           },
           {
-            "description": "A case-insensitive substring of the title, ATT&CK id or STIX id.",
+            "description": "A case-insensitive substring of the title and ATT&CK id (and the retired ATT&CK id when retired rows are included); a STIX id matches exactly, or by substring when `q` contains `--`.",
             "in": "query",
             "name": "q",
             "required": false,
@@ -10964,7 +10968,7 @@
             }
           },
           {
-            "description": "Comma-separated STIX kinds to list; every kind when absent.",
+            "description": "Comma-separated STIX kinds to list: intrusion-set, threat-actor, campaign, malware, tool, attack-pattern, course-of-action, tactic; all when absent.",
             "in": "query",
             "name": "type",
             "required": false,
@@ -11103,7 +11107,7 @@
             }
           },
           {
-            "description": "Comma-separated edge kinds to walk; the default set when absent.",
+            "description": "Comma-separated edge kinds to walk: technique-detection, subtechnique-of, revoked-by, attributed-to, uses, mitigates, indicates, technique-tactic; all but technique-tactic when absent.",
             "in": "query",
             "name": "edges",
             "required": false,
@@ -11112,7 +11116,7 @@
             }
           },
           {
-            "description": "`1` or `2`; `1` when absent.",
+            "description": "The hops to walk, `1` or `2`; `1` when absent.",
             "in": "query",
             "name": "hops",
             "required": false,
@@ -11152,7 +11156,7 @@
             }
           },
           {
-            "description": "The edge cap.",
+            "description": "The edge cap, `1..=2000`; 600 when absent.",
             "in": "query",
             "name": "max_edges",
             "required": false,
@@ -11163,7 +11167,7 @@
             }
           },
           {
-            "description": "The node cap, the seed included.",
+            "description": "The node cap, the seed included, `2..=500`; 150 when absent.",
             "in": "query",
             "name": "max_nodes",
             "required": false,
