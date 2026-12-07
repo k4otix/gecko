@@ -40,6 +40,15 @@ and this plan does not repeat them.
   lookup is pathologically slow on a full ATT&CK bundle (N29a measurement).
 - Reads on one `TransactionReader` run sequentially, never `try_join!`.
 - Comments are greenfield, with no plan IDs.
+- Code used only by the cyber ops lives behind `#[cfg(feature = "cyber")]` in
+  `gecko-runtime`, and every helper lands in the task that first calls it. Otherwise
+  `-D warnings` fails on `dead_code` in one of the two clippy builds.
+- `ScriptedReader` answers `read_rows` **once per row**: the default `read_rows` calls
+  `read` per row (`core/gecko-extension-api/src/graph.rs:191`). So telemetry,
+  `live_replacements` and verdict step 2 each pop one reply per row, as
+  `matrix.rs:1011-1022` scripts them.
+- The driver fetches a datetime as naive UTC text (`2026-12-04T02:50:23.272376000`).
+  Fixtures use that form.
 - `MAX_DISPOSITIONS = 100`, `MAX_ENDED_CLAIMS = 100`, `DEFAULT_WINDOW_SECONDS = 604_800`.
 - Gates before every commit, each checked by its own exit code:
   - `cargo fmt --all -- --check`
@@ -67,8 +76,9 @@ and this plan does not repeat them.
 4. **A busy rule with more than 100 verdicts in the window.** Expected: 100 listed,
    newest first, an exact total, precision over all of them. Pinned in Task 3
    (`verdicts_cap_at_100_with_precision_over_all`).
-5. **`?window=0`, a non-numeric `window`, or a window reaching before year 1.** Expected:
-   `400 INVALID_INPUT` on `window`, never the default, never a panic. Pinned in Task 6
+5. **`?window=0`, `abc`, a value over the maximum, or a window reaching before the earliest
+   representable time.** Expected: `400 INVALID_INPUT` on `window`, never the default,
+   never a panic. Pinned in Task 6
    (`detections_window_zero_is_invalid`) and Task 3 (`a_window_past_the_earliest_time_is_invalid`).
 
 ---
@@ -90,6 +100,8 @@ and this plan does not repeat them.
     body of `holds-at` (`Present`/`AsOf`) or `held-as-of` (`AsRecorded`) over `$pt_vt`
     (and `$pt_tt`), binding `$hw{tag}_vf` to the interval's `valid-from`, plus
     `$hw{tag}_vf >= $cut;`. The caller declares `$cut: datetime`.
+  - `pub fn held_at_clause(&self, var: &str, tag: &str) -> String`: the same window,
+    binding `$hw{tag}_vf`, with no cutoff. `held_in_window_clause` is this plus the cutoff.
 
 - [ ] **Step 1: Write the failing tests** in `bitemporal::tests`:
   - `valid_at_and_recorded_at_per_variant`: `Present{now}` gives `(now, None)`,
@@ -113,7 +125,6 @@ and this plan does not repeat them.
 **Files:**
 - Modify: `extensions/cyber-gecko/src/detect/request.rs` (default window)
 - Modify: `extensions/cyber-gecko/src/detect/report.rs` (types)
-- Modify: `extensions/cyber-gecko/src/detect/mod.rs` (`pub(crate) fn window_cutoff` visibility only)
 
 **Interfaces:**
 - Produces in `request.rs`: `pub const DEFAULT_WINDOW_SECONDS: u64 = 604_800;` and
@@ -132,16 +143,16 @@ and this plan does not repeat them.
     (the map is keyed by concept id; the runtime turns it into sorted rows)
   - `TechniqueRef { concept_id, attack_id, name, live: bool, retired_attack_id, replaced_by: Option<String> }`
   - `ActiveClaim`, `EndedClaim`, `Disposition` with the spec's fields. `owners: Vec<String>`
-    is sorted and deduplicated. `visibility: Visibility` is the widest of the ownership
-    rows, as `widest_visibility` in `core/mem-gecko/src/reads/list.rs` does; reimplement it
-    here, because cyber-gecko cannot import mem-gecko. `run_id: Option<String>` is the
-    smallest. `method: Option<DerivationMethod>`.
+    is sorted and deduplicated. `visibility: Visibility` comes from the single ownership
+    row (`ownership:owned` is `@card(1)`), and an absent one reads as `private`.
+    `run_id: Option<String>` is the smallest. `method: Option<DerivationMethod>`.
   - `TechniqueTelemetry { technique: String, platforms: Vec<PlatformTelemetry> }`,
     `PlatformTelemetry { platform, status: PlatformCheckStatus, analytics: Vec<AnalyticReport> }`,
     `AnalyticReport { analytic: Option<String>, concept_id: String, status: PlatformCheckStatus, requirements: Vec<RequirementReport> }`,
     `RequirementReport { name, key, channels, component, component_key, met_by: RequirementMet }`,
     `RequirementMet { CollectedByLogSource { sensors: Vec<SensorRef> }, CoveredByFallback { sensors: Vec<SensorRef> }, Missing }`
-    (adjacent tag `"how"`), `SensorRef { concept_id, title: Option<String> }`.
+    (internal tag: `#[serde(tag = "how", rename_all = "kebab-case")]`, as
+    `core/mem-gecko/src/reads/timeline.rs:20`), `SensorRef { concept_id, title: Option<String> }`.
     `PlatformCheckStatus { Covered, Blind, Unassessed }` (kebab-case).
   - `DetectionDetail { basis, window_seconds, declared_platforms, status, claims: Vec<ActiveClaim>, ended_claims: Vec<EndedClaim>, ended_claims_total: u64, ended_claims_truncated: bool, telemetry: Vec<TechniqueTelemetry>, precision: RulePrecision, dispositions: Vec<Disposition>, dispositions_total: u64, dispositions_truncated: bool, notes: Vec<String> }`
 
@@ -159,7 +170,17 @@ and this plan does not repeat them.
 **Files:**
 - Create: `extensions/cyber-gecko/src/detect/detections.rs` (plus `mod detections;` and
   `pub use detections::{detections, detection};` in `detect/mod.rs`)
-- Modify: `extensions/cyber-gecko/src/detect/mod.rs` (`live_replacements` becomes `pub(crate)`)
+- Modify: `extensions/cyber-gecko/src/detect/telemetry.rs`: `telemetry()` also returns
+  the live sensors' titles, as `(BTreeMap<Pair, PairTelemetry>, BTreeMap<String, Option<String>>)`.
+  Update its callers at `detect/mod.rs:673` and `matrix.rs:102`. No new read.
+- Modify: `extensions/cyber-gecko/src/detect/matrix.rs`: `NO_SENSOR_FILE` and `NO_ATTACK`
+  become `pub(super)`.
+- Modify: `extensions/cyber-gecko/src/detect/testing.rs`: `ScriptedReader` records each
+  `(query, row)`, exposes `calls()`, and panics on drop if replies are left (unless
+  already panicking).
+- Modify: `extensions/cyber-gecko/src/detect/mod.rs`: a `pub(super) fn parse_datetime`
+  for the driver's naive-UTC text, following `gecko-runtime/src/ops/knowledge/mod.rs:39`.
+  `window_cutoff` and `live_replacements` are already visible to child modules.
 
 **Interfaces:**
 - Consumes: Task 1 helpers; Task 2 types; `telemetry::{declared_platforms, telemetry}`;
@@ -183,8 +204,14 @@ order, so keep it.
 3. Verdicts existing at the point, visible: logic id only (membership).
 4. Verdicts holding in the window, visible (`held_in_window_clause`): logic id, belief
    id, verdict. Deduplicate by (logic, belief).
-5. `declared_platforms`, then `telemetry` over the deduplicated (live technique, declared
+5. An ATT&CK probe: the `strategy-detects … limit 1` read from `require_judgeable`
+   (`detect/mod.rs:821-828`). It drives `NO_ATTACK`.
+6. `declared_platforms`, then `telemetry` over the deduplicated (live technique, declared
    platform) pairs of holding claims.
+
+For the "holds" flag in read 2, use the count form
+`"holds": ( match <holds_clause>; return count; )`, which has a precedent at
+`concepts.rs:238`, not `fetch { "h": true }`.
 
 Membership is the union of 1, 2 and 3. Status is `unmapped` with no holding claim, else
 `roll_up` over the rule's live claimed pairs, with a dead-technique claim counted as
@@ -193,16 +220,26 @@ unassessed. Notes follow the matrix's two notes (no sensor file; no ATT&CK).
 *`detection`:*
 1. Active claims (holding, visible, on `logic_id`). Fetch the `TechniqueRef` fields,
    entrenchment, confidence, `owners`, `vis`, `runs` (`source-link (memory: $b, origin: $r); $r isa doc-run`),
-   and `method` as an optional subquery over `derivation (derived: $b)`.
+   and `method` as an optional subquery over `derivation (derived: $b)`. `valid_from` is
+   bound by the inlined holding window (a `held_at_clause(var, tag)` sibling of
+   `held_in_window_clause`, without the cutoff, added in Task 1). It is never a bare
+   `[ $v.valid-from ]`, which would return rows recorded after `known_at`. If several rows
+   hold, take the largest `valid-from`.
 2. Ended claims (exist, not holding, visible). Fetch as 1 plus `rows`
    (`valid-from`, `valid-to`, `recorded-from`, `recorded-to` per `belief-validity`), plus
    `ret` and `sup`, each the `created-at` of a `retraction` / `supersession` edge (under
    `AsRecorded`, only those `<= $pt_tt`).
-3. `live_replacements` for dead techniques, then `declared_platforms` and `telemetry`.
+3. `live_replacements` for dead techniques, the ATT&CK probe, then `declared_platforms`
+   and `telemetry`.
 4. Verdicts step 1: holding in the window, visible: belief id, verdict, `$hw_vf`.
-5. Verdicts step 2: `read_rows` over the kept ids only: entrenchment, `owners`, `vis`,
+5. Verdicts step 2: `graph.read_rows` with `GraphValue` rows (the string-only helper at
+   `detect/mod.rs:570` cannot carry `$pt_tt: datetime`). Each row repeats `actor` and the
+   point's parameters, over the kept ids only: entrenchment, `owners`, `vis`,
    `runs`, and `rests_on` (assumptions visible to the actor, and under `AsRecorded`
    `created-at <= $pt_tt`).
+
+Ended claims sort by `ended_recorded_at` desc (`None`, i.e. expired, last), then
+`valid_to` desc (`None` last), then belief id desc.
 
 Orders: active claims and `strongest` use `rule_claim_order` (written here): strength
 (no entrenchment ranks below `llm`), then higher confidence (`None` last), then technique
@@ -213,8 +250,12 @@ requirements keep the evaluator's order.
 The end reason and reference row are worked out in Rust:
 
 ```text
-rows   = rows with recorded-from <= tt (AsRecorded) else all; a recorded-to > tt reads as open
-ref    = the row open at the point, else the row with the largest recorded-from
+rows   = rows with recorded-from <= tt (AsRecorded) else all, minus zero-width rows;
+         a recorded-to > tt reads as open
+ref    = among open rows: prefer valid-from <= valid_at, then the largest valid-from, then
+         the largest recorded-from; with no open row, the row with the largest
+         recorded-from (ties: largest valid-from)
+EndedClaim.valid_from and valid_to both come from ref
 reason = earliest of (sup, ret); sup on a tie; neither -> expired
 ```
 
@@ -233,16 +274,21 @@ reason = earliest of (sup, ret); sup on a tie; neither -> expired
   - `verdicts_cap_at_100_with_precision_over_all`: 120 holding verdicts (90 TP, 20 FP,
     10 benign). Expect 100 listed, newest first by (`at` desc, belief id desc),
     `dispositions_total == 120`, `truncated`, `precision == Some(90.0/110.0)`,
-    `benign_true == 10`, and step 2 called with exactly the 100 kept ids.
+    `benign_true == 10`, and `calls()` shows step 2 ran once per kept id, with exactly the
+    100 kept ids.
   - `precision_is_null_with_only_benign_verdicts`.
   - `end_reason_is_the_earliest_edge_and_supersession_wins_a_tie`: (ret 10:00, sup 11:00)
     gives `retracted`; (sup 10:00, ret 10:00) gives `superseded`; neither, with
     `valid-to <= valid_at`, gives `expired`, `ended_recorded_at: None`.
   - `ended_claim_valid_to_comes_from_the_reference_row`: under `AsRecorded` at `tt`, a row
     with `recorded-to > tt` reads as open and is the reference.
-  - `ended_claims_cap_at_100_newest_first`.
-  - `a_window_past_the_earliest_time_is_invalid`: `AsOf` at year 1 with a 100-year window
-    returns `DetectError::InvalidInput { field: "window", .. }`.
+  - `ended_claims_cap_at_100_newest_first`: includes expired claims, which sort last.
+  - `reference_row_prefers_the_open_row_holding_at_the_point`: two open rows give a
+    deterministic `valid_from`/`valid_to`.
+  - `no_attack_probe_adds_the_note`.
+  - `a_window_past_the_earliest_time_is_invalid`:
+    `AsOf { valid_at: DateTime::<Utc>::MIN_UTC }` with a 1-second window returns
+    `DetectError::InvalidInput { field: "window", .. }`.
 - [ ] **Step 2:** `cargo nextest run -p cyber-gecko detections`: FAIL.
 - [ ] **Step 3:** Implement `detections` and `detection`.
 - [ ] **Step 4:** Run again: PASS. The whole `cyber-gecko` suite stays green.
@@ -252,17 +298,17 @@ reason = earliest of (sup, ret); sup on a tie; neither -> expired
 
 **Files:**
 - Modify: `gecko-runtime/src/ops/knowledge/concept.rs`
-- Modify: `gecko-runtime/src/ops/knowledge/concepts.rs` (a `pub(crate)` slim-row reader)
+- Modify: `gecko-runtime/src/ops/knowledge/mod.rs` (add `ConceptDoc` to its `pub use`),
+  `gecko-runtime/src/lib.rs` (re-export `ConceptDoc`)
 
 **Interfaces:**
 - Produces:
   - `pub struct ConceptDoc`: every `ConceptDetail` field except `database`, `actor` and the
     three `linked_beliefs*` fields, in the same order, with the same serde attributes.
-  - `pub(crate) async fn concept_doc_on(reader: &TransactionReader, attrs: ConceptAttrs, id: &str, now: DateTime<Utc>) -> Result<Option<ConceptDoc>, RuntimeError>`
-    (`None` when no `concept` has that id).
-  - `pub(crate) async fn concept_rows_on(reader: &TransactionReader, attrs: ConceptAttrs, ids: &BTreeSet<String>, now) -> Result<BTreeMap<String, ConceptRow>, RuntimeError>`.
-    The `row_fields` fetch: one read for the tagged rules (the same filter as Task 3's
-    read 1), then a per-id `read_rows` for the ids that read missed.
+  - `impl Database { pub(crate) async fn concept_doc_on(&self, reader: &TransactionReader, attrs: ConceptAttrs, id: &str, now: DateTime<Utc>) -> Result<Option<ConceptDoc>, RuntimeError> }`
+    (`None` when no `concept` has that id). Read errors go through `self.read_error`, so
+    `TYPEDB_UNREACHABLE` stays typed. `Database::concept()` is its first caller, so it is
+    not dead code.
   - `Database::concept()` builds its `ConceptDetail` from a `ConceptDoc` and keeps its
     wire shape byte for byte.
 
@@ -270,19 +316,30 @@ reason = earliest of (sup, ret); sup on a tie; neither -> expired
   This is the baseline: no diff.
 - [ ] **Step 2:** Refactor. `concept_detail` becomes `concept_doc` plus a wrapper.
 - [ ] **Step 3:** `just openapi && git diff --exit-code gecko-server/openapi.json`: no diff.
-  Run `cargo nextest run -p gecko-runtime --features cyber knowledge` and
-  `cargo nextest run -p gecko-server --features cyber knowledge`: PASS.
+  Then run both, expecting PASS:
+  - `cargo nextest run -p gecko-runtime --no-default-features --features cyber -E 'binary(knowledge_test) | test(knowledge)' -j 1`
+  - `cargo nextest run -p gecko-server --no-default-features --features cyber -E 'binary(knowledge_routes_test) | test(contract_tests)' -j 1`
 - [ ] **Step 4:** Gates, then commit `runtime: read a concept's document on a given snapshot`.
 
 ### Task 5: `cyber_detections` / `cyber_detection` ops
 
 **Files:**
-- Modify: `gecko-runtime/src/ops/cyber.rs`, `gecko-runtime/src/lib.rs` (re-exports)
+- Modify: `gecko-runtime/src/ops/cyber.rs`; `gecko-runtime/src/ops/knowledge/concepts.rs`
+  (the slim-row reader, `#[cfg(feature = "cyber")]`); `gecko-runtime/src/lib.rs`. Re-export
+  every new cyber-gecko wire type Task 6's fixtures need: `Detections`, `RuleSummary`,
+  `DetectionDetail`, `RuleStatus`, `EndReason`, `DetectionBasis`, `RulePrecision`,
+  `RuleClaimCell`, `TechniqueBrief`, `TechniqueRef`, `ActiveClaim`, `EndedClaim`,
+  `Disposition`, `TechniqueTelemetry`, `PlatformTelemetry`, `AnalyticReport`,
+  `RequirementReport`, `RequirementMet`, `SensorRef`, `PlatformCheckStatus`.
 - Test: `gecko-runtime/tests/cyber_test.rs` (new `mod detection_reads`, beside `matrix_reads`)
 
 **Interfaces:**
 - Consumes: Task 3 functions, Task 4 helpers.
 - Produces:
+  - `#[cfg(feature = "cyber")] impl Database { pub(crate) async fn concept_rows_on(&self, reader: &TransactionReader, attrs: ConceptAttrs, ids: &BTreeSet<String>, now: DateTime<Utc>) -> Result<BTreeMap<String, ConceptRow>, RuntimeError> }`.
+    It runs the `row_fields` fetch: one read for the tagged rules (Task 3's read-1
+    filter), then a per-id `read_rows` (typed `$c isa concept`) for the ids that read
+    missed.
   - `pub struct DetectionOpts { pub window: Option<PrecisionWindow>, pub as_of: Option<DateTime<Utc>>, pub known_at: Option<DateTime<Utc>> }` (`Default`)
   - `pub struct DetectionsOutcome { database, actor, as_of, known_at, basis: DetectionBasis, window_seconds, declared_platforms, rules: Vec<DetectionRow>, notes }`
   - `pub struct DetectionRow { #[serde(flatten)] row: ConceptRow, #[serde(flatten)] summary: RuleSummary }`
@@ -306,18 +363,29 @@ Errors go through `detect_read_error`.
   - `detections_lists_the_sample_rules_and_no_playbook`
   - `detection_of_a_concept_with_nothing_attached_is_ok_and_unmapped`
   - `detection_of_a_memory_item_id_is_not_found`
-  - `detection_reads_the_doc_and_claims_in_one_snapshot` (the `rule.body` is present, and
+  - `detection_carries_the_doc_and_the_claims` (`rule.body` is present, and
     `claims[0].technique.attack_id == "T1059.001"`)
-  - `detection_known_at_hides_later_writes`: claim, then verdict, then `rests-on` at T1;
-    another verdict at T2. `known_at` between them gives one verdict, and `rests_on` is
-    empty if the link came after.
+  - `detection_known_at_hides_later_writes`: at T1, a claim on an untagged playbook and
+    a verdict V1. Then `known_at`. After it, a verdict V2 and a `rests-on` from V1 to the
+    claim. At `known_at`:
+    - the playbook is listed, with `dispositions_total == 1` and precision over V1 only;
+    - V1's `rests_on == []`.
+
+    At present, both verdicts appear and `rests_on` is non-empty. With `known_at` before
+    T1, the playbook is absent from the list, and its detail has empty `claims` and
+    `ended_claims`.
+  - `a_tagged_playbook_without_engine_is_not_listed` (`type: playbook`, `tags: [detection]`,
+    no code block)
+  - `a_zero_width_l5_claim_is_in_no_list`: raw-write, through `QueryOpts` as
+    `matrix_reads` does, a claim belief with one zero-width row plus its
+    `technique-detection` edge. It appears neither in the list nor in the detail.
   - `detection_known_at_between_claim_and_retraction_shows_it_active`
   - `a_retired_rule_with_a_retracted_claim_stays_listed`: claim, retract, delete the file,
     re-sync. The list row has `retired_at` and no title, and the detail has one ended
     claim, `retracted`.
   - `detections_hides_another_actors_private_claim_unless_view_as` (`view_as` here is a
     runtime actor override, as in `matrix_hides_another_actors_private_claim`)
-  - `detections_without_a_sensor_file_is_ok_with_a_note`
+  - `detections_without_a_sensor_file_is_ok_with_a_note` (and the same note on the detail)
   - `precision_at_as_of_counts_the_window_ending_there`
 - [ ] **Step 2:** `cargo nextest run -p gecko-runtime --no-default-features --features cyber detection_reads -j 1`: FAIL.
 - [ ] **Step 3:** Implement the opts, outcomes and ops.
@@ -344,14 +412,17 @@ Errors go through `detect_read_error`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `detections_accepts_view_as_and_names_the_actor`
-  - `detections_window_zero_is_invalid` (both routes)
+  - `detections_window_zero_is_invalid`: `0`, `abc` and `MAX_WINDOW_SECONDS + 1`, each on
+    both routes, as `precision_refuses_a_bad_window` (`gecko-server/tests/cyber_test.rs:243`)
   - `detection_unknown_id_is_404`
-  - `detections_is_403_without_cyber`
+  - `detections_is_403_without_cyber` (both routes)
   - `detection_echoes_as_of_and_known_at`
 - [ ] **Step 2:** `cargo nextest run -p gecko-server --no-default-features --features cyber detection -j 1`: FAIL.
 - [ ] **Step 3:** Add the routes and query structs, plus a `detections_fixtures(add)` that
   covers every variant of `RuleStatus`, `EndReason`, `RequirementMet` and
-  `PlatformCheckStatus`, and both `Some` and `None` of each optional. Run `just openapi`.
+  `PlatformCheckStatus`, and both `Some` and `None` of each optional. Flattened types
+  (`RuleSummary`, `DetectionDetail`) are not components, so no fixture is named after them
+  (`contract_tests.rs:2437`). Run `just openapi`.
 - [ ] **Step 4:** `cargo nextest run -p gecko-server --no-default-features --features cyber -j 1`:
   PASS, including `committed_openapi_matches_the_code` and
   `every_response_schema_has_a_fixture`.

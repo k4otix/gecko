@@ -144,7 +144,7 @@ another actor's private belief, and which lacks the tag, is not listed. Rows are
 and `retired_at`, and no title or tags.
 
 Sorted by `concept_id` ascending. A concept whose only link is a retracted verdict stays
-listed, and its detail shows no verdicts and `precision: null`; this is stated in
+listed, and its detail shows no verdicts and `precision.precision: null`; this is stated in
 `KNOWN-LIMITATIONS.md` so it does not look like a bug.
 
 ### Rule status
@@ -224,7 +224,8 @@ Disposition { belief_id, verdict, at /* valid-from */, entrenchment, visibility,
 
 - **Lookup order.** Validate `id`; open the snapshot; read the concept. Missing, or not a
   `concept` (e.g. a `memory-item`) ⇒ `404 NOT_FOUND`. An existing concept, live or retired,
-  with nothing attached ⇒ `200`, status `unmapped`, empty lists, `precision: null`.
+  with nothing attached ⇒ `200`, status `unmapped`, empty lists, zero counts and
+  `precision.precision: null`.
 - **The doc.** Split an internal `concept_doc_on(&reader, attrs, id, now)` out of
   `Database::concept()` that reads the document only: no `belief_tier_surface`, no
   `linked_beliefs`, no envelope fields. `Database::concept()` calls it and keeps its
@@ -235,7 +236,8 @@ Disposition { belief_id, verdict, at /* valid-from */, entrenchment, visibility,
   `method` is read through an optional subquery (evidence-less claims have no
   `derivation`); never an inner join. Active sorted by N29a's claim order (strength, then
   confidence, `None` last) tie-broken by technique concept id, then belief id. Ended sorted
-  by `ended_recorded_at` desc, then `valid_to` desc (`None` last), then belief id desc; capped at 100 with exact total.
+  by `ended_recorded_at` desc (`None`, i.e. expired, last), then `valid_to` desc (`None`
+  last), then belief id desc; capped at 100 with exact total.
 - **Why a claim ended.** `belief-validity` rows cannot tell the reasons apart (a
   retraction and a correction both only close `recorded-to`; a world-change supersession
   looks like a written `valid-to`). The reason comes from the `retraction` and
@@ -244,8 +246,10 @@ Disposition { belief_id, verdict, at /* valid-from */, entrenchment, visibility,
   `removed_cause` (`mem-gecko/src/reads/diff.rs`): the earliest such edge wins,
   `superseded` on a tie, else `expired`. `ended_recorded_at` is that edge's `created-at`
   (`None` for `expired`). `valid_to` is the world-time end of the claim's **reference
-  row**: the row open at the point (no `recorded-to`, or `recorded-to > recorded_at`) if
-  there is one, else the visible row with the largest `recorded-from`. On a retracted or
+  row**: among the rows open at the point (no `recorded-to`, or `recorded-to >
+  recorded_at`; zero-width rows dropped), the one with `valid-from <= valid_at`, then the
+  largest `valid-from`, then the largest `recorded-from`; with none open, the visible row
+  with the largest `recorded-from`. `valid_from` comes from the same row. On a retracted or
   corrected claim it is the world-time end the claim had planned (`None` if open), while
   `ended_recorded_at` is when it was withdrawn. Under `AsOf`, `ended_recorded_at` may be after `valid_at`: `AsOf` is current
   knowledge, so a claim retracted today never held. *(Builder's-check answers; author's
