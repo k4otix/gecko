@@ -1083,9 +1083,22 @@ settings parses `gecko.toml`, or its own file, itself.
   over 706 cells reads in 91 ms with no claims, 97 ms with 50, and 101–110 ms with an
   overlay; the collection read behind `versions.attack` takes 4 ms. An unchanged re-sync
   takes 2.48 s with the `uses` diff alone and 2.51 s with the four-relation diff, against
-  2.24 s without any, a re-sync that drops 1000
-  `uses` relationships takes 2.32 s (`stix_full_bundle_resync_drops_many_uses_links`),
-  and the first sync about 160 s either way. 20.1's matrix lists 15 tactics.
+  2.24 s without any, a re-sync that drops 1000 `uses` relationships takes 2.32 s
+  (`stix_full_bundle_resync_drops_many_uses_links`), and the first sync about 160 s either
+  way. 20.1's matrix lists 15 tactics. The STIX catalog (`stix_reads_latency_on_a_full_bundle`,
+  50 techniques claimed) reads a 200-row page of its 1842 objects in 56 ms and `q=power`
+  (19 matches) in 46 ms. A 2-hop neighborhood (`neighborhood_latency_on_a_full_bundle`)
+  around G0016 reads in 122 ms and around T1059 in 62 ms, each cut at the 150-node cap.
+
+## cyber-gecko STIX catalog and neighborhood
+
+`GET /cyber/stix` and `GET /cyber/stix/neighborhood` (`Database::cyber_stix`,
+`cyber_neighborhood`).
+
+- **A malformed STIX id can stop the catalog cursor from sealing.** The cursor holds the last
+  row's sort key and concept id within 2048 bytes. A STIX id over about 1.6 KB that falls
+  on a page boundary makes sealing fail with `500`. Conformant ids (`type--UUID`) cannot;
+  the bundle is not checked for it.
 
 ## cyber-gecko Detection Rules workbench
 

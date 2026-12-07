@@ -2695,4 +2695,65 @@ mod stix_reads {
             );
         }
     }
+
+    async fn timed<T>(f: impl std::future::Future<Output = T>) -> (T, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let out = f.await;
+        (out, start.elapsed())
+    }
+
+    /// Opt-in: times the catalog over a full ATT&CK bundle (`GECKO_ATTACK_BUNDLE`) with no
+    /// filter and with a query, after 50 techniques are claimed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stix_reads_latency_on_a_full_bundle() {
+        let Ok(path) = std::env::var("GECKO_ATTACK_BUNDLE") else {
+            eprintln!("skipping: GECKO_ATTACK_BUNDLE is not set");
+            return;
+        };
+        let name = unique("gecko_cyber_stix_full");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        db.schema_init(None).await.expect("schema with cyber");
+        db.sync_stix(Path::new(&path), None)
+            .await
+            .expect("sync ATT&CK");
+        db.sync_sensors(&repo("extensions/cyber-gecko/sample-sensors.yaml"), None)
+            .await
+            .expect("sync sensors");
+        db.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
+            .await
+            .expect("sync the sample detections");
+
+        let techniques = page(&db, type_only("attack-pattern", 50, None)).await;
+        assert_eq!(techniques.rows.len(), 50);
+        for row in &techniques.rows {
+            let attack_id = row.attack_id.as_deref().expect("a technique attack-id");
+            claim(&db, POWERSHELL, attack_id, Visibility::Team).await;
+        }
+
+        let all_opts = || StixCatalogOpts {
+            limit: Some(200),
+            ..StixCatalogOpts::default()
+        };
+        let q_opts = || StixCatalogOpts {
+            q: Some("power".into()),
+            limit: Some(200),
+            ..StixCatalogOpts::default()
+        };
+        let (all, all_time) = timed(db.cyber_stix(all_opts())).await;
+        let all = all.expect("unfiltered catalog");
+        let (q, q_time) = timed(db.cyber_stix(q_opts())).await;
+        let q = q.expect("q=power catalog");
+        eprintln!(
+            "catalog no filter limit=200: {all_time:?} ({} of {} rows); q=power: {q_time:?} ({} of {} rows)",
+            all.rows.len(),
+            all.total,
+            q.rows.len(),
+            q.total
+        );
+        assert!(!q.rows.is_empty(), "{q:?}");
+        for (what, t) in [("no filter", all_time), ("q=power", q_time)] {
+            assert!(t < std::time::Duration::from_secs(5), "{what}: {t:?}");
+        }
+    }
 }
