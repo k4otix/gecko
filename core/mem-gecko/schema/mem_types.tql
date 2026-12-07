@@ -26,6 +26,8 @@ define
   # ── misc scalar attrs ─────────────────────────────────────────────
   attribute confidence value double;
   attribute supersession-reason value string;
+  attribute supersession-mode @doc("How a supersede changed the old belief: world-change or correction."), value string @values("world-change", "correction");
+  attribute effective-at @doc("When a world-change supersede's change took effect in the world."), value datetime;
   attribute retraction-reason value string;
   attribute created-at value datetime;
   attribute condition value string;
@@ -127,6 +129,8 @@ define
       relates superseded @card(1) @doc("The memory item being deprecated."),
       relates superseding @card(1) @doc("The memory item that replaces it."),
       owns supersession-reason @card(0..1),
+      owns supersession-mode @card(1),
+      owns effective-at @card(0..1),
       owns created-at @card(1);
 
   # withdrawal with no replacement

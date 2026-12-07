@@ -462,31 +462,47 @@ fn skew_guard(var: &str) -> String {
 /// The index of [`supersession_ops`]' link op, the op a refused supersede fails on.
 pub(crate) const SUPERSESSION_LINK_OP: usize = 0;
 
-/// What a supersede does to the old belief's intervals.
+/// What a supersede does to the old belief's intervals, resolved once from the
+/// requested mode and old's currently believed rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SupersessionWindow {
-    /// The world changed at `eff`: the old belief must hold there, and its intervals
-    /// end at `eff`.
-    WorldChange(DateTime),
-    /// The old belief was wrong all along: its currently believed intervals close,
-    /// first copied onto the new belief when `inherit` is set.
+pub(crate) enum SupersedeResolution {
+    /// Keeps old's rows that start before `eff`, truncated at `eff`.
+    WorldChange { eff: DateTime },
+    /// A world change at `eff` that found no row starting before it: closes every
+    /// current row of old, stored as a correction.
+    DowngradedCorrection { eff: DateTime },
+    /// Closes every current row of old; copies them onto new when `inherit`.
     Correction { inherit: bool },
 }
 
-/// `supersede`: links old → new with the supersession stamped at the write stamp and
-/// flips old's belief-state to "superseded". As a world change at `eff`, it then
-/// truncates old's currently believed row that contains `eff` there and closes its
-/// rows from `eff` on; as a correction, it copies old's currently believed rows onto
-/// new when `inherit` is set, then closes them all. The link matches only a currently
-/// asserted `old` visible to `actor` and whose open rows were all recorded
-/// at or before the write stamp, and, for a world change, one of which contains
-/// `eff`; any other `old` matches no row and rolls the whole batch back.
+impl SupersedeResolution {
+    /// The effective time of the world change the caller requested, if it was one.
+    pub(crate) fn requested_eff(self) -> Option<DateTime> {
+        match self {
+            SupersedeResolution::WorldChange { eff }
+            | SupersedeResolution::DowngradedCorrection { eff } => Some(eff),
+            SupersedeResolution::Correction { .. } => None,
+        }
+    }
+}
+
+/// `supersede`: links old → new with the supersession stamped at the write stamp,
+/// recording its mode (and, for a world change, its effective time), and flips old's
+/// belief-state to "superseded". A world change at `eff` then truncates old's
+/// currently believed row that contains `eff` there and closes its rows from `eff`
+/// on; a correction copies old's currently believed rows onto new when `inherit` is
+/// set, then closes them all. The link matches only a currently asserted `old`
+/// visible to `actor` whose open rows were all recorded at or before the write stamp;
+/// a requested world change also needs `holds-at(old, eff)` and old's open rows to
+/// match the resolution: some open row starts before `eff` for a world change, none
+/// does for a downgraded one. Any other `old` matches no row and rolls the whole
+/// batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
     old: &MemId,
     new_id: &MemId,
     reason: &str,
-    window: SupersessionWindow,
+    res: SupersedeResolution,
 ) -> Vec<GraphWrite> {
     let mut link = Params::new();
     link.s("oid", old.0.clone());
@@ -494,21 +510,37 @@ pub(crate) fn supersession_ops(
     link.s("reason", reason);
     link.stamp("now");
     link.s("aid", actor.0.clone());
-    let window_guard = match window {
-        SupersessionWindow::WorldChange(eff) => {
-            link.dt("eff", eff);
-            "\n           true == holds-at($o, $eff);"
+    const ROW_BEFORE_EFF: &str =
+        "$vk isa belief-validity, links (subject: $o), has valid-from $vkf;
+               not { $vk has recorded-to $vkr; }; $vkf < $eff;";
+    if let Some(eff) = res.requested_eff() {
+        link.dt("eff", eff);
+    }
+    let (guard, mode) = match res {
+        SupersedeResolution::WorldChange { .. } => (
+            format!(
+                "\n           true == holds-at($o, $eff);\n           not {{ not {{ {ROW_BEFORE_EFF} }}; }};"
+            ),
+            "has supersession-mode \"world-change\", has effective-at == $eff",
+        ),
+        SupersedeResolution::DowngradedCorrection { .. } => (
+            format!(
+                "\n           true == holds-at($o, $eff);\n           not {{ {ROW_BEFORE_EFF} }};"
+            ),
+            "has supersession-mode \"correction\"",
+        ),
+        SupersedeResolution::Correction { .. } => {
+            (String::new(), "has supersession-mode \"correction\"")
         }
-        SupersessionWindow::Correction { .. } => "",
     };
     let link_op = link
         .write(&format!(
             "match
            $o isa belief, has concept-id $oc, has belief-state \"asserted\"; $oc == $oid;
-           {visible}           {skew}{window_guard}
+           {visible}           {skew}{guard}
            $n isa belief, has concept-id $nc; $nc == $nid;
          insert supersession (superseded: $o, superseding: $n),
-             has supersession-reason == $reason, has created-at == $now;",
+             has supersession-reason == $reason, has created-at == $now, {mode};",
             visible = visible_to_actor("$o", "o"),
             skew = skew_guard("$o")
         ))
@@ -524,12 +556,15 @@ pub(crate) fn supersession_ops(
         .expecting(1);
 
     let mut ops = vec![link_op, flip_op];
-    match window {
-        SupersessionWindow::WorldChange(eff) => {
+    match res {
+        SupersedeResolution::WorldChange { eff } => {
             ops.push(truncate_validity_op(old, eff));
             ops.push(close_validity_from_op(old, eff));
         }
-        SupersessionWindow::Correction { inherit } => {
+        SupersedeResolution::DowngradedCorrection { .. } => {
+            ops.push(close_open_validity_op(old));
+        }
+        SupersedeResolution::Correction { inherit } => {
             if inherit {
                 ops.extend(inherit_validity_ops(old, new_id));
             }

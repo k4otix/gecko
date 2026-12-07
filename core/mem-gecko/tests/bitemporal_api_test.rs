@@ -1462,7 +1462,8 @@ async fn canonical_entity_as_of_reads_a_superseded_resolution_as_recorded() {
              resolves (resolution-belief: $old, record-a: $ra, record-b: $rb);
              resolves (resolution-belief: $new, record-a: $ra, record-b: $rc);
              supersession (superseded: $old, superseding: $new),
-                 has supersession-reason "wrong record", has created-at 2026-03-01T00:00:00;
+                 has supersession-reason "wrong record", has created-at 2026-03-01T00:00:00,
+                 has supersession-mode "correction";
              belief-validity (subject: $old), has valid-from 2026-01-01T00:00:00,
                  has recorded-from 2026-01-01T00:00:00, has recorded-to 2026-03-01T00:00:00;
              belief-validity (subject: $new), has valid-from 2026-01-01T00:00:00,

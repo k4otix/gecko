@@ -142,7 +142,8 @@ async fn belief_restson_supersession_roundtrip() {
               has created-at 2026-01-01T00:00:00;
           $b2 isa belief, has concept-id "mem/bel/b2", has belief-state "asserted";
           supersession (superseded: $b1, superseding: $b2),
-              has created-at 2026-01-02T00:00:00, has supersession-reason "newer evidence";
+              has created-at 2026-01-02T00:00:00, has supersession-reason "newer evidence",
+              has supersession-mode "correction";
         "#,
     )
     .await
@@ -511,7 +512,7 @@ const SUPERSESSION: RoleCase = case(
     "supersession",
     &[("superseded", "$b1"), ("superseding", "$b2")],
     &[],
-    ", has created-at 2026-01-02T00:00:00",
+    ", has created-at 2026-01-02T00:00:00, has supersession-mode \"correction\"",
 );
 const RETRACTION: RoleCase = case(
     "retraction",

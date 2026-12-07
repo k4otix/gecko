@@ -746,7 +746,7 @@ async fn a_superseded_item_that_is_not_a_belief_is_not_listed() {
         "match $n isa belief, has concept-id \"{}\";
                $e isa episode, has concept-id \"{}\";
          insert supersession (superseding: $n, superseded: $e),
-                  has created-at 2026-02-02T00:00:00;",
+                  has created-at 2026-02-02T00:00:00, has supersession-mode \"correction\";",
         b.0, episode.0
     ))
     .await;

@@ -479,16 +479,10 @@ fn timeline_events() -> Vec<TimelineEvent> {
         supersede(
             "b-3",
             SupersedeEffect::WorldChange {
-                effective_at: Some(at("2026-12-02T09:00:00Z")),
+                effective_at: at("2026-12-02T09:00:00Z"),
             },
             Some("moved"),
             Some("run-1"),
-        ),
-        supersede(
-            "b-2",
-            SupersedeEffect::WorldChange { effective_at: None },
-            None,
-            None,
         ),
         supersede("b-1", SupersedeEffect::Correction, None, None),
         TimelineEvent::Retract {

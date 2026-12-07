@@ -1469,7 +1469,7 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         &MemId::new("mem/bel/old"),
         &MemId::new("mem/bel/new"),
         "revised",
-        crate::tql::SupersessionWindow::WorldChange(eff),
+        crate::tql::SupersedeResolution::WorldChange { eff },
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
     assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
@@ -1483,6 +1483,17 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
     assert!(
         link.query.contains("true == holds-at($o, $eff)"),
         "the link carries the window guard: {}",
+        link.query
+    );
+    assert!(
+        link.query.contains("not { not { $vk isa belief-validity"),
+        "a world change proves an open row starts before eff, as one row: {}",
+        link.query
+    );
+    assert!(
+        link.query
+            .contains("has supersession-mode \"world-change\", has effective-at == $eff"),
+        "the link records the mode and effective time: {}",
         link.query
     );
     assert!(
@@ -1506,6 +1517,155 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         ops[3],
         crate::tql::close_validity_from_op(&MemId::new("mem/bel/old"), eff)
     );
+}
+
+#[test]
+fn supersession_ops_record_each_resolution_with_its_row_guard() {
+    let eff = utc("2026-03-01T00:00:00Z");
+    let link_of = |res| {
+        crate::tql::supersession_ops(
+            &ActorId::new("agent-1"),
+            &MemId::new("mem/bel/old"),
+            &MemId::new("mem/bel/new"),
+            "revised",
+            res,
+        )
+        .swap_remove(crate::tql::SUPERSESSION_LINK_OP)
+        .query
+    };
+    let downgraded = link_of(crate::tql::SupersedeResolution::DowngradedCorrection { eff });
+    assert!(
+        downgraded.contains("true == holds-at($o, $eff)"),
+        "{downgraded}"
+    );
+    assert!(
+        downgraded.contains("not { $vk isa belief-validity")
+            && !downgraded.contains("not { not { $vk"),
+        "a downgraded world change proves no open row starts before eff: {downgraded}"
+    );
+    assert!(
+        downgraded.contains("has supersession-mode \"correction\";"),
+        "{downgraded}"
+    );
+    assert!(!downgraded.contains("effective-at"), "{downgraded}");
+    for inherit in [true, false] {
+        let corr = link_of(crate::tql::SupersedeResolution::Correction { inherit });
+        assert!(!corr.contains("$eff") && !corr.contains("$vk"), "{corr}");
+        assert!(
+            corr.contains("has supersession-mode \"correction\";"),
+            "{corr}"
+        );
+    }
+}
+
+/// A currently believed row's `(valid-from, valid-to)`.
+type RowWindow = (
+    gecko_extension_api::DateTime,
+    Option<gecko_extension_api::DateTime>,
+);
+
+/// A graph that answers a supersede's reads by query text, as a writer racing another
+/// would see them: the old belief's entrenchment, its state `state`, one row for the
+/// `holds-at` read, and its currently believed rows from `rows`, one reply per read
+/// (the last repeats). Its write fails at the supersession's link op.
+struct ScriptedReadsGraph {
+    state: Option<&'static str>,
+    rows: Mutex<Vec<Vec<RowWindow>>>,
+}
+#[async_trait]
+impl GraphStore for ScriptedReadsGraph {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
+        let op = ops
+            .iter()
+            .position(|o| o.query.contains("insert supersession"))
+            .expect("a supersede writes its link op");
+        Err(gecko_extension_api::RowCountMismatch {
+            op,
+            expected: 1,
+            got: 0,
+        }
+        .into_error("match $o isa belief;"))
+    }
+}
+#[async_trait]
+impl GraphReader for ScriptedReadsGraph {
+    async fn read(
+        &self,
+        query: &str,
+        _vars: &[String],
+        _row: &[gecko_extension_api::GraphValue],
+    ) -> Result<Vec<Value>> {
+        if query.contains("\"e\":") {
+            return Ok(vec![serde_json::json!({ "e": "inferred" })]);
+        }
+        if query.contains("\"state\":") {
+            return Ok(self
+                .state
+                .map(|s| serde_json::json!({ "state": s }))
+                .into_iter()
+                .collect());
+        }
+        if query.contains("holds-at") {
+            return Ok(vec![serde_json::json!({ "ok": "mem/bel/OLD" })]);
+        }
+        if query.contains("\"vt\":") {
+            let mut replies = self.rows.lock().unwrap();
+            let rows = if replies.len() > 1 {
+                replies.remove(0)
+            } else {
+                replies[0].clone()
+            };
+            return Ok(rows
+                .iter()
+                .map(|(vf, vt)| {
+                    serde_json::json!({ "vf": vf.to_rfc3339(), "vt": vt.map(|t| t.to_rfc3339()) })
+                })
+                .collect());
+        }
+        Ok(vec![])
+    }
+}
+
+/// A world change at `eff` whose pre-read found a row before `eff`, written as a
+/// world change, against rows that no longer have one.
+async fn supersede_against_stale_rows(state: Option<&'static str>) -> EpistemicError {
+    let eff = utc("2026-03-01T00:00:00Z");
+    let graph = Arc::new(ScriptedReadsGraph {
+        state,
+        rows: Mutex::new(vec![vec![(eff - chrono::Duration::days(30), None)], vec![]]),
+    });
+    let w = MemWriter::new(graph, None, None);
+    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, eff);
+    w.supersede(
+        &run,
+        MemId::new("mem/bel/OLD"),
+        belief(),
+        "changed",
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .expect_err("the link op matched no row")
+}
+
+#[tokio::test]
+async fn stale_pre_read_is_refused_as_concurrent_change() {
+    let err = supersede_against_stale_rows(Some("asserted"))
+        .await
+        .to_string();
+    assert!(
+        err.contains("mem/bel/OLD changed while this supersede was written; retry"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_change_is_not_reported_for_an_invisible_belief() {
+    let err = supersede_against_stale_rows(None).await.to_string();
+    assert!(
+        err.contains("not a current belief visible to the caller"),
+        "{err}"
+    );
+    assert!(!err.contains("changed while"), "{err}");
 }
 
 #[test]

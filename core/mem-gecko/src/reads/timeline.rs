@@ -1,55 +1,48 @@
 //! The audit timeline: every supersede and retract the actor may see, newest first,
-//! each supersede with the effect its superseded belief's intervals record.
+//! each supersede with the mode and effective time its supersession records.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use gecko_extension_api::{DateTime, EpistemicError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::card::{IntervalView, interval};
-use super::{IdParams, ReadScope, Result, need_dt, per_id, sub_strings};
+use super::{ReadScope, Result, need_dt, sub_strings};
 use crate::tql::{Params, visible_to_actor};
-use crate::writer::required_str;
+use crate::writer::{dt_field, required_str};
 
-/// What a supersede did to the world, read from the superseded belief's intervals.
+/// What a supersede did to the world, as its supersession records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum SupersedeEffect {
-    /// The fact changed in the world; `effective_at` is when the world changed, or
-    /// `None` when the intervals do not say.
-    WorldChange { effective_at: Option<DateTime> },
+    /// The fact changed in the world at `effective_at`.
+    WorldChange { effective_at: DateTime },
     /// The earlier record was wrong; nothing changed in the world.
     Correction,
 }
 
-/// Classifies the supersede made at `created_at` from all of the superseded
-/// belief's interval rows, open and closed.
-pub fn supersede_effect(rows: &[IntervalView], created_at: DateTime) -> SupersedeEffect {
-    if let Some(vt) = rows
-        .iter()
-        .filter(|r| r.recorded_from == created_at)
-        .filter_map(|r| r.valid_to)
-        .min()
-    {
-        return SupersedeEffect::WorldChange {
-            effective_at: Some(vt),
-        };
+/// The effect a fetched supersession row `d` records in its `mode` and `eff` fields;
+/// a storage error for a combination the schema's writer never stores.
+fn stored_effect(d: &Value) -> Result<SupersedeEffect> {
+    let eff = match d.get("eff") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(dt_field(d, "eff").ok_or_else(|| {
+            EpistemicError::Storage(format!(
+                "a supersession has an unreadable `effective-at`: {d}"
+            ))
+        })?),
+    };
+    match (d.get("mode").and_then(Value::as_str), eff) {
+        (Some("world-change"), Some(effective_at)) => {
+            Ok(SupersedeEffect::WorldChange { effective_at })
+        }
+        (Some("correction"), None) => Ok(SupersedeEffect::Correction),
+        _ => Err(EpistemicError::Storage(format!(
+            "a supersession's mode and effective time disagree: {d}"
+        ))),
     }
-    if rows.iter().any(|r| r.recorded_to.is_none()) {
-        let start = rows
-            .iter()
-            .filter(|r| r.recorded_to == Some(created_at))
-            .map(|r| r.valid_from)
-            .min();
-        return SupersedeEffect::WorldChange {
-            effective_at: start,
-        };
-    }
-    SupersedeEffect::Correction
 }
 
 /// One event on the timeline.
@@ -158,10 +151,11 @@ pub struct TimelinePage {
     pub next_cursor: Option<String>,
 }
 
-/// What an event carries besides its key, before a supersede's effect is read.
+/// What an event carries besides its key.
 enum Found {
     Supersede {
         superseding: String,
+        effect: SupersedeEffect,
         reason: Option<String>,
         run_id: Option<String>,
     },
@@ -182,12 +176,6 @@ pub async fn timeline(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Timeli
     found.sort_by(|a, b| a.0.order(&b.0));
     let has_more = found.len() > limit;
     found.truncate(limit);
-    let superseded: Vec<String> = found
-        .iter()
-        .filter(|(k, _)| k.kind == EventKind::Supersede)
-        .map(|(k, _)| k.belief.clone())
-        .collect();
-    let rows = interval_rows(scope, &superseded).await?;
     let next_cursor = if has_more {
         found.last().map(|(k, _)| k.encode())
     } else {
@@ -195,46 +183,33 @@ pub async fn timeline(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Timeli
     };
     let events = found
         .into_iter()
-        .map(|(key, f)| {
-            Ok(match f {
-                Found::Supersede {
-                    superseding,
-                    reason,
-                    run_id,
-                } => {
-                    // The schema requires every belief to have an interval row.
-                    let rows =
-                        rows.get(&key.belief)
-                            .filter(|r| !r.is_empty())
-                            .ok_or_else(|| {
-                                EpistemicError::Storage(format!(
-                                    "belief `{}` has no interval",
-                                    key.belief
-                                ))
-                            })?;
-                    TimelineEvent::Supersede {
-                        created_at: key.created_at,
-                        effect: supersede_effect(rows, key.created_at),
-                        superseded: key.belief,
-                        superseding,
-                        reason,
-                        run_id,
-                    }
-                }
-                Found::Retract {
-                    retractor,
-                    reason,
-                    run_id,
-                } => TimelineEvent::Retract {
-                    created_at: key.created_at,
-                    belief: key.belief,
-                    retractor,
-                    reason,
-                    run_id,
-                },
-            })
+        .map(|(key, f)| match f {
+            Found::Supersede {
+                superseding,
+                effect,
+                reason,
+                run_id,
+            } => TimelineEvent::Supersede {
+                created_at: key.created_at,
+                superseded: key.belief,
+                superseding,
+                effect,
+                reason,
+                run_id,
+            },
+            Found::Retract {
+                retractor,
+                reason,
+                run_id,
+            } => TimelineEvent::Retract {
+                created_at: key.created_at,
+                belief: key.belief,
+                retractor,
+                reason,
+                run_id,
+            },
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     Ok(TimelinePage {
         events,
         has_more,
@@ -288,6 +263,7 @@ async fn supersedes(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Vec<(Tim
                {}{}{after}{}
          fetch {{
            \"at\": $ca, \"o\": $bid, \"n\": $nid, \"reason\": $s.supersession-reason,
+           \"mode\": $s.supersession-mode, \"eff\": $s.effective-at,
            \"runs\": [ match source-link (memory: $n, origin: $r);
                        $r isa doc-run, has run-id $rid;
                        fetch {{ \"r\": $rid }}; ]
@@ -308,6 +284,7 @@ async fn supersedes(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Vec<(Tim
                 },
                 Found::Supersede {
                     superseding: required_str(d, "n")?,
+                    effect: stored_effect(d)?,
                     reason: opt_str(d, "reason"),
                     run_id: sub_strings(d, "runs", "r").into_iter().min(),
                 },
@@ -351,137 +328,43 @@ async fn retracts(scope: &ReadScope<'_>, q: &TimelineQuery) -> Result<Vec<(Timel
         .collect()
 }
 
-/// Every `belief-validity` row of each belief in `ids`.
-async fn interval_rows(
-    scope: &ReadScope<'_>,
-    ids: &[String],
-) -> Result<HashMap<String, Vec<IntervalView>>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let docs = per_id(
-        scope,
-        ids,
-        IdParams::new(),
-        "match $b isa belief, has concept-id $bid; $bid == $id;
-         fetch {
-           \"id\": $bid,
-           \"iv\": [ match $iv isa belief-validity, links (subject: $b),
-                       has valid-from $vf, has recorded-from $rf;
-                     fetch { \"vf\": $vf, \"vt\": $iv.valid-to, \"rf\": $rf,
-                             \"rt\": $iv.recorded-to }; ]
-         };",
-    )
-    .await?;
-    docs.into_iter()
-        .map(|(id, docs)| {
-            let rows = docs
-                .iter()
-                .flat_map(|d| d.get("iv").and_then(Value::as_array).into_iter().flatten())
-                .map(interval)
-                .collect::<Result<Vec<_>>>()?;
-            Ok((id, rows))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use serde_json::json;
 
     fn d(m: u32, day: u32) -> DateTime {
         chrono::Utc.with_ymd_and_hms(2026, m, day, 0, 0, 0).unwrap()
     }
 
-    fn row(vf: DateTime, vt: Option<DateTime>, rf: DateTime, rt: Option<DateTime>) -> IntervalView {
-        IntervalView {
-            valid_from: vf,
-            valid_to: vt,
-            recorded_from: rf,
-            recorded_to: rt,
+    #[test]
+    fn a_stored_world_change_reads_its_effective_time() {
+        let row = json!({"mode": "world-change", "eff": "2026-02-15T00:00:00Z"});
+        assert_eq!(
+            stored_effect(&row).unwrap(),
+            SupersedeEffect::WorldChange {
+                effective_at: d(2, 15)
+            }
+        );
+        let row = json!({"mode": "correction", "eff": null});
+        assert_eq!(stored_effect(&row).unwrap(), SupersedeEffect::Correction);
+    }
+
+    #[test]
+    fn an_impossible_stored_combination_is_a_storage_error() {
+        for row in [
+            json!({"mode": "world-change", "eff": null}),
+            json!({"mode": "world-change"}),
+            json!({"mode": "correction", "eff": "2026-02-15T00:00:00Z"}),
+            json!({"mode": "sideways", "eff": null}),
+            json!({"eff": null}),
+        ] {
+            assert!(
+                matches!(stored_effect(&row), Err(EpistemicError::Storage(_))),
+                "{row}"
+            );
         }
-    }
-
-    #[test]
-    fn a_truncated_row_gives_its_valid_to() {
-        let ca = d(3, 1);
-        let rows = [
-            row(d(1, 1), None, d(1, 1), Some(ca)),
-            row(d(1, 1), Some(d(2, 15)), ca, None),
-        ];
-        assert_eq!(
-            supersede_effect(&rows, ca),
-            SupersedeEffect::WorldChange {
-                effective_at: Some(d(2, 15))
-            }
-        );
-    }
-
-    #[test]
-    fn a_start_aligned_world_change_gives_the_earliest_closed_start() {
-        let ca = d(3, 1);
-        let rows = [
-            row(d(1, 1), Some(d(2, 1)), d(1, 1), None),
-            row(d(2, 10), Some(d(2, 20)), d(1, 1), Some(ca)),
-            row(d(2, 25), None, d(1, 1), Some(ca)),
-        ];
-        assert_eq!(
-            supersede_effect(&rows, ca),
-            SupersedeEffect::WorldChange {
-                effective_at: Some(d(2, 10))
-            }
-        );
-    }
-
-    #[test]
-    fn a_truncated_row_wins_over_rows_closed_at_the_same_stamp() {
-        let ca = d(3, 1);
-        let rows = [
-            row(d(1, 1), None, d(1, 1), Some(ca)),
-            row(d(2, 20), None, d(1, 1), Some(ca)),
-            row(d(1, 1), Some(d(2, 15)), ca, None),
-        ];
-        assert_eq!(
-            supersede_effect(&rows, ca),
-            SupersedeEffect::WorldChange {
-                effective_at: Some(d(2, 15))
-            }
-        );
-    }
-
-    #[test]
-    fn the_earliest_truncation_wins_whatever_the_row_order() {
-        let ca = d(3, 1);
-        let late = row(d(1, 1), Some(d(2, 20)), ca, None);
-        let early = row(d(1, 1), Some(d(2, 15)), ca, None);
-        let want = SupersedeEffect::WorldChange {
-            effective_at: Some(d(2, 15)),
-        };
-        assert_eq!(supersede_effect(&[late.clone(), early.clone()], ca), want);
-        assert_eq!(supersede_effect(&[early, late], ca), want);
-    }
-
-    #[test]
-    fn an_open_row_with_nothing_at_ca_is_a_legacy_world_change() {
-        let rows = [row(d(1, 1), Some(d(2, 1)), d(1, 1), None)];
-        assert_eq!(
-            supersede_effect(&rows, d(3, 1)),
-            SupersedeEffect::WorldChange { effective_at: None }
-        );
-    }
-
-    #[test]
-    fn no_open_row_is_a_correction() {
-        let ca = d(3, 1);
-        assert_eq!(
-            supersede_effect(&[row(d(1, 1), None, d(1, 1), Some(ca))], ca),
-            SupersedeEffect::Correction
-        );
-        assert_eq!(
-            supersede_effect(&[row(d(1, 1), None, d(1, 1), Some(d(1, 1)))], ca),
-            SupersedeEffect::Correction
-        );
     }
 
     #[test]
@@ -491,7 +374,7 @@ mod tests {
             serde_json::json!({"mode": "correction"})
         );
         let v = serde_json::to_value(SupersedeEffect::WorldChange {
-            effective_at: Some(d(2, 15)),
+            effective_at: d(2, 15),
         })
         .unwrap();
         assert_eq!(v["mode"], "world-change");

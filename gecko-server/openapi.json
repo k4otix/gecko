@@ -7793,17 +7793,14 @@
         "type": "object"
       },
       "SupersedeEffect": {
-        "description": "What a supersede did to the world, read from the superseded belief's intervals.",
+        "description": "What a supersede did to the world, as its supersession records it.",
         "oneOf": [
           {
-            "description": "The fact changed in the world; `effective_at` is when the world changed, or\n`None` when the intervals do not say.",
+            "description": "The fact changed in the world at `effective_at`.",
             "properties": {
               "effective_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": "string"
               },
               "mode": {
                 "const": "world-change",

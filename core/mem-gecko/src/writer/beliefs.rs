@@ -397,14 +397,8 @@ impl EpistemicWriter for MemWriter {
         // The new belief's window: a world change starts it at `eff`; a correction
         // takes the draft's bounds, or inherits old's rows when the draft gives none.
         let explicit = new.valid_from.is_some() || new.valid_to.is_some();
-        let window = match mode {
-            SupersedeMode::WorldChange => {
-                tql::SupersessionWindow::WorldChange(draft_valid_from(ctx, &new))
-            }
-            SupersedeMode::Correction => tql::SupersessionWindow::Correction { inherit: !explicit },
-        };
-        let new_rows = match window {
-            tql::SupersessionWindow::Correction { inherit: true } => None,
+        let new_rows = match mode {
+            SupersedeMode::Correction if !explicit => None,
             _ => {
                 let vf = draft_valid_from(ctx, &new);
                 validate_window(vf, new.valid_to)?;
@@ -454,22 +448,20 @@ impl EpistemicWriter for MemWriter {
                 new_entrenchment.as_str()
             )));
         }
-        let eff = match window {
-            tql::SupersessionWindow::WorldChange(eff) => Some(eff),
-            tql::SupersessionWindow::Correction { .. } => None,
-        };
         // A world change at `eff` keeps old's rows that start before `eff`, truncated
         // at `eff`; when none does, it closes every row, which is a correction. The
-        // pre-read of old's rows only words the reply and picks the index hook; the
-        // link op still guards the write.
-        let kept = match eff {
-            Some(eff) => world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff),
-            None => Vec::new(),
-        };
-        let applied = if kept.is_empty() {
-            SupersedeMode::Correction
-        } else {
-            SupersedeMode::WorldChange
+        // resolution is read from old's rows here and proved again by the link op, so
+        // a concurrent change to those rows rolls the write back.
+        let (res, kept) = match mode {
+            SupersedeMode::WorldChange => {
+                let eff = draft_valid_from(ctx, &new);
+                let kept = world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff);
+                (resolve_world_change(&kept, eff), kept)
+            }
+            SupersedeMode::Correction => (
+                tql::SupersedeResolution::Correction { inherit: !explicit },
+                Vec::new(),
+            ),
         };
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
@@ -477,7 +469,7 @@ impl EpistemicWriter for MemWriter {
         let mut ops = tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, new_rows);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(
-            &ctx.actor, &old, &new_id, reason, window,
+            &ctx.actor, &old, &new_id, reason, res,
         ));
         let now = match self.graph.write(&ops).await {
             Ok(stamp) => self.committed_at(stamp),
@@ -485,7 +477,7 @@ impl EpistemicWriter for MemWriter {
                 return match RowCountMismatch::from_error(&e) {
                     Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
                         let why = self
-                            .refusal_reason(&old, &ctx.actor, eff)
+                            .refusal_reason(&old, &ctx.actor, Some(res))
                             .await
                             .map_err(|re| unexplained_refusal(&e, "supersede", &old, &re))?;
                         Err(refusal(&e, "supersede", &old, why))
@@ -509,6 +501,10 @@ impl EpistemicWriter for MemWriter {
             (false, false) => self.best_effort_remove(ConceptId(old.0.clone())).await,
             (true, _) => self.index_new_belief(&new_id, &new, new_vf, now).await,
         }
+        let applied = match res {
+            tql::SupersedeResolution::WorldChange { .. } => SupersedeMode::WorldChange,
+            _ => SupersedeMode::Correction,
+        };
         Ok(Superseded {
             id: new_id,
             mode: applied,
@@ -636,6 +632,9 @@ enum Refusal {
     ClockSkew,
     /// A world change's effective time lies outside every current row of the belief.
     Window(DateTime),
+    /// The belief's current rows changed between the supersede's read of them and its
+    /// write, so the resolution written no longer matches them.
+    ConcurrentChange,
 }
 
 /// A belief-validity row's world window: its `valid-from` and optional `valid-to`.
@@ -649,6 +648,16 @@ pub(super) fn world_change_kept_rows(rows: &[Window], eff: DateTime) -> Vec<Wind
         .filter(|&&(vf, _)| vf < eff)
         .map(|&(vf, vt)| (vf, Some(vt.map_or(eff, |vt| vt.min(eff)))))
         .collect()
+}
+
+/// A requested world change at `eff`, resolved from the rows it keeps: a world change
+/// when it keeps any, else a correction that closes every row.
+fn resolve_world_change(kept: &[Window], eff: DateTime) -> tql::SupersedeResolution {
+    if kept.is_empty() {
+        tql::SupersedeResolution::DowngradedCorrection { eff }
+    } else {
+        tql::SupersedeResolution::WorldChange { eff }
+    }
 }
 
 /// The longest supersession lineage a refusal walks to name a successor.
@@ -704,16 +713,17 @@ impl MemWriter {
         Ok(latest)
     }
 
-    /// Re-reads belief `id` after its link op
-    /// matched no row and words the refusal, in this order: not a current belief
-    /// visible to `actor`, naming its latest visible successor when it was superseded
-    /// and `actor` can see a successor; then, when `eff` is given, a world change at `eff`
-    /// that the belief does not hold at; otherwise clock skew, the one condition left.
+    /// Re-reads belief `id` after its link op matched no row and words the refusal, in
+    /// this order: not a current belief visible to `actor`, naming its latest visible
+    /// successor when it was superseded and `actor` can see a successor; then, for a
+    /// supersede `written` as a requested world change at `eff`, a time the belief does
+    /// not hold at, then current rows that now resolve differently from `written`;
+    /// otherwise clock skew, the one condition left.
     async fn refusal_reason(
         &self,
         id: &MemId,
         actor: &ActorId,
-        eff: Option<DateTime>,
+        written: Option<tql::SupersedeResolution>,
     ) -> Result<Refusal> {
         let (q, v, r) = tql::visible_belief_state_read(id, actor);
         let states = self
@@ -733,10 +743,16 @@ impl MemWriter {
             }
             _ => return Ok(Refusal::NotCurrent),
         }
-        if let Some(eff) = eff {
+        if let Some(written) = written
+            && let Some(eff) = written.requested_eff()
+        {
             let (q, v, r) = tql::holds_at_read(id, eff);
             if self.graph.read(&q, &v, &r).await?.is_empty() {
                 return Ok(Refusal::Window(eff));
+            }
+            let kept = world_change_kept_rows(&self.current_rows(id, actor).await?, eff);
+            if resolve_world_change(&kept, eff) != written {
+                return Ok(Refusal::ConcurrentChange);
             }
         }
         Ok(Refusal::ClockSkew)
@@ -764,6 +780,9 @@ fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> Episte
             id.0,
             eff.to_rfc3339()
         ),
+        Refusal::ConcurrentChange => {
+            format!("{} changed while this supersede was written; retry", id.0)
+        }
     };
     EpistemicError::Storage(format!(
         "{verb} of {}: {reason}; nothing was committed: {msg}",
