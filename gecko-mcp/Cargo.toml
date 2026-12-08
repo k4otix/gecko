@@ -29,6 +29,7 @@ tracing-subscriber = { workspace = true, optional = true }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 gecko-semantic-index = { path = "../core/gecko-semantic-index", default-features = false }
 tempfile = "3.27.0"
+proptest.workspace = true
 tokio = { workspace = true }
 
 [[bin]]

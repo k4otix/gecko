@@ -1907,6 +1907,7 @@ dependencies = [
  "clap",
  "gecko-runtime",
  "gecko-semantic-index",
+ "proptest",
  "rmcp",
  "schemars",
  "serde",

@@ -2021,6 +2021,83 @@ mod tests {
 #[cfg(test)]
 mod prop_tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// A line built from a short unit repeated, so large lines cost no per-char
+    /// generation.
+    fn line(max_repeat: usize) -> impl Strategy<Value = String> {
+        (
+            proptest::sample::select(vec!["", "a", "é", "😀", "ab", "x\u{7f}"]),
+            0..=max_repeat,
+        )
+            .prop_map(|(unit, n)| unit.repeat(n))
+    }
+
+    /// A line over the byte budget whose cut may land inside a char: an ASCII prefix
+    /// of 0-3 bytes, then a multi-byte unit repeated past the budget.
+    fn over_budget_line() -> impl Strategy<Value = String> {
+        (
+            proptest::sample::select(vec!["", "a", "ab", "abc"]),
+            proptest::sample::select(vec!["é", "😀", "z"]),
+            1usize..=4,
+        )
+            .prop_map(|(prefix, unit, extra)| {
+                format!(
+                    "{prefix}{}",
+                    unit.repeat(MAX_RESULT_LOG_BYTES / unit.len() + extra)
+                )
+            })
+    }
+
+    /// Many short lines (around the line limit) or a few long ones (around the byte
+    /// limit), sometimes one over the byte limit alone.
+    fn logs() -> impl Strategy<Value = Vec<String>> {
+        prop_oneof![
+            proptest::collection::vec(line(200), 0..=MAX_RESULT_LOG_LINES + 40),
+            proptest::collection::vec(line(MAX_RESULT_LOG_BYTES / 3), 0..=8),
+            (
+                proptest::collection::vec(line(4), 0..=3),
+                over_budget_line(),
+            )
+                .prop_map(|(mut v, last)| {
+                    v.push(last);
+                    v
+                }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(64))]
+
+        #[test]
+        fn cap_logs_keeps_a_contiguous_newest_suffix(logs in logs(), already in any::<bool>()) {
+            let (kept, flag) = cap_logs(logs.clone(), already);
+            let n = kept.len();
+            prop_assert!(n <= MAX_RESULT_LOG_LINES);
+            let bytes: usize = kept.iter().map(String::len).sum();
+            prop_assert!(bytes <= MAX_RESULT_LOG_BYTES, "{} bytes", bytes);
+            prop_assert_eq!(n == 0, logs.is_empty());
+            prop_assert_eq!(flag, already || kept != logs);
+            if n == 0 {
+                return Ok(());
+            }
+            let first = logs.len() - n;
+            prop_assert_eq!(&kept[1..], &logs[first + 1..]);
+            let whole = kept[0] == logs[first];
+            prop_assert!(logs[first].ends_with(&kept[0]));
+            if !whole {
+                prop_assert_eq!(n, 1, "only a lone newest line is cut");
+                prop_assert!(logs[first].len() > MAX_RESULT_LOG_BYTES);
+            } else if first > 0 {
+                let older = logs[first - 1].len();
+                prop_assert!(
+                    n + 1 > MAX_RESULT_LOG_LINES || bytes + older > MAX_RESULT_LOG_BYTES,
+                    "line {} would still fit",
+                    first - 1
+                );
+            }
+        }
+    }
 
     #[test]
     fn cap_logs_never_keeps_a_line_older_than_a_cut_one() {
