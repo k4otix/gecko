@@ -58,13 +58,21 @@ jobs:
           WORKFLOW_DIFF="$(git diff "$BASE_SHA" "$HEAD_SHA" -- .github/workflows/model-integration.yml || true)"
 
           # fetch.rs: the pinned revision and its checksum table, compared as whole
-          # declarations so a digest edit far below the const name is still seen. A
-          # failing `git show` aborts the job; a missing declaration is a bump.
+          # declarations so a digest edit far below the const name is still seen. An
+          # unknown commit aborts the job; a missing file or declaration on either
+          # side is a bump, so a move or rename goes through the label.
           FETCH_RS=core/gecko-semantic-index/src/fetch.rs
-          BASE_SRC="$(git show "$BASE_SHA:$FETCH_RS")"
-          HEAD_SRC="$(git show "$HEAD_SHA:$FETCH_RS")"
-          BASE_PIN="$(printf '%s\n' "$BASE_SRC" | sh scripts/model-pin-decls.sh)" || BASE_PIN=MISSING
-          HEAD_PIN="$(printf '%s\n' "$HEAD_SRC" | sh scripts/model-pin-decls.sh)" || HEAD_PIN=MISSING
+          git rev-parse --verify --quiet "$BASE_SHA^{commit}" > /dev/null
+          git rev-parse --verify --quiet "$HEAD_SHA^{commit}" > /dev/null
+          pin_at() {
+            if git cat-file -e "$1:$FETCH_RS" 2> /dev/null; then
+              git show "$1:$FETCH_RS" | sh scripts/model-pin-decls.sh || echo MISSING
+            else
+              echo MISSING
+            fi
+          }
+          BASE_PIN="$(pin_at "$BASE_SHA")"
+          HEAD_PIN="$(pin_at "$HEAD_SHA")"
           FETCH_HITS=""
           if [ "$BASE_PIN" = MISSING ] || [ "$HEAD_PIN" = MISSING ] || [ "$BASE_PIN" != "$HEAD_PIN" ]; then
             FETCH_HITS="fetch.rs: PINNED_MODEL_REVISION or BGE_LARGE_EN_V15_CHECKSUMS changed or missing"

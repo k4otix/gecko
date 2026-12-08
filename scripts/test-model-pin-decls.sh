@@ -5,7 +5,7 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FETCH="$ROOT/core/gecko-semantic-index/src/fetch.rs"
+FETCH="${MODEL_PIN_FETCH_RS:-$ROOT/core/gecko-semantic-index/src/fetch.rs}"
 DECLS="$ROOT/scripts/model-pin-decls.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -35,8 +35,15 @@ expect_same() {
 }
 
 expect_diff revision 's/^\(pub const PINNED_MODEL_REVISION: &str = "\)[0-9a-f]*/\1ffffffffffffffffffffffffffffffffffffffff/'
-expect_diff safetensors_digest 's/45e1954914e29bd74080e6c1510165274ff5279421c89f76c418878732f64ae7/0000000000000000000000000000000000000000000000000000000000000000/'
-expect_diff two_hunks '1s/^/\/\/ an unrelated first line\n/; s/45e1954914e29bd74080e6c1510165274ff5279421c89f76c418878732f64ae7/0000000000000000000000000000000000000000000000000000000000000000/'
+# The digest on the line after `"model.safetensors",`, whatever it currently is, so a
+# real model bump doesn't turn these cases into no-ops.
+DIGEST_EDIT='/"model.safetensors",/{
+n
+s/"[0-9a-f]*"/"0000000000000000000000000000000000000000000000000000000000000000"/
+}'
+expect_diff safetensors_digest "$DIGEST_EDIT"
+expect_diff two_hunks "1s/^/\/\/ an unrelated first line /
+$DIGEST_EDIT"
 expect_same unrelated 's/^fn download_file(/fn download_file_renamed(/'
 
 # renamed: a missing declaration exits exactly 1.
