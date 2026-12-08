@@ -122,6 +122,14 @@ impl Operation {
         );
         assert!(previous.is_none(), "response {status} is documented twice");
     }
+
+    /// Documents the response answered with `status` and no body.
+    pub fn set_empty_response(&mut self, status: u16, description: &str) {
+        let previous = self
+            .responses
+            .insert(status.to_string(), json!({ "description": description }));
+        assert!(previous.is_none(), "response {status} is documented twice");
+    }
 }
 
 /// The two schema generators: responses use the serialize contract, request bodies

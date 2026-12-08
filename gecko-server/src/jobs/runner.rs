@@ -122,10 +122,12 @@ fn internal(message: &str) -> ErrorEnvelope {
 
 /// A started job's handle with the holds and permit it keeps until it finishes.
 ///
-/// Dropped without [`Finisher::finish`], as when the job's task is cancelled, it asks
-/// the job's work to abort, releases the holds and permit, and fails the job, so no
-/// job stays active forever. The abort is asynchronous and cannot stop work inside
-/// `spawn_blocking` or `block_in_place`, which may run on after the holds are gone.
+/// Nothing cancels a job's task while the server runs (`start_job` keeps no handle to
+/// it), so the task is dropped without [`Finisher::finish`] only when the runtime
+/// shuts down. The drop then asks the job's work to abort, releases the holds and
+/// permit, and fails the job; no request can take those holds by then. The abort
+/// cannot stop work inside `spawn_blocking` or `block_in_place`, which runs to its end
+/// while the process exits.
 struct Finisher {
     handle: JobHandle,
     holds: Vec<HoldGuard>,
@@ -231,7 +233,12 @@ mod tests {
     /// checking the holds on [`DB`] as the terminal frame arrives.
     async fn follow(state: &AppState, id: JobId) -> (Vec<JobEvent>, Vec<Holder>) {
         let run = async {
-            let sub = state.jobs.subscribe(&id, None).expect("job exists");
+            let sub = state
+                .jobs
+                .subscribe(&id, None)
+                .expect("job exists")
+                .into_stream()
+                .expect("a stream");
             let mut events = sub.backlog;
             if events.last().is_some_and(JobEvent::is_terminal) {
                 return (events, state.locks.holders(Some(DB)));
@@ -383,7 +390,12 @@ mod tests {
             Ok(outcome())
         })
         .unwrap();
-        let sub = state.jobs.subscribe(&id, None).unwrap();
+        let sub = state
+            .jobs
+            .subscribe(&id, None)
+            .unwrap()
+            .into_stream()
+            .unwrap();
         gate.notify_one();
         drop(sub);
         let (events, _) = follow(&state, id).await;
@@ -439,7 +451,14 @@ mod tests {
             matches!(state.jobs.get(&id).unwrap().state, JobState::Queued { .. }),
             "the job has not started"
         );
-        let mut rx = state.jobs.subscribe(&id, None).unwrap().live.unwrap();
+        let mut rx = state
+            .jobs
+            .subscribe(&id, None)
+            .unwrap()
+            .into_stream()
+            .unwrap()
+            .live
+            .unwrap();
         drop(taken);
         let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
@@ -472,8 +491,18 @@ mod tests {
             Ok(outcome())
         })
         .unwrap();
-        let first = state.jobs.subscribe(&id, None).unwrap();
-        let second = state.jobs.subscribe(&id, None).unwrap();
+        let first = state
+            .jobs
+            .subscribe(&id, None)
+            .unwrap()
+            .into_stream()
+            .unwrap();
+        let second = state
+            .jobs
+            .subscribe(&id, None)
+            .unwrap()
+            .into_stream()
+            .unwrap();
         drop(first);
         drop(second);
         gate.notify_one();

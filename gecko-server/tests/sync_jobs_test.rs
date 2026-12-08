@@ -58,7 +58,12 @@ fn accepted(status: u16, body: &Value) -> JobId {
 async fn finished(state: &AppState, id: JobId) -> JobRecord {
     let wait = async {
         let mut rx = {
-            let sub = state.jobs.subscribe(&id, None).expect("the job exists");
+            let sub = state
+                .jobs
+                .subscribe(&id, None)
+                .expect("the job exists")
+                .into_stream()
+                .expect("a stream");
             if sub.backlog.last().is_some_and(|e| e.is_terminal()) {
                 return state.jobs.get(&id).expect("the job exists");
             }

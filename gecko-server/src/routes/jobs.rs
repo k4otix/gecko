@@ -7,7 +7,7 @@ use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::response::sse::{Event, KeepAlive, KeepAliveStream, Sse};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream::{self, BoxStream, Stream, StreamExt};
+use futures_util::stream::{self, BoxStream, StreamExt};
 use gecko_runtime::RuntimeError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
-use crate::jobs::{JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore, JobSummary};
+use crate::jobs::{
+    JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore, JobSummary, SubscribeOutcome,
+};
 use crate::openapi::{ApiRouter, DescribeInput, DescribeOutput, Op, Operation, ParamIn, Schemas};
 use crate::state::AppState;
 
@@ -94,9 +96,10 @@ impl DescribeInput for LastEventId {
             false,
             json!({
                 "type": "string",
-                "description": "Resume after the event with this seq. Any value is \
-                                accepted: one that is not a number, or is beyond the \
-                                job's last seq, replays from the start.",
+                "description": "Resume after the event with this seq. When the job \
+                                has finished and this is its last seq, the answer is \
+                                204. A value beyond the job's last seq, or one that \
+                                is not a number, replays from the start.",
             }),
         );
     }
@@ -106,10 +109,34 @@ impl DescribeInput for LastEventId {
 /// its type and its `data` the [`JobEvent`].
 pub struct JobEventStream(Sse<KeepAliveStream<BoxStream<'static, Result<Event, axum::Error>>>>);
 
-impl DescribeOutput for Result<JobEventStream, ApiError> {
+/// The answer to an events request: the stream, or `204 No Content` when the client
+/// already has every frame of a finished job, which tells an `EventSource` to stop
+/// reconnecting.
+pub enum JobEventsResponse {
+    /// The frames after the client's cursor.
+    Stream(JobEventStream),
+    /// Nothing is left to send.
+    NoContent,
+}
+
+impl IntoResponse for JobEventsResponse {
+    fn into_response(self) -> Response {
+        match self {
+            JobEventsResponse::Stream(stream) => stream.into_response(),
+            JobEventsResponse::NoContent => axum::http::StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+}
+
+impl DescribeOutput for Result<JobEventsResponse, ApiError> {
     fn describe(op: &mut Operation, schemas: &mut Schemas) {
         let schema = schemas.response::<JobEvent>();
         op.set_response(200, "OK", "text/event-stream", schema);
+        op.set_empty_response(
+            204,
+            "The job has finished and the client already has every frame, including the \
+             terminal one.",
+        );
     }
 }
 
@@ -174,13 +201,17 @@ async fn events(
     State(state): State<AppState>,
     JobIdPath(id): JobIdPath,
     LastEventId(after): LastEventId,
-) -> Result<JobEventStream, ApiError> {
-    let events = job_events(state.jobs.clone(), id, after, state.shutdown.clone())
-        .ok_or_else(|| not_found(id))?;
-    let frames = events.map(|event| sse_frame(&event));
-    Ok(JobEventStream(
-        Sse::new(frames.boxed()).keep_alive(KeepAlive::default()),
-    ))
+) -> Result<JobEventsResponse, ApiError> {
+    match job_events(state.jobs.clone(), id, after, state.shutdown.clone()) {
+        None => Err(not_found(id)),
+        Some(JobEvents::Finished) => Ok(JobEventsResponse::NoContent),
+        Some(JobEvents::Stream(events)) => {
+            let frames = events.map(|event| sse_frame(&event));
+            Ok(JobEventsResponse::Stream(JobEventStream(
+                Sse::new(frames.boxed()).keep_alive(KeepAlive::default()),
+            )))
+        }
+    }
 }
 
 fn not_found(id: JobId) -> ApiError {
@@ -244,12 +275,12 @@ impl Cursor {
             .store
             .subscribe(&self.id, Some(self.last_sent.unwrap_or(self.resume)))
         {
-            Some(sub) => {
+            Some(SubscribeOutcome::Stream(sub)) => {
                 self.backlog = sub.backlog.into();
                 self.live = sub.live;
                 true
             }
-            None => false,
+            Some(SubscribeOutcome::Finished) | None => false,
         }
     }
 
@@ -261,7 +292,9 @@ impl Cursor {
         self.live = None;
         let after = self.last_sent.unwrap_or(self.resume);
         match self.store.subscribe(&self.id, Some(after)) {
-            Some(sub) if sub.backlog.iter().any(JobEvent::is_terminal) => {
+            Some(SubscribeOutcome::Stream(sub))
+                if sub.backlog.iter().any(JobEvent::is_terminal) =>
+            {
                 self.backlog = sub.backlog.into();
                 true
             }
@@ -313,17 +346,29 @@ impl Cursor {
     }
 }
 
+/// What [`job_events`] finds for a job the store holds.
+pub enum JobEvents {
+    /// The job's events after the cursor.
+    Stream(BoxStream<'static, JobEvent>),
+    /// The job has finished and the cursor is at its terminal frame.
+    Finished,
+}
+
 /// The events of job `id` after `after`: the buffered ones, then the live ones, ending
 /// with the job's terminal frame, when the job is evicted, or when `shutdown` is
 /// cancelled (after the unsent frames of a job that had finished by then, through its
-/// terminal frame). `None` when the store does not hold the job.
+/// terminal frame). [`JobEvents::Finished`] when the job has finished and `after` is
+/// its terminal frame's seq; `None` when the store does not hold the job.
 pub fn job_events(
     store: JobStore,
     id: JobId,
     after: Option<u64>,
     shutdown: CancellationToken,
-) -> Option<impl Stream<Item = JobEvent> + Send + 'static> {
-    let sub = store.subscribe(&id, after)?;
+) -> Option<JobEvents> {
+    let sub = match store.subscribe(&id, after)? {
+        SubscribeOutcome::Stream(sub) => sub,
+        SubscribeOutcome::Finished => return Some(JobEvents::Finished),
+    };
     let cursor = Cursor {
         store,
         id,
@@ -335,10 +380,13 @@ pub fn job_events(
         closing: false,
         done: false,
     };
-    Some(stream::unfold(cursor, |mut cursor| async move {
-        let event = cursor.next().await?;
-        Some((event, cursor))
-    }))
+    Some(JobEvents::Stream(
+        stream::unfold(cursor, |mut cursor| async move {
+            let event = cursor.next().await?;
+            Some((event, cursor))
+        })
+        .boxed(),
+    ))
 }
 
 #[cfg(test)]
@@ -351,6 +399,7 @@ mod tests {
 
     use super::*;
     use crate::jobs::{DEFAULT_BROADCAST_CAPACITY, JobHandle, JobKind, JobResult};
+    use futures_util::Stream;
 
     fn job(store: &JobStore) -> JobHandle {
         store
@@ -375,6 +424,14 @@ mod tests {
         })
     }
 
+    /// The stream `events` names; fails when the job is unknown or already sent.
+    fn stream_of(events: Option<JobEvents>) -> BoxStream<'static, JobEvent> {
+        match events.expect("the job exists") {
+            JobEvents::Stream(stream) => stream,
+            JobEvents::Finished => panic!("expected a stream, the job had finished"),
+        }
+    }
+
     async fn seqs(stream: impl Stream<Item = JobEvent>) -> Vec<u64> {
         stream.map(|e| e.seq).collect().await
     }
@@ -384,8 +441,12 @@ mod tests {
         let store = JobStore::new(4);
         let handle = job(&store);
         handle.running();
-        let stream =
-            job_events(store.clone(), handle.id(), None, CancellationToken::new()).unwrap();
+        let stream = stream_of(job_events(
+            store.clone(),
+            handle.id(),
+            None,
+            CancellationToken::new(),
+        ));
         for n in 0..50 {
             warn(&handle, n);
         }
@@ -399,13 +460,12 @@ mod tests {
         let handle = job(&store);
         handle.running();
         warn(&handle, 0);
-        let stream = job_events(
+        let stream = stream_of(job_events(
             store.clone(),
             handle.id(),
             Some(2),
             CancellationToken::new(),
-        )
-        .unwrap();
+        ));
         for n in 1..50 {
             warn(&handle, n);
         }
@@ -417,13 +477,12 @@ mod tests {
     async fn a_foreign_last_event_id_on_a_queued_job_that_lags_skips_nothing() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        let stream = job_events(
+        let stream = stream_of(job_events(
             store.clone(),
             handle.id(),
             Some(5),
             CancellationToken::new(),
-        )
-        .unwrap();
+        ));
         handle.running();
         for n in 0..49 {
             warn(&handle, n);
@@ -438,8 +497,12 @@ mod tests {
         let handle = job(&store);
         handle.running();
         let shutdown = CancellationToken::new();
-        let mut stream =
-            Box::pin(job_events(store.clone(), handle.id(), None, shutdown.clone()).unwrap());
+        let mut stream = Box::pin(stream_of(job_events(
+            store.clone(),
+            handle.id(),
+            None,
+            shutdown.clone(),
+        )));
         assert_eq!(stream.next().await.map(|e| e.seq), Some(1));
         let mut next = stream.next();
         assert!(
@@ -460,8 +523,12 @@ mod tests {
         }));
         let handle = job(&store);
         handle.running();
-        let stream =
-            job_events(store.clone(), handle.id(), None, CancellationToken::new()).unwrap();
+        let stream = stream_of(job_events(
+            store.clone(),
+            handle.id(),
+            None,
+            CancellationToken::new(),
+        ));
         for n in 0..(DEFAULT_BROADCAST_CAPACITY + 10) {
             warn(&handle, n);
         }
@@ -482,8 +549,12 @@ mod tests {
         let handle = job(&store);
         handle.running();
         let shutdown = CancellationToken::new();
-        let mut stream =
-            Box::pin(job_events(store.clone(), handle.id(), None, shutdown.clone()).unwrap());
+        let mut stream = Box::pin(stream_of(job_events(
+            store.clone(),
+            handle.id(),
+            None,
+            shutdown.clone(),
+        )));
         assert_eq!(stream.next().await.map(|e| e.seq), Some(1));
         warn(&handle, 0);
         handle.finish(Ok(result()));
@@ -505,7 +576,7 @@ mod tests {
         handle.finish(Ok(result()));
         let shutdown = CancellationToken::new();
         shutdown.cancel();
-        let stream = job_events(store.clone(), handle.id(), None, shutdown).unwrap();
+        let stream = stream_of(job_events(store.clone(), handle.id(), None, shutdown));
         assert_eq!(seqs(stream).await, [1, 2, 3]);
     }
 
@@ -516,7 +587,7 @@ mod tests {
         handle.running();
         let shutdown = CancellationToken::new();
         shutdown.cancel();
-        let stream = job_events(store.clone(), handle.id(), None, shutdown).unwrap();
+        let stream = stream_of(job_events(store.clone(), handle.id(), None, shutdown));
         assert_eq!(seqs(stream).await, Vec::<u64>::new());
     }
 }

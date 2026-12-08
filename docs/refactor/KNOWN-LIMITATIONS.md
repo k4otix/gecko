@@ -829,9 +829,11 @@ lands in the `llm` or `tool-derived` tier.
   its work may be left half done (a sync commits per transaction, as it does on a failure).
 - **A job that hangs keeps its holds until the server restarts.** Its `DbLocks` holds and
   its permit are released only when its work returns.
-- **Aborting abandoned work is asynchronous.** When a job's task is dropped or cancelled,
-  its work is aborted afterwards, not at once, and work already inside `spawn_blocking`
-  cannot be aborted: it runs to its end.
+- **Abandoned work is aborted only at exit.** Nothing cancels a running job; a job still
+  running when the shutdown grace period ends is dropped with the runtime. Its work is
+  then aborted asynchronously, and work already inside `spawn_blocking` cannot be
+  aborted: it runs on while the process exits. Its `DbLocks` holds are released then,
+  when no request can take them.
 - **A resume can start later than asked.** `Last-Event-ID` pointing at events already
   trimmed from the 1,000-event buffer resumes at the oldest event kept; the stream does not
   say how many were lost.

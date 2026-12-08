@@ -15052,7 +15052,7 @@
             }
           },
           {
-            "description": "Resume after the event with this seq. Any value is accepted: one that is not a number, or is beyond the job's last seq, replays from the start.",
+            "description": "Resume after the event with this seq. When the job has finished and this is its last seq, the answer is 204. A value beyond the job's last seq, or one that is not a number, replays from the start.",
             "in": "header",
             "name": "Last-Event-ID",
             "required": false,
@@ -15071,6 +15071,9 @@
               }
             },
             "description": "OK"
+          },
+          "204": {
+            "description": "The job has finished and the client already has every frame, including the terminal one."
           },
           "400": {
             "content": {
