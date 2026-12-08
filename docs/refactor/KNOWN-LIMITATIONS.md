@@ -65,6 +65,14 @@ proven through the real sandbox against live TypeDB.
   `sync_bundle` must apply the current schema first, since a database without
   `retired-at` cannot retire a concept. `gecko run` works on a database without
   `retired-at`, where no concept can be retired.
+- **Guarded types.** The guard counts mem's whole tier: the subtypes of
+  `memory-item`, `agent` and `doc-run` (`mem_gecko::BELIEF_TIER_ROOTS`), and every
+  relation one of whose roles only they play.
+- **One writer.** A sync holds the database's single-writer gate for its whole
+  transaction, so an in-process belief write on that database waits for it: up to
+  about 155 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.5 s for
+  a re-sync). In `gecko-server`, `DbLocks` already refuses such a write with `409`
+  while a sync job runs.
 - **Cost.** Every sync reads the surface and takes two fingerprints: nine reads
   in all, since each fingerprint is one grouped count per measure. With mem and
   cyber composed, in a debug build on near-empty databases, the guard took a
@@ -146,6 +154,19 @@ whatever `okf_version` a bundle declares. Designs:
 `docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md` and
 `docs/superpowers/specs/2026-11-28-okf-v03-sources-design.md`.
 
+- **The body is CommonMark.** A concept body is read as CommonMark with GFM tables and
+  `[^label]` footnotes (OKF §4.2). Links are `[text](target)` and reference-style links;
+  autolinks (`<https://…>`), images, and anything in code or a raw HTML block (such as
+  `<details>` with no blank line inside) are not. A fence's language is the first word
+  of its info string, so ```` ```js{1} ```` is not `js`. A fence with no closing line runs
+  to the end of the body and is never part of a program. A footnote reference is read
+  whether or not it has a definition, so a typo still warns.
+- **Frontmatter is capped at 1 MiB.** A concept's larger frontmatter fails the parse
+  (`FrontmatterTooLarge`); the bundle index's is warned about and not recorded.
+- **Concept file names must make exact IDs.** A concept file whose bundle-relative path is
+  not valid UTF-8 or holds a `\` fails the parse (`InvalidConceptPath`), and two concepts
+  with one ID fail it too (`DuplicateConceptId`); a sync refuses a manifest with a repeated
+  ID before writing anything.
 - **A malformed value is warned about, not refused.** `title`, `description`, `resource`,
   `generated`, `timestamp`, `verified`, `status`, `stale_after`, `tags`, `sources` and
   `usage_window` follow OKF §11.2: a value the parser can't
