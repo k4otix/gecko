@@ -63,3 +63,4 @@ libc = "0.2"
 gecko-semantic-index = { path = "../core/gecko-semantic-index", features = ["test-hooks"] }
 async-trait = "0.1"
 tempfile = "3.27.0"
+proptest.workspace = true

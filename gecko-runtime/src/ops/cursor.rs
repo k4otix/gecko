@@ -456,3 +456,126 @@ mod tests {
         assert!(seal.seal(&timeline, &vec![b'p'; 1025]).is_err());
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::LazyLock;
+
+    static SEAL: LazyLock<CursorSeal> = LazyLock::new(|| CursorSeal::new().unwrap());
+    static OTHER: LazyLock<CursorSeal> = LazyLock::new(|| CursorSeal::new().unwrap());
+
+    const DOMAINS: &[CursorDomain] = &[
+        CursorDomain::Runs,
+        CursorDomain::Timeline,
+        CursorDomain::Anomalies,
+        #[cfg(feature = "cyber")]
+        CursorDomain::Stix,
+    ];
+
+    /// A scope's owned parts: domain, database, reader and filters.
+    type Parts = (CursorDomain, String, String, Vec<Option<String>>);
+
+    fn short() -> impl Strategy<Value = String> {
+        proptest::sample::select(vec!["", "a", "b", "ab", "\u{1}", "a\u{0}b"])
+            .prop_map(String::from)
+    }
+
+    fn parts() -> impl Strategy<Value = Parts> {
+        (
+            proptest::sample::select(DOMAINS.to_vec()),
+            short(),
+            short(),
+            proptest::collection::vec(proptest::option::of(short()), 0..=3),
+        )
+    }
+
+    fn scope(p: &Parts) -> (CursorDomain, &str, &str, Vec<Option<&str>>) {
+        (p.0, &p.1, &p.2, p.3.iter().map(|f| f.as_deref()).collect())
+    }
+
+    macro_rules! with_scope {
+        ($parts:expr, $name:ident, $body:block) => {{
+            let (domain, database, reader, filters) = scope($parts);
+            let $name = CursorScope {
+                domain,
+                database,
+                reader,
+                filters: &filters,
+            };
+            $body
+        }};
+    }
+
+    fn position(domain: CursorDomain) -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(any::<u8>(), 1..=domain.max_position())
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn aad_is_injective(a in parts(), b in parts()) {
+            let same = with_scope!(&a, sa, { with_scope!(&b, sb, { sa.aad() == sb.aad() }) });
+            prop_assert_eq!(same, a == b);
+        }
+
+        #[test]
+        fn seal_then_open_round_trips(
+            (parts, pos) in parts().prop_flat_map(|p| { let d = p.0; (Just(p), position(d)) })
+        ) {
+            with_scope!(&parts, s, {
+                let token = SEAL.seal(&s, &pos).unwrap();
+                prop_assert_eq!(SEAL.open(&s, &token).unwrap(), pos);
+            });
+        }
+
+        #[test]
+        fn a_changed_token_is_refused(
+            (parts, pos) in parts().prop_flat_map(|p| { let d = p.0; (Just(p), position(d)) }),
+            at in any::<prop::sample::Index>(),
+            change in 0u8..3,
+        ) {
+            with_scope!(&parts, s, {
+                let token = SEAL.seal(&s, &pos).unwrap();
+                let mut changed = token.clone().into_bytes();
+                match change {
+                    0 => {
+                        let i = at.index(changed.len());
+                        changed[i] = if changed[i] == b'0' { b'1' } else { b'0' };
+                    }
+                    1 => changed.truncate(at.index(changed.len())),
+                    _ => changed.extend_from_slice(b"00"),
+                }
+                let changed = String::from_utf8(changed).unwrap();
+                prop_assert!(SEAL.open(&s, &changed).is_err(), "{} -> {}", token, changed);
+            });
+        }
+
+        #[test]
+        fn a_token_is_bound_to_its_scope_and_key(
+            (a, pos) in parts().prop_flat_map(|p| { let d = p.0; (Just(p), position(d)) }),
+            b in parts(),
+        ) {
+            with_scope!(&a, sa, {
+                let token = SEAL.seal(&sa, &pos).unwrap();
+                prop_assert!(OTHER.open(&sa, &token).is_err());
+                if a != b {
+                    with_scope!(&b, sb, {
+                        prop_assert!(SEAL.open(&sb, &token).is_err());
+                    });
+                }
+            });
+        }
+
+        #[test]
+        fn seal_refuses_out_of_bounds_positions(parts in parts(), extra in 1usize..=8) {
+            with_scope!(&parts, s, {
+                prop_assert!(SEAL.seal(&s, &[]).is_err());
+                let over = vec![b'p'; s.domain.max_position() + extra];
+                prop_assert!(SEAL.seal(&s, &over).is_err());
+            });
+        }
+    }
+}

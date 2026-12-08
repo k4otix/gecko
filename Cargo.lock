@@ -1933,6 +1933,7 @@ dependencies = [
  "gecko-semantic-index",
  "libc",
  "mem-gecko",
+ "proptest",
  "ring",
  "schemars",
  "serde",
