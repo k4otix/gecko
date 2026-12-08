@@ -353,6 +353,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
         #[test]
         fn every_listed_pair_is_fixed_by_the_sources_so_far(pairs in pairs_strategy()) {
             let steps = plan(&pairs).unwrap();

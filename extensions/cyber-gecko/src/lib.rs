@@ -5,6 +5,8 @@
 //! Provides domain-specific TypeDB schema types (indicators, assets, threat actors)
 //! and host-imported functions for security operations (e.g., host isolation).
 pub mod detect;
+#[cfg(test)]
+pub(crate) mod prop;
 pub mod sensors;
 pub mod stix;
 
