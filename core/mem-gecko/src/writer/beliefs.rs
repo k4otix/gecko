@@ -910,8 +910,10 @@ mod prop_tests {
                     _ => eff,
                 };
                 let mut rows: Vec<Window> = points
-                    .chunks_exact(2)
-                    .map(|p| (at(p[0]), Some(at(p[1]))))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[from, to]| (at(from), Some(at(to))))
                     .collect();
                 if open_last && let Some(last) = rows.last_mut() {
                     last.1 = None;
