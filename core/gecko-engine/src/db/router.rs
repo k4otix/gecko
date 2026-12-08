@@ -92,6 +92,11 @@ pub enum DbError {
     )]
     InvalidTimeout { concept_id: String, value: u64 },
 
+    /// A sync shipped more than one concept with the same ID; `ids` lists each,
+    /// sorted. Nothing was written.
+    #[error("the bundle carries more than one concept with ID(s) {}", ids.join(", "))]
+    DuplicateConceptId { ids: Vec<String> },
+
     /// A sync changed the `type_hint` of concepts another bundle also contains, and
     /// replacing such a concept would drop that bundle's containment. `ids` lists
     /// every such concept, sorted, as (concept id, stored type, new type). Nothing

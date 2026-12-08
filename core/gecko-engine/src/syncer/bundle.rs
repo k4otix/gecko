@@ -52,6 +52,7 @@ use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
 use crate::db::write_stamp::graph_datetime;
+use crate::okf::parser::duplicate_concept_ids;
 use crate::okf::types::{
     CitationOrigin, CitationTarget, OkfBundle, OkfCitation, OkfConcept, OkfSourceSignals,
     TypedAttrValue,
@@ -271,6 +272,12 @@ async fn sync_in_one_transaction(
             .map(|t| (c.concept_id.clone(), t))
     }) {
         return Err(DbError::InvalidTimeout { concept_id, value });
+    }
+    // Refuse a repeated concept ID before opening the transaction: the plan keys
+    // concepts by ID.
+    let ids = duplicate_concept_ids(&manifest.concepts);
+    if !ids.is_empty() {
+        return Err(DbError::DuplicateConceptId { ids });
     }
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
@@ -1705,6 +1712,28 @@ mod tests {
         assert_eq!(json["links_attempted"], 7);
         let back: SyncResult = serde_json::from_value(json).unwrap();
         assert_eq!(back, result.clone());
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_concept_id_is_refused_before_connecting() {
+        // The address is unreachable: the refusal must come before any connection.
+        let mut db = TypeDbRouter::new(crate::db::router::DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..Default::default()
+        });
+        let manifest = OkfBundle {
+            bundle_name: "b".to_string(),
+            concepts: vec![concept("x", "1"), concept("y", "2"), concept("x", "3")],
+            ..Default::default()
+        };
+        let err = sync_bundle(&mut db, &manifest, &[], "memory-item")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::DuplicateConceptId { ids } if ids == &["x"]),
+            "{err}"
+        );
+        assert!(!db.has_connected());
     }
 
     fn concept(id: &str, hash: &str) -> OkfConcept {

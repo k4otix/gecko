@@ -442,6 +442,10 @@ impl RuntimeError {
                 message: message(&err),
                 source: Some(Box::new(err)),
             },
+            DbError::DuplicateConceptId { .. } => RuntimeError::InvalidInput {
+                field: "concept_id".to_string(),
+                message: message(&err),
+            },
         }
     }
 
