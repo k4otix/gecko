@@ -49,13 +49,14 @@
 - **A missing pin declaration counts as a bump.** It goes through the label gate rather than
   failing the job. The design asked for a loud failure, and it still is one: the job fails
   without the `tier3-validated` label. A hard failure would block every rename for good.
-- **The `--password` env test checks clap's declared env name and the flag precedence.** No
-  test sets the variable. Edition 2024 makes `set_var` unsafe, and a subprocess can't observe
-  the password without a live TypeDB.
+- **The `--password` env tests.** A Tier 1 unit test checks clap's declared env name and the
+  flag precedence; no in-process test sets the variable. A Tier 2 subprocess test sets a wrong
+  password in the environment and expects `TypedbAuthFailed`.
 - **`targets: wasm32-wasip1` stays explicit** in the toolchain step, though
   `rust-toolchain.toml` already lists it.
-- **`CLAUDE.md` goes stale** on "`--exclude js-sandbox` everywhere" and "what CI runs". The
-  user is asked; the plan doesn't edit it.
+- **`CLAUDE.md` is updated in Task 8,** as the user decided: the "What CI actually runs" list
+  gains the guest clippy, and the "`--exclude js-sandbox` everywhere" line notes that the guest
+  is clippy-checked for `wasm32-wasip1`.
 
 ## Review Focus
 
@@ -386,6 +387,12 @@ fails every run, so this is one task and one commit.
     - Assert `is_hide_env_values_set()`.
     - Assert that `Cli::try_parse_from(["gecko", "--password", "flag", "status"])` gives
       `cli.password == "flag"`.
+  - End to end, against live TypeDB, in `cli_json_test.rs`'s bad-credentials block (around 505),
+    add a second call that drops `--password` and sets
+    `.env("GECKO_TYPEDB_PASSWORD", "not-the-password")` on the command.
+    - Expected: `ErrorCode::TypedbAuthFailed`.
+    - The `Rig::gecko` helper builds the `Command`, so add a variant taking extra env, or build
+      that one command inline.
 - [ ] **Step 2: Run them and watch them fail.**
   `cargo test -p gecko-bin --no-default-features --test password_env_test` and
   `cargo test -p gecko-bin --no-default-features --bin gecko the_password_falls_back`. The red is a
@@ -449,16 +456,21 @@ fails every run, so this is one task and one commit.
   - In the detect step:
     - `BASE_PIN="$(git show "$BASE_SHA:core/gecko-semantic-index/src/fetch.rs" | sh scripts/model-pin-decls.sh)"`;
     - the same for `HEAD_PIN`;
-    - capture each side as `BASE_PIN="$(… | sh scripts/model-pin-decls.sh)" || BASE_PIN=MISSING`.
-      A missing declaration on either side counts as a bump, with its own message, so a
-      rename goes through the `tier3-validated` label path instead of failing the job forever.
-      A failing `git show` still aborts the job under `set -euo pipefail`;
-    - if they differ, `FETCH_HITS="fetch.rs: PINNED_MODEL_REVISION or BGE_LARGE_EN_V15_CHECKSUMS changed or missing"`;
+    - capture each side in two statements:
+      - `BASE_SRC="$(git show "$BASE_SHA:core/gecko-semantic-index/src/fetch.rs")"`, which
+        aborts on a `git show` failure under `set -euo pipefail`;
+      - `BASE_PIN="$(printf '%s\n' "$BASE_SRC" | sh scripts/model-pin-decls.sh)" || BASE_PIN=MISSING`.
+
+      Do the same for `HEAD_*`. A missing declaration counts as a bump, so a rename goes
+      through the `tier3-validated` label path;
+    - it is a bump when `[ "$BASE_PIN" = MISSING ] || [ "$HEAD_PIN" = MISSING ] || [ "$BASE_PIN" != "$HEAD_PIN" ]`.
+      Two `MISSING` sides must never compare equal and pass;
+    - on a bump, `FETCH_HITS="fetch.rs: PINNED_MODEL_REVISION or BGE_LARGE_EN_V15_CHECKSUMS changed or missing"`;
     - add `$FETCH_HITS` to the `CHANGED` printf.
   - Fix the awk region scan: in the `/^@@/` rule, print the held hunk when
     `in_hunk && has_fn`, before it resets.
   - Update the header comment to name `fetch.rs` and the declaration comparison.
-  - Add `bash scripts/test-model-pin-decls.sh` as a step in `build-and-test`, so the helper is
+  - Add `sh scripts/test-model-pin-decls.sh` as a step in `build-and-test`, so the helper is
     tested in CI.
 - [ ] **Step 6: Add the guest clippy step.**
   - The toolchain step gains `targets: wasm32-wasip1`.
@@ -479,6 +491,7 @@ fails every run, so this is one task and one commit.
 - Modify: `docs/refactor/KNOWN-LIMITATIONS.md`: the `scopes` entry (177–181), and any
   run-output entry that names `"success": false`.
 - Modify: `extensions/README.md:163-165,299`, where it states the scope form.
+- Modify: `CLAUDE.md`, lines 23–26 ("What CI actually runs") and line 41.
 - Modify: `docs/refactor/OWED-WORK-LEDGER.md`. This happens after the final review: the N35 row
   moves to *Landed since the review* with the design doc and the pinning tests, and the
   "N35–N36 remain" line in Next up changes.
