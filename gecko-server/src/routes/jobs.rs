@@ -591,3 +591,128 @@ mod tests {
         assert_eq!(seqs(stream).await, Vec::<u64>::new());
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use futures_util::FutureExt;
+    use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::jobs::{JobKind, JobResult};
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Emit { coalesce: bool },
+        Poll,
+        Cancel,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => any::<bool>().prop_map(|coalesce| Step::Emit { coalesce }),
+            3 => Just(Step::Poll),
+            1 => Just(Step::Cancel),
+        ]
+    }
+
+    /// Reads every frame that is ready without waiting; `true` once the stream ended.
+    fn poll_ready(stream: &mut BoxStream<'static, JobEvent>, out: &mut Vec<JobEvent>) -> bool {
+        loop {
+            match stream.next().now_or_never() {
+                Some(Some(event)) => out.push(event),
+                Some(None) => return true,
+                None => return false,
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(32))]
+
+        #[test]
+        fn event_stream_delivers_each_event_once(
+            capacity in 1usize..=4,
+            steps in proptest::collection::vec(step(), 0..=30),
+            succeed in any::<bool>(),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let _guard = rt.enter();
+            let store = JobStore::new(capacity);
+            let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
+            let shutdown = CancellationToken::new();
+            let Some(JobEvents::Stream(mut stream)) =
+                job_events(store.clone(), h.id(), None, shutdown.clone())
+            else {
+                return Err(TestCaseError::fail("a queued job streams"));
+            };
+            h.running();
+            // Each emitted seq, and whether it was a coalescing progress frame.
+            let mut emitted: Vec<(u64, bool)> = vec![(1, false)];
+            let mut delivered = Vec::new();
+            let mut ended = false;
+            for s in steps {
+                match s {
+                    Step::Emit { coalesce } => {
+                        h.progress(if coalesce {
+                            RuntimeEventView::ModelFileProgress {
+                                filename: "m".into(),
+                                received: emitted.len() as u64,
+                                total: None,
+                            }
+                        } else {
+                            RuntimeEventView::BundleWarning { message: "w".into() }
+                        });
+                        emitted.push((emitted.len() as u64 + 1, coalesce));
+                    }
+                    Step::Poll => ended |= !ended && poll_ready(&mut stream, &mut delivered),
+                    Step::Cancel => shutdown.cancel(),
+                }
+            }
+            if succeed {
+                h.finish(Ok(JobResult::ModelFetch(gecko_runtime::ModelFetchOutcome {
+                    model_id: "m".into(),
+                    dest: "/m".into(),
+                    source: "s".into(),
+                    outcome: gecko_runtime::ModelFetchStatus::CacheHit,
+                    files: Vec::new(),
+                })));
+            } else {
+                h.finish(Err(ErrorEnvelope {
+                    code: ErrorCode::Internal,
+                    field: None,
+                    message: "boom".into(),
+                    details: None,
+                }));
+            }
+            let terminal = emitted.len() as u64 + 1;
+            if !ended {
+                ended = poll_ready(&mut stream, &mut delivered);
+            }
+            // The stream must report its end, not merely go quiet.
+            prop_assert!(ended, "the stream never ended: {:?}", delivered.iter().map(|e| e.seq).collect::<Vec<_>>());
+
+            let seqs: Vec<u64> = delivered.iter().map(|e| e.seq).collect();
+            prop_assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{:?}", seqs);
+            prop_assert!(seqs.iter().all(|&s| s <= terminal), "{:?}", seqs);
+            let got_terminal = seqs.last() == Some(&terminal);
+            prop_assert_eq!(
+                delivered.iter().filter(|e| e.is_terminal()).count(),
+                usize::from(got_terminal)
+            );
+            if !got_terminal {
+                prop_assert!(shutdown.is_cancelled(), "only a shutdown ends a stream early");
+            }
+            // Up to the last frame sent, a frame is missing only when it is a
+            // model-file progress frame a later one superseded.
+            let last = seqs.last().copied().unwrap_or(0);
+            for &(seq, coalesce) in &emitted {
+                if seq > last || seqs.contains(&seq) {
+                    continue;
+                }
+                let superseded = coalesce && emitted.iter().any(|&(s, c)| c && s > seq);
+                prop_assert!(superseded, "frame {} was dropped: {:?}", seq, seqs);
+            }
+        }
+    }
+}

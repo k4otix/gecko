@@ -1177,3 +1177,355 @@ mod tests {
         assert_eq!(store.get(&h.id()).unwrap().status(), JobStatus::Succeeded);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex as StdMutex;
+
+    use chrono::TimeZone;
+    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus};
+    use proptest::prelude::*;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::*;
+
+    fn progress(coalesce: bool, n: usize) -> RuntimeEventView {
+        if coalesce {
+            RuntimeEventView::ModelFileProgress {
+                filename: "model.safetensors".into(),
+                received: n as u64,
+                total: Some(1_000),
+            }
+        } else {
+            RuntimeEventView::BundleWarning {
+                message: format!("event {n}"),
+            }
+        }
+    }
+
+    fn ok() -> JobResult {
+        JobResult::ModelFetch(ModelFetchOutcome {
+            model_id: "m".into(),
+            dest: "/models/m".into(),
+            source: "https://example.invalid".into(),
+            outcome: ModelFetchStatus::CacheHit,
+            files: Vec::new(),
+        })
+    }
+
+    fn failed() -> ErrorEnvelope {
+        ErrorEnvelope {
+            code: ErrorCode::Internal,
+            field: None,
+            message: "boom".into(),
+            details: None,
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Create,
+        CreateDuplicate(prop::sample::Index),
+        Running(prop::sample::Index),
+        Progress(prop::sample::Index, bool),
+        FinishOk(prop::sample::Index),
+        FinishErr(prop::sample::Index),
+        Advance(i64),
+        Drain,
+        Subscribe(prop::sample::Index, Option<u64>),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let i = any::<prop::sample::Index>();
+        prop_oneof![
+            4 => Just(Op::Create),
+            1 => i.clone().prop_map(Op::CreateDuplicate),
+            3 => i.clone().prop_map(Op::Running),
+            5 => (i.clone(), any::<bool>()).prop_map(|(i, c)| Op::Progress(i, c)),
+            2 => i.clone().prop_map(Op::FinishOk),
+            2 => i.clone().prop_map(Op::FinishErr),
+            2 => (0i64..90).prop_map(Op::Advance),
+            1 => Just(Op::Drain),
+            3 => (i, proptest::option::of(0u64..14)).prop_map(|(i, a)| Op::Subscribe(i, a)),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Life {
+        Queued,
+        Running,
+        Done { at: DateTime<Utc>, bytes: usize },
+    }
+
+    /// One job as the model sees it.
+    struct ModelJob {
+        id: JobId,
+        ordinal: u64,
+        life: Life,
+        last_seq: u64,
+        buffer: VecDeque<u64>,
+        latest_progress: Option<u64>,
+        /// Every seq emitted, terminal included, for live subscribers.
+        emitted: Vec<u64>,
+    }
+
+    impl ModelJob {
+        fn emit(&mut self, terminal: bool) -> u64 {
+            self.last_seq += 1;
+            if !terminal {
+                self.buffer.push_back(self.last_seq);
+            }
+            let cap = if terminal {
+                BUFFER_CAPACITY - 1
+            } else {
+                BUFFER_CAPACITY
+            };
+            while self.buffer.len() > cap {
+                if self.buffer.pop_front() == self.latest_progress {
+                    self.latest_progress = None;
+                }
+            }
+            self.emitted.push(self.last_seq);
+            self.last_seq
+        }
+    }
+
+    /// The model's eviction, as stated: finished jobs older than the retention go,
+    /// then the oldest finished by `(finished_at, ordinal)` while over the count or
+    /// byte bound.
+    fn evict(jobs: &mut Vec<ModelJob>, now: DateTime<Utc>, max_bytes: usize) {
+        jobs.retain(|j| match j.life {
+            Life::Done { at, .. } => now - at <= FINISHED_RETENTION,
+            _ => true,
+        });
+        let mut done: Vec<(DateTime<Utc>, u64, JobId, usize)> = jobs
+            .iter()
+            .filter_map(|j| match j.life {
+                Life::Done { at, bytes } => Some((at, j.ordinal, j.id, bytes)),
+                _ => None,
+            })
+            .collect();
+        done.sort_by_key(|&(at, ord, _, _)| (at, ord));
+        let mut count = done.len();
+        let mut total: usize = done.iter().map(|d| d.3).sum();
+        for (_, _, id, b) in done {
+            if count <= MAX_FINISHED_JOBS && total <= max_bytes {
+                break;
+            }
+            jobs.retain(|j| j.id != id);
+            count -= 1;
+            total -= b;
+        }
+    }
+
+    /// A live subscriber: the seqs it was promised from the backlog, and the
+    /// receiver it reads the rest from.
+    struct Watcher {
+        /// The job instance: an id may be reused once its job is evicted.
+        ordinal: u64,
+        from: usize,
+        received: Vec<u64>,
+        rx: broadcast::Receiver<JobEvent>,
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(64))]
+
+        #[test]
+        fn store_matches_a_job_model(ops in proptest::collection::vec(op(), 0..=40)) {
+            let ok_bytes = serde_json::to_vec(&ok()).unwrap().len();
+            let err_bytes = serde_json::to_vec(&failed()).unwrap().len();
+            // Any two finished jobs exceed it, so the byte bound binds often.
+            let max_bytes = ok_bytes.max(err_bytes) + 1;
+            let now = Arc::new(StdMutex::new(Utc.timestamp_opt(1_800_000_000, 0).unwrap()));
+            let read = now.clone();
+            let store = JobStore::with_clock(Arc::new(move || *read.lock().unwrap()))
+                .with_finished_bytes(max_bytes);
+            let mut handles: Vec<JobHandle> = Vec::new();
+            let mut model: Vec<ModelJob> = Vec::new();
+            let mut ordinal = 0u64;
+            let mut draining = false;
+            let mut watchers: Vec<Watcher> = Vec::new();
+            for (n, op) in ops.into_iter().enumerate() {
+                let t = *now.lock().unwrap();
+                let pick = |i: &prop::sample::Index| (!handles.is_empty()).then(|| i.index(handles.len()));
+                match op {
+                    Op::Create | Op::CreateDuplicate(_) => {
+                        let id = match &op {
+                            Op::CreateDuplicate(i) => match pick(i) {
+                                Some(k) => handles[k].id(),
+                                None => continue,
+                            },
+                            _ => JobId::new(),
+                        };
+                        let got = store.create(id, JobKind::ModelFetch, None);
+                        if draining {
+                            prop_assert!(matches!(
+                                got.as_ref().map(|_| ()).map_err(|e| &e.code),
+                                Err(ApiErrorCode::Server(ServerErrorCode::ShuttingDown))
+                            ));
+                            continue;
+                        }
+                        evict(&mut model, t, max_bytes);
+                        let active = model.iter().filter(|j| !matches!(j.life, Life::Done { .. })).count();
+                        let code = got.as_ref().err().map(|e| &e.code);
+                        if active >= MAX_ACTIVE_JOBS {
+                            prop_assert!(matches!(code, Some(ApiErrorCode::Server(ServerErrorCode::TooManyJobs))), "{:?}", code);
+                        } else if model.iter().any(|j| j.id == id) {
+                            prop_assert!(matches!(code, Some(ApiErrorCode::Runtime(ErrorCode::Internal))), "{:?}", code);
+                        } else {
+                            prop_assert!(got.is_ok(), "{:?}", code);
+                            ordinal += 1;
+                            handles.push(got.unwrap().0);
+                            model.push(ModelJob {
+                                id,
+                                ordinal,
+                                life: Life::Queued,
+                                last_seq: 0,
+                                buffer: VecDeque::new(),
+                                latest_progress: None,
+                                emitted: Vec::new(),
+                            });
+                        }
+                    }
+                    Op::Running(i) | Op::Progress(i, _) | Op::FinishOk(i) | Op::FinishErr(i) => {
+                        let Some(k) = pick(&i) else { continue };
+                        let h = &handles[k];
+                        let m = model.iter_mut().find(|j| j.id == h.id());
+                        match (op, m) {
+                            (Op::Running(_), m) => {
+                                h.running();
+                                if let Some(m) = m && m.life == Life::Queued {
+                                    m.life = Life::Running;
+                                    m.emit(false);
+                                }
+                            }
+                            (Op::Progress(_, coalesce), m) => {
+                                h.progress(progress(coalesce, n));
+                                if let Some(m) = m && !matches!(m.life, Life::Done { .. }) {
+                                    if coalesce && let Some(old) = m.latest_progress.take() {
+                                        m.buffer.retain(|&s| s != old);
+                                    }
+                                    let seq = m.emit(false);
+                                    if coalesce {
+                                        m.latest_progress = Some(seq);
+                                    }
+                                }
+                            }
+                            (Op::FinishOk(_), m) => {
+                                // Success is legal only from running.
+                                if m.as_ref().is_some_and(|m| m.life != Life::Running) {
+                                    continue;
+                                }
+                                h.finish(Ok(ok()));
+                                if let Some(m) = m {
+                                    m.life = Life::Done { at: t, bytes: ok_bytes };
+                                    m.emit(true);
+                                }
+                            }
+                            (_, m) => {
+                                h.finish(Err(failed()));
+                                if let Some(m) = m && !matches!(m.life, Life::Done { .. }) {
+                                    m.life = Life::Done { at: t, bytes: err_bytes };
+                                    m.emit(true);
+                                }
+                            }
+                        }
+                    }
+                    Op::Advance(mins) => *now.lock().unwrap() += TimeDelta::minutes(mins),
+                    Op::Drain => {
+                        store.begin_draining();
+                        draining = true;
+                    }
+                    Op::Subscribe(i, after) => {
+                        let Some(k) = pick(&i) else { continue };
+                        let id = handles[k].id();
+                        let got = store.subscribe(&id, after);
+                        let Some(m) = model.iter().find(|j| j.id == id) else {
+                            prop_assert!(got.is_none());
+                            continue;
+                        };
+                        let done = matches!(m.life, Life::Done { .. });
+                        match got.expect("a held job") {
+                            SubscribeOutcome::Finished => {
+                                prop_assert!(done && after == Some(m.last_seq));
+                            }
+                            SubscribeOutcome::Stream(sub) => {
+                                prop_assert!(!(done && after == Some(m.last_seq)));
+                                let from = after.filter(|&a| a <= m.last_seq).unwrap_or(0);
+                                prop_assert_eq!(sub.after, from);
+                                let mut want: Vec<u64> = m.buffer.iter().copied().filter(|&s| s > from).collect();
+                                if done {
+                                    want.push(m.last_seq);
+                                }
+                                prop_assert_eq!(sub.backlog.iter().map(|e| e.seq).collect::<Vec<_>>(), want);
+                                prop_assert_eq!(sub.backlog.last().is_some_and(JobEvent::is_terminal), done);
+                                prop_assert_eq!(sub.live.is_some(), !done);
+                                if let Some(rx) = sub.live {
+                                    watchers.push(Watcher { ordinal: m.ordinal, from: m.emitted.len(), received: Vec::new(), rx });
+                                }
+                            }
+                        }
+                    }
+                }
+                // Every live subscriber has received exactly what was emitted since.
+                for w in &mut watchers {
+                    loop {
+                        match w.rx.try_recv() {
+                            Ok(e) => w.received.push(e.seq),
+                            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                            Err(e) => prop_assert!(false, "{:?}", e),
+                        }
+                    }
+                    if let Some(m) = model.iter().find(|j| j.ordinal == w.ordinal) {
+                        prop_assert_eq!(&w.received, &m.emitted[w.from..].to_vec());
+                    }
+                }
+                for m in &model {
+                    prop_assert!(store.get(&m.id).is_some(), "job {} evicted early", m.ordinal);
+                }
+                for h in &handles {
+                    if !model.iter().any(|m| m.id == h.id()) {
+                        prop_assert!(store.get(&h.id()).is_none(), "job kept past eviction");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_buffer_drops_its_oldest_frames(extra in 1usize..=50) {
+            let store = JobStore::default();
+            let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
+            for n in 0..BUFFER_CAPACITY + extra {
+                h.progress(progress(false, n));
+            }
+            let total = (BUFFER_CAPACITY + extra) as u64;
+            let sub = store.subscribe(&h.id(), None).unwrap().into_stream().unwrap();
+            let seqs: Vec<u64> = sub.backlog.iter().map(|e| e.seq).collect();
+            let want: Vec<u64> = (total - BUFFER_CAPACITY as u64 + 1..=total).collect();
+            prop_assert_eq!(seqs, want);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(4))]
+
+        #[test]
+        fn finished_jobs_are_capped(extra in 1usize..=10) {
+            let store = JobStore::default();
+            let mut ids = Vec::new();
+            for _ in 0..MAX_FINISHED_JOBS + extra {
+                let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
+                h.finish(Err(failed()));
+                ids.push(h.id());
+            }
+            store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
+            let kept: Vec<bool> = ids.iter().map(|id| store.get(id).is_some()).collect();
+            prop_assert_eq!(kept.iter().filter(|&&k| k).count(), MAX_FINISHED_JOBS);
+            // The oldest go first: every evicted job precedes every kept one.
+            let first_kept = kept.iter().position(|&k| k).unwrap();
+            prop_assert!(kept[first_kept..].iter().all(|&k| k));
+        }
+    }
+}
