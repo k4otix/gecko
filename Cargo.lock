@@ -1958,6 +1958,7 @@ dependencies = [
  "chrono",
  "gecko-extension-api",
  "hnsw_rs",
+ "proptest",
  "safetensors",
  "serde",
  "serde_json",

@@ -1162,3 +1162,167 @@ mod tests {
         assert_eq!(NoopIndex.ids(), None);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use gecko_extension_api::{ActorId, BeliefState};
+    use proptest::prelude::*;
+
+    pub(super) const DIM: usize = 4;
+
+    /// A vector the index accepts: finite components (sometimes all zero).
+    pub(super) fn valid_vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![
+            8 => proptest::collection::vec(-4.0f32..4.0, DIM),
+            1 => Just(vec![0.0; DIM]),
+        ]
+    }
+
+    /// A vector the index refuses: the wrong length, a non-finite component, a
+    /// component whose square overflows `f32`, or a squared norm below the floor.
+    pub(super) fn invalid_vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![
+            Just(vec![1.0; DIM - 1]),
+            Just(vec![1.0; DIM + 1]),
+            Just(vec![f32::NAN, 0.0, 0.0, 0.0]),
+            Just(vec![0.0, f32::INFINITY, 0.0, 0.0]),
+            Just(vec![1e38, 0.0, 0.0, 0.0]),
+            Just(vec![1e-20; DIM]),
+        ]
+    }
+
+    fn vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![9 => valid_vector(), 1 => invalid_vector()]
+    }
+
+    pub(super) fn id() -> impl Strategy<Value = ConceptId> {
+        (0u8..8).prop_map(|i| ConceptId(format!("mem/bel/{i}")))
+    }
+
+    pub(super) fn meta() -> impl Strategy<Value = FilterMeta> {
+        (
+            0u8..2,
+            proptest::sample::select(Visibility::ALL.to_vec()),
+            proptest::sample::select(BeliefState::ALL.to_vec()),
+        )
+            .prop_map(|(owner, visibility, belief_state)| FilterMeta {
+                owner: ActorId::new(format!("actor-{owner}")),
+                visibility,
+                belief_state,
+                valid_from: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            })
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) enum Op {
+        Upsert(ConceptId, Vec<f32>, FilterMeta),
+        UpsertMany(Vec<(ConceptId, Vec<f32>, FilterMeta)>),
+        Remove(ConceptId),
+        RemoveMany(Vec<ConceptId>),
+        Query(Vec<f32>, usize, FilterMeta),
+        Reset,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            6 => (id(), vector(), meta()).prop_map(|(i, v, m)| Op::Upsert(i, v, m)),
+            3 => proptest::collection::vec((id(), vector(), meta()), 0..5).prop_map(Op::UpsertMany),
+            3 => id().prop_map(Op::Remove),
+            2 => proptest::collection::vec(id(), 0..4).prop_map(Op::RemoveMany),
+            4 => (valid_vector(), 0usize..6, meta()).prop_map(|(v, k, m)| Op::Query(v, k, m)),
+            1 => Just(Op::Reset),
+        ]
+    }
+
+    pub(super) type Model = HashMap<ConceptId, (Vec<f32>, FilterMeta)>;
+
+    fn valid(v: &[f32]) -> bool {
+        validate_vector(v, DIM).is_ok()
+    }
+
+    /// Applies `op` to both, asserting the index's answer against the model's.
+    pub(super) fn step(
+        index: &HnswIndex,
+        model: &mut Model,
+        op: Op,
+    ) -> std::result::Result<(), TestCaseError> {
+        match op {
+            Op::Upsert(id, v, m) => {
+                let got = index.upsert(id.clone(), &v, m.clone());
+                prop_assert_eq!(got.is_ok(), valid(&v), "upsert {:?}", v);
+                if valid(&v) {
+                    model.insert(id, (v, m));
+                }
+            }
+            Op::UpsertMany(items) => {
+                let all_valid = items.iter().all(|(_, v, _)| valid(v));
+                let got = index.upsert_many(items.clone());
+                prop_assert_eq!(got.is_ok(), all_valid);
+                if all_valid {
+                    for (id, v, m) in items {
+                        model.insert(id, (v, m));
+                    }
+                }
+            }
+            Op::Remove(id) => {
+                prop_assert!(index.remove(id.clone()).is_ok());
+                model.remove(&id);
+            }
+            Op::RemoveMany(ids) => {
+                prop_assert!(index.remove_many(ids.clone()).is_ok());
+                for id in ids {
+                    model.remove(&id);
+                }
+            }
+            Op::Query(v, k, pre) => {
+                let hits = index.query(&v, k, &pre).expect("a valid query vector");
+                prop_assert!(hits.len() <= k);
+                let mut seen = HashSet::new();
+                for (id, sim) in &hits {
+                    prop_assert!(seen.insert(id.clone()), "duplicate hit {:?}", id);
+                    let held = model.get(id);
+                    prop_assert!(held.is_some(), "hit {:?} is not live", id);
+                    let (_, m) = held.unwrap();
+                    prop_assert!(
+                        !(m.visibility == Visibility::Private && m.owner != pre.owner),
+                        "hit {:?} fails the prefilter",
+                        id
+                    );
+                    prop_assert!(sim.is_finite(), "similarity {} for {:?}", sim, id);
+                }
+            }
+            Op::Reset => {
+                index.reset();
+                model.clear();
+            }
+        }
+        prop_assert_eq!(index.len(), model.len());
+        prop_assert_eq!(
+            index.ids().unwrap(),
+            model.keys().cloned().collect::<HashSet<_>>()
+        );
+        prop_assert_eq!(
+            index.held().unwrap(),
+            model
+                .iter()
+                .map(|(id, (_, m))| (id.clone(), m.clone()))
+                .collect::<HashMap<_, _>>()
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(64))]
+
+        #[test]
+        fn index_matches_a_map_model(ops in proptest::collection::vec(op(), 0..=40)) {
+            let dir = tempfile::tempdir().unwrap();
+            let index = HnswIndex::open_detached(dir.path().join("i.hnsw"), "m", DIM).unwrap();
+            let mut model = Model::new();
+            for op in ops {
+                step(&index, &mut model, op)?;
+            }
+        }
+    }
+}
