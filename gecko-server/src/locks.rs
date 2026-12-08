@@ -387,3 +387,115 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A hold the model tracks, named independently of the table's own scope type.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Want {
+        Exclusive(&'static str),
+        Shared(&'static str),
+        Up,
+        Down,
+        Named(&'static str),
+    }
+
+    impl Want {
+        fn db(&self) -> Option<&'static str> {
+            match self {
+                Want::Exclusive(d) | Want::Shared(d) => Some(d),
+                _ => None,
+            }
+        }
+
+        fn lifecycle(&self) -> bool {
+            matches!(self, Want::Up | Want::Down)
+        }
+
+        /// Whether a new hold `self` conflicts with a held `other`: the stated,
+        /// asymmetric table (`Up` is granted beside database holds; a database hold
+        /// waits on any lifecycle hold; `Down` waits on every database hold).
+        fn conflicts_with(&self, other: &Want) -> bool {
+            match self {
+                Want::Exclusive(d) => other.db() == Some(d) || other.lifecycle(),
+                Want::Shared(d) => *other == Want::Exclusive(d) || other.lifecycle(),
+                Want::Up => other.lifecycle(),
+                Want::Down => other.lifecycle() || other.db().is_some(),
+                Want::Named(n) => *other == Want::Named(n),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Acquire(Want),
+        Drop(prop::sample::Index),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let db = proptest::sample::select(vec!["a", "b"]);
+        let name = proptest::sample::select(vec!["n1", "n2"]);
+        prop_oneof![
+            3 => db.clone().prop_map(|d| Op::Acquire(Want::Exclusive(d))),
+            4 => db.prop_map(|d| Op::Acquire(Want::Shared(d))),
+            1 => Just(Op::Acquire(Want::Up)),
+            1 => Just(Op::Acquire(Want::Down)),
+            2 => name.prop_map(|n| Op::Acquire(Want::Named(n))),
+            5 => any::<prop::sample::Index>().prop_map(Op::Drop),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(64))]
+
+        #[test]
+        fn locks_match_the_conflict_table(ops in proptest::collection::vec(op(), 0..=40)) {
+            let locks = DbLocks::default();
+            let mut live: Vec<(Want, Holder, HoldGuard)> = Vec::new();
+            for (n, op) in ops.into_iter().enumerate() {
+                match op {
+                    Op::Acquire(want) => {
+                        let holder = Holder::job(HoldKind::MemoryWrite, n.to_string());
+                        let got = match &want {
+                            Want::Exclusive(d) => locks.try_exclusive(d, holder.clone()),
+                            Want::Shared(d) => locks.try_shared(d, holder.clone()),
+                            Want::Up => locks.try_lifecycle(LifecycleScope::Up, holder.clone()),
+                            Want::Down => locks.try_lifecycle(LifecycleScope::Down, holder.clone()),
+                            Want::Named(name) => locks.try_named(name, holder.clone()),
+                        };
+                        let conflicting: Vec<Holder> = live
+                            .iter()
+                            .filter(|(w, _, _)| want.conflicts_with(w))
+                            .map(|(_, h, _)| h.clone())
+                            .collect();
+                        match got {
+                            Ok(guard) => {
+                                prop_assert!(conflicting.is_empty(), "{:?} granted over {:?}", want, conflicting);
+                                live.push((want, holder, guard));
+                            }
+                            Err(c) => prop_assert_eq!(c.holders, conflicting, "{:?}", want),
+                        }
+                    }
+                    Op::Drop(i) => {
+                        if !live.is_empty() {
+                            drop(live.remove(i.index(live.len())));
+                        }
+                    }
+                }
+                let all: Vec<Holder> = live.iter().map(|(_, h, _)| h.clone()).collect();
+                prop_assert_eq!(locks.holders(None), all);
+                for d in ["a", "b"] {
+                    let on: Vec<Holder> = live
+                        .iter()
+                        .filter(|(w, _, _)| w.db() == Some(d))
+                        .map(|(_, h, _)| h.clone())
+                        .collect();
+                    prop_assert_eq!(locks.holders(Some(d)), on);
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,8 @@ pub mod extract;
 pub mod jobs;
 pub mod locks;
 pub mod openapi;
+#[cfg(test)]
+pub(crate) mod prop;
 pub mod routes;
 pub mod security;
 pub mod state;
