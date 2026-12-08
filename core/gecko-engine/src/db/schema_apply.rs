@@ -215,9 +215,9 @@ enum Change {
 /// The schema-transaction queries that apply `schema` to a database storing the
 /// functions in `stored`: one `define` of the type statements, then each new
 /// function `define`d and each changed function `redefine`d, callee-first.
-/// Functions that call each other are written together; when one of them already
-/// exists with a different signature, the change cannot be expressed as a sequence
-/// of `redefine`s and the plan is refused. When none of the fragment's functions
+/// New or changed functions in this fragment that call each other are written
+/// together; when one of them already exists with a different signature, the change
+/// cannot be expressed as a sequence of `redefine`s and the plan is refused. When none of the fragment's functions
 /// exist yet, or the fragment is an explicit `redefine`/`undefine`, it is applied
 /// unchanged.
 pub fn plan_queries(
@@ -671,5 +671,203 @@ define
             plan_queries(r, &stored(&[ONE])).unwrap(),
             vec![r.to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+// The oracle walks an adjacency matrix by index.
+#[allow(clippy::needless_range_loop)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Status {
+        Unchanged,
+        ChangedSameSig,
+        ChangedDiffSig,
+        New,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Fun {
+        calls: Vec<usize>,
+        arity: usize,
+        status: Status,
+        decoy: usize,
+    }
+
+    /// The text of `f{i}` with `arity` parameters and `variant` in its body, calling
+    /// each of `calls`; `f{decoy}(` also appears, in a comment and in a string only.
+    fn text(i: usize, f: &Fun, arity: usize, variant: &str, indent: &str) -> String {
+        let params: Vec<String> = (0..arity).map(|p| format!("$p{p}: thing")).collect();
+        let mut t = format!("{indent}fun f{i}({}) -> boolean:\n", params.join(", "));
+        t.push_str(&format!(
+            "{indent}  match $x isa thing; # f{}($x)\n",
+            f.decoy
+        ));
+        t.push_str(&format!(
+            "{indent}  $x has name \"f{}($x) {variant}\";\n",
+            f.decoy
+        ));
+        for c in &f.calls {
+            t.push_str(&format!("{indent}  let $r{c} = f{c}($x);\n"));
+        }
+        t.push_str(&format!("{indent}  return check;\n"));
+        t
+    }
+
+    fn funs() -> impl Strategy<Value = Vec<Fun>> {
+        (1usize..=6).prop_flat_map(|n| {
+            proptest::collection::vec(
+                (
+                    proptest::sample::subsequence((0..n).collect::<Vec<_>>(), 0..=n.min(3)),
+                    1usize..=3,
+                    prop_oneof![
+                        Just(Status::Unchanged),
+                        Just(Status::ChangedSameSig),
+                        Just(Status::ChangedDiffSig),
+                        Just(Status::New),
+                    ],
+                    0..n,
+                )
+                    .prop_map(|(calls, arity, status, decoy)| Fun {
+                        calls,
+                        arity,
+                        status,
+                        decoy,
+                    }),
+                n,
+            )
+        })
+    }
+
+    /// The fragment to apply and the stored functions it is planned against.
+    fn fragment(funs: &[Fun]) -> (String, HashMap<String, FunctionDef>) {
+        let mut schema = String::from("define\n  entity thing;\n");
+        let mut stored = String::from("define\nentity thing;\n");
+        for (i, f) in funs.iter().enumerate() {
+            schema.push_str(&text(i, f, f.arity, "v1", "  "));
+            match f.status {
+                Status::Unchanged => stored.push_str(&text(i, f, f.arity, "v1", "")),
+                Status::ChangedSameSig => stored.push_str(&text(i, f, f.arity, "v0", "")),
+                Status::ChangedDiffSig => stored.push_str(&text(i, f, f.arity + 1, "v1", "")),
+                Status::New => {}
+            }
+        }
+        (schema, stored_functions(&stored).unwrap())
+    }
+
+    /// The pending functions (new or changed) and, for each, the pending functions
+    /// it calls, self-calls aside.
+    fn pending_graph(funs: &[Fun]) -> Vec<Vec<bool>> {
+        let pending = |i: usize| funs[i].status != Status::Unchanged;
+        let n = funs.len();
+        let mut reach = vec![vec![false; n]; n];
+        for (i, f) in funs.iter().enumerate() {
+            for &c in &f.calls {
+                if c != i && pending(i) && pending(c) {
+                    reach[i][c] = true;
+                }
+            }
+        }
+        // Transitive closure (Floyd–Warshall on booleans).
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    reach[i][j] |= reach[i][k] && reach[k][j];
+                }
+            }
+        }
+        reach
+    }
+
+    /// The names each query of a plan writes, and whether it is a `redefine`.
+    fn plan_names(queries: &[String]) -> Vec<(bool, Vec<String>)> {
+        queries
+            .iter()
+            .map(|q| {
+                let names = q
+                    .lines()
+                    .filter_map(|l| FUN_START.captures(l).map(|c| c[1].to_string()))
+                    .collect();
+                (q.starts_with("redefine"), names)
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn plan_is_refused_iff_a_pending_cycle_changes_signature(funs in funs()) {
+            let (schema, stored) = fragment(&funs);
+            let any_stored = funs.iter().any(|f| f.status != Status::New);
+            let reach = pending_graph(&funs);
+            let refused = any_stored
+                && (0..funs.len()).any(|i| {
+                    funs[i].status == Status::ChangedDiffSig
+                        && (0..funs.len()).any(|j| j != i && reach[i][j] && reach[j][i])
+                });
+            let got = plan_queries(&schema, &stored);
+            prop_assert_eq!(got.is_err(), refused, "{:?}: {:?}", funs, got);
+        }
+
+        #[test]
+        fn plan_writes_callees_first(funs in funs()) {
+            let (schema, stored) = fragment(&funs);
+            prop_assume!(funs.iter().any(|f| f.status != Status::New));
+            let Ok(queries) = plan_queries(&schema, &stored) else {
+                return Ok(());
+            };
+            prop_assert!(queries[0].starts_with("define\n") && queries[0].contains("entity thing;"));
+            let plan = plan_names(&queries[1..]);
+            let mut pos: HashMap<String, (usize, bool)> = HashMap::new();
+            for (q, (redefine, names)) in plan.iter().enumerate() {
+                for n in names {
+                    prop_assert!(pos.insert(n.clone(), (q, *redefine)).is_none(), "{} written twice", n);
+                }
+            }
+            let reach = pending_graph(&funs);
+            let same_group = |i: usize, j: usize| i == j || (reach[i][j] && reach[j][i]);
+            for (i, f) in funs.iter().enumerate() {
+                let name = format!("f{i}");
+                match f.status {
+                    Status::Unchanged => prop_assert!(!pos.contains_key(&name), "{} is unchanged", name),
+                    Status::New => prop_assert_eq!(pos.get(&name).map(|p| p.1), Some(false), "{} is defined", &name),
+                    _ => prop_assert_eq!(pos.get(&name).map(|p| p.1), Some(true), "{} is redefined", &name),
+                }
+            }
+            for i in 0..funs.len() {
+                for j in 0..funs.len() {
+                    let (Some(pi), Some(pj)) = (pos.get(&format!("f{i}")), pos.get(&format!("f{j}"))) else {
+                        continue;
+                    };
+                    if same_group(i, j) {
+                        // A group's new members share one `define`, written before
+                        // its changed members' `redefine`s.
+                        if !pi.1 && !pj.1 {
+                            prop_assert_eq!(pi.0, pj.0, "f{} and f{} share a define", i, j);
+                        }
+                        if !pi.1 && pj.1 {
+                            prop_assert!(pi.0 < pj.0, "f{} is defined before f{}", i, j);
+                        }
+                    } else if reach[i][j] {
+                        prop_assert!(pj.0 < pi.0, "callee f{} before caller f{}", j, i);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn fast_paths_return_the_fragment(funs in funs(), explicit in any::<bool>()) {
+            let (mut schema, stored) = fragment(&funs);
+            if explicit {
+                schema = format!("redefine\n{}", &schema["define\n".len()..]);
+            } else {
+                prop_assume!(funs.iter().all(|f| f.status == Status::New));
+            }
+            prop_assert_eq!(plan_queries(&schema, &stored), Ok(vec![schema.clone()]));
+        }
     }
 }
