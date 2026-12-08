@@ -141,15 +141,6 @@ const MAX_OUTPUT_LEN: usize = 10 * 1024 * 1024;
 /// The longest piece of non-JSON guest output an error quotes.
 const MAX_QUOTED_OUTPUT_LEN: usize = 1024;
 
-/// The one line the guest writes to stdout: the program's result, or the message of
-/// the error that ended it.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum GuestEnvelope {
-    Ok(serde_json::Value),
-    Err(String),
-}
-
 /// At most [`MAX_QUOTED_OUTPUT_LEN`] bytes of `text`, cut on a char boundary and
 /// marked `…` when cut.
 fn quote(text: &str) -> String {
@@ -180,16 +171,24 @@ fn read_guest_output(stdout: &str) -> Result<serde_json::Value, (FailureKind, St
             format!("guest output is not JSON: {}", quote(text)),
         ));
     };
-    match serde_json::from_value::<GuestEnvelope>(value) {
-        Ok(GuestEnvelope::Ok(output)) => Ok(output),
-        Ok(GuestEnvelope::Err(message)) if !message.trim().is_empty() => {
-            Err((FailureKind::Script, message))
+    // The parsed tree is taken apart in place, never rebuilt, so a large result
+    // costs one parse.
+    if let serde_json::Value::Object(mut map) = value
+        && map.len() == 1
+    {
+        if let Some(output) = map.remove("ok") {
+            return Ok(output);
         }
-        _ => Err((
-            FailureKind::InvalidOutput,
-            format!("guest output is not a result envelope: {}", quote(text)),
-        )),
+        if let Some(serde_json::Value::String(message)) = map.remove("err")
+            && !message.trim().is_empty()
+        {
+            return Err((FailureKind::Script, message));
+        }
     }
+    Err((
+        FailureKind::InvalidOutput,
+        format!("guest output is not a result envelope: {}", quote(text)),
+    ))
 }
 
 /// Turns a host-call outcome into the bytes the guest will read and the length it
