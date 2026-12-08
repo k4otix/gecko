@@ -571,21 +571,59 @@ mod host {
             if self.child.is_none() {
                 return;
             }
-            let (mut child, pidfile, lock) = self.take();
-            let pid = child.id();
-            let cleanup = std::thread::Builder::new()
-                .name(format!("typedb-cleanup-{pid}"))
-                .spawn(move || {
-                    if stop_child(&mut child, GRACEFUL_STOP_TIMEOUT).is_ok() {
-                        remove_pidfile_if(&pidfile, pid);
-                        drop(lock);
-                    } else {
-                        drop(lock);
-                        let _ = child.wait();
-                    }
-                });
-            if let Err(e) = cleanup {
-                tracing::warn!(pid, error = %e, "cannot start the TypeDB cleanup thread");
+            let (child, pidfile, lock) = self.take();
+            clean_up_abandoned(child, pidfile, lock, spawn_named);
+        }
+    }
+
+    /// Starts `work` on a new thread named `name`.
+    type Spawner = fn(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+    /// A [`Spawner`] onto a detached OS thread.
+    fn spawn_named(name: String, work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(work)
+            .map(|_| ())
+    }
+
+    /// Stops `child`, a start that never became ready, on a thread from `spawn`:
+    /// SIGTERM, then SIGKILL, removing `pidfile` once it is gone and only then
+    /// releasing `lock`. When no thread can be started it is sent SIGKILL at once,
+    /// and its pidfile is removed only if it has already exited. Never blocks the
+    /// caller.
+    fn clean_up_abandoned(child: Child, pidfile: PathBuf, lock: Option<UpLock>, spawn: Spawner) {
+        let pid = child.id();
+        // The parts reach the thread only once it exists, so they are still here
+        // to kill when it cannot be started.
+        let (tx, rx) = std::sync::mpsc::channel::<(Child, PathBuf, Option<UpLock>)>();
+        let started = spawn(
+            format!("typedb-cleanup-{pid}"),
+            Box::new(move || {
+                let Ok((mut child, pidfile, lock)) = rx.recv() else {
+                    return;
+                };
+                if stop_child(&mut child, GRACEFUL_STOP_TIMEOUT).is_ok() {
+                    remove_pidfile_if(&pidfile, pid);
+                    drop(lock);
+                } else {
+                    drop(lock);
+                    let _ = child.wait();
+                }
+            }),
+        );
+        match started {
+            Ok(()) => {
+                let _ = tx.send((child, pidfile, lock));
+            }
+            Err(e) => {
+                tracing::warn!(pid, error = %e, "cannot start the TypeDB cleanup thread; killing it");
+                let mut child = child;
+                let _ = child.kill();
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    remove_pidfile_if(&pidfile, pid);
+                }
+                drop(lock);
             }
         }
     }
@@ -1572,6 +1610,44 @@ mod host {
             }
             assert!(!pidfile.exists(), "its pidfile is removed");
             lock_blocking(&lockfile, Duration::from_secs(5)).expect("the lock is released");
+        }
+
+        /// Whether `pid` is a running process: neither gone nor a zombie.
+        #[cfg(unix)]
+        fn running(pid: u32) -> bool {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn without_a_cleanup_thread_an_abandoned_child_is_killed_at_once() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pidfile = pidfile_path(tmp.path(), PINNED_TYPEDB);
+            let lockfile = lockfile_path(tmp.path(), PINNED_TYPEDB);
+            let lock = lock_blocking(&lockfile, Duration::from_secs(1)).unwrap();
+            let child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            write_pidfile(&pidfile, pid).unwrap();
+            let no_threads: Spawner = |_, _| Err(std::io::ErrorKind::OutOfMemory.into());
+
+            let start = Instant::now();
+            clean_up_abandoned(child, pidfile.clone(), Some(lock), no_threads);
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "it never blocks"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while running(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!running(pid), "the child was killed");
+            lock_blocking(&lockfile, Duration::from_millis(200)).expect("the lock is released");
         }
 
         #[test]
