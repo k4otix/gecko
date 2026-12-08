@@ -42,7 +42,7 @@ async fn sync_sensors(test_db: &TestDb, file: &SensorFile) -> SyncResult {
         &mut db,
         &to_okf(file, cyber_gecko::sensors::DEFAULT_BUNDLE_NAME),
         &[],
-        mem_gecko::BELIEF_TIER_ROOT,
+        mem_gecko::BELIEF_TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file")
@@ -386,7 +386,7 @@ async fn resync_deprecated(test_db: &TestDb, deprecate: &[&str]) {
         &mut db,
         &manifest,
         &cyber_gecko::stix::cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOT,
+        mem_gecko::BELIEF_TIER_ROOTS,
     )
     .await
     .expect("re-sync the ATT&CK fixture");

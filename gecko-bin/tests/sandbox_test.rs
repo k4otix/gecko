@@ -82,7 +82,7 @@ const y = 2;
         .expect("Failed to apply mem schema");
 
     // 4. Sync the bundle
-    let _sync_result = sync_bundle(&mut db, &manifest, &[], mem_gecko::BELIEF_TIER_ROOT)
+    let _sync_result = sync_bundle(&mut db, &manifest, &[], mem_gecko::BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync bundle");
 

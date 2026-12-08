@@ -70,7 +70,7 @@ async fn apply_schemas(db: &TestDb) {
 
 async fn sync_dir(db: &TestDb, dir: &Path) -> Result<SyncResult, DbError> {
     let bundle = parse_bundle(dir).expect("parse bundle");
-    sync_bundle(&mut db.router(), &bundle, &[], mem_gecko::BELIEF_TIER_ROOT).await
+    sync_bundle(&mut db.router(), &bundle, &[], mem_gecko::BELIEF_TIER_ROOTS).await
 }
 
 /// Runs a raw write query and commits it.
@@ -801,7 +801,13 @@ async fn a_changed_type_hint_on_a_shared_concept_is_refused() {
 
     let mut retyped = parse_bundle(alpha.path()).expect("parse alpha");
     retyped.concepts[0].type_hint = Some("retype-probe".into());
-    let result = sync_bundle(&mut db.router(), &retyped, &[], mem_gecko::BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(
+        &mut db.router(),
+        &retyped,
+        &[],
+        mem_gecko::BELIEF_TIER_ROOTS,
+    )
+    .await;
     let Err(e @ DbError::TypeChangeShared { .. }) = result else {
         panic!("expected TypeChangeShared, got {result:?}");
     };

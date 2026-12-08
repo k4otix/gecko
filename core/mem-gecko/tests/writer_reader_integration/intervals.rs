@@ -220,7 +220,7 @@ async fn a_world_change_never_rewrites_a_committed_valid_to() {
 async fn fingerprint(fx: &Fixture) -> BeliefTierFingerprint {
     let mut router = fx.shared.lock().await;
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOT)
+    let surface = belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOTS)
         .await
         .expect("belief-tier surface");
     belief_tier_fingerprint(&tx, &surface)

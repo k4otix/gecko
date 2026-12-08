@@ -210,7 +210,7 @@ pub fn plan_sync(concepts: &[OkfConcept], existing: &HashMap<String, Option<Stri
 /// concept ([`DbError::TypeChangeShared`]) or a belief edge references it
 /// ([`DbError::TypeChangeReferenced`]).
 ///
-/// `belief_tier_root` names the root type of the belief tier, which the schema
+/// `belief_tier_roots` name the root types of the belief tier, which the schema
 /// must contain (otherwise [`DbError::Schema`]). A concept the sync would
 /// garbage-collect that plays a role in a belief-tier relation is retired instead
 /// ([`retire_concepts`]): it keeps its ID, the attributes its type requires, its
@@ -225,9 +225,9 @@ pub async fn sync_bundle(
     db: &mut TypeDbRouter,
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
-    sync_bundle_with(db, manifest, extension_writes, None, belief_tier_root).await
+    sync_bundle_with(db, manifest, extension_writes, None, belief_tier_roots).await
 }
 
 /// [`sync_bundle`], running `hook` after the extension writes, in the same
@@ -238,10 +238,10 @@ pub async fn sync_bundle_with(
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
     hook: Option<&dyn SyncHook>,
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
     let synced =
-        sync_in_one_transaction(db, manifest, extension_writes, hook, belief_tier_root).await;
+        sync_in_one_transaction(db, manifest, extension_writes, hook, belief_tier_roots).await;
     // A server lost inside the transaction is reported by a query, not the router.
     synced.map_err(|e| db.observe(e))
 }
@@ -261,7 +261,7 @@ async fn sync_in_one_transaction(
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
     hook: Option<&dyn SyncHook>,
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
     // One instant stamps the bundle's `synced-at` and any retirement in this sync.
     let now = Utc::now();
@@ -283,7 +283,7 @@ async fn sync_in_one_transaction(
     let name = manifest.bundle_name.as_str();
 
     // 0. Fingerprint the belief tier before anything is read or written.
-    let surface = belief_tier_surface(&tx, belief_tier_root).await?;
+    let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
     let before = belief_tier_fingerprint(&tx, &surface).await?;
 
     // 1. Read every stored concept with its hash and containing bundles.
@@ -459,9 +459,7 @@ async fn sync_in_one_transaction(
         return Err(DbError::BeliefTierWrite { changes });
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| classify(e, DbError::Transaction))?;
+    tx.commit().await?;
 
     let result = SyncResult {
         concepts_inserted: plan.to_insert.len(),
@@ -1726,7 +1724,7 @@ mod tests {
             concepts: vec![concept("x", "1"), concept("y", "2"), concept("x", "3")],
             ..Default::default()
         };
-        let err = sync_bundle(&mut db, &manifest, &[], "memory-item")
+        let err = sync_bundle(&mut db, &manifest, &[], &["memory-item"])
             .await
             .unwrap_err();
         assert!(

@@ -908,15 +908,11 @@ impl TypeDbRouter {
         Ok(())
     }
 
-    /// Begins a write transaction. Caller must commit it.
-    pub async fn begin_write(&mut self) -> Result<Transaction, DbError> {
-        let db_name = self.config.database.clone();
-        let driver = self.driver().await?;
-
-        driver
-            .transaction(&db_name, TransactionType::Write)
-            .await
-            .map_err(driver.failed(DbError::Transaction))
+    /// Begins a write transaction through this database's single-writer gate (see
+    /// [`GraphHandle::begin_write`]), so it never overlaps a belief write. Caller must
+    /// commit it.
+    pub async fn begin_write(&mut self) -> Result<WriteTransaction, DbError> {
+        self.graph_handle().await?.begin_write().await
     }
 
     /// Begins a schema transaction, bypassing [`apply_schema`](Self::apply_schema)'s
@@ -1041,13 +1037,21 @@ impl GraphHandle {
 
 /// A write transaction bound to the single-writer gate.
 ///
-/// Run statements against [`transaction`](Self::transaction), then
-/// [`commit`](Self::commit). The gate permit is released only when this value is
+/// Run statements against [`transaction`](Self::transaction) (or through `Deref`, as
+/// on a [`Transaction`]), then [`commit`](Self::commit). The gate permit is released only when this value is
 /// dropped — after the commit completes — so no other writer can start mid-batch.
 pub struct WriteTransaction {
     tx: Transaction,
     lease: Lease,
     _permit: OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for WriteTransaction {
+    type Target = Transaction;
+
+    fn deref(&self) -> &Transaction {
+        &self.tx
+    }
 }
 
 impl WriteTransaction {

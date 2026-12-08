@@ -12,7 +12,7 @@ use gecko_engine::db::surface::{
 };
 use gecko_engine::db::{CORE_SCHEMA, run_graph_writes};
 use gecko_extension_api::GeckoExtension;
-use mem_gecko::{BELIEF_TIER_ROOT, MemGecko};
+use mem_gecko::{BELIEF_TIER_ROOTS, MemGecko};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
@@ -47,7 +47,7 @@ async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
     let db = schema_db("gecko_test_surface", true).await;
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
         .await
         .expect("surface of the mem schema");
 
@@ -58,6 +58,8 @@ async fn surface_of_the_mem_schema_has_the_root_closure_and_its_belief_edges() {
         "anomaly",
         "resolution",
         "retrieval-event",
+        "agent",
+        "doc-run",
     ]);
     assert!(
         surface.entities.is_superset(&entities),
@@ -110,7 +112,7 @@ async fn surface_keeps_a_belief_edge_and_its_subtype() {
         .await
         .expect("test subtype of rests-on applies");
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
         .await
         .expect("surface of the mem schema with a rests-on subtype");
     for label in ["rests-on", "test-rests-on"] {
@@ -127,7 +129,7 @@ async fn surface_without_the_root_is_an_error() {
     let db = schema_db("gecko_test_surface", false).await;
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    match belief_tier_surface(&tx, "memory-item").await {
+    match belief_tier_surface(&tx, &["memory-item"]).await {
         Err(DbError::Schema(m)) => assert!(
             m.contains("memory-item"),
             "the schema error must name the root; got {m:?}"
@@ -157,7 +159,7 @@ async fn fingerprint_of_an_empty_belief_tier_is_all_zero() {
     let db = schema_db("gecko_test_surface", true).await;
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
         .await
         .expect("surface");
     let fp = belief_tier_fingerprint(&tx, &surface)
@@ -193,7 +195,7 @@ async fn fingerprint_counts_instances_attributes_and_links() {
 
     let surface = {
         let tx = router.begin_read().await.expect("read tx");
-        belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+        belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
             .await
             .expect("surface")
     };
@@ -247,12 +249,17 @@ async fn fingerprint_counts_instances_attributes_and_links() {
         after,
     };
     let got: BTreeSet<String> = f0.changes_to(&f1).iter().map(|c| c.to_string()).collect();
+    // Two agents and two runs: the rests-on's own and the seeded owner and source.
     let want: BTreeSet<String> = [
+        change("agent", BeliefTierMeasure::Instances, 0, 2),
+        change("agent", BeliefTierMeasure::Attributes, 0, 2),
         change("belief", BeliefTierMeasure::Instances, 0, 2),
         change("belief", BeliefTierMeasure::Attributes, 0, 10),
         change("belief-validity", BeliefTierMeasure::Instances, 0, 2),
         change("belief-validity", BeliefTierMeasure::Attributes, 0, 4),
         change("belief-validity", BeliefTierMeasure::Links, 0, 2),
+        change("doc-run", BeliefTierMeasure::Instances, 0, 2),
+        change("doc-run", BeliefTierMeasure::Attributes, 0, 2),
         change("memory-item", BeliefTierMeasure::Instances, 0, 2),
         change("memory-item", BeliefTierMeasure::Attributes, 0, 10),
         change("ownership", BeliefTierMeasure::Instances, 0, 2),
