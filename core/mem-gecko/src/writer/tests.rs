@@ -3908,8 +3908,8 @@ fn expected_assert(
     Ok(tier)
 }
 
-/// Regression test: every policy × requested tier (or none) × method × confidence
-/// meets the stated assert rules, refused for the first rule it breaks in the code's
+/// Every policy × requested tier (or none) × method × confidence meets the stated
+/// assert rules, refused for the first rule it breaks in the code's
 /// order (method, ceiling, cap, confidence).
 #[test]
 fn precheck_assert_matrix_matches_the_stated_rules() {
@@ -3988,13 +3988,26 @@ fn precheck_assert_reports_the_ceiling_before_the_agent_cap() {
 /// the agent's tier cap, so the ceiling refuses first.
 #[test]
 fn the_agent_cap_is_never_the_first_assert_refusal() {
+    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+        .with_write_policy(WritePolicy::Agent);
     for explicit in Entrenchment::ALL.into_iter().map(Some).chain([None]) {
         for method in DerivationMethod::ALL {
-            assert_ne!(
-                expected_assert(WritePolicy::Agent, explicit, method, 0.5),
-                Err(AssertRefusal::Cap),
-                "{explicit:?} {method:?}"
-            );
+            for confidence in [1.0, 0.5] {
+                let draft = BeliefDraft {
+                    entrenchment: explicit,
+                    confidence: Some(confidence),
+                    ..belief()
+                };
+                if let Err(EpistemicError::EntrenchmentViolation(msg)) = w
+                    .precheck_assert(&ctx(), &draft, &[], method)
+                    .map(|c| c.entrenchment)
+                {
+                    assert!(
+                        !msg.contains("an agent cannot write"),
+                        "{explicit:?} {method:?} {confidence}: {msg}"
+                    );
+                }
+            }
         }
     }
 }
@@ -4072,9 +4085,10 @@ fn expected_supersede(
     Ok(resolved)
 }
 
-/// Regression test: every policy × method (or none) × requested tier (or none) ×
-/// stored tier (or unreadable) × confidence meets the stated supersede rules, and a
-/// refused supersede writes nothing (and reads nothing when refused before the read).
+/// Every policy × method (or none) × requested tier (or none) × stored tier (or
+/// unreadable) × confidence meets the stated supersede rules: an allowed supersede
+/// writes the new belief at the resolved tier, and a refused one writes nothing (and
+/// reads nothing when refused before the read).
 #[tokio::test]
 async fn supersede_prechecks_match_the_stated_rules() {
     let methods: Vec<Option<DerivationMethod>> = std::iter::once(None)
@@ -4115,9 +4129,29 @@ async fn supersede_prechecks_match_the_stated_rules() {
                         let writes = store.writes.lock().unwrap().len();
                         let reads = *store.reads.lock().unwrap();
                         match expected_supersede(policy, method, explicit, old, confidence) {
-                            Ok(_) => {
+                            Ok(want) => {
                                 assert!(got.is_ok(), "{case}: {:?}", got.err());
                                 assert!(writes > 0, "{case}: an allowed supersede writes");
+                                let tiers: Vec<String> = store
+                                    .writes
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .flat_map(|op| {
+                                        op.vars
+                                            .iter()
+                                            .zip(op.rows.iter().flatten())
+                                            .filter(|(v, _)| v.as_str() == "ent")
+                                            .filter_map(|(_, value)| match value {
+                                                gecko_extension_api::GraphValue::String(t) => {
+                                                    Some(t.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .collect();
+                                assert_eq!(tiers, [want.as_str()], "{case}: the new belief's tier");
                             }
                             Err((why, before_read)) => {
                                 let words = match why {
@@ -4155,7 +4189,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
     }
 }
 
-/// Regression test: the retract cap over every stored tier (or unreadable, or a
+/// The retract cap over every stored tier (or unreadable, or a
 /// failed read) × caller cap (or none) × policy. With no cap from either side the
 /// writer runs no check.
 #[test]

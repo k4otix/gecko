@@ -428,7 +428,13 @@ mod tests {
                 R::WorldChange { eff } => SupersedeEffect::WorldChange { effective_at: eff },
                 _ => SupersedeEffect::Correction,
             };
-            proptest::prop_assert_eq!(stored_effect(&stored_row(res)).unwrap(), want);
+            let row = stored_row(res);
+            proptest::prop_assert_eq!(stored_effect(&row).unwrap(), want.clone());
+            // A correction's absent `eff` reads as its null one.
+            if row["eff"].is_null() {
+                let bare = json!({ "mode": row["mode"] });
+                proptest::prop_assert_eq!(stored_effect(&bare).unwrap(), want);
+            }
         }
     }
 
