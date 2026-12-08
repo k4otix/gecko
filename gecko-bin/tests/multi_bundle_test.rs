@@ -539,6 +539,7 @@ mod cli {
 
     fn gecko(config: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gecko"));
+        cmd.env_remove("GECKO_TYPEDB_PASSWORD");
         cmd.arg("--config").arg(config);
         cmd
     }

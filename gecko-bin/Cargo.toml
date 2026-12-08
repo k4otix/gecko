@@ -33,7 +33,7 @@ gecko-runtime = { path = "../gecko-runtime", default-features = false, features 
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
 tokio = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 tracing = { workspace = true }
 indicatif = "0.18"
 tracing-subscriber = { workspace = true }

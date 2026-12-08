@@ -105,6 +105,7 @@ impl Rig {
 /// `--json` first when `json`, returning its status, stdout and stderr apart.
 async fn gecko(rig: &Rig, db: &str, json: bool, args: &[&str]) -> (bool, String, String) {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"));
+    cmd.env_remove("GECKO_TYPEDB_PASSWORD");
     if json {
         cmd.arg("--json");
     }

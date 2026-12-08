@@ -40,9 +40,14 @@ proven through the real sandbox against live TypeDB.
   exceeded 16 MiB" after the callback has run, so an effectful call (a write, or a
   `mem.recall` that mints a `retrieval-event`) has taken effect even though the guest sees
   an error.
-- The guest is a prebuilt binary kept out of CI; after editing
-  `core/js-sandbox/src/main.rs` you must `just build-guest` and re-commit the wasm
-  (see `docs/refactor/guest-wasm.md`).
+- The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
+  `wasm32-wasip1`); after editing `core/js-sandbox/src/main.rs` you must
+  `just build-guest` and re-commit the wasm (see `docs/refactor/guest-wasm.md`). A binary
+  built before the result envelope fails almost every run with `guest output is not a result
+  envelope`; a stale binary built after it speaks the envelope, so the run silently uses the
+  old guest.
+- A playbook fails only by throwing. Whatever it returns, `{"success": false}` included, is
+  its output: the guest wraps it as `{"ok": …}`.
 
 ## Sync guard
 
@@ -175,10 +180,13 @@ whatever `okf_version` a bundle declares. Designs:
   `metadata-json` as written, and `gecko sync` prints a `warning:` line naming the file, key
   and value. `engine`, `timeout-ms` and `scopes` still fail the sync.
 - **`scopes` is strict.** It grants S3 capabilities, so it is absent, `[]`, or a YAML list of
-  non-blank strings without leading or trailing whitespace. Anything else fails the parse with
-  `InvalidScopes`, naming the file and the value as written: a scalar
-  (`scopes: mem:recall, mem:derive`), a mapping, a bare `scopes:` (null), or a list holding a
-  non-string, a blank or a padded item.
+  `ext:func` strings: exactly one `:`, each half non-empty with no `:` or whitespace.
+  Anything else fails the parse with `InvalidScopes`, naming the file and the value as
+  written: a scalar (`scopes: mem:recall, mem:derive`), a mapping, a bare `scopes:` (null), or
+  a list holding a non-string, a blank, a padded item, or a malformed scope (`mem`,
+  `a:b:c`, `mem: recall`). A run given a malformed scope by any other path is refused as a
+  `setup` failure before the guest starts, and an extension or host import whose name
+  could not be a scope half is refused at assembly.
 - **An unreadable `stale_after` is stored as stale.** Its `stale-after` is the sentinel
   `1970-01-01T00:00:00Z`, so a `stale-after <= now` reader never takes it as fresh (§5.5); the
   raw value stays in `metadata-json`. A bundle that writes that very instant reads the same.

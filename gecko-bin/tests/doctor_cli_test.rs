@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 
 fn doctor(config: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .arg("--config")
         .arg(config)
         .args(["doctor", "--check", "config"])
@@ -56,6 +57,7 @@ fn rejected_credentials_fail_the_typedb_check_even_in_external_mode() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .arg("--config")
         .arg(&config)
         .args(["--password", &throwaway_secret()])

@@ -16,6 +16,7 @@ async fn gecko_run(db: &TestDb, concept_id: &str) -> (bool, String) {
     )
     .expect("write gecko.toml");
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .arg("--config")
         .arg(&config)
         .arg("--database")

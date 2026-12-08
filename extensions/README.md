@@ -160,9 +160,13 @@ is written, so a layer reports it to the playbook as the call's error.
 
 A sandboxed playbook calls `gecko.callExtension(ext, func, args)`. Every such call
 is **S3 default-deny gated** in `wasm_executor.rs`: it runs only if the concept
-granted the `"{ext}:{func}"` scope in its frontmatter (e.g.
-`scopes: [cyber-gecko:claim]`). The gate is checked **before** the args are read or
-any dispatch runs, so a host function never has to re-check scopes.
+granted the `ext:func` scope in its frontmatter (e.g.
+`scopes: [cyber-gecko:claim]`). A scope has exactly one `:`, and each half is non-empty
+with no `:` or whitespace; the gate matches the `(ext, func)` pair, so a call whose
+names break that rule is refused before any scope lookup. The gate is checked
+**before** the args are read or any dispatch runs, so a host function never has to
+re-check scopes. Assembly refuses an extension whose `name()` or host-import name could
+not be a scope half.
 
 `ext` and `func` must be strings, or the guest throws a `TypeError`. An absent,
 `undefined` or `null` `args` is sent as `{}`. Any other `args` must convert to JSON:
@@ -296,5 +300,6 @@ mem's and cyber's.
    `BeliefEdgeWriter`.
 5. Persist queryable record fields as `typed_attributes`, not `metadata-json`.
 6. Register in `build_extensions`, activate via `gecko.toml`, grant scopes in
-   playbook frontmatter (`scopes: [<name>:<func>]`).
+   playbook frontmatter (`scopes: [<name>:<func>]`; neither half may hold `:` or
+   whitespace).
 7. Tests: schema applies, imports validate bad input, and an end-to-end sync/run.

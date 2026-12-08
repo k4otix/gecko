@@ -1,4 +1,4 @@
-use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, HostImports};
+use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{
     MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, SandboxRun, WasmExecutor,
 };
@@ -332,7 +332,7 @@ async fn call_extension_requires_string_names() {
         r#"gecko.callExtension("e", 5, {})"#,
     ] {
         let (cb, count) = counting(Ok(json!({})));
-        let (ok, _, err) = run(code, &["e:f", ":f", "e:"], cb).await;
+        let (ok, _, err) = run(code, &["e:f"], cb).await;
         assert!(!ok, "{code}");
         assert!(err.contains("TypeError"), "{code}: {err}");
         assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
@@ -839,27 +839,71 @@ async fn run_args_just_under_the_cap_reach_the_guest() {
 }
 
 #[tokio::test]
-async fn a_guest_failure_without_a_message_is_reported() {
-    let executor = WasmExecutor::new().unwrap();
-    let result = executor
-        .evaluate(
-            SandboxRun {
-                code: "({ success: false })",
-                scopes: &[],
-                timeout_ms: None,
-                args: None,
-                stop: None,
-            },
-            Uuid::new_v4(),
-            &HostImports::default(),
-            None,
-        )
-        .await;
+async fn a_returned_success_false_is_output() {
+    let result = eval_with_args("({ success: false })", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!({ "success": false }));
+}
 
-    assert!(!result.success());
-    assert_eq!(
-        result.error(),
-        Some("guest reported failure without an error message")
+#[tokio::test]
+async fn a_returned_err_key_is_output() {
+    let result = eval_with_args("({ err: 'x' })", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!({ "err": "x" }));
+}
+
+#[tokio::test]
+async fn undefined_is_null_output() {
+    let result = eval_with_args("undefined", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn a_throw_is_a_script_failure_with_null_output() {
+    let result = eval_with_args("throw new Error('boom')", None).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(result.error().unwrap_or_default().contains("boom"));
+    assert_eq!(result.output, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn throwing_a_non_error_is_a_script_failure() {
+    let result = eval_with_args("throw 5", None).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(!result.error().unwrap_or_default().trim().is_empty());
+}
+
+/// Run arguments nested `depth` objects deep, built without a parser so no parse
+/// limit applies on the host.
+fn nested_args(depth: usize) -> serde_json::Value {
+    let mut v = serde_json::json!(1);
+    for _ in 0..depth {
+        v = serde_json::json!({ "a": v });
+    }
+    v
+}
+
+#[tokio::test]
+async fn deeply_nested_args_freeze() {
+    let code =
+        "let o = gecko.args; while (typeof o.a === 'object') { o = o.a; } Object.isFrozen(o)";
+    let result = eval_with_args(code, Some(&nested_args(127))).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!(true));
+}
+
+#[tokio::test]
+async fn args_past_the_parse_limit_fail_cleanly() {
+    let result = eval_with_args("1", Some(&nested_args(200))).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(
+        result
+            .error()
+            .unwrap_or_default()
+            .contains("recursion limit"),
+        "{:?}",
+        result.error()
     );
 }
 
@@ -886,4 +930,100 @@ async fn output_over_the_cap_names_the_cap() {
         result.error(),
         Some("guest output exceeded the 10 MiB limit")
     );
+}
+
+/// Runs `code` with `scopes` granted and the callback `cb`, returning the result.
+async fn run_result(code: &str, scopes: &[&str], cb: ExtensionCallback) -> ExecutionResult {
+    let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+    WasmExecutor::new()
+        .unwrap()
+        .evaluate(
+            SandboxRun {
+                code,
+                scopes: &scopes,
+                timeout_ms: Some(30_000),
+                args: None,
+                stop: None,
+            },
+            Uuid::new_v4(),
+            &HostImports::default(),
+            Some(cb),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_malformed_granted_scope_refuses_the_run() {
+    for (scopes, bad) in [
+        (&["e:f", ":f"][..], ":f"),
+        (&["e:"][..], "e:"),
+        (&["a:b:c"][..], "a:b:c"),
+        (&["bare"][..], "bare"),
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let result = run_result(r#"gecko.callExtension("e", "f", {})"#, scopes, cb).await;
+        assert_eq!(
+            result.failure_kind(),
+            Some(FailureKind::Setup),
+            "{scopes:?}"
+        );
+        let err = result.error().unwrap_or_default();
+        assert!(err.contains(&format!("'{bad}'")), "{scopes:?}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{scopes:?}: no host call");
+    }
+}
+
+#[tokio::test]
+async fn a_colon_in_a_call_name_cannot_borrow_a_scope() {
+    // The grant deliberately differs from the call: the name refusal comes before any
+    // scope lookup, so the test is about the ':' in the name.
+    for code in [
+        r#"gecko.callExtension("a:b", "c", {})"#,
+        r#"gecko.callExtension("a", "b:c", {})"#,
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["a:b_c"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(err.contains("':'"), "{code}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
+
+#[tokio::test]
+async fn a_blank_call_name_is_refused() {
+    let (cb, count) = counting(Ok(json!({})));
+    let (ok, _, err) = run(r#"gecko.callExtension("", "f", {})"#, &["e:f"], cb).await;
+    assert!(!ok);
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 0, "no host call");
+}
+
+/// Regression: every unscopable call name is refused by name, before any scope lookup.
+#[tokio::test]
+async fn whitespace_and_empty_call_names_are_refused() {
+    for code in [
+        r#"gecko.callExtension("e", "", {})"#,
+        r#"gecko.callExtension("e", "f g", {})"#,
+        r#"gecko.callExtension("e f", "g", {})"#,
+        r#"gecko.callExtension("e", "f\t", {})"#,
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["e:f"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(err.contains("non-empty"), "{code}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
+
+/// Regression (S3 order): a bad call name is refused before its args are read, so an
+/// oversized payload never shows through.
+#[tokio::test]
+async fn a_bad_call_name_with_oversized_args_reports_the_name() {
+    let (cb, count) = counting(Ok(json!({})));
+    let code = r#"gecko.callExtension("e:x", "f", { s: "x".repeat(9 << 20) })"#;
+    let (ok, _, err) = run(code, &["e:f"], cb).await;
+    assert!(!ok);
+    assert!(err.contains("non-empty"), "{err}");
+    assert!(!err.contains("8 MiB"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 0, "the callback never ran");
 }

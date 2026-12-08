@@ -48,7 +48,13 @@ struct Cli {
     username: String,
 
     /// TypeDB password
-    #[arg(long, default_value = "password", global = true)]
+    #[arg(
+        long,
+        env = "GECKO_TYPEDB_PASSWORD",
+        hide_env_values = true,
+        default_value = "password",
+        global = true
+    )]
     password: String,
 
     /// Enable TLS for TypeDB Cloud connections
@@ -538,4 +544,28 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn password_arg_declares_env_and_hides_values() {
+        let command = Cli::command();
+        let password = command
+            .get_arguments()
+            .find(|a| a.get_id() == "password")
+            .expect("a password argument");
+        assert_eq!(
+            password.get_env(),
+            Some(OsStr::new("GECKO_TYPEDB_PASSWORD"))
+        );
+        assert!(password.is_hide_env_values_set());
+
+        let cli = Cli::try_parse_from(["gecko", "--password", "flag", "status"]).unwrap();
+        assert_eq!(cli.password, "flag");
+    }
 }

@@ -24,6 +24,7 @@ cargo nextest run --workspace --exclude js-sandbox --no-default-features --featu
 cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber
 cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings
 cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets -- -D warnings
+cargo clippy -p js-sandbox --target wasm32-wasip1 -- -D warnings
 cargo fmt --all -- --check
 
 # A single test (nextest substring filter, or plain cargo):
@@ -38,7 +39,7 @@ cargo test -p gecko-bin --test mem_recall_e2e_test recall_then_derive --no-defau
 
 ## The WASM guest is prebuilt and out of CI
 
-JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, checked in **prebuilt** as `core/gecko-engine/src/sandbox/quickjs.wasm` (a Boa build despite the historical name) from source at `core/js-sandbox/src/main.rs`. CI never rebuilds it (`--exclude js-sandbox` everywhere; `js-sandbox` is a workspace member but **not** a default-member, and can't be built/tested on the host because of its wasm import — use `cargo check/clippy -p js-sandbox` only).
+JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, checked in **prebuilt** as `core/gecko-engine/src/sandbox/quickjs.wasm` (a Boa build despite the historical name) from source at `core/js-sandbox/src/main.rs`. CI never rebuilds it (`--exclude js-sandbox` on every host build, test and clippy; `js-sandbox` is a workspace member but **not** a default-member, and can't be built/tested on the host because of its wasm import). CI does clippy the guest source with `cargo clippy -p js-sandbox --target wasm32-wasip1`.
 
 **After editing `core/js-sandbox/src/main.rs` you must `just build-guest` and commit the regenerated `quickjs.wasm`**, or the change never reaches a run. The rebuild targets *behavioral* equivalence (existing guest tests green), not a byte-identical binary. See `docs/refactor/guest-wasm.md`.
 

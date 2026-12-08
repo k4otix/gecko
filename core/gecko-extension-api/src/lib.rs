@@ -40,6 +40,7 @@ pub mod kebab;
 pub mod okf;
 pub mod provenance;
 pub mod relation_syntax;
+pub mod scope;
 pub mod semantic;
 pub mod validation;
 pub mod visibility;
@@ -62,6 +63,7 @@ pub use graph::{
 pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};
 pub use provenance::{ProvenanceSource, RunContext, RunScratch, SharedScratch};
+pub use scope::{Scope, is_scope_part};
 pub use semantic::{BeliefState, Embedder, Entrenchment, FilterMeta, SemanticIndex, Visibility};
 pub use write_policy::WritePolicy;
 

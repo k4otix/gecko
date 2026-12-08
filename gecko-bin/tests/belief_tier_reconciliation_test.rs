@@ -302,6 +302,7 @@ fn path_str(p: &std::path::Path) -> &str {
 /// returns its output.
 async fn gecko_output(rig: &Rig, db: &TestDb, args: &[&str]) -> std::process::Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .arg("--config")
         .arg(&rig.config)
         .arg("--database")

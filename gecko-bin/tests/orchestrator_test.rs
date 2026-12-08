@@ -34,6 +34,7 @@ fn write_config(dir: &Path, mode: &str, endpoint: &str) -> std::path::PathBuf {
 /// Runs `gecko <args...>` with an isolated cache dir; returns (stdout, success).
 fn run_gecko(config: &Path, cache: &Path, args: &[&str]) -> (String, bool) {
     let out = Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .arg("--config")
         .arg(config)
         .args(args)

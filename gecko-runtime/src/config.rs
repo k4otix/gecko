@@ -514,6 +514,32 @@ pub(crate) fn build_extensions(
         }
     }
 
+    // Host calls are granted as `ext:func` scopes, so a name that cannot be a scope
+    // half could never be called.
+    const SCOPE_RULE: &str = "'ext:func' halves must be non-empty, with no ':' or whitespace";
+    for (extension, key) in extensions.iter().zip(&keys) {
+        let name = extension.name();
+        if !gecko_extension_api::is_scope_part(name) {
+            return Err(RuntimeError::config_message(
+                Some("extensions.enabled"),
+                format!(
+                    "extension '{key}' is named '{name}', which cannot be granted as a scope ({SCOPE_RULE})"
+                ),
+            ));
+        }
+        for import in extension.host_imports() {
+            if !gecko_extension_api::is_scope_part(&import.name) {
+                return Err(RuntimeError::config_message(
+                    Some("extensions.enabled"),
+                    format!(
+                        "extension '{key}' has a host import '{}', which cannot be granted as a scope ({SCOPE_RULE})",
+                        import.name
+                    ),
+                ));
+            }
+        }
+    }
+
     Ok(extensions)
 }
 
@@ -580,6 +606,36 @@ impl GeckoExtension for NamedExt {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("{} exposes no import '{name}'", self.0))
+    }
+}
+
+/// An extension with a given name and one host import, for assembly tests.
+#[cfg(test)]
+pub(crate) struct ImportExt(pub(crate) &'static str, pub(crate) &'static str);
+
+#[cfg(test)]
+impl GeckoExtension for ImportExt {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn schema(&self) -> &str {
+        "define\n  entity import-thing @doc(\"A test entity of an extension with an import.\");"
+    }
+
+    fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {
+        vec![gecko_extension_api::HostImportDef {
+            name: self.1.to_string(),
+            description: "A test import.".to_string(),
+        }]
+    }
+
+    fn call_import(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("{} does not run '{name}' in tests", self.0))
     }
 }
 
@@ -841,13 +897,49 @@ mod tests {
         (String, crate::builder::ExtensionFactory),
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        registered_ext(key, move || Box::new(NamedExt(name)))
+    }
+
+    /// A registration of the extension `make` builds under `key`, counting its builds.
+    fn registered_ext(
+        key: &str,
+        make: impl Fn() -> Box<dyn GeckoExtension> + Send + Sync + 'static,
+    ) -> (
+        (String, crate::builder::ExtensionFactory),
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let built = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = std::sync::Arc::clone(&built);
         let factory: crate::builder::ExtensionFactory = std::sync::Arc::new(move || {
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::new(NamedExt(name))
+            make()
         });
         ((key.to_string(), factory), built)
+    }
+
+    #[test]
+    fn an_extension_name_that_cannot_be_scoped_is_refused() {
+        for name in ["x:y", "x y", ""] {
+            let (custom, _) = registered("x", name);
+            let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+            assert!(message.contains("cannot be granted"), "{name:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_host_import_name_that_cannot_be_scoped_is_refused() {
+        for import in ["do:it", "do it", "", "do\tit"] {
+            let (custom, _) = registered_ext("x", move || Box::new(ImportExt("x-ext", import)));
+            let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+            assert!(
+                message.contains(&format!("'{import}'")),
+                "{import:?}: {message}"
+            );
+            assert!(
+                message.contains("cannot be granted"),
+                "{import:?}: {message}"
+            );
+        }
     }
 
     fn config_error(result: Result<Vec<Box<dyn GeckoExtension>>, RuntimeError>) -> String {

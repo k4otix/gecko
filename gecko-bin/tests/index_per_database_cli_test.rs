@@ -92,6 +92,7 @@ fn toml_str(s: &str) -> String {
 /// returns whether it succeeded plus its stdout followed by its stderr.
 async fn gecko(rig: &Rig, db: Option<&str>, args: &[&str]) -> (bool, String) {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"));
+    cmd.env_remove("GECKO_TYPEDB_PASSWORD");
     cmd.arg("--config").arg(&rig.config);
     if let Some(db) = db {
         cmd.arg("--database").arg(db);
@@ -248,6 +249,7 @@ async fn a_stale_path_key_fails_run_but_not_databases_or_drop() {
 /// first when `json`, returning its status, stdout and stderr apart.
 async fn gecko_split(rig: &Rig, db: &str, json: bool, args: &[&str]) -> (bool, String, String) {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"));
+    cmd.env_remove("GECKO_TYPEDB_PASSWORD");
     if json {
         cmd.arg("--json");
     }

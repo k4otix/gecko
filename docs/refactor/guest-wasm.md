@@ -13,11 +13,13 @@ The guest imports two functions from module `env`. Only the guest calls them.
 - **`host_call_extension(ext_ptr, ext_len, func_ptr, func_len, args_ptr, args_len) -> i32`**
   clears any reply left from an earlier call, then works in this order:
   1. It reads the extension and function names (at most 256 bytes each).
-  2. It checks the S3 scope `"ext:func"`.
-  3. It reads and parses the args JSON (at most 8 MiB).
-  4. It runs the extension callback **at most once**.
+  2. It refuses a name that is empty or holds `:` or whitespace, since it could never be a
+     scope half.
+  3. It checks the S3 scope: a granted `ext:func` whose halves equal the two names.
+  4. It reads and parses the args JSON (at most 8 MiB).
+  5. It runs the extension callback **at most once**.
 
-  An ungranted call is refused as "not granted" whatever its args are. The outcome is held
+  A bad name or an ungranted call is refused whatever its args are. The outcome is held
   host-side, and the return value is its length: `+len` for a JSON reply, `-len` for a UTF-8
   error message. It is never 0, because an empty error gets a message. A reply over 16 MiB
   becomes the error `host response exceeded 16 MiB`, and an error over 16 MiB is truncated.
@@ -49,23 +51,28 @@ is otherwise empty, as **`GECKO_ARGS`**:
 
 ## Run output
 
-The guest writes exactly one JSON line to stdout: the value of the program's last
-expression, or `{"success": false, "error": …}` when the program throws or its result cannot be
-turned into JSON. `console.log` writes to stderr, so it never mixes into that line. The host
-returns that stderr as the run's logs, one entry per line, on success and failure alike. It
+The guest writes exactly one JSON line to stdout, a result envelope: `{"ok": <value>}`
+holding the value of the program's last expression (`null` for `undefined`), or
+`{"err": "<message>"}` when the program throws, its result cannot be turned into JSON, or
+the guest cannot start it. A playbook fails by throwing; whatever it returns, `{"success":
+false}` included, is its output.
+
+`console.log` writes to stderr, so it never mixes into that line. The host returns that stderr as the run's logs, one entry per line, on success and failure alike. It
 keeps the first 1 MiB (`MAX_LOG_LEN`) and at most 10,000 lines (`MAX_LOG_LINES`), drops the
 rest and sets `logs_truncated`; a write is never refused. A guest that aborts leaves the Rust runtime's panic message there too, for
-example `failed printing to stdout` on the output limit. The host reads the stdout line as
-follows:
+example `failed printing to stdout` on the output limit. The host reads the stdout line as follows:
 
-- **A top-level `"success": false`** fails the run with the value's `error` string. When
-  `error` is missing, not a string or blank, the error is
-  `guest reported failure without an error message`.
+- **`{"ok": value}`** succeeds, with `value` as the run's output.
+- **`{"err": message}`** fails the run as `script`, with that message and a `null` output.
 - **Empty or whitespace-only output** fails the run with `guest wrote no output`.
-- **Output that is not JSON** fails the run with `guest output is not JSON: <text>`,
-  quoting at most the first 1 KiB.
+- **Output that is not JSON** fails the run with `guest output is not JSON: <text>`.
+- **JSON that is not exactly one of the two envelopes** (another key, both keys, an `err`
+  that is not a non-blank string) fails the run with
+  `guest output is not a result envelope: <text>`. A stale prebuilt guest lands here.
 - **Output over 10 MiB** fails the run with `guest output exceeded the 10 MiB limit`.
-- **Any other JSON** is the run's successful output, even when it has an `error` field.
+
+Empty output, output that is not JSON and a bad envelope are `invalid_output` failures, and
+the two quoting ones quote at most the first 1 KiB. Output over the cap is `output_limit`.
 
 ## Compiling the guest on the host
 
@@ -89,9 +96,11 @@ and the engine configuration, so a rebuilt guest or a wasmtime bump compiles ane
 
 ## Why it is prebuilt and out of CI
 
-CI never rebuilds the guest (`--exclude js-sandbox` everywhere) — it consumes the
-committed binary as-is. This keeps the per-push pipeline free of a wasm target and
-a multi-minute Boa compile. The tradeoff: **after editing the guest source you
+CI never rebuilds the guest: it consumes the committed binary as-is, and every build,
+test and host clippy step runs with `--exclude js-sandbox`, which keeps them free of a
+multi-minute release Boa compile. One step clippy-checks the guest source for
+`wasm32-wasip1` (`cargo clippy -p js-sandbox --target wasm32-wasip1`), so a source change
+that doesn't compile or lint fails CI. The tradeoff: **after editing the guest source you
 must rebuild and re-commit the binary by hand**, or the change never reaches a run.
 
 ## How to rebuild

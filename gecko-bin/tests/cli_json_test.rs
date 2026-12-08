@@ -36,6 +36,7 @@ const EXTERNAL: &str = "[typedb]\nmode = \"external\"\n";
 
 fn gecko(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .args(args)
         .output()
         .expect("failed to run gecko binary")
@@ -326,6 +327,7 @@ impl Rig {
     /// Runs the binary against `config` and the rig's cache.
     fn gecko(&self, config: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_gecko"))
+            .env_remove("GECKO_TYPEDB_PASSWORD")
             .arg("--config")
             .arg(config)
             .args(args)
@@ -511,6 +513,25 @@ fn cli_json_full_lifecycle_roundtrip() {
     let envelope = error_envelope(&denied);
     assert_eq!(envelope.code, ErrorCode::TypedbAuthFailed, "{envelope:?}");
     assert!(!envelope.message.contains("gecko up"), "{envelope:?}");
+
+    // The same wrong password, from the environment instead of the flag.
+    let with_env_password = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gecko"))
+            .arg("--config")
+            .arg(&rig.config)
+            .args(args)
+            .env("GECKO_CACHE_DIR", rig.tmp.path().join("cache"))
+            .env("GECKO_TYPEDB_PASSWORD", "not-the-password")
+            .output()
+            .expect("failed to run gecko binary")
+    };
+    let envelope = error_envelope(&with_env_password(&["--json", "databases"]));
+    assert_eq!(envelope.code, ErrorCode::TypedbAuthFailed, "{envelope:?}");
+
+    // The flag wins over the environment.
+    let listed = with_env_password(&["--json", "--password", "password", "databases"]);
+    let databases: DatabasesOutcome = parse_whole(&listed, "databases with the flag");
+    assert!(databases.databases.iter().any(|d| d == name));
 
     let dropped: DropOutcome = rig.ok(name, &["drop", name]);
     assert_eq!(dropped.database, name);
