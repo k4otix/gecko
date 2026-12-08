@@ -39,6 +39,7 @@ pub use host::{DownOutcome, UpOutcome, down, up};
 #[cfg(feature = "orchestrate")]
 mod host {
     use std::fs;
+    use std::future::Future;
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -79,6 +80,16 @@ mod host {
     const PROBE_INTERVAL: Duration = Duration::from_millis(500);
     /// How long `down` waits for a graceful SIGTERM before escalating to SIGKILL.
     const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+    /// How long a stop waits for the process to vanish after SIGKILL.
+    const KILL_WAIT: Duration = Duration::from_secs(5);
+    /// How often a wait for `typedb.lock` retries it.
+    const LOCK_POLL: Duration = Duration::from_millis(100);
+    /// How long `up` and `down` wait for `typedb.lock`: as long as another `up` can
+    /// hold it, through its readiness wait and the stop of a server that never
+    /// became ready, with a margin.
+    const LOCK_DEADLINE: Duration = Duration::from_secs(
+        READY_TIMEOUT.as_secs() + GRACEFUL_STOP_TIMEOUT.as_secs() + KILL_WAIT.as_secs() + 10,
+    );
 
     /// What `up` did (the caller renders a message from this).
     #[derive(Debug, PartialEq, Eq)]
@@ -165,6 +176,11 @@ mod host {
     /// The managed child's stdout/stderr log.
     fn logfile_path(cache_root: &Path, version: &str) -> PathBuf {
         version_dir(cache_root, version).join("typedb.log")
+    }
+    /// The lock `up` and `down` hold while they start or stop the managed child. The
+    /// file is never deleted, so every holder locks the same inode.
+    fn lockfile_path(cache_root: &Path, version: &str) -> PathBuf {
+        version_dir(cache_root, version).join("typedb.lock")
     }
 
     /// Extracts the port from a `host:port` endpoint. Orchestrated mode binds the
@@ -580,17 +596,19 @@ mod host {
     /// at once on a [`Probe::Fatal`] answer or when `child` exits, including when
     /// the endpoint answers but `child` has exited: the answer is then another
     /// server's, typically one that took the port first.
-    async fn wait_ready(
+    async fn wait_ready<P, F>(
         endpoint: &str,
-        username: &str,
-        password: &str,
-        tls: &TlsMode,
+        probe: &P,
         timeout: Duration,
         child: &mut Child,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        P: Fn() -> F,
+        F: Future<Output = Probe>,
+    {
         let deadline = Instant::now() + timeout;
         loop {
-            let probe = probe_once(endpoint, username, password, tls).await;
+            let probe = probe().await;
             // `try_wait` is a non-blocking `waitpid(WNOHANG)`.
             let exited = child
                 .try_wait()
@@ -677,6 +695,81 @@ mod host {
             .map_err(|e| caused(format!("cannot write pidfile {}", path.display()), e))
     }
 
+    /// `typedb.lock`, held until dropped.
+    struct UpLock(#[allow(dead_code)] fs::File);
+
+    /// Opens (creating it and its directory) the lock file at `path`.
+    fn open_lock_file(path: &Path) -> Result<fs::File> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)
+                .map_err(|e| caused(format!("cannot create {}", dir.display()), e))?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| caused(format!("cannot open {}", path.display()), e))
+    }
+
+    /// Takes the lock on `file` if it is free: `Ok(false)` when another holder has it.
+    fn try_take(file: &fs::File, path: &Path) -> Result<bool> {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(caused(format!("cannot lock {}", path.display()), e))
+            }
+        }
+    }
+
+    /// The refusal of a wait for the lock at `path` that outlasted `deadline`.
+    fn lock_timeout(path: &Path, deadline: Duration) -> RuntimeError {
+        fail(format!(
+            "another gecko up or down holds {}; gave up after {}s",
+            path.display(),
+            deadline.as_secs()
+        ))
+    }
+
+    /// Takes `typedb.lock` at `path`, polling while another holder has it, for up to
+    /// `deadline`. The wait sleeps on the async runtime, so dropping the future
+    /// abandons it at once.
+    async fn lock_async(path: &Path, deadline: Duration) -> Result<UpLock> {
+        let file = {
+            let path = path.to_path_buf();
+            tokio::task::spawn_blocking(move || open_lock_file(&path))
+                .await
+                .map_err(|e| caused("the lock-file task panicked", e))??
+        };
+        let give_up = Instant::now() + deadline;
+        loop {
+            if try_take(&file, path)? {
+                return Ok(UpLock(file));
+            }
+            if Instant::now() >= give_up {
+                return Err(lock_timeout(path, deadline));
+            }
+            tokio::time::sleep(LOCK_POLL).await;
+        }
+    }
+
+    /// [`lock_async`] for a caller already on a blocking thread.
+    fn lock_blocking(path: &Path, deadline: Duration) -> Result<UpLock> {
+        let file = open_lock_file(path)?;
+        let give_up = Instant::now() + deadline;
+        loop {
+            if try_take(&file, path)? {
+                return Ok(UpLock(file));
+            }
+            if Instant::now() >= give_up {
+                return Err(lock_timeout(path, deadline));
+            }
+            std::thread::sleep(LOCK_POLL);
+        }
+    }
+
     /// Reads a PID from a pidfile, returning `None` if absent, unparseable, or a
     /// value that names no single process (see [`single_process_pid`]).
     fn read_pidfile(path: &Path) -> Option<u32> {
@@ -697,13 +790,38 @@ mod host {
         tls: TlsMode,
         observer: Arc<dyn Observer>,
     ) -> Result<UpOutcome> {
+        let probe = || probe_once(endpoint, username, password, &tls);
+        up_with(
+            cache_root,
+            endpoint,
+            probe,
+            READY_TIMEOUT,
+            LOCK_DEADLINE,
+            observer,
+        )
+        .await
+    }
+
+    /// [`up`] with its readiness `probe`, readiness timeout and lock deadline given.
+    async fn up_with<P, F>(
+        cache_root: &Path,
+        endpoint: &str,
+        probe: P,
+        ready_timeout: Duration,
+        lock_deadline: Duration,
+        observer: Arc<dyn Observer>,
+    ) -> Result<UpOutcome>
+    where
+        P: Fn() -> F,
+        F: Future<Output = Probe>,
+    {
         // Idempotency first: if anything is already serving the endpoint (a prior
         // `gecko up`, or an externally-run server on this port), do nothing. This is
         // what `just up` / `setup.sh` rely on, and it means `gecko up` never disturbs
         // a server it did not start. A server that answers but rejects these
         // credentials or connection settings is reported, not raced with a second
         // spawn on its port.
-        match probe_once(endpoint, username, password, &tls).await {
+        match probe().await {
             Probe::Ready => return Ok(UpOutcome::AlreadyRunning),
             Probe::Fatal(e) => return Err(e),
             Probe::NotReady(_) => {}
@@ -712,6 +830,7 @@ mod host {
         let port = port_of(endpoint)?;
         // `ensure_present` may download and extract the ~200MB dist (blocking ureq +
         // archive I/O) — run it off the async runtime so it never stalls other tasks.
+        // Concurrent installs are safe without the lock (see `scratch_tag`).
         let server_bin = {
             let cache_root = cache_root.to_path_buf();
             tokio::task::spawn_blocking(move || {
@@ -720,6 +839,16 @@ mod host {
             .await
             .map_err(|e| caused("TypeDB dist acquisition task panicked", e))??
         };
+
+        // One `up` or `down` at a time starts or stops the managed child. A caller
+        // that waited for another `up` finds its server and does nothing.
+        let _lock = lock_async(&lockfile_path(cache_root, PINNED_TYPEDB), lock_deadline).await?;
+        match probe().await {
+            Probe::Ready => return Ok(UpOutcome::AlreadyRunning),
+            Probe::Fatal(e) => return Err(e),
+            Probe::NotReady(_) => {}
+        }
+
         let data = data_dir(cache_root, PINNED_TYPEDB);
         let log = logfile_path(cache_root, PINNED_TYPEDB);
         let pidfile = pidfile_path(cache_root, PINNED_TYPEDB);
@@ -738,16 +867,7 @@ mod host {
         };
         let pid = child.id();
 
-        match wait_ready(
-            endpoint,
-            username,
-            password,
-            &tls,
-            READY_TIMEOUT,
-            &mut child,
-        )
-        .await
-        {
+        match wait_ready(endpoint, &probe, ready_timeout, &mut child).await {
             Ok(()) => {
                 reap_in_background(child);
                 Ok(UpOutcome::Started { pid })
@@ -812,12 +932,23 @@ mod host {
     /// SIGKILL) and removes the pidfile. No-op if nothing is running. A process
     /// that outlives SIGKILL is an error, and its pidfile is kept.
     pub fn down(cache_root: &Path) -> Result<DownOutcome> {
-        down_with_grace(cache_root, GRACEFUL_STOP_TIMEOUT)
+        down_with(cache_root, GRACEFUL_STOP_TIMEOUT, LOCK_DEADLINE)
     }
 
-    /// [`down`], escalating to SIGKILL once `grace` has passed after SIGTERM.
-    fn down_with_grace(cache_root: &Path, grace: Duration) -> Result<DownOutcome> {
+    /// [`down`], escalating to SIGKILL once `grace` has passed after SIGTERM, and
+    /// waiting up to `lock_deadline` for an `up` in progress. With neither a lock
+    /// file nor a pidfile nothing was ever started here, and nothing is created.
+    fn down_with(
+        cache_root: &Path,
+        grace: Duration,
+        lock_deadline: Duration,
+    ) -> Result<DownOutcome> {
         let pidfile = pidfile_path(cache_root, PINNED_TYPEDB);
+        let lockfile = lockfile_path(cache_root, PINNED_TYPEDB);
+        if !pidfile.exists() && !lockfile.exists() {
+            return Ok(DownOutcome::NotRunning);
+        }
+        let _lock = lock_blocking(&lockfile, lock_deadline)?;
         let Some(pid) = read_pidfile(&pidfile) else {
             return Ok(DownOutcome::NotRunning);
         };
@@ -840,8 +971,6 @@ mod host {
         Ok(DownOutcome::Stopped { pid, graceful })
     }
 
-    /// How long a stop waits for the process to vanish after SIGKILL.
-    const KILL_WAIT: Duration = Duration::from_secs(5);
     /// Delay between checks while waiting for a signalled process to exit.
     const EXIT_POLL: Duration = Duration::from_millis(50);
 
@@ -1202,6 +1331,133 @@ mod host {
         }
 
         #[test]
+        fn down_waits_for_the_lock_then_proceeds() {
+            let tmp = tempfile::tempdir().unwrap();
+            let lock = lock_blocking(
+                &lockfile_path(tmp.path(), PINNED_TYPEDB),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let holder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(lock);
+            });
+            let start = Instant::now();
+            let outcome =
+                down_with(tmp.path(), GRACEFUL_STOP_TIMEOUT, Duration::from_secs(2)).unwrap();
+            assert_eq!(outcome, DownOutcome::NotRunning);
+            assert!(
+                start.elapsed() >= Duration::from_millis(250),
+                "{:?}",
+                start.elapsed()
+            );
+            holder.join().unwrap();
+        }
+
+        #[test]
+        fn down_gives_up_naming_the_lock_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let _lock = lock_blocking(
+                &lockfile_path(tmp.path(), PINNED_TYPEDB),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let err = down_with(
+                tmp.path(),
+                GRACEFUL_STOP_TIMEOUT,
+                Duration::from_millis(200),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("typedb.lock"), "{err}");
+        }
+
+        #[test]
+        fn a_no_op_down_creates_no_lock_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            assert_eq!(down(tmp.path()).unwrap(), DownOutcome::NotRunning);
+            assert!(!lockfile_path(tmp.path(), PINNED_TYPEDB).exists());
+        }
+
+        // A regression guard: it passes for any implementation that does not block.
+        #[tokio::test]
+        async fn lock_async_is_cancellable() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = lockfile_path(tmp.path(), PINNED_TYPEDB);
+            let held = lock_async(&path, Duration::from_secs(1)).await.unwrap();
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(250),
+                lock_async(&path, Duration::from_secs(5)),
+            )
+            .await;
+            assert!(waiting.is_err(), "the second lock waits");
+            drop(held);
+            lock_async(&path, Duration::from_millis(500)).await.unwrap();
+        }
+
+        /// Installs a stand-in server where `ensure_present` finds it. Each start
+        /// appends a line to `<cache>/spawns`; it then idles.
+        #[cfg(unix)]
+        fn install_fake_server(cache: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dist_dir(cache, PINNED_TYPEDB).join(SERVER_ENTRY);
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\necho $$ >> '{}'\nwhile :; do sleep 1; done\n",
+                    cache.join("spawns").display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// A probe that answers once a stand-in server has started.
+        fn started_probe(cache: &Path) -> impl Fn() -> std::future::Ready<Probe> + Clone {
+            let spawns = cache.join("spawns");
+            move || {
+                std::future::ready(if spawns.exists() {
+                    Probe::Ready
+                } else {
+                    Probe::NotReady(DbError::Unreachable("not yet".into()))
+                })
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn concurrent_ups_spawn_once() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = tmp.path().to_path_buf();
+            install_fake_server(&cache);
+            let up = |cache: PathBuf| async move {
+                up_with(
+                    &cache,
+                    "127.0.0.1:1",
+                    started_probe(&cache),
+                    Duration::from_secs(10),
+                    Duration::from_secs(20),
+                    Arc::new(crate::observer::NoopObserver),
+                )
+                .await
+                .unwrap()
+            };
+            let (a, b) = tokio::join!(up(cache.clone()), up(cache.clone()));
+            let spawns = fs::read_to_string(cache.join("spawns")).unwrap();
+            for pid in spawns.lines() {
+                signal(pid.parse().unwrap(), libc::SIGKILL);
+            }
+            assert_eq!(spawns.lines().count(), 1, "{spawns}");
+            let mut outcomes = [a, b];
+            outcomes.sort_by_key(|o| matches!(o, UpOutcome::AlreadyRunning));
+            assert!(
+                matches!(outcomes[0], UpOutcome::Started { .. }),
+                "{outcomes:?}"
+            );
+            assert_eq!(outcomes[1], UpOutcome::AlreadyRunning);
+        }
+
+        #[test]
         fn down_is_noop_without_pidfile() {
             let tmp = tempfile::tempdir().unwrap();
             assert_eq!(down(tmp.path()).unwrap(), DownOutcome::NotRunning);
@@ -1299,7 +1555,7 @@ mod host {
         fn down_reports_graceful_only_when_sigterm_sufficed() {
             let tmp = tempfile::tempdir().unwrap();
             let (pid, reaper) = start_fake_server(tmp.path(), false);
-            let outcome = down_with_grace(tmp.path(), Duration::from_secs(5)).unwrap();
+            let outcome = down_with(tmp.path(), Duration::from_secs(5), LOCK_DEADLINE).unwrap();
             assert_eq!(
                 outcome,
                 DownOutcome::Stopped {
@@ -1311,7 +1567,7 @@ mod host {
 
             let tmp = tempfile::tempdir().unwrap();
             let (pid, reaper) = start_fake_server(tmp.path(), true);
-            let outcome = down_with_grace(tmp.path(), Duration::from_millis(300)).unwrap();
+            let outcome = down_with(tmp.path(), Duration::from_millis(300), LOCK_DEADLINE).unwrap();
             assert_eq!(
                 outcome,
                 DownOutcome::Stopped {
@@ -1340,11 +1596,10 @@ mod host {
             let start = Instant::now();
             // Low, test-only timeout (the injectable `timeout` param on
             // `wait_ready`) so this runs in a couple of seconds, not 60s.
+            let secret = throwaway_secret();
             let result = wait_ready(
                 &endpoint,
-                "user",
-                &throwaway_secret(),
-                &TlsMode::Disabled,
+                &|| probe_once(&endpoint, "user", &secret, &TlsMode::Disabled),
                 Duration::from_secs(2),
                 &mut child,
             )
@@ -1375,11 +1630,10 @@ mod host {
 
             let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
             let start = Instant::now();
+            let secret = throwaway_secret();
             let err = wait_ready(
                 &endpoint,
-                "user",
-                &throwaway_secret(),
-                &TlsMode::Disabled,
+                &|| probe_once(&endpoint, "user", &secret, &TlsMode::Disabled),
                 Duration::from_secs(30),
                 &mut child,
             )
