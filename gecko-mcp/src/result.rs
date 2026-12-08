@@ -927,10 +927,9 @@ pub(crate) fn cap_logs(logs: Vec<String>, already_truncated: bool) -> (Vec<Strin
             while !line.is_char_boundary(start) {
                 start += 1;
             }
-            bytes = line.len() - start;
             kept.push(line[start..].to_string());
             cut = true;
-            continue;
+            break;
         }
         if bytes + line.len() > MAX_RESULT_LOG_BYTES {
             cut = true;
@@ -2016,5 +2015,22 @@ mod tests {
         let message = error["message"].as_str().expect("a message");
         assert!(message.contains(&size.to_string()), "{message}");
         assert!(message.contains(&MAX_RESULT_BYTES.to_string()), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+
+    #[test]
+    fn cap_logs_never_keeps_a_line_older_than_a_cut_one() {
+        let mid_char = "é".repeat(MAX_RESULT_LOG_BYTES / 2 + 1) + "a";
+        let over = "z".repeat(MAX_RESULT_LOG_BYTES + 10);
+        for (older, newest) in [("x", &mid_char), ("", &mid_char), ("", &over)] {
+            let (kept, cut) = cap_logs(vec![older.to_string(), newest.clone()], false);
+            assert_eq!(kept.len(), 1, "older {older:?} kept beside a cut line");
+            assert!(newest.ends_with(&kept[0]));
+            assert!(cut);
+        }
     }
 }
