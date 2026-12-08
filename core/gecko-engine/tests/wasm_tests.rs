@@ -1,4 +1,4 @@
-use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, HostImports};
+use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{
     MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, SandboxRun, WasmExecutor,
 };
@@ -332,7 +332,7 @@ async fn call_extension_requires_string_names() {
         r#"gecko.callExtension("e", 5, {})"#,
     ] {
         let (cb, count) = counting(Ok(json!({})));
-        let (ok, _, err) = run(code, &["e:f", ":f", "e:"], cb).await;
+        let (ok, _, err) = run(code, &["e:f"], cb).await;
         assert!(!ok, "{code}");
         assert!(err.contains("TypeError"), "{code}: {err}");
         assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
@@ -886,4 +886,70 @@ async fn output_over_the_cap_names_the_cap() {
         result.error(),
         Some("guest output exceeded the 10 MiB limit")
     );
+}
+
+/// Runs `code` with `scopes` granted and the callback `cb`, returning the result.
+async fn run_result(code: &str, scopes: &[&str], cb: ExtensionCallback) -> ExecutionResult {
+    let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+    WasmExecutor::new()
+        .unwrap()
+        .evaluate(
+            SandboxRun {
+                code,
+                scopes: &scopes,
+                timeout_ms: Some(30_000),
+                args: None,
+                stop: None,
+            },
+            Uuid::new_v4(),
+            &HostImports::default(),
+            Some(cb),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_malformed_granted_scope_refuses_the_run() {
+    for (scopes, bad) in [
+        (&["e:f", ":f"][..], ":f"),
+        (&["e:"][..], "e:"),
+        (&["a:b:c"][..], "a:b:c"),
+        (&["bare"][..], "bare"),
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let result = run_result(r#"gecko.callExtension("e", "f", {})"#, scopes, cb).await;
+        assert_eq!(
+            result.failure_kind(),
+            Some(FailureKind::Setup),
+            "{scopes:?}"
+        );
+        let err = result.error().unwrap_or_default();
+        assert!(err.contains(&format!("'{bad}'")), "{scopes:?}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{scopes:?}: no host call");
+    }
+}
+
+#[tokio::test]
+async fn a_colon_in_a_call_name_cannot_borrow_a_scope() {
+    // The grant deliberately differs from the call: the name refusal comes before any
+    // scope lookup, so the test is about the ':' in the name.
+    for code in [
+        r#"gecko.callExtension("a:b", "c", {})"#,
+        r#"gecko.callExtension("a", "b:c", {})"#,
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["a:b_c"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(err.contains("':'"), "{code}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
+
+#[tokio::test]
+async fn a_blank_call_name_is_refused() {
+    let (cb, count) = counting(Ok(json!({})));
+    let (ok, _, err) = run(r#"gecko.callExtension("", "f", {})"#, &["e:f"], cb).await;
+    assert!(!ok);
+    assert!(err.contains("non-empty"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 0, "no host call");
 }

@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
+use gecko_extension_api::{Scope, is_scope_part};
 use uuid::Uuid;
 use wasmtime::{
     Cache, CacheConfig, Caller, Config, Engine, Linker, Module, Store, StoreLimits,
@@ -111,9 +112,9 @@ enum ReadError {
     NotUtf8,
 }
 
-/// Reads `len` bytes at `ptr` from guest memory `mem` as UTF-8, rejecting a `len`
-/// above `max` before allocating (untrusted-boundary DoS guard).
-fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<String, ReadError> {
+/// Borrows `len` bytes at `ptr` from guest memory `mem` as UTF-8, rejecting a `len`
+/// above `max` before looking at the bytes (untrusted-boundary DoS guard).
+fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<&str, ReadError> {
     if len as usize > max {
         return Err(ReadError::TooLong);
     }
@@ -122,7 +123,7 @@ fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<String, 
         .checked_add(len as usize)
         .and_then(|end| mem.get(start..end))
         .ok_or(ReadError::OutOfBounds)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| ReadError::NotUtf8)
+    std::str::from_utf8(bytes).map_err(|_| ReadError::NotUtf8)
 }
 
 /// The message for a guest string `what` that failed `e`, `limit` being its cap.
@@ -267,7 +268,7 @@ fn guest_memory<T>(caller: &mut Caller<'_, T>) -> wasmtime::Result<wasmtime::Mem
 struct ExecutorCtx {
     wasi: WasiP1Ctx,
     limits: StoreLimits,
-    allowed_scopes: Vec<String>,
+    allowed_scopes: Vec<Scope>,
     extension_callback: Option<ExtensionCallback>,
     /// The outcome of the last `host_call_extension`, until `host_read_reply` takes it.
     pending_reply: Option<Vec<u8>>,
@@ -511,6 +512,20 @@ impl WasmExecutor {
         }
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
+        let mut allowed_scopes = Vec::with_capacity(scopes.len());
+        for s in scopes {
+            let Some(scope) = Scope::parse(s) else {
+                return fail(
+                    FailureKind::Setup,
+                    format!(
+                        "granted scope '{s}' is not 'ext:func' (each half non-empty, with no \
+                         ':' or whitespace)"
+                    ),
+                );
+            };
+            allowed_scopes.push(scope);
+        }
+
         // The run arguments travel in the guest's otherwise empty environment.
         let args_json = match args {
             Some(map) => match serde_json::to_string(map) {
@@ -558,7 +573,7 @@ impl WasmExecutor {
                 .tables(1)
                 .trap_on_grow_failure(true)
                 .build(),
-            allowed_scopes: scopes.to_vec(),
+            allowed_scopes,
             extension_callback,
             pending_reply: None,
             stop: stop.cloned(),
@@ -622,28 +637,31 @@ impl WasmExecutor {
                             read_guest_str(mem, func_name_ptr, func_name_len, MAX_IMPORT_NAME_LEN)
                                 .map_err(|e| read_error("the function name", "256 bytes", e))?;
 
+                        // A name that could never be a scope half is refused first,
+                        // so no two calls can share one scope.
+                        if !is_scope_part(ext_name) || !is_scope_part(func_name) {
+                            return Err("the extension and function names must be non-empty, \
+                                 with no ':' or whitespace"
+                                .to_string());
+                        }
+
                         // S3: default-deny, checked before the args are read, so an
                         // ungranted call learns nothing about its payload.
-                        let required_scope = format!("{ext_name}:{func_name}");
                         if !caller
                             .data()
                             .allowed_scopes
                             .iter()
-                            .any(|s| s == &required_scope)
+                            .any(|s| s.grants(ext_name, func_name))
                         {
                             return Err(format!(
-                                "scope '{required_scope}' not granted to this concept"
+                                "scope '{ext_name}:{func_name}' not granted to this concept"
                             ));
                         }
 
-                        let args_json_str = read_guest_str(
-                            memory.data(&caller),
-                            args_json_ptr,
-                            args_json_len,
-                            MAX_ARGS_JSON_LEN,
-                        )
-                        .map_err(|e| read_error("the args JSON", "8 MiB", e))?;
-                        let args = serde_json::from_str::<serde_json::Value>(&args_json_str)
+                        let args_json_str =
+                            read_guest_str(mem, args_json_ptr, args_json_len, MAX_ARGS_JSON_LEN)
+                                .map_err(|e| read_error("the args JSON", "8 MiB", e))?;
+                        let args = serde_json::from_str::<serde_json::Value>(args_json_str)
                             .map_err(|e| format!("invalid args JSON: {e}"))?;
                         let callback = caller
                             .data()
@@ -651,7 +669,7 @@ impl WasmExecutor {
                             .clone()
                             .ok_or_else(|| "No extensions loaded".to_string())?;
                         called = Some(format!("{ext_name}.{func_name}"));
-                        callback(&ext_name, &func_name, args).map(|v| v.to_string())
+                        callback(ext_name, func_name, args).map(|v| v.to_string())
                     })();
 
                     // A raised stop flag ends the run at the call that raised it.
@@ -1539,7 +1557,7 @@ gecko.callExtension("t", "f", {});
     #[test]
     fn read_guest_str_names_each_failure() {
         let mem = b"ok\xff\xfe".to_vec();
-        assert_eq!(read_guest_str(&mem, 0, 2, 8), Ok("ok".to_string()));
+        assert_eq!(read_guest_str(&mem, 0, 2, 8), Ok("ok"));
         assert_eq!(read_guest_str(&mem, 0, 9, 8), Err(ReadError::TooLong));
         assert_eq!(read_guest_str(&mem, 3, 2, 8), Err(ReadError::OutOfBounds));
         assert_eq!(
