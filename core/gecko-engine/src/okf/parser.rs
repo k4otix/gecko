@@ -110,7 +110,7 @@ pub fn is_reserved_file(file_path: &Path) -> bool {
 /// The version of how this parser reads an OKF file, salted into every concept's
 /// `file-hash`. Bump it whenever a parser change alters what an unchanged file stores:
 /// every stored hash then differs once, so the next sync re-reads each file.
-pub const OKF_READ_VERSION: &str = "3";
+pub const OKF_READ_VERSION: &str = "4";
 
 /// A concept's change-detection hash: SHA-256 over [`OKF_READ_VERSION`], a NUL
 /// separator, then the file's raw bytes, as lowercase hex.
@@ -1436,7 +1436,7 @@ def calculate_monthly_revenue():
     fn the_read_version_salts_the_file_hash() {
         let raw = "---\ntype: guide\n---\n";
         let c = concept_of(raw);
-        assert_eq!(OKF_READ_VERSION, "3");
+        assert_eq!(OKF_READ_VERSION, "4");
         assert_eq!(c.file_hash, concept_file_hash(raw.as_bytes()));
         assert_ne!(c.file_hash, sha256_hex(raw.as_bytes()));
         assert_eq!(c.file_hash.len(), 64);
