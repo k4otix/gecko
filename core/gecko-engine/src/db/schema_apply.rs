@@ -135,6 +135,14 @@ enum State {
     Return,
 }
 
+/// Whether a line of code starts a `return` statement: `return` as a whole word, not
+/// the start of an identifier such as `return-code`.
+fn starts_return(code: &str) -> bool {
+    code.strip_prefix("return").is_some_and(|rest| {
+        !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    })
+}
+
 /// Splits a schema fragment made of one or more `define` blocks, reading each line's
 /// code (comments and strings aside). A function ends at the `;` that closes its
 /// `return` statement; a statement after it belongs to the type section, and blank
@@ -168,7 +176,7 @@ pub fn split(schema: &str) -> Result<SplitSchema, String> {
                 text: String::new(),
             });
             state = State::Body;
-        } else if state == State::Body && trimmed.starts_with("return") {
+        } else if state == State::Body && starts_return(trimmed) {
             state = State::Return;
         }
         let target = match functions.last_mut() {
@@ -608,6 +616,22 @@ define
         assert_eq!(one_line.signature(), "funf($x:thing,$y:name)->boolean");
         assert_eq!(two_lines.signature(), one_line.signature());
         assert_ne!(changed.signature(), one_line.signature());
+    }
+
+    #[test]
+    fn a_return_prefixed_identifier_does_not_start_the_return() {
+        let s = split(
+            "define\n  fun f() -> { thing }:\n    match $t isa thing;\n    return-code $t;\n    return { $t };\n  entity late;\n",
+        )
+        .unwrap();
+        assert!(
+            s.functions[0].text.contains("return { $t };"),
+            "{}",
+            s.functions[0].text
+        );
+        assert!(s.types.contains("entity late;"), "{}", s.types);
+        assert!(starts_return("return check;") && starts_return("return{ $t };"));
+        assert!(!starts_return("return_x") && !starts_return("returns"));
     }
 
     #[test]

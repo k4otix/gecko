@@ -1517,6 +1517,12 @@ def calculate_monthly_revenue():
     #[test]
     fn a_non_utf8_concept_file_name_is_refused() {
         use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"bundle/\xff.md"));
+        let err = file_to_concept_id(path, Path::new("bundle")).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidConceptPath { reason, .. } if *reason == "is not valid UTF-8"),
+            "{err}"
+        );
         let dir = tempfile::tempdir().unwrap();
         let name = std::ffi::OsStr::from_bytes(b"\xff.md");
         // Some file systems (APFS) refuse a name that is not UTF-8.

@@ -32,7 +32,7 @@ pub fn extract_links(body: &str, source_concept_id: &str) -> (Vec<OkfLink>, Vec<
     for (event, _) in events(body) {
         match event {
             Event::Start(Tag::Image { .. }) => images += 1,
-            Event::End(TagEnd::Image) => images -= 1,
+            Event::End(TagEnd::Image) => images = images.saturating_sub(1),
             Event::Start(Tag::Link {
                 link_type:
                     LinkType::Inline | LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
@@ -110,8 +110,7 @@ pub struct CodeFence {
 /// document order. Indented code blocks are not fences.
 pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
     let mut fences = Vec::new();
-    // The open fence, and the closing line its source range ends with, if any.
-    let mut open: Option<(CodeFence, Option<&str>)> = None;
+    let mut open: Option<OpenFence> = None;
     for (event, range) in events(body) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
@@ -120,25 +119,17 @@ pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
                     .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                     .next()
                     .unwrap_or("");
-                let fence = CodeFence {
-                    lang: lang.to_string(),
-                    code: String::new(),
-                    closed: false,
-                };
-                open = Some((fence, closing_line(&body[range])));
+                open = OpenFence::new(lang, body, range.start);
             }
             Event::Text(t) => {
-                if let Some((fence, _)) = &mut open {
+                if let Some(fence) = &mut open {
                     fence.code.push_str(&t);
+                    fence.content_end = fence.content_end.max(range.end);
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some((mut fence, closer)) = open.take() {
-                    // A candidate closer the parser kept as content closes nothing.
-                    let last = fence.code.trim_end().lines().next_back().map(line_core);
-                    fence.closed = closer.is_some_and(|c| last != Some(c));
-                    fence.code = fence.code.trim().to_string();
-                    fences.push(fence);
+                if let Some(fence) = open.take() {
+                    fences.push(fence.finish(body, range.end));
                 }
             }
             _ => {}
@@ -147,25 +138,60 @@ pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
     fences
 }
 
-/// A line without its container prefix (spaces, tabs, `>`) and trailing whitespace.
-fn line_core(line: &str) -> &str {
-    line.trim_start_matches([' ', '\t', '>']).trim_end()
+/// A fenced code block being read.
+struct OpenFence {
+    lang: String,
+    code: String,
+    /// The opening fence's character and run length.
+    fence: (char, usize),
+    /// The end of the content read so far: past the opening line, then past the last
+    /// text the parser emitted.
+    content_end: usize,
 }
 
-/// The last line of a fenced code block's source when it can close the fence: past
-/// the opening line, and, without its container prefix, a run of the opening fence's
-/// character at least as long as the opening run.
-fn closing_line(block: &str) -> Option<&str> {
-    let mut lines = block.trim_end().lines();
-    let first = lines.next()?;
-    let start = first.find(['`', '~'])?;
-    let fence_char = first[start..].chars().next()?;
-    let opening = first[start..]
-        .chars()
-        .take_while(|&c| c == fence_char)
-        .count();
-    let last = line_core(lines.next_back()?);
-    (last.chars().count() >= opening && last.chars().all(|c| c == fence_char)).then_some(last)
+impl OpenFence {
+    /// The fence whose opening line starts the block at `start`, or `None` when that
+    /// line holds no fence run.
+    fn new(lang: &str, body: &str, start: usize) -> Option<Self> {
+        let block = &body[start..];
+        let line_end = block.find(['\n', '\r']).unwrap_or(block.len());
+        let first = &block[..line_end];
+        let run_start = first.find(['`', '~'])?;
+        let fence_char = first[run_start..].chars().next()?;
+        let run = first[run_start..]
+            .chars()
+            .take_while(|&c| c == fence_char)
+            .count();
+        let after_line = match &block.as_bytes()[line_end..] {
+            [b'\r', b'\n', ..] => line_end + 2,
+            [_, ..] => line_end + 1,
+            [] => line_end,
+        };
+        Some(Self {
+            lang: lang.to_string(),
+            code: String::new(),
+            fence: (fence_char, run),
+            content_end: start + after_line,
+        })
+    }
+
+    /// The finished fence for a block ending at `end`. It is closed when the source
+    /// the parser did not emit as content holds a closing run: the opening fence's
+    /// character, at least as long as the opening run, alone on its line once the
+    /// container prefix (spaces, tabs, `>`) and trailing whitespace are removed.
+    fn finish(self, body: &str, end: usize) -> CodeFence {
+        let (fence_char, run) = self.fence;
+        let tail = body.get(self.content_end..end).unwrap_or("");
+        let closed = tail.split(['\n', '\r']).any(|line| {
+            let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+            line.chars().count() >= run && line.chars().all(|c| c == fence_char)
+        });
+        CodeFence {
+            lang: self.lang,
+            code: self.code.trim().to_string(),
+            closed,
+        }
+    }
 }
 
 /// Extracts a concept's executable program: the closed fenced code blocks whose
@@ -707,22 +733,32 @@ And [Config](config.md#section)."#;
             "```js\ncode()\n    ```",          // indented four: content
             "~~~js\ncode()\n> ~~~",            // `>` is content here
             "```js\ncode()\n```\t\n",          // not a closer to the parser
+            "> ```js\n> code()\nprose\n",      // cut off by its container
         ] {
             assert_eq!(extract_program(body, js), None, "{body:?}");
         }
-        for body in [
-            "```js\ncode()\n````\n",
-            "- ```js\n  code()\n  ```\n",
-            "> ```js\n> code()\n> ```\n",
-            "```js\r\ncode()\r\n```\r\n",
-            "```js\ncode()\n```",
+    }
+
+    #[test]
+    fn a_closed_fence_is_a_program() {
+        let js = Some(&ScriptEngine::QuickJs);
+        for (body, code) in [
+            ("```js\ncode()\n````\n", "code()"),
+            ("- ```js\n  code()\n  ```\n", "code()"),
+            ("> ```js\n> code()\n> ```\n", "code()"),
+            ("```js\r\ncode()\r\n```\r\n", "code()"),
+            ("```js\ncode()\n```", "code()"),
+            // The last content line looks like a closer, but the real closer follows.
+            ("```js\ncode()\n    ```\n```\n", "code()\n    ```"),
+            ("```js\ncode()\n> ```\n```\n", "code()\n> ```"),
+            ("```js\ncode()\n```\t\n```\n", "code()\n```"),
+            ("````js\ncode()\n```\n````\n", "code()\n```"),
         ] {
-            assert_eq!(
-                extract_program(body, js).as_deref(),
-                Some("code()"),
-                "{body:?}"
-            );
+            assert_eq!(extract_program(body, js).as_deref(), Some(code), "{body:?}");
         }
+        assert!(extract_code_fences("```js\n```\n")[0].closed);
+        // pulldown-cmark ends no fence opener at a bare `\r`: the opener is paragraph text.
+        assert!(extract_program("```js\rcode()\r```\r", js).is_none());
     }
 
     #[test]

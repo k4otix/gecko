@@ -19,8 +19,8 @@ use typedb_driver::answer::ConceptRow;
 use crate::db::router::{DbError, query_failed};
 use crate::db::validate_schema_label;
 
-/// The belief-tier types of a schema: the root's subtype closure and the
-/// relations whose roles only that closure plays.
+/// The belief-tier types of a schema: the root types' subtype closures and the
+/// relations whose roles only those closures play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeliefTierSurface {
     /// The union of the reflexive `sub` closures of the root types.

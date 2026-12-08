@@ -185,3 +185,14 @@ Verification: `cargo nextest run --workspace --exclude js-sandbox --no-default-f
 - **Language tag:** the leading word characters of the info string, as the old regex read it
   (```` ```js{1} ```` and ```` ```js,ignore ```` are `js`).
 - A link inside image alt text is not a link; `@doc(` is not a call.
+
+## External review — folded in
+
+- **Closed fences by offset:** the check reads only the source the parser did not emit as
+  content (past the last `Text` of the block), so a closed fence whose last content line looks
+  like a closer stays closed. A bare `\r` ends no fence opener in pulldown-cmark 0.13.6 (the
+  opener is paragraph text), so such a body has no fence; a test pins that.
+- `split` enters a `return` only on the whole word (`return-code` is not one); the image depth
+  counter saturates; `file_to_concept_id`'s non-UTF-8 refusal is tested in memory; tests pin an
+  empty and an unknown later root and the `DuplicateConceptId` → `InvalidInput` mapping;
+  KNOWN-LIMITATIONS' reader version, footnote rules and guard read count are current.

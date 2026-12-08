@@ -139,6 +139,21 @@ async fn surface_without_the_root_is_an_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surface_of_no_roots_or_an_unknown_later_root_is_an_error() {
+    let db = schema_db("gecko_test_surface", true).await;
+    let mut router = db.router();
+    let tx = router.begin_read().await.expect("read tx");
+    match belief_tier_surface(&tx, &[]).await {
+        Err(DbError::Schema(m)) => assert_eq!(m, "no belief-tier root type"),
+        other => panic!("expected a schema error for no roots; got {other:?}"),
+    }
+    match belief_tier_surface(&tx, &["memory-item", "no-such-type"]).await {
+        Err(DbError::Schema(m)) => assert!(m.contains("no-such-type"), "{m}"),
+        other => panic!("expected a schema error naming the unknown root; got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fingerprint_of_an_empty_surface_is_an_error() {
     let db = schema_db("gecko_test_surface", true).await;
     let mut router = db.router();
