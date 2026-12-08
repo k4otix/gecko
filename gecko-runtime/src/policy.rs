@@ -92,9 +92,21 @@ pub struct AllowedRoots(Vec<PathBuf>);
 #[derive(Debug, Clone)]
 pub struct CheckedDir(PathBuf);
 
-/// A canonical regular file [`AllowedRoots::check_file`] accepted.
+/// A canonical regular file [`AllowedRoots::check_file`] accepted, with the root it
+/// lies under.
 #[derive(Debug, Clone)]
-pub struct CheckedFile(PathBuf);
+pub struct CheckedFile {
+    root: PathBuf,
+    rel: PathBuf,
+    path: PathBuf,
+}
+
+/// A regular file opened under its allowed root by [`CheckedFile::open`].
+#[derive(Debug)]
+pub struct OpenedFile {
+    file: std::fs::File,
+    path: PathBuf,
+}
 
 impl AllowedRoots {
     /// Canonicalizes `roots`, each of which must be an absolute path to an existing
@@ -142,13 +154,13 @@ impl AllowedRoots {
         self
     }
 
-    /// Canonicalizes an absolute `raw` and returns it if it lies under a root and
-    /// `wanted` accepts its metadata; every refusal is [`PATH_REFUSED`].
+    /// Canonicalizes an absolute `raw` and returns it, with the root it lies under,
+    /// if `wanted` accepts its metadata; every refusal is [`PATH_REFUSED`].
     async fn check(
         &self,
         raw: &str,
         wanted: fn(&std::fs::Metadata) -> bool,
-    ) -> Result<PathBuf, RuntimeError> {
+    ) -> Result<(PathBuf, PathBuf), RuntimeError> {
         if !Path::new(raw).is_absolute() {
             return Err(path_refused());
         }
@@ -159,10 +171,9 @@ impl AllowedRoots {
             .await
             .map(|m| wanted(&m))
             .unwrap_or(false);
-        if kind_ok && self.0.iter().any(|root| canonical.starts_with(root)) {
-            Ok(canonical)
-        } else {
-            Err(path_refused())
+        match self.0.iter().find(|root| canonical.starts_with(root)) {
+            Some(root) if kind_ok => Ok((canonical, root.clone())),
+            _ => Err(path_refused()),
         }
     }
 
@@ -170,14 +181,17 @@ impl AllowedRoots {
     pub async fn check_dir(&self, raw: &str) -> Result<CheckedDir, RuntimeError> {
         self.check(raw, std::fs::Metadata::is_dir)
             .await
-            .map(CheckedDir)
+            .map(|(path, _)| CheckedDir(path))
     }
 
     /// Accepts an absolute `raw` only as a regular file under one of the roots.
     pub async fn check_file(&self, raw: &str) -> Result<CheckedFile, RuntimeError> {
-        self.check(raw, std::fs::Metadata::is_file)
-            .await
-            .map(CheckedFile)
+        let (path, root) = self.check(raw, std::fs::Metadata::is_file).await?;
+        let rel = path
+            .strip_prefix(&root)
+            .map_err(|_| path_refused())?
+            .to_path_buf();
+        Ok(CheckedFile { root, rel, path })
     }
 }
 
@@ -211,16 +225,112 @@ impl CheckedDir {
 impl CheckedFile {
     /// The canonical file.
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
-    /// Confirms, just before the file is read, that its last component is still a
-    /// regular file and not a symlink; a refusal is [`PATH_REFUSED`]. An intermediate
-    /// component swapped for a symlink is not caught, and the leaf can still be
-    /// swapped between this check and the read.
-    pub async fn recheck(&self) -> Result<(), RuntimeError> {
-        recheck_leaf(&self.0, std::fs::Metadata::is_file).await
+    /// Opens the file for reading by walking down from its root without following
+    /// any symlink, so a component swapped since the check cannot redirect the open
+    /// outside the root; a refusal, a non-regular file included, is
+    /// [`PATH_REFUSED`]. On a non-Unix target the leaf is rechecked and the path
+    /// opened, and an intermediate component swapped for a symlink is not caught.
+    pub async fn open(&self) -> Result<OpenedFile, RuntimeError> {
+        let (root, rel, path) = (self.root.clone(), self.rel.clone(), self.path.clone());
+        #[cfg(not(unix))]
+        recheck_leaf(&path, std::fs::Metadata::is_file).await?;
+        let file = crate::ops::blocking("checked file open", move || open_beneath(&root, &rel))
+            .await?
+            .map_err(|_| path_refused())?;
+        Ok(OpenedFile { file, path })
     }
+}
+
+impl OpenedFile {
+    /// The canonical path the file was opened at.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The open file.
+    pub fn into_file(self) -> std::fs::File {
+        self.file
+    }
+}
+
+/// Opens the regular file `rel` under `root`: the root, then each directory with
+/// `O_NOFOLLOW`, then the leaf with `O_NOFOLLOW | O_NONBLOCK`, so no symlink is
+/// followed and a FIFO cannot block the open. Every descriptor is close-on-exec.
+#[cfg(unix)]
+fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn c_path(bytes: &[u8]) -> std::io::Result<CString> {
+        CString::new(bytes).map_err(|_| std::io::ErrorKind::InvalidInput.into())
+    }
+    fn owned(fd: libc::c_int) -> std::io::Result<OwnedFd> {
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` was just returned by a successful open and is owned here.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    let names: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        })
+        .collect::<std::io::Result<_>>()?;
+    let Some((leaf, parents)) = names.split_last() else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let root = c_path(root.as_os_str().as_bytes())?;
+    // SAFETY: `root` is a valid NUL-terminated path.
+    let mut dir = owned(unsafe {
+        libc::open(
+            root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })?;
+    for name in parents {
+        let name = c_path(name.as_bytes())?;
+        // SAFETY: `dir` is an open directory and `name` a valid NUL-terminated name.
+        dir = owned(unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+    }
+    let leaf = c_path(leaf.as_bytes())?;
+    // SAFETY: as above.
+    let fd = owned(unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    })?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// Opens `root.join(rel)`; the caller has rechecked the leaf.
+#[cfg(not(unix))]
+fn open_beneath(root: &Path, rel: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(root.join(rel))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -376,7 +486,8 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         let checked = roots.check_file(s(&file)).await.unwrap();
         assert_eq!(checked.path(), std::fs::canonicalize(&file).unwrap());
-        checked.recheck().await.unwrap();
+        let opened = checked.open().await.unwrap();
+        assert_eq!(opened.path(), checked.path());
         assert_refused(roots.check_dir(s(&file)).await.unwrap_err());
         assert_refused(roots.check_file(s(dir.path())).await.unwrap_err());
     }
@@ -483,7 +594,7 @@ mod tests {
         std::fs::remove_file(checked.path()).unwrap();
         std::fs::write(outside.path().join("g"), "y").unwrap();
         std::os::unix::fs::symlink(outside.path().join("g"), checked.path()).unwrap();
-        assert_refused(checked.recheck().await.unwrap_err());
+        assert_refused(checked.open().await.unwrap_err());
     }
 
     #[tokio::test]
@@ -497,7 +608,94 @@ mod tests {
         std::fs::write(dir.path().join("f"), "x").unwrap();
         let checked = roots.check_file(s(&dir.path().join("f"))).await.unwrap();
         std::fs::remove_file(checked.path()).unwrap();
-        assert_refused(checked.recheck().await.unwrap_err());
+        assert_refused(checked.open().await.unwrap_err());
+    }
+
+    /// The text of the file `checked` opens.
+    async fn opened_text(checked: &CheckedFile) -> Result<String, RuntimeError> {
+        use std::io::Read;
+        let mut text = String::new();
+        checked
+            .open()
+            .await?
+            .into_file()
+            .read_to_string(&mut text)
+            .unwrap();
+        Ok(text)
+    }
+
+    #[tokio::test]
+    async fn open_reads_a_nested_file() {
+        let (dir, roots) = root();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/b/f"), "nested").unwrap();
+        let checked = roots
+            .check_file(s(&dir.path().join("a/b/f")))
+            .await
+            .unwrap();
+        assert_eq!(opened_text(&checked).await.unwrap(), "nested");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_a_parent_swapped_for_a_symlink() {
+        let (dir, roots) = root();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a/f"), "inside").unwrap();
+        std::fs::write(outside.path().join("f"), "outside").unwrap();
+        let checked = roots.check_file(s(&dir.path().join("a/f"))).await.unwrap();
+        std::fs::rename(dir.path().join("a"), dir.path().join("a-moved")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("a")).unwrap();
+        assert_refused(opened_text(&checked).await.unwrap_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_a_parent_swapped_for_an_in_root_symlink() {
+        let (dir, roots) = root();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        std::fs::write(dir.path().join("a/f"), "a").unwrap();
+        std::fs::write(dir.path().join("b/f"), "b").unwrap();
+        let checked = roots.check_file(s(&dir.path().join("a/f"))).await.unwrap();
+        std::fs::rename(dir.path().join("a"), dir.path().join("a-moved")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("b"), dir.path().join("a")).unwrap();
+        assert_refused(opened_text(&checked).await.unwrap_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_through_an_in_root_symlink_opens_its_canonical_file() {
+        let (dir, roots) = root();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        std::fs::write(dir.path().join("b/f"), "b").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("b"), dir.path().join("link")).unwrap();
+        let checked = roots
+            .check_file(s(&dir.path().join("link/f")))
+            .await
+            .unwrap();
+        let opened = checked.open().await.unwrap();
+        assert_eq!(
+            opened.path(),
+            std::fs::canonicalize(dir.path().join("b/f")).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_refuses_a_leaf_swapped_for_a_fifo() {
+        let (dir, roots) = root();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        let checked = roots.check_file(s(&file)).await.unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(5), checked.open())
+            .await
+            .expect("the open does not hang");
+        assert_refused(opened.unwrap_err());
     }
 
     #[test]

@@ -247,7 +247,7 @@ mod cyber {
         )
     }
 
-    /// A STIX sync's work: confirms the file is still one, then syncs it into `db`.
+    /// A STIX sync's work: opens the file under its root, then syncs it into `db`.
     pub(crate) async fn stix_sync_work(
         rt: GeckoRuntime,
         db: String,
@@ -255,24 +255,24 @@ mod cyber {
         bundle_name: Option<String>,
         obs: Arc<dyn Observer>,
     ) -> Result<JobResult, RuntimeError> {
-        checked.recheck().await?;
+        let opened = checked.open().await?;
         rt.database(db)
             .with_observer(obs)
-            .sync_stix(checked.path(), bundle_name.as_deref())
+            .sync_stix(opened, bundle_name.as_deref())
             .await
             .map(JobResult::SyncStix)
     }
 
-    /// A sensor sync's work: confirms the file is still one, then syncs it into `db`.
+    /// A sensor sync's work: opens the file under its root, then syncs it into `db`.
     pub(crate) async fn sensors_sync_work(
         db: Database,
         checked: CheckedFile,
         bundle_name: Option<String>,
         obs: Arc<dyn Observer>,
     ) -> Result<JobResult, RuntimeError> {
-        checked.recheck().await?;
+        let opened = checked.open().await?;
         db.with_observer(obs)
-            .sync_sensors(checked.path(), bundle_name.as_deref())
+            .sync_sensors(opened, bundle_name.as_deref())
             .await
             .map(JobResult::SyncSensors)
     }

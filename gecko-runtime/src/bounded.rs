@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::RuntimeError;
 use crate::ops::{blocking, read_failure};
+use crate::policy::OpenedFile;
 
 /// The most bytes a STIX bundle may hold; Enterprise ATT&CK is about 45 MiB.
 pub const MAX_STIX_BYTES: u64 = 128 * 1024 * 1024;
@@ -69,6 +70,14 @@ pub(crate) async fn read_bounded(
 pub enum InputFile {
     /// A path, opened and canonicalized when read.
     Path(PathBuf),
+    /// A file [`CheckedFile::open`](crate::policy::CheckedFile::open) opened.
+    Opened(OpenedFile),
+}
+
+impl From<OpenedFile> for InputFile {
+    fn from(file: OpenedFile) -> Self {
+        InputFile::Opened(file)
+    }
 }
 
 impl From<&Path> for InputFile {
@@ -88,6 +97,7 @@ impl InputFile {
     pub fn path(&self) -> &Path {
         match self {
             InputFile::Path(path) => path,
+            InputFile::Opened(file) => file.path(),
         }
     }
 
@@ -115,6 +125,13 @@ impl InputFile {
                     .await??
                 };
                 Ok((read_bounded(file, max, field).await?, canonical))
+            }
+            InputFile::Opened(opened) => {
+                let canonical = opened.path().to_path_buf();
+                Ok((
+                    read_bounded(opened.into_file(), max, field).await?,
+                    canonical,
+                ))
             }
         }
     }
