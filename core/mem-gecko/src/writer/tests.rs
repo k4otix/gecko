@@ -3998,3 +3998,197 @@ fn the_agent_cap_is_never_the_first_assert_refusal() {
         }
     }
 }
+
+/// Why the supersede matrix's oracle expects a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupersedeRefusal {
+    Method,
+    Ceiling,
+    Cap,
+    Confidence,
+    Unreadable,
+    LessEntrenched,
+}
+
+/// The supersede checks as stated, independent of the writer. `Ok` is the new
+/// belief's resolved tier. `old` is the superseded belief's tier as the caller reads
+/// it (`None` when unreadable). A refusal carries whether it comes before the read.
+fn expected_supersede(
+    policy: WritePolicy,
+    method: Option<DerivationMethod>,
+    explicit: Option<Entrenchment>,
+    old: Option<Entrenchment>,
+    confidence: f64,
+) -> std::result::Result<Entrenchment, (SupersedeRefusal, bool)> {
+    use DerivationMethod::*;
+    use Entrenchment as E;
+    use SupersedeRefusal as R;
+    let agent = policy == WritePolicy::Agent;
+    let mut draft = explicit;
+    if let Some(m) = method {
+        if agent && !matches!(m, LlmSynthesis | ExternalTool) {
+            return Err((R::Method, true));
+        }
+        let default = match m {
+            HumanAssertion => E::UserStated,
+            LlmSynthesis => E::Llm,
+            _ => E::ToolDerived,
+        };
+        let ceiling = if m == HumanAssertion {
+            E::Axiom
+        } else {
+            default
+        };
+        let tier = explicit.unwrap_or(default);
+        if tier.strength() > ceiling.strength() {
+            return Err((R::Ceiling, true));
+        }
+        draft = Some(tier);
+    }
+    // An agent's new belief never inherits: its tier is explicit or `llm`, checked
+    // against the cap and the `llm` confidence rule before the read.
+    let capped = agent.then(|| draft.unwrap_or(E::Llm));
+    if let Some(tier) = capped {
+        if tier.strength() > E::ToolDerived.strength() {
+            return Err((R::Cap, true));
+        }
+        if tier == E::Llm && confidence >= 1.0 {
+            return Err((R::Confidence, true));
+        }
+        if old.is_none() {
+            return Err((R::Unreadable, false));
+        }
+    }
+    let new_tier = capped.or(draft);
+    let resolved = new_tier.or(old).unwrap_or(E::Inferred);
+    if capped.is_none() && resolved == E::Llm && confidence >= 1.0 {
+        return Err((R::Confidence, false));
+    }
+    if let (Some(t), Some(o)) = (new_tier, old)
+        && t.strength() < o.strength()
+    {
+        return Err((R::LessEntrenched, false));
+    }
+    Ok(resolved)
+}
+
+/// Regression test: every policy × method (or none) × requested tier (or none) ×
+/// stored tier (or unreadable) × confidence meets the stated supersede rules, and a
+/// refused supersede writes nothing (and reads nothing when refused before the read).
+#[tokio::test]
+async fn supersede_prechecks_match_the_stated_rules() {
+    let methods: Vec<Option<DerivationMethod>> = std::iter::once(None)
+        .chain(DerivationMethod::ALL.into_iter().map(Some))
+        .collect();
+    let tiers: Vec<Option<Entrenchment>> = std::iter::once(None)
+        .chain(Entrenchment::ALL.into_iter().map(Some))
+        .collect();
+    for policy in WritePolicy::ALL {
+        for &method in &methods {
+            for &explicit in &tiers {
+                for &old in &tiers {
+                    for confidence in [1.0, 0.5] {
+                        let case =
+                            format!("{policy:?} {method:?} {explicit:?} old={old:?} {confidence}");
+                        let store = Arc::new(RecordingGraphStore {
+                            read_reply: old
+                                .map(|t| vec![serde_json::json!({ "e": t.as_str() })])
+                                .unwrap_or_default(),
+                            ..Default::default()
+                        });
+                        let w = MemWriter::without_index(store.clone()).with_write_policy(policy);
+                        let draft = BeliefDraft {
+                            entrenchment: explicit,
+                            confidence: Some(confidence),
+                            ..belief()
+                        };
+                        let got = w
+                            .supersede_with(
+                                &ctx(),
+                                MemId::new("mem/bel/old"),
+                                draft,
+                                "revised",
+                                SupersedeMode::Correction,
+                                method,
+                            )
+                            .await;
+                        let writes = store.writes.lock().unwrap().len();
+                        let reads = *store.reads.lock().unwrap();
+                        match expected_supersede(policy, method, explicit, old, confidence) {
+                            Ok(_) => {
+                                assert!(got.is_ok(), "{case}: {:?}", got.err());
+                                assert!(writes > 0, "{case}: an allowed supersede writes");
+                            }
+                            Err((why, before_read)) => {
+                                let words = match why {
+                                    SupersedeRefusal::Method => "cannot be derived by",
+                                    SupersedeRefusal::Ceiling => "may claim at most",
+                                    SupersedeRefusal::Cap => "an agent cannot write",
+                                    SupersedeRefusal::Confidence => "below 1.0",
+                                    SupersedeRefusal::Unreadable => "is not readable as this actor",
+                                    SupersedeRefusal::LessEntrenched => {
+                                        "cannot supersede a more-entrenched"
+                                    }
+                                };
+                                match (&got, why) {
+                                    (
+                                        Err(EpistemicError::InvalidInput(msg)),
+                                        SupersedeRefusal::Confidence,
+                                    ) => assert!(msg.contains(words), "{case}: {msg}"),
+                                    (Err(EpistemicError::EntrenchmentViolation(msg)), _)
+                                        if why != SupersedeRefusal::Confidence =>
+                                    {
+                                        assert!(msg.contains(words), "{case}: {why:?}: {msg}")
+                                    }
+                                    _ => panic!("{case}: expected {why:?}, got {:?}", got.err()),
+                                }
+                                assert_eq!(writes, 0, "{case}: a refused supersede writes nothing");
+                                if before_read {
+                                    assert_eq!(reads, 0, "{case}: refused before the read");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Regression test: the retract cap over every stored tier (or unreadable, or a
+/// failed read) × caller cap (or none) × policy. With no cap from either side the
+/// writer runs no check.
+#[test]
+fn retract_cap_verdict_matrix() {
+    let tiers: Vec<Option<Entrenchment>> = std::iter::once(None)
+        .chain(Entrenchment::ALL.into_iter().map(Some))
+        .collect();
+    let id = MemId::new("mem/bel/x");
+    for policy in WritePolicy::ALL {
+        for &cap in &tiers {
+            let Some(cap) = WritePolicy::stricter_cap(cap, policy.tier_cap()) else {
+                assert_eq!((cap, policy), (None, WritePolicy::Unrestricted));
+                continue;
+            };
+            for &stored in &tiers {
+                let case = format!("{policy:?} cap={cap:?} stored={stored:?}");
+                match (stored, super::beliefs::cap_verdict(&id, Ok(stored), cap)) {
+                    (None, Err(EpistemicError::EntrenchmentViolation(msg))) => {
+                        assert!(msg.contains("not readable"), "{case}: {msg}")
+                    }
+                    (Some(t), Err(EpistemicError::EntrenchmentViolation(msg)))
+                        if t.strength() > cap.strength() =>
+                    {
+                        assert!(msg.contains("above"), "{case}: {msg}")
+                    }
+                    (Some(t), Ok(())) if t.strength() <= cap.strength() => {}
+                    (_, got) => panic!("{case}: got {got:?}"),
+                }
+            }
+            assert!(matches!(
+                super::beliefs::cap_verdict(&id, Err(EpistemicError::Storage("down".into())), cap),
+                Err(EpistemicError::Storage(_))
+            ));
+        }
+    }
+}
