@@ -9,20 +9,37 @@ pub fn is_scope_part(s: &str) -> bool {
 }
 
 /// A granted scope: the extension and the function of the one host call it permits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Its halves always pass [`is_scope_part`], so no two calls share a scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Scope {
-    pub ext: String,
-    pub func: String,
+    ext: String,
+    func: String,
 }
 
 impl Scope {
-    /// Parses `ext:func`, with exactly one `:` and both halves passing [`is_scope_part`].
-    pub fn parse(s: &str) -> Option<Scope> {
+    /// Splits `ext:func` into its halves without allocating: exactly one `:`, and both
+    /// halves passing [`is_scope_part`].
+    pub fn parse_parts(s: &str) -> Option<(&str, &str)> {
         let (ext, func) = s.split_once(':')?;
-        (is_scope_part(ext) && is_scope_part(func)).then(|| Scope {
+        (is_scope_part(ext) && is_scope_part(func)).then_some((ext, func))
+    }
+
+    /// Parses `ext:func` by the rule of [`Scope::parse_parts`].
+    pub fn parse(s: &str) -> Option<Scope> {
+        Scope::parse_parts(s).map(|(ext, func)| Scope {
             ext: ext.to_string(),
             func: func.to_string(),
         })
+    }
+
+    /// The extension half.
+    pub fn ext(&self) -> &str {
+        &self.ext
+    }
+
+    /// The function half.
+    pub fn func(&self) -> &str {
+        &self.func
     }
 
     /// Whether this scope permits the host call `func` on extension `ext`.
@@ -103,6 +120,20 @@ mod tests {
         for s in ["", "a:b", "a b", "a\u{00A0}b"] {
             assert!(!is_scope_part(s), "{s:?}");
         }
+    }
+
+    #[test]
+    fn parse_parts_borrows_the_halves() {
+        assert_eq!(Scope::parse_parts("mem:recall"), Some(("mem", "recall")));
+        for s in ["", "bare", "a:b:c", "mem: recall"] {
+            assert_eq!(Scope::parse_parts(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn accessors_return_the_halves() {
+        let s = Scope::parse("mem:recall").unwrap();
+        assert_eq!((s.ext(), s.func()), ("mem", "recall"));
     }
 
     #[test]

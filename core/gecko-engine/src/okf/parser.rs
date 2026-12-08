@@ -1179,7 +1179,7 @@ fn take_tags(
 }
 
 /// Takes `scopes` out of `map`. It grants S3 capabilities, so only an absent key or a
-/// YAML list of `ext:func` strings ([`Scope::parse`]) is accepted; any other value,
+/// YAML list of `ext:func` strings ([`Scope::parse_parts`]) is accepted; any other value,
 /// `null` included, is refused with the value as written.
 fn take_scopes(
     map: &mut HashMap<String, serde_yaml::Value>,
@@ -1188,7 +1188,10 @@ fn take_scopes(
     let Some(v) = map.remove("scopes") else {
         return Ok(Vec::new());
     };
-    let valid = |item: &serde_yaml::Value| item.as_str().is_some_and(|s| Scope::parse(s).is_some());
+    let valid = |item: &serde_yaml::Value| {
+        item.as_str()
+            .is_some_and(|s| Scope::parse_parts(s).is_some())
+    };
     match &v {
         serde_yaml::Value::Sequence(seq) if seq.iter().all(valid) => Ok(seq
             .iter()
