@@ -2066,6 +2066,51 @@ mod prop_tests {
         ]
     }
 
+    /// Characters JSON escaping treats differently: the short escapes, other
+    /// control characters (six bytes each), and multi-byte characters.
+    pub(super) fn escape_heavy_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            proptest::sample::select(vec![
+                '"', '\\', '\u{08}', '\u{0c}', '\n', '\r', '\t', '\u{7f}', '/', 'é', '\u{2028}',
+                '😀', 'a',
+            ]),
+            proptest::char::range('\u{0}', '\u{1f}'),
+            any::<char>(),
+        ]
+    }
+
+    pub(super) fn escape_heavy_string(max: usize) -> impl Strategy<Value = String> {
+        proptest::collection::vec(escape_heavy_char(), 0..=max)
+            .prop_map(|cs| cs.into_iter().collect())
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn escaped_len_matches_serde_json(s in escape_heavy_string(64)) {
+            prop_assert_eq!(escaped_len(&s) + 2, serde_json::to_string(&s).unwrap().len());
+        }
+
+        #[test]
+        fn cut_head_keeps_the_longest_head_within_budget(
+            s in escape_heavy_string(64),
+            budget in 0usize..=400,
+        ) {
+            let cut = cut_head(s.clone(), budget);
+            prop_assert!(s.starts_with(&cut));
+            prop_assert!(escaped_len(&cut) <= budget);
+            if escaped_len(&s) <= budget {
+                prop_assert_eq!(&cut, &s);
+            } else {
+                let next = s[cut.len()..].chars().next().expect("a cut string has more");
+                let mut longer = cut.clone();
+                longer.push(next);
+                prop_assert!(escaped_len(&longer) > budget);
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(crate::prop::prop_config(64))]
 
