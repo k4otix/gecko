@@ -24,6 +24,7 @@ fn write_config(dir: &Path) -> std::path::PathBuf {
 
 fn gecko(dir: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"));
+    cmd.env_remove("GECKO_TYPEDB_PASSWORD");
     cmd.arg("--config")
         .arg(write_config(dir))
         .env("GECKO_CACHE_DIR", dir.join("cache"));

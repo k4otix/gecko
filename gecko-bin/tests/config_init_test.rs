@@ -5,7 +5,9 @@
 use std::process::Command;
 
 fn gecko() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_gecko"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gecko"));
+    cmd.env_remove("GECKO_TYPEDB_PASSWORD");
+    cmd
 }
 
 #[test]

@@ -18,6 +18,7 @@ fn a_missing_bundle_announces_the_parse_and_fails_on_it() {
 
     for database in [None, Some("gecko_test_sync_missing_bundle")] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gecko"));
+        cmd.env_remove("GECKO_TYPEDB_PASSWORD");
         cmd.arg("--config").arg(&config).arg("sync").arg(&missing);
         if let Some(name) = database {
             cmd.arg("--database").arg(name);

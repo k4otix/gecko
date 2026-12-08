@@ -32,6 +32,7 @@ fn up_reports_rejected_credentials_instead_of_spawning_a_second_server() {
     .unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_gecko"))
+        .env_remove("GECKO_TYPEDB_PASSWORD")
         .env("GECKO_CACHE_DIR", &cache)
         .arg("--config")
         .arg(&config)

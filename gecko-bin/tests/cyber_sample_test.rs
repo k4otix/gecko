@@ -125,6 +125,7 @@ impl Cli {
 
     async fn gecko(&self, args: &[&str]) -> Output {
         tokio::process::Command::new(env!("CARGO_BIN_EXE_gecko"))
+            .env_remove("GECKO_TYPEDB_PASSWORD")
             .current_dir(REPO_ROOT)
             .arg("--config")
             .arg(&self.config)
