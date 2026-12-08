@@ -9,12 +9,15 @@ use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::syncer::bundle::SyncResult;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "cyber")]
+use crate::bounded::{InputFile, MAX_SENSOR_BYTES, MAX_STIX_BYTES};
 use crate::error::RuntimeError;
 use crate::observer::{BundleKind, Observer, RuntimeEvent};
 use crate::ops::lifecycle::parse_error;
 #[cfg(feature = "cyber")]
 use crate::ops::sync_bundle_applied;
 use crate::ops::{blocking, sync_manifest};
+use crate::policy::CheckedDir;
 use crate::{Database, Extensions, GeckoRuntime, RuntimeInner};
 
 /// The bundle name a STIX import gets when none is given.
@@ -54,13 +57,6 @@ pub struct SyncSensorsOutcome {
     pub result: SyncResult,
     /// What the file declares that ATT&CK does not use.
     pub notices: Vec<String>,
-}
-
-/// Classifies a failure to read an input file: a file that does not exist is
-/// [`RuntimeError::NotFound`], any other failure [`RuntimeError::Io`].
-#[cfg(feature = "cyber")]
-fn read_error(context: &str, path: &Path, err: std::io::Error) -> RuntimeError {
-    crate::ops::read_failure("file", context, path, err.kind(), err)
 }
 
 /// Replaces a concept-ID collision from a STIX import with STIX guidance: imports
@@ -155,6 +151,32 @@ impl Database {
         self.sync_prepared(prepared).await
     }
 
+    /// Parses and syncs the OKF bundle directory `checked`, confirming it is still the
+    /// directory checked before the parse and again before anything is written; a
+    /// directory swapped meanwhile is refused with [`PATH_REFUSED`](crate::policy::PATH_REFUSED)
+    /// and nothing is written.
+    pub async fn sync_okf_checked(
+        &self,
+        checked: &CheckedDir,
+    ) -> Result<SyncOkfOutcome, RuntimeError> {
+        self.sync_okf_checked_with(checked, || {}).await
+    }
+
+    /// [`Database::sync_okf_checked`], running `after_parse` between the parse and the
+    /// second check. For tests that swap the directory during the parse.
+    #[doc(hidden)]
+    pub async fn sync_okf_checked_with(
+        &self,
+        checked: &CheckedDir,
+        after_parse: impl FnOnce(),
+    ) -> Result<SyncOkfOutcome, RuntimeError> {
+        checked.recheck().await?;
+        let prepared = prepare_okf(&self.inner, self.observer.as_ref(), checked.path()).await?;
+        after_parse();
+        checked.recheck().await?;
+        self.sync_prepared(prepared).await
+    }
+
     /// Syncs a bundle [`GeckoRuntime::prepare_okf_sync`] parsed, ensuring the
     /// schema first. The parser's warnings are reported before anything touches the
     /// database. A bundle another runtime prepared is refused.
@@ -212,9 +234,10 @@ impl Database {
     #[cfg(feature = "cyber")]
     pub async fn sync_stix(
         &self,
-        bundle_path: &Path,
+        source: impl Into<InputFile>,
         bundle_name: Option<&str>,
     ) -> Result<SyncStixOutcome, RuntimeError> {
+        let source = source.into();
         let extensions = self.inner.extensions()?;
         require_cyber(&extensions)?;
         if let Some(name) = bundle_name {
@@ -222,11 +245,11 @@ impl Database {
         }
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Stix,
-            path: bundle_path.to_path_buf(),
+            path: source.path().to_path_buf(),
         });
-        let bundle_json = tokio::fs::read_to_string(bundle_path)
-            .await
-            .map_err(|e| read_error("Failed to read STIX JSON", bundle_path, e))?;
+        let (bundle_json, canonical) = source
+            .read(MAX_STIX_BYTES, "bundle_path", "Failed to read STIX JSON")
+            .await?;
         let (mut manifest, rels, writes) = blocking("STIX conversion", move || {
             cyber_gecko::stix::to_okf(&bundle_json).map(|(manifest, rels)| {
                 let writes = cyber_gecko::stix::cyber_post_sync(&rels);
@@ -241,11 +264,7 @@ impl Database {
         if let Some(name) = bundle_name {
             manifest.bundle_name = name.to_string();
         }
-        manifest.bundle_path = tokio::fs::canonicalize(bundle_path)
-            .await
-            .map_err(|e| RuntimeError::io("Failed to resolve STIX file path", e))?
-            .to_string_lossy()
-            .into_owned();
+        manifest.bundle_path = canonical.to_string_lossy().into_owned();
 
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Stix,
@@ -290,9 +309,10 @@ impl Database {
     #[cfg(feature = "cyber")]
     pub async fn sync_sensors(
         &self,
-        file: &Path,
+        source: impl Into<InputFile>,
         bundle_name: Option<&str>,
     ) -> Result<SyncSensorsOutcome, RuntimeError> {
+        let source = source.into();
         use cyber_gecko::sensors;
         use gecko_engine::db::RouterGraphStore;
         use gecko_extension_api::GraphReader;
@@ -319,11 +339,11 @@ impl Database {
 
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Sensors,
-            path: file.to_path_buf(),
+            path: source.path().to_path_buf(),
         });
-        let yaml = tokio::fs::read_to_string(file)
-            .await
-            .map_err(|e| read_error("Failed to read sensor file", file, e))?;
+        let (yaml, canonical) = source
+            .read(MAX_SENSOR_BYTES, "file", "Failed to read sensor file")
+            .await?;
         let parsed = sensors::parse(&yaml).map_err(|e| RuntimeError::InvalidInput {
             field: "file".to_string(),
             message: format!("sensor file error: {e}"),
@@ -370,11 +390,7 @@ impl Database {
             })?;
 
         let mut manifest = sensors::to_okf(&parsed, bundle_name);
-        manifest.bundle_path = tokio::fs::canonicalize(file)
-            .await
-            .map_err(|e| RuntimeError::io("Failed to resolve sensor file path", e))?
-            .to_string_lossy()
-            .into_owned();
+        manifest.bundle_path = canonical.to_string_lossy().into_owned();
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Sensors,
             count: parsed.sensors.len(),
@@ -471,6 +487,7 @@ mod tests {
     use crate::observer::RecordingObserver;
     use crate::ops::lifecycle::tests::assert_shape;
     use serde_json::json;
+    use std::path::PathBuf;
 
     /// A bundle whose root index has frontmatter that is not a mapping: the parser
     /// warns about it and still parses the one concept.
@@ -550,6 +567,50 @@ mod tests {
             "{err}"
         );
         assert_eq!(recording.events().len(), 1);
+    }
+
+    /// A bundle directory under a fresh allowed root, and the roots.
+    fn rooted_bundle() -> (tempfile::TempDir, crate::policy::AllowedRoots, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("page.md"),
+            "---\ntype: note\ntitle: P\n---\n# P\n",
+        )
+        .unwrap();
+        let roots =
+            crate::policy::AllowedRoots::new("roots", &[root.path().to_path_buf()]).unwrap();
+        (root, roots, bundle)
+    }
+
+    #[tokio::test]
+    async fn a_checked_sync_parses_then_reaches_the_database() {
+        let (_root, roots, bundle) = rooted_bundle();
+        let checked = roots.check_dir(bundle.to_str().unwrap()).await.unwrap();
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let err = db.sync_okf_checked(&checked).await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dir_swapped_during_the_parse_is_refused_before_connecting() {
+        let (_root, roots, bundle) = rooted_bundle();
+        let checked = roots.check_dir(bundle.to_str().unwrap()).await.unwrap();
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let moved = bundle.with_file_name("moved");
+        let err = db
+            .sync_okf_checked_with(&checked, || {
+                std::fs::rename(&bundle, &moved).unwrap();
+                std::fs::create_dir(&bundle).unwrap();
+            })
+            .await
+            .unwrap_err();
+        assert!(crate::policy::is_path_refused(&err), "{err}");
     }
 
     /// A prepared sync names its bundle after one parse, and syncing it reports the

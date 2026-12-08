@@ -21,6 +21,7 @@ const EVERY_OPERATION_ERRORS: &[&str] = &[
     "FORBIDDEN_HOST",
     "FORBIDDEN_ORIGIN",
     "PAYLOAD_TOO_LARGE",
+    "INVALID_INPUT",
     "INTERNAL",
     "TYPEDB_UNREACHABLE",
 ];
@@ -61,9 +62,30 @@ pub struct Operation {
     parameters: Vec<Value>,
     request_body: Option<Value>,
     responses: BTreeMap<String, Value>,
+    /// The route's feature gates, in handler-argument order; not part of the document.
+    gates: Vec<super::checked::Gate>,
 }
 
 impl Operation {
+    /// Records a feature gate the registry runs before the route's query-key check.
+    pub fn add_gate(&mut self, gate: super::checked::Gate) {
+        self.gates.push(gate);
+    }
+
+    /// The route's feature gates, in the order they were recorded.
+    pub(crate) fn gates(&self) -> Vec<super::checked::Gate> {
+        self.gates.clone()
+    }
+
+    /// The names of the query parameters this operation documents.
+    pub fn query_names(&self) -> Vec<String> {
+        self.parameters
+            .iter()
+            .filter(|p| p["in"] == "query")
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
     /// Documents a parameter named `name` read from `location`. The schema's `title`
     /// and `description` move to the parameter's own `description`, where clients
     /// and documentation tools read it.
@@ -120,6 +142,14 @@ impl Operation {
                 "content": { content_type: { "schema": schema } },
             }),
         );
+        assert!(previous.is_none(), "response {status} is documented twice");
+    }
+
+    /// Documents the response answered with `status` and no body.
+    pub fn set_empty_response(&mut self, status: u16, description: &str) {
+        let previous = self
+            .responses
+            .insert(status.to_string(), json!({ "description": description }));
         assert!(previous.is_none(), "response {status} is documented twice");
     }
 }

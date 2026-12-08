@@ -37,7 +37,7 @@ use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
     EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
-    RunContext, RunId, SupersedeMode, Visibility, shown, whole_number,
+    RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -289,12 +289,13 @@ pub struct SupersedeRequest {
     valid_from: Option<DateTime>,
     valid_to: Option<DateTime>,
     mode: SupersedeMode,
-    entrenchment: Option<Entrenchment>,
+    tier: SupersedeTier,
 }
 
 impl SupersedeRequest {
-    /// A belief `text` replacing `old` in `mode`, at `entrenchment` (chosen by the
-    /// writer's policy when `None`); an `llm` tier at confidence 1.0 is refused.
+    /// A belief `text` replacing `old` in `mode`, at the tier `tier` names (chosen by
+    /// the writer's policy for [`SupersedeTier::Inherit`]); an `llm` tier at
+    /// confidence 1.0 is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,
@@ -304,10 +305,10 @@ impl SupersedeRequest {
         valid_from: Option<DateTime>,
         valid_to: Option<DateTime>,
         mode: SupersedeMode,
-        entrenchment: Option<Entrenchment>,
+        tier: SupersedeTier,
     ) -> Input<Self> {
         let probabilistic =
-            (entrenchment == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
+            (tier.parts().0 == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
         writer_rule(
             "confidence",
             validation::confidence_refusal(confidence, probabilistic),
@@ -321,7 +322,7 @@ impl SupersedeRequest {
             valid_from,
             valid_to,
             mode,
-            entrenchment,
+            tier,
         })
     }
 }
@@ -667,16 +668,9 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let valid_to = opt_rfc3339(p, "valid_to")?;
     let reason = opt_str(p, "reason")?.map(str::to_string);
     let mode = supersede_mode(p)?;
-    let method = opt_derivation_method(p)?;
+    let tier = opt_derivation_method(p)?.map_or(SupersedeTier::Inherit, SupersedeTier::Method);
     SupersedeRequest::new(
-        old,
-        text,
-        reason,
-        confidence,
-        valid_from,
-        valid_to,
-        mode,
-        method.map(Entrenchment::for_method),
+        old, text, reason, confidence, valid_from, valid_to, mode, tier,
     )
 }
 
@@ -802,16 +796,17 @@ pub async fn execute_supersede(
     ctx: &RunContext,
     req: SupersedeRequest,
 ) -> Result<SupersedeReply, EpistemicError> {
+    let (entrenchment, method) = req.tier.parts();
     let belief = draft(
         req.text,
         req.confidence,
-        req.entrenchment,
+        entrenchment,
         req.valid_from,
         req.valid_to,
     );
     let reason = req.reason.as_deref().unwrap_or("");
     let superseded = writer
-        .supersede(ctx, req.old, belief, reason, req.mode)
+        .supersede_with(ctx, req.old, belief, reason, req.mode, method)
         .await?;
     Ok(SupersedeReply {
         id: superseded.id,
@@ -1587,13 +1582,14 @@ mod tests {
             });
             Ok(MemId::new("mem/bel/probe"))
         }
-        async fn supersede(
+        async fn supersede_with(
             &self,
             _: &RunContext,
             _: MemId,
             belief: BeliefDraft,
             reason: &str,
             mode: SupersedeMode,
+            _: Option<DerivationMethod>,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             *self.draft.lock().unwrap() = Some(belief.clone());
             *self.mode.lock().unwrap() = Some(mode);
@@ -1894,7 +1890,11 @@ mod tests {
         ] {
             let req = parse_supersede(&json!({"old": "o", "text": "t", "method": method}))
                 .expect("parsed");
-            assert_eq!(req.entrenchment, Some(tier), "{method}");
+            assert_eq!(
+                req.tier.parts(),
+                (Some(tier), DerivationMethod::from_str(method)),
+                "{method}"
+            );
         }
     }
 
@@ -1904,7 +1904,10 @@ mod tests {
             json!({"old": "o", "text": "t"}),
             json!({"old": "o", "text": "t", "method": null}),
         ] {
-            assert_eq!(parse_supersede(&p).expect("parsed").entrenchment, None);
+            assert_eq!(
+                parse_supersede(&p).expect("parsed").tier,
+                SupersedeTier::Inherit
+            );
         }
     }
 
@@ -1936,7 +1939,7 @@ mod tests {
             None,
             None,
             SupersedeMode::WorldChange,
-            Some(Entrenchment::Llm),
+            SupersedeTier::Entrenchment(Entrenchment::Llm),
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");
@@ -1960,13 +1963,14 @@ mod tests {
         ) -> Result<MemId, EpistemicError> {
             Err(EpistemicError::Unreachable("down".into()))
         }
-        async fn supersede(
+        async fn supersede_with(
             &self,
             _: &RunContext,
             _: MemId,
             _: BeliefDraft,
             _: &str,
             _: SupersedeMode,
+            _: Option<DerivationMethod>,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             Err(EpistemicError::Unreachable("down".into()))
         }

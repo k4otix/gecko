@@ -13,7 +13,6 @@ use gecko_runtime::{GeckoRuntime, Observer, RuntimeError, bundle_name};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::db::NoViewAs;
 use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::ApiJson;
 use crate::jobs::{Accepted, JobId, JobKind, JobPlan, JobRecord, JobResult, start_job};
@@ -72,8 +71,15 @@ impl FromRequestParts<AppState> for SyncEnabled {
         _parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        SyncEnabled::check(state).map(|()| SyncEnabled)
+    }
+}
+
+impl SyncEnabled {
+    /// `Ok` when the feature is enabled, else the `403 FEATURE_DISABLED` answer.
+    pub fn check(state: &AppState) -> Result<(), ApiError> {
         if !state.roots.is_empty() {
-            return Ok(SyncEnabled);
+            return Ok(());
         }
         Err(ApiError::server(
             ServerErrorCode::FeatureDisabled,
@@ -83,7 +89,9 @@ impl FromRequestParts<AppState> for SyncEnabled {
 }
 
 impl DescribeInput for SyncEnabled {
-    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_gate(SyncEnabled::check);
+    }
 }
 
 /// Starts a job of `kind` on `db`: mints its id, takes the exclusive hold on `db` in
@@ -112,18 +120,17 @@ where
     start_job(state, plan, work).map(Accepted)
 }
 
-/// An OKF sync's work: confirms the bundle directory is still one, then syncs it
-/// into `db`.
+/// An OKF sync's work: syncs the bundle directory into `db`, refused when it is no
+/// longer the directory checked, before the parse or before the write.
 pub(crate) async fn okf_sync_work(
     rt: GeckoRuntime,
     db: String,
     checked: CheckedDir,
     obs: Arc<dyn Observer>,
 ) -> Result<JobResult, RuntimeError> {
-    checked.recheck().await?;
     rt.database(db)
         .with_observer(obs)
-        .sync_okf(checked.path())
+        .sync_okf_checked(&checked)
         .await
         .map(JobResult::SyncOkf)
 }
@@ -154,7 +161,6 @@ fn bundle_read_refusal(err: RuntimeError) -> ApiError {
 
 async fn sync_okf(
     _: SyncEnabled,
-    _: NoViewAs,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<OkfSyncBody>,
 ) -> Result<Accepted<JobRecord>, ApiError> {
@@ -247,7 +253,7 @@ mod cyber {
         )
     }
 
-    /// A STIX sync's work: confirms the file is still one, then syncs it into `db`.
+    /// A STIX sync's work: opens the file under its root, then syncs it into `db`.
     pub(crate) async fn stix_sync_work(
         rt: GeckoRuntime,
         db: String,
@@ -255,24 +261,24 @@ mod cyber {
         bundle_name: Option<String>,
         obs: Arc<dyn Observer>,
     ) -> Result<JobResult, RuntimeError> {
-        checked.recheck().await?;
+        let opened = checked.open().await?;
         rt.database(db)
             .with_observer(obs)
-            .sync_stix(checked.path(), bundle_name.as_deref())
+            .sync_stix(opened, bundle_name.as_deref())
             .await
             .map(JobResult::SyncStix)
     }
 
-    /// A sensor sync's work: confirms the file is still one, then syncs it into `db`.
+    /// A sensor sync's work: opens the file under its root, then syncs it into `db`.
     pub(crate) async fn sensors_sync_work(
         db: Database,
         checked: CheckedFile,
         bundle_name: Option<String>,
         obs: Arc<dyn Observer>,
     ) -> Result<JobResult, RuntimeError> {
-        checked.recheck().await?;
+        let opened = checked.open().await?;
         db.with_observer(obs)
-            .sync_sensors(checked.path(), bundle_name.as_deref())
+            .sync_sensors(opened, bundle_name.as_deref())
             .await
             .map(JobResult::SyncSensors)
     }
@@ -548,6 +554,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn okf_sync_refuses_a_bundle_dir_swapped_after_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("b");
+        std::fs::create_dir(&bundle).unwrap();
+        let roots = AllowedRoots::new("allowed_roots", &[root.path().to_path_buf()]).unwrap();
+        let checked = roots.check_dir(str_path(&bundle)).await.unwrap();
+        std::fs::rename(&bundle, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        let err = okf_sync_work(runtime(false), "b".into(), checked, Arc::new(NoopObserver))
+            .await
+            .unwrap_err();
+        assert!(gecko_runtime::policy::is_path_refused(&err), "{err:?}");
+    }
+
     #[tokio::test]
     async fn a_bundle_unreadable_after_the_path_check_is_the_uniform_400() {
         let root = tempfile::tempdir().unwrap();
@@ -599,7 +621,10 @@ mod tests {
             json!({"path": "/anywhere"}),
         )
         .await;
-        assert_eq!(status, 403, "SyncEnabled runs before NoViewAs: {body}");
+        assert_eq!(
+            status, 403,
+            "the sync gate runs before the query-key check: {body}"
+        );
         assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
     }
 

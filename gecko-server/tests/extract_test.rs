@@ -145,17 +145,6 @@ async fn view_as_must_be_a_valid_actor() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn view_as_is_refused_by_plain_write_and_target() {
-    let db = created().await;
-    for route in ["plain", "write", "target"] {
-        let (status, body) = get_json(&format!("/{route}/{}?view_as=bob", db.0)).await;
-        assert_eq!(status, 400, "{route}");
-        assert_eq!(code(&body), "INVALID_INPUT", "{route}");
-        assert_eq!(body["error"]["field"], "view_as", "{route}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn id_and_view_as_share_the_query_string() {
     let db = created().await;
     let (status, body) = get_json(&format!("/id/{}?id=x&view_as=bob", db.0)).await;

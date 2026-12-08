@@ -10,9 +10,9 @@ repository.workspace = true
 default = ["orchestrate"]
 # TypeDB server orchestration (download, extract, spawn). Off for embedders that
 # only connect to a server they run themselves. Turning it off drops `tar` and
-# `zip` from the build and this crate's own use of `libc`; `ureq` and `flate2`
-# still arrive through gecko-semantic-index's model fetch.
-orchestrate = ["dep:ureq", "dep:tar", "dep:flate2", "dep:zip", "dep:libc"]
+# `zip` from the build; `ureq` and `flate2` still arrive through
+# gecko-semantic-index's model fetch.
+orchestrate = ["dep:ureq", "dep:tar", "dep:flate2", "dep:zip"]
 # The optional cyber domain extension.
 cyber = ["dep:cyber-gecko"]
 # Forwards to gecko-semantic-index's `real-embedder`: compiles the candle-backed
@@ -48,13 +48,16 @@ futures-util = "0.3.32"
 chrono = { workspace = true }
 schemars = { workspace = true, optional = true, features = ["chrono04"] }
 
-# TypeDB orchestration: a blocking HTTP client, archive extraction and POSIX
-# signals.
+# TypeDB orchestration: a blocking HTTP client and archive extraction.
 ureq = { version = "3", optional = true }
 flate2 = { version = "1", optional = true }
 tar = { version = "0.4", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
-libc = { version = "0.2", optional = true }
+
+# POSIX signals for orchestration, and the no-follow opens that read a checked file
+# under its allowed root.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 gecko-semantic-index = { path = "../core/gecko-semantic-index", features = ["test-hooks"] }

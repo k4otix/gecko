@@ -88,6 +88,7 @@ impl MemSession {
         let doing = "claiming a detection";
         let db = self.database();
         require_cyber(&db.inner.extensions()?)?;
+        self.check_method(opts.method)?;
         let req = ClaimRequest::new(
             opts.logic_id,
             opts.technique_id,
@@ -121,6 +122,7 @@ impl MemSession {
         let doing = "recording a verdict";
         let db = self.database();
         require_cyber(&db.inner.extensions()?)?;
+        self.check_method(opts.method)?;
         let req = DispositionRequest::new(
             opts.logic_id,
             opts.verdict,

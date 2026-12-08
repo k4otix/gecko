@@ -334,15 +334,18 @@ async fn events_for_a_finished_job_replay_and_close() {
     assert_eq!(frames[2].event, "error");
     assert_eq!(frames[2].data["record"]["error"]["message"], "it broke");
 
-    let frames = open(&state, &events_path(&handle), Some("3"))
+    let resumed = open(&state, &events_path(&handle), Some("3")).await;
+    assert_eq!(
+        resumed.status, 204,
+        "a client with every frame is told to stop"
+    );
+    assert_eq!(resumed.body.await.unwrap(), "");
+
+    let frames = open(&state, &events_path(&handle), Some("2"))
         .await
         .frames()
         .await;
-    assert_eq!(
-        seqs(&frames),
-        [3],
-        "the terminal frame is always sent: {frames:?}"
-    );
+    assert_eq!(seqs(&frames), [3], "{frames:?}");
 }
 
 #[tokio::test]

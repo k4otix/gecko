@@ -393,8 +393,15 @@ impl FromRequestParts<AppState> for CyberEnabled {
         _parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        CyberEnabled::check(state).map(|()| CyberEnabled)
+    }
+}
+
+impl CyberEnabled {
+    /// `Ok` when the feature is enabled, else the `403 FEATURE_DISABLED` answer.
+    pub fn check(state: &AppState) -> Result<(), ApiError> {
         if state.rt.cyber_enabled() {
-            return Ok(CyberEnabled);
+            return Ok(());
         }
         Err(ApiError::server(
             ServerErrorCode::FeatureDisabled,
@@ -404,7 +411,9 @@ impl FromRequestParts<AppState> for CyberEnabled {
 }
 
 impl DescribeInput for CyberEnabled {
-    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_gate(CyberEnabled::check);
+    }
 }
 
 /// A shared cyber-write hold on `db`, or `409 CONFLICT`.

@@ -3429,6 +3429,66 @@ mod write_policy {
     }
 
     #[tokio::test]
+    async fn agent_supersede_refuses_a_non_agent_method() {
+        let s = store(tier("inferred"));
+        let err = agent(&s)
+            .supersede_with(
+                &ctx(),
+                MemId::new("mem/bel-old"),
+                belief(),
+                "r",
+                SupersedeMode::WorldChange,
+                Some(DerivationMethod::TypeJoin),
+            )
+            .await
+            .expect_err("refused");
+        let msg = violation(err);
+        assert!(msg.contains("type-join"), "{msg}");
+        untouched(&s);
+    }
+
+    #[tokio::test]
+    async fn supersede_with_an_agent_method_writes_that_methods_tier() {
+        for (method, tier_name) in [
+            (DerivationMethod::LlmSynthesis, "llm"),
+            (DerivationMethod::ExternalTool, "tool-derived"),
+        ] {
+            let s = store(tier("llm"));
+            agent(&s)
+                .supersede_with(
+                    &ctx(),
+                    MemId::new("mem/bel/OLD"),
+                    belief(),
+                    "revised",
+                    SupersedeMode::Correction,
+                    Some(method),
+                )
+                .await
+                .expect("allowed");
+            assert!(wrote(&s, tier_name), "{method:?} writes {tier_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supersede_with_a_method_refuses_a_tier_above_its_ceiling() {
+        let s = store(tier("llm"));
+        let err = MemWriter::without_index(s.clone())
+            .supersede_with(
+                &ctx(),
+                MemId::new("mem/bel/OLD"),
+                tiered(Entrenchment::UserStated),
+                "revised",
+                SupersedeMode::Correction,
+                Some(DerivationMethod::LlmSynthesis),
+            )
+            .await
+            .expect_err("refused");
+        let msg = violation(err);
+        assert!(msg.contains("llm-synthesis"), "{msg}");
+        untouched(&s);
+    }
+
+    #[tokio::test]
     async fn agent_assert_accepts_llm_and_external_tool() {
         for m in WritePolicy::AGENT_METHODS {
             let s = store(vec![]);

@@ -306,6 +306,14 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    // A regression guard: the schemas' enums are literals that cannot read the policy.
+    #[test]
+    fn cyber_method_enums_match_agent_methods() {
+        use crate::server::tests::{agent_methods, listed_methods};
+        assert_eq!(listed_methods::<CyberClaimInput>(), agent_methods());
+        assert_eq!(listed_methods::<CyberDispositionInput>(), agent_methods());
+    }
     use crate::result::MAX_RESULT_BYTES;
 
     /// A concept id of about 1 KiB, distinct per `n`.

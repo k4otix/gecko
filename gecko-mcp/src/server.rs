@@ -12,7 +12,7 @@ use gecko_runtime::{
     ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
     MAX_RECALL_CHUNKS, MemSession, ProvenanceSource, QueryOpts, RecallOpts, RememberOpts,
     RestsOnOpts, RetractOpts, RuntimeError, StatusOutcome, SupersedeMode, SupersedeOpts,
-    WritePolicy,
+    SyncOkfOutcome, WritePolicy,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -90,9 +90,6 @@ pub fn offered_tools(policy: &ToolPolicy, cyber: bool) -> Vec<&'static str> {
     }
     names
 }
-
-/// The derivation methods an agent over MCP may claim.
-const MCP_METHODS: [DerivationMethod; 2] = WritePolicy::AGENT_METHODS;
 
 /// The most rows or documents one `query` call may ask for.
 pub(crate) const MAX_MCP_QUERY_LIMIT: NonZeroUsize =
@@ -400,27 +397,26 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
     })
 }
 
-/// The derivation method an agent names, `llm-synthesis` when it names none.
+/// The derivation method an agent names, `llm-synthesis` when it names none. A
+/// name that is no method is refused here; a method the agent write policy does not
+/// allow is refused by the write itself, as on every other write path.
 fn mcp_method(raw: Option<String>) -> Result<DerivationMethod, RuntimeError> {
-    let accepted = || {
-        MCP_METHODS
-            .iter()
-            .map(DerivationMethod::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     match raw {
         None => Ok(DerivationMethod::LlmSynthesis),
-        Some(raw) => DerivationMethod::from_str(&raw)
-            .filter(|m| MCP_METHODS.contains(m))
-            .ok_or_else(|| RuntimeError::InvalidInput {
+        Some(raw) => DerivationMethod::from_str(&raw).ok_or_else(|| {
+            let accepted = WritePolicy::AGENT_METHODS
+                .iter()
+                .map(DerivationMethod::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            RuntimeError::InvalidInput {
                 field: "method".to_string(),
                 message: format!(
-                    "method must be one of {}, got {}",
-                    accepted(),
+                    "method must be one of {accepted}, got {}",
                     gecko_runtime::shown(&Value::String(raw))
                 ),
-            }),
+            }
+        }),
     }
 }
 
@@ -517,11 +513,20 @@ pub(crate) async fn check_bundle_path(
     roots.check_dir(raw).await.map_err(|_| refused())
 }
 
-/// Confirms, just before a sync reads it, that the directory [`check_bundle_path`]
-/// accepted is still a directory and not a symlink (see [`CheckedDir::recheck`]); a
-/// refusal carries the same message.
-pub(crate) async fn recheck_bundle_dir(checked: &CheckedDir) -> Result<(), RuntimeError> {
-    checked.recheck().await.map_err(|_| refused())
+/// Syncs the directory [`check_bundle_path`] accepted, refused with the same message
+/// when it is no longer the directory checked (see [`Database::sync_okf_checked`]);
+/// every other error passes through.
+pub(crate) async fn sync_checked_bundle(
+    db: &Database,
+    checked: &CheckedDir,
+) -> Result<SyncOkfOutcome, RuntimeError> {
+    db.sync_okf_checked(checked).await.map_err(|e| {
+        if gecko_runtime::policy::is_path_refused(&e) {
+            refused()
+        } else {
+            e
+        }
+    })
 }
 
 /// An MCP server over one GECKO database. Each `run`, `sync` and index-touching
@@ -931,10 +936,7 @@ impl GeckoMcp {
         };
         let obs = CollectingObserver::new(NoteKind::Sync);
         let db = self.db.with_observer(obs.clone());
-        if let Err(e) = recheck_bundle_dir(&checked).await {
-            return Ok(err_result(&e, vec![]));
-        }
-        Ok(match db.sync_okf(checked.path()).await {
+        Ok(match sync_checked_bundle(&db, &checked).await {
             Ok(outcome) => sync_result(outcome),
             Err(e) => err_result(&e, obs.notes()),
         })
@@ -1055,7 +1057,7 @@ impl GeckoMcp {
             valid_from,
             valid_to,
             mode,
-            entrenchment: Some(Entrenchment::for_method(method)),
+            tier: gecko_runtime::SupersedeTier::Method(method),
             source: tool("supersede"),
         };
         Ok(
@@ -1230,6 +1232,32 @@ mod tests {
         assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err:?}");
     }
 
+    /// The `method` values a tool input's schema lists, without `null`.
+    pub(super) fn listed_methods<T: JsonSchema + 'static>() -> Vec<String> {
+        let schema = schema_for_type::<T>();
+        schema["properties"]["method"]["enum"]
+            .as_array()
+            .expect("a method enum")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The agent policy's methods, as the schemas spell them.
+    pub(super) fn agent_methods() -> Vec<String> {
+        WritePolicy::AGENT_METHODS
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect()
+    }
+
+    // A regression guard: the schemas' enums are literals that cannot read the policy.
+    #[test]
+    fn method_enums_match_agent_methods() {
+        assert_eq!(listed_methods::<DeriveInput>(), agent_methods());
+        assert_eq!(listed_methods::<SupersedeInput>(), agent_methods());
+    }
+
     #[test]
     fn the_beliefs_schema_describes_its_own_arguments() {
         let schema = schema_for_type::<BeliefsInput>();
@@ -1355,7 +1383,25 @@ mod tests {
         let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
             .await
             .unwrap();
-        recheck_bundle_dir(&path).await.unwrap();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
+
+    /// A handle onto a database no server answers for.
+    fn dead_db() -> Database {
+        gecko_runtime::GeckoRuntime::new(
+            gecko_runtime::GeckoConfig::default(),
+            gecko_runtime::ConnectionOpts {
+                address: Some("127.0.0.1:1".to_string()),
+                username: "admin".into(),
+                password: "password".into(),
+                tls: gecko_runtime::TlsMode::Disabled,
+            },
+        )
+        .database("d")
     }
 
     #[cfg(unix)]
@@ -1370,7 +1416,22 @@ mod tests {
             .unwrap();
         std::fs::remove_dir(path.path()).unwrap();
         std::os::unix::fs::symlink(outside.path(), path.path()).unwrap();
-        let err = recheck_bundle_dir(&path).await.unwrap_err();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
+        assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_swapped_for_another_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::rename(root.join("b"), root.join("moved")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 
@@ -1383,7 +1444,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir(path.path()).unwrap();
-        let err = recheck_bundle_dir(&path).await.unwrap_err();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 }

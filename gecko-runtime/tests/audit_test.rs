@@ -124,7 +124,7 @@ async fn supersede(db: &Database, old: &str) -> String {
             valid_from: None,
             valid_to: None,
             mode: SupersedeMode::WorldChange,
-            entrenchment: None,
+            tier: gecko_runtime::SupersedeTier::Inherit,
             source: tool("supersede"),
         })
         .await

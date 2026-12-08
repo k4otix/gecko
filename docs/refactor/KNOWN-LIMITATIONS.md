@@ -353,11 +353,16 @@ long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If 
 client closes stdin while a `run` is in flight, the server waits up to five seconds for
 its reply and then shuts down without waiting for the run to finish: writes the run
 already committed stay in TypeDB, and the index catches up at the next reconcile. `sync`
-re-checks only the last component of the canonical bundle path, confirming it is still a
-directory and not a symlink, just before the parse. An intermediate directory swapped
-for a symlink is not caught, and the bundle directory itself can still be swapped
-between that re-check and the parse `sync_okf` runs on the blocking pool; either can
-redirect the parse outside the sync roots.
+checks the bundle directory before the parse and again after it, before anything is
+written: it must still be a directory and not a symlink, still canonical and under its
+root, and (on Unix) the same directory by device and inode as when the path was
+accepted. A swap that lands during the parse and is undone before the second check is
+not caught, and the parse reads the bundle by path, so for that window a swapped
+intermediate directory can still redirect it. A single file (a STIX bundle or a sensor
+file synced through `gecko-server`) is opened on Unix by walking down from its root
+without following any symlink, so no swap redirects it; on other platforms it is checked
+and then opened by path. `bundle.json` is not read when it is a symlink or larger than
+1 MiB; the bundle then takes its directory's name, with a warning.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a
@@ -656,8 +661,13 @@ are held to the agent policy below.
 - **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
   database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
   enforces on every belief its tools and its `run`s write. A belief may claim only
-  `llm-synthesis` (the default) and `external-tool`; a supersede gives the new belief the
-  tier of its method (`llm` when it names none) instead of inheriting the old one's, so
+  `llm-synthesis` (the default) and `external-tool`. Any other method is refused with the
+  same policy message on every path: the MCP tools answer `ENTRENCHMENT_VIOLATION` before
+  connecting, and `mem.*` inside an agent-policy run throws an `entrenchment violation`
+  error before any graph I/O for that write. A name that is no method at all is
+  `INVALID_INPUT` on `method`. A supersede gives the new belief the tier of its method
+  (`llm` when it names none) instead of inheriting the old one's, and refuses an explicit
+  tier above what the method may claim, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
   and so is replacing a `tool-derived` belief with the default method, or a belief whose
   tier the actor cannot read. `retract` refuses a belief above `tool-derived`, and one
@@ -665,13 +675,7 @@ are held to the agent policy below.
   dispute such a belief. Inside a run a refused write fails that call: the playbook sees
   an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
   any other unscoped handle keep the general rules: any method, and a supersede that
-  inherits the old tier.
-- **`mem.supersede` in an MCP run checks the tier, not the method.** A supersede stores
-  the new belief's tier and no derivation method, so under the agent policy
-  `mem.supersede(…, { method })` refuses a method only by the tier it maps to:
-  `type-join`, `cardinality`, `functional-dependency` and `type-db-function` map to
-  `tool-derived` and are accepted, while MCP's own `supersede` refuses them by name. The
-  stored belief is the same as an `external-tool` supersede.
+  names neither a method nor a tier inherits the old tier.
 - **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
   `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
   MCP each call has its own time, so the old belief stays valid until the supersede;
@@ -827,9 +831,11 @@ lands in the `llm` or `tool-derived` tier.
   its work may be left half done (a sync commits per transaction, as it does on a failure).
 - **A job that hangs keeps its holds until the server restarts.** Its `DbLocks` holds and
   its permit are released only when its work returns.
-- **Aborting abandoned work is asynchronous.** When a job's task is dropped or cancelled,
-  its work is aborted afterwards, not at once, and work already inside `spawn_blocking`
-  cannot be aborted: it runs to its end.
+- **Abandoned work is aborted only at exit.** Nothing cancels a running job; a job still
+  running when the shutdown grace period ends is dropped with the runtime. Its work is
+  then aborted asynchronously, and work already inside `spawn_blocking` cannot be
+  aborted: it runs on while the process exits. Its `DbLocks` holds are released then,
+  when no request can take them.
 - **A resume can start later than asked.** `Last-Event-ID` pointing at events already
   trimmed from the 1,000-event buffer resumes at the oldest event kept; the stream does not
   say how many were lost.

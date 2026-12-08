@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
+pub mod bounded;
 pub(crate) mod builder;
 pub mod config;
 pub mod doctor;
@@ -60,7 +61,8 @@ pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
 pub use gecko_extension_api::{BeliefState, ClaimsBasis, Visibility};
 pub use gecko_extension_api::{
-    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, WritePolicy, shown,
+    DerivationMethod, Entrenchment, ProvenanceSource, SupersedeMode, SupersedeTier, WritePolicy,
+    shown,
 };
 pub use mem_gecko::reads::{
     AddedBelief, AddedCause, AnomalyPage, AnomalyRow, AnomalyStatus, BeliefDiff, DIFF_CAP,
@@ -851,7 +853,7 @@ pub(crate) mod tests {
                     valid_from: None,
                     valid_to: None,
                     mode: crate::SupersedeMode::WorldChange,
-                    entrenchment: None,
+                    tier: crate::SupersedeTier::Inherit,
                     source: manual(),
                 })
                 .await,

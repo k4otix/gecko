@@ -48,6 +48,25 @@ pub struct Subscription {
     pub live: Option<broadcast::Receiver<JobEvent>>,
 }
 
+/// What [`JobStore::subscribe`] finds for a job it holds.
+pub enum SubscribeOutcome {
+    /// The frames after the cursor, then the live ones while the job runs.
+    Stream(Subscription),
+    /// The job has finished and the cursor is at its terminal frame: there is
+    /// nothing left to send.
+    Finished,
+}
+
+impl SubscribeOutcome {
+    /// The subscription, or `None` when there is nothing left to send.
+    pub fn into_stream(self) -> Option<Subscription> {
+        match self {
+            SubscribeOutcome::Stream(sub) => Some(sub),
+            SubscribeOutcome::Finished => None,
+        }
+    }
+}
+
 /// The writer side of one job: each call is one critical section of the store.
 #[derive(Clone)]
 pub struct JobHandle {
@@ -193,15 +212,24 @@ impl JobStore {
         jobs.into_iter().map(|job| job.record.summary()).collect()
     }
 
-    /// The job's buffered events after `after`, and its live channel while it runs.
+    /// The job's buffered events after `after`, and its live channel while it runs;
+    /// [`SubscribeOutcome::Finished`] when the job has finished and `after` is its
+    /// last seq, the terminal frame's, so the caller already has every frame.
     ///
     /// An `after` beyond the job's last seq replays from the start. A finished job's
     /// backlog always ends with its terminal frame, built from its record, and has no
     /// live channel; a running job's channel is subscribed before the buffer is
     /// copied, so nothing falls between the two.
-    pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<Subscription> {
+    pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<SubscribeOutcome> {
         let inner = self.lock();
         let job = inner.jobs.get(id)?;
+        let finished = matches!(
+            job.record.state,
+            JobState::Succeeded { .. } | JobState::Failed { .. }
+        );
+        if finished && after == Some(job.last_seq) {
+            return Some(SubscribeOutcome::Finished);
+        }
         let after = after.filter(|&a| a <= job.last_seq).unwrap_or(0);
         let live = job.tx.as_ref().map(broadcast::Sender::subscribe);
         let mut backlog: Vec<JobEvent> = job
@@ -211,11 +239,11 @@ impl JobStore {
             .cloned()
             .collect();
         backlog.extend(job.terminal());
-        Some(Subscription {
+        Some(SubscribeOutcome::Stream(Subscription {
             after,
             backlog,
             live,
-        })
+        }))
     }
 
     /// Refuses every later [`JobStore::create`].
@@ -536,7 +564,7 @@ mod tests {
     /// closed channel or when the job is gone, and resubscribes after a lag.
     fn follow(store: &JobStore, id: &JobId, after: Option<u64>) -> Vec<JobEvent> {
         let mut sent: Vec<JobEvent> = Vec::new();
-        let mut sub = store.subscribe(id, after).expect("job exists");
+        let mut sub = stream(store.subscribe(id, after));
         loop {
             for event in sub.backlog.drain(..) {
                 let last = sent.last().map_or(0, |e| e.seq);
@@ -566,11 +594,11 @@ mod tests {
                     Err(TryRecvError::Lagged(_)) => {
                         let last = sent.last().map(|e| e.seq);
                         match store.subscribe(id, last) {
-                            Some(next) => {
+                            Some(SubscribeOutcome::Stream(next)) => {
                                 sub = next;
                                 break;
                             }
-                            None => return sent,
+                            _ => return sent,
                         }
                     }
                     Err(TryRecvError::Closed) => return sent,
@@ -594,7 +622,7 @@ mod tests {
         a.finish(ok());
         b.finish(failed());
         for h in [&a, &b] {
-            let events = store.subscribe(&h.id(), None).unwrap().backlog;
+            let events = stream(store.subscribe(&h.id(), None)).backlog;
             assert_eq!(seqs(&events), vec![1, 2, 3, 4, 5]);
         }
     }
@@ -606,7 +634,7 @@ mod tests {
         h.running();
         h.progress(log(0));
         h.progress(log(1));
-        let sub = store.subscribe(&h.id(), None).unwrap();
+        let sub = stream(store.subscribe(&h.id(), None));
         assert_eq!(seqs(&sub.backlog), vec![1, 2, 3]);
         assert!(sub.live.is_some());
         h.progress(log(2));
@@ -631,7 +659,7 @@ mod tests {
         for i in 0..4 {
             h.progress(log(i));
         }
-        let sub = store.subscribe(&h.id(), Some(3)).unwrap();
+        let sub = stream(store.subscribe(&h.id(), Some(3)));
         assert_eq!(seqs(&sub.backlog), vec![4, 5]);
     }
 
@@ -640,7 +668,7 @@ mod tests {
         let store = JobStore::new(1024);
         let h = start(&store, JobKind::PlaybookRun, Some("db"));
         h.running();
-        let mut rx = store.subscribe(&h.id(), None).unwrap().live.unwrap();
+        let mut rx = stream(store.subscribe(&h.id(), None)).live.unwrap();
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 let h = h.clone();
@@ -670,11 +698,11 @@ mod tests {
         h.running();
         h.progress(log(0));
         h.progress(log(1));
-        let sub = store.subscribe(&h.id(), Some(999)).unwrap();
+        let sub = stream(store.subscribe(&h.id(), Some(999)));
         assert_eq!(seqs(&sub.backlog), vec![1, 2, 3]);
         assert!(sub.live.is_some());
         h.finish(ok());
-        let sub = store.subscribe(&h.id(), Some(999)).unwrap();
+        let sub = stream(store.subscribe(&h.id(), Some(999)));
         assert_eq!(seqs(&sub.backlog), vec![1, 2, 3, 4]);
     }
 
@@ -685,8 +713,8 @@ mod tests {
         h.running();
         h.progress(log(0));
         h.finish(failed());
-        for after in [None, Some(1), Some(3)] {
-            let sub = store.subscribe(&h.id(), after).unwrap();
+        for after in [None, Some(1), Some(2)] {
+            let sub = stream(store.subscribe(&h.id(), after));
             assert!(sub.live.is_none());
             let last = sub.backlog.last().expect("terminal frame");
             assert_eq!(last.seq, 3);
@@ -695,8 +723,29 @@ mod tests {
                 other => panic!("expected an error frame, got {other:?}"),
             }
         }
-        let sub = store.subscribe(&h.id(), Some(3)).unwrap();
-        assert_eq!(seqs(&sub.backlog), vec![3]);
+        assert!(matches!(
+            store.subscribe(&h.id(), Some(3)),
+            Some(SubscribeOutcome::Finished)
+        ));
+    }
+
+    #[test]
+    fn a_running_job_caught_up_is_still_a_stream() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.progress(log(0));
+        let sub = stream(store.subscribe(&h.id(), Some(2)));
+        assert!(sub.backlog.is_empty());
+        assert!(sub.live.is_some());
+    }
+
+    /// The stream `outcome` names; fails on a finished-and-caught-up outcome.
+    fn stream(outcome: Option<SubscribeOutcome>) -> Subscription {
+        outcome
+            .expect("the job exists")
+            .into_stream()
+            .expect("a stream, not a finished job")
     }
 
     #[test]
@@ -705,8 +754,8 @@ mod tests {
         let h = start(&store, JobKind::ModelFetch, None);
         h.running();
         let subs = [
-            store.subscribe(&h.id(), None).unwrap(),
-            store.subscribe(&h.id(), None).unwrap(),
+            stream(store.subscribe(&h.id(), None)),
+            stream(store.subscribe(&h.id(), None)),
         ];
         for i in 0..2_000 {
             h.progress(log(i));
@@ -718,7 +767,7 @@ mod tests {
                 let mut last_sent = sub.backlog.last().unwrap().seq;
                 let mut rx = sub.live.unwrap();
                 assert!(matches!(rx.try_recv(), Err(TryRecvError::Lagged(_))));
-                let again = store.subscribe(&h.id(), Some(last_sent)).unwrap();
+                let again = stream(store.subscribe(&h.id(), Some(last_sent)));
                 for event in &again.backlog {
                     assert!(event.seq > last_sent);
                     last_sent = event.seq;
@@ -776,7 +825,7 @@ mod tests {
         h.progress(RuntimeEventView::ModelFileVerified {
             filename: "model.safetensors".into(),
         });
-        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
         assert_eq!(seqs(&backlog), vec![1, 6, 7]);
         assert_eq!(
             backlog[1].frame,
@@ -785,7 +834,7 @@ mod tests {
             }
         );
         h.progress(model_progress(600));
-        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
         assert_eq!(seqs(&backlog), vec![1, 7, 8]);
     }
 
@@ -797,11 +846,11 @@ mod tests {
         for i in 0..1_500 {
             h.progress(log(i));
         }
-        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
         assert_eq!(backlog.len(), BUFFER_CAPACITY);
         assert_eq!(backlog.first().unwrap().seq, 502);
         h.finish(ok());
-        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
         assert_eq!(backlog.len(), BUFFER_CAPACITY);
         assert_eq!(backlog.first().unwrap().seq, 503);
         assert_eq!(backlog.last().unwrap().seq, 1_502);
@@ -817,7 +866,11 @@ mod tests {
             h.progress(log(i));
         }
         h.finish(failed());
-        for after in [None, Some(10), Some(1_200), Some(1_502)] {
+        assert!(matches!(
+            store.subscribe(&h.id(), Some(1_502)),
+            Some(SubscribeOutcome::Finished)
+        ));
+        for after in [None, Some(10), Some(1_200)] {
             let events = follow(&store, &h.id(), after);
             let last = events.last().expect("the terminal frame");
             assert!(matches!(last.frame, JobFrame::Error { .. }));
@@ -986,7 +1039,7 @@ mod tests {
         );
         assert_eq!(job.result_bytes, ok_bytes());
         drop(inner);
-        let backlog = store.subscribe(&h.id(), None).unwrap().backlog;
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
         assert_eq!(seqs(&backlog), vec![1, 2, 3]);
         match &backlog[2].frame {
             JobFrame::Result { record } => assert_eq!(Some(record), store.get(&h.id()).as_ref()),
@@ -1031,7 +1084,7 @@ mod tests {
         let store = JobStore::default();
         let h = start(&store, JobKind::SyncOkf, None);
         h.running();
-        let mut rx = store.subscribe(&h.id(), None).unwrap().live.unwrap();
+        let mut rx = stream(store.subscribe(&h.id(), None)).live.unwrap();
         h.finish(ok());
         let event = rx.try_recv().expect("the terminal frame");
         assert!(event.is_terminal());
@@ -1050,7 +1103,7 @@ mod tests {
         h.progress(log(0));
         h.finish(ok());
         assert_eq!(
-            seqs(&store.subscribe(&h.id(), None).unwrap().backlog),
+            seqs(&stream(store.subscribe(&h.id(), None)).backlog),
             [1, 2, 3]
         );
     }

@@ -1,7 +1,7 @@
 //! Extractors for the `{db}` path parameter. Each validates the name, and all but
 //! [`TargetDb`] check the database exists, before any handle is opened, so a bad
-//! name never creates an index lock. Only [`ReadDb`] accepts `view_as`; [`NoViewAs`]
-//! refuses it on a route without a `{db}` segment.
+//! name never creates an index lock. Only [`ReadDb`] documents `view_as`, so the
+//! route registry refuses it on every other route.
 
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
@@ -63,18 +63,6 @@ fn view_as(parts: &Parts) -> Result<Option<ActorName>, ApiError> {
         .map_err(|e| ApiError::invalid_input(VIEW_AS, e.to_string()))
 }
 
-/// Refuses a `view_as` query parameter on a route that does not read as another actor.
-fn refuse_view_as(parts: &Parts) -> Result<(), ApiError> {
-    let query = parts.uri.query().unwrap_or("");
-    if form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == VIEW_AS) {
-        return Err(ApiError::invalid_input(
-            VIEW_AS,
-            "this route does not accept view_as",
-        ));
-    }
-    Ok(())
-}
-
 fn describe_db_path(op: &mut Operation) {
     op.add_parameter("db", ParamIn::Path, true, json!({"type": "string"}));
 }
@@ -126,7 +114,6 @@ impl FromRequestParts<AppState> for PlainDb {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let name = database_name(parts, state).await?;
-        refuse_view_as(parts)?;
         existing(state, &name).await?;
         Ok(PlainDb(state.rt.database(name)))
     }
@@ -150,7 +137,6 @@ impl FromRequestParts<AppState> for WriteDb {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let name = database_name(parts, state).await?;
-        refuse_view_as(parts)?;
         existing(state, &name).await?;
         Ok(WriteDb(
             state
@@ -167,26 +153,6 @@ impl DescribeInput for WriteDb {
     }
 }
 
-/// Admits a request whose query string has no `view_as`, for a route that names no
-/// `{db}` path segment yet does not read as another actor.
-pub struct NoViewAs;
-
-impl FromRequestParts<AppState> for NoViewAs {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        _state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        refuse_view_as(parts)?;
-        Ok(NoViewAs)
-    }
-}
-
-impl DescribeInput for NoViewAs {
-    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
-}
-
 /// A validated database name that may not exist yet, for routes that create it.
 pub struct TargetDb(pub String);
 
@@ -198,7 +164,6 @@ impl FromRequestParts<AppState> for TargetDb {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let name = database_name(parts, state).await?;
-        refuse_view_as(parts)?;
         Ok(TargetDb(name))
     }
 }

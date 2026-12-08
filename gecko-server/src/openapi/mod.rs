@@ -1,6 +1,7 @@
 //! The typed route registry: one call adds an axum route and its OpenAPI operation,
 //! with the request and response types read from the handler's signature.
 
+mod checked;
 #[cfg(all(test, feature = "cyber"))]
 mod contract_tests;
 mod describe;
@@ -11,6 +12,7 @@ use axum::handler::Handler;
 use axum::http::Method;
 use axum::routing::{MethodFilter, on};
 
+pub use checked::Gate;
 pub use describe::{DescribeHandler, DescribeInput, DescribeOutput};
 pub use document::{DocBuilder, Op, OpenApi, Operation, ParamIn, Schemas, error_status};
 
@@ -88,8 +90,13 @@ impl ApiRouter {
     {
         let mut operation = Operation::default();
         <H as DescribeHandler<D>>::describe(&mut operation, self.doc.schemas());
+        let checked = checked::Checked {
+            inner: handler,
+            allowed: operation.query_names().into(),
+            gates: operation.gates().into(),
+        };
         self.doc.add(&method, path, op, operation);
-        self.router = self.router.route(path, on(filter, handler));
+        self.router = self.router.route(path, on(filter, checked));
         self.routes.push((method, path));
         self
     }
@@ -399,7 +406,7 @@ mod tests {
         assert_eq!(responses.as_object().unwrap().len(), expected.len() + 1);
 
         let create = &doc["paths"]["/api/v0/things"]["post"]["responses"];
-        assert_eq!(create["400"]["description"], "INVALID_JSON");
+        assert_eq!(create["400"]["description"], "INVALID_INPUT, INVALID_JSON");
         assert_eq!(create["409"]["description"], "CONFLICT");
         assert!(doc["components"]["schemas"]["ApiErrorBody"].is_object());
     }
@@ -570,7 +577,11 @@ mod tests {
         let mut served = 0;
         for (path, item) in doc["paths"].as_object().unwrap() {
             for method in item.as_object().unwrap().keys() {
-                let uri = format!("{}?kind=k", path.replace("{id}", "x"));
+                let documents_kind = item[method]["parameters"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(|p| p["name"] == "kind"));
+                let query = if documents_kind { "?kind=k" } else { "" };
+                let uri = format!("{}{query}", path.replace("{id}", "x"));
                 let mut req = Request::builder()
                     .method(Method::from_bytes(method.to_uppercase().as_bytes()).unwrap())
                     .uri(uri);

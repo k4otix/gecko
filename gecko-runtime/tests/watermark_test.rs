@@ -153,7 +153,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
             valid_from: None,
             valid_to: None,
             mode: SupersedeMode::Correction,
-            entrenchment: Some(Entrenchment::Llm),
+            tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
             source: tool("supersede"),
         })
         .await
@@ -175,7 +175,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         valid_from: None,
         valid_to: None,
         mode: SupersedeMode::WorldChange,
-        entrenchment: Some(Entrenchment::Llm),
+        tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
         source: tool("supersede"),
     })
     .await

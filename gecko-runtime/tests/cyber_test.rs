@@ -963,6 +963,40 @@ async fn agent_playbook_supersedes_its_own_tool_derived_belief_with_external_too
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agent_playbook_supersede_refuses_a_non_agent_method_by_name() {
+    let (_c, tmp, db, agent) = seeded("gecko_agent_sup_tj").await;
+    sync_probes(
+        &db,
+        tmp.path(),
+        &[
+            ("supersede", "mem:supersede", SUPERSEDE),
+            (
+                "derive",
+                "mem:derive",
+                "({ id: mem.derive(\"a tool said so\", [], { method: \"external-tool\" }).id })",
+            ),
+        ],
+    )
+    .await;
+    let mine = belief_id(&run(&agent, "probes/derive", json!({})).await);
+    let expected = match gecko_runtime::WritePolicy::Agent
+        .check_method(gecko_runtime::DerivationMethod::TypeJoin)
+    {
+        Err(gecko_extension_api::EpistemicError::EntrenchmentViolation(m)) => m,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let outcome = run(
+        &agent,
+        "probes/supersede",
+        json!({ "old": mine, "method": "type-join" }),
+    )
+    .await;
+    refused(&outcome);
+    let message = &outcome.execution.failure().expect("a failure").message;
+    assert!(message.contains(&expected), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agent_playbook_that_catches_a_refusal_is_still_refused() {
     let (_c, tmp, db, agent) = seeded("gecko_agent_catch").await;
     sync_probes(
@@ -1954,7 +1988,7 @@ mod detection_reads {
                 valid_from: None,
                 valid_to: None,
                 mode: SupersedeMode::Correction,
-                entrenchment: None,
+                tier: gecko_runtime::SupersedeTier::Inherit,
                 source: source(),
             })
             .await
