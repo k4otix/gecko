@@ -57,8 +57,15 @@ impl FromRequestParts<AppState> for QueryEnabled {
         _parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        QueryEnabled::check(state).map(|()| QueryEnabled)
+    }
+}
+
+impl QueryEnabled {
+    /// `Ok` when the feature is enabled, else the `403 FEATURE_DISABLED` answer.
+    pub fn check(state: &AppState) -> Result<(), ApiError> {
         if state.cfg.allow_query {
-            return Ok(QueryEnabled);
+            return Ok(());
         }
         Err(ApiError::server(
             ServerErrorCode::FeatureDisabled,
@@ -68,7 +75,9 @@ impl FromRequestParts<AppState> for QueryEnabled {
 }
 
 impl DescribeInput for QueryEnabled {
-    fn describe(_op: &mut Operation, _schemas: &mut Schemas) {}
+    fn describe(op: &mut Operation, _schemas: &mut Schemas) {
+        op.add_gate(QueryEnabled::check);
+    }
 }
 
 async fn query(
