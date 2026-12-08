@@ -65,8 +65,9 @@ jobs:
           git rev-parse --verify --quiet "$BASE_SHA^{commit}" > /dev/null
           git rev-parse --verify --quiet "$HEAD_SHA^{commit}" > /dev/null
           pin_at() {
-            if git cat-file -e "$1:$FETCH_RS" 2> /dev/null; then
-              git show "$1:$FETCH_RS" | sh scripts/model-pin-decls.sh || echo MISSING
+            if git cat-file -e "$1:$FETCH_RS" 2> /dev/null \
+              && out="$(git show "$1:$FETCH_RS" | sh scripts/model-pin-decls.sh)"; then
+              printf '%s\n' "$out"
             else
               echo MISSING
             fi

@@ -58,4 +58,17 @@ else
     echo "FAIL renamed: exit $status, expected 1"; failed=1
 fi
 
+# missing_checksums: a missing checksum table exits exactly 1 and prints nothing, so a
+# caller never mistakes a partial extraction for the declarations.
+sed 's/BGE_LARGE_EN_V15_CHECKSUMS/BGE_SUMS/g' < "$FETCH" > "$TMP/missing_checksums.rs"
+set +e
+sh "$DECLS" < "$TMP/missing_checksums.rs" > "$TMP/missing_checksums.out" 2> /dev/null
+status=$?
+set -e
+if [ "$status" -eq 1 ] && [ ! -s "$TMP/missing_checksums.out" ]; then
+    echo "ok missing_checksums"
+else
+    echo "FAIL missing_checksums: exit $status, stdout: $(cat "$TMP/missing_checksums.out")"; failed=1
+fi
+
 exit "$failed"
