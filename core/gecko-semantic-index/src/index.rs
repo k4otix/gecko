@@ -1230,15 +1230,33 @@ mod prop_tests {
             3 => proptest::collection::vec((id(), vector(), meta()), 0..5).prop_map(Op::UpsertMany),
             3 => id().prop_map(Op::Remove),
             2 => proptest::collection::vec(id(), 0..4).prop_map(Op::RemoveMany),
-            4 => (valid_vector(), 0usize..6, meta()).prop_map(|(v, k, m)| Op::Query(v, k, m)),
+            4 => (vector(), 0usize..6, meta()).prop_map(|(v, k, m)| Op::Query(v, k, m)),
             1 => Just(Op::Reset),
         ]
     }
 
     pub(super) type Model = HashMap<ConceptId, (Vec<f32>, FilterMeta)>;
 
+    /// The stated rule for a vector the index takes: `DIM` components, each of a
+    /// finite square, and a squared norm of zero or at least 1e-30.
     fn valid(v: &[f32]) -> bool {
-        validate_vector(v, DIM).is_ok()
+        let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        v.len() == DIM && v.iter().all(|x| (x * x).is_finite()) && (n2 == 0.0 || n2 >= 1e-30)
+    }
+
+    /// Every live entry the index holds, with its stored vector and pre-filter.
+    fn stored(index: &HnswIndex) -> Model {
+        let state = index.state.read().unwrap_or_else(|e| e.into_inner());
+        let inner = &state.inner;
+        inner
+            .active
+            .iter()
+            .map(|(id, internal)| {
+                let e = &inner.entries[internal];
+                assert_eq!(&e.concept, id, "an active id maps to another entry");
+                (id.clone(), (e.vector.clone(), e.meta.clone()))
+            })
+            .collect()
     }
 
     /// Applies `op` to both, asserting the index's answer against the model's.
@@ -1276,7 +1294,9 @@ mod prop_tests {
                 }
             }
             Op::Query(v, k, pre) => {
-                let hits = index.query(&v, k, &pre).expect("a valid query vector");
+                let got = index.query(&v, k, &pre);
+                prop_assert_eq!(got.is_ok(), valid(&v), "query {:?}", v);
+                let Ok(hits) = got else { return Ok(()) };
                 prop_assert!(hits.len() <= k);
                 let mut seen = HashSet::new();
                 for (id, sim) in &hits {
@@ -1309,6 +1329,7 @@ mod prop_tests {
                 .map(|(id, (_, m))| (id.clone(), m.clone()))
                 .collect::<HashMap<_, _>>()
         );
+        prop_assert_eq!(&stored(index), &*model);
         Ok(())
     }
 
@@ -1345,13 +1366,7 @@ mod prop_tests {
                 }
             }
             let reopened = HnswIndex::open(&path, "m", DIM).unwrap();
-            prop_assert_eq!(
-                reopened.held().unwrap(),
-                model
-                    .iter()
-                    .map(|(id, (_, m))| (id.clone(), m.clone()))
-                    .collect::<HashMap<_, _>>()
-            );
+            prop_assert_eq!(stored(&reopened), model);
         }
     }
 
@@ -1437,9 +1452,10 @@ mod prop_tests {
                     prop_assert!(why.contains("mem/bel/bad"), "{}", why)
                 }
                 (false, Flaw::None, Ok(loaded)) => {
-                    let ids: Vec<&ConceptId> = loaded.iter().map(|e| &e.concept_id).collect();
-                    let want: Vec<&ConceptId> = snap.entries.iter().map(|e| &e.concept_id).collect();
-                    prop_assert_eq!(ids, want);
+                    let entry = |e: &SnapEntry| (e.concept_id.clone(), e.meta.clone(), e.vector.clone());
+                    let got: Vec<_> = loaded.iter().map(entry).collect();
+                    let want: Vec<_> = snap.entries.iter().map(entry).collect();
+                    prop_assert_eq!(got, want);
                 }
                 _ => prop_assert!(false, "cap_below={} {:?}: got {:?}", cap_below, flaw, got.map(|e| e.len())),
             }
