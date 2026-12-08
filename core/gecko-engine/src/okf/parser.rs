@@ -57,6 +57,12 @@ pub enum ParseError {
     #[error("Concept ID(s) {} are derived from more than one file", ids.join(", "))]
     DuplicateConceptId { ids: Vec<String> },
 
+    #[error(
+        "Concept file '{path}' has {bytes} bytes of frontmatter; at most {max} are read",
+        max = MAX_FRONTMATTER_BYTES
+    )]
+    FrontmatterTooLarge { path: String, bytes: usize },
+
     #[error("YAML parsing error in '{path}': {source}")]
     Yaml {
         path: String,
@@ -174,6 +180,10 @@ pub fn concept_file_hash(content: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// The most frontmatter bytes a concept or the bundle index may carry. serde_yaml
+/// already refuses an alias bomb and deep nesting; this bounds the YAML it is given.
+pub const MAX_FRONTMATTER_BYTES: usize = 1024 * 1024;
 
 /// The OKF keys GECKO reads whose null, empty-string or empty-list value is an absent
 /// key (OKF §11.2). `type` is handled where it is read.
@@ -297,6 +307,13 @@ pub(crate) fn parse_concept(
             );
         }
     };
+
+    if yaml.len() > MAX_FRONTMATTER_BYTES {
+        return Err(ParseError::FrontmatterTooLarge {
+            path: path.to_string(),
+            bytes: yaml.len(),
+        });
+    }
 
     // Empty or null frontmatter is an empty mapping; anything but a mapping is refused.
     let yaml_err = |source| ParseError::Yaml {
@@ -652,6 +669,12 @@ fn read_root_index(bundle_root: &Path, warnings: &mut Vec<String>) -> RootIndex 
         }
         Frontmatter::None => return RootIndex::default(),
     };
+    if yaml.len() > MAX_FRONTMATTER_BYTES {
+        return skip(format!(
+            "has {} bytes of frontmatter, more than the {MAX_FRONTMATTER_BYTES} read",
+            yaml.len()
+        ));
+    }
     let mut map = match serde_yaml::from_str::<serde_yaml::Value>(yaml) {
         Ok(serde_yaml::Value::Mapping(m)) => m,
         Ok(serde_yaml::Value::Null) => return RootIndex::default(),
@@ -2641,6 +2664,56 @@ Playbook body.
         );
         assert!(
             bundle.warnings[1].contains("bad-b.md"),
+            "{:?}",
+            bundle.warnings
+        );
+    }
+
+    fn parse_err(content: &str) -> ParseError {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        fs::write(&path, content).unwrap();
+        super::parse_concept(&path, dir.path()).unwrap_err()
+    }
+
+    #[test]
+    fn oversized_frontmatter_is_refused() {
+        let padding = "#".repeat(MAX_FRONTMATTER_BYTES);
+        let err = parse_err(&format!("---\ntype: note\n{padding}\n---\nBody.\n"));
+        assert!(
+            matches!(err, ParseError::FrontmatterTooLarge { bytes, .. } if bytes > MAX_FRONTMATTER_BYTES),
+            "{err}"
+        );
+        // Frontmatter at the cap is read.
+        let at_cap = "#".repeat(MAX_FRONTMATTER_BYTES - "type: note\n".len() - 1);
+        assert!(matches!(
+            parse_file(&format!("---\ntype: note\n{at_cap}\n---\n")),
+            ParsedFile::Concept { .. }
+        ));
+    }
+
+    #[test]
+    fn a_yaml_alias_bomb_is_a_yaml_error() {
+        let mut yaml = String::from("type: note\na: &a [x,x,x,x,x,x,x,x,x]\n");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for pair in names.windows(2) {
+            let refs = vec![format!("*{}", pair[0]); 9].join(",");
+            yaml.push_str(&format!("{}: &{} [{refs}]\n", pair[1], pair[1]));
+        }
+        let err = parse_err(&format!("---\n{yaml}---\n"));
+        assert!(matches!(err, ParseError::Yaml { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_root_index_is_warned_and_ignored() {
+        let padding = "#".repeat(MAX_FRONTMATTER_BYTES);
+        let bundle = bundle_with_index(Some(&format!("---\ntitle: Big\n{padding}\n---\n")));
+        assert_eq!(bundle.bundle_title, None);
+        assert!(
+            bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("bytes of frontmatter")),
             "{:?}",
             bundle.warnings
         );
