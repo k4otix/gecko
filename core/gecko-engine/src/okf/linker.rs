@@ -791,3 +791,125 @@ And [Config](config.md#section)."#;
         assert_eq!(targets, ["b"]);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// `ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")` before the value's first `:`.
+    fn reference_scheme(value: &str) -> bool {
+        let Some(colon) = value.find(':') else {
+            return false;
+        };
+        let scheme = &value.as_bytes()[..colon];
+        !scheme.is_empty()
+            && scheme[0].is_ascii_alphabetic()
+            && scheme
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
+    }
+
+    /// `%XX`-decodes `seg`; `None` for a bad escape, a non-UTF-8 result, or one
+    /// holding `/` or NUL.
+    fn reference_decode(seg: &str) -> Option<String> {
+        let mut out = Vec::new();
+        let mut rest = seg.as_bytes();
+        while let Some((&b, tail)) = rest.split_first() {
+            if b == b'%' {
+                let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+                if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                rest = &tail[2..];
+            } else {
+                out.push(b);
+                rest = tail;
+            }
+        }
+        let s = String::from_utf8(out).ok()?;
+        (!s.contains('/') && !s.contains('\0')).then_some(s)
+    }
+
+    /// The bundle-relative path `value` names from the file of `source`, written from
+    /// `resolve_path`'s stated rules.
+    fn reference_resolve(value: &str, source: &str) -> Option<String> {
+        if reference_scheme(value) {
+            return None;
+        }
+        let path = match value.find('#') {
+            Some(i) => &value[..i],
+            None => value,
+        };
+        let path = match path.find('?') {
+            Some(i) => &path[..i],
+            None => path,
+        };
+        let mut stack: Vec<String> = Vec::new();
+        if !path.starts_with('/') {
+            let dir: Vec<&str> = source.split('/').collect();
+            stack.extend(dir[..dir.len() - 1].iter().map(|s| s.to_string()));
+        }
+        for raw in path.split('/') {
+            match reference_decode(raw)?.as_str() {
+                "" | "." => {}
+                ".." => {
+                    stack.pop()?;
+                }
+                seg => stack.push(seg.to_string()),
+            }
+        }
+        Some(stack.join("/"))
+    }
+
+    fn source() -> impl Strategy<Value = String> {
+        proptest::collection::vec("[a-z]{1,3}", 1..=4).prop_map(|s| s.join("/"))
+    }
+
+    fn value() -> impl Strategy<Value = String> {
+        let segment = proptest::sample::select(vec![
+            "a", "b", ".", "..", "", "%2E", "%2E%2E", "%2F", "%00", "%ZZ", "%C3%A9", "%FF", "%2",
+            "y:z",
+        ]);
+        (
+            proptest::sample::select(vec!["", "/", "http:", "a+b.c-d:", "1a:"]),
+            proptest::collection::vec(segment, 0..=5),
+            proptest::sample::select(vec!["", "#frag", "#b:c", "?q", "?q:1", "?q#f"]),
+        )
+            .prop_map(|(head, segs, tail)| format!("{head}{}{tail}", segs.join("/")))
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn resolve_path_agrees_with_the_reference(value in value(), source in source()) {
+            prop_assert_eq!(resolve_path(&value, &source), reference_resolve(&value, &source));
+        }
+
+        #[test]
+        fn resolved_paths_are_normal(value in value(), source in source()) {
+            if let Some(p) = resolve_path(&value, &source) {
+                prop_assert!(!p.starts_with('/'), "{}", p);
+                if !p.is_empty() {
+                    for seg in p.split('/') {
+                        prop_assert!(!matches!(seg, "" | "." | ".."), "{}", p);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_path_fixed_cases() {
+        assert_eq!(resolve_path("%2E%2E/x", "a/b").as_deref(), Some("x"));
+        assert_eq!(resolve_path("", "a/b").as_deref(), Some("a"));
+        assert_eq!(resolve_path("#frag", "a/b").as_deref(), Some("a"));
+        assert_eq!(resolve_path("", "b").as_deref(), Some(""));
+        assert_eq!(resolve_path("a#b:c", "d/e").as_deref(), Some("d/a"));
+        assert_eq!(resolve_path("x/y:z", "d/e").as_deref(), Some("d/x/y:z"));
+        assert_eq!(resolve_path("a:b", "d/e"), None);
+        assert_eq!(resolve_path("a+b.c-d:x", "d/e"), None);
+    }
+}
