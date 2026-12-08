@@ -665,9 +665,9 @@ are held to the agent policy below.
   same policy message on every path: the MCP tools answer `ENTRENCHMENT_VIOLATION` before
   connecting, and `mem.*` inside an agent-policy run throws an `entrenchment violation`
   error before any graph I/O for that write. A name that is no method at all is
-  `INVALID_INPUT` on `method`. A supersede's method also sets the new belief's tier, and
-  an explicit tier above what the method may claim is refused. A supersede gives the new belief the
-  tier of its method (`llm` when it names none) instead of inheriting the old one's, so
+  `INVALID_INPUT` on `method`. A supersede gives the new belief the tier of its method
+  (`llm` when it names none) instead of inheriting the old one's, and refuses an explicit
+  tier above what the method may claim, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
   and so is replacing a `tool-derived` belief with the default method, or a belief whose
   tier the actor cannot read. `retract` refuses a belief above `tool-derived`, and one
@@ -675,7 +675,7 @@ are held to the agent policy below.
   dispute such a belief. Inside a run a refused write fails that call: the playbook sees
   an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
   any other unscoped handle keep the general rules: any method, and a supersede that
-  inherits the old tier.
+  names neither a method nor a tier inherits the old tier.
 - **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
   `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
   MCP each call has its own time, so the old belief stays valid until the supersede;
