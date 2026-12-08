@@ -10,7 +10,7 @@ async fn stored_tier(requested: Entrenchment) -> Option<Entrenchment> {
     let id = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief_ent("a claim", "agent-1", 0.8, requested),
+            belief_ent("a claim", 0.8, requested),
             &[],
             DerivationMethod::HumanAssertion,
         )

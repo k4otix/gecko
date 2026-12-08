@@ -32,12 +32,11 @@ pub(crate) async fn assert_in(
     w: &MemWriter,
     ctx: &RunContext,
     text: &str,
-    owner: &str,
     vis: Visibility,
 ) -> MemId {
     w.assert_belief(
         ctx,
-        belief_vis(text, owner, 0.8, vis),
+        belief_vis(text, 0.8, vis),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -74,8 +73,8 @@ async fn a_run_page_shows_its_beliefs_episodes_and_contradictions() {
     let w = fx.writer(None, None);
     let run = ctx_at("agent-1", dt(AT));
     let ep = observe_in(&w, &run, "seen").await;
-    let b1 = assert_in(&w, &run, "one", "agent-1", Visibility::Team).await;
-    let b2 = assert_in(&w, &run, "two", "agent-1", Visibility::Team).await;
+    let b1 = assert_in(&w, &run, "one", Visibility::Team).await;
+    let b2 = assert_in(&w, &run, "two", Visibility::Team).await;
     let anomaly = w.contest(&run, &[b1.clone(), b2.clone()]).await.unwrap();
     let recaller = fx
         .writer(
@@ -129,7 +128,7 @@ async fn a_fresh_actor_sees_a_run_through_a_team_belief() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let run = ctx_at("agent-1", dt(AT));
-    let team = assert_in(&w, &run, "shared fact", "agent-1", Visibility::Team).await;
+    let team = assert_in(&w, &run, "shared fact", Visibility::Team).await;
     observe_in(&w, &run, "private note").await;
     let page = page_as(&fx, "fresh-actor", &run)
         .await
@@ -147,9 +146,9 @@ async fn a_contradiction_needs_two_visible_claims() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let private = assert_in(&w, &seed, "mine", "agent-1", Visibility::Private).await;
-    let t1 = assert_in(&w, &seed, "t1", "agent-1", Visibility::Team).await;
-    let t2 = assert_in(&w, &seed, "t2", "agent-1", Visibility::Team).await;
+    let private = assert_in(&w, &seed, "mine", Visibility::Private).await;
+    let t1 = assert_in(&w, &seed, "t1", Visibility::Team).await;
+    let t2 = assert_in(&w, &seed, "t2", Visibility::Team).await;
 
     let one_visible = ctx_at("agent-1", dt(AT));
     w.contest(&one_visible, &[private.clone(), t1.clone()])
@@ -178,7 +177,7 @@ async fn a_run_with_only_hidden_items_is_none() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let run = ctx_at("agent-1", dt(AT));
-    assert_in(&w, &run, "secret", "agent-1", Visibility::Private).await;
+    assert_in(&w, &run, "secret", Visibility::Private).await;
     observe_in(&w, &run, "secret episode").await;
     assert!(page_as(&fx, "agent-2", &run).await.is_none());
     assert!(page_as(&fx, "agent-1", &run).await.is_some());
@@ -217,7 +216,7 @@ async fn concept_status_is_live_retired_or_missing() {
     let mut runs = Vec::new();
     for concept in ["kb/live", "kb/retired", "kb/gone"] {
         let run = run_on(concept);
-        assert_in(&w, &run, concept, "agent-1", Visibility::Team).await;
+        assert_in(&w, &run, concept, Visibility::Team).await;
         runs.push(run);
     }
     let status = |v: &RunView| v.concept.as_ref().map(|c| c.status);
@@ -238,7 +237,7 @@ async fn a_section_caps_at_100_with_has_more() {
     let w = fx.writer(None, None);
     let run = ctx_at("agent-1", dt(AT));
     for i in 0..101 {
-        assert_in(&w, &run, &format!("b{i}"), "agent-1", Visibility::Team).await;
+        assert_in(&w, &run, &format!("b{i}"), Visibility::Team).await;
     }
     let page = page_as(&fx, "agent-1", &run).await.unwrap();
     assert_eq!(page.beliefs.items.len(), 100);
@@ -272,8 +271,8 @@ async fn retrievals_follow_n22_trimming() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let team = assert_in(&w, &seed, "team fact", "agent-1", Visibility::Team).await;
-    let private = assert_in(&w, &seed, "private fact", "agent-1", Visibility::Private).await;
+    let team = assert_in(&w, &seed, "team fact", Visibility::Team).await;
+    let private = assert_in(&w, &seed, "private fact", Visibility::Private).await;
 
     let run = ctx_at("agent-1", dt(AT));
     let r = recaller(&fx, &[&team, &private]);
@@ -281,7 +280,7 @@ async fn retrievals_follow_n22_trimming() {
     let derived = r
         .assert_belief(
             &run,
-            belief_vis("derived", "agent-1", 0.7, Visibility::Team),
+            belief_vis("derived", 0.7, Visibility::Team),
             std::slice::from_ref(&team),
             DerivationMethod::LlmSynthesis,
         )
@@ -330,8 +329,8 @@ async fn retrievals_sharing_an_event_time_come_newest_first() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let first = assert_in(&w, &seed, "first", "agent-1", Visibility::Team).await;
-    let second = assert_in(&w, &seed, "second", "agent-1", Visibility::Team).await;
+    let first = assert_in(&w, &seed, "first", Visibility::Team).await;
+    let second = assert_in(&w, &seed, "second", Visibility::Team).await;
     let run = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -362,15 +361,15 @@ async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let old = assert_in(&w, &seed, "old", "agent-1", Visibility::Team).await;
-    let old2 = assert_in(&w, &seed, "old2", "agent-1", Visibility::Team).await;
+    let old = assert_in(&w, &seed, "old", Visibility::Team).await;
+    let old2 = assert_in(&w, &seed, "old2", Visibility::Team).await;
 
     let hidden = ctx_at("agent-1", dt("2026-02-02T00:00:00Z"));
     let private_new = w
         .supersede(
             &hidden,
             old,
-            belief_vis("new", "agent-1", 0.9, Visibility::Private),
+            belief_vis("new", 0.9, Visibility::Private),
             "revised",
             gecko_extension_api::SupersedeMode::WorldChange,
         )
@@ -387,7 +386,7 @@ async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
         .supersede(
             &shown,
             old2.clone(),
-            belief_vis("new2", "agent-1", 0.9, Visibility::Team),
+            belief_vis("new2", 0.9, Visibility::Team),
             "corrected",
             gecko_extension_api::SupersedeMode::WorldChange,
         )
@@ -406,14 +405,7 @@ async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
 async fn a_retraction_only_run_shows_its_retraction() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
-    let b = assert_in(
-        &w,
-        &ctx_at("agent-1", dt(AT)),
-        "x",
-        "agent-1",
-        Visibility::Team,
-    )
-    .await;
+    let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
     w.retract(&run, b.clone(), Some("wrong")).await.unwrap();
     let page = page_as(&fx, "agent-3", &run).await.unwrap();
@@ -430,14 +422,7 @@ async fn a_retraction_only_run_shows_its_retraction() {
 async fn a_retraction_of_a_hidden_belief_is_not_shown() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
-    let b = assert_in(
-        &w,
-        &ctx_at("agent-1", dt(AT)),
-        "x",
-        "agent-1",
-        Visibility::Team,
-    )
-    .await;
+    let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
     w.retract(&run, b.clone(), None).await.unwrap();
     fx.raw_write(&format!(
@@ -467,8 +452,8 @@ async fn a_rests_on_with_only_hidden_assumptions_is_not_shown() {
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
     let private_ep = observe_in(&w, &seed, "private").await;
-    let team = assert_in(&w, &seed, "team", "agent-1", Visibility::Team).await;
-    let team2 = assert_in(&w, &seed, "team2", "agent-1", Visibility::Team).await;
+    let team = assert_in(&w, &seed, "team", Visibility::Team).await;
+    let team2 = assert_in(&w, &seed, "team2", Visibility::Team).await;
 
     let hidden = ctx_at("agent-1", dt(AT));
     w.rests_on(&hidden, team.clone(), std::slice::from_ref(&private_ep))
@@ -533,7 +518,7 @@ async fn runs_list_newest_first_with_counts() {
     for n in 1..=3 {
         let run = ctx_at("agent-1", dt(AT));
         for i in 0..n {
-            assert_in(&w, &run, &format!("r{n}b{i}"), "agent-1", Visibility::Team).await;
+            assert_in(&w, &run, &format!("r{n}b{i}"), Visibility::Team).await;
         }
         observe_in(&w, &run, "ep").await;
         runs.push(run);
@@ -572,7 +557,7 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
         };
         let is_tool = matches!(source, ProvenanceSource::Tool { .. });
         let run = RunContext::new(ActorId::new(actor), source, dt(AT));
-        assert_in(&w, &run, &format!("b{i}"), actor, Visibility::Team).await;
+        assert_in(&w, &run, &format!("b{i}"), Visibility::Team).await;
         by_actor
             .entry(actor)
             .or_default()
@@ -589,7 +574,7 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
         },
         dt(AT),
     );
-    assert_in(&w, &unrecorded, "old run", "agent-1", Visibility::Team).await;
+    assert_in(&w, &unrecorded, "old run", Visibility::Team).await;
     fx.raw_write(&format!(
         "match $r isa doc-run, has run-id \"{}\", has run-actor $a, has run-kind $k,
                  has run-tool $t;
@@ -630,14 +615,7 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
 async fn a_non_ulid_run_id_lists_first_with_no_started_at() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
-    let b = assert_in(
-        &w,
-        &ctx_at("agent-1", dt(AT)),
-        "x",
-        "agent-1",
-        Visibility::Team,
-    )
-    .await;
+    let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     fx.raw_write(&format!(
         "match $b isa belief, has concept-id \"{}\";
          insert $r isa doc-run, has run-id \"legacy-run\";
@@ -657,7 +635,7 @@ async fn hidden_runs_are_not_listed() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let run = ctx_at("agent-1", dt(AT));
-    assert_in(&w, &run, "secret", "agent-1", Visibility::Private).await;
+    assert_in(&w, &run, "secret", Visibility::Private).await;
     assert!(list_as(&fx, "agent-2", &query(25)).await.runs.is_empty());
     assert_eq!(
         run_ids(&list_as(&fx, "agent-1", &query(25)).await),
@@ -671,18 +649,11 @@ async fn paging_scans_past_a_batch_of_hidden_runs() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let shown = ctx_at("agent-1", dt(AT));
-    assert_in(&w, &shown, "team", "agent-1", Visibility::Team).await;
+    assert_in(&w, &shown, "team", Visibility::Team).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     for i in 0..101 {
         let hidden = ctx_at("agent-1", dt(AT));
-        assert_in(
-            &w,
-            &hidden,
-            &format!("p{i}"),
-            "agent-1",
-            Visibility::Private,
-        )
-        .await;
+        assert_in(&w, &hidden, &format!("p{i}"), Visibility::Private).await;
     }
     let page = list_as(&fx, "agent-2", &query(1)).await;
     assert_eq!(run_ids(&page), vec![shown.run_id.to_string()]);
@@ -695,12 +666,12 @@ async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let shown = ctx_at("agent-1", dt(AT));
-    assert_in(&w, &shown, "team", "agent-1", Visibility::Team).await;
+    assert_in(&w, &shown, "team", Visibility::Team).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let mut hidden = Vec::new();
     for i in 0..5 {
         let run = ctx_at("agent-1", dt(AT));
-        assert_in(&w, &run, &format!("p{i}"), "agent-1", Visibility::Private).await;
+        assert_in(&w, &run, &format!("p{i}"), Visibility::Private).await;
         hidden.push(run.run_id.to_string());
     }
     let hidden = desc(hidden);
@@ -741,7 +712,7 @@ async fn a_superseded_item_that_is_not_a_belief_is_not_listed() {
     let seed = ctx_at("agent-1", dt(AT));
     let episode = observe_in(&w, &seed, "an episode").await;
     let run = ctx_at("agent-1", dt(AT));
-    let b = assert_in(&w, &run, "replaces an episode", "agent-1", Visibility::Team).await;
+    let b = assert_in(&w, &run, "replaces an episode", Visibility::Team).await;
     fx.raw_write(&format!(
         "match $n isa belief, has concept-id \"{}\";
                $e isa episode, has concept-id \"{}\";
@@ -775,7 +746,7 @@ async fn seed_runs(fx: &Fixture, pattern: &str) -> Vec<(String, bool)> {
         } else {
             Visibility::Private
         };
-        assert_in(&w, &run, &format!("r{i}"), "agent-1", vis).await;
+        assert_in(&w, &run, &format!("r{i}"), vis).await;
         out.push((run.run_id.to_string(), c == 'V'));
         // Ids minted in one millisecond do not sort by mint order.
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -855,8 +826,8 @@ async fn a_run_seen_only_through_a_retraction_or_rests_on_is_listed() {
     let fx = Fixture::new().await;
     let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let team = assert_in(&w, &seed, "team", "agent-1", Visibility::Team).await;
-    let team2 = assert_in(&w, &seed, "team2", "agent-1", Visibility::Team).await;
+    let team = assert_in(&w, &seed, "team", Visibility::Team).await;
+    let team2 = assert_in(&w, &seed, "team2", Visibility::Team).await;
     let rests = ctx_at("agent-1", dt(AT));
     w.rests_on(&rests, team.clone(), std::slice::from_ref(&team2))
         .await

@@ -40,7 +40,7 @@ pub(crate) async fn assert_as(
     let ctx = ctx_at(owner, dt("2026-01-01T00:00:00Z"));
     w.assert_belief(
         &ctx,
-        belief_vis(text, owner, 0.5, vis),
+        belief_vis(text, 0.5, vis),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -118,7 +118,7 @@ async fn filters_state_entrenchment_visibility() {
         .supersede(
             &ctx,
             old.clone(),
-            belief_vis("new", "a", 0.6, Visibility::Team),
+            belief_vis("new", 0.6, Visibility::Team),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -131,7 +131,7 @@ async fn filters_state_entrenchment_visibility() {
     let tool = w
         .assert_belief(
             &ctx,
-            belief("tool output", "a", 0.5),
+            belief("tool output", 0.5),
             &[],
             DerivationMethod::ExternalTool,
         )
@@ -250,7 +250,7 @@ async fn recorded_from_is_the_earliest_interval_even_when_closed() {
     w.supersede(
         &ctx,
         old.clone(),
-        belief_vis("new", "a", 0.6, Visibility::Team),
+        belief_vis("new", 0.6, Visibility::Team),
         "revised",
         SupersedeMode::WorldChange,
     )
@@ -290,16 +290,11 @@ async fn recorded_from_is_the_earliest_interval_even_when_closed() {
     fx.drop_db().await;
 }
 
-fn team_window(
-    text: &str,
-    owner: &str,
-    from: &str,
-    to: Option<&str>,
-) -> gecko_extension_api::BeliefDraft {
+fn team_window(text: &str, from: &str, to: Option<&str>) -> gecko_extension_api::BeliefDraft {
     gecko_extension_api::BeliefDraft {
         valid_from: Some(dt(from)),
         valid_to: to.map(dt),
-        ..belief_vis(text, owner, 0.5, Visibility::Team)
+        ..belief_vis(text, 0.5, Visibility::Team)
     }
 }
 
@@ -317,7 +312,7 @@ async fn time_filters_follow_recall_routing() {
     let x = w
         .assert_belief(
             &ctx,
-            team_window("x", "a", "2020-01-01T00:00:00Z", None),
+            team_window("x", "2020-01-01T00:00:00Z", None),
             &[],
             hm,
         )
@@ -326,12 +321,7 @@ async fn time_filters_follow_recall_routing() {
     let z = w
         .assert_belief(
             &ctx,
-            team_window(
-                "z",
-                "a",
-                "2020-01-01T00:00:00Z",
-                Some("2021-01-01T00:00:00Z"),
-            ),
+            team_window("z", "2020-01-01T00:00:00Z", Some("2021-01-01T00:00:00Z")),
             &[],
             hm,
         )
@@ -342,7 +332,7 @@ async fn time_filters_follow_recall_routing() {
         .supersede(
             &ctx,
             x.clone(),
-            belief_vis("y", "a", 0.6, Visibility::Team),
+            belief_vis("y", 0.6, Visibility::Team),
             "corrected",
             SupersedeMode::Correction,
         )
@@ -484,7 +474,6 @@ async fn list_without_a_time_includes_retracted_beliefs() {
             &ctx_at("a", dt("2026-01-01T00:00:00Z")),
             team_window(
                 "expired",
-                "a",
                 "2020-01-01T00:00:00Z",
                 Some("2021-01-01T00:00:00Z"),
             ),
@@ -583,7 +572,7 @@ async fn recorded_from_is_the_earliest_of_several_intervals() {
     let old = assert_as(&w, "a", "old", Visibility::Team).await;
     let later = gecko_extension_api::BeliefDraft {
         valid_from: Some(dt("2026-03-01T00:00:00Z")),
-        ..belief_vis("new", "a", 0.6, Visibility::Team)
+        ..belief_vis("new", 0.6, Visibility::Team)
     };
     w.supersede(
         &ctx,

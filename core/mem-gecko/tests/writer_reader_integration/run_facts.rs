@@ -73,7 +73,7 @@ fn tool(name: &str) -> ProvenanceSource {
 async fn assert_one(w: &mem_gecko::MemWriter, ctx: &RunContext, text: &str) -> MemId {
     w.assert_belief(
         ctx,
-        belief_vis(text, "agent-1", 0.8, Visibility::Team),
+        belief_vis(text, 0.8, Visibility::Team),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -106,7 +106,7 @@ async fn each_write_records_its_run_facts() {
         .supersede(
             &supersede,
             a,
-            belief_vis("a2", "agent-1", 0.8, Visibility::Team),
+            belief_vis("a2", 0.8, Visibility::Team),
             "revised",
             SupersedeMode::WorldChange,
         )

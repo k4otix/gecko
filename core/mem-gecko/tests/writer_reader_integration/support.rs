@@ -120,10 +120,9 @@ pub(crate) fn ctx_at(actor: &str, at: DateTime) -> RunContext {
     RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, at)
 }
 
-pub(crate) fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
+pub(crate) fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ActorId::new(owner),
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
@@ -133,18 +132,18 @@ pub(crate) fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
 }
 
 /// A belief draft with an explicit visibility scope, for gate-visibility tests.
-pub(crate) fn belief_vis(text: &str, owner: &str, conf: f64, vis: Visibility) -> BeliefDraft {
+pub(crate) fn belief_vis(text: &str, conf: f64, vis: Visibility) -> BeliefDraft {
     BeliefDraft {
         visibility: vis,
-        ..belief(text, owner, conf)
+        ..belief(text, conf)
     }
 }
 
 /// A belief draft with an explicit entrenchment tier, for supersede-guard tests.
-pub(crate) fn belief_ent(text: &str, owner: &str, conf: f64, ent: Entrenchment) -> BeliefDraft {
+pub(crate) fn belief_ent(text: &str, conf: f64, ent: Entrenchment) -> BeliefDraft {
     BeliefDraft {
         entrenchment: Some(ent),
-        ..belief(text, owner, conf)
+        ..belief(text, conf)
     }
 }
 
@@ -206,7 +205,7 @@ impl SemanticIndex for StubIndex {
 pub(crate) async fn assert_at(w: &MemWriter, owner: &str, at: &str, text: &str) -> MemId {
     w.assert_belief(
         &ctx_at(owner, dt(at)),
-        belief(text, owner, 0.8),
+        belief(text, 0.8),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -425,7 +424,7 @@ pub(crate) async fn late_world_change(fx: &Fixture) -> (MemId, MemId, MemId) {
     let b1 = w
         .assert_belief(
             &ctx_at("agent-1", jan1),
-            belief("host x is internal", "agent-1", 0.8),
+            belief("host x is internal", 0.8),
             std::slice::from_ref(&ep),
             DerivationMethod::HumanAssertion,
         )
@@ -437,7 +436,7 @@ pub(crate) async fn late_world_change(fx: &Fixture) -> (MemId, MemId, MemId) {
         .supersede(
             &ctx_at("agent-1", dt("2026-02-15T00:00:00Z")),
             b1.clone(),
-            belief("host x is internet-facing", "agent-1", 0.8),
+            belief("host x is internet-facing", 0.8),
             "exposed since feb 15",
             SupersedeMode::WorldChange,
         )
@@ -491,7 +490,7 @@ pub(crate) async fn superseded_shared(w: &MemWriter, owner: &str) -> (MemId, Mem
     let old = w
         .assert_belief(
             &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
-            belief_vis("first shared view", owner, 0.8, Visibility::Shared),
+            belief_vis("first shared view", 0.8, Visibility::Shared),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -501,7 +500,7 @@ pub(crate) async fn superseded_shared(w: &MemWriter, owner: &str) -> (MemId, Mem
         .supersede(
             &ctx_at(owner, dt("2026-02-01T00:00:00Z")),
             old.clone(),
-            belief_vis("second shared view", owner, 0.8, Visibility::Shared),
+            belief_vis("second shared view", 0.8, Visibility::Shared),
             "revised",
             SupersedeMode::WorldChange,
         )

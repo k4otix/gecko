@@ -114,7 +114,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
         self.writer
-            .index_new_belief(&id, &draft, vf, self.writer.committed_at(stamp))
+            .index_new_belief(&ctx.actor, &id, &draft, vf, self.writer.committed_at(stamp))
             .await;
         Ok(id)
     }

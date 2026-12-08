@@ -22,6 +22,9 @@ pub struct IndexReconciliation {
     pub added: usize,
     /// Ids the index held before that it no longer holds.
     pub removed: usize,
+    /// Held ids whose owner or visibility disagreed with the graph and were embedded
+    /// again with the graph's.
+    pub repaired: usize,
     /// Embeds and index updates that failed. The index is in step with the graph
     /// only when this is zero.
     pub failures: usize,
@@ -30,7 +33,7 @@ pub struct IndexReconciliation {
 impl IndexReconciliation {
     /// Whether the reconciliation changed nothing and met no failure.
     pub fn is_noop(&self) -> bool {
-        self.added == 0 && self.removed == 0 && self.failures == 0
+        self.added == 0 && self.removed == 0 && self.repaired == 0 && self.failures == 0
     }
 }
 
@@ -64,9 +67,9 @@ impl IndexDrift {
     }
 }
 
-/// A fingerprint of a database's belief tier, the rows its semantic index is built
-/// from. It changes whenever the indexed set may have changed: the counts only
-/// grow, and the latest stamps tell a recreated database apart from the one it
+/// A fingerprint of a database's `belief-validity` rows, which its semantic index
+/// is built from. It changes whenever the indexed set may have changed: the counts
+/// only grow, and the latest stamps tell a recreated database apart from the one it
 /// replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexWatermark {
@@ -74,14 +77,10 @@ pub struct IndexWatermark {
     pub validity_rows: u64,
     /// `belief-validity` rows whose `recorded-to` is set.
     pub closed_validity_rows: u64,
-    /// Episodes other than retrieval-events.
-    pub episodes: u64,
     /// The latest `recorded-from` of any `belief-validity` row.
     pub last_recorded_from: Option<DateTime>,
     /// The latest `recorded-to` of any `belief-validity` row.
     pub last_recorded_to: Option<DateTime>,
-    /// The latest `ingest-time` of an episode other than a retrieval-event.
-    pub last_episode_ingest: Option<DateTime>,
 }
 
 /// Whether a run's writer changed its semantic index after a commit: set by every
@@ -137,49 +136,42 @@ impl MemWriter {
         Ok(IndexWatermark {
             validity_rows: count_field(d, "rows")?,
             closed_validity_rows: count_field(d, "closed")?,
-            episodes: count_field(d, "episodes")?,
             last_recorded_from: max_field(d, "last_from")?,
             last_recorded_to: max_field(d, "last_to")?,
-            last_episode_ingest: max_field(d, "last_ingest")?,
         })
     }
 
-    /// Enumerates the graph's current-state embeddables — beliefs with a currently
-    /// believed interval that has not ended now, and episodes other than
-    /// retrieval-events — as `(id, text, FilterMeta)`, sorted and de-duplicated by
-    /// concept-id, a belief with several such intervals keeping the earliest start.
-    /// The graph is the source of truth; the index is reconstructible from this
-    /// (invariant 8).
-    pub async fn enumerate_current_state_embeddables(&self) -> Result<Vec<Embeddable>> {
-        let mut out = Vec::new();
+    /// Enumerates the beliefs the index holds — those with a currently believed
+    /// interval that has not ended now — as `(id, text, FilterMeta)`, sorted and
+    /// de-duplicated by concept-id, a belief with several such intervals keeping the
+    /// earliest start (and, among owners, the least). Only beliefs are recallable, so
+    /// only beliefs are indexed. The graph is the source of truth; the index is
+    /// reconstructible from this (invariant 8).
+    pub async fn enumerate_current_beliefs(&self) -> Result<Vec<Embeddable>> {
         let now = self.clock.now();
         let (q, v, r) = tql::enumerate_beliefs_read(now);
-        for d in self.graph.read(&q, &v, &r).await? {
-            if let Some(e) = row_to_embeddable(&d, Visibility::Private, now) {
-                out.push(e);
-            }
-        }
-        for d in self
+        let mut out: Vec<Embeddable> = self
             .graph
-            .read(tql::enumerate_episodes_read(), &[], &[])
+            .read(&q, &v, &r)
             .await?
-        {
-            // Episodes have no visibility of their own; `observe` indexes them as
-            // private, so enumerate them the same way.
-            if let Some(e) = row_to_embeddable(&d, Visibility::Private, now) {
-                out.push(e);
-            }
-        }
-        // A belief with several current rows keeps its earliest row's start.
-        out.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(a.2.valid_from.cmp(&b.2.valid_from)));
+            .iter()
+            .filter_map(|d| row_to_embeddable(d, now))
+            .collect();
+        out.sort_by(|a, b| {
+            a.0.0
+                .cmp(&b.0.0)
+                .then(a.2.valid_from.cmp(&b.2.valid_from))
+                .then(a.2.owner.0.cmp(&b.2.owner.0))
+        });
         out.dedup_by(|a, b| a.0 == b.0);
         Ok(out)
     }
 
     /// Brings the index in step with the graph's current state; call once at startup
     /// before serving recalls. A model change (or an empty self-managed index)
-    /// rebuilds from scratch; otherwise stale ids are removed and missing ones
-    /// embedded, so matching id sets embed nothing. The report counts what the index
+    /// rebuilds from scratch; otherwise stale ids are removed, and missing ones, and
+    /// held ones whose owner or visibility differs from the graph's, are embedded, so
+    /// matching ids and pre-filters embed nothing. The report counts what the index
     /// holds afterwards, in memory, whether or not saving it succeeded. Index
     /// failures only warn, are counted in the report and raise the writer's
     /// [`IndexDrift`]: the graph read is the one error this returns. A no-op
@@ -207,7 +199,7 @@ impl MemWriter {
         let model_matches = idx.model_id() == emb.model_id();
         let mut report = IndexReconciliation::default();
         let Some((held, empty, len)) = read_index("held-id read", idx, move |index| {
-            let held = if model_matches { index.ids() } else { None };
+            let held = if model_matches { index.held() } else { None };
             // Emptiness and length matter only on the rebuild path.
             let (empty, len) = match held {
                 Some(_) => (false, 0),
@@ -223,22 +215,29 @@ impl MemWriter {
             report.failures = 1;
             return Ok(report);
         };
-        let graph = self.enumerate_current_state_embeddables().await?;
+        let graph = self.enumerate_current_beliefs().await?;
         match held {
             Some(held) => {
                 let current: HashSet<&ConceptId> = graph.iter().map(|(id, _, _)| id).collect();
                 let stale: Vec<ConceptId> = held
-                    .iter()
+                    .keys()
                     .filter(|id| !current.contains(id))
                     .cloned()
                     .collect();
+                // A held id whose pre-filter disagrees with the graph is embedded again
+                // and replaced: the index keeps no way to rewrite a pre-filter alone.
                 let missing: Vec<Embeddable> = graph
                     .into_iter()
-                    .filter(|(id, _, _)| !held.contains(id))
+                    .filter(|(id, _, meta)| held.get(id).is_none_or(|h| !same_scope(h, meta)))
                     .collect();
                 if stale.is_empty() && missing.is_empty() {
                     return Ok(report);
                 }
+                let mismatched: Vec<(ConceptId, FilterMeta)> = missing
+                    .iter()
+                    .filter(|(id, _, _)| held.contains_key(id))
+                    .map(|(id, _, meta)| (id.clone(), meta.clone()))
+                    .collect();
                 // Remove first, so a later embed or upsert failure never leaves
                 // another graph's vectors behind.
                 if !stale.is_empty() {
@@ -248,10 +247,14 @@ impl MemWriter {
                             .await;
                 }
                 report.failures += self.add_embedded(emb, idx, missing).await;
-                match read_index("id read", idx, |index| index.ids().unwrap_or_default()).await {
+                match read_index("held read", idx, |index| index.held().unwrap_or_default()).await {
                     Some(after) => {
-                        report.removed = held.difference(&after).count();
-                        report.added = after.difference(&held).count();
+                        report.repaired = mismatched
+                            .iter()
+                            .filter(|(id, meta)| after.get(id).is_some_and(|h| same_scope(h, meta)))
+                            .count();
+                        report.removed = held.keys().filter(|id| !after.contains_key(*id)).count();
+                        report.added = after.keys().filter(|id| !held.contains_key(*id)).count();
                     }
                     None => report.failures += 1,
                 }
@@ -381,31 +384,44 @@ impl MemWriter {
         }
     }
 
-    /// The pre-filter of a newly asserted belief drafted as `b` whose interval starts
-    /// at `valid_from`.
-    pub(super) fn belief_meta(&self, b: &BeliefDraft, valid_from: DateTime) -> FilterMeta {
+    /// The pre-filter of a belief drafted as `b`, newly asserted by `owner`, whose
+    /// interval starts at `valid_from`. The writing actor owns the belief, so it owns
+    /// the pre-filter too.
+    pub(super) fn belief_meta(
+        owner: &ActorId,
+        b: &BeliefDraft,
+        valid_from: DateTime,
+    ) -> FilterMeta {
         FilterMeta {
-            owner: b.owner.clone(),
+            owner: owner.clone(),
             visibility: b.visibility,
             belief_state: BeliefState::Asserted,
             valid_from,
         }
     }
 
-    /// Indexes newly committed belief `id` drafted as `b`, with its interval
-    /// `[valid_from, b.valid_to)`, unless that interval had already ended at `now`.
+    /// Indexes belief `id`, newly committed by `owner` and drafted as `b`, with its
+    /// interval `[valid_from, b.valid_to)`, unless that interval had already ended at
+    /// `now`.
     pub(super) async fn index_new_belief(
         &self,
+        owner: &ActorId,
         id: &MemId,
         b: &BeliefDraft,
         valid_from: DateTime,
         now: DateTime,
     ) {
         if not_ended(b.valid_to, now) {
-            let meta = self.belief_meta(b, valid_from);
+            let meta = Self::belief_meta(owner, b, valid_from);
             self.best_effort_index(id, &b.text, meta).await;
         }
     }
+}
+
+/// Whether two pre-filters scope a vector alike: the same owner and visibility, the
+/// fields the index's pre-filter reads.
+fn same_scope(a: &FilterMeta, b: &FilterMeta) -> bool {
+    a.owner == b.owner && a.visibility == b.visibility
 }
 
 /// Whether an interval ending at `valid_to` (open when `None`) has not ended at `now`.
@@ -414,15 +430,16 @@ pub(super) fn not_ended(valid_to: Option<DateTime>, now: DateTime) -> bool {
 }
 
 /// Raises its drift flag when dropped, unless disarmed: an index hook that panics,
-/// or whose task never runs, still flags the index.
-struct RaiseOnDrop(Option<Arc<IndexDrift>>);
+/// whose task never runs, or whose caller is dropped before the hook is spawned,
+/// still flags the index.
+pub(super) struct RaiseOnDrop(Option<Arc<IndexDrift>>);
 
 impl RaiseOnDrop {
-    fn new(drift: Arc<IndexDrift>) -> Self {
+    pub(super) fn new(drift: Arc<IndexDrift>) -> Self {
         Self(Some(drift))
     }
 
-    fn disarm(mut self) {
+    pub(super) fn disarm(mut self) {
         self.0 = None;
     }
 }
@@ -484,15 +501,10 @@ fn remove_one(idx: &dyn SemanticIndex, drift: &IndexDrift, id: ConceptId) {
 }
 
 /// Parses an enumerate row into `(ConceptId, text, FilterMeta)`. The
-/// `belief-state` is treated as asserted (the enumerate queries return only what the
-/// index holds), `visibility` falls back to `default_vis` when absent (e.g.
-/// episodes), and `valid_from` to `now`. Returns `None` when the mandatory id/text
-/// are missing.
-fn row_to_embeddable(
-    d: &Value,
-    default_vis: Visibility,
-    now: DateTime,
-) -> Option<(ConceptId, String, FilterMeta)> {
+/// `belief-state` is treated as asserted (the enumerate query returns only what the
+/// index holds), `visibility` falls back to private when absent, and `valid_from`
+/// to `now`. Returns `None` when the mandatory id is missing.
+fn row_to_embeddable(d: &Value, now: DateTime) -> Option<Embeddable> {
     let id = str_field(d, "id");
     if id.is_empty() {
         return None;
@@ -502,7 +514,7 @@ fn row_to_embeddable(
         .get("vis")
         .and_then(|v| v.as_str())
         .and_then(Visibility::from_str)
-        .unwrap_or(default_vis);
+        .unwrap_or(Visibility::Private);
     let meta = FilterMeta {
         owner: ActorId::new(str_field(d, "owner")),
         visibility,
@@ -592,6 +604,10 @@ mod reconciliation_tests {
             },
             IndexReconciliation {
                 removed: 1,
+                ..Default::default()
+            },
+            IndexReconciliation {
+                repaired: 1,
                 ..Default::default()
             },
             IndexReconciliation {

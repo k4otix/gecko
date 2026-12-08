@@ -89,7 +89,7 @@ async fn a_fresh_actor_opens_a_team_card() {
         .supersede(
             &actx,
             t.clone(),
-            belief_vis("t revised", "a", 0.6, Visibility::Team),
+            belief_vis("t revised", 0.6, Visibility::Team),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -135,7 +135,7 @@ async fn card_filters_every_linked_item() {
         .supersede(
             &bctx,
             t.clone(),
-            belief_vis("b's replacement", "b", 0.6, Visibility::Private),
+            belief_vis("b's replacement", 0.6, Visibility::Private),
             "b disagrees",
             SupersedeMode::WorldChange,
         )
@@ -163,7 +163,7 @@ async fn card_intervals_are_sorted_and_retraction_names_its_run() {
         .supersede(
             &actx,
             old.clone(),
-            belief_vis("new", "a", 0.6, Visibility::Team),
+            belief_vis("new", 0.6, Visibility::Team),
             "better evidence",
             SupersedeMode::WorldChange,
         )

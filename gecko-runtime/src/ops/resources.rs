@@ -1068,10 +1068,8 @@ mod tests {
         Ok(IndexWatermark {
             validity_rows: 1,
             closed_validity_rows: 0,
-            episodes: 0,
             last_recorded_from: None,
             last_recorded_to: None,
-            last_episode_ingest: None,
         })
     }
 

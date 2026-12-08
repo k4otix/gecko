@@ -70,7 +70,7 @@ async fn provenance_stamp_roundtrips_run_id_and_source() {
     let bel_id = w
         .assert_belief(
             &ctx,
-            belief("the host is compromised", "agent-1", 0.8),
+            belief("the host is compromised", 0.8),
             std::slice::from_ref(&ep_id),
             DerivationMethod::LlmSynthesis,
         )
@@ -118,7 +118,7 @@ async fn derivation_chain_never_touches_the_retrieval_ledger() {
     let bel = w
         .assert_belief(
             &ctx,
-            belief("synthesized claim", "agent-1", 0.6),
+            belief("synthesized claim", 0.6),
             std::slice::from_ref(&ev),
             DerivationMethod::LlmSynthesis,
         )
@@ -166,7 +166,7 @@ async fn blast_radius_propagates_transitively() {
     let a = w
         .assert_belief(
             &ctx,
-            belief("assumption", "agent-1", 0.9),
+            belief("assumption", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -175,7 +175,7 @@ async fn blast_radius_propagates_transitively() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("resting belief", "agent-1", 0.7),
+            belief("resting belief", 0.7),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -188,7 +188,7 @@ async fn blast_radius_propagates_transitively() {
     let b2 = w
         .assert_belief(
             &ctx,
-            belief("downstream belief", "agent-1", 0.5),
+            belief("downstream belief", 0.5),
             std::slice::from_ref(&b),
             DerivationMethod::TypeJoin,
         )
@@ -217,7 +217,7 @@ async fn blast_radius_of_a_leaf_belief_is_empty() {
     let leaf = w
         .assert_belief(
             &ctx,
-            belief("nothing depends on this", "agent-1", 0.9),
+            belief("nothing depends on this", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -238,7 +238,7 @@ async fn blast_radius_terminates_on_a_rests_on_cycle() {
     let a = w
         .assert_belief(
             &ctx,
-            belief("cycle a", "agent-1", 0.9),
+            belief("cycle a", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -247,7 +247,7 @@ async fn blast_radius_terminates_on_a_rests_on_cycle() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("cycle b", "agent-1", 0.9),
+            belief("cycle b", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -296,7 +296,7 @@ async fn blast_radius_follows_a_derivation_chain() {
     let a = w
         .assert_belief(
             &ctx,
-            belief("chain root", "agent-1", 0.9),
+            belief("chain root", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -305,7 +305,7 @@ async fn blast_radius_follows_a_derivation_chain() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("chain middle", "agent-1", 0.8),
+            belief("chain middle", 0.8),
             std::slice::from_ref(&a),
             DerivationMethod::TypeJoin,
         )
@@ -314,7 +314,7 @@ async fn blast_radius_follows_a_derivation_chain() {
     let c = w
         .assert_belief(
             &ctx,
-            belief("chain tip", "agent-1", 0.7),
+            belief("chain tip", 0.7),
             std::slice::from_ref(&b),
             DerivationMethod::TypeJoin,
         )
@@ -348,7 +348,7 @@ async fn derive_refuses_duplicate_evidence() {
     let err = w
         .assert_belief(
             &ctx_at("agent-1", at),
-            belief("twice", "agent-1", 0.5),
+            belief("twice", 0.5),
             &[ep.clone(), ep.clone()],
             DerivationMethod::LlmSynthesis,
         )

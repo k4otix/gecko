@@ -5,9 +5,9 @@
 //! cosine distance, denormalizes a coarse [`FilterMeta`] per id for cheap
 //! pre-filtering, and persists a file-serialized snapshot (a header `{model_id,
 //! dim}` + the live entries) so a warm start skips the rebuild. It is a **pure,
-//! rebuildable accelerator** (invariant 8): a missing/corrupt file or a model-id
-//! bump opens empty, and the writer's startup reconciliation refills it from the
-//! graph.
+//! rebuildable accelerator** (invariant 8): a missing, oversized, corrupt or
+//! invalid file, or a model-id bump, opens empty, and the writer's startup
+//! reconciliation refills it from the graph.
 //!
 //! `hnsw_rs` has no in-place update or delete, so this wraps it with a live-id map:
 //! an `upsert` of an existing concept inserts a fresh internal id and drops the old
@@ -17,6 +17,7 @@
 //! by building a clean graph.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +33,96 @@ type Result<T> = std::result::Result<T, EpistemicError>;
 
 /// Distinguishes the temp files of successive persists within one process.
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The largest snapshot file a warm start reads; a larger one cold-starts empty.
+/// Saving is not capped, so an index past this size (roughly 350k 1024-d vectors)
+/// is rebuilt on every open.
+const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
+
+/// Why a warm start replays nothing.
+#[derive(Debug, PartialEq)]
+enum NoWarmStart {
+    /// No snapshot file exists.
+    Missing,
+    /// The snapshot was written for another model or dimension.
+    OtherEmbedder,
+    /// The snapshot cannot be used whole, for the reason given.
+    Unusable(String),
+}
+
+/// The entries of the snapshot at `path` written for `{model_id, dim}`, when the
+/// file is at most `max_bytes`, parses, and every entry's vector is valid. One bad
+/// entry discards the whole snapshot, so a warm start never replays part of one.
+fn load_snapshot(
+    path: &Path,
+    model_id: &str,
+    dim: usize,
+    max_bytes: u64,
+) -> std::result::Result<Vec<SnapEntry>, NoWarmStart> {
+    let unreadable = |e: std::io::Error| NoWarmStart::Unusable(format!("unreadable: {e}"));
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(NoWarmStart::Missing),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let over =
+        |len: u64| NoWarmStart::Unusable(format!("{len} bytes, over the {max_bytes}-byte cap"));
+    let len = file.metadata().map_err(unreadable)?.len();
+    if len > max_bytes {
+        return Err(over(len));
+    }
+    // The cap bounds the bytes read too, for a file that grows after the check or
+    // reports no length.
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(over(bytes.len() as u64));
+    }
+    let snap: Snapshot = serde_json::from_slice(&bytes)
+        .map_err(|e| NoWarmStart::Unusable(format!("corrupt: {e}")))?;
+    if snap.model_id != model_id || snap.dim != dim {
+        return Err(NoWarmStart::OtherEmbedder);
+    }
+    for e in &snap.entries {
+        validate_vector(&e.vector, dim)
+            .map_err(|err| NoWarmStart::Unusable(format!("entry {}: {err}", e.concept_id.0)))?;
+    }
+    Ok(snap.entries)
+}
+
+/// The smallest squared norm of a non-zero vector the cosine distance computes
+/// soundly: below it the `f32` products underflow into subnormals, whose rounding
+/// pushes the cosine past 1 and trips the distance's sanity assertion.
+const MIN_SQUARED_NORM: f64 = 1e-30;
+
+/// Checks that `v` has `dim` components, each of whose square is finite in `f32`,
+/// and is either zero or of a squared norm of at least [`MIN_SQUARED_NORM`]. The
+/// cosine distance multiplies components in `f32` before widening, so a finite but
+/// huge component (`1e38`) would overflow to infinity and a tiny one lose its
+/// precision; either way the distance would panic.
+fn validate_vector(v: &[f32], dim: usize) -> Result<()> {
+    if v.len() != dim {
+        return Err(EpistemicError::Index(format!(
+            "dimension mismatch: index dim {dim}, vector dim {}",
+            v.len()
+        )));
+    }
+    if let Some(i) = v.iter().position(|x| !(x * x).is_finite()) {
+        return Err(EpistemicError::Index(format!(
+            "vector component {i} is {}, outside the finite range the cosine distance needs",
+            v[i]
+        )));
+    }
+    let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if n2 != 0.0 && n2 < MIN_SQUARED_NORM {
+        return Err(EpistemicError::Index(format!(
+            "vector squared norm {n2:e} is too small for the cosine distance"
+        )));
+    }
+    Ok(())
+}
 
 /// One live vector + its denormalized pre-filter.
 struct LiveEntry {
@@ -137,6 +228,8 @@ pub struct HnswIndex {
     /// Cached on the struct (not behind the lock) so `model_id(&self) -> &str` can
     /// hand back a borrow.
     model_id: String,
+    /// Immutable after construction — the dimension every vector must have.
+    dim: usize,
     path: PathBuf,
     /// Whether `set_searching_mode(true)` has already been toggled on the current
     /// `Inner.hnsw`. `hnsw_rs::Hnsw::search` takes `&self`, so once this is set,
@@ -154,9 +247,10 @@ impl HnswIndex {
     /// Opens (or cold-starts) an index at `path` for an embedder identified by
     /// `model_id` producing `dim`-dimensional vectors.
     ///
-    /// If a snapshot exists and its header matches `{model_id, dim}`, its live
-    /// entries are replayed (a warm start). Otherwise — missing file, unreadable /
-    /// corrupt snapshot, dimension change, or a **model-id bump** — the index
+    /// If a snapshot exists, its header matches `{model_id, dim}` and every entry's
+    /// vector is valid, its live entries are replayed (a warm start). Otherwise —
+    /// missing, oversized, unreadable or corrupt snapshot, an invalid entry, a
+    /// dimension change, or a **model-id bump** — the index
     /// cold-starts **empty** under the new identity, and the writer's startup
     /// reconciliation refills it from the graph. The header is always
     /// adopted from the caller's `model_id`, so [`model_id`](SemanticIndex::model_id)
@@ -187,22 +281,26 @@ impl HnswIndex {
         let path = path.to_path_buf();
         let mut inner = Inner::empty(dim);
 
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes)
-            && snap.model_id == model_id
-            && snap.dim == dim
-        {
+        // Any snapshot not replayed whole opens empty; reconciliation refills it.
+        match load_snapshot(&path, model_id, dim, MAX_SNAPSHOT_BYTES) {
             // Warm start: replay in the snapshot's (concept-id-sorted) order.
-            for e in snap.entries {
-                inner.insert_entry(e.concept_id, e.meta, e.vector);
+            Ok(entries) => {
+                for e in entries {
+                    inner.insert_entry(e.concept_id, e.meta, e.vector);
+                }
             }
+            Err(NoWarmStart::Missing | NoWarmStart::OtherEmbedder) => {}
+            Err(NoWarmStart::Unusable(why)) => tracing::warn!(
+                path = %path.display(),
+                "semantic index: discarding the snapshot ({why}); it is rebuilt from the graph"
+            ),
         }
-        // A header mismatch or a corrupt snapshot opens empty; reconciliation refills it.
 
         Ok(Self {
             detached: AtomicBool::new(matches!(persist, PersistMode::Detached)),
             state: RwLock::new(IndexState { inner, persist }),
             model_id: model_id.to_string(),
+            dim,
             path,
             searching_mode_set: AtomicBool::new(false),
         })
@@ -299,17 +397,11 @@ impl HnswIndex {
 
 impl SemanticIndex for HnswIndex {
     fn upsert(&self, id: ConceptId, v: &[f32], meta: FilterMeta) -> Result<()> {
+        validate_vector(v, self.dim)?;
         let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
-        if v.len() != state.inner.dim {
-            return Err(EpistemicError::Index(format!(
-                "dimension mismatch: index dim {}, vector dim {}",
-                state.inner.dim,
-                v.len()
-            )));
-        }
         state.inner.insert_entry(id, meta, v.to_vec());
         self.persist(&state)
     }
@@ -318,18 +410,16 @@ impl SemanticIndex for HnswIndex {
         if items.is_empty() {
             return Ok(());
         }
+        // Every item is checked before the lock and the first insert, so a bad one
+        // changes nothing and waits on no one.
+        for (_, v, _) in &items {
+            validate_vector(v, self.dim)?;
+        }
         let mut state = self
             .state
             .write()
             .map_err(|_| EpistemicError::Index("index lock poisoned".into()))?;
         for (id, v, meta) in items {
-            if v.len() != state.inner.dim {
-                return Err(EpistemicError::Index(format!(
-                    "dimension mismatch: index dim {}, vector dim {}",
-                    state.inner.dim,
-                    v.len()
-                )));
-            }
             state.inner.insert_entry(id, meta, v);
         }
         // A single persist for the whole batch — this is the whole point: a bulk
@@ -378,12 +468,25 @@ impl SemanticIndex for HnswIndex {
         self.persist(&state)
     }
 
+    fn held(&self) -> Option<HashMap<ConceptId, FilterMeta>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Some(
+            state
+                .inner
+                .entries
+                .values()
+                .map(|e| (e.concept.clone(), e.meta.clone()))
+                .collect(),
+        )
+    }
+
     fn ids(&self) -> Option<HashSet<ConceptId>> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         Some(state.inner.active.keys().cloned().collect())
     }
 
     fn query(&self, v: &[f32], k: usize, pre: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
+        validate_vector(v, self.dim)?;
         // `set_searching_mode` needs `&mut self`; `search` only needs `&self`. Flip
         // the mode exactly once (briefly under the WRITE lock) so every other query
         // can proceed under a READ lock instead of serializing on one writer.
@@ -925,6 +1028,133 @@ mod tests {
             .unwrap();
         let idx = HnswIndex::open_locked(&path, "m@4", 4, lock_at(&path)).unwrap();
         assert_eq!(idx.len(), 1);
+    }
+
+    /// Writes a snapshot holding `vectors` for `m@4`, one entry each.
+    fn write_snapshot(path: &Path, vectors: &[&str]) {
+        let entries: Vec<String> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let meta = serde_json::to_string(&meta("u", Visibility::Private)).unwrap();
+                format!(r#"{{"concept_id":"mem/bel/{i}","meta":{meta},"vector":{v}}}"#)
+            })
+            .collect();
+        let snap = format!(
+            r#"{{"model_id":"m@4","dim":4,"entries":[{}]}}"#,
+            entries.join(",")
+        );
+        std::fs::write(path, snap).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_with_an_invalid_entry_cold_starts_empty() {
+        for bad in [
+            "[1.0,0.0,0.0]",
+            "[1e38,0.0,0.0,0.0]",
+            "[4.57e-23,4.57e-23,4.57e-23,4.57e-23]",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("d.hnsw");
+            write_snapshot(&path, &["[1.0,0.0,0.0,0.0]", bad]);
+            let idx = HnswIndex::open(&path, "m@4", 4).unwrap();
+            assert!(idx.is_empty(), "{bad} opened a partial index");
+            let res = idx.query(&v_a(), 5, &meta("u", Visibility::Private));
+            assert_eq!(res.unwrap(), vec![], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_valid_snapshot_written_by_hand_warm_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        write_snapshot(&path, &["[1.0,0.0,0.0,0.0]", "[0.0,1.0,0.0,0.0]"]);
+        assert_eq!(HnswIndex::open(&path, "m@4", 4).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_invalid_vector_is_refused_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        let idx = HnswIndex::open(&path, "m@4", 4).unwrap();
+        idx.upsert(cid(0), &v_i(0), meta("u", Visibility::Private))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let bad: [Vec<f32>; 5] = [
+            vec![1.0, 0.0],
+            vec![f32::NAN, 0.0, 0.0, 0.0],
+            vec![f32::INFINITY, 0.0, 0.0, 0.0],
+            vec![1e38, 0.0, 0.0, 0.0],
+            vec![4.57e-23; 4],
+        ];
+        for v in &bad {
+            let pre = meta("u", Visibility::Private);
+            assert!(matches!(
+                idx.upsert(cid(1), v, pre.clone()),
+                Err(EpistemicError::Index(_))
+            ));
+            assert!(matches!(
+                idx.query(v, 3, &pre),
+                Err(EpistemicError::Index(_))
+            ));
+            // One bad item fails the whole batch before anything changes.
+            let batch = vec![(cid(2), v_i(2), pre.clone()), (cid(3), v.clone(), pre)];
+            assert!(matches!(
+                idx.upsert_many(batch),
+                Err(EpistemicError::Index(_))
+            ));
+        }
+        assert_eq!(idx.ids(), Some(HashSet::from([cid(0)])));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was saved");
+    }
+
+    /// The stub embedder yields a zero vector for empty text; the distance treats
+    /// it soundly, so it is accepted.
+    #[test]
+    fn a_zero_vector_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = HnswIndex::open(dir.path().join("d.hnsw"), "m@4", 4).unwrap();
+        let pre = meta("u", Visibility::Private);
+        idx.upsert(cid(0), &[0.0; 4], pre.clone()).unwrap();
+        idx.upsert(cid(1), &v_a(), pre.clone()).unwrap();
+        assert_eq!(idx.query(&[0.0; 4], 2, &pre).unwrap().len(), 2);
+        assert_eq!(idx.query(&v_a(), 2, &pre).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_over_the_cap_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.hnsw");
+        write_snapshot(&path, &["[1.0,0.0,0.0,0.0]"]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(load_snapshot(&path, "m@4", 4, len).unwrap().len(), 1);
+        assert!(matches!(
+            load_snapshot(&path, "m@4", 4, len - 1),
+            Err(NoWarmStart::Unusable(_))
+        ));
+        assert_eq!(
+            load_snapshot(&path, "m2@4", 4, len).err(),
+            Some(NoWarmStart::OtherEmbedder)
+        );
+        assert_eq!(
+            load_snapshot(&dir.path().join("absent.hnsw"), "m@4", 4, len).err(),
+            Some(NoWarmStart::Missing)
+        );
+    }
+
+    #[test]
+    fn held_lists_each_live_id_with_its_pre_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = HnswIndex::open(dir.path().join("d.hnsw"), "m@4", 4).unwrap();
+        let (mine, theirs) = (
+            meta("me", Visibility::Private),
+            meta("them", Visibility::Team),
+        );
+        idx.upsert(cid(0), &v_i(0), mine.clone()).unwrap();
+        idx.upsert(cid(1), &v_i(1), mine).unwrap();
+        idx.upsert(cid(1), &v_i(1), theirs.clone()).unwrap();
+        idx.remove(cid(0)).unwrap();
+        assert_eq!(idx.held(), Some(HashMap::from([(cid(1), theirs)])));
     }
 
     #[test]

@@ -26,7 +26,7 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
     let kept = writer_only
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("still valid belief", "agent-1", 0.9),
+            belief("still valid belief", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -35,7 +35,7 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
     let to_supersede = writer_only
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("obsolete belief", "agent-1", 0.5),
+            belief("obsolete belief", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -46,7 +46,7 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
         .supersede(
             &ctx,
             to_supersede.clone(),
-            belief("replacement", "agent-1", 0.9),
+            belief("replacement", 0.9),
             "obsoleted",
             SupersedeMode::WorldChange,
         )
@@ -90,7 +90,7 @@ async fn recall_as_of_t_skips_the_index_entirely() {
     let b = w0
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("historical belief", "agent-1", 0.8),
+            belief("historical belief", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -137,7 +137,7 @@ async fn as_of_recall_hides_another_agents_private_belief() {
     let private = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's private belief", "agent-a", 0.8, Visibility::Private),
+            belief_vis("a's private belief", 0.8, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -168,7 +168,7 @@ async fn as_of_recall_returns_a_team_belief_to_another_agent() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's team belief", "agent-a", 0.8, Visibility::Team),
+            belief_vis("a's team belief", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -196,7 +196,7 @@ async fn as_of_recall_returns_the_owners_private_belief() {
     let private = w
         .assert_belief(
             &ctx_at("agent-b", dt("2026-01-01T00:00:00Z")),
-            belief_vis("b's private belief", "agent-b", 0.8, Visibility::Private),
+            belief_vis("b's private belief", 0.8, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -233,12 +233,7 @@ async fn as_of_recall_is_newest_first_and_truncates_deterministically() {
         let id = w
             .assert_belief(
                 &ctx_at("agent-a", dt(at)),
-                belief_vis(
-                    &format!("team belief {i}"),
-                    "agent-a",
-                    0.8,
-                    Visibility::Team,
-                ),
+                belief_vis(&format!("team belief {i}"), 0.8, Visibility::Team),
                 &[],
                 DerivationMethod::HumanAssertion,
             )
@@ -269,12 +264,7 @@ async fn as_of_recall_is_newest_first_and_truncates_deterministically() {
         tied.push(
             w.assert_belief(
                 &ctx_at("agent-a", tied_at),
-                belief_vis(
-                    &format!("tied belief {i}"),
-                    "agent-a",
-                    0.8,
-                    Visibility::Team,
-                ),
+                belief_vis(&format!("tied belief {i}"), 0.8, Visibility::Team),
                 &[],
                 DerivationMethod::HumanAssertion,
             )
@@ -311,7 +301,7 @@ async fn as_of_recall_for_a_fresh_actor_sees_shared_beliefs() {
     let shared = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
+            belief_vis("a's shared belief", 0.8, Visibility::Shared),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -345,7 +335,7 @@ async fn present_recall_for_a_fresh_actor_sees_shared_beliefs() {
         visible.push(
             w.assert_belief(
                 &ctx_at("agent-a", at),
-                belief_vis("a's visible belief", "agent-a", 0.8, vis),
+                belief_vis("a's visible belief", 0.8, vis),
                 &[],
                 DerivationMethod::HumanAssertion,
             )
@@ -355,7 +345,7 @@ async fn present_recall_for_a_fresh_actor_sees_shared_beliefs() {
     }
     w.assert_belief(
         &ctx_at("agent-a", at),
-        belief_vis("a's private belief", "agent-a", 0.8, Visibility::Private),
+        belief_vis("a's private belief", 0.8, Visibility::Private),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -391,7 +381,7 @@ async fn recall_falls_back_when_no_index() {
     let b = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("recent salient belief", "agent-1", 0.9),
+            belief("recent salient belief", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )

@@ -121,7 +121,7 @@ async fn a_world_change_outside_the_old_window_is_refused_and_commits_nothing() 
             w.supersede(
                 &ctx_at("agent-1", dt(eff)),
                 old.clone(),
-                belief("successor", "agent-1", 0.8),
+                belief("successor", 0.8),
                 "changed",
                 SupersedeMode::WorldChange,
             )
@@ -172,7 +172,7 @@ async fn a_close_stamped_before_an_open_row_is_refused_and_commits_nothing() {
             .supersede(
                 &ctx_at("agent-1", dt("2026-01-15T00:00:00Z")),
                 b.clone(),
-                belief("successor", "agent-1", 0.8),
+                belief("successor", 0.8),
                 "changed",
                 SupersedeMode::WorldChange,
             )
@@ -238,7 +238,7 @@ async fn two_runs_in_one_process_never_trip_the_skew_guard() {
         .supersede(
             &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
             b1.clone(),
-            belief("second run's view", "agent-1", 0.8),
+            belief("second run's view", 0.8),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -272,7 +272,7 @@ async fn the_skew_refusal_does_not_reveal_an_invisible_belief() {
     let private = late
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's private belief", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private belief", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -296,7 +296,7 @@ async fn the_skew_refusal_does_not_reveal_an_invisible_belief() {
                     .supersede(
                         ctx,
                         id,
-                        belief("takeover", "agent-b", 0.5),
+                        belief("takeover", 0.5),
                         "takeover",
                         SupersedeMode::WorldChange,
                     )
@@ -441,7 +441,7 @@ async fn belief_state_tracks_intervals() {
     w.supersede(
         &ctx_at("agent-1", mar1),
         ids[0].clone(),
-        belief("changed", "agent-1", 0.8),
+        belief("changed", 0.8),
         "world change",
         SupersedeMode::WorldChange,
     )
@@ -453,7 +453,7 @@ async fn belief_state_tracks_intervals() {
     w.supersede(
         &ctx_at("agent-1", dt(jan1)),
         ids[1].clone(),
-        belief("correct", "agent-1", 0.8),
+        belief("correct", 0.8),
         "same instant",
         SupersedeMode::WorldChange,
     )
@@ -537,7 +537,7 @@ async fn index_membership_follows_current_intervals_not_state() {
         .supersede(
             &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
             changed,
-            belief("successor", "agent-1", 0.8),
+            belief("successor", 0.8),
             "world change",
             SupersedeMode::WorldChange,
         )
@@ -546,7 +546,7 @@ async fn index_membership_follows_current_intervals_not_state() {
         .unwrap();
 
     let members: BTreeSet<MemId> = w
-        .enumerate_current_state_embeddables()
+        .enumerate_current_beliefs()
         .await
         .unwrap()
         .into_iter()
@@ -577,7 +577,7 @@ async fn a_belief_with_several_current_intervals_is_enumerated_once_from_its_ear
     )
     .await;
     let starts: Vec<DateTime> = w
-        .enumerate_current_state_embeddables()
+        .enumerate_current_beliefs()
         .await
         .unwrap()
         .into_iter()
@@ -599,7 +599,7 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
         async move {
             w.assert_belief(
                 jan1,
-                belief(text, "agent-1", 0.6),
+                belief(text, 0.6),
                 std::slice::from_ref(root),
                 DerivationMethod::TypeJoin,
             )
@@ -612,7 +612,7 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
         changes_later.clone(),
-        belief("changed in march", "agent-1", 0.6),
+        belief("changed in march", 0.6),
         "changes on mar 1",
         SupersedeMode::WorldChange,
     )
@@ -622,7 +622,7 @@ async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     w.supersede(
         &jan1,
         corrected.clone(),
-        belief("correct", "agent-1", 0.6),
+        belief("correct", 0.6),
         "wrong all along",
         SupersedeMode::WorldChange,
     )

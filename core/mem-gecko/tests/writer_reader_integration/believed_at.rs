@@ -20,7 +20,7 @@ async fn believed_at_returns_the_as_of_set() {
     let b1 = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("early belief", "agent-1", 0.8),
+            belief("early belief", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -29,7 +29,7 @@ async fn believed_at_returns_the_as_of_set() {
     let b2 = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
-            belief("later belief", "agent-1", 0.8),
+            belief("later belief", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -67,7 +67,7 @@ async fn believed_at_reads_across_a_supersede() {
     let old = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("first view", "agent-1", 0.8),
+            belief("first view", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -77,7 +77,7 @@ async fn believed_at_reads_across_a_supersede() {
         .supersede(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
             old.clone(),
-            belief("revised view", "agent-1", 0.8),
+            belief("revised view", 0.8),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -137,7 +137,7 @@ async fn a_world_change_inside_a_closed_window_truncates_it_at_eff() {
         .supersede(
             &ctx_at("agent-1", mar1),
             old.clone(),
-            belief("sooner", "agent-1", 0.8),
+            belief("sooner", 0.8),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -171,7 +171,7 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
         theirs.clone(),
-        belief("mine", "agent-1", 0.8),
+        belief("mine", 0.8),
         "takeover",
         SupersedeMode::WorldChange,
     )
@@ -186,7 +186,7 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
         old.clone(),
-        belief("second", "agent-1", 0.8),
+        belief("second", 0.8),
         "revised",
         SupersedeMode::WorldChange,
     )
@@ -197,7 +197,7 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
         old.clone(),
-        belief("third", "agent-1", 0.8),
+        belief("third", 0.8),
         "again",
         SupersedeMode::WorldChange,
     )
@@ -218,7 +218,7 @@ async fn a_supersede_chain_gives_the_middle_belief_its_window() {
         .supersede(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
             a.clone(),
-            belief("b", "agent-1", 0.8),
+            belief("b", 0.8),
             "to b",
             SupersedeMode::WorldChange,
         )
@@ -229,7 +229,7 @@ async fn a_supersede_chain_gives_the_middle_belief_its_window() {
         .supersede(
             &ctx_at("agent-1", dt("2026-05-01T00:00:00Z")),
             b.clone(),
-            belief("c", "agent-1", 0.8),
+            belief("c", 0.8),
             "to c",
             SupersedeMode::WorldChange,
         )
@@ -259,7 +259,7 @@ async fn as_of_recall_reads_across_a_supersede() {
         .supersede(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
             old.clone(),
-            belief("revised view", "agent-1", 0.8),
+            belief("revised view", 0.8),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -290,7 +290,7 @@ async fn believed_at_hides_another_agents_private_belief() {
     let private = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's private belief", "agent-a", 0.8, Visibility::Private),
+            belief_vis("a's private belief", 0.8, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -330,7 +330,7 @@ async fn believed_at_lists_newest_valid_from_first() {
     let older = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("the older belief", "agent-a", 0.8, Visibility::Private),
+            belief_vis("the older belief", 0.8, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -339,7 +339,7 @@ async fn believed_at_lists_newest_valid_from_first() {
     let newer = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-03-01T00:00:00Z")),
-            belief_vis("the newer belief", "agent-a", 0.8, Visibility::Private),
+            belief_vis("the newer belief", 0.8, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -366,7 +366,7 @@ async fn believed_at_returns_a_team_belief_to_another_agent() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's team belief", "agent-a", 0.8, Visibility::Team),
+            belief_vis("a's team belief", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -392,7 +392,7 @@ async fn believed_at_for_a_fresh_actor_sees_shared_beliefs() {
     let shared = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("a's shared belief", "agent-a", 0.8, Visibility::Shared),
+            belief_vis("a's shared belief", 0.8, Visibility::Shared),
             &[],
             DerivationMethod::HumanAssertion,
         )

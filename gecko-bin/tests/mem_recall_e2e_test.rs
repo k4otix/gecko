@@ -150,10 +150,9 @@ fn dt(s: &str) -> DateTime {
         .with_timezone(&chrono::Utc)
 }
 
-fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
+fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ActorId::new(owner),
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
@@ -199,7 +198,7 @@ async fn recall_then_derive_records_correlation() {
                 ProvenanceSource::Manual,
                 dt("2026-01-01T00:00:00Z"),
             ),
-            belief("smb lateral movement observed", "agent-1", 0.9),
+            belief("smb lateral movement observed", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -359,7 +358,7 @@ async fn an_oversized_recall_mints_one_retrieval_event() {
         mem_writer
             .assert_belief(
                 &seed_ctx,
-                belief(&format!("belief {i}: {filler}"), "agent-1", 0.9),
+                belief(&format!("belief {i}: {filler}"), 0.9),
                 &[],
                 DerivationMethod::HumanAssertion,
             )

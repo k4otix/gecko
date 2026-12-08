@@ -104,13 +104,12 @@ pub struct EpisodeDraft {
     pub ingest_time: DateTime,
 }
 
-/// A draft belief (belief tier): a contested/derived/revisable claim.
+/// A draft belief (belief tier): a contested/derived/revisable claim, owned by the
+/// actor of the run that writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BeliefDraft {
     /// The claim text (also the text the index embeds).
     pub text: String,
-    /// Owning actor.
-    pub owner: crate::ids::ActorId,
     /// Visibility scope.
     pub visibility: Visibility,
     /// Optional confidence in `[0.0, 1.0]`; provable methods may reach 1.0.

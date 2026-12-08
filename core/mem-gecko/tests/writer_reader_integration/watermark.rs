@@ -1,5 +1,5 @@
-//! The belief-tier watermark: what moves it, what leaves it, and what tells a
-//! recreated database apart from the one it replaced.
+//! The index watermark: what moves it, what leaves it, and what tells a recreated
+//! database apart from the one it replaced.
 
 use std::sync::Arc;
 
@@ -20,10 +20,8 @@ async fn an_empty_database_has_a_zero_watermark() {
         IndexWatermark {
             validity_rows: 0,
             closed_validity_rows: 0,
-            episodes: 0,
             last_recorded_from: None,
             last_recorded_to: None,
-            last_episode_ingest: None,
         }
     );
     fx.drop_db().await;
@@ -35,7 +33,7 @@ async fn reading_twice_without_writes_is_stable() {
     let w = fx.writer(None, None);
     w.assert_belief(
         &ctx_at("u", dt("2026-01-01T00:00:00Z")),
-        belief("a claim", "u", 0.9),
+        belief("a claim", 0.9),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -59,7 +57,7 @@ async fn each_indexed_write_moves_the_watermark() {
     let first = w
         .assert_belief(
             &at("2026-01-01T00:00:00Z"),
-            belief("first", "u", 0.9),
+            belief("first", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -72,7 +70,7 @@ async fn each_indexed_write_moves_the_watermark() {
         .supersede(
             &at("2026-01-02T00:00:00Z"),
             first,
-            belief("second", "u", 0.9),
+            belief("second", 0.9),
             "replaced",
             SupersedeMode::WorldChange,
         )
@@ -90,10 +88,18 @@ async fn each_indexed_write_moves_the_watermark() {
     assert_ne!(w3, w2, "retract moves it");
     assert!(w3.closed_validity_rows > w2.closed_validity_rows);
 
+    fx.drop_db().await;
+}
+
+/// Episodes are never indexed, so observing one leaves the watermark and triggers
+/// no reconciliation.
+#[tokio::test]
+async fn an_observe_leaves_the_watermark() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let before = w.index_watermark().await.unwrap();
     observe_as(&w, "u", dt("2026-01-04T00:00:00Z")).await;
-    let w4 = w.index_watermark().await.unwrap();
-    assert_ne!(w4, w3, "observe moves it");
-    assert_eq!(w4.episodes, w3.episodes + 1);
+    assert_eq!(w.index_watermark().await.unwrap(), before);
     fx.drop_db().await;
 }
 
@@ -104,7 +110,7 @@ async fn a_recorded_recall_leaves_the_watermark() {
         .writer(None, None)
         .assert_belief(
             &ctx_at("u", dt("2026-01-01T00:00:00Z")),
-            belief("a recalled claim", "u", 0.9),
+            belief("a recalled claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -141,7 +147,7 @@ async fn a_recreated_database_with_equal_counts_differs() {
     let write = |w: mem_gecko::MemWriter, at: &'static str| async move {
         w.assert_belief(
             &ctx_at("u", dt(at)),
-            belief("only claim", "u", 0.9),
+            belief("only claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -156,8 +162,8 @@ async fn a_recreated_database_with_equal_counts_differs() {
     // The same run time both times: only the host's write stamp tells them apart.
     let b = write(again.writer(None, None), "2026-01-01T00:00:00Z").await;
     assert_eq!(
-        (a.validity_rows, a.closed_validity_rows, a.episodes),
-        (b.validity_rows, b.closed_validity_rows, b.episodes),
+        (a.validity_rows, a.closed_validity_rows),
+        (b.validity_rows, b.closed_validity_rows),
     );
     assert_ne!(a, b, "the stamps tell the recreated database apart");
     again.drop_db().await;
@@ -172,7 +178,7 @@ async fn a_correction_moves_the_watermark() {
     let wrong = w
         .assert_belief(
             &ctx_at("u", dt("2026-01-01T00:00:00Z")),
-            belief("wrong", "u", 0.9),
+            belief("wrong", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -182,7 +188,7 @@ async fn a_correction_moves_the_watermark() {
     w.supersede(
         &ctx_at("u", dt("2026-01-02T00:00:00Z")),
         wrong,
-        belief("right", "u", 0.9),
+        belief("right", 0.9),
         "it was always right",
         SupersedeMode::Correction,
     )

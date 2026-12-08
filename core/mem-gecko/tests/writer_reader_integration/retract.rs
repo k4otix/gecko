@@ -219,7 +219,7 @@ async fn retracting_another_agents_private_belief_is_refused_and_commits_nothing
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's private belief", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private belief", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -263,7 +263,7 @@ async fn retracting_a_team_belief_of_another_agent_is_allowed() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's team belief", "agent-a", 0.5, Visibility::Team),
+            belief_vis("a's team belief", 0.5, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -291,7 +291,7 @@ async fn retracting_a_superseded_belief_is_refused() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
         old.clone(),
-        belief("second view", "agent-1", 0.8),
+        belief("second view", 0.8),
         "revised",
         SupersedeMode::WorldChange,
     )
@@ -394,47 +394,42 @@ async fn retract_reports_the_visible_current_beliefs_that_rested_on_it() {
     let w = fx.writer(None, None);
     let at = dt("2026-01-01T00:00:00Z");
     let me = ctx_at("agent-1", at);
-    let derive = |text: &'static str, from: MemId, ctx: RunContext, owner: &'static str| {
+    let derive = |text: &'static str, from: MemId, ctx: RunContext| {
         let w = &w;
         async move {
-            w.assert_belief(
-                &ctx,
-                belief(text, owner, 0.6),
-                &[from],
-                DerivationMethod::TypeJoin,
-            )
-            .await
-            .unwrap()
+            w.assert_belief(&ctx, belief(text, 0.6), &[from], DerivationMethod::TypeJoin)
+                .await
+                .unwrap()
         }
     };
     let root = w
         .assert_belief(
             &me,
-            belief_vis("root", "agent-1", 0.8, Visibility::Team),
+            belief_vis("root", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
         .await
         .unwrap();
-    let d1 = derive("d1", root.clone(), me.clone(), "agent-1").await;
-    let d2 = derive("d2", d1.clone(), me.clone(), "agent-1").await;
+    let d1 = derive("d1", root.clone(), me.clone()).await;
+    let d2 = derive("d2", d1.clone(), me.clone()).await;
     let a = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "assumes root").await;
     w.rests_on(&me, a.clone(), std::slice::from_ref(&root))
         .await
         .unwrap();
-    let p = derive("p", root.clone(), ctx_at("agent-2", at), "agent-2").await;
-    let s = derive("s", root.clone(), me.clone(), "agent-1").await;
+    let p = derive("p", root.clone(), ctx_at("agent-2", at)).await;
+    let s = derive("s", root.clone(), me.clone()).await;
     w.supersede(
         &me,
         s.clone(),
-        belief("s2", "agent-1", 0.6),
+        belief("s2", 0.6),
         "revised",
         SupersedeMode::WorldChange,
     )
     .await
     .map(|s| s.id)
     .unwrap();
-    let x = derive("x", root.clone(), me.clone(), "agent-1").await;
+    let x = derive("x", root.clone(), me.clone()).await;
     w.retract(&me, x.clone(), None).await.unwrap();
     w.rests_on(&me, root.clone(), std::slice::from_ref(&d1))
         .await

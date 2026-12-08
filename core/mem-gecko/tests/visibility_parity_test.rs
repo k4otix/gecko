@@ -135,7 +135,6 @@ async fn rust_clause_and_schema_function_agree() {
                 &ctx(OWNER),
                 BeliefDraft {
                     text: label.to_string(),
-                    owner: ActorId::new(OWNER),
                     visibility: vis,
                     confidence: Some(0.8),
                     entrenchment: None,
