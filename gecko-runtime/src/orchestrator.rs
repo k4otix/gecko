@@ -533,46 +533,61 @@ mod host {
     /// removes its pidfile and only then releases the lock; the drop itself never
     /// blocks.
     struct PendingChild {
-        child: Option<Child>,
+        armed: Option<Armed>,
+    }
+
+    /// What an armed [`PendingChild`] holds.
+    struct Armed {
+        child: Child,
         pidfile: PathBuf,
-        lock: Option<UpLock>,
+        lock: UpLock,
     }
 
     impl PendingChild {
         fn new(child: Child, pidfile: PathBuf, lock: UpLock) -> PendingChild {
             PendingChild {
-                child: Some(child),
-                pidfile,
-                lock: Some(lock),
+                armed: Some(Armed {
+                    child,
+                    pidfile,
+                    lock,
+                }),
             }
         }
 
         /// The spawned server.
         fn child_mut(&mut self) -> &mut Child {
-            self.child.as_mut().expect("an armed guard holds its child")
+            &mut self
+                .armed
+                .as_mut()
+                .expect("a guard is armed until it is consumed")
+                .child
         }
 
-        /// Takes the server, its pidfile and the lock out of the guard, which then
-        /// does nothing when dropped.
-        fn take(&mut self) -> (Child, PathBuf, Option<UpLock>) {
-            let child = self.child.take().expect("an armed guard holds its child");
-            (child, std::mem::take(&mut self.pidfile), self.lock.take())
+        /// The server, its pidfile and the lock, the guard consumed without cleaning
+        /// up.
+        fn into_armed(mut self) -> Armed {
+            self.armed
+                .take()
+                .expect("a guard is armed until it is consumed")
         }
 
         /// The ready server and the lock, the guard disarmed.
-        fn disarm(mut self) -> (Child, Option<UpLock>) {
-            let (child, _, lock) = self.take();
+        fn disarm(self) -> (Child, UpLock) {
+            let Armed { child, lock, .. } = self.into_armed();
             (child, lock)
         }
     }
 
     impl Drop for PendingChild {
         fn drop(&mut self) {
-            if self.child.is_none() {
-                return;
+            if let Some(Armed {
+                child,
+                pidfile,
+                lock,
+            }) = self.armed.take()
+            {
+                clean_up_abandoned(child, pidfile, lock, spawn_named);
             }
-            let (child, pidfile, lock) = self.take();
-            clean_up_abandoned(child, pidfile, lock, spawn_named);
         }
     }
 
@@ -587,16 +602,21 @@ mod host {
             .map(|_| ())
     }
 
-    /// Stops `child`, a start that never became ready, on a thread from `spawn`:
-    /// SIGTERM, then SIGKILL, removing `pidfile` once it is gone and only then
-    /// releasing `lock`. When no thread can be started it is sent SIGKILL at once,
+    /// Stops `child`, a start that never became ready: SIGTERM at once, then, on a
+    /// thread from `spawn`, a wait and SIGKILL, removing `pidfile` once it is gone and
+    /// only then releasing `lock`. When no thread can be started it is sent SIGKILL at once,
     /// and its pidfile is removed only if it has already exited. Never blocks the
     /// caller.
-    fn clean_up_abandoned(child: Child, pidfile: PathBuf, lock: Option<UpLock>, spawn: Spawner) {
+    fn clean_up_abandoned(child: Child, pidfile: PathBuf, lock: UpLock, spawn: Spawner) {
         let pid = child.id();
+        // SIGTERM now, which does not block, so the server stops even when this
+        // process exits before the thread runs. The child is not yet reaped, so its
+        // pid cannot name another process.
+        #[cfg(unix)]
+        signal(pid, libc::SIGTERM);
         // The parts reach the thread only once it exists, so they are still here
         // to kill when it cannot be started.
-        let (tx, rx) = std::sync::mpsc::channel::<(Child, PathBuf, Option<UpLock>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Child, PathBuf, UpLock)>();
         let started = spawn(
             format!("typedb-cleanup-{pid}"),
             Box::new(move || {
@@ -1015,8 +1035,12 @@ mod host {
     /// orphaned. Stops and reaps it and, only once it is gone, removes the pidfile
     /// (so a stop failure does not erase the only record of a still-running
     /// process). Returns the context string to attach to the readiness error.
-    fn cleanup_failed_start(mut guard: PendingChild, log: &Path) -> String {
-        let (mut child, pidfile, _lock) = guard.take();
+    fn cleanup_failed_start(guard: PendingChild, log: &Path) -> String {
+        let Armed {
+            mut child,
+            pidfile,
+            lock: _lock,
+        } = guard.into_armed();
         let pid = child.id();
         let exited_on_its_own = matches!(child.try_wait(), Ok(Some(_)));
         match stop_child(&mut child, GRACEFUL_STOP_TIMEOUT) {
@@ -1626,6 +1650,27 @@ mod host {
 
         #[cfg(unix)]
         #[test]
+        fn an_abandoned_child_is_signalled_before_its_cleanup_thread_runs() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pidfile = pidfile_path(tmp.path(), PINNED_TYPEDB);
+            let lockfile = lockfile_path(tmp.path(), PINNED_TYPEDB);
+            let lock = lock_blocking(&lockfile, Duration::from_secs(1)).unwrap();
+            let child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            write_pidfile(&pidfile, pid).unwrap();
+            // A thread that never gets to run, as when the process exits first.
+            let never_runs: Spawner = |_, _| Ok(());
+
+            clean_up_abandoned(child, pidfile, lock, never_runs);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while running(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!running(pid), "SIGTERM was sent before the thread ran");
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn without_a_cleanup_thread_an_abandoned_child_is_killed_at_once() {
             let tmp = tempfile::tempdir().unwrap();
             let pidfile = pidfile_path(tmp.path(), PINNED_TYPEDB);
@@ -1637,7 +1682,7 @@ mod host {
             let no_threads: Spawner = |_, _| Err(std::io::ErrorKind::OutOfMemory.into());
 
             let start = Instant::now();
-            clean_up_abandoned(child, pidfile.clone(), Some(lock), no_threads);
+            clean_up_abandoned(child, pidfile.clone(), lock, no_threads);
             assert!(
                 start.elapsed() < Duration::from_millis(100),
                 "it never blocks"
