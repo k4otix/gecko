@@ -106,8 +106,9 @@ impl MemWriter {
     }
 
     /// The checks a belief assertion passes before any graph I/O: the write policy's
-    /// method and tier caps, the method's own tier ceiling, then the confidence,
-    /// evidence and validity window. Returns the tier and window start to write.
+    /// method, the method's own tier ceiling, the write policy's tier cap, then the
+    /// confidence, evidence and validity window. Returns the tier and window start to
+    /// write.
     pub(super) fn precheck_assert(
         &self,
         ctx: &RunContext,

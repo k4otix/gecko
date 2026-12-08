@@ -3857,3 +3857,144 @@ async fn zero_chunk_recall_reads_and_writes_nothing() {
     assert_eq!(*store.reads.lock().unwrap(), 0, "no read");
     assert!(store.write_calls.lock().unwrap().is_empty(), "no write");
 }
+
+use gecko_extension_api::{Entrenchment, WritePolicy};
+
+/// Why the assert matrix's oracle expects a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssertRefusal {
+    Method,
+    Ceiling,
+    Cap,
+    Confidence,
+}
+
+/// The assert checks as stated, independent of the writer: the agent's methods, the
+/// default tier per method, each method's ceiling, the agent's tier cap, and the
+/// confidence rule (1.0 is refused for an `llm` tier or a probabilistic method).
+fn expected_assert(
+    policy: WritePolicy,
+    explicit: Option<Entrenchment>,
+    method: DerivationMethod,
+    confidence: f64,
+) -> std::result::Result<Entrenchment, AssertRefusal> {
+    use DerivationMethod::*;
+    use Entrenchment as E;
+    let agent = policy == WritePolicy::Agent;
+    if agent && !matches!(method, LlmSynthesis | ExternalTool) {
+        return Err(AssertRefusal::Method);
+    }
+    let default = match method {
+        HumanAssertion => E::UserStated,
+        LlmSynthesis => E::Llm,
+        TypeJoin | Cardinality | FunctionalDependency | TypeDbFunction | ExternalTool => {
+            E::ToolDerived
+        }
+    };
+    let ceiling = match method {
+        HumanAssertion => E::Axiom,
+        _ => default,
+    };
+    let tier = explicit.unwrap_or(default);
+    if tier.strength() > ceiling.strength() {
+        return Err(AssertRefusal::Ceiling);
+    }
+    if agent && tier.strength() > E::ToolDerived.strength() {
+        return Err(AssertRefusal::Cap);
+    }
+    if confidence >= 1.0 && (tier == E::Llm || method == LlmSynthesis) {
+        return Err(AssertRefusal::Confidence);
+    }
+    Ok(tier)
+}
+
+/// Regression test: every policy × requested tier (or none) × method × confidence
+/// meets the stated assert rules, refused for the first rule it breaks in the code's
+/// order (method, ceiling, cap, confidence).
+#[test]
+fn precheck_assert_matrix_matches_the_stated_rules() {
+    let tiers: Vec<Option<Entrenchment>> = std::iter::once(None)
+        .chain(Entrenchment::ALL.into_iter().map(Some))
+        .collect();
+    let mut cases = 0;
+    for policy in WritePolicy::ALL {
+        let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+            .with_write_policy(policy);
+        for &explicit in &tiers {
+            for method in DerivationMethod::ALL {
+                for confidence in [1.0, 0.5] {
+                    cases += 1;
+                    let draft = BeliefDraft {
+                        entrenchment: explicit,
+                        confidence: Some(confidence),
+                        ..belief()
+                    };
+                    let case = format!("{policy:?} {explicit:?} {method:?} {confidence}");
+                    let got = w
+                        .precheck_assert(&ctx(), &draft, &[], method)
+                        .map(|c| c.entrenchment);
+                    match (expected_assert(policy, explicit, method, confidence), got) {
+                        (Ok(tier), Ok(got)) => assert_eq!(got, tier, "{case}"),
+                        (Err(AssertRefusal::Confidence), Err(EpistemicError::InvalidInput(_))) => {}
+                        (Err(why), Err(EpistemicError::EntrenchmentViolation(msg))) => {
+                            let words = match why {
+                                AssertRefusal::Method => "cannot be derived by",
+                                AssertRefusal::Ceiling => "may claim at most",
+                                AssertRefusal::Cap => "an agent cannot write",
+                                AssertRefusal::Confidence => unreachable!(),
+                            };
+                            assert!(msg.contains(words), "{case}: {why:?}: {msg}");
+                        }
+                        (want, got) => panic!("{case}: expected {want:?}, got {got:?}"),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 2 * 6 * 7 * 2);
+}
+
+#[test]
+fn precheck_assert_reports_the_ceiling_before_the_agent_cap() {
+    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+        .with_write_policy(WritePolicy::Agent);
+    let draft = BeliefDraft {
+        entrenchment: Some(Entrenchment::Axiom),
+        ..belief()
+    };
+    match w
+        .precheck_assert(&ctx(), &draft, &[], DerivationMethod::ExternalTool)
+        .map(|c| c.entrenchment)
+    {
+        Err(EpistemicError::EntrenchmentViolation(msg)) => {
+            assert!(msg.contains("may claim at most"), "{msg}")
+        }
+        other => panic!("expected the ceiling refusal, got {other:?}"),
+    }
+    let human_as_llm = BeliefDraft {
+        entrenchment: Some(Entrenchment::Llm),
+        confidence: Some(1.0),
+        ..belief()
+    };
+    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()));
+    assert!(matches!(
+        w.precheck_assert(&ctx(), &human_as_llm, &[], DerivationMethod::HumanAssertion)
+            .map(|c| c.entrenchment),
+        Err(EpistemicError::InvalidInput(_))
+    ));
+}
+
+/// The cap never decides an assert: both agent methods' ceilings are at or below
+/// the agent's tier cap, so the ceiling refuses first.
+#[test]
+fn the_agent_cap_is_never_the_first_assert_refusal() {
+    for explicit in Entrenchment::ALL.into_iter().map(Some).chain([None]) {
+        for method in DerivationMethod::ALL {
+            assert_ne!(
+                expected_assert(WritePolicy::Agent, explicit, method, 0.5),
+                Err(AssertRefusal::Cap),
+                "{explicit:?} {method:?}"
+            );
+        }
+    }
+}
