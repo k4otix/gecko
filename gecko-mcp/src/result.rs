@@ -2593,13 +2593,14 @@ mod prop_tests {
                     prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
                     prop_assert_eq!(&v["error"]["code"], &json!("INVALID_INPUT"), "{}", v["error"]);
                     let mut got = notes(&v);
-                    // Details are left out exactly when the body cannot hold them even
-                    // with every caller note cut.
-                    let least = ErrorBody {
-                        error: envelope.clone(),
-                        notes: if n == 0 { vec![] } else { vec![left_out(n, "notes")] },
+                    // Details are left out exactly when the body cannot hold them with
+                    // the caller's notes whole, nor with every one of them cut.
+                    let len_with = |notes: Vec<String>| {
+                        let body = ErrorBody { error: envelope.clone(), notes };
+                        serde_json::to_string(&body).unwrap().len()
                     };
-                    let least = serde_json::to_string(&least).unwrap().len();
+                    let all_cut = if n == 0 { vec![] } else { vec![left_out(n, "notes")] };
+                    let least = len_with(notes_in.clone()).min(len_with(all_cut));
                     let dropped = v["error"].get("details").is_none() && details.is_some();
                     prop_assert_eq!(dropped, least > MAX_RESULT_BYTES, "least {}", least);
                     if dropped {
