@@ -308,3 +308,43 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        /// The grammar `is_origin` states, plus the `u16` port its code also needs:
+        /// uppercase and a leading-zero port are accepted, any path or query is not.
+        #[test]
+        fn is_origin_matches_its_grammar(
+            (scheme, scheme_ok) in proptest::sample::select(vec![
+                ("http", true), ("https", true), ("HTTP", true), ("a+b-c.d", true),
+                ("1http", false), ("", false), ("ht tp", false),
+            ]),
+            (host, host_ok) in proptest::sample::select(vec![
+                ("localhost", true), ("127.0.0.1", true), ("[::1]", true), ("[0:0::1]", true),
+                ("EXAMPLE.com", true), ("[g::1]", false), ("", false), ("a b", false),
+                ("a@b", false), ("[]", false), ("[::1", false), ("é.com", false),
+            ]),
+            (port, port_ok) in proptest::sample::select(vec![
+                (None, true), (Some("7429"), true), (Some("07429"), true), (Some("65535"), true),
+                (Some("65536"), false), (Some("99999"), false), (Some("x"), false), (Some(""), false),
+            ]),
+            (suffix, suffix_ok) in proptest::sample::select(vec![
+                ("", true), ("/", false), ("/path", false), ("?q", false),
+            ]),
+        ) {
+            let text = match port {
+                Some(p) => format!("{scheme}://{host}:{p}{suffix}"),
+                None => format!("{scheme}://{host}{suffix}"),
+            };
+            let want = scheme_ok && host_ok && port_ok && suffix_ok;
+            prop_assert_eq!(is_origin(&text), want, "{:?}", text);
+        }
+    }
+}
