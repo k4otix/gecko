@@ -24,17 +24,21 @@ fn events(body: &str) -> pulldown_cmark::OffsetIter<'_> {
 pub fn extract_links(body: &str, source_concept_id: &str) -> (Vec<OkfLink>, Vec<OkfCitation>) {
     let mut links = Vec::new();
     let mut citations = Vec::new();
-    // The open link's target and the text read so far.
+    // The open link's target and the text read so far, and how many images enclose
+    // the current event (a link in alt text is not a link).
     let mut open: Option<(String, String)> = None;
+    let mut images = 0usize;
 
     for (event, _) in events(body) {
         match event {
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images -= 1,
             Event::Start(Tag::Link {
                 link_type:
                     LinkType::Inline | LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
                 dest_url,
                 ..
-            }) => open = Some((dest_url.to_string(), String::new())),
+            }) if images == 0 => open = Some((dest_url.to_string(), String::new())),
             Event::Text(t) | Event::Code(t) => {
                 if let Some((_, text)) = &mut open {
                     text.push_str(&t);
@@ -45,7 +49,7 @@ pub fn extract_links(body: &str, source_concept_id: &str) -> (Vec<OkfLink>, Vec<
                     text.push(' ');
                 }
             }
-            Event::End(TagEnd::Link) => {
+            Event::End(TagEnd::Link) if images == 0 => {
                 if let Some((target, text)) = open.take() {
                     classify_link(
                         target.trim(),
@@ -92,8 +96,8 @@ fn classify_link(
     }
 }
 
-/// A fenced code block: its language tag (the first word of its info string, empty
-/// when the fence is untagged), its body, both trimmed, and whether a closing fence
+/// A fenced code block: its language tag (the leading word characters of its info
+/// string, empty when the fence is untagged), its body, both trimmed, and whether a closing fence
 /// ends it (an unclosed fence runs to the end of the body).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeFence {
@@ -106,23 +110,33 @@ pub struct CodeFence {
 /// document order. Indented code blocks are not fences.
 pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
     let mut fences = Vec::new();
-    let mut open: Option<CodeFence> = None;
+    // The open fence, and the closing line its source range ends with, if any.
+    let mut open: Option<(CodeFence, Option<&str>)> = None;
     for (event, range) in events(body) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
-                open = Some(CodeFence {
-                    lang: info.split_whitespace().next().unwrap_or("").to_string(),
+                let word = info.split_whitespace().next().unwrap_or("");
+                let lang = word
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let fence = CodeFence {
+                    lang: lang.to_string(),
                     code: String::new(),
-                    closed: is_closed_fence(&body[range]),
-                });
+                    closed: false,
+                };
+                open = Some((fence, closing_line(&body[range])));
             }
             Event::Text(t) => {
-                if let Some(fence) = &mut open {
+                if let Some((fence, _)) = &mut open {
                     fence.code.push_str(&t);
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(mut fence) = open.take() {
+                if let Some((mut fence, closer)) = open.take() {
+                    // A candidate closer the parser kept as content closes nothing.
+                    let last = fence.code.trim_end().lines().next_back().map(line_core);
+                    fence.closed = closer.is_some_and(|c| last != Some(c));
                     fence.code = fence.code.trim().to_string();
                     fences.push(fence);
                 }
@@ -133,21 +147,25 @@ pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
     fences
 }
 
-/// Whether the source of a fenced code block ends with a closing fence: a last line,
-/// after its container prefix (spaces, tabs, `>`), made only of three or more of the
-/// opening fence's character.
-fn is_closed_fence(block: &str) -> bool {
+/// A line without its container prefix (spaces, tabs, `>`) and trailing whitespace.
+fn line_core(line: &str) -> &str {
+    line.trim_start_matches([' ', '\t', '>']).trim_end()
+}
+
+/// The last line of a fenced code block's source when it can close the fence: past
+/// the opening line, and, without its container prefix, a run of the opening fence's
+/// character at least as long as the opening run.
+fn closing_line(block: &str) -> Option<&str> {
     let mut lines = block.trim_end().lines();
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    let Some(fence_char) = first.chars().find(|c| matches!(c, '`' | '~')) else {
-        return false;
-    };
-    lines.next_back().is_some_and(|last| {
-        let last = last.trim_start_matches([' ', '\t', '>']).trim_end();
-        last.len() >= 3 && last.chars().all(|c| c == fence_char)
-    })
+    let first = lines.next()?;
+    let start = first.find(['`', '~'])?;
+    let fence_char = first[start..].chars().next()?;
+    let opening = first[start..]
+        .chars()
+        .take_while(|&c| c == fence_char)
+        .count();
+    let last = line_core(lines.next_back()?);
+    (last.chars().count() >= opening && last.chars().all(|c| c == fence_char)).then_some(last)
 }
 
 /// Extracts a concept's executable program: the closed fenced code blocks whose
@@ -678,6 +696,45 @@ And [Config](config.md#section)."#;
             .as_deref(),
             Some("x()")
         );
+    }
+
+    #[test]
+    fn a_fence_ending_in_content_is_unclosed() {
+        let js = Some(&ScriptEngine::QuickJs);
+        for body in [
+            "````js\ncode()\n```",             // shorter than the opener
+            "````js\ncode()\n```\nprose\n```", // shorter, then prose
+            "```js\ncode()\n    ```",          // indented four: content
+            "~~~js\ncode()\n> ~~~",            // `>` is content here
+            "```js\ncode()\n```\t\n",          // not a closer to the parser
+        ] {
+            assert_eq!(extract_program(body, js), None, "{body:?}");
+        }
+        for body in [
+            "```js\ncode()\n````\n",
+            "- ```js\n  code()\n  ```\n",
+            "> ```js\n> code()\n> ```\n",
+            "```js\r\ncode()\r\n```\r\n",
+            "```js\ncode()\n```",
+        ] {
+            assert_eq!(
+                extract_program(body, js).as_deref(),
+                Some("code()"),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_language_is_the_word_prefix_of_the_info_string() {
+        assert_eq!(fences("```js{1}\nx\n```\n")[0].0, "js");
+        assert_eq!(fences("```js,ignore\nx\n```\n")[0].0, "js");
+        assert_eq!(fences("```c++\nx\n```\n")[0].0, "c");
+    }
+
+    #[test]
+    fn a_link_inside_image_alt_text_is_not_a_link() {
+        assert!(link_targets("![a [b](y.md)](i.png)").is_empty());
     }
 
     #[test]

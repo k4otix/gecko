@@ -157,9 +157,9 @@ whatever `okf_version` a bundle declares. Designs:
 - **The body is CommonMark.** A concept body is read as CommonMark with GFM tables and
   `[^label]` footnotes (OKF §4.2). Links are `[text](target)` and reference-style links;
   autolinks (`<https://…>`), images, and anything in code or a raw HTML block (such as
-  `<details>` with no blank line inside) are not. A fence's language is the first word
-  of its info string, so ```` ```js{1} ```` is not `js`. A fence with no closing line runs
-  to the end of the body and is never part of a program. A footnote reference is read
+  `<details>` with no blank line inside) are not. A fence's language is the leading
+  word characters of its info string (```` ```js{1} ```` is `js`). A fence with no closing
+  line runs to the end of the body and is never part of a program. A footnote reference is read
   whether or not it has a definition, so a typo still warns.
 - **Frontmatter is capped at 1 MiB.** A concept's larger frontmatter fails the parse
   (`FrontmatterTooLarge`); the bundle index's is warned about and not recorded.

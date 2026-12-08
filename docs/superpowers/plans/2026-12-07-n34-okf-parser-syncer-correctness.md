@@ -176,3 +176,12 @@ Verification: `cargo nextest run --workspace --exclude js-sandbox --no-default-f
   `sync_bundle(&mut db, …)` future with `select!` against a 300 ms sleep, then drops the write and
   awaits the sync. No deadlocking test path was found (every test `begin_write` commits first).
   The `WriteTransaction` doc mentions `Deref`.
+
+## Fable branch review — folded in
+
+- **Closed fences:** a fence is closed only when its source ends with a line of the opening
+  character at least as long as the opening run *and* the parser did not emit that line as
+  content (a shorter, over-indented, `>`-prefixed or tab-trailed candidate is unclosed).
+- **Language tag:** the leading word characters of the info string, as the old regex read it
+  (```` ```js{1} ```` and ```` ```js,ignore ```` are `js`).
+- A link inside image alt text is not a link; `@doc(` is not a call.

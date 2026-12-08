@@ -21,7 +21,7 @@ static FUN_START: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static CALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^A-Za-z0-9_$-])([A-Za-z_][A-Za-z0-9_-]*)\s*\(").expect("valid call regex")
+    Regex::new(r"(?:^|[^A-Za-z0-9_$@-])([A-Za-z_][A-Za-z0-9_-]*)\s*\(").expect("valid call regex")
 });
 
 /// One `fun` definition, without a leading `define`/`redefine` keyword.
@@ -565,7 +565,7 @@ define
     #[test]
     fn calls_ignore_comments_and_strings() {
         let f = &split(
-            "define\n  # see other(x)\n  fun f($t: thing) -> boolean:\n    match $t has name \"other(1)\"; # other(2)\n    return check;\n",
+            "define\n  # see other(x)\n  fun f($t: thing) -> boolean @doc(\"Calls other(3).\"):\n    match $t has name \"other(1)\"; # other(2)\n    return check;\n",
         )
         .unwrap()
         .functions[0];
