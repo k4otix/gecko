@@ -69,10 +69,11 @@ pub struct SupersedeOpts {
     pub valid_to: Option<DateTime<Utc>>,
     /// A change in the world, or a correction of the old belief.
     pub mode: SupersedeMode,
-    /// The new belief's tier. When `None` it is the old belief's on an unrestricted
-    /// handle and `llm` on an agent handle. A tier below the old one is refused
-    /// (invariant 7).
-    pub entrenchment: Option<Entrenchment>,
+    /// Where the new belief's tier comes from. [`SupersedeTier::Inherit`] takes the
+    /// old belief's on an unrestricted handle and `llm` on an agent handle; a method
+    /// the handle's write policy does not allow is refused; a tier below the old one
+    /// is refused (invariant 7).
+    pub tier: SupersedeTier,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -326,6 +327,15 @@ impl MemSession {
         }
     }
 
+    /// Refuses `method` when this session's write policy does not allow it, before
+    /// anything connects, with the bare policy message every write path reports.
+    pub(crate) fn check_method(&self, method: DerivationMethod) -> Result<(), RuntimeError> {
+        let db = self.database();
+        db.write_policy()
+            .check_method(method)
+            .map_err(|e| db.inner.epistemic_error(e, None))
+    }
+
     fn epistemic(&self, e: EpistemicError, doing: &str) -> RuntimeError {
         self.database().inner.epistemic_error(e, Some(doing))
     }
@@ -350,6 +360,7 @@ impl MemSession {
 
     /// Derives a belief from evidence.
     pub async fn derive(&self, opts: DeriveOpts) -> Result<DeriveOutcome, RuntimeError> {
+        self.check_method(opts.method)?;
         non_blank("text", &opts.text)?;
         non_empty_ids("evidence", &opts.evidence)?;
         let req = DeriveRequest::new(
@@ -376,6 +387,9 @@ impl MemSession {
 
     /// Replaces a belief with a new one.
     pub async fn supersede(&self, opts: SupersedeOpts) -> Result<SupersedeOutcome, RuntimeError> {
+        if let SupersedeTier::Method(method) = opts.tier {
+            self.check_method(method)?;
+        }
         non_empty_ids("old", [&opts.old])?;
         non_blank("text", &opts.text)?;
         let req = SupersedeRequest::new(
@@ -386,8 +400,7 @@ impl MemSession {
             opts.valid_from,
             opts.valid_to,
             opts.mode,
-            opts.entrenchment
-                .map_or(SupersedeTier::Inherit, SupersedeTier::Entrenchment),
+            opts.tier,
         )?;
         let (writer, run_index) = self.indexed_writer("superseding").await?;
         let ctx = self.context(opts.source);

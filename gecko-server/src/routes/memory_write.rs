@@ -268,7 +268,10 @@ async fn supersede(
         valid_from: body.valid_from,
         valid_to: body.valid_to,
         mode: body.mode,
-        entrenchment: body.entrenchment,
+        tier: body.entrenchment.map_or(
+            gecko_runtime::SupersedeTier::Inherit,
+            gecko_runtime::SupersedeTier::Entrenchment,
+        ),
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();

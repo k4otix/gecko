@@ -216,7 +216,7 @@ async fn each_write_round_trips() {
             valid_from: None,
             valid_to: None,
             mode: SupersedeMode::Correction,
-            entrenchment: Some(Entrenchment::Llm),
+            tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
             source: tool("supersede"),
         })
         .await
@@ -515,7 +515,7 @@ async fn supersede_with_a_lower_tier_is_refused() {
             valid_from: None,
             valid_to: None,
             mode: SupersedeMode::WorldChange,
-            entrenchment: Some(Entrenchment::Llm),
+            tier: gecko_runtime::SupersedeTier::Entrenchment(Entrenchment::Llm),
             source: tool("supersede"),
         })
         .await

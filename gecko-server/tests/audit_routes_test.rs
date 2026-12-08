@@ -87,7 +87,7 @@ async fn audit_routes_serve_and_accept_view_as() {
             valid_from: None,
             valid_to: None,
             mode: SupersedeMode::Correction,
-            entrenchment: None,
+            tier: gecko_runtime::SupersedeTier::Inherit,
             source: tool("supersede"),
         })
         .await

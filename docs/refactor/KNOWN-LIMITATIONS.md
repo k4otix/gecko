@@ -656,7 +656,10 @@ are held to the agent policy below.
 - **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
   database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
   enforces on every belief its tools and its `run`s write. A belief may claim only
-  `llm-synthesis` (the default) and `external-tool`; a supersede gives the new belief the
+  `llm-synthesis` (the default) and `external-tool`. Any other method is refused with
+  `ENTRENCHMENT_VIOLATION` and the same message on every path (the MCP tools, and
+  `mem.*` inside a run), before anything connects; a name that is no method at all is
+  `INVALID_INPUT` on `method`. A supersede gives the new belief the
   tier of its method (`llm` when it names none) instead of inheriting the old one's, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
   and so is replacing a `tool-derived` belief with the default method, or a belief whose
@@ -666,12 +669,6 @@ are held to the agent policy below.
   an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
   any other unscoped handle keep the general rules: any method, and a supersede that
   inherits the old tier.
-- **`mem.supersede` in an MCP run checks the tier, not the method.** A supersede stores
-  the new belief's tier and no derivation method, so under the agent policy
-  `mem.supersede(…, { method })` refuses a method only by the tier it maps to:
-  `type-join`, `cardinality`, `functional-dependency` and `type-db-function` map to
-  `tool-derived` and are accepted, while MCP's own `supersede` refuses them by name. The
-  stored belief is the same as an `external-tool` supersede.
 - **Timing differs from a playbook.** A playbook's calls share one timestamp, so a
   `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
   MCP each call has its own time, so the old belief stays valid until the supersede;

@@ -91,9 +91,6 @@ pub fn offered_tools(policy: &ToolPolicy, cyber: bool) -> Vec<&'static str> {
     names
 }
 
-/// The derivation methods an agent over MCP may claim.
-const MCP_METHODS: [DerivationMethod; 2] = WritePolicy::AGENT_METHODS;
-
 /// The most rows or documents one `query` call may ask for.
 pub(crate) const MAX_MCP_QUERY_LIMIT: NonZeroUsize =
     NonZeroUsize::new(DEFAULT_QUERY_LIMIT).expect("the runtime's query limit is non-zero");
@@ -400,27 +397,26 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
     })
 }
 
-/// The derivation method an agent names, `llm-synthesis` when it names none.
+/// The derivation method an agent names, `llm-synthesis` when it names none. A
+/// name that is no method is refused here; a method the agent write policy does not
+/// allow is refused by the write itself, as on every other write path.
 fn mcp_method(raw: Option<String>) -> Result<DerivationMethod, RuntimeError> {
-    let accepted = || {
-        MCP_METHODS
-            .iter()
-            .map(DerivationMethod::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     match raw {
         None => Ok(DerivationMethod::LlmSynthesis),
-        Some(raw) => DerivationMethod::from_str(&raw)
-            .filter(|m| MCP_METHODS.contains(m))
-            .ok_or_else(|| RuntimeError::InvalidInput {
+        Some(raw) => DerivationMethod::from_str(&raw).ok_or_else(|| {
+            let accepted = WritePolicy::AGENT_METHODS
+                .iter()
+                .map(DerivationMethod::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            RuntimeError::InvalidInput {
                 field: "method".to_string(),
                 message: format!(
-                    "method must be one of {}, got {}",
-                    accepted(),
+                    "method must be one of {accepted}, got {}",
                     gecko_runtime::shown(&Value::String(raw))
                 ),
-            }),
+            }
+        }),
     }
 }
 
@@ -1055,7 +1051,7 @@ impl GeckoMcp {
             valid_from,
             valid_to,
             mode,
-            entrenchment: Some(Entrenchment::for_method(method)),
+            tier: gecko_runtime::SupersedeTier::Method(method),
             source: tool("supersede"),
         };
         Ok(
@@ -1228,6 +1224,32 @@ mod tests {
         })))
         .unwrap_err();
         assert!(matches!(err, RuntimeError::InvalidInput { .. }), "{err:?}");
+    }
+
+    /// The `method` values a tool input's schema lists, without `null`.
+    pub(super) fn listed_methods<T: JsonSchema + 'static>() -> Vec<String> {
+        let schema = schema_for_type::<T>();
+        schema["properties"]["method"]["enum"]
+            .as_array()
+            .expect("a method enum")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The agent policy's methods, as the schemas spell them.
+    pub(super) fn agent_methods() -> Vec<String> {
+        WritePolicy::AGENT_METHODS
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect()
+    }
+
+    // A regression guard: the schemas' enums are literals that cannot read the policy.
+    #[test]
+    fn method_enums_match_agent_methods() {
+        assert_eq!(listed_methods::<DeriveInput>(), agent_methods());
+        assert_eq!(listed_methods::<SupersedeInput>(), agent_methods());
     }
 
     #[test]

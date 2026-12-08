@@ -621,8 +621,17 @@ async fn writes_refuse_forged_provenance() {
     }
 }
 
+/// The agent write policy's refusal of `method`, as its error displays.
+fn policy_refusal(method: &str) -> String {
+    let method = gecko_runtime::DerivationMethod::from_str(method).expect("a method");
+    match gecko_runtime::WritePolicy::Agent.check_method(method) {
+        Err(e) => e.to_string(),
+        Ok(()) => panic!("{method:?} is allowed"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn derive_refuses_human_assertion_and_provable_methods() {
+async fn derive_and_supersede_refuse_non_agent_methods_by_policy() {
     let client = serve(writes_policy()).await;
     for method in [
         "human-assertion",
@@ -630,20 +639,35 @@ async fn derive_refuses_human_assertion_and_provable_methods() {
         "cardinality",
         "functional-dependency",
         "type-db-function",
-        "nonsense",
     ] {
         for tool in ["derive", "supersede"] {
             let mut arguments = minimal(tool);
             arguments["method"] = json!(method);
             let error = envelope(&call(&client, tool, arguments).await);
-            assert_eq!(error["code"], "INVALID_INPUT", "{tool}/{method}: {error}");
-            assert_eq!(error["field"], "method", "{tool}/{method}: {error}");
+            assert_eq!(
+                error["code"], "ENTRENCHMENT_VIOLATION",
+                "{tool}/{method}: {error}"
+            );
+            assert!(error.get("field").is_none(), "{tool}/{method}: {error}");
             let message = error["message"].as_str().unwrap();
-            assert!(
-                message.contains("llm-synthesis") && message.contains("external-tool"),
-                "{message}"
+            assert_eq!(
+                format!("entrenchment violation: {message}"),
+                policy_refusal(method),
+                "{tool}/{method}"
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_method_name_is_invalid_input() {
+    let client = serve(writes_policy()).await;
+    for tool in ["derive", "supersede"] {
+        let mut arguments = minimal(tool);
+        arguments["method"] = json!("nonsense");
+        let error = envelope(&call(&client, tool, arguments).await);
+        assert_eq!(error["code"], "INVALID_INPUT", "{tool}: {error}");
+        assert_eq!(error["field"], "method", "{tool}: {error}");
     }
 }
 
@@ -766,8 +790,8 @@ mod cyber {
         ] {
             arguments["method"] = json!("human-assertion");
             let error = envelope(&call(&client, tool, arguments).await);
-            assert_eq!(error["code"], "INVALID_INPUT", "{tool}: {error}");
-            assert_eq!(error["field"], "method", "{tool}: {error}");
+            assert_eq!(error["code"], "ENTRENCHMENT_VIOLATION", "{tool}: {error}");
+            assert!(error.get("field").is_none(), "{tool}: {error}");
         }
     }
 
