@@ -928,10 +928,18 @@ mod tests {
 
     #[test]
     fn a_host_import_name_that_cannot_be_scoped_is_refused() {
-        let (custom, _) = registered_ext("x", || Box::new(ImportExt("x-ext", "do:it")));
-        let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
-        assert!(message.contains("do:it"), "{message}");
-        assert!(message.contains("cannot be granted"), "{message}");
+        for import in ["do:it", "do it", "", "do\tit"] {
+            let (custom, _) = registered_ext("x", move || Box::new(ImportExt("x-ext", import)));
+            let message = config_error(build_extensions(&cfg_with(&["x"]), &[custom]));
+            assert!(
+                message.contains(&format!("'{import}'")),
+                "{import:?}: {message}"
+            );
+            assert!(
+                message.contains("cannot be granted"),
+                "{import:?}: {message}"
+            );
+        }
     }
 
     fn config_error(result: Result<Vec<Box<dyn GeckoExtension>>, RuntimeError>) -> String {

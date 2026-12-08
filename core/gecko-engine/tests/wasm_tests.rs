@@ -997,3 +997,33 @@ async fn a_blank_call_name_is_refused() {
     assert!(err.contains("non-empty"), "{err}");
     assert_eq!(count.load(Ordering::SeqCst), 0, "no host call");
 }
+
+/// Regression: every unscopable call name is refused by name, before any scope lookup.
+#[tokio::test]
+async fn whitespace_and_empty_call_names_are_refused() {
+    for code in [
+        r#"gecko.callExtension("e", "", {})"#,
+        r#"gecko.callExtension("e", "f g", {})"#,
+        r#"gecko.callExtension("e f", "g", {})"#,
+        r#"gecko.callExtension("e", "f\t", {})"#,
+    ] {
+        let (cb, count) = counting(Ok(json!({})));
+        let (ok, _, err) = run(code, &["e:f"], cb).await;
+        assert!(!ok, "{code}");
+        assert!(err.contains("non-empty"), "{code}: {err}");
+        assert_eq!(count.load(Ordering::SeqCst), 0, "{code}: no host call");
+    }
+}
+
+/// Regression (S3 order): a bad call name is refused before its args are read, so an
+/// oversized payload never shows through.
+#[tokio::test]
+async fn a_bad_call_name_with_oversized_args_reports_the_name() {
+    let (cb, count) = counting(Ok(json!({})));
+    let code = r#"gecko.callExtension("e:x", "f", { s: "x".repeat(9 << 20) })"#;
+    let (ok, _, err) = run(code, &["e:f"], cb).await;
+    assert!(!ok);
+    assert!(err.contains("non-empty"), "{err}");
+    assert!(!err.contains("8 MiB"), "{err}");
+    assert_eq!(count.load(Ordering::SeqCst), 0, "the callback never ran");
+}

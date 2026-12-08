@@ -553,7 +553,7 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn the_password_falls_back_to_the_environment() {
+    fn password_arg_declares_env_and_hides_values() {
         let command = Cli::command();
         let password = command
             .get_arguments()
