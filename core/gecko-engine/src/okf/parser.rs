@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
+use gecko_extension_api::Scope;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -41,7 +42,7 @@ pub enum ParseError {
     InvalidEngine { path: String, value: String },
 
     #[error(
-        "Concept file '{path}' has an invalid 'scopes' ({value}); it must be a list of non-blank strings without leading or trailing whitespace"
+        "Concept file '{path}' has an invalid 'scopes' ({value}); it must be a list of 'ext:func' strings, each half non-empty with no ':' or whitespace"
     )]
     InvalidScopes { path: String, value: String },
 
@@ -1178,8 +1179,8 @@ fn take_tags(
 }
 
 /// Takes `scopes` out of `map`. It grants S3 capabilities, so only an absent key or a
-/// YAML list of non-blank strings without surrounding whitespace is accepted; any
-/// other value, `null` included, is refused with the value as written.
+/// YAML list of `ext:func` strings ([`Scope::parse`]) is accepted; any other value,
+/// `null` included, is refused with the value as written.
 fn take_scopes(
     map: &mut HashMap<String, serde_yaml::Value>,
     path: &Path,
@@ -1187,10 +1188,7 @@ fn take_scopes(
     let Some(v) = map.remove("scopes") else {
         return Ok(Vec::new());
     };
-    let valid = |item: &serde_yaml::Value| {
-        item.as_str()
-            .is_some_and(|s| !s.is_empty() && s.trim() == s)
-    };
+    let valid = |item: &serde_yaml::Value| item.as_str().is_some_and(|s| Scope::parse(s).is_some());
     match &v {
         serde_yaml::Value::Sequence(seq) if seq.iter().all(valid) => Ok(seq
             .iter()
@@ -2383,6 +2381,24 @@ Playbook body.
             };
             assert!(path.ends_with("playbook.md"), "{v}: {path}");
             assert_eq!(value, shown, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_scope_is_refused() {
+        for v in [
+            "[mem]",
+            "[\":recall\"]",
+            "[\"mem:\"]",
+            "[\"a:b:c\"]",
+            "[\"mem: recall\"]",
+        ] {
+            let err = parse_with(&format!("engine: js\nscopes: {v}"), JS_FENCE).unwrap_err();
+            assert!(
+                matches!(err, ParseError::InvalidScopes { .. }),
+                "{v}: {err}"
+            );
+            assert!(err.to_string().contains("ext:func"), "{v}: {err}");
         }
     }
 
