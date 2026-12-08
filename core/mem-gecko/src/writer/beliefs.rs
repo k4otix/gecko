@@ -880,3 +880,126 @@ pub(super) fn cap_verdict(
         Some(_) => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use proptest::prelude::*;
+
+    fn at(minutes: i64) -> DateTime {
+        chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+            + chrono::Duration::minutes(minutes)
+    }
+
+    /// Up to six non-overlapping windows in time order, the last possibly open, and a
+    /// world-change time that may fall before, inside, between or after them.
+    fn rows_and_eff() -> impl Strategy<Value = (Vec<Window>, DateTime)> {
+        (
+            proptest::collection::btree_set(0i64..10_000, 0..=12),
+            any::<bool>(),
+            -10i64..10_010,
+        )
+            .prop_map(|(points, open_last, eff)| {
+                let points: Vec<i64> = points.into_iter().collect();
+                let mut rows: Vec<Window> = points
+                    .chunks_exact(2)
+                    .map(|p| (at(p[0]), Some(at(p[1]))))
+                    .collect();
+                if open_last && let Some(last) = rows.last_mut() {
+                    last.1 = None;
+                }
+                (rows, at(eff))
+            })
+    }
+
+    fn overlap(a: &Window, b: &Window) -> bool {
+        let ends_after = |end: Option<DateTime>, start: DateTime| end.is_none_or(|e| e > start);
+        ends_after(a.1, b.0) && ends_after(b.1, a.0)
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn kept_rows_end_at_or_before_eff((rows, eff) in rows_and_eff()) {
+            for (vf, vt) in world_change_kept_rows(&rows, eff) {
+                let vt = vt.expect("a kept row always ends");
+                prop_assert!(vf < eff && vf < vt && vt <= eff, "{vf} {vt} {eff}");
+            }
+        }
+
+        #[test]
+        fn kept_rows_are_exactly_those_starting_before_eff((rows, eff) in rows_and_eff()) {
+            let want: Vec<Window> = rows
+                .iter()
+                .filter(|(vf, _)| *vf < eff)
+                .map(|&(vf, vt)| (vf, Some(match vt {
+                    Some(vt) if vt < eff => vt,
+                    _ => eff,
+                })))
+                .collect();
+            prop_assert_eq!(world_change_kept_rows(&rows, eff), want);
+        }
+
+        #[test]
+        fn kept_rows_stay_non_overlapping((rows, eff) in rows_and_eff()) {
+            let kept = world_change_kept_rows(&rows, eff);
+            for (i, a) in kept.iter().enumerate() {
+                for b in &kept[i + 1..] {
+                    prop_assert!(!overlap(a, b), "{a:?} {b:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn resolution_is_world_change_iff_anything_is_kept((rows, eff) in rows_and_eff()) {
+            let kept = world_change_kept_rows(&rows, eff);
+            let res = resolve_world_change(&kept, eff);
+            let starts_before = rows.iter().any(|(vf, _)| *vf < eff);
+            prop_assert_eq!(
+                res,
+                if starts_before {
+                    tql::SupersedeResolution::WorldChange { eff }
+                } else {
+                    tql::SupersedeResolution::DowngradedCorrection { eff }
+                }
+            );
+        }
+    }
+
+    /// The link op stores the applied mode, and an effective time only for a world
+    /// change; a downgraded correction binds the requested time but never stores it.
+    #[test]
+    fn supersession_ops_store_the_applied_mode() {
+        let eff = at(30);
+        for res in [
+            tql::SupersedeResolution::WorldChange { eff },
+            tql::SupersedeResolution::DowngradedCorrection { eff },
+            tql::SupersedeResolution::Correction { inherit: true },
+            tql::SupersedeResolution::Correction { inherit: false },
+        ] {
+            let ops = tql::supersession_ops(
+                &ActorId::new("a"),
+                &MemId::new("mem/bel/old"),
+                &MemId::new("mem/bel/new"),
+                "why",
+                res,
+            );
+            let link = &ops[tql::SUPERSESSION_LINK_OP].query;
+            let mode = match res.applied_mode() {
+                SupersedeMode::WorldChange => "world-change",
+                SupersedeMode::Correction => "correction",
+            };
+            assert!(
+                link.contains(&format!("has supersession-mode \"{mode}\"")),
+                "{res:?}: {link}"
+            );
+            assert_eq!(
+                link.contains("has effective-at"),
+                matches!(res, tql::SupersedeResolution::WorldChange { .. }),
+                "{res:?}: {link}"
+            );
+        }
+    }
+}
