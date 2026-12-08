@@ -496,7 +496,8 @@ mod host {
         data: &Path,
         log: &Path,
         pidfile: &Path,
-    ) -> Result<Child> {
+        lock: UpLock,
+    ) -> Result<PendingChild> {
         let mut child = spawn_server(server_bin, port, data, log)?;
         let pid = child.id();
         if let Err(e) = write_pidfile(pidfile, pid) {
@@ -512,7 +513,81 @@ mod host {
             };
             return Err(e.context(&outer));
         }
-        Ok(child)
+        Ok(PendingChild::new(child, pidfile.to_path_buf(), lock))
+    }
+
+    /// Removes the pidfile at `path` only while it still records `pid`, so a pidfile
+    /// another `up` wrote since is kept.
+    fn remove_pidfile_if(path: &Path, pid: u32) {
+        let recorded = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if recorded == Some(pid) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// A spawned server that has not yet become ready, with its pidfile and the
+    /// `typedb.lock` its `up` holds. Dropped before [`PendingChild::disarm`], as when
+    /// `up` is cancelled, it hands the server to a detached thread that stops it,
+    /// removes its pidfile and only then releases the lock; the drop itself never
+    /// blocks.
+    struct PendingChild {
+        child: Option<Child>,
+        pidfile: PathBuf,
+        lock: Option<UpLock>,
+    }
+
+    impl PendingChild {
+        fn new(child: Child, pidfile: PathBuf, lock: UpLock) -> PendingChild {
+            PendingChild {
+                child: Some(child),
+                pidfile,
+                lock: Some(lock),
+            }
+        }
+
+        /// The spawned server.
+        fn child_mut(&mut self) -> &mut Child {
+            self.child.as_mut().expect("an armed guard holds its child")
+        }
+
+        /// Takes the server, its pidfile and the lock out of the guard, which then
+        /// does nothing when dropped.
+        fn take(&mut self) -> (Child, PathBuf, Option<UpLock>) {
+            let child = self.child.take().expect("an armed guard holds its child");
+            (child, std::mem::take(&mut self.pidfile), self.lock.take())
+        }
+
+        /// The ready server and the lock, the guard disarmed.
+        fn disarm(mut self) -> (Child, Option<UpLock>) {
+            let (child, _, lock) = self.take();
+            (child, lock)
+        }
+    }
+
+    impl Drop for PendingChild {
+        fn drop(&mut self) {
+            if self.child.is_none() {
+                return;
+            }
+            let (mut child, pidfile, lock) = self.take();
+            let pid = child.id();
+            let cleanup = std::thread::Builder::new()
+                .name(format!("typedb-cleanup-{pid}"))
+                .spawn(move || {
+                    if stop_child(&mut child, GRACEFUL_STOP_TIMEOUT).is_ok() {
+                        remove_pidfile_if(&pidfile, pid);
+                        drop(lock);
+                    } else {
+                        drop(lock);
+                        let _ = child.wait();
+                    }
+                });
+            if let Err(e) = cleanup {
+                tracing::warn!(pid, error = %e, "cannot start the TypeDB cleanup thread");
+            }
+        }
     }
 
     /// Hands `child` to a detached thread that waits on it, so the server is
@@ -842,7 +917,7 @@ mod host {
 
         // One `up` or `down` at a time starts or stops the managed child. A caller
         // that waited for another `up` finds its server and does nothing.
-        let _lock = lock_async(&lockfile_path(cache_root, PINNED_TYPEDB), lock_deadline).await?;
+        let lock = lock_async(&lockfile_path(cache_root, PINNED_TYPEDB), lock_deadline).await?;
         match probe().await {
             Probe::Ready => return Ok(UpOutcome::AlreadyRunning),
             Probe::Fatal(e) => return Err(e),
@@ -855,29 +930,30 @@ mod host {
 
         // Creating the data dir and log, spawning the child and writing the pidfile
         // are blocking filesystem and process calls — run them off the async runtime.
-        let mut child = {
+        // A cancellation from here on drops the guard, which stops the server.
+        let mut pending = {
             let log = log.clone();
-            tokio::task::spawn_blocking(move || -> Result<Child> {
+            tokio::task::spawn_blocking(move || -> Result<PendingChild> {
                 fs::create_dir_all(&data)
                     .map_err(|e| caused(format!("cannot create data dir {}", data.display()), e))?;
-                start_server(&server_bin, port, &data, &log, &pidfile)
+                start_server(&server_bin, port, &data, &log, &pidfile, lock)
             })
             .await
             .map_err(|e| caused("TypeDB spawn task panicked", e))??
         };
-        let pid = child.id();
+        let pid = pending.child_mut().id();
 
-        match wait_ready(endpoint, &probe, ready_timeout, &mut child).await {
+        match wait_ready(endpoint, &probe, ready_timeout, pending.child_mut()).await {
             Ok(()) => {
+                let (child, _lock) = pending.disarm();
                 reap_in_background(child);
                 Ok(UpOutcome::Started { pid })
             }
             Err(e) => {
                 // Cleanup blocks on SIGTERM → wait → SIGKILL — run it off the runtime.
-                let cache_root = cache_root.to_path_buf();
                 let log = log.clone();
                 let context = tokio::task::spawn_blocking(move || {
-                    cleanup_failed_start(&cache_root, child, &log)
+                    cleanup_failed_start(pending, &log)
                 })
                 .await
                 .unwrap_or_else(|_| {
@@ -901,12 +977,13 @@ mod host {
     /// orphaned. Stops and reaps it and, only once it is gone, removes the pidfile
     /// (so a stop failure does not erase the only record of a still-running
     /// process). Returns the context string to attach to the readiness error.
-    fn cleanup_failed_start(cache_root: &Path, mut child: Child, log: &Path) -> String {
+    fn cleanup_failed_start(mut guard: PendingChild, log: &Path) -> String {
+        let (mut child, pidfile, _lock) = guard.take();
         let pid = child.id();
         let exited_on_its_own = matches!(child.try_wait(), Ok(Some(_)));
         match stop_child(&mut child, GRACEFUL_STOP_TIMEOUT) {
             Ok(_) => {
-                let _ = fs::remove_file(pidfile_path(cache_root, PINNED_TYPEDB));
+                remove_pidfile_if(&pidfile, pid);
                 let what = if exited_on_its_own {
                     "exited"
                 } else {
@@ -1457,6 +1534,105 @@ mod host {
             assert_eq!(outcomes[1], UpOutcome::AlreadyRunning);
         }
 
+        /// Polls until `pid` is gone or `within` passes; whether it is gone.
+        fn gone_within(pid: u32, within: Duration) -> bool {
+            let deadline = Instant::now() + within;
+            while process_alive(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            !process_alive(pid)
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn dropping_an_armed_guard_stops_the_child_and_its_pidfile() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pidfile = pidfile_path(tmp.path(), PINNED_TYPEDB);
+            let lockfile = lockfile_path(tmp.path(), PINNED_TYPEDB);
+            let lock = lock_blocking(&lockfile, Duration::from_secs(1)).unwrap();
+            let child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            write_pidfile(&pidfile, pid).unwrap();
+            let guard = PendingChild::new(child, pidfile.clone(), lock);
+
+            let start = Instant::now();
+            drop(guard);
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "dropping never blocks: {:?}",
+                start.elapsed()
+            );
+            assert!(
+                gone_within(pid, Duration::from_secs(20)),
+                "the child is stopped"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pidfile.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!pidfile.exists(), "its pidfile is removed");
+            lock_blocking(&lockfile, Duration::from_secs(5)).expect("the lock is released");
+        }
+
+        #[test]
+        fn a_pidfile_naming_another_pid_is_kept() {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::create_dir_all(version_dir(tmp.path(), PINNED_TYPEDB)).unwrap();
+            let pidfile = pidfile_path(tmp.path(), PINNED_TYPEDB);
+            write_pidfile(&pidfile, 999).unwrap();
+            remove_pidfile_if(&pidfile, 1234);
+            assert!(pidfile.exists());
+            remove_pidfile_if(&pidfile, 999);
+            assert!(!pidfile.exists());
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cancelling_up_during_readiness_leaves_no_child() {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = tmp.path().to_path_buf();
+            install_fake_server(&cache);
+            let never = || std::future::ready(Probe::NotReady(DbError::Unreachable("no".into())));
+            let task = {
+                let cache = cache.clone();
+                tokio::spawn(async move {
+                    up_with(
+                        &cache,
+                        "127.0.0.1:1",
+                        never,
+                        Duration::from_secs(60),
+                        Duration::from_secs(5),
+                        Arc::new(crate::observer::NoopObserver),
+                    )
+                    .await
+                })
+            };
+            let pidfile = pidfile_path(&cache, PINNED_TYPEDB);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                if let Some(pid) = read_pidfile(&pidfile) {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "the server never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            task.abort();
+            let _ = task.await;
+            let stopped =
+                tokio::task::spawn_blocking(move || gone_within(pid, Duration::from_secs(20)))
+                    .await
+                    .unwrap();
+            if !stopped {
+                signal(pid, libc::SIGKILL);
+            }
+            assert!(stopped, "a cancelled up leaves no orphan server");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pidfile.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!pidfile.exists(), "nor its pidfile");
+        }
+
         #[test]
         fn down_is_noop_without_pidfile() {
             let tmp = tempfile::tempdir().unwrap();
@@ -1724,7 +1900,12 @@ mod host {
             write_pidfile(&pf, pid).unwrap();
             assert!(process_alive(pid), "test child should start out alive");
 
-            let context = cleanup_failed_start(tmp.path(), child, &log);
+            let lock = lock_blocking(
+                &lockfile_path(tmp.path(), PINNED_TYPEDB),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let context = cleanup_failed_start(PendingChild::new(child, pf.clone(), lock), &log);
             assert!(context.contains("has been stopped"), "got: {context}");
             assert!(
                 !process_alive(pid),
@@ -1748,7 +1929,12 @@ mod host {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let log = logfile_path(tmp.path(), PINNED_TYPEDB);
-            let context = cleanup_failed_start(tmp.path(), child, &log);
+            let lock = lock_blocking(
+                &lockfile_path(tmp.path(), PINNED_TYPEDB),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            let context = cleanup_failed_start(PendingChild::new(child, pf.clone(), lock), &log);
             assert!(
                 context.contains("did not become ready and exited"),
                 "{context}"
@@ -1768,7 +1954,10 @@ mod host {
             let unwritable = tmp.path().join("missing-dir").join("typedb.pid");
             let log = tmp.path().join("typedb.log");
 
-            let err = start_server(&bin, 1, tmp.path(), &log, &unwritable)
+            let lock =
+                lock_blocking(&tmp.path().join("typedb.lock"), Duration::from_secs(1)).unwrap();
+            let err = start_server(&bin, 1, tmp.path(), &log, &unwritable, lock)
+                .map(|_| ())
                 .expect_err("an unrecorded server is not reported as started");
             let msg = err.to_string();
             assert!(msg.contains("cannot write pidfile"), "{msg}");
