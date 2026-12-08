@@ -869,11 +869,11 @@ mod prop_tests {
 
     fn value() -> impl Strategy<Value = String> {
         let segment = proptest::sample::select(vec![
-            "a", "b", ".", "..", "", "%2E", "%2E%2E", "%2F", "%00", "%ZZ", "%C3%A9", "%FF", "%2",
-            "y:z",
+            "a", "b", ".", "..", "", "%2E", "%2E%2E", "%2F", "%2e", "%2e%2e", "%2f", "%00", "%ZZ",
+            "%C3%A9", "%FF", "%2", "y:z",
         ]);
         (
-            proptest::sample::select(vec!["", "/", "http:", "a+b.c-d:", "1a:"]),
+            proptest::sample::select(vec!["", "/", "http:", "a+b.c-d:", "1a:", ":"]),
             proptest::collection::vec(segment, 0..=5),
             proptest::sample::select(vec!["", "#frag", "#b:c", "?q", "?q:1", "?q#f"]),
         )

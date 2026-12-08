@@ -217,9 +217,9 @@ enum Change {
 /// function `define`d and each changed function `redefine`d, callee-first.
 /// New or changed functions in this fragment that call each other are written
 /// together; when one of them already exists with a different signature, the change
-/// cannot be expressed as a sequence of `redefine`s and the plan is refused. When none of the fragment's functions
-/// exist yet, or the fragment is an explicit `redefine`/`undefine`, it is applied
-/// unchanged.
+/// cannot be expressed as a sequence of `redefine`s and the plan is refused. When
+/// none of the fragment's functions exist yet, or the fragment is an explicit
+/// `redefine`/`undefine`, it is applied unchanged.
 pub fn plan_queries(
     schema: &str,
     stored: &HashMap<String, FunctionDef>,
@@ -860,12 +860,19 @@ mod prop_tests {
         }
 
         #[test]
-        fn fast_paths_return_the_fragment(funs in funs(), explicit in any::<bool>()) {
+        fn fast_paths_return_the_fragment(
+            funs in funs(),
+            explicit in proptest::option::of(proptest::sample::select(vec!["redefine", "undefine"])),
+        ) {
+            // Without an explicit keyword, the fast path is a fragment none of whose
+            // functions is stored yet.
+            let funs: Vec<Fun> = match explicit {
+                Some(_) => funs,
+                None => funs.into_iter().map(|f| Fun { status: Status::New, ..f }).collect(),
+            };
             let (mut schema, stored) = fragment(&funs);
-            if explicit {
-                schema = format!("redefine\n{}", &schema["define\n".len()..]);
-            } else {
-                prop_assume!(funs.iter().all(|f| f.status == Status::New));
+            if let Some(keyword) = explicit {
+                schema = format!("{keyword}\n{}", &schema["define\n".len()..]);
             }
             prop_assert_eq!(plan_queries(&schema, &stored), Ok(vec![schema.clone()]));
         }
