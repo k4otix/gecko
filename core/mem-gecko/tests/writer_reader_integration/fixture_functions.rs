@@ -23,7 +23,7 @@ async fn retrieval_score_and_select_for_context() {
     let b = w
         .assert_belief(
             &ctx_at("agent-1", at),
-            belief("scored belief", "agent-1", 0.5),
+            belief("scored belief", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -110,7 +110,7 @@ async fn canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect
 
     // The resolution is replaced by a world change that takes effect tomorrow.
     let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
-    let mut replacement = belief("a replacement", SEED_AGENT, 0.5);
+    let mut replacement = belief("a replacement", 0.5);
     replacement.valid_from = Some(tomorrow);
     w.supersede(
         &ctx_at(SEED_AGENT, chrono::Utc::now()),
@@ -146,7 +146,7 @@ async fn prediction_lifecycle() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("it will rain", "agent-1", 0.6),
+            belief("it will rain", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -195,7 +195,7 @@ async fn resolve_prediction_without_a_recorded_prediction_is_refused_and_commits
     let b = w
         .assert_belief(
             &ctx,
-            belief("never predicted", "agent-1", 0.6),
+            belief("never predicted", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -229,7 +229,7 @@ async fn resolving_a_prediction_twice_is_refused() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("it will snow", "agent-1", 0.6),
+            belief("it will snow", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -298,7 +298,7 @@ async fn a_derive_that_used_two_retrievals_links_both() {
         .writer(None, None)
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("shared evidence", "agent-1", 0.9),
+            belief("shared evidence", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -311,7 +311,7 @@ async fn a_derive_that_used_two_retrievals_links_both() {
     let synth = w
         .assert_belief(
             &ctx,
-            belief("synthesized from two recalls", "agent-1", 0.7),
+            belief("synthesized from two recalls", 0.7),
             std::slice::from_ref(&evidence),
             DerivationMethod::LlmSynthesis,
         )

@@ -37,6 +37,7 @@ gecko-extension-api = { path = "../gecko-extension-api" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hnsw_rs = "0.3"
+tracing = { workspace = true }
 
 # Model acquisition (`fetch` module) — compiled ALWAYS (it downloads bytes; it does
 # NOT need candle). Kept light: a blocking HTTP client + hashing.

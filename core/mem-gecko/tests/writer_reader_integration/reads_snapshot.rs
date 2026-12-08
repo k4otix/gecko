@@ -19,7 +19,7 @@ async fn a_transaction_reader_sees_one_snapshot() {
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     w.assert_belief(
         &ctx,
-        belief("first", "agent-1", 0.5),
+        belief("first", 0.5),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -31,7 +31,7 @@ async fn a_transaction_reader_sees_one_snapshot() {
 
     w.assert_belief(
         &ctx,
-        belief("second", "agent-1", 0.5),
+        belief("second", 0.5),
         &[],
         DerivationMethod::HumanAssertion,
     )

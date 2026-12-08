@@ -286,7 +286,6 @@ pub async fn claim(
         text: format!(
             "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
         ),
-        owner: ctx.actor.clone(),
         visibility,
         confidence: Some(confidence),
         entrenchment: None,
@@ -340,7 +339,6 @@ pub async fn disposition(
             "disposition of detection '{logic_id}': {}",
             verdict.as_str()
         ),
-        owner: ctx.actor.clone(),
         visibility,
         confidence: None,
         entrenchment: None,

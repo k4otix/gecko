@@ -23,7 +23,7 @@ async fn gate_and_is_superseded_exclude_superseded_beliefs() {
     let old = w
         .assert_belief(
             &ctx,
-            belief("old view", "agent-1", 0.6),
+            belief("old view", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -33,7 +33,7 @@ async fn gate_and_is_superseded_exclude_superseded_beliefs() {
         .supersede(
             &ctx,
             old.clone(),
-            belief("revised view", "agent-1", 0.9),
+            belief("revised view", 0.9),
             "new evidence",
             SupersedeMode::WorldChange,
         )
@@ -78,7 +78,7 @@ async fn gate_composes_visibility_across_owners() {
     let team = w
         .assert_belief(
             &owner_ctx,
-            belief_vis("team belief", "owner-agent", 0.7, Visibility::Team),
+            belief_vis("team belief", 0.7, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -93,7 +93,7 @@ async fn gate_composes_visibility_across_owners() {
     let shared = w
         .assert_belief(
             &owner_ctx,
-            belief_vis("shared belief", "owner-agent", 0.7, Visibility::Shared),
+            belief_vis("shared belief", 0.7, Visibility::Shared),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -108,7 +108,7 @@ async fn gate_composes_visibility_across_owners() {
     let private = w
         .assert_belief(
             &owner_ctx,
-            belief_vis("private belief", "owner-agent", 0.7, Visibility::Private),
+            belief_vis("private belief", 0.7, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -139,7 +139,7 @@ async fn gate_passes_a_team_belief_for_a_fresh_actor() {
     let team = w
         .assert_belief(
             &ctx_at("owner-agent", dt("2026-01-01T00:00:00Z")),
-            belief_vis("team belief", "owner-agent", 0.7, Visibility::Team),
+            belief_vis("team belief", 0.7, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -178,7 +178,7 @@ async fn gate_excludes_superseded_and_expired_beliefs() {
     let old = w
         .assert_belief(
             &ctx,
-            belief("old view", "agent-1", 0.6),
+            belief("old view", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -187,7 +187,7 @@ async fn gate_excludes_superseded_and_expired_beliefs() {
     w.supersede(
         &ctx,
         old.clone(),
-        belief("new view", "agent-1", 0.9),
+        belief("new view", 0.9),
         "moved on",
         SupersedeMode::WorldChange,
     )
@@ -203,7 +203,7 @@ async fn gate_excludes_superseded_and_expired_beliefs() {
     let expiring = w
         .assert_belief(
             &ctx,
-            belief("time-boxed view", "agent-1", 0.6),
+            belief("time-boxed view", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -237,7 +237,7 @@ async fn superseding_another_agents_private_belief_is_refused_and_commits_nothin
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's private belief", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private belief", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -248,7 +248,7 @@ async fn superseding_another_agents_private_belief_is_refused_and_commits_nothin
         w.supersede(
             &ctx_at("agent-b", at),
             private.clone(),
-            belief("b's replacement", "agent-b", 0.6),
+            belief("b's replacement", 0.6),
             "r",
             SupersedeMode::WorldChange,
         )
@@ -283,7 +283,7 @@ async fn superseding_another_agents_private_user_stated_belief_reports_not_visib
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's firmly held view", "agent-a", 0.9, Visibility::Private),
+            belief_vis("a's firmly held view", 0.9, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -294,7 +294,7 @@ async fn superseding_another_agents_private_user_stated_belief_reports_not_visib
         .supersede(
             &ctx_at("agent-b", at),
             private.clone(),
-            belief_ent("b's cheap guess", "agent-b", 0.3, Entrenchment::Llm),
+            belief_ent("b's cheap guess", 0.3, Entrenchment::Llm),
             "r",
             SupersedeMode::WorldChange,
         )
@@ -323,7 +323,7 @@ async fn superseding_a_team_belief_of_another_agent_is_allowed() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's team belief", "agent-a", 0.5, Visibility::Team),
+            belief_vis("a's team belief", 0.5, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -333,7 +333,7 @@ async fn superseding_a_team_belief_of_another_agent_is_allowed() {
     w.supersede(
         &ctx_at("agent-b", at),
         team.clone(),
-        belief("b's revision", "agent-b", 0.6),
+        belief("b's revision", 0.6),
         "r",
         SupersedeMode::WorldChange,
     )
@@ -356,7 +356,7 @@ async fn contesting_another_agents_private_belief_is_refused() {
     let private = w
         .assert_belief(
             &a,
-            belief_vis("a's private claim", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private claim", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -365,7 +365,7 @@ async fn contesting_another_agents_private_belief_is_refused() {
     let own = w
         .assert_belief(
             &b,
-            belief("b's own claim", "agent-b", 0.5),
+            belief("b's own claim", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -401,7 +401,7 @@ async fn deriving_from_another_agents_private_belief_is_refused() {
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's private evidence", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private evidence", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -411,7 +411,7 @@ async fn deriving_from_another_agents_private_belief_is_refused() {
     let msg = storage_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
-            belief("b's derived belief", "agent-b", 0.5),
+            belief("b's derived belief", 0.5),
             std::slice::from_ref(&private),
             DerivationMethod::LlmSynthesis,
         )
@@ -454,7 +454,7 @@ async fn deriving_from_another_agents_episode_is_refused() {
     let msg = storage_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
-            belief("b's belief from a's episode", "agent-b", 0.5),
+            belief("b's belief from a's episode", 0.5),
             std::slice::from_ref(&episode),
             DerivationMethod::LlmSynthesis,
         )
@@ -498,7 +498,7 @@ async fn deriving_from_a_team_belief_and_an_own_episode_is_allowed() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's team evidence", "agent-a", 0.5, Visibility::Team),
+            belief_vis("a's team evidence", 0.5, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -507,7 +507,7 @@ async fn deriving_from_a_team_belief_and_an_own_episode_is_allowed() {
 
     w.assert_belief(
         &b,
-        belief("b's synthesis", "agent-b", 0.5),
+        belief("b's synthesis", 0.5),
         &[team, episode],
         DerivationMethod::LlmSynthesis,
     )

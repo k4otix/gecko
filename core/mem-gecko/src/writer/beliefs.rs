@@ -6,13 +6,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, BeliefState, ConceptId, DateTime, DerivationMethod,
-    Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
-    GraphWrite, MemId, Outcome, RowCountMismatch, RunContext, SupersedeMode, Superseded,
-    Visibility, WritePolicy,
+    ActorId, AnomalyId, BeliefDraft, ConceptId, DateTime, DerivationMethod, Entrenchment,
+    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome,
+    RowCountMismatch, RunContext, SupersedeMode, Superseded, WritePolicy,
 };
 
-use super::index::not_ended;
+use super::index::{RaiseOnDrop, not_ended};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::tql;
 
@@ -346,16 +345,9 @@ pub(super) fn name_missing_evidence(
 impl EpistemicWriter for MemWriter {
     async fn observe(&self, ctx: &RunContext, ep: EpisodeDraft) -> Result<MemId> {
         let id = mint("mem/ep");
-        // AUTHORITATIVE: commit the episode (both times + run/actor stamp) first.
+        // AUTHORITATIVE: commit the episode (both times + run/actor stamp). Only
+        // beliefs are recallable through the index, so an episode is not indexed.
         self.graph.write(&tql::observe_ops(ctx, &ep, &id)).await?;
-        // Best-effort index after commit.
-        let meta = FilterMeta {
-            owner: ctx.actor.clone(),
-            visibility: Visibility::Private,
-            belief_state: BeliefState::Asserted,
-            valid_from: ctx.occurred_at,
-        };
-        self.best_effort_index(&id, &ep.text, meta).await;
         Ok(id)
     }
 
@@ -380,7 +372,7 @@ impl EpistemicWriter for MemWriter {
             name_missing_provenance(e, &provenance, &id)
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
-        self.index_new_belief(&id, &b, vf, self.committed_at(stamp))
+        self.index_new_belief(&ctx.actor, &id, &b, vf, self.committed_at(stamp))
             .await;
         Ok(id)
     }
@@ -492,18 +484,24 @@ impl EpistemicWriter for MemWriter {
         };
         // Best-effort index hooks. Old keeps its vector while a row it keeps has not
         // ended at the write stamp, until a reconcile after that row ends drops it; the
-        // new belief is indexed unless its window has already ended.
-        let new_vf = new_rows.map_or(ctx.occurred_at, |(vf, _)| vf);
+        // new belief is indexed from the start of its earliest row that has not ended.
         let keep_old = kept.iter().any(|&(_, vt)| not_ended(vt, now));
-        let index_new = new_rows.is_none_or(|(_, vt)| not_ended(vt, now));
-        match (keep_old, index_new) {
-            (false, true) => {
-                let meta = self.belief_meta(&new, new_vf);
+        let index_from = match new_rows {
+            Some((vf, vt)) => not_ended(vt, now).then_some(vf),
+            None => self.inherited_index_start(ctx, &new_id, now).await,
+        };
+        match (keep_old, index_from) {
+            (false, Some(vf)) => {
+                let meta = Self::belief_meta(&ctx.actor, &new, vf);
                 self.best_effort_replace(ConceptId(old.0.clone()), &new_id, &new.text, meta)
                     .await;
             }
-            (false, false) => self.best_effort_remove(ConceptId(old.0.clone())).await,
-            (true, _) => self.index_new_belief(&new_id, &new, new_vf, now).await,
+            (false, None) => self.best_effort_remove(ConceptId(old.0.clone())).await,
+            (true, Some(vf)) => {
+                let meta = Self::belief_meta(&ctx.actor, &new, vf);
+                self.best_effort_index(&new_id, &new.text, meta).await;
+            }
+            (true, None) => {}
         }
         Ok(Superseded {
             id: new_id,
@@ -600,15 +598,6 @@ impl EpistemicWriter for MemWriter {
                 }
                 _ => e,
             })?;
-        // Best-effort index after commit, as `observe` indexes its episodes.
-        let meta = FilterMeta {
-            owner: ctx.actor.clone(),
-            visibility: Visibility::Private,
-            belief_state: BeliefState::Asserted,
-            valid_from: ctx.occurred_at,
-        };
-        self.best_effort_index(&ep_id, &tql::resolution_title(oc), meta)
-            .await;
         Ok(())
     }
 
@@ -685,6 +674,39 @@ impl MemWriter {
                 Ok((vf, vt))
             })
             .collect()
+    }
+
+    /// The start of the earliest row of belief `new`, which inherited its rows in a
+    /// correction committed at `now`, that has not ended at `now`: where its index
+    /// entry starts, or `None` when every row had ended. Reads only when the writer
+    /// indexes; a failed read warns, raises the writer's [`IndexDrift`](super::IndexDrift)
+    /// and is `None`, so the next reconciliation indexes it, and a caller dropped during
+    /// the read raises it too.
+    async fn inherited_index_start(
+        &self,
+        ctx: &RunContext,
+        new: &MemId,
+        now: DateTime,
+    ) -> Option<DateTime> {
+        if self.embedder.is_none() || self.index.is_none() {
+            return None;
+        }
+        // The correction has committed: a caller dropped during this read, or a
+        // failed read, leaves the index behind the graph, so the guard flags it.
+        let guard = RaiseOnDrop::new(Arc::clone(&self.index_drift));
+        match self.current_rows(new, &ctx.actor).await {
+            Ok(rows) => {
+                guard.disarm();
+                rows.into_iter()
+                    .filter(|&(_, vt)| not_ended(vt, now))
+                    .map(|(vf, _)| vf)
+                    .min()
+            }
+            Err(e) => {
+                tracing::warn!(id = %new.0, error = %e, "semantic index: reading a correction's inherited rows failed");
+                None
+            }
+        }
     }
 
     /// The `(valid-from, valid-to)` of each currently believed row of belief `id`

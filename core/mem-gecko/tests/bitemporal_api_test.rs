@@ -138,11 +138,10 @@ fn ctx_at(actor: &str, at: DateTime) -> RunContext {
     RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, at)
 }
 
-/// A private draft owned by `owner` with world-time bounds `vf` and `vt`.
-fn draft(text: &str, owner: &str, vf: Option<DateTime>, vt: Option<DateTime>) -> BeliefDraft {
+/// A private draft with world-time bounds `vf` and `vt`.
+fn draft(text: &str, vf: Option<DateTime>, vt: Option<DateTime>) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ActorId::new(owner),
         visibility: Visibility::Private,
         confidence: Some(0.8),
         entrenchment: None,
@@ -153,7 +152,7 @@ fn draft(text: &str, owner: &str, vf: Option<DateTime>, vt: Option<DateTime>) ->
 
 /// A draft with no world-time bounds.
 fn plain(text: &str) -> BeliefDraft {
-    draft(text, "agent-1", None, None)
+    draft(text, None, None)
 }
 
 /// Asserts `b` in a run of `actor` starting at `at`.
@@ -320,7 +319,6 @@ async fn payroll(fx: &Fixture) -> Payroll {
             internal.clone(),
             draft(
                 "host x is internet-facing",
-                "agent-1",
                 Some(dt("2026-02-15T00:00:00Z")),
                 None,
             ),
@@ -334,12 +332,7 @@ async fn payroll(fx: &Fixture) -> Payroll {
         &w,
         "agent-1",
         mar15,
-        draft(
-            "host y is exposed",
-            "agent-1",
-            Some(dt("2026-02-01T00:00:00Z")),
-            None,
-        ),
+        draft("host y is exposed", Some(dt("2026-02-01T00:00:00Z")), None),
     )
     .await;
     fx.writer_at(dt("2026-03-20T00:00:00Z"))
@@ -493,16 +486,10 @@ async fn knowledge_diff_for_a_fresh_actor_sees_shared_beliefs() {
     let w = fx.writer_at(mar15).await;
     let shared = BeliefDraft {
         visibility: Visibility::Shared,
-        ..draft("host y is exposed", "agent-1", feb1, None)
+        ..draft("host y is exposed", feb1, None)
     };
     let late = assert_as(&w, "agent-1", mar15, shared).await;
-    assert_as(
-        &w,
-        "agent-1",
-        mar15,
-        draft("host w is exposed", "agent-1", feb1, None),
-    )
-    .await;
+    assert_as(&w, "agent-1", mar15, draft("host w is exposed", feb1, None)).await;
 
     let feb10 = dt("2026-02-10T00:00:00Z");
     let fresh = ctx_at("agent-never-wrote", dt("2026-06-01T00:00:00Z"));
@@ -536,7 +523,7 @@ async fn a_correction_removes_the_old_belief_from_current_knowledge_only() {
         .supersede(
             &ctx_at("agent-1", mar1),
             old.clone(),
-            draft("second read", "agent-1", Some(jan15), None),
+            draft("second read", Some(jan15), None),
             "it was never so",
             SupersedeMode::Correction,
         )
@@ -651,7 +638,7 @@ async fn a_correction_with_only_valid_to_starts_at_occurred_at() {
         .supersede(
             &ctx_at("agent-1", mar1),
             old,
-            draft("ends in june", "agent-1", None, Some(jun1)),
+            draft("ends in june", None, Some(jun1)),
             "it ends",
             SupersedeMode::Correction,
         )
@@ -700,7 +687,7 @@ async fn a_world_change_on_a_multi_interval_belief_truncates_only_the_containing
         .supersede(
             &ctx_at("agent-1", jun1),
             old.clone(),
-            draft("changed mid-march", "agent-1", Some(mar15), None),
+            draft("changed mid-march", Some(mar15), None),
             "world change",
             SupersedeMode::WorldChange,
         )
@@ -763,7 +750,7 @@ async fn a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earli
         .supersede(
             &ctx_at("agent-1", jan15),
             old.clone(),
-            draft("changes in march", "agent-1", Some(mar1), None),
+            draft("changes in march", Some(mar1), None),
             "world change",
             SupersedeMode::WorldChange,
         )
@@ -802,7 +789,7 @@ async fn a_future_effective_belief_is_excluded_from_gate_until_it_holds() {
         &w,
         "agent-1",
         feb1,
-        draft("the policy applies from march", "agent-1", Some(mar1), None),
+        draft("the policy applies from march", Some(mar1), None),
     )
     .await;
     let agent = ActorId::new("agent-1");
@@ -838,7 +825,6 @@ async fn future_world_change(fx: &Fixture) -> (MemId, MemId) {
         jan1,
         draft(
             "the exception is granted",
-            "agent-1",
             None,
             Some(dt("2026-09-01T00:00:00Z")),
         ),
@@ -852,7 +838,6 @@ async fn future_world_change(fx: &Fixture) -> (MemId, MemId) {
             b1.clone(),
             draft(
                 "the exception is revoked",
-                "agent-1",
                 Some(dt("2026-03-01T00:00:00Z")),
                 Some(dt("2026-06-01T00:00:00Z")),
             ),
@@ -936,7 +921,7 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
     let (jan1, feb1) = (dt("2026-01-01T00:00:00Z"), dt("2026-02-01T00:00:00Z"));
     let team = BeliefDraft {
         visibility: Visibility::Team,
-        ..draft("the shared view", "agent-2", None, None)
+        ..draft("the shared view", None, None)
     };
     let b1 = assert_as(&fx.writer_at(jan1).await, "agent-2", jan1, team).await;
     fx.raw_write(r#"insert $a isa agent, has agent-id "agent-1";"#)
@@ -950,7 +935,7 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
         .supersede(
             &ctx_at("agent-2", feb1),
             b1.clone(),
-            draft("a private revision", "agent-2", None, None),
+            draft("a private revision", None, None),
             "revised privately",
             SupersedeMode::Correction,
         )
@@ -989,7 +974,7 @@ async fn an_expiring_belief_leaves_gate_at_its_valid_to() {
         &w,
         "agent-1",
         jan1,
-        draft("the exception expires apr 1", "agent-1", None, Some(apr1)),
+        draft("the exception expires apr 1", None, Some(apr1)),
     )
     .await;
     let agent = ActorId::new("agent-1");
@@ -1018,7 +1003,7 @@ async fn an_inverted_or_empty_draft_window_is_refused() {
     let old = assert_as(&w, "agent-1", jan1, plain("held")).await;
     let (feb1, mar1) = (dt("2026-02-01T00:00:00Z"), dt("2026-03-01T00:00:00Z"));
     for (vf, vt) in [(feb1, feb1), (mar1, feb1)] {
-        let bad = || draft("bad window", "agent-1", Some(vf), Some(vt));
+        let bad = || draft("bad window", Some(vf), Some(vt));
         let msg = invalid_input(
             w.assert_belief(
                 &ctx_at("agent-1", jan1),
@@ -1051,7 +1036,7 @@ async fn a_valid_to_at_or_before_the_default_start_is_refused() {
     let old = assert_as(&w, "agent-1", jan1, plain("held")).await;
     let run = dt("2026-03-01T00:00:00Z");
     for vt in [run, dt("2026-02-01T00:00:00Z")] {
-        let bad = || draft("ends before it starts", "agent-1", None, Some(vt));
+        let bad = || draft("ends before it starts", None, Some(vt));
         invalid_input(
             w.assert_belief(
                 &ctx_at("agent-1", run),
@@ -1149,7 +1134,7 @@ async fn supersede_reports_correction_for_a_same_instant_world_change() {
         .supersede(
             &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
             same_run.id.clone(),
-            draft("third take", "agent-1", Some(t), None),
+            draft("third take", Some(t), None),
             "restated from the start",
             SupersedeMode::WorldChange,
         )
@@ -1279,12 +1264,7 @@ async fn recall_known_at_alone_reads_as_known_then() {
         .supersede(
             &ctx_at("agent-1", mar15),
             b1.clone(),
-            draft(
-                "internet-facing",
-                "agent-1",
-                Some(dt("2026-02-15T00:00:00Z")),
-                None,
-            ),
+            draft("internet-facing", Some(dt("2026-02-15T00:00:00Z")), None),
             "learned late",
             SupersedeMode::WorldChange,
         )
@@ -1342,31 +1322,13 @@ async fn knowledge_diff_is_scoped_to_the_callers_visibility() {
     let (jan1, mar1) = (dt("2026-01-01T00:00:00Z"), dt("2026-03-01T00:00:00Z"));
     let feb1 = dt("2026-02-01T00:00:00Z");
     let w = fx.writer_at(mar1).await;
-    let late = |text: &str, owner: &str, vis: Visibility| BeliefDraft {
+    let late = |text: &str, vis: Visibility| BeliefDraft {
         visibility: vis,
-        ..draft(text, owner, Some(jan1), None)
+        ..draft(text, Some(jan1), None)
     };
-    let own = assert_as(
-        &w,
-        "agent-1",
-        mar1,
-        late("mine", "agent-1", Visibility::Private),
-    )
-    .await;
-    let theirs = assert_as(
-        &w,
-        "agent-2",
-        mar1,
-        late("theirs", "agent-2", Visibility::Private),
-    )
-    .await;
-    let team = assert_as(
-        &w,
-        "agent-2",
-        mar1,
-        late("ours", "agent-2", Visibility::Team),
-    )
-    .await;
+    let own = assert_as(&w, "agent-1", mar1, late("mine", Visibility::Private)).await;
+    let theirs = assert_as(&w, "agent-2", mar1, late("theirs", Visibility::Private)).await;
+    let team = assert_as(&w, "agent-2", mar1, late("ours", Visibility::Team)).await;
     let mut want = vec![
         (own.clone(), KnowledgeChange::Added),
         (team.clone(), KnowledgeChange::Added),

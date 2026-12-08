@@ -558,7 +558,6 @@ async fn shared_belief(name: &str, owner: &str, method: DerivationMethod) -> Str
             &ctx,
             BeliefDraft {
                 text: "port 22 open".into(),
-                owner: ActorId::new(owner),
                 visibility: Visibility::Shared,
                 confidence: Some(0.8),
                 entrenchment: None,

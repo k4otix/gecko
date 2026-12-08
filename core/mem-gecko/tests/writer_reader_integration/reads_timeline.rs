@@ -36,7 +36,7 @@ pub(crate) fn first_page(limit: usize) -> TimelineQuery {
 /// Asserts a team belief owned by `owner`, written at `at`.
 async fn assert_team(fx: &Fixture, owner: &str, at: &str, text: &str) -> MemId {
     let w = fx.writer_stamping_at(dt(at)).await;
-    assert_in(&w, &ctx_at(owner, dt(at)), text, owner, Visibility::Team).await
+    assert_in(&w, &ctx_at(owner, dt(at)), text, Visibility::Team).await
 }
 
 /// Supersedes `old` as `actor`, stamped at `stamp`, effective at `effective`; returns
@@ -57,7 +57,7 @@ async fn supersede_at(
         .supersede(
             &ctx,
             old.clone(),
-            belief_vis("successor", actor, 0.8, vis),
+            belief_vis("successor", 0.8, vis),
             "changed",
             mode,
         )
@@ -191,7 +191,7 @@ async fn same_stamp_correction_of_a_bounded_belief_is_a_correction() {
             &ctx_at("alice", t),
             BeliefDraft {
                 valid_to: Some(t + chrono::Duration::days(30)),
-                ..belief_vis("bounded", "alice", 0.8, Visibility::Team)
+                ..belief_vis("bounded", 0.8, Visibility::Team)
             },
             &[],
             DerivationMethod::HumanAssertion,
@@ -202,7 +202,7 @@ async fn same_stamp_correction_of_a_bounded_belief_is_a_correction() {
         .supersede(
             &ctx_at("alice", t),
             old,
-            belief_vis("corrected", "alice", 0.8, Visibility::Team),
+            belief_vis("corrected", 0.8, Visibility::Team),
             "wrong",
             SupersedeMode::Correction,
         )
@@ -245,7 +245,6 @@ async fn a_supersede_of_a_private_belief_is_hidden() {
         &fx.writer_stamping_at(dt(JAN1)).await,
         &ctx,
         "private fact",
-        "alice",
         Visibility::Private,
     )
     .await;

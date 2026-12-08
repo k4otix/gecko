@@ -4,7 +4,7 @@
 //! backend is a drop-in replacement later (invariant 8: the index is a pure,
 //! rebuildable retrieval accelerator, never a source of truth).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -182,11 +182,17 @@ pub trait SemanticIndex: Send + Sync {
         Ok(())
     }
 
-    /// The concept-ids the index holds, for reconciling it with the graph. `None`
-    /// means the backend keeps itself in step with the graph, so callers skip the
-    /// diff; the default is `None`.
-    fn ids(&self) -> Option<HashSet<ConceptId>> {
+    /// The concept-ids the index holds with their pre-filters, for reconciling it
+    /// with the graph. `None` means the backend keeps itself in step with the graph,
+    /// so callers skip the diff; the default is `None`.
+    fn held(&self) -> Option<HashMap<ConceptId, FilterMeta>> {
         None
+    }
+
+    /// The concept-ids of [`held`](Self::held). Defaults to its keys; an impl that
+    /// can list its ids without cloning their pre-filters may override it.
+    fn ids(&self) -> Option<HashSet<ConceptId>> {
+        self.held().map(|held| held.into_keys().collect())
     }
 
     /// Returns up to `k` nearest concept-ids with similarity scores.

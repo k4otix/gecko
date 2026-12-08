@@ -40,7 +40,7 @@ async fn derive(
 ) -> MemId {
     w.assert_belief(
         &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
-        belief_vis(text, owner, 0.6, vis),
+        belief_vis(text, 0.6, vis),
         sources,
         DerivationMethod::LlmSynthesis,
     )

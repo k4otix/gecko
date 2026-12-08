@@ -39,7 +39,7 @@ fn query(status: Option<AnomalyStatus>, known_at: Option<DateTime>) -> AnomalyQu
 /// Asserts a belief owned by `owner` with visibility `vis`, written at `at`.
 async fn assert_vis(fx: &Fixture, owner: &str, at: &str, text: &str, vis: Visibility) -> MemId {
     let w = fx.writer_stamping_at(dt(at)).await;
-    assert_in(&w, &ctx_at(owner, dt(at)), text, owner, vis).await
+    assert_in(&w, &ctx_at(owner, dt(at)), text, vis).await
 }
 
 /// Asserts a belief owned by alice with visibility `vis`, written on Jan 1 and valid
@@ -51,7 +51,7 @@ async fn assert_until(fx: &Fixture, text: &str, vis: Visibility, until: &str) ->
             &ctx_at("alice", dt(JAN1)),
             BeliefDraft {
                 valid_to: Some(dt(until)),
-                ..belief_vis(text, "alice", 0.8, vis)
+                ..belief_vis(text, 0.8, vis)
             },
             &[],
             DerivationMethod::HumanAssertion,
@@ -183,7 +183,7 @@ async fn status_comes_from_intervals() {
         .supersede(
             &ctx_at("alice", dt("2026-09-01T00:00:00Z")),
             a.clone(),
-            belief_vis("a later", "alice", 0.8, Visibility::Team),
+            belief_vis("a later", 0.8, Visibility::Team),
             "changes in september",
             SupersedeMode::WorldChange,
         )

@@ -27,7 +27,7 @@ async fn supersede_rejects_lower_entrenchment_and_leaves_graph_unchanged() {
     let held = w
         .assert_belief(
             &ctx,
-            belief("firmly held view", "agent-1", 0.9),
+            belief("firmly held view", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -39,7 +39,7 @@ async fn supersede_rejects_lower_entrenchment_and_leaves_graph_unchanged() {
         .supersede(
             &ctx,
             held.clone(),
-            belief_ent("cheap guess", "agent-1", 0.3, Entrenchment::Llm),
+            belief_ent("cheap guess", 0.3, Entrenchment::Llm),
             "llm wants to overwrite",
             SupersedeMode::WorldChange,
         )
@@ -81,7 +81,7 @@ async fn supersede_of_a_missing_belief_errors_and_commits_nothing() {
         .supersede(
             &ctx,
             MemId::new("mem/bel/does-not-exist"),
-            belief("orphan replacement", "agent-1", 0.5),
+            belief("orphan replacement", 0.5),
             "r",
             SupersedeMode::WorldChange,
         )
@@ -115,7 +115,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
     let a = w
         .assert_belief(
             &ctx,
-            belief("belief a", "agent-1", 0.5),
+            belief("belief a", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -124,7 +124,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
     w.supersede(
         &ctx,
         a.clone(),
-        belief("belief b", "agent-1", 0.6),
+        belief("belief b", 0.6),
         "r",
         SupersedeMode::WorldChange,
     )
@@ -136,7 +136,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
         w.supersede(
             &ctx,
             a.clone(),
-            belief("belief c", "agent-1", 0.7),
+            belief("belief c", 0.7),
             "r",
             SupersedeMode::WorldChange,
         )
@@ -168,7 +168,7 @@ async fn superseding_a_retracted_belief_is_refused() {
     let a = w
         .assert_belief(
             &ctx,
-            belief("retracted belief", "agent-1", 0.5),
+            belief("retracted belief", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -185,7 +185,7 @@ async fn superseding_a_retracted_belief_is_refused() {
         w.supersede(
             &ctx,
             a.clone(),
-            belief("replacement", "agent-1", 0.6),
+            belief("replacement", 0.6),
             "r",
             SupersedeMode::WorldChange,
         )
@@ -231,7 +231,7 @@ async fn derive_with_a_missing_evidence_id_errors_and_commits_nothing() {
     let msg = storage_msg(
         w.assert_belief(
             &ctx,
-            belief("orphan derivation", "agent-1", 0.5),
+            belief("orphan derivation", 0.5),
             &[ep.clone(), MemId::new("mem/ep/does-not-exist")],
             DerivationMethod::LlmSynthesis,
         )
@@ -264,7 +264,7 @@ async fn contest_with_a_missing_claim_errors_and_commits_nothing() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("a real claim", "agent-1", 0.5),
+            belief("a real claim", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -300,7 +300,7 @@ async fn rests_on_with_a_missing_assumption_errors_and_commits_nothing() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("resting belief", "agent-1", 0.5),
+            belief("resting belief", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -392,7 +392,7 @@ async fn recording_a_second_open_prediction_is_refused_and_commits_nothing() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("it will rain", "agent-1", 0.6),
+            belief("it will rain", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -432,7 +432,7 @@ async fn recording_a_prediction_after_resolution_is_allowed() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("it will hail", "agent-1", 0.6),
+            belief("it will hail", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -462,7 +462,7 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
     let v1 = w
         .assert_belief(
             &ctx,
-            belief("v1", "agent-1", 0.8),
+            belief("v1", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -472,7 +472,7 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
         .supersede(
             &ctx,
             v1.clone(),
-            belief_ent("v2", "agent-1", 0.9, Entrenchment::UserStated),
+            belief_ent("v2", 0.9, Entrenchment::UserStated),
             "revised by the same authority",
             SupersedeMode::WorldChange,
         )
@@ -486,7 +486,7 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
     let weak = w
         .assert_belief(
             &ctx,
-            belief("weak llm claim", "agent-1", 0.4),
+            belief("weak llm claim", 0.4),
             &[],
             DerivationMethod::LlmSynthesis,
         )
@@ -496,12 +496,7 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
         .supersede(
             &ctx,
             weak.clone(),
-            belief_ent(
-                "stronger inferred claim",
-                "agent-1",
-                0.6,
-                Entrenchment::Inferred,
-            ),
+            belief_ent("stronger inferred claim", 0.6, Entrenchment::Inferred),
             "upgraded",
             SupersedeMode::WorldChange,
         )
@@ -529,7 +524,7 @@ async fn contest_and_contradicts() {
     let b1 = w
         .assert_belief(
             &ctx,
-            belief("X is true", "agent-1", 0.7),
+            belief("X is true", 0.7),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -538,7 +533,7 @@ async fn contest_and_contradicts() {
     let b2 = w
         .assert_belief(
             &ctx,
-            belief("X is false", "agent-1", 0.7),
+            belief("X is false", 0.7),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -547,7 +542,7 @@ async fn contest_and_contradicts() {
     let b3 = w
         .assert_belief(
             &ctx,
-            belief("unrelated", "agent-1", 0.7),
+            belief("unrelated", 0.7),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -576,7 +571,7 @@ async fn supersede_to_llm_refuses_confidence_one() {
     let old = w
         .assert_belief(
             &ctx,
-            belief("guess", "agent-1", 0.5),
+            belief("guess", 0.5),
             &[],
             DerivationMethod::LlmSynthesis,
         )
@@ -584,8 +579,8 @@ async fn supersede_to_llm_refuses_confidence_one() {
         .unwrap();
 
     for draft in [
-        belief("certain", "agent-1", 1.0),
-        belief_ent("certain", "agent-1", 1.0, Entrenchment::Llm),
+        belief("certain", 1.0),
+        belief_ent("certain", 1.0, Entrenchment::Llm),
     ] {
         let err = w
             .supersede(
@@ -618,7 +613,6 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
             &ctx_at("agent-1", at),
             super::support::belief_vis(
                 "a human said so",
-                "agent-1",
                 0.9,
                 gecko_extension_api::Visibility::Shared,
             ),
@@ -632,7 +626,7 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
         .supersede(
             &ctx_at("agent-fresh", at),
             held.clone(),
-            belief_ent("an agent disagrees", "agent-fresh", 0.5, Entrenchment::Llm),
+            belief_ent("an agent disagrees", 0.5, Entrenchment::Llm),
             "disagree",
             SupersedeMode::Correction,
         )
@@ -664,7 +658,7 @@ async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor
         w.supersede(
             &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
             old.clone(),
-            belief_vis("third view", "agent-fresh", 0.8, Visibility::Shared),
+            belief_vis("third view", 0.8, Visibility::Shared),
             "r",
             SupersedeMode::Correction,
         )
@@ -694,7 +688,7 @@ async fn current_rows_read_returns_one_row_per_interval() {
     let b = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("shared and mine", "agent-a", 0.8, Visibility::Shared),
+            belief_vis("shared and mine", 0.8, Visibility::Shared),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -726,7 +720,7 @@ async fn world_change_over_two_open_rows_commits_once() {
     let old = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
-            belief_vis("two spells", "agent-a", 0.8, Visibility::Team),
+            belief_vis("two spells", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -747,7 +741,7 @@ async fn world_change_over_two_open_rows_commits_once() {
         .supersede(
             &ctx_at("agent-a", eff),
             old.clone(),
-            belief_vis("changed", "agent-a", 0.8, Visibility::Team),
+            belief_vis("changed", 0.8, Visibility::Team),
             "changed",
             SupersedeMode::WorldChange,
         )
@@ -771,7 +765,7 @@ async fn world_change_before_every_row_is_still_refused_by_window() {
     let old = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-02-01T00:00:00Z")),
-            belief_vis("from february", "agent-a", 0.8, Visibility::Team),
+            belief_vis("from february", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -781,7 +775,7 @@ async fn world_change_before_every_row_is_still_refused_by_window() {
         w.supersede(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
             old.clone(),
-            belief_vis("earlier", "agent-a", 0.8, Visibility::Team),
+            belief_vis("earlier", 0.8, Visibility::Team),
             "changed",
             SupersedeMode::WorldChange,
         )
@@ -804,7 +798,7 @@ async fn downgraded_world_change_is_stored_as_correction() {
     let old = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("from january", "agent-a", 0.8, Visibility::Team),
+            belief_vis("from january", 0.8, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -814,7 +808,7 @@ async fn downgraded_world_change_is_stored_as_correction() {
         .supersede(
             &ctx_at("agent-a", at),
             old.clone(),
-            belief_vis("never so", "agent-a", 0.8, Visibility::Team),
+            belief_vis("never so", 0.8, Visibility::Team),
             "changed",
             SupersedeMode::WorldChange,
         )

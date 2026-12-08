@@ -197,7 +197,7 @@ async fn a_world_change_never_rewrites_a_committed_valid_to() {
         .supersede(
             &ctx_at("agent-1", dt("2026-04-01T00:00:00Z")),
             b2,
-            belief("host x is decommissioned", "agent-1", 0.8),
+            belief("host x is decommissioned", 0.8),
             "retired apr 1",
             SupersedeMode::WorldChange,
         )
@@ -241,7 +241,7 @@ async fn a_same_instant_world_change_is_applied_as_a_correction() {
         .supersede(
             &ctx_at("agent-1", t),
             b1.clone(),
-            belief("second take", "agent-1", 0.8),
+            belief("second take", 0.8),
             "same run",
             SupersedeMode::WorldChange,
         )
@@ -355,7 +355,7 @@ async fn edges_and_intervals_share_the_write_stamp() {
         .supersede(
             &ctx_at("agent-1", dt("2026-02-15T00:00:00Z")),
             b1.clone(),
-            belief("b2", "agent-1", 0.8),
+            belief("b2", 0.8),
             "changed",
             SupersedeMode::WorldChange,
         )

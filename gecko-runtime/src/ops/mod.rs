@@ -292,8 +292,8 @@ pub(crate) async fn build_epistemic_writer(
         return Ok((Arc::new(writer), Some(run_index)));
     }
     // Bring the accelerator in step with the graph (the source of truth) before
-    // serving recalls. For the real embedder this stays lazy: when the id sets
-    // match, nothing is embedded, so the model is never loaded here.
+    // serving recalls. For the real embedder this stays lazy: when the ids and
+    // their pre-filters match, nothing is embedded, so the model is never loaded here.
     let watermark = || async {
         writer
             .index_watermark()
@@ -318,6 +318,7 @@ pub(crate) async fn build_epistemic_writer(
                     saves = open.saves(),
                     added = reconciled.added,
                     removed = reconciled.removed,
+                    repaired = reconciled.repaired,
                     failures = reconciled.failures,
                     "Semantic index enabled (hnsw); reconciled with the graph"
                 )
@@ -770,11 +771,10 @@ mod tests {
         );
     }
 
-    /// The watermark document of a database whose belief tier holds `rows` rows.
+    /// The watermark document of a database holding `rows` `belief-validity` rows.
     fn watermark_doc(rows: u64) -> serde_json::Value {
         serde_json::json!({
-            "rows": rows, "closed": 0, "episodes": 0,
-            "last_from": null, "last_to": null, "last_ingest": null,
+            "rows": rows, "closed": 0, "last_from": null, "last_to": null,
         })
     }
 
@@ -894,8 +894,8 @@ mod tests {
             .map(|(writer, _)| writer)
         };
 
-        // Two enumeration reads per reconciliation: beliefs, then episodes. A
-        // failing graph fails at the watermark read, before enumerating.
+        // One enumeration read per reconciliation. A failing graph fails at the
+        // watermark read, before enumerating.
         graph.fail.store(true, Ordering::SeqCst);
         assert!(writer().await.is_err(), "the graph read fails");
         assert!(graph.watermark_reads.load(Ordering::SeqCst) >= 1);
@@ -908,7 +908,7 @@ mod tests {
         b.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
-            2,
+            1,
             "the retried reconciliation ran once for both runs"
         );
         let open = inner.resources.cached_index("d").expect("cached");
@@ -922,7 +922,7 @@ mod tests {
         writer().await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
-            2,
+            1,
             "a warm run enumerates nothing"
         );
         assert_eq!(
@@ -936,18 +936,18 @@ mod tests {
         writer().await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
-            4,
+            2,
             "a failed index update makes the next run reconcile"
         );
         assert!(!open.drift.is_raised());
         writer().await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - failed_reads, 4);
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - failed_reads, 2);
 
         assert!(rt.evict_index("d"));
         writer().await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - failed_reads,
-            6,
+            3,
             "a reopened handle reconciles again"
         );
     }
@@ -987,10 +987,8 @@ mod tests {
         Ok(mem_gecko::IndexWatermark {
             validity_rows: 1,
             closed_validity_rows: 0,
-            episodes: 0,
             last_recorded_from: None,
             last_recorded_to: None,
-            last_episode_ingest: None,
         })
     }
 
@@ -1024,9 +1022,9 @@ mod tests {
 
         graph.set_rows(1);
         build_over(&rt.inner, &graph).await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "reconciled");
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 1, "reconciled");
         build_over(&rt.inner, &graph).await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "cached");
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 1, "cached");
     }
 
     /// A reconciliation that could not embed every item does not cache the
@@ -1062,17 +1060,17 @@ mod tests {
         let reads = || graph.reads.load(Ordering::SeqCst);
 
         reconcile().await.unwrap();
-        assert_eq!(reads(), 2);
+        assert_eq!(reads(), 1);
         assert!(open.drift.take(), "the failed embed raised drift");
         reconcile().await.unwrap();
-        assert_eq!(reads(), 4, "the watermark was not cached");
+        assert_eq!(reads(), 2, "the watermark was not cached");
 
         late.ready.store(true, Ordering::SeqCst);
         open.drift.take();
         reconcile().await.unwrap();
-        assert_eq!(reads(), 6);
+        assert_eq!(reads(), 3);
         reconcile().await.unwrap();
-        assert_eq!(reads(), 6, "a clean reconciliation caches");
+        assert_eq!(reads(), 3, "a clean reconciliation caches");
     }
 
     /// The watermark is read before reconciling, so a commit that lands while the
@@ -1089,15 +1087,15 @@ mod tests {
         graph.set_rows(1);
         graph.bump_on_enumerate.store(true, Ordering::SeqCst);
         build_over(&rt.inner, &graph).await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2);
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 1);
         build_over(&rt.inner, &graph).await.unwrap();
         assert_eq!(
             graph.reads.load(Ordering::SeqCst) - warm,
-            4,
+            2,
             "the mid-reconcile commit is caught up"
         );
         build_over(&rt.inner, &graph).await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 4);
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2);
     }
 
     /// A failed watermark read fails the run and leaves the drift flag as it was,
@@ -1126,7 +1124,7 @@ mod tests {
 
         graph.fail_watermark.store(false, Ordering::SeqCst);
         build_over(&rt.inner, &graph).await.unwrap();
-        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 2, "still due");
+        assert_eq!(graph.reads.load(Ordering::SeqCst) - warm, 1, "still due");
     }
 
     /// A reconciliation that could not embed an item leaves the handle flagged,

@@ -270,7 +270,6 @@ async fn expect_rows_counts_an_update() {
             &ctx,
             BeliefDraft {
                 text: "the host is compromised".to_string(),
-                owner: ActorId::new("agent-1"),
                 visibility: Visibility::Private,
                 confidence: Some(0.8),
                 entrenchment: None,
@@ -411,7 +410,6 @@ fn run_ctx() -> RunContext {
 fn draft(text: &str) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ActorId::new("agent-1"),
         visibility: Visibility::Private,
         confidence: Some(0.8),
         entrenchment: None,

@@ -18,9 +18,10 @@ use tokio::sync::Mutex;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
-    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GeckoExtension,
-    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode, Visibility,
+    ActorId, BeliefDraft, BeliefState, ConceptId, ContextBudget, DateTime, DerivationMethod,
+    Embedder, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
+    GeckoExtension, MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode,
+    Visibility,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use mem_gecko::MemWriter;
@@ -95,10 +96,9 @@ fn ctx_at(actor: &str, at: DateTime) -> RunContext {
     RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, at)
 }
 
-fn belief(text: &str, owner: &str, conf: f64) -> BeliefDraft {
+fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ActorId::new(owner),
         visibility: Visibility::Private,
         confidence: Some(conf),
         entrenchment: None,
@@ -122,7 +122,7 @@ async fn retract_removes_the_vector_from_the_index() {
     let b = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("withdrawn view", "agent-1", 0.6),
+            belief("withdrawn view", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -150,7 +150,7 @@ async fn belief_write_upserts_and_supersede_swaps_the_vector() {
     let old = w
         .assert_belief(
             &ctx,
-            belief("old view", "agent-1", 0.6),
+            belief("old view", 0.6),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -162,7 +162,7 @@ async fn belief_write_upserts_and_supersede_swaps_the_vector() {
         .supersede(
             &ctx,
             old.clone(),
-            belief("new view", "agent-1", 0.9),
+            belief("new view", 0.9),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -195,6 +195,75 @@ async fn belief_write_upserts_and_supersede_swaps_the_vector() {
     fx.drop_db().await;
 }
 
+// ── Acceptance: a correction indexes its successor from the rows it inherits ──
+#[tokio::test]
+async fn a_correction_indexes_the_successor_only_while_an_inherited_row_is_open() {
+    let fx = Fixture::new().await;
+    let path = tmp_index_path();
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
+    let w = MemWriter::new(fx.store(), Some(embedder), Some(index.clone()));
+    let jan1 = dt("2026-01-01T00:00:00Z");
+    let ctx = ctx_at("agent-1", jan1);
+    let correct = |old: MemId, text: &'static str| {
+        let w = &w;
+        let ctx = &ctx;
+        async move {
+            w.supersede(
+                ctx,
+                old,
+                belief(text, 0.8),
+                "restated",
+                SupersedeMode::Correction,
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+
+    let open = w
+        .assert_belief(
+            &ctx,
+            belief("an open claim", 0.6),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let successor = correct(open.clone(), "an open claim, restated").await;
+    let held = index.held().unwrap();
+    assert_eq!(
+        held.keys().map(|c| c.0.clone()).collect::<HashSet<_>>(),
+        HashSet::from([successor.0.clone()]),
+        "the successor replaces the corrected belief"
+    );
+    assert_eq!(
+        held[&ConceptId(successor.0.clone())].valid_from,
+        jan1,
+        "the entry starts where the inherited row starts"
+    );
+
+    let mut ended_draft = belief("an ended claim", 0.6);
+    ended_draft.valid_to = Some(dt("2026-02-01T00:00:00Z"));
+    let ended = w
+        .assert_belief(&ctx, ended_draft, &[], DerivationMethod::HumanAssertion)
+        .await
+        .unwrap();
+    let ended_successor = correct(ended, "an ended claim, restated").await;
+    assert!(
+        !index
+            .held()
+            .unwrap()
+            .contains_key(&ConceptId(ended_successor.0)),
+        "a successor inheriting only ended rows is not indexed"
+    );
+    assert_eq!(index.len(), 1, "only the open successor is held");
+
+    std::fs::remove_file(&path).ok();
+    fx.drop_db().await;
+}
+
 // ── Acceptance: delete the index file + restart ⇒ full reconstruction from the graph ──
 #[tokio::test]
 async fn rebuild_from_graph_is_deterministic_after_file_deletion() {
@@ -214,12 +283,7 @@ async fn rebuild_from_graph_is_deterministic_after_file_deletion() {
             "persistence run key",
         ] {
             let id = w
-                .assert_belief(
-                    &ctx,
-                    belief(t, "agent-1", 0.8),
-                    &[],
-                    DerivationMethod::HumanAssertion,
-                )
+                .assert_belief(&ctx, belief(t, 0.8), &[], DerivationMethod::HumanAssertion)
                 .await
                 .unwrap();
             seeded_ids.push(id.0);
@@ -293,7 +357,7 @@ async fn model_id_change_triggers_full_rebuild() {
         let w = MemWriter::new(fx.store(), Some(embedder), Some(index));
         w.assert_belief(
             &ctx,
-            belief("a belief", "agent-1", 0.8),
+            belief("a belief", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -341,7 +405,7 @@ async fn an_index_built_for_another_database_does_not_hide_this_ones_beliefs() {
     let held = MemWriter::without_index(fx_b.store())
         .assert_belief(
             &ctx,
-            belief("beta claim", "agent-1", 0.9),
+            belief("beta claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -353,7 +417,7 @@ async fn an_index_built_for_another_database_does_not_hide_this_ones_beliefs() {
         w.reconcile_index().await.unwrap();
         w.assert_belief(
             &ctx,
-            belief("alpha claim", "agent-1", 0.9),
+            belief("alpha claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -401,7 +465,7 @@ async fn recall_through_real_index_gates_superseded() {
     let kept = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("valid claim", "agent-1", 0.9),
+            belief("valid claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -410,7 +474,7 @@ async fn recall_through_real_index_gates_superseded() {
     let obsolete = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("obsolete claim", "agent-1", 0.5),
+            belief("obsolete claim", 0.5),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -423,7 +487,7 @@ async fn recall_through_real_index_gates_superseded() {
     w.supersede(
         &ctx,
         obsolete.clone(),
-        belief("replacement", "agent-1", 0.9),
+        belief("replacement", 0.9),
         "obsoleted",
         SupersedeMode::WorldChange,
     )
@@ -510,7 +574,7 @@ async fn a_failed_live_upsert_is_repaired_by_the_next_reconcile() {
     )
     .assert_belief(
         &ctx,
-        belief("resilient belief", "agent-1", 0.8),
+        belief("resilient belief", 0.8),
         &[],
         DerivationMethod::HumanAssertion,
     )
@@ -549,7 +613,7 @@ async fn reconcile_with_an_empty_graph_empties_the_file() {
         w.reconcile_index().await.unwrap();
         w.assert_belief(
             &ctx,
-            belief("alpha claim", "agent-1", 0.9),
+            belief("alpha claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -572,16 +636,16 @@ async fn reconcile_with_an_empty_graph_empties_the_file() {
     fx_b.drop_db().await;
 }
 
-// ── Reconciliation: items written while the index was off are indexed ──
+// ── Reconciliation: beliefs written while the index was off are indexed ──
 #[tokio::test]
-async fn items_written_while_the_index_was_off_are_recalled() {
+async fn beliefs_written_while_the_index_was_off_are_recalled() {
     let fx = Fixture::new().await;
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let off = MemWriter::without_index(fx.store());
     let b = off
         .assert_belief(
             &ctx,
-            belief("offline claim", "agent-1", 0.9),
+            belief("offline claim", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -600,7 +664,11 @@ async fn items_written_while_the_index_was_off_are_recalled() {
     let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
     let w = MemWriter::new(fx.store(), Some(embedder), Some(index.clone()));
     let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.removed), (2, 0));
+    assert_eq!(
+        (report.added, report.removed),
+        (1, 0),
+        "only the belief is indexed"
+    );
     let ids: Vec<String> = w
         .recall(&ctx, RecallQuery::now("offline claim"), budget(5))
         .await
@@ -609,7 +677,7 @@ async fn items_written_while_the_index_was_off_are_recalled() {
         .map(|c| c.id.0)
         .collect();
     assert!(ids.contains(&b.0), "the belief is recalled: {ids:?}");
-    assert!(index.ids().unwrap().contains(&ConceptId(e.0.clone())));
+    assert!(!index.ids().unwrap().contains(&ConceptId(e.0.clone())));
 
     std::fs::remove_file(&path).ok();
     fx.drop_db().await;
@@ -628,14 +696,15 @@ async fn a_warm_start_with_matching_ids_embeds_nothing() {
         })
     };
     {
-        let emb = counting(Arc::new(AtomicUsize::new(0)));
+        let first = Arc::new(AtomicUsize::new(0));
+        let emb = counting(first.clone());
         let index = Arc::new(HnswIndex::open(&path, emb.model_id(), DIM).unwrap());
         let w = MemWriter::new(fx.store(), Some(emb), Some(index));
         w.reconcile_index().await.unwrap();
         let b = w
             .assert_belief(
                 &ctx,
-                belief("predicted claim", "agent-1", 0.5),
+                belief("predicted claim", 0.5),
                 &[],
                 DerivationMethod::HumanAssertion,
             )
@@ -648,6 +717,11 @@ async fn a_warm_start_with_matching_ids_embeds_nothing() {
         w.resolve_prediction(&ctx, b, gecko_extension_api::Outcome::Confirmed)
             .await
             .unwrap();
+        assert_eq!(
+            first.load(Ordering::SeqCst),
+            1,
+            "only the belief is embedded: episodes are never indexed"
+        );
     }
     let documents = Arc::new(AtomicUsize::new(0));
     let emb = counting(documents.clone());
@@ -661,13 +735,18 @@ async fn a_warm_start_with_matching_ids_embeds_nothing() {
     fx.drop_db().await;
 }
 
-// ── Reconciliation: a failed persist keeps the in-memory episode vectors ──
+// ── Reconciliation: a failed persist keeps the in-memory vectors ──
 #[tokio::test]
-async fn a_failed_persist_during_reconcile_keeps_episode_vectors() {
+async fn a_failed_persist_during_reconcile_keeps_the_vectors() {
     let fx = Fixture::new().await;
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
-    let e = MemWriter::without_index(fx.store())
-        .observe(&ctx, episode("kept sighting", dt("2026-01-01T00:00:00Z")))
+    let b = MemWriter::without_index(fx.store())
+        .assert_belief(
+            &ctx,
+            belief("kept claim", 0.9),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
         .await
         .unwrap();
 
@@ -688,11 +767,48 @@ async fn a_failed_persist_during_reconcile_keeps_episode_vectors() {
         "the counts report what the index now holds, even when saving it failed"
     );
     assert!(
-        index.ids().unwrap().contains(&ConceptId(e.0.clone())),
-        "the episode's vector stays in memory"
+        index.ids().unwrap().contains(&ConceptId(b.0.clone())),
+        "the belief's vector stays in memory"
     );
 
     std::fs::remove_file(&blocker).ok();
+    fx.drop_db().await;
+}
+
+// ── Reconciliation: an indexed episode is dropped as stale ──
+#[tokio::test]
+async fn reconcile_drops_an_episode_an_older_index_held() {
+    let fx = Fixture::new().await;
+    let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
+    let e = MemWriter::without_index(fx.store())
+        .observe(&ctx, episode("old sighting", dt("2026-01-01T00:00:00Z")))
+        .await
+        .unwrap();
+
+    let path = tmp_index_path();
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
+    // An index holding an episode's vector, which the graph's embeddable set never
+    // contains.
+    let v = embedder.embed_document("old sighting").unwrap();
+    index
+        .upsert(
+            ConceptId(e.0.clone()),
+            &v,
+            FilterMeta {
+                owner: ActorId::new("agent-1"),
+                visibility: Visibility::Private,
+                belief_state: BeliefState::Asserted,
+                valid_from: dt("2026-01-01T00:00:00Z"),
+            },
+        )
+        .unwrap();
+    let w = MemWriter::new(fx.store(), Some(embedder), Some(index.clone()));
+    let report = w.reconcile_index().await.unwrap();
+    assert_eq!((report.added, report.removed), (0, 1));
+    assert!(index.is_empty());
+
+    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 
@@ -710,7 +826,7 @@ async fn retrieval_provenance_links_synthesized_belief() {
     let evidence = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
-            belief("smb lateral movement observed", "agent-1", 0.9),
+            belief("smb lateral movement observed", 0.9),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -742,7 +858,7 @@ async fn retrieval_provenance_links_synthesized_belief() {
     let synth = w
         .assert_belief(
             &ctx,
-            belief("host is compromised via smb", "agent-1", 0.7),
+            belief("host is compromised via smb", 0.7),
             std::slice::from_ref(&evidence),
             DerivationMethod::LlmSynthesis,
         )
@@ -819,7 +935,7 @@ async fn plain_sync_produces_zero_retrieval_events() {
     let b = w
         .assert_belief(
             &ctx,
-            belief("a synced belief", "agent-1", 0.8),
+            belief("a synced belief", 0.8),
             &[],
             DerivationMethod::HumanAssertion,
         )

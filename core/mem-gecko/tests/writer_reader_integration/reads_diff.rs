@@ -56,7 +56,7 @@ fn team(text: &str, valid_from: Option<&str>, valid_to: Option<&str>) -> BeliefD
     BeliefDraft {
         valid_from: valid_from.map(dt),
         valid_to: valid_to.map(dt),
-        ..belief_vis(text, "alice", 0.8, Visibility::Team)
+        ..belief_vis(text, 0.8, Visibility::Team)
     }
 }
 
@@ -73,7 +73,7 @@ async fn supersede_at(
         .supersede(
             &ctx_at("alice", dt(effective)),
             old.clone(),
-            belief_vis("successor", "alice", 0.8, Visibility::Team),
+            belief_vis("successor", 0.8, Visibility::Team),
             "changed",
             mode,
         )
@@ -294,7 +294,7 @@ async fn a_hidden_belief_is_never_in_a_diff() {
     let fx = Fixture::new().await;
     let private = |text: &str, valid_to: Option<&str>| BeliefDraft {
         valid_to: valid_to.map(dt),
-        ..belief_vis(text, "alice", 0.8, Visibility::Private)
+        ..belief_vis(text, 0.8, Visibility::Private)
     };
     let shown = assert_draft(&fx, "alice", T2, team("shown", None, None)).await;
     let hidden = assert_draft(&fx, "alice", T2, private("hidden", None)).await;

@@ -28,7 +28,7 @@ async fn store_reads_run_concurrently_and_writes_are_gated() {
     for i in 0..N_SEED {
         seed.assert_belief(
             &ctx,
-            belief(&format!("seed belief {i}"), "agent-1", 0.7),
+            belief(&format!("seed belief {i}"), 0.7),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -73,7 +73,7 @@ async fn store_reads_run_concurrently_and_writes_are_gated() {
             tokio::spawn(async move {
                 w.assert_belief(
                     &c,
-                    belief(&format!("concurrent write {i}"), "agent-2", 0.6),
+                    belief(&format!("concurrent write {i}"), 0.6),
                     &[],
                     DerivationMethod::HumanAssertion,
                 )
@@ -282,7 +282,7 @@ async fn two_racing_supersedes_commit_one() {
             w.supersede(
                 &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
                 old,
-                belief(text, "agent-1", 0.8),
+                belief(text, 0.8),
                 "revised",
                 SupersedeMode::WorldChange,
             )
@@ -329,7 +329,7 @@ async fn a_racing_supersede_and_retract_commit_one() {
             a.supersede(
                 &ctx,
                 old,
-                belief("revised", "agent-1", 0.8),
+                belief("revised", 0.8),
                 "revised",
                 SupersedeMode::WorldChange,
             )

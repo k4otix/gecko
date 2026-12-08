@@ -745,13 +745,12 @@ pub struct RestsOnReply {
     pub assumptions: Vec<MemId>,
 }
 
-/// A belief draft from a request's fields, owned by the run's actor.
+/// A belief draft from a request's fields.
 ///
 /// Entrenchment `None` lets a fresh assertion derive it from the method and a
 /// supersede inherit the old belief's tier while the invariant-7 guard blocks a
 /// downgrade.
 fn draft(
-    ctx: &RunContext,
     text: String,
     confidence: Option<f64>,
     entrenchment: Option<Entrenchment>,
@@ -760,7 +759,6 @@ fn draft(
 ) -> BeliefDraft {
     BeliefDraft {
         text,
-        owner: ctx.actor.clone(),
         visibility: Visibility::Private,
         confidence,
         entrenchment,
@@ -791,14 +789,7 @@ pub async fn execute_derive(
     ctx: &RunContext,
     req: DeriveRequest,
 ) -> Result<DeriveReply, EpistemicError> {
-    let belief = draft(
-        ctx,
-        req.text,
-        req.confidence,
-        None,
-        req.valid_from,
-        req.valid_to,
-    );
+    let belief = draft(req.text, req.confidence, None, req.valid_from, req.valid_to);
     let id = writer
         .assert_belief(ctx, belief, &req.evidence, req.method)
         .await?;
@@ -812,7 +803,6 @@ pub async fn execute_supersede(
     req: SupersedeRequest,
 ) -> Result<SupersedeReply, EpistemicError> {
     let belief = draft(
-        ctx,
         req.text,
         req.confidence,
         req.entrenchment,

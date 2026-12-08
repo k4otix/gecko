@@ -21,10 +21,11 @@ use crate::tql;
 /// currently read.
 pub(super) const DEFAULT_HALF_LIFE_HOURS: f64 = 168.0;
 
-/// Clamps an index similarity to the cosine range `[-1, 1]` the schema's
-/// `similarity-score` allows; the index's f32 `1 - distance` can land just outside.
-pub(super) fn clamp_similarity(similarity: f32) -> f32 {
-    similarity.clamp(-1.0, 1.0)
+/// An index similarity clamped to the cosine range `[-1, 1]` the schema's
+/// `similarity-score` allows (the index's f32 `1 - distance` can land just outside),
+/// or `None` when it is not finite and so has no place in that range.
+pub(super) fn finite_similarity(similarity: f32) -> Option<f32> {
+    similarity.is_finite().then(|| similarity.clamp(-1.0, 1.0))
 }
 
 impl MemWriter {
@@ -219,8 +220,13 @@ impl MemWriter {
         })??;
 
         // One similarity per distinct candidate id; a repeated id keeps its highest.
+        // A candidate scored with a non-finite similarity is dropped.
         let mut similarity: HashMap<String, f32> = HashMap::new();
-        for (cid, sim) in cand {
+        for (cid, raw) in cand {
+            let Some(sim) = finite_similarity(raw) else {
+                tracing::warn!(id = %cid.0, similarity = raw, "recall dropped a candidate the index scored with a non-finite similarity");
+                continue;
+            };
             similarity
                 .entry(cid.0)
                 .and_modify(|s| *s = s.max(sim))
@@ -252,7 +258,7 @@ impl MemWriter {
             let chunk = Chunk {
                 id: MemId(id.clone()),
                 text: str_field(d, "title"),
-                score: clamp_similarity(sim),
+                score: sim,
             };
             best.insert(id, (chunk, rank));
         }

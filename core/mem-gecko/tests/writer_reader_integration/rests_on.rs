@@ -56,7 +56,7 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's private belief", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private belief", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -116,7 +116,7 @@ async fn rests_on_a_team_belief_of_another_agent_is_allowed() {
     let team = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's team belief", "agent-a", 0.5, Visibility::Team),
+            belief_vis("a's team belief", 0.5, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -125,7 +125,7 @@ async fn rests_on_a_team_belief_of_another_agent_is_allowed() {
     let theirs = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's other team belief", "agent-a", 0.5, Visibility::Team),
+            belief_vis("a's other team belief", 0.5, Visibility::Team),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -197,7 +197,7 @@ async fn rests_on_gates_the_resting_item_and_every_assumption_in_one_call() {
     let private = w
         .assert_belief(
             &ctx_at("agent-a", at),
-            belief_vis("a's private belief", "agent-a", 0.5, Visibility::Private),
+            belief_vis("a's private belief", 0.5, Visibility::Private),
             &[],
             DerivationMethod::HumanAssertion,
         )
@@ -264,7 +264,7 @@ async fn rests_on_accepts_a_superseded_assumption() {
     w.supersede(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
         old.clone(),
-        belief("second view", "agent-1", 0.8),
+        belief("second view", 0.8),
         "revised",
         SupersedeMode::WorldChange,
     )

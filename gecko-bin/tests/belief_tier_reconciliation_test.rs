@@ -44,7 +44,8 @@ use common::TestDb;
 const MEM_PLAYBOOK: &str = "playbooks/rig_mem";
 const CYBER_PLAYBOOK: &str = "playbooks/rig_cyber";
 
-/// The episode `rig_mem` remembers; the stub embedder surfaces it for [`T_Q`].
+/// The episode `rig_mem` remembers. Recall returns beliefs only, so it never
+/// surfaces this.
 const T_EP: &str = "smb lateral movement observed";
 /// The query `rig_mem` recalls with.
 const T_Q: &str = "lateral movement";
@@ -566,10 +567,9 @@ fn run_ctx(concept_id: &str) -> RunContext {
 }
 
 /// The draft `mem.derive` / `mem.supersede` build from a payload.
-fn guest_draft(ctx: &RunContext, text: &str, confidence: Option<f64>) -> BeliefDraft {
+fn guest_draft(text: &str, confidence: Option<f64>) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        owner: ctx.actor.clone(),
         visibility: Visibility::Private,
         confidence,
         entrenchment: None,
@@ -731,7 +731,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     let b2 = ref_writer
         .assert_belief(
             &ctx,
-            guest_draft(&ctx, T_B2, None),
+            guest_draft(T_B2, None),
             &[],
             DerivationMethod::LlmSynthesis,
         )
@@ -762,7 +762,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     let b1 = ref_writer
         .assert_belief(
             &ctx,
-            guest_draft(&ctx, T_B1, Some(0.6)),
+            guest_draft(T_B1, Some(0.6)),
             &recalled_ids,
             DerivationMethod::LlmSynthesis,
         )
@@ -772,7 +772,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
         .supersede(
             &ctx,
             b1,
-            guest_draft(&ctx, T_S, None),
+            guest_draft(T_S, None),
             "revised",
             SupersedeMode::WorldChange,
         )
@@ -818,7 +818,6 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
                 text: format!(
                     "detection '{CYBER_PLAYBOOK}' detects technique 'T1059' (confidence {confidence})"
                 ),
-                owner: cyber_ctx.actor.clone(),
                 visibility: Visibility::Private,
                 confidence: Some(confidence),
                 entrenchment: None,
@@ -843,7 +842,6 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
             &cyber_ctx,
             BeliefDraft {
                 text: format!("disposition of detection '{CYBER_PLAYBOOK}': true-positive"),
-                owner: cyber_ctx.actor.clone(),
                 visibility: Visibility::Private,
                 confidence: None,
                 entrenchment: None,
