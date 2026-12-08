@@ -2155,4 +2155,377 @@ mod prop_tests {
             assert!(cut);
         }
     }
+
+    /// The 1 MiB result routines, each over outcomes sized around the limit.
+    mod limits {
+        use super::*;
+        use gecko_runtime::{FailureKind, PlaybookSummary, PlaybookTimeout};
+        use serde_json::json;
+
+        /// A result's JSON body and its text length: the structured content, or the
+        /// text content of an error.
+        fn body(r: &CallToolResult) -> (Value, usize) {
+            match &r.structured_content {
+                Some(v) => (v.clone(), serde_json::to_string(v).unwrap().len()),
+                None => {
+                    let raw = &r.content[0].as_text().expect("text content").text;
+                    (serde_json::from_str(raw).expect("valid JSON"), raw.len())
+                }
+            }
+        }
+
+        /// A successful result's body, within the limit.
+        fn fitted(r: &CallToolResult) -> std::result::Result<Value, TestCaseError> {
+            prop_assert_ne!(r.is_error, Some(true), "{:?}", r.content);
+            let (v, len) = body(r);
+            prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
+            Ok(v)
+        }
+
+        /// How many items of `item_len` bytes bring a result near the limit: within
+        /// 64 KiB of it most of the time, sometimes far below.
+        fn count_near(item_len: usize, delta: i64) -> usize {
+            ((MAX_RESULT_BYTES as i64 + delta).max(0) as usize) / item_len.max(1)
+        }
+
+        fn delta() -> impl Strategy<Value = i64> {
+            prop_oneof![5 => -65_536i64..65_536, 1 => Just(-1_000_000i64)]
+        }
+
+        /// A short escape-heavy unit, never empty.
+        fn unit() -> impl Strategy<Value = String> {
+            escape_heavy_string(8).prop_filter("non-empty", |s| !s.is_empty())
+        }
+
+        fn strs(v: &Value) -> Vec<String> {
+            v.as_array()
+                .map(|a| a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+                .unwrap_or_default()
+        }
+
+        fn notes(v: &Value) -> Vec<String> {
+            strs(&v["notes"])
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::prop_config(4))]
+
+            #[test]
+            fn retract_result_fits_the_limit(
+                unit in unit(),
+                rep in 1usize..=40,
+                delta in delta(),
+                error in proptest::option::of(0usize..=2),
+                read in prop_oneof![9 => Just(true), 1 => Just(false)],
+            ) {
+                let id = |i: usize| format!("mem/bel/{i}-{}", unit.repeat(rep));
+                let n = count_near(escaped_len(&id(0)) + 3, delta);
+                let ids: Vec<String> = (0..n).map(id).collect();
+                let error = error.map(|e| unit.repeat(e * MAX_RESULT_BYTES / unit.len() / 2 + 1));
+                let outcome = RetractOutcome {
+                    database: "d".into(),
+                    actor: "a".into(),
+                    run_id: "r".into(),
+                    id: "mem/bel/x".into(),
+                    blast_radius: read.then(|| ids.clone()),
+                    blast_radius_error: error.clone(),
+                };
+                let v = fitted(&retract_result(outcome, vec![]))?;
+                let notes = notes(&v);
+                if !read {
+                    prop_assert!(v["blast_radius"].is_null());
+                    prop_assert!(notes.iter().any(|n| n.contains("could not be read")));
+                }
+                if let Some(error) = &error {
+                    let got = v["blast_radius_error"].as_str().unwrap();
+                    prop_assert!(error.starts_with(got));
+                    prop_assert_eq!(
+                        got.len() < error.len(),
+                        notes.iter().any(|n| n.starts_with("blast_radius_error of"))
+                    );
+                }
+                if read {
+                    let kept = strs(&v["blast_radius"]);
+                    prop_assert_eq!(&kept[..], &ids[..kept.len()]);
+                    match v.get("blast_radius_truncated") {
+                        Some(t) => {
+                            prop_assert_eq!(t, &json!(true));
+                            prop_assert_eq!(&v["blast_radius_total"], &json!(n));
+                            let cut = format!("; {} blast-radius ids were left out", n - kept.len());
+                            prop_assert!(notes[0].contains(&cut), "{}", notes[0]);
+                        }
+                        None => {
+                            prop_assert_eq!(kept.len(), n);
+                            prop_assert!(v.get("blast_radius_total").is_none());
+                            prop_assert!(!notes.iter().any(|n| n.contains("blast-radius ids")));
+                        }
+                    }
+                }
+            }
+
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::prop_config(6))]
+
+            #[test]
+            fn blast_radius_result_fits_the_limit(unit in unit(), rep in 1usize..=200, delta in delta()) {
+                let text = unit.repeat(rep);
+                let dependent = |i: usize| gecko_runtime::BlastDependent {
+                    id: format!("mem/bel/{i}"),
+                    text: Some(text.clone()),
+                    entrenchment: None,
+                    visibility: gecko_runtime::Visibility::Team,
+                    owners: vec!["a".into()],
+                };
+                let item = serde_json::to_string(&dependent(0)).unwrap().len() + 1;
+                let n = count_near(item, delta);
+                let preview = BlastRadiusPreview {
+                    database: "d".into(),
+                    actor: "a".into(),
+                    preview: gecko_runtime::BlastPreviewView {
+                        target: gecko_runtime::BlastTarget {
+                            id: "mem/bel/t".into(),
+                            state: gecko_runtime::BeliefState::Asserted,
+                            holds_now: true,
+                            entrenchment: None,
+                        },
+                        dependents: (0..n).map(dependent).collect(),
+                    },
+                };
+                let v = fitted(&blast_radius_result(preview))?;
+                let kept: Vec<String> = v["dependents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d["id"].as_str().unwrap().to_string())
+                    .collect();
+                let want: Vec<String> = (0..kept.len()).map(|i| format!("mem/bel/{i}")).collect();
+                prop_assert_eq!(&kept, &want);
+                match v.get("dependents_truncated") {
+                    Some(_) => {
+                        prop_assert_eq!(&v["dependents_total"], &json!(n));
+                        prop_assert_eq!(
+                            &notes(&v),
+                            &vec![format!("{} dependents were left out to fit the {MAX_RESULT_BYTES}-byte result limit", n - kept.len())]
+                        );
+                    }
+                    None => {
+                        prop_assert_eq!(kept.len(), n);
+                        prop_assert!(v.get("notes").is_none());
+                    }
+                }
+            }
+
+            #[test]
+            fn playbooks_result_fits_the_limit(
+                unit in unit(),
+                rep in 1usize..=4096,
+                delta in delta(),
+                had_more in any::<bool>(),
+            ) {
+                let row = |i: usize| PlaybookSummary {
+                    concept_id: format!("playbooks/p{i}"),
+                    title: None,
+                    description: Some(unit.repeat(rep)),
+                    okf_status: None,
+                    bundles: vec![],
+                    scopes: vec![],
+                    timeout: PlaybookTimeout::Default,
+                };
+                let item = serde_json::to_string(&row(0)).unwrap().len() + 1;
+                let n = count_near(item, delta).max(1);
+                let playbooks: Vec<PlaybookSummary> = (0..n).map(row).collect();
+                let outcome = PlaybookListOutcome {
+                    database: "db".into(),
+                    next_cursor: had_more.then(|| playbooks[n - 1].concept_id.clone()),
+                    playbooks,
+                    has_more: had_more,
+                };
+                let input = outcome.clone();
+                let v = fitted(&playbooks_result(outcome))?;
+                let rows = v["playbooks"].as_array().unwrap();
+                let k = rows.len();
+                prop_assert!(k >= 1);
+                for (i, r) in rows.iter().enumerate() {
+                    prop_assert_eq!(r["concept_id"].as_str().unwrap(), &input.playbooks[i].concept_id);
+                }
+                let notes = notes(&v);
+                let description_cut = notes.iter().any(|n| n.starts_with("the description of"));
+                let first = rows[0]["description"].as_str().unwrap();
+                let original = input.playbooks[0].description.as_deref().unwrap();
+                prop_assert!(original.starts_with(first));
+                prop_assert_eq!(description_cut, first.len() < original.len());
+                if description_cut {
+                    prop_assert_eq!(k, 1);
+                }
+                if k < n {
+                    prop_assert_eq!(&v["has_more"], &json!(true));
+                    prop_assert_eq!(v["next_cursor"].as_str(), Some(input.playbooks[k - 1].concept_id.as_str()));
+                    let page_cut = format!("{} playbook", n - k);
+                    prop_assert!(notes.iter().any(|x| x.starts_with(&page_cut)), "{:?}", notes);
+                } else {
+                    prop_assert_eq!(&v["has_more"], &json!(had_more));
+                    prop_assert_eq!(v["next_cursor"].as_str(), input.next_cursor.as_deref());
+                    prop_assert!(!notes.iter().any(|x| x.contains("left out")));
+                }
+            }
+
+            #[test]
+            fn playbook_result_fits_the_limit(unit in unit(), delta in delta()) {
+                let body = unit.repeat(count_near(escaped_len(&unit), delta));
+                let detail = PlaybookDetail {
+                    database: "db".into(),
+                    playbook: PlaybookSummary {
+                        concept_id: "playbooks/a".into(),
+                        title: None,
+                        description: None,
+                        okf_status: None,
+                        bundles: vec![],
+                        scopes: vec![],
+                        timeout: PlaybookTimeout::Default,
+                    },
+                    body: Some(body.clone()),
+                };
+                let r = playbook_result(detail);
+                if body.is_empty() {
+                    return Ok(());
+                }
+                let v = fitted(&r)?;
+                let got = v["body"].as_str().unwrap();
+                prop_assert!(body.starts_with(got));
+                let cut = got.len() < body.len();
+                prop_assert_eq!(v.get("body_truncated").is_some(), cut);
+                prop_assert_eq!(v.get("notes").is_some(), cut);
+            }
+
+            #[test]
+            fn sync_result_fits_the_limit(unit in unit(), rep in 1usize..=500, delta in delta()) {
+                let warning = |i: usize| format!("w{i} {}", unit.repeat(rep));
+                let n = count_near(escaped_len(&warning(0)) + 3, delta);
+                let warnings: Vec<String> = (0..n).map(warning).collect();
+                let outcome = SyncOkfOutcome {
+                    database: "d".into(),
+                    bundle_name: "b".into(),
+                    concepts_found: 1,
+                    warnings: warnings.clone(),
+                    result: gecko_runtime::SyncResult::default(),
+                };
+                let v = fitted(&sync_result(outcome))?;
+                prop_assert!(v.get("notes").is_none());
+                let got = strs(&v["warnings"]);
+                if got == warnings {
+                    return Ok(());
+                }
+                let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
+                prop_assert_eq!(kept, &warnings[..kept.len()]);
+                prop_assert_eq!(last, &left_out(n - kept.len(), "warnings"));
+            }
+
+            #[test]
+            fn err_result_fits_the_limit(unit in unit(), rep in 1usize..=500, delta in delta()) {
+                let note = |i: usize| format!("n{i} {}", unit.repeat(rep));
+                let n = count_near(escaped_len(&note(0)) + 3, delta);
+                let notes_in: Vec<String> = (0..n).map(note).collect();
+                let err = RuntimeError::InvalidInput {
+                    field: "f".into(),
+                    message: "bad".into(),
+                };
+                let r = err_result(&err, notes_in.clone());
+                prop_assert_eq!(r.is_error, Some(true));
+                let (v, len) = body(&r);
+                prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
+                prop_assert_eq!(&v["error"]["code"], &json!("INVALID_INPUT"));
+                let got = notes(&v);
+                if got == notes_in {
+                    return Ok(());
+                }
+                let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
+                prop_assert_eq!(kept, &notes_in[..kept.len()]);
+                prop_assert_eq!(last, &left_out(n - kept.len(), "notes"));
+            }
+
+            #[test]
+            fn run_result_fits_the_limit(
+                unit in unit(),
+                output_delta in delta(),
+                message_delta in delta(),
+                success in any::<bool>(),
+            ) {
+                let output = json!(unit.repeat(count_near(escaped_len(&unit), output_delta)));
+                let message = unit.repeat(count_near(escaped_len(&unit), message_delta));
+                let execution = if success {
+                    ExecutionOutcome::succeeded(output.clone(), 3)
+                } else {
+                    ExecutionOutcome::failed(
+                        ExecutionFailure { kind: FailureKind::Script, message: message.clone() },
+                        output.clone(),
+                        3,
+                    )
+                };
+                let outcome = RunOutcome {
+                    database: "d".into(),
+                    run_id: "r1".into(),
+                    actor: "a".into(),
+                    concept_id: "playbooks/p".into(),
+                    extensions: vec![],
+                    execution: execution.with_logs(vec!["line".into()], false),
+                };
+                let r = run_result(outcome, vec![]);
+                prop_assert_eq!(r.is_error, Some(!success));
+                let (v, len) = body(&r);
+                prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
+                prop_assert_eq!(&v["run_id"], &json!("r1"), "an outcome, not a fallback: {}", v);
+                let notes = notes(&v);
+                let output_cut = v["execution"]["output"].is_null() && !output.is_null();
+                if !output_cut {
+                    prop_assert_eq!(&v["execution"]["output"], &output);
+                }
+                prop_assert_eq!(
+                    output_cut,
+                    notes.iter().any(|n| n.contains("`execution.output` was left out"))
+                );
+                if !success {
+                    let got = v["execution"]["failure"]["message"].as_str().unwrap();
+                    prop_assert!(message.starts_with(got));
+                    prop_assert_eq!(
+                        got.len() < message.len(),
+                        notes.iter().any(|n| n.starts_with("failure message of"))
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "cyber")]
+        proptest! {
+            #![proptest_config(crate::prop::prop_config(4))]
+
+            #[test]
+            fn listed_result_fits_the_limit(
+                unit in unit(),
+                rep in 1usize..=500,
+                main_delta in delta(),
+                secondary_delta in delta(),
+            ) {
+                let item = |i: usize, l: &str| format!("{l}{i} {}", unit.repeat(rep));
+                let len = escaped_len(&item(0, "m")) + 3;
+                let main: Vec<String> = (0..count_near(len, main_delta)).map(|i| item(i, "m")).collect();
+                let secondary: Vec<String> =
+                    (0..count_near(len, secondary_delta) / 2).map(|i| item(i, "s")).collect();
+                let value = json!({ "main": main, "secondary": secondary });
+                let v = fitted(&listed_result(value, &["main", "secondary"]))?;
+                for (name, input) in [("main", &main), ("secondary", &secondary)] {
+                    let kept = strs(&v[name]);
+                    prop_assert_eq!(&kept[..], &input[..kept.len()], "{}", name);
+                    match v.get(format!("{name}_truncated")) {
+                        Some(t) => {
+                            prop_assert_eq!(t, &json!(true));
+                            prop_assert_eq!(&v[format!("{name}_total")], &json!(input.len()));
+                        }
+                        None => prop_assert_eq!(kept.len(), input.len(), "{}", name),
+                    }
+                }
+            }
+        }
+    }
 }
