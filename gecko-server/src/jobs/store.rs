@@ -1255,7 +1255,11 @@ mod prop_tests {
     enum Life {
         Queued,
         Running,
-        Done { at: DateTime<Utc>, bytes: usize },
+        Done {
+            at: DateTime<Utc>,
+            bytes: usize,
+            ok: bool,
+        },
     }
 
     /// One job as the model sees it.
@@ -1302,7 +1306,7 @@ mod prop_tests {
         let mut done: Vec<(DateTime<Utc>, u64, JobId, usize)> = jobs
             .iter()
             .filter_map(|j| match j.life {
-                Life::Done { at, bytes } => Some((at, j.ordinal, j.id, bytes)),
+                Life::Done { at, bytes, .. } => Some((at, j.ordinal, j.id, bytes)),
                 _ => None,
             })
             .collect();
@@ -1420,14 +1424,14 @@ mod prop_tests {
                                 }
                                 h.finish(Ok(ok()));
                                 if let Some(m) = m {
-                                    m.life = Life::Done { at: t, bytes: ok_bytes };
+                                    m.life = Life::Done { at: t, bytes: ok_bytes, ok: true };
                                     m.emit(true);
                                 }
                             }
                             (_, m) => {
                                 h.finish(Err(failed()));
                                 if let Some(m) = m && !matches!(m.life, Life::Done { .. }) {
-                                    m.life = Life::Done { at: t, bytes: err_bytes };
+                                    m.life = Life::Done { at: t, bytes: err_bytes, ok: false };
                                     m.emit(true);
                                 }
                             }
@@ -1483,8 +1487,23 @@ mod prop_tests {
                     }
                 }
                 for m in &model {
-                    prop_assert!(store.get(&m.id).is_some(), "job {} evicted early", m.ordinal);
+                    let Some(record) = store.get(&m.id) else {
+                        return Err(TestCaseError::fail(format!("job {} evicted early", m.ordinal)));
+                    };
+                    let want = match m.life {
+                        Life::Queued => JobStatus::Queued,
+                        Life::Running => JobStatus::Running,
+                        Life::Done { ok: true, .. } => JobStatus::Succeeded,
+                        Life::Done { ok: false, .. } => JobStatus::Failed,
+                    };
+                    prop_assert_eq!(record.status(), want, "job {}", m.ordinal);
                 }
+                let active = model.iter().filter(|j| !matches!(j.life, Life::Done { .. })).count();
+                prop_assert_eq!(store.active_count(), active);
+                // Newest first.
+                let listed: Vec<JobId> = store.list(None, None).into_iter().map(|j| j.id).collect();
+                let want: Vec<JobId> = model.iter().rev().map(|j| j.id).collect();
+                prop_assert_eq!(listed, want);
                 for h in &handles {
                     if !model.iter().any(|m| m.id == h.id()) {
                         prop_assert!(store.get(&h.id()).is_none(), "job kept past eviction");

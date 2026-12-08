@@ -606,13 +606,15 @@ mod prop_tests {
         Emit { coalesce: bool },
         Poll,
         Cancel,
+        Finish,
     }
 
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
-            4 => any::<bool>().prop_map(|coalesce| Step::Emit { coalesce }),
-            3 => Just(Step::Poll),
-            1 => Just(Step::Cancel),
+            8 => any::<bool>().prop_map(|coalesce| Step::Emit { coalesce }),
+            6 => Just(Step::Poll),
+            2 => Just(Step::Cancel),
+            1 => Just(Step::Finish),
         ]
     }
 
@@ -627,12 +629,28 @@ mod prop_tests {
         }
     }
 
+    fn progress(coalesce: bool, n: u64) -> RuntimeEventView {
+        if coalesce {
+            RuntimeEventView::ModelFileProgress {
+                filename: "m".into(),
+                received: n,
+                total: None,
+            }
+        } else {
+            RuntimeEventView::BundleWarning {
+                message: "w".into(),
+            }
+        }
+    }
+
     proptest! {
-        #![proptest_config(crate::prop::prop_config(32))]
+        #![proptest_config(crate::prop::prop_config(64))]
 
         #[test]
         fn event_stream_delivers_each_event_once(
             capacity in 1usize..=4,
+            prefix in proptest::collection::vec(any::<bool>(), 0..=6),
+            after in proptest::option::of(0u64..=10),
             steps in proptest::collection::vec(step(), 0..=30),
             succeed in any::<bool>(),
         ) {
@@ -640,50 +658,73 @@ mod prop_tests {
             let _guard = rt.enter();
             let store = JobStore::new(capacity);
             let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
-            let shutdown = CancellationToken::new();
-            let Some(JobEvents::Stream(mut stream)) =
-                job_events(store.clone(), h.id(), None, shutdown.clone())
-            else {
-                return Err(TestCaseError::fail("a queued job streams"));
-            };
             h.running();
             // Each emitted seq, and whether it was a coalescing progress frame.
             let mut emitted: Vec<(u64, bool)> = vec![(1, false)];
+            let emit = |emitted: &mut Vec<(u64, bool)>, coalesce: bool| {
+                h.progress(progress(coalesce, emitted.len() as u64));
+                emitted.push((emitted.len() as u64 + 1, coalesce));
+            };
+            for &coalesce in &prefix {
+                emit(&mut emitted, coalesce);
+            }
+            // The cursor the stream resumes after: a cursor past the last frame
+            // replays from the start.
+            let resume = after.filter(|&a| a <= emitted.len() as u64).unwrap_or(0);
+            let shutdown = CancellationToken::new();
+            let Some(JobEvents::Stream(mut stream)) =
+                job_events(store.clone(), h.id(), after, shutdown.clone())
+            else {
+                return Err(TestCaseError::fail("a running job streams"));
+            };
+            let finish = || {
+                h.finish(if succeed {
+                    Ok(JobResult::ModelFetch(gecko_runtime::ModelFetchOutcome {
+                        model_id: "m".into(),
+                        dest: "/m".into(),
+                        source: "s".into(),
+                        outcome: gecko_runtime::ModelFetchStatus::CacheHit,
+                        files: Vec::new(),
+                    }))
+                } else {
+                    Err(ErrorEnvelope {
+                        code: ErrorCode::Internal,
+                        field: None,
+                        message: "boom".into(),
+                        details: None,
+                    })
+                })
+            };
             let mut delivered = Vec::new();
             let mut ended = false;
+            let mut finished = false;
+            // Whether the job finished before the shutdown was signalled.
+            let mut finished_first = false;
             for s in steps {
                 match s {
-                    Step::Emit { coalesce } => {
-                        h.progress(if coalesce {
-                            RuntimeEventView::ModelFileProgress {
-                                filename: "m".into(),
-                                received: emitted.len() as u64,
-                                total: None,
-                            }
-                        } else {
-                            RuntimeEventView::BundleWarning { message: "w".into() }
-                        });
-                        emitted.push((emitted.len() as u64 + 1, coalesce));
+                    Step::Emit { coalesce } if !finished => emit(&mut emitted, coalesce),
+                    Step::Emit { .. } => {}
+                    Step::Poll if !ended => {
+                        ended = poll_ready(&mut stream, &mut delivered);
+                        // Before the job finishes, only a shutdown ends the stream.
+                        prop_assert!(
+                            !ended || finished || shutdown.is_cancelled(),
+                            "the stream ended on a running job"
+                        );
                     }
-                    Step::Poll => ended |= !ended && poll_ready(&mut stream, &mut delivered),
+                    Step::Poll => {}
                     Step::Cancel => shutdown.cancel(),
+                    Step::Finish if !finished => {
+                        finished = true;
+                        finished_first = !shutdown.is_cancelled();
+                        finish();
+                    }
+                    Step::Finish => {}
                 }
             }
-            if succeed {
-                h.finish(Ok(JobResult::ModelFetch(gecko_runtime::ModelFetchOutcome {
-                    model_id: "m".into(),
-                    dest: "/m".into(),
-                    source: "s".into(),
-                    outcome: gecko_runtime::ModelFetchStatus::CacheHit,
-                    files: Vec::new(),
-                })));
-            } else {
-                h.finish(Err(ErrorEnvelope {
-                    code: ErrorCode::Internal,
-                    field: None,
-                    message: "boom".into(),
-                    details: None,
-                }));
+            if !finished {
+                finished_first = !shutdown.is_cancelled();
+                finish();
             }
             let terminal = emitted.len() as u64 + 1;
             if !ended {
@@ -694,20 +735,22 @@ mod prop_tests {
 
             let seqs: Vec<u64> = delivered.iter().map(|e| e.seq).collect();
             prop_assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{:?}", seqs);
-            prop_assert!(seqs.iter().all(|&s| s <= terminal), "{:?}", seqs);
+            prop_assert!(seqs.iter().all(|&s| s > resume && s <= terminal), "resume {} {:?}", resume, seqs);
             let got_terminal = seqs.last() == Some(&terminal);
             prop_assert_eq!(
                 delivered.iter().filter(|e| e.is_terminal()).count(),
                 usize::from(got_terminal)
             );
-            if !got_terminal {
-                prop_assert!(shutdown.is_cancelled(), "only a shutdown ends a stream early");
+            // A job that finished before the shutdown is streamed through its terminal
+            // frame; only a shutdown before the finish ends a stream early.
+            if finished_first {
+                prop_assert!(got_terminal, "a finished job's stream ended early: {:?}", seqs);
             }
-            // Up to the last frame sent, a frame is missing only when it is a
-            // model-file progress frame a later one superseded.
+            // After the cursor and up to the last frame sent, a frame is missing only
+            // when it is a model-file progress frame a later one superseded.
             let last = seqs.last().copied().unwrap_or(0);
             for &(seq, coalesce) in &emitted {
-                if seq > last || seqs.contains(&seq) {
+                if seq <= resume || seq > last || seqs.contains(&seq) {
                     continue;
                 }
                 let superseded = coalesce && emitted.iter().any(|&(s, c)| c && s > seq);

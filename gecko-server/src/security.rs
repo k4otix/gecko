@@ -699,14 +699,27 @@ mod prop_tests {
 
     use super::*;
 
+    /// Port 0, which a bound listener never reports but `allows` special-cases: only
+    /// a bare `0` matches it.
+    #[test]
+    fn host_allow_on_port_zero_takes_only_a_bare_zero() {
+        for name in ["127.0.0.1", "LOCALHOST", "[::1]", "example.com"] {
+            for port in ["0", "00", "+0", "", "1"] {
+                let want = port == "0" && name != "example.com";
+                let host = format!("{name}:{port}");
+                assert_eq!(HostAllow::new(0).allows(&host), want, "{host:?}");
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(crate::prop::prop_config(256))]
 
         #[test]
         fn host_allow_accepts_exactly_loopback_on_the_bound_port(
-            bound in 1u16..=65535,
+            bound in prop_oneof![1 => Just(0u16), 15 => 0u16..=65535],
             name in proptest::sample::select(vec![
-                "127.0.0.1", "localhost", "[::1]", "LOCALHOST", "LocalHost", "[::1]",
+                "127.0.0.1", "localhost", "[::1]", "LOCALHOST", "LocalHost",
                 "localhost.", "[::1%lo0]", "127.0.0.2", "[::2]", "", "example.com",
             ]),
             port in 0usize..8,
