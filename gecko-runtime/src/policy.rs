@@ -76,6 +76,12 @@ pub fn validate_sensor_bundle_name(name: &str) -> Result<(), RuntimeError> {
 pub const PATH_REFUSED: &str =
     "the path is not an allowed directory or file under the configured roots";
 
+/// Whether `err` is the uniform [`PATH_REFUSED`] refusal.
+pub fn is_path_refused(err: &RuntimeError) -> bool {
+    matches!(err, RuntimeError::InvalidInput { field, message }
+        if field == "path" && message == PATH_REFUSED)
+}
+
 /// The uniform [`PATH_REFUSED`] refusal, naming the field `path`.
 pub fn path_refused() -> RuntimeError {
     RuntimeError::InvalidInput {
@@ -88,9 +94,28 @@ pub fn path_refused() -> RuntimeError {
 #[derive(Debug, Clone, Default)]
 pub struct AllowedRoots(Vec<PathBuf>);
 
-/// A canonical directory [`AllowedRoots::check_dir`] accepted.
+/// A canonical directory [`AllowedRoots::check_dir`] accepted, with the root it lies
+/// under and its identity when it was checked.
 #[derive(Debug, Clone)]
-pub struct CheckedDir(PathBuf);
+pub struct CheckedDir {
+    path: PathBuf,
+    root: PathBuf,
+    id: Option<(u64, u64)>,
+}
+
+/// The `(device, inode)` of `meta`, where the platform has one.
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
 
 /// A canonical regular file [`AllowedRoots::check_file`] accepted, with the root it
 /// lies under.
@@ -160,19 +185,18 @@ impl AllowedRoots {
         &self,
         raw: &str,
         wanted: fn(&std::fs::Metadata) -> bool,
-    ) -> Result<(PathBuf, PathBuf), RuntimeError> {
+    ) -> Result<(PathBuf, PathBuf, std::fs::Metadata), RuntimeError> {
         if !Path::new(raw).is_absolute() {
             return Err(path_refused());
         }
         let canonical = tokio::fs::canonicalize(raw)
             .await
             .map_err(|_| path_refused())?;
-        let kind_ok = tokio::fs::metadata(&canonical)
+        let meta = tokio::fs::metadata(&canonical)
             .await
-            .map(|m| wanted(&m))
-            .unwrap_or(false);
+            .map_err(|_| path_refused())?;
         match self.0.iter().find(|root| canonical.starts_with(root)) {
-            Some(root) if kind_ok => Ok((canonical, root.clone())),
+            Some(root) if wanted(&meta) => Ok((canonical, root.clone(), meta)),
             _ => Err(path_refused()),
         }
     }
@@ -181,12 +205,16 @@ impl AllowedRoots {
     pub async fn check_dir(&self, raw: &str) -> Result<CheckedDir, RuntimeError> {
         self.check(raw, std::fs::Metadata::is_dir)
             .await
-            .map(|(path, _)| CheckedDir(path))
+            .map(|(path, root, meta)| CheckedDir {
+                id: identity(&meta),
+                path,
+                root,
+            })
     }
 
     /// Accepts an absolute `raw` only as a regular file under one of the roots.
     pub async fn check_file(&self, raw: &str) -> Result<CheckedFile, RuntimeError> {
-        let (path, root) = self.check(raw, std::fs::Metadata::is_file).await?;
+        let (path, root, _) = self.check(raw, std::fs::Metadata::is_file).await?;
         let rel = path
             .strip_prefix(&root)
             .map_err(|_| path_refused())?
@@ -210,15 +238,29 @@ async fn recheck_leaf(
 impl CheckedDir {
     /// The canonical directory.
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
-    /// Confirms, just before the directory is read, that its last component is still
-    /// a directory and not a symlink; a refusal is [`PATH_REFUSED`]. An intermediate
-    /// component swapped for a symlink is not caught, and the leaf can still be
-    /// swapped between this check and the read.
+    /// Confirms that the directory is still the one checked: its last component a
+    /// directory and not a symlink, its path still canonical and under its root, and,
+    /// where the platform has one, its identity unchanged. A refusal is
+    /// [`PATH_REFUSED`]. A swap between two rechecks, such as during a parse, is not
+    /// caught by either.
     pub async fn recheck(&self) -> Result<(), RuntimeError> {
-        recheck_leaf(&self.0, std::fs::Metadata::is_dir).await
+        recheck_leaf(&self.path, std::fs::Metadata::is_dir).await?;
+        let canonical = tokio::fs::canonicalize(&self.path)
+            .await
+            .map_err(|_| path_refused())?;
+        if canonical != self.path || !canonical.starts_with(&self.root) {
+            return Err(path_refused());
+        }
+        let meta = tokio::fs::metadata(&self.path)
+            .await
+            .map_err(|_| path_refused())?;
+        if identity(&meta) != self.id {
+            return Err(path_refused());
+        }
+        Ok(())
     }
 }
 
@@ -609,6 +651,27 @@ mod tests {
         let checked = roots.check_file(s(&dir.path().join("f"))).await.unwrap();
         std::fs::remove_file(checked.path()).unwrap();
         assert_refused(checked.open().await.unwrap_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recheck_refuses_a_directory_replaced_by_another() {
+        let (dir, roots) = root();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let checked = roots.check_dir(s(&dir.path().join("b"))).await.unwrap();
+        checked.recheck().await.unwrap();
+        std::fs::rename(dir.path().join("b"), dir.path().join("b-moved")).unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        assert_refused(checked.recheck().await.unwrap_err());
+    }
+
+    #[test]
+    fn is_path_refused_matches_only_the_uniform_refusal() {
+        assert!(is_path_refused(&path_refused()));
+        assert!(!is_path_refused(&RuntimeError::InvalidInput {
+            field: "path".to_string(),
+            message: "a parse error".to_string(),
+        }));
     }
 
     /// The text of the file `checked` opens.

@@ -186,6 +186,9 @@ pub fn concept_file_hash(content: &[u8]) -> String {
 /// already refuses an alias bomb and deep nesting; this bounds the YAML it is given.
 pub const MAX_FRONTMATTER_BYTES: usize = 1024 * 1024;
 
+/// The most bytes of `bundle.json` read; a larger manifest is not read.
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
 /// The OKF keys GECKO reads whose null, empty-string or empty-list value is an absent
 /// key (OKF §11.2). `type` is handled where it is read.
 const OKF_KEYS: &[&str] = &[
@@ -447,7 +450,8 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     // falling back to the directory name. This is metadata only — concept IDs are
     // NOT namespaced by it (IDs are plain bundle-relative paths and must not collide
     // across the bundles of one database).
-    let (bundle_name, manifest_description) = read_bundle_manifest(&bundle_root);
+    let mut warnings = Vec::new();
+    let (bundle_name, manifest_description) = read_bundle_manifest(&bundle_root, &mut warnings);
 
     let mut concepts = Vec::new();
     let mut links = Vec::new();
@@ -455,7 +459,6 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
     let mut hierarchy = Vec::new();
     let mut superseded = Vec::new();
     let mut sources = Vec::new();
-    let mut warnings = Vec::new();
     let root_index = read_root_index(&bundle_root, &mut warnings);
 
     // Collect and sort .md files for deterministic output
@@ -572,22 +575,52 @@ pub fn bundle_name(bundle_root_path: &Path) -> Result<String, ParseError> {
     let bundle_root = bundle_root_path
         .canonicalize()
         .map_err(|e| io_err(bundle_root_path, e))?;
-    Ok(read_bundle_manifest(&bundle_root).0)
+    Ok(read_bundle_manifest(&bundle_root, &mut Vec::new()).0)
 }
 
 /// Reads bundle identity metadata from an optional `bundle.json` manifest at the
 /// bundle root. Returns `(name, description)`. Falls back to the directory name
 /// when the manifest is absent, unreadable, or has no `name` field. Parse/IO
 /// errors are tolerated (OKF favors permissive consumption) — a bad manifest just
-/// means we fall back to the directory name.
-fn read_bundle_manifest(bundle_root: &Path) -> (String, Option<String>) {
+/// means we fall back to the directory name. A symlinked manifest, or one of more
+/// than [`MAX_MANIFEST_BYTES`], is not read, and a warning says why.
+fn read_bundle_manifest(
+    bundle_root: &Path,
+    warnings: &mut Vec<String>,
+) -> (String, Option<String>) {
     let dir_name = bundle_root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
     let manifest_path = bundle_root.join("bundle.json");
-    let Ok(contents) = std::fs::read_to_string(&manifest_path) else {
+    match manifest_path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            warnings.push("bundle.json is a symlink; it is not read".to_string());
+            return (dir_name, None);
+        }
+        Ok(_) => {}
+        Err(_) => return (dir_name, None),
+    }
+    let Ok(file) = std::fs::File::open(&manifest_path) else {
+        return (dir_name, None);
+    };
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_MANIFEST_BYTES + 1),
+        &mut bytes,
+    )
+    .is_err()
+    {
+        return (dir_name, None);
+    }
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        warnings.push(format!(
+            "bundle.json has more than {MAX_MANIFEST_BYTES} bytes; it is not read"
+        ));
+        return (dir_name, None);
+    }
+    let Ok(contents) = String::from_utf8(bytes) else {
         return (dir_name, None);
     };
 
@@ -1982,6 +2015,76 @@ Playbook body.
             .to_string();
         assert_eq!(bundle.bundle_name, expected);
         assert!(bundle.bundle_description.is_none());
+    }
+
+    fn dir_name(dir: &Path) -> String {
+        dir.canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_is_not_read_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        create_minimal_bundle(dir.path());
+        fs::write(outside.path().join("m.json"), r#"{"name": "elsewhere"}"#).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("m.json"),
+            dir.path().join("bundle.json"),
+        )
+        .unwrap();
+        let bundle = parse_bundle(dir.path()).unwrap();
+        assert_eq!(bundle.bundle_name, dir_name(dir.path()));
+        assert!(
+            bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("bundle.json is a symlink")),
+            "{:?}",
+            bundle.warnings
+        );
+    }
+
+    #[test]
+    fn oversized_manifest_is_not_read_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        create_minimal_bundle(dir.path());
+        let padding = " ".repeat(MAX_MANIFEST_BYTES as usize);
+        fs::write(
+            dir.path().join("bundle.json"),
+            format!(r#"{{"name": "big"}}{padding}"#),
+        )
+        .unwrap();
+        let bundle = parse_bundle(dir.path()).unwrap();
+        assert_eq!(bundle.bundle_name, dir_name(dir.path()));
+        assert!(
+            bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("bundle.json has more than")),
+            "{:?}",
+            bundle.warnings
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_name_falls_back_to_the_directory_for_a_symlinked_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        create_minimal_bundle(dir.path());
+        fs::write(outside.path().join("m.json"), r#"{"name": "elsewhere"}"#).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("m.json"),
+            dir.path().join("bundle.json"),
+        )
+        .unwrap();
+        assert_eq!(bundle_name(dir.path()).unwrap(), dir_name(dir.path()));
     }
 
     #[test]

@@ -353,11 +353,16 @@ long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If 
 client closes stdin while a `run` is in flight, the server waits up to five seconds for
 its reply and then shuts down without waiting for the run to finish: writes the run
 already committed stay in TypeDB, and the index catches up at the next reconcile. `sync`
-re-checks only the last component of the canonical bundle path, confirming it is still a
-directory and not a symlink, just before the parse. An intermediate directory swapped
-for a symlink is not caught, and the bundle directory itself can still be swapped
-between that re-check and the parse `sync_okf` runs on the blocking pool; either can
-redirect the parse outside the sync roots.
+checks the bundle directory before the parse and again after it, before anything is
+written: it must still be a directory and not a symlink, still canonical and under its
+root, and (on Unix) the same directory by device and inode as when the path was
+accepted. A swap that lands during the parse and is undone before the second check is
+not caught, and the parse reads the bundle by path, so for that window a swapped
+intermediate directory can still redirect it. A single file (a STIX bundle or a sensor
+file synced through `gecko-server`) is opened on Unix by walking down from its root
+without following any symlink, so no swap redirects it; on other platforms it is checked
+and then opened by path. `bundle.json` is not read when it is a symlink or larger than
+1 MiB; the bundle then takes its directory's name, with a warning.
 
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a

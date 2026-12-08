@@ -112,18 +112,17 @@ where
     start_job(state, plan, work).map(Accepted)
 }
 
-/// An OKF sync's work: confirms the bundle directory is still one, then syncs it
-/// into `db`.
+/// An OKF sync's work: syncs the bundle directory into `db`, refused when it is no
+/// longer the directory checked, before the parse or before the write.
 pub(crate) async fn okf_sync_work(
     rt: GeckoRuntime,
     db: String,
     checked: CheckedDir,
     obs: Arc<dyn Observer>,
 ) -> Result<JobResult, RuntimeError> {
-    checked.recheck().await?;
     rt.database(db)
         .with_observer(obs)
-        .sync_okf(checked.path())
+        .sync_okf_checked(&checked)
         .await
         .map(JobResult::SyncOkf)
 }
@@ -546,6 +545,22 @@ mod tests {
             }
             other => panic!("expected the uniform path refusal, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn okf_sync_refuses_a_bundle_dir_swapped_after_the_check() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("b");
+        std::fs::create_dir(&bundle).unwrap();
+        let roots = AllowedRoots::new("allowed_roots", &[root.path().to_path_buf()]).unwrap();
+        let checked = roots.check_dir(str_path(&bundle)).await.unwrap();
+        std::fs::rename(&bundle, root.path().join("moved")).unwrap();
+        std::fs::create_dir(&bundle).unwrap();
+        let err = okf_sync_work(runtime(false), "b".into(), checked, Arc::new(NoopObserver))
+            .await
+            .unwrap_err();
+        assert!(gecko_runtime::policy::is_path_refused(&err), "{err:?}");
     }
 
     #[tokio::test]

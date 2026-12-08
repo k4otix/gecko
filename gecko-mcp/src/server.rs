@@ -12,7 +12,7 @@ use gecko_runtime::{
     ContestOpts, DEFAULT_QUERY_LIMIT, Database, DerivationMethod, DeriveOpts, Entrenchment,
     MAX_RECALL_CHUNKS, MemSession, ProvenanceSource, QueryOpts, RecallOpts, RememberOpts,
     RestsOnOpts, RetractOpts, RuntimeError, StatusOutcome, SupersedeMode, SupersedeOpts,
-    WritePolicy,
+    SyncOkfOutcome, WritePolicy,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -513,11 +513,20 @@ pub(crate) async fn check_bundle_path(
     roots.check_dir(raw).await.map_err(|_| refused())
 }
 
-/// Confirms, just before a sync reads it, that the directory [`check_bundle_path`]
-/// accepted is still a directory and not a symlink (see [`CheckedDir::recheck`]); a
-/// refusal carries the same message.
-pub(crate) async fn recheck_bundle_dir(checked: &CheckedDir) -> Result<(), RuntimeError> {
-    checked.recheck().await.map_err(|_| refused())
+/// Syncs the directory [`check_bundle_path`] accepted, refused with the same message
+/// when it is no longer the directory checked (see [`Database::sync_okf_checked`]);
+/// every other error passes through.
+pub(crate) async fn sync_checked_bundle(
+    db: &Database,
+    checked: &CheckedDir,
+) -> Result<SyncOkfOutcome, RuntimeError> {
+    db.sync_okf_checked(checked).await.map_err(|e| {
+        if gecko_runtime::policy::is_path_refused(&e) {
+            refused()
+        } else {
+            e
+        }
+    })
 }
 
 /// An MCP server over one GECKO database. Each `run`, `sync` and index-touching
@@ -927,10 +936,7 @@ impl GeckoMcp {
         };
         let obs = CollectingObserver::new(NoteKind::Sync);
         let db = self.db.with_observer(obs.clone());
-        if let Err(e) = recheck_bundle_dir(&checked).await {
-            return Ok(err_result(&e, vec![]));
-        }
-        Ok(match db.sync_okf(checked.path()).await {
+        Ok(match sync_checked_bundle(&db, &checked).await {
             Ok(outcome) => sync_result(outcome),
             Err(e) => err_result(&e, obs.notes()),
         })
@@ -1377,7 +1383,25 @@ mod tests {
         let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
             .await
             .unwrap();
-        recheck_bundle_dir(&path).await.unwrap();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
+
+    /// A handle onto a database no server answers for.
+    fn dead_db() -> Database {
+        gecko_runtime::GeckoRuntime::new(
+            gecko_runtime::GeckoConfig::default(),
+            gecko_runtime::ConnectionOpts {
+                address: Some("127.0.0.1:1".to_string()),
+                username: "admin".into(),
+                password: "password".into(),
+                tls: gecko_runtime::TlsMode::Disabled,
+            },
+        )
+        .database("d")
     }
 
     #[cfg(unix)]
@@ -1392,7 +1416,22 @@ mod tests {
             .unwrap();
         std::fs::remove_dir(path.path()).unwrap();
         std::os::unix::fs::symlink(outside.path(), path.path()).unwrap();
-        let err = recheck_bundle_dir(&path).await.unwrap_err();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
+        assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_swapped_for_another_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let path = check_bundle_path(&roots(&root), root.join("b").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::rename(root.join("b"), root.join("moved")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 
@@ -1405,7 +1444,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir(path.path()).unwrap();
-        let err = recheck_bundle_dir(&path).await.unwrap_err();
+        let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
     }
 }

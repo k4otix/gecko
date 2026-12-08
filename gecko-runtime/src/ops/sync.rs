@@ -17,6 +17,7 @@ use crate::ops::lifecycle::parse_error;
 #[cfg(feature = "cyber")]
 use crate::ops::sync_bundle_applied;
 use crate::ops::{blocking, sync_manifest};
+use crate::policy::CheckedDir;
 use crate::{Database, Extensions, GeckoRuntime, RuntimeInner};
 
 /// The bundle name a STIX import gets when none is given.
@@ -147,6 +148,32 @@ impl Database {
     /// database, so they reach the observer even when the sync then fails.
     pub async fn sync_okf(&self, bundle_path: &Path) -> Result<SyncOkfOutcome, RuntimeError> {
         let prepared = prepare_okf(&self.inner, self.observer.as_ref(), bundle_path).await?;
+        self.sync_prepared(prepared).await
+    }
+
+    /// Parses and syncs the OKF bundle directory `checked`, confirming it is still the
+    /// directory checked before the parse and again before anything is written; a
+    /// directory swapped meanwhile is refused with [`PATH_REFUSED`](crate::policy::PATH_REFUSED)
+    /// and nothing is written.
+    pub async fn sync_okf_checked(
+        &self,
+        checked: &CheckedDir,
+    ) -> Result<SyncOkfOutcome, RuntimeError> {
+        self.sync_okf_checked_with(checked, || {}).await
+    }
+
+    /// [`Database::sync_okf_checked`], running `after_parse` between the parse and the
+    /// second check. For tests that swap the directory during the parse.
+    #[doc(hidden)]
+    pub async fn sync_okf_checked_with(
+        &self,
+        checked: &CheckedDir,
+        after_parse: impl FnOnce(),
+    ) -> Result<SyncOkfOutcome, RuntimeError> {
+        checked.recheck().await?;
+        let prepared = prepare_okf(&self.inner, self.observer.as_ref(), checked.path()).await?;
+        after_parse();
+        checked.recheck().await?;
         self.sync_prepared(prepared).await
     }
 
@@ -460,6 +487,7 @@ mod tests {
     use crate::observer::RecordingObserver;
     use crate::ops::lifecycle::tests::assert_shape;
     use serde_json::json;
+    use std::path::PathBuf;
 
     /// A bundle whose root index has frontmatter that is not a mapping: the parser
     /// warns about it and still parses the one concept.
@@ -539,6 +567,50 @@ mod tests {
             "{err}"
         );
         assert_eq!(recording.events().len(), 1);
+    }
+
+    /// A bundle directory under a fresh allowed root, and the roots.
+    fn rooted_bundle() -> (tempfile::TempDir, crate::policy::AllowedRoots, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("page.md"),
+            "---\ntype: note\ntitle: P\n---\n# P\n",
+        )
+        .unwrap();
+        let roots =
+            crate::policy::AllowedRoots::new("roots", &[root.path().to_path_buf()]).unwrap();
+        (root, roots, bundle)
+    }
+
+    #[tokio::test]
+    async fn a_checked_sync_parses_then_reaches_the_database() {
+        let (_root, roots, bundle) = rooted_bundle();
+        let checked = roots.check_dir(bundle.to_str().unwrap()).await.unwrap();
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let err = db.sync_okf_checked(&checked).await.unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::TypeDbUnreachable { .. }),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dir_swapped_during_the_parse_is_refused_before_connecting() {
+        let (_root, roots, bundle) = rooted_bundle();
+        let checked = roots.check_dir(bundle.to_str().unwrap()).await.unwrap();
+        let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
+        let moved = bundle.with_file_name("moved");
+        let err = db
+            .sync_okf_checked_with(&checked, || {
+                std::fs::rename(&bundle, &moved).unwrap();
+                std::fs::create_dir(&bundle).unwrap();
+            })
+            .await
+            .unwrap_err();
+        assert!(crate::policy::is_path_refused(&err), "{err}");
     }
 
     /// A prepared sync names its bundle after one parse, and syncing it reports the
