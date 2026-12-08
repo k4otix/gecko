@@ -1324,5 +1324,130 @@ mod prop_tests {
                 step(&index, &mut model, op)?;
             }
         }
+
+        #[test]
+        fn reopen_restores_the_model(
+            ops in proptest::collection::vec(
+                prop_oneof![
+                    3 => (id(), valid_vector(), meta()).prop_map(|(i, v, m)| Op::Upsert(i, v, m)),
+                    1 => id().prop_map(Op::Remove),
+                ],
+                0..=15,
+            )
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("i.hnsw");
+            let mut model = Model::new();
+            {
+                let index = HnswIndex::open(&path, "m", DIM).unwrap();
+                for op in ops {
+                    step(&index, &mut model, op)?;
+                }
+            }
+            let reopened = HnswIndex::open(&path, "m", DIM).unwrap();
+            prop_assert_eq!(
+                reopened.held().unwrap(),
+                model
+                    .iter()
+                    .map(|(id, (_, m))| (id.clone(), m.clone()))
+                    .collect::<HashMap<_, _>>()
+            );
+        }
+    }
+
+    /// One generated index entry.
+    type Item = (ConceptId, Vec<f32>, FilterMeta);
+
+    /// How a generated snapshot file departs from a sound one.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Flaw {
+        None,
+        Truncated,
+        WrongDim,
+        WrongModel,
+        BadEntry,
+        BadEntryAndWrongDim,
+    }
+
+    fn snapshot_file() -> impl Strategy<Value = (Vec<Item>, Flaw, usize)> {
+        (
+            proptest::collection::vec((id(), valid_vector(), meta()), 0..4),
+            proptest::sample::select(vec![
+                Flaw::None,
+                Flaw::Truncated,
+                Flaw::WrongDim,
+                Flaw::WrongModel,
+                Flaw::BadEntry,
+                Flaw::BadEntryAndWrongDim,
+            ]),
+            0usize..2,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(16))]
+
+        #[test]
+        fn load_snapshot_accepts_only_sound_snapshots(
+            (entries, flaw, bad) in snapshot_file(),
+            cap_below in any::<bool>(),
+        ) {
+            let mut entries: Vec<SnapEntry> = entries
+                .into_iter()
+                .map(|(concept_id, vector, meta)| SnapEntry { concept_id, meta, vector })
+                .collect();
+            if matches!(flaw, Flaw::BadEntry | Flaw::BadEntryAndWrongDim) {
+                let vector = if bad == 0 { vec![1e38, 0.0, 0.0, 0.0] } else { vec![1e-20; DIM] };
+                entries.push(SnapEntry {
+                    concept_id: ConceptId("mem/bel/bad".into()),
+                    meta: FilterMeta {
+                        owner: gecko_extension_api::ActorId::new("a"),
+                        visibility: Visibility::Shared,
+                        belief_state: gecko_extension_api::BeliefState::Asserted,
+                        valid_from: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                    },
+                    vector,
+                });
+            }
+            let snap = Snapshot {
+                model_id: if flaw == Flaw::WrongModel { "other".into() } else { "m".into() },
+                dim: if matches!(flaw, Flaw::WrongDim | Flaw::BadEntryAndWrongDim) { DIM + 1 } else { DIM },
+                entries,
+            };
+            let mut bytes = serde_json::to_vec(&snap).unwrap();
+            if flaw == Flaw::Truncated {
+                bytes.truncate(bytes.len() - 1);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("i.hnsw");
+            std::fs::write(&path, &bytes).unwrap();
+            let len = bytes.len() as u64;
+            let cap = if cap_below { len - 1 } else { len };
+
+            let got = load_snapshot(&path, "m", DIM, cap);
+            match (cap_below, flaw, &got) {
+                (true, _, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("cap"), "{}", why)
+                }
+                (false, Flaw::Truncated, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("corrupt"), "{}", why)
+                }
+                (false, Flaw::WrongDim | Flaw::WrongModel | Flaw::BadEntryAndWrongDim, Err(NoWarmStart::OtherEmbedder)) => {}
+                (false, Flaw::BadEntry, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("mem/bel/bad"), "{}", why)
+                }
+                (false, Flaw::None, Ok(loaded)) => {
+                    let ids: Vec<&ConceptId> = loaded.iter().map(|e| &e.concept_id).collect();
+                    let want: Vec<&ConceptId> = snap.entries.iter().map(|e| &e.concept_id).collect();
+                    prop_assert_eq!(ids, want);
+                }
+                _ => prop_assert!(false, "cap_below={} {:?}: got {:?}", cap_below, flaw, got.map(|e| e.len())),
+            }
+
+            if flaw != Flaw::None {
+                let opened = HnswIndex::open_detached(&path, "m", DIM).unwrap();
+                prop_assert_eq!(opened.len(), 0, "{:?} opens empty", flaw);
+            }
+        }
     }
 }
