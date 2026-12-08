@@ -2227,9 +2227,10 @@ mod prop_tests {
                 unit in unit(),
                 rep in 1usize..=40,
                 delta in delta(),
-                error in proptest::option::of(0usize..=2),
-                read in prop_oneof![9 => Just(true), 1 => Just(false)],
+                // A radius read fails, with its error, about one case in ten.
+                error in prop_oneof![9 => Just(None), 1 => (0usize..=2).prop_map(Some)],
             ) {
+                let read = error.is_none();
                 let id = |i: usize| format!("mem/bel/{i}-{}", unit.repeat(rep));
                 let n = count_near(escaped_len(&id(0)) + 3, delta);
                 let ids: Vec<String> = (0..n).map(id).collect();
@@ -2279,6 +2280,35 @@ mod prop_tests {
                 }
             }
 
+            #[test]
+            fn retract_result_cuts_an_unread_radius_error_to_the_head_that_fits(
+                unit in unit(),
+                over in 0i64..65_536,
+            ) {
+                let error = unit.repeat(count_near(escaped_len(&unit), over));
+                let outcome = RetractOutcome {
+                    database: "d".into(),
+                    actor: "a".into(),
+                    run_id: "r".into(),
+                    id: "mem/bel/x".into(),
+                    blast_radius: None,
+                    blast_radius_error: Some(error.clone()),
+                };
+                let r = retract_result(outcome, vec![]);
+                let v = fitted(&r)?;
+                let (_, len) = body(&r);
+                let notes = notes(&v);
+                prop_assert!(v["blast_radius"].is_null());
+                prop_assert!(notes.iter().any(|n| n.contains("could not be read")));
+                let got = v["blast_radius_error"].as_str().unwrap();
+                prop_assert!(error.starts_with(got));
+                let cut = got.len() < error.len();
+                prop_assert_eq!(cut, notes.iter().any(|n| n.starts_with("blast_radius_error of")));
+                if cut {
+                    let next = error[got.len()..].chars().next().unwrap();
+                    prop_assert!(needed(len, escaped_char_len(next)), "over-cut at {}", len);
+                }
+            }
         }
 
         proptest! {
@@ -2410,7 +2440,7 @@ mod prop_tests {
 
             #[test]
             fn playbook_result_fits_the_limit(unit in unit(), delta in delta()) {
-                let body = unit.repeat(count_near(escaped_len(&unit), delta));
+                let text = unit.repeat(count_near(escaped_len(&unit), delta));
                 let detail = PlaybookDetail {
                     database: "db".into(),
                     playbook: PlaybookSummary {
@@ -2422,22 +2452,18 @@ mod prop_tests {
                         scopes: vec![],
                         timeout: PlaybookTimeout::Default,
                     },
-                    body: Some(body.clone()),
+                    body: Some(text.clone()),
                 };
                 let r = playbook_result(detail);
-                let body_len = |r: &CallToolResult| super::super::prop_tests::limits::body(r).1;
-                if body.is_empty() {
-                    return Ok(());
-                }
                 let v = fitted(&r)?;
                 let got = v["body"].as_str().unwrap();
-                prop_assert!(body.starts_with(got));
-                let cut = got.len() < body.len();
+                prop_assert!(text.starts_with(got));
+                let cut = got.len() < text.len();
                 prop_assert_eq!(v.get("body_truncated").is_some(), cut);
                 prop_assert_eq!(v.get("notes").is_some(), cut);
                 if cut {
-                    let next = body[got.len()..].chars().next().unwrap();
-                    prop_assert!(needed(body_len(&r), escaped_char_len(next)));
+                    let next = text[got.len()..].chars().next().unwrap();
+                    prop_assert!(needed(body(&r).1, escaped_char_len(next)));
                 }
             }
 
@@ -2465,30 +2491,6 @@ mod prop_tests {
                 prop_assert_eq!(kept, &warnings[..kept.len()]);
                 prop_assert_eq!(last, &left_out(n - kept.len(), "warnings"));
                 prop_assert!(needed(len, escaped_len(&warnings[kept.len()]) + 3), "over-cut at {}", len);
-            }
-
-            #[test]
-            fn err_result_fits_the_limit(unit in unit(), rep in 1usize..=500, delta in delta()) {
-                let note = |i: usize| format!("n{i} {}", unit.repeat(rep));
-                let n = count_near(escaped_len(&note(0)) + 3, delta);
-                let notes_in: Vec<String> = (0..n).map(note).collect();
-                let err = RuntimeError::InvalidInput {
-                    field: "f".into(),
-                    message: "bad".into(),
-                };
-                let r = err_result(&err, notes_in.clone());
-                prop_assert_eq!(r.is_error, Some(true));
-                let (v, len) = body(&r);
-                prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
-                prop_assert_eq!(&v["error"]["code"], &json!("INVALID_INPUT"));
-                let got = notes(&v);
-                if got == notes_in {
-                    return Ok(());
-                }
-                let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
-                prop_assert_eq!(kept, &notes_in[..kept.len()]);
-                prop_assert_eq!(last, &left_out(n - kept.len(), "notes"));
-                prop_assert!(needed(len, escaped_len(&notes_in[kept.len()]) + 3), "over-cut at {}", len);
             }
 
             #[test]
@@ -2543,6 +2545,85 @@ mod prop_tests {
                         prop_assert!(needed(len, escaped_char_len(next)), "over-cut at {}", len);
                     }
                 }
+            }
+        }
+
+        proptest! {
+            // Each case walks every class of details, so few cases cover them all.
+            #![proptest_config(crate::prop::prop_config(3))]
+
+            #[test]
+            fn err_result_fits_the_limit(
+                unit in unit(),
+                rep in 1usize..=500,
+                delta in delta(),
+                gap in prop_oneof![0usize..=160, 0usize..=65_536],
+            ) {
+                let note = |i: usize| format!("n{i} {}", unit.repeat(rep));
+                let n = count_near(escaped_len(&note(0)) + 3, delta);
+                let notes_in: Vec<String> = (0..n).map(note).collect();
+                let blob = |len: usize| json!({ "blob": unit.repeat(len / escaped_len(&unit)) });
+                let envelope = |details: Option<Value>| ErrorEnvelope {
+                    code: gecko_runtime::ErrorCode::InvalidInput,
+                    field: Some("f".into()),
+                    message: "bad".into(),
+                    details,
+                };
+                // Details that leave the bare body `gap` bytes under the limit: near it,
+                // and at times so near that the notes' left-out line no longer fits.
+                let bare = |details| {
+                    serde_json::to_string(&ErrorBody { error: envelope(details), notes: vec![] })
+                        .unwrap()
+                        .len()
+                };
+                let pad = MAX_RESULT_BYTES - gap - bare(Some(json!({ "blob": "" })));
+                // No details, small ones, ones near the limit, and ones over it alone.
+                for details in [
+                    None,
+                    Some(blob(64)),
+                    Some(json!({ "blob": "a".repeat(pad) })),
+                    Some(blob(MAX_RESULT_BYTES + 1024)),
+                ] {
+                    let envelope = envelope(details.clone());
+                    let r = CallToolResult::error(vec![ContentBlock::text(error_text(
+                        envelope.clone(),
+                        notes_in.clone(),
+                    ))]);
+                    let (v, len) = body(&r);
+                    prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);
+                    prop_assert_eq!(&v["error"]["code"], &json!("INVALID_INPUT"), "{}", v["error"]);
+                    let mut got = notes(&v);
+                    // Details are left out exactly when the body cannot hold them even
+                    // with every caller note cut.
+                    let least = ErrorBody {
+                        error: envelope.clone(),
+                        notes: if n == 0 { vec![] } else { vec![left_out(n, "notes")] },
+                    };
+                    let least = serde_json::to_string(&least).unwrap().len();
+                    let dropped = v["error"].get("details").is_none() && details.is_some();
+                    prop_assert_eq!(dropped, least > MAX_RESULT_BYTES, "least {}", least);
+                    if dropped {
+                        let size = details.as_ref().unwrap().to_string().len();
+                        let first = got.remove(0);
+                        let want = format!("error.details of {size} bytes were left out");
+                        prop_assert!(first.starts_with(&want), "{}", first);
+                    } else {
+                        prop_assert_eq!(v["error"].get("details"), details.as_ref());
+                    }
+                    if got == notes_in {
+                        continue;
+                    }
+                    let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
+                    prop_assert_eq!(kept, &notes_in[..kept.len()]);
+                    prop_assert_eq!(last, &left_out(n - kept.len(), "notes"));
+                    prop_assert!(needed(len, escaped_len(&notes_in[kept.len()]) + 3), "over-cut at {}", len);
+                }
+                // `err_result` is `error_text` over the error's own envelope.
+                let err = RuntimeError::InvalidInput { field: "f".into(), message: "bad".into() };
+                let r = err_result(&err, notes_in.clone());
+                prop_assert_eq!(r.is_error, Some(true));
+                let want = error_text(err.to_envelope(), notes_in);
+                prop_assert_eq!(&r.content[0].as_text().unwrap().text, &want);
             }
         }
 

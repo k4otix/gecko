@@ -7,7 +7,7 @@
 
 pub mod config;
 #[cfg(test)]
-mod prop;
+pub(crate) mod prop;
 mod result;
 mod server;
 
