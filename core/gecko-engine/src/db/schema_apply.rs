@@ -33,29 +33,82 @@ pub struct FunctionDef {
     pub text: String,
 }
 
+/// The TypeQL code of `text`: each `#` comment outside a string is removed, and each
+/// `"…"` or `'…'` string (with backslash escapes) is kept, or emptied to `""`/`''` when
+/// `keep_strings` is false. A string still open at the end of a line ends there. Line
+/// breaks are kept.
+fn code(text: &str, keep_strings: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        let Some(q) = quote else {
+            match c {
+                '#' => {
+                    if chars.by_ref().any(|n| n == '\n') {
+                        out.push('\n');
+                    }
+                }
+                '"' | '\'' => {
+                    quote = Some(c);
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+            continue;
+        };
+        let c = match c {
+            '\\' => match chars.next() {
+                Some('\n') => '\n',
+                None => break,
+                Some(escaped) => {
+                    if keep_strings {
+                        out.push(c);
+                        out.push(escaped);
+                    }
+                    continue;
+                }
+            },
+            c => c,
+        };
+        if c == '\n' || c == q {
+            quote = None;
+            out.push(c);
+        } else if keep_strings {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl FunctionDef {
-    /// The parameter and return types, whitespace removed, without annotations.
+    /// The parameter and return types, whitespace removed, without annotations: the
+    /// header's code up to the `:` that ends it, however many lines it spans.
     fn signature(&self) -> String {
-        let header = self.text.lines().next().unwrap_or("").trim();
-        let header = header.split(" @").next().unwrap_or(header);
-        let header = header.trim_end().trim_end_matches(':');
+        let code = code(&self.text, false);
+        let header = code
+            .find("->")
+            .and_then(|arrow| code[arrow..].find(':').map(|colon| &code[..arrow + colon]))
+            .unwrap_or(&code);
+        let header = header.split('@').next().unwrap_or(header);
         header.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
-    /// The definition with indentation, blank lines and comment lines removed, for
+    /// The definition's code with indentation, blank lines and comments removed, for
     /// comparison with the text a database exports.
     fn normalized(&self) -> String {
-        self.text
+        code(&self.text, true)
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    /// The names this function calls, other than itself.
+    /// The names this function's code calls, other than itself; comments and strings
+    /// are not read.
     fn calls(&self) -> HashSet<String> {
-        CALL.captures_iter(&self.text)
+        CALL.captures_iter(&code(&self.text, false))
             .map(|c| c[1].to_string())
             .filter(|n| *n != self.name)
             .collect()
@@ -82,26 +135,33 @@ enum State {
     Return,
 }
 
-/// Splits a schema fragment made of one or more `define` blocks. A function ends at
-/// the `;` that closes its `return` statement; a statement after it belongs to the
-/// type section, and blank and comment lines after it stay with the function.
+/// Splits a schema fragment made of one or more `define` blocks, reading each line's
+/// code (comments and strings aside). A function ends at the `;` that closes its
+/// `return` statement; a statement after it belongs to the type section, and blank
+/// and comment lines after it stay with the function. A function defined twice is
+/// refused.
 pub fn split(schema: &str) -> Result<SplitSchema, String> {
     let mut types = String::new();
     let mut functions: Vec<FunctionDef> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
     let mut state = State::Types;
     for line in schema.lines() {
-        let trimmed = line.trim();
+        let line_code = code(line, false);
+        let trimmed = line_code.trim();
         if trimmed == "define" {
             continue;
         }
-        let ignorable = trimmed.is_empty() || trimmed.starts_with('#');
-        if let Some(caps) = FUN_START.captures(line) {
+        let ignorable = trimmed.is_empty();
+        if let Some(caps) = FUN_START.captures(&line_code) {
             if state != State::Types {
                 let current = functions.last().map_or("", |f| f.name.as_str());
                 return Err(format!(
                     "function '{current}' has no return statement before function '{}'",
                     &caps[1]
                 ));
+            }
+            if !names.insert(caps[1].to_string()) {
+                return Err(format!("function '{}' is defined twice", &caps[1]));
             }
             functions.push(FunctionDef {
                 name: caps[1].to_string(),
@@ -156,7 +216,7 @@ pub fn plan_queries(
     schema: &str,
     stored: &HashMap<String, FunctionDef>,
 ) -> Result<Vec<String>, String> {
-    if schema
+    if code(schema, false)
         .lines()
         .any(|l| matches!(l.trim(), "redefine" | "undefine"))
     {
@@ -178,10 +238,10 @@ pub fn plan_queries(
         .collect();
 
     let mut queries = Vec::new();
-    if split.types.lines().any(|l| {
-        let t = l.trim();
-        !t.is_empty() && !t.starts_with('#')
-    }) {
+    if code(&split.types, false)
+        .lines()
+        .any(|l| !l.trim().is_empty())
+    {
         queries.push(format!("define\n{}", split.types));
     }
     for group in callee_first_groups(&pending) {
@@ -483,6 +543,101 @@ define
         .unwrap()
         .functions[0];
         assert_eq!(f.calls(), HashSet::from(["blast-at".to_string()]));
+    }
+
+    #[test]
+    fn code_strips_comments_and_optionally_strings() {
+        let text = "a \"x # y\" b # c\n'q\\'r' d\n\"open\ne";
+        assert_eq!(code(text, true), "a \"x # y\" b \n'q\\'r' d\n\"open\ne");
+        assert_eq!(code(text, false), "a \"\" b \n'' d\n\"\ne");
+    }
+
+    #[test]
+    fn a_trailing_comment_after_return_closes_the_function() {
+        let s = split(
+            "define\n  fun f() -> boolean:\n    match $x isa thing;\n    return check; # done\n  entity late;\n",
+        )
+        .unwrap();
+        assert_eq!(s.functions.len(), 1);
+        assert!(s.types.contains("entity late;"), "{}", s.types);
+    }
+
+    #[test]
+    fn calls_ignore_comments_and_strings() {
+        let f = &split(
+            "define\n  # see other(x)\n  fun f($t: thing) -> boolean:\n    match $t has name \"other(1)\"; # other(2)\n    return check;\n",
+        )
+        .unwrap()
+        .functions[0];
+        assert!(f.calls().is_empty(), "{:?}", f.calls());
+
+        // `b` only mentions `a` in a comment, so a signature change of `a` is not a
+        // change inside a mutually recursive group.
+        let fragment = "define
+  fun a($x: thing, $z: thing) -> { thing }:
+      match let $y in b($x);
+      return { $y };
+  fun b($x: thing) -> { thing }:
+      match $x isa thing; # unlike a($x, $x)
+      return { $x };
+";
+        let old = [
+            "fun a($x: thing) -> { thing }:\n  match let $y in b($x);\n  return { $y };\n",
+            "fun b($x: thing) -> { thing }:\n  match $x isa thing;\n  return { $x };\n",
+        ];
+        let q = plan_queries(fragment, &stored(&old)).unwrap();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].starts_with("redefine\n  fun a("), "{q:?}");
+    }
+
+    #[test]
+    fn a_multi_line_signature_is_compared_whole() {
+        let def = |text: &str| FunctionDef {
+            name: "f".to_string(),
+            text: text.to_string(),
+        };
+        let one_line = def(
+            "fun f($x: thing, $y: name) -> boolean @doc(\"x: y\"):\n  match $x isa thing;\n  return check;\n",
+        );
+        let two_lines = def(
+            "fun f($x: thing,\n      $y: name)\n      -> boolean:\n  match $x isa thing;\n  return check;\n",
+        );
+        let changed = def(
+            "fun f($x: thing,\n      $y: thing) -> boolean:\n  match $x isa thing;\n  return check;\n",
+        );
+        assert_eq!(one_line.signature(), "funf($x:thing,$y:name)->boolean");
+        assert_eq!(two_lines.signature(), one_line.signature());
+        assert_ne!(changed.signature(), one_line.signature());
+    }
+
+    #[test]
+    fn a_duplicate_function_is_refused() {
+        let err = split(&format!("define\n{ONE}{TWO}{ONE}")).unwrap_err();
+        assert!(err.contains("'one' is defined twice"), "{err}");
+    }
+
+    #[test]
+    fn a_trailing_comment_does_not_make_a_function_changed() {
+        let fragment = "define\n  fun one() -> { thing }: # all things\n    match $t isa thing; # any\n    return { $t };\n";
+        assert!(plan_queries(fragment, &stored(&[ONE])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hash_inside_a_string_is_not_a_comment() {
+        let with = |name: &str| {
+            format!(
+                "fun one() -> {{ thing }}:\n  match $t has name \"{name}\";\n  return {{ $t }};\n"
+            )
+        };
+        let fragment = format!("define\n{}", with("a#b"));
+        assert!(
+            plan_queries(&fragment, &stored(&[&with("a#b")]))
+                .unwrap()
+                .is_empty()
+        );
+        let q = plan_queries(&fragment, &stored(&[&with("a#c")])).unwrap();
+        assert_eq!(q.len(), 1);
+        assert!(q[0].starts_with("redefine\n"), "{q:?}");
     }
 
     #[test]
