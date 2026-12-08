@@ -357,19 +357,20 @@ fn read_run_args() -> Result<Value, String> {
     }
 }
 
-/// Freezes `obj` and every object reachable through its own property values,
-/// innermost first.
+/// Freezes `obj` and every object reachable through its own property values.
 fn deep_freeze(obj: &JsObject, context: &mut Context) -> JsResult<()> {
-    for key in obj.own_property_keys(context)? {
-        if let Some(child) = obj.get(key, context)?.as_object() {
-            deep_freeze(&child, context)?;
+    let mut pending = vec![obj.clone()];
+    while let Some(o) = pending.pop() {
+        if !o.set_integrity_level(IntegrityLevel::Frozen, context)? {
+            return Err(type_error("gecko.args could not be frozen".to_string()));
+        }
+        for key in o.own_property_keys(context)? {
+            if let Some(child) = o.get(key, context)?.as_object() {
+                pending.push(child);
+            }
         }
     }
-    if obj.set_integrity_level(IntegrityLevel::Frozen, context)? {
-        Ok(())
-    } else {
-        Err(type_error("gecko.args could not be frozen".to_string()))
-    }
+    Ok(())
 }
 
 /// The run arguments as a deep-frozen guest object.
@@ -387,19 +388,19 @@ fn main() {
     // Read the JavaScript code from standard input
     let mut code = String::new();
     if let Err(e) = io::stdin().read_to_string(&mut code) {
-        print_json_result(false, format!("Failed to read stdin: {e}"));
+        print_err(&format!("Failed to read stdin: {e}"));
         return;
     }
 
     if code.is_empty() {
-        print_json_result(false, "No code provided".to_string());
+        print_err("No code provided");
         return;
     }
 
     let run_args = match read_run_args() {
         Ok(args) => args,
         Err(e) => {
-            print_json_result(false, e);
+            print_err(&e);
             return;
         }
     };
@@ -437,7 +438,7 @@ fn main() {
     let args = match frozen_run_args(&run_args, &mut context) {
         Ok(args) => args,
         Err(e) => {
-            print_json_result(false, format!("Failed to expose gecko.args: {e}"));
+            print_err(&format!("Failed to expose gecko.args: {e}"));
             return;
         }
     };
@@ -508,29 +509,29 @@ fn main() {
             // Attempt to convert the resulting value to JSON string
             // We use JS `JSON.stringify` equivalent via Boa
             match value.to_json(&mut context) {
-                Ok(json_val) => {
-                    // It returns an Option<serde_json::Value>
-                    let result_str =
-                        serde_json::to_string(&json_val).unwrap_or_else(|_| "null".to_string());
-                    // The host parses this line as the run's output.
-                    println!("{result_str}");
-                }
+                // A result with no JSON form (`undefined`) is `null`.
+                Ok(json_val) => print_ok(json_val.unwrap_or(Value::Null)),
                 Err(e) => {
-                    print_json_result(false, format!("Failed to stringify result: {e}"));
+                    print_err(&format!("Failed to stringify result: {e}"));
                 }
             }
         }
         Err(e) => {
             let err_str = e.to_string();
-            print_json_result(false, format!("JS Execution Error: {err_str}"));
+            print_err(&format!("JS Execution Error: {err_str}"));
         }
     }
 }
 
-fn print_json_result(success: bool, message: String) {
-    let result = serde_json::json!({
-        "success": success,
-        "error": message,
-    });
-    println!("{result}");
+/// Prints the run's result as the one stdout line the host reads: `{"ok": value}`.
+fn print_ok(value: Value) {
+    let mut envelope = serde_json::Map::with_capacity(1);
+    envelope.insert("ok".to_string(), value);
+    println!("{}", Value::Object(envelope));
+}
+
+/// Prints the error that ended the run as the one stdout line the host reads:
+/// `{"err": message}`.
+fn print_err(message: &str) {
+    println!("{}", json!({ "err": message }));
 }

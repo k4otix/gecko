@@ -839,27 +839,71 @@ async fn run_args_just_under_the_cap_reach_the_guest() {
 }
 
 #[tokio::test]
-async fn a_guest_failure_without_a_message_is_reported() {
-    let executor = WasmExecutor::new().unwrap();
-    let result = executor
-        .evaluate(
-            SandboxRun {
-                code: "({ success: false })",
-                scopes: &[],
-                timeout_ms: None,
-                args: None,
-                stop: None,
-            },
-            Uuid::new_v4(),
-            &HostImports::default(),
-            None,
-        )
-        .await;
+async fn a_returned_success_false_is_output() {
+    let result = eval_with_args("({ success: false })", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!({ "success": false }));
+}
 
-    assert!(!result.success());
-    assert_eq!(
-        result.error(),
-        Some("guest reported failure without an error message")
+#[tokio::test]
+async fn a_returned_err_key_is_output() {
+    let result = eval_with_args("({ err: 'x' })", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!({ "err": "x" }));
+}
+
+#[tokio::test]
+async fn undefined_is_null_output() {
+    let result = eval_with_args("undefined", None).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn a_throw_is_a_script_failure_with_null_output() {
+    let result = eval_with_args("throw new Error('boom')", None).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(result.error().unwrap_or_default().contains("boom"));
+    assert_eq!(result.output, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn throwing_a_non_error_is_a_script_failure() {
+    let result = eval_with_args("throw 5", None).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(!result.error().unwrap_or_default().trim().is_empty());
+}
+
+/// Run arguments nested `depth` objects deep, built without a parser so no parse
+/// limit applies on the host.
+fn nested_args(depth: usize) -> serde_json::Value {
+    let mut v = serde_json::json!(1);
+    for _ in 0..depth {
+        v = serde_json::json!({ "a": v });
+    }
+    v
+}
+
+#[tokio::test]
+async fn deeply_nested_args_freeze() {
+    let code =
+        "let o = gecko.args; while (typeof o.a === 'object') { o = o.a; } Object.isFrozen(o)";
+    let result = eval_with_args(code, Some(&nested_args(127))).await;
+    assert!(result.success(), "{:?}", result.error());
+    assert_eq!(result.output, serde_json::json!(true));
+}
+
+#[tokio::test]
+async fn args_past_the_parse_limit_fail_cleanly() {
+    let result = eval_with_args("1", Some(&nested_args(200))).await;
+    assert_eq!(result.failure_kind(), Some(FailureKind::Script));
+    assert!(
+        result
+            .error()
+            .unwrap_or_default()
+            .contains("recursion limit"),
+        "{:?}",
+        result.error()
     );
 }
 

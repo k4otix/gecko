@@ -3156,7 +3156,7 @@
         "oneOf": [
           {
             "const": "script",
-            "description": "The guest ran and reported `\"success\": false`, or its script threw.",
+            "description": "The guest's script threw, or the guest could not start it.",
             "type": "string"
           },
           {
@@ -3176,7 +3176,7 @@
           },
           {
             "const": "invalid_output",
-            "description": "The guest's stdout was empty or not JSON.",
+            "description": "The guest's stdout was empty, not JSON, or not a result envelope.",
             "type": "string"
           },
           {

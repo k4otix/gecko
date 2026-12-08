@@ -141,56 +141,55 @@ const MAX_OUTPUT_LEN: usize = 10 * 1024 * 1024;
 /// The longest piece of non-JSON guest output an error quotes.
 const MAX_QUOTED_OUTPUT_LEN: usize = 1024;
 
-/// What a run's stdout says: the output, and the failure's kind and message when
-/// there is one.
-#[derive(Debug, PartialEq)]
-struct GuestOutput {
-    output: serde_json::Value,
-    failure: Option<(FailureKind, String)>,
+/// The one line the guest writes to stdout: the program's result, or the message of
+/// the error that ended it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GuestEnvelope {
+    Ok(serde_json::Value),
+    Err(String),
 }
 
-/// Reads the one JSON line the guest writes to stdout. Empty or non-JSON output is an
-/// [`FailureKind::InvalidOutput`] failure, and a top-level `"success": false` is a
-/// [`FailureKind::Script`] failure, which always carries a message: its `error`
-/// string, or one saying the guest gave none.
-fn read_guest_output(stdout: &str) -> GuestOutput {
+/// At most [`MAX_QUOTED_OUTPUT_LEN`] bytes of `text`, cut on a char boundary and
+/// marked `…` when cut.
+fn quote(text: &str) -> String {
+    let mut cut = text.len().min(MAX_QUOTED_OUTPUT_LEN);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let marker = if cut < text.len() { "…" } else { "" };
+    format!("{}{marker}", &text[..cut])
+}
+
+/// Reads the result envelope the guest writes to stdout: `{"ok": value}` is the
+/// run's output, and `{"err": message}` a [`FailureKind::Script`] failure. Empty
+/// output, output that is not JSON, and JSON that is not exactly one of those two
+/// (an `err` that is not a non-blank string included) are
+/// [`FailureKind::InvalidOutput`] failures.
+fn read_guest_output(stdout: &str) -> Result<serde_json::Value, (FailureKind, String)> {
     let text = stdout.trim();
     if text.is_empty() {
-        return GuestOutput {
-            output: serde_json::Value::Null,
-            failure: Some((
-                FailureKind::InvalidOutput,
-                "guest wrote no output".to_string(),
-            )),
-        };
+        return Err((
+            FailureKind::InvalidOutput,
+            "guest wrote no output".to_string(),
+        ));
     }
-    let output: serde_json::Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => {
-            let mut cut = text.len().min(MAX_QUOTED_OUTPUT_LEN);
-            while !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let marker = if cut < text.len() { "…" } else { "" };
-            return GuestOutput {
-                output: serde_json::Value::Null,
-                failure: Some((
-                    FailureKind::InvalidOutput,
-                    format!("guest output is not JSON: {}{marker}", &text[..cut]),
-                )),
-            };
-        }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Err((
+            FailureKind::InvalidOutput,
+            format!("guest output is not JSON: {}", quote(text)),
+        ));
     };
-    let failure = (output.get("success") == Some(&serde_json::Value::Bool(false))).then(|| {
-        let message = output
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .filter(|e| !e.trim().is_empty())
-            .unwrap_or("guest reported failure without an error message")
-            .to_string();
-        (FailureKind::Script, message)
-    });
-    GuestOutput { output, failure }
+    match serde_json::from_value::<GuestEnvelope>(value) {
+        Ok(GuestEnvelope::Ok(output)) => Ok(output),
+        Ok(GuestEnvelope::Err(message)) if !message.trim().is_empty() => {
+            Err((FailureKind::Script, message))
+        }
+        _ => Err((
+            FailureKind::InvalidOutput,
+            format!("guest output is not a result envelope: {}", quote(text)),
+        )),
+    }
 }
 
 /// Turns a host-call outcome into the bytes the guest will read and the length it
@@ -752,12 +751,9 @@ impl WasmExecutor {
             // 6. Parse the JSON the guest wrote to stdout.
             let output_bytes = stdout.contents();
             let output_str = String::from_utf8_lossy(&output_bytes);
-            let GuestOutput { output, failure } = read_guest_output(&output_str);
-            match failure {
-                None => ExecutionResult::succeeded(output, elapsed_ms()),
-                Some((kind, message)) => {
-                    ExecutionResult::failed(kind, message, output, elapsed_ms())
-                }
+            match read_guest_output(&output_str) {
+                Ok(output) => ExecutionResult::succeeded(output, elapsed_ms()),
+                Err((kind, message)) => fail(kind, message),
             }
         };
         let (logs, truncated) = stderr.logs();
@@ -769,20 +765,6 @@ impl WasmExecutor {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-
-    fn failed(kind: FailureKind, output: serde_json::Value, error: &str) -> GuestOutput {
-        GuestOutput {
-            output,
-            failure: Some((kind, error.to_string())),
-        }
-    }
-
-    fn succeeded(output: serde_json::Value) -> GuestOutput {
-        GuestOutput {
-            output,
-            failure: None,
-        }
-    }
 
     /// A module whose `_start` returns without writing to stdout.
     const SILENT_MODULE: &[u8] = &[
@@ -1051,9 +1033,9 @@ gecko.callExtension("t", "f", {});
         assert!(ok.success(), "{:?}", ok.error());
         assert_eq!(ok.failure_kind(), None);
 
-        let script = evaluate_with(&guest, "({ success: false, error: 'boom' })", None).await;
+        let script = evaluate_with(&guest, "throw new Error('boom')", None).await;
         assert_eq!(script.failure_kind(), Some(FailureKind::Script));
-        assert_eq!(script.error(), Some("boom"));
+        assert!(script.error().unwrap_or_default().contains("boom"));
 
         let timeout = evaluate_with(&guest, "while (true) {}", Some(30)).await;
         assert_eq!(timeout.failure_kind(), Some(FailureKind::Timeout));
@@ -1419,8 +1401,12 @@ gecko.callExtension("t", "f", {});
         );
     }
 
+    fn invalid(error: &str) -> Result<serde_json::Value, (FailureKind, String)> {
+        Err((FailureKind::InvalidOutput, error.to_string()))
+    }
+
     fn quote_of(stdout: &str) -> String {
-        let (kind, err) = read_guest_output(stdout).failure.expect("a failure");
+        let (kind, err) = read_guest_output(stdout).expect_err("a failure");
         assert_eq!(kind, FailureKind::InvalidOutput);
         err.strip_prefix("guest output is not JSON: ")
             .expect("a non-JSON error")
@@ -1432,11 +1418,7 @@ gecko.callExtension("t", "f", {});
         for stdout in ["", "  \n"] {
             assert_eq!(
                 read_guest_output(stdout),
-                failed(
-                    FailureKind::InvalidOutput,
-                    serde_json::Value::Null,
-                    "guest wrote no output"
-                ),
+                invalid("guest wrote no output"),
                 "{stdout:?}"
             );
         }
@@ -1446,11 +1428,7 @@ gecko.callExtension("t", "f", {});
     fn non_json_stdout_fails_with_a_quote() {
         assert_eq!(
             read_guest_output("hello\n"),
-            failed(
-                FailureKind::InvalidOutput,
-                serde_json::Value::Null,
-                "guest output is not JSON: hello"
-            )
+            invalid("guest output is not JSON: hello")
         );
         assert_eq!(quote_of("{\"a\":1}x"), "{\"a\":1}x");
     }
@@ -1467,48 +1445,68 @@ gecko.callExtension("t", "f", {});
     }
 
     #[test]
-    fn a_failure_without_a_message_gets_one() {
-        for output in [
-            serde_json::json!({ "success": false }),
-            serde_json::json!({ "success": false, "error": 7 }),
-            serde_json::json!({ "success": false, "error": "  " }),
+    fn an_ok_envelope_is_the_output() {
+        for (stdout, output) in [
+            (r#"{"ok":{"result":1}}"#, serde_json::json!({ "result": 1 })),
+            (r#"{"ok":null}"#, serde_json::Value::Null),
+            (
+                r#"{"ok":{"success":false,"error":"x"}}"#,
+                serde_json::json!({ "success": false, "error": "x" }),
+            ),
+            ("  {\"ok\": 1}\n", serde_json::json!(1)),
         ] {
+            assert_eq!(read_guest_output(stdout), Ok(output), "{stdout}");
+        }
+    }
+
+    #[test]
+    fn an_err_envelope_is_a_script_failure() {
+        assert_eq!(
+            read_guest_output(r#"{"err":"boom"}"#),
+            Err((FailureKind::Script, "boom".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_bad_envelope_is_invalid_output() {
+        for stdout in [
+            r#"{"ok":1,"err":"x"}"#,
+            r#"{"ok":1,"extra":2}"#,
+            r#"{"result":1}"#,
+            r#"{"err":7}"#,
+            r#"{"err":null}"#,
+            r#"{"err":""}"#,
+            r#"{"err":"  "}"#,
+            "[1]",
+            "5",
+        ] {
+            let (kind, err) = read_guest_output(stdout).expect_err(stdout);
+            assert_eq!(kind, FailureKind::InvalidOutput, "{stdout}");
             assert_eq!(
-                read_guest_output(&output.to_string()),
-                failed(
-                    FailureKind::Script,
-                    output.clone(),
-                    "guest reported failure without an error message"
-                )
+                err,
+                format!("guest output is not a result envelope: {stdout}"),
+                "{stdout}"
             );
         }
     }
 
     #[test]
-    fn a_failure_keeps_its_message_and_output() {
-        let output = serde_json::json!({ "success": false, "error": "boom" });
-        assert_eq!(
-            read_guest_output(&output.to_string()),
-            failed(FailureKind::Script, output, "boom")
-        );
+    fn a_pre_envelope_failure_is_invalid_output() {
+        let (kind, _) = read_guest_output(r#"{"success":false,"error":"boom"}"#)
+            .expect_err("the old failure shape");
+        assert_eq!(kind, FailureKind::InvalidOutput);
     }
 
     #[test]
-    fn json_that_is_not_a_failure_succeeds() {
-        for output in [
-            serde_json::json!({ "error": "x" }),
-            serde_json::json!({ "result": 42 }),
-            serde_json::Value::Null,
-        ] {
-            assert_eq!(
-                read_guest_output(&output.to_string()),
-                succeeded(output.clone())
-            );
-        }
-        assert_eq!(
-            read_guest_output("  {\"result\": 1}\n"),
-            succeeded(serde_json::json!({ "result": 1 }))
-        );
+    fn a_long_bad_envelope_is_quoted_on_a_char_boundary() {
+        let stdout = format!("{{\"result\":\"{}\"}}", "é".repeat(600));
+        let (kind, err) = read_guest_output(&stdout).expect_err("a bad envelope");
+        assert_eq!(kind, FailureKind::InvalidOutput);
+        let quote = err
+            .strip_prefix("guest output is not a result envelope: ")
+            .expect("an envelope error");
+        let cut = quote.strip_suffix('…').expect("marked cut");
+        assert!(cut.len() <= 1024 && stdout.starts_with(cut), "{cut}");
     }
 
     #[test]

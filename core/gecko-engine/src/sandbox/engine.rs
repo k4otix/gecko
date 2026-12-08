@@ -24,7 +24,7 @@ pub struct HostImports {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FailureKind {
-    /// The guest ran and reported `"success": false`, or its script threw.
+    /// The guest's script threw, or the guest could not start it.
     Script,
     /// The run hit its execution timeout.
     Timeout,
@@ -32,7 +32,7 @@ pub enum FailureKind {
     OutputLimit,
     /// The guest trapped for a reason other than the timeout or output cap.
     Trap,
-    /// The guest's stdout was empty or not JSON.
+    /// The guest's stdout was empty, not JSON, or not a result envelope.
     InvalidOutput,
     /// The host could not prepare the run: bad run settings, linking or
     /// instantiation failed, or the engine did not initialize.
