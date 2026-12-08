@@ -820,3 +820,88 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Names over bytes that encode as themselves and bytes that are escaped,
+    /// non-ASCII included.
+    fn name(len: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            proptest::sample::select(vec!['a', 'B', '0', '_', '-', '~', '.', ' ', '/', '%', 'é']),
+            len,
+        )
+        .prop_map(|cs| cs.into_iter().collect())
+    }
+
+    /// A short name, or a long one on either side of the stem's length limit.
+    fn any_name() -> impl Strategy<Value = String> {
+        prop_oneof![name(1..=40), name(60..=200)]
+    }
+
+    fn stem(name: &str) -> String {
+        encode_database_name(name).unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn stems_are_injective(a in any_name(), b in any_name()) {
+            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
+        }
+
+        #[test]
+        fn names_sharing_a_long_prefix_get_distinct_stems(
+            prefix in name(180..=200),
+            a in name(1..=20),
+            b in name(1..=20),
+        ) {
+            let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));
+            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
+        }
+
+        #[test]
+        fn stems_are_safe_file_names(n in any_name()) {
+            let s = stem(&n);
+            prop_assert!(!s.is_empty() && s.len() <= MAX_INDEX_STEM, "{}", s);
+            prop_assert!(s.is_ascii());
+            prop_assert!(!s.contains(['/', '\\', '\0']));
+            prop_assert!(s != "." && s != "..");
+        }
+
+        /// Two names that differ only in letter case must not share an index file on
+        /// a case-insensitive filesystem.
+        #[test]
+        #[ignore = "tracked in N40: encode_database_name keeps ASCII case, so `Ops` and `ops` share an index file on a case-insensitive filesystem"]
+        fn stems_differ_ignoring_case(
+            n in name(1..=40).prop_filter("has a letter", |n| n.contains(['a', 'B'])),
+            flips in proptest::collection::vec(any::<bool>(), 40),
+        ) {
+            let flipped: String = n
+                .chars()
+                .zip(flips.iter().chain(std::iter::repeat(&true)))
+                .map(|(c, &f)| if f && c.is_ascii_alphabetic() {
+                    if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }
+                } else { c })
+                .collect();
+            prop_assume!(flipped != n);
+            prop_assert!(!stem(&n).eq_ignore_ascii_case(&stem(&flipped)), "{:?} {:?}", n, flipped);
+        }
+    }
+
+    #[test]
+    fn the_empty_name_is_refused() {
+        assert!(encode_database_name("").is_err());
+    }
+
+    #[test]
+    fn a_short_name_with_a_tilde_never_matches_a_truncated_long_name() {
+        assert_eq!(stem("a~b"), "a%7Eb");
+        let long = "a".repeat(300);
+        assert!(stem(&long).contains('~'));
+        assert_ne!(stem(&long), stem(&stem(&long)));
+    }
+}
