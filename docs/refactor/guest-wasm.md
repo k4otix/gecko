@@ -13,11 +13,13 @@ The guest imports two functions from module `env`. Only the guest calls them.
 - **`host_call_extension(ext_ptr, ext_len, func_ptr, func_len, args_ptr, args_len) -> i32`**
   clears any reply left from an earlier call, then works in this order:
   1. It reads the extension and function names (at most 256 bytes each).
-  2. It checks the S3 scope `"ext:func"`.
-  3. It reads and parses the args JSON (at most 8 MiB).
-  4. It runs the extension callback **at most once**.
+  2. It refuses a name that is empty or holds `:` or whitespace, since it could never be a
+     scope half.
+  3. It checks the S3 scope: a granted `ext:func` whose halves equal the two names.
+  4. It reads and parses the args JSON (at most 8 MiB).
+  5. It runs the extension callback **at most once**.
 
-  An ungranted call is refused as "not granted" whatever its args are. The outcome is held
+  A bad name or an ungranted call is refused whatever its args are. The outcome is held
   host-side, and the return value is its length: `+len` for a JSON reply, `-len` for a UTF-8
   error message. It is never 0, because an empty error gets a message. A reply over 16 MiB
   becomes the error `host response exceeded 16 MiB`, and an error over 16 MiB is truncated.

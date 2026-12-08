@@ -42,8 +42,10 @@ proven through the real sandbox against live TypeDB.
   an error.
 - The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
   `wasm32-wasip1`); after editing `core/js-sandbox/src/main.rs` you must
-  `just build-guest` and re-commit the wasm (see `docs/refactor/guest-wasm.md`). A stale
-  binary fails every run with `guest output is not a result envelope`.
+  `just build-guest` and re-commit the wasm (see `docs/refactor/guest-wasm.md`). A binary
+  built before the result envelope fails almost every run with `guest output is not a result
+  envelope`; a stale binary built after it speaks the envelope, so the run silently uses the
+  old guest.
 - A playbook fails only by throwing. Whatever it returns, `{"success": false}` included, is
   its output: the guest wraps it as `{"ok": …}`.
 
