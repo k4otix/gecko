@@ -181,19 +181,18 @@ pub(crate) async fn apply_all_schemas(
     custom_schema: Option<&Path>,
 ) -> Result<(), RuntimeError> {
     let core_schema = if let Some(path) = custom_schema {
-        let opened = {
-            let path = path.to_path_buf();
-            blocking("schema file open", move || {
-                std::fs::File::open(&path).map_err(|e| {
-                    RuntimeError::io(
-                        &format!("Failed to read schema file: {}", path.display()),
-                        e,
-                    )
-                })
-            })
-            .await??
-        };
-        crate::bounded::read_bounded(opened, crate::bounded::MAX_SCHEMA_BYTES, "schema").await?
+        let path = path.to_path_buf();
+        blocking("schema file read", move || {
+            let context = format!("Failed to read schema file: {}", path.display());
+            let file = std::fs::File::open(&path).map_err(|e| RuntimeError::io(&context, e))?;
+            crate::bounded::read_bounded_sync(
+                file,
+                crate::bounded::MAX_SCHEMA_BYTES,
+                "schema",
+                &context,
+            )
+        })
+        .await??
     } else {
         gecko_engine::db::CORE_SCHEMA.to_string()
     };
@@ -725,6 +724,30 @@ mod tests {
             )),
             "{err}"
         );
+    }
+
+    // A regression guard: the cap landed with the read it bounds.
+    #[tokio::test]
+    async fn apply_all_schemas_refuses_an_oversized_schema_file() {
+        let mut db = TypeDbRouter::new(DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..DbConfig::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.tql");
+        std::fs::write(
+            &big,
+            "#".repeat(crate::bounded::MAX_SCHEMA_BYTES as usize + 1),
+        )
+        .unwrap();
+        let err = apply_all_schemas(&mut db, &[], Some(&big))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "schema"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("4 MiB"), "{err}");
     }
 
     /// A sync that cannot ensure the schema names both operations, outermost first.
