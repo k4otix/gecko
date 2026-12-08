@@ -9,6 +9,8 @@ pub mod db;
 pub mod extension;
 pub mod okf;
 pub mod pipeline;
+#[cfg(test)]
+pub(crate) mod prop;
 pub mod sandbox;
 pub mod state;
 pub mod syncer;

@@ -37,6 +37,8 @@ mod embedder;
 pub mod fetch;
 mod index;
 mod lock;
+#[cfg(test)]
+pub(crate) mod prop;
 
 #[cfg(feature = "real-embedder")]
 mod candle_embedder;

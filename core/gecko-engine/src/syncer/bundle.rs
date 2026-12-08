@@ -1734,7 +1734,7 @@ mod tests {
         assert!(!db.has_connected());
     }
 
-    fn concept(id: &str, hash: &str) -> OkfConcept {
+    pub(super) fn concept(id: &str, hash: &str) -> OkfConcept {
         OkfConcept {
             concept_id: id.to_string(),
             concept_type: "Note".to_string(),
@@ -1903,5 +1903,131 @@ mod tests {
         assert!(plan.to_update.is_empty());
         assert_eq!(plan.skipped, 0);
         assert!(plan.to_delete.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const BUNDLE: &str = "b0";
+
+    fn id() -> impl Strategy<Value = String> {
+        (0u8..10).prop_map(|i| format!("c/{i}"))
+    }
+
+    fn hash() -> impl Strategy<Value = String> {
+        (0u8..3).prop_map(|h| format!("h{h}"))
+    }
+
+    /// A manifest with unique ids.
+    fn manifest() -> impl Strategy<Value = Vec<OkfConcept>> {
+        proptest::collection::btree_map(id(), hash(), 0..8).prop_map(|m| {
+            m.into_iter()
+                .map(|(id, hash)| super::tests::concept(&id, &hash))
+                .collect()
+        })
+    }
+
+    fn existing() -> impl Strategy<Value = HashMap<String, Option<String>>> {
+        proptest::collection::hash_map(id(), proptest::option::of(hash()), 0..8)
+    }
+
+    fn stored() -> impl Strategy<Value = HashMap<String, StoredConcept>> {
+        proptest::collection::hash_map(
+            id(),
+            (
+                proptest::option::of(hash()),
+                proptest::sample::subsequence(vec!["b0", "b1", "b2"], 0..=3),
+                any::<bool>(),
+            )
+                .prop_map(|(hash, bundles, retired)| StoredConcept {
+                    hash,
+                    bundles: bundles.into_iter().map(String::from).collect(),
+                    retired,
+                }),
+            0..8,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn plan_sync_partitions_the_manifest(concepts in manifest(), existing in existing()) {
+            let plan = plan_sync(&concepts, &existing);
+            let mut seen = vec![0u8; concepts.len()];
+            for &i in plan.to_insert.iter().chain(&plan.to_update) {
+                seen[i] += 1;
+            }
+            let mut skipped = 0;
+            for (i, c) in concepts.iter().enumerate() {
+                match existing.get(&c.concept_id) {
+                    None => prop_assert!(plan.to_insert.contains(&i), "{} inserts", c.concept_id),
+                    Some(Some(h)) if *h == c.file_hash => {
+                        prop_assert_eq!(seen[i], 0, "{} is skipped", &c.concept_id);
+                        skipped += 1;
+                    }
+                    Some(_) => prop_assert!(plan.to_update.contains(&i), "{} updates", c.concept_id),
+                }
+                prop_assert!(seen[i] <= 1, "{} planned twice", c.concept_id);
+            }
+            prop_assert_eq!(plan.skipped, skipped);
+            let mut gone: Vec<String> = existing
+                .keys()
+                .filter(|k| !concepts.iter().any(|c| &c.concept_id == *k))
+                .cloned()
+                .collect();
+            gone.sort();
+            prop_assert_eq!(plan.to_delete, gone);
+        }
+
+        #[test]
+        fn split_gc_releases_only_shared_concepts(
+            to_delete in proptest::collection::btree_set(id(), 0..8),
+            stored in stored(),
+        ) {
+            let to_delete: Vec<String> = to_delete.into_iter().collect();
+            let (delete, release) = split_gc(BUNDLE, &to_delete, &stored);
+            prop_assert!(delete.is_sorted() && release.is_sorted());
+            prop_assert_eq!(delete.len() + release.len(), to_delete.len());
+            for id in &to_delete {
+                let shared = stored
+                    .get(id)
+                    .is_some_and(|s| s.bundles.iter().any(|b| b != BUNDLE));
+                prop_assert_eq!(release.contains(id), shared, "{}", id);
+                prop_assert_eq!(delete.contains(id), !shared, "{}", id);
+            }
+        }
+
+        #[test]
+        fn collisions_are_the_ids_held_elsewhere(
+            ids in proptest::collection::vec((id(), hash()), 0..10),
+            stored in stored(),
+        ) {
+            // Manifest ids may repeat here; a repeated collision is reported once.
+            let concepts: Vec<OkfConcept> = ids
+                .iter()
+                .map(|(id, h)| super::tests::concept(id, h))
+                .collect();
+            let got = find_collisions(BUNDLE, &concepts, &stored);
+            prop_assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "sorted, once each: {:?}", got);
+            for c in &concepts {
+                let held_elsewhere = stored
+                    .get(&c.concept_id)
+                    .is_some_and(|s| !s.bundles.iter().any(|b| b == BUNDLE));
+                let reported = got.iter().find(|(id, _)| *id == c.concept_id);
+                prop_assert_eq!(reported.is_some(), held_elsewhere, "{}", c.concept_id);
+                if let Some((id, partner)) = reported {
+                    let bundles = &stored[id].bundles;
+                    match partner {
+                        None => prop_assert!(bundles.is_empty(), "{}", id),
+                        Some(b) => prop_assert!(bundles.contains(b), "{} {}", id, b),
+                    }
+                }
+            }
+            prop_assert!(got.iter().all(|(id, _)| concepts.iter().any(|c| &c.concept_id == id)));
+        }
     }
 }

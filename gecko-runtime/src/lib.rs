@@ -21,6 +21,8 @@ pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;
 pub mod policy;
+#[cfg(test)]
+pub(crate) mod prop;
 #[cfg(feature = "schema")]
 pub mod schema;
 

@@ -39,6 +39,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+proptest.workspace = true
 jsonschema = { version = "0.30", default-features = false }
 ureq = "3"
 http-body-util = "0.1"

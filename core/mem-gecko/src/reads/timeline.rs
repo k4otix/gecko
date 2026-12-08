@@ -397,4 +397,63 @@ mod tests {
         assert_eq!(v["mode"], "world-change");
         assert!(v["effective_at"].is_string());
     }
+
+    /// The row the schema's writer stores for `res`: its applied mode, and an
+    /// effective time only for a world change.
+    fn stored_row(res: crate::tql::SupersedeResolution) -> Value {
+        use gecko_extension_api::SupersedeMode;
+        match (res.applied_mode(), res) {
+            (SupersedeMode::WorldChange, crate::tql::SupersedeResolution::WorldChange { eff }) => {
+                json!({"mode": "world-change", "eff": eff.to_rfc3339()})
+            }
+            (SupersedeMode::Correction, _) => json!({"mode": "correction", "eff": null}),
+            (mode, res) => panic!("{res:?} applies {mode:?}"),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn stored_effects_round_trip(secs in 0i64..4_000_000_000, which in 0usize..4) {
+            use crate::tql::SupersedeResolution as R;
+            let eff = chrono::Utc.timestamp_opt(secs, 0).unwrap();
+            let res = [
+                R::WorldChange { eff },
+                R::DowngradedCorrection { eff },
+                R::Correction { inherit: true },
+                R::Correction { inherit: false },
+            ][which];
+            let want = match res {
+                R::WorldChange { eff } => SupersedeEffect::WorldChange { effective_at: eff },
+                _ => SupersedeEffect::Correction,
+            };
+            let row = stored_row(res);
+            proptest::prop_assert_eq!(stored_effect(&row).unwrap(), want.clone());
+            // A correction's absent `eff` reads as its null one.
+            if row["eff"].is_null() {
+                let bare = json!({ "mode": row["mode"] });
+                proptest::prop_assert_eq!(stored_effect(&bare).unwrap(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn stored_effect_refuses_inconsistent_pairs() {
+        for row in [
+            json!({"mode": "correction", "eff": "2026-02-15T00:00:00Z"}),
+            json!({"mode": "world-change"}),
+            json!({"mode": "world-change", "eff": null}),
+            json!({"mode": "sideways", "eff": null}),
+            json!({"mode": 7, "eff": null}),
+            json!({"eff": null}),
+            json!({"mode": "world-change", "eff": "not a time"}),
+            json!({"mode": "world-change", "eff": 12}),
+        ] {
+            assert!(
+                matches!(stored_effect(&row), Err(EpistemicError::Storage(_))),
+                "{row}"
+            );
+        }
+    }
 }

@@ -692,3 +692,78 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Port 0, which a bound listener never reports but `allows` special-cases: only
+    /// a bare `0` matches it.
+    #[test]
+    fn host_allow_on_port_zero_takes_only_a_bare_zero() {
+        for name in ["127.0.0.1", "LOCALHOST", "[::1]", "example.com"] {
+            for port in ["0", "00", "+0", "", "1"] {
+                let want = port == "0" && name != "example.com";
+                let host = format!("{name}:{port}");
+                assert_eq!(HostAllow::new(0).allows(&host), want, "{host:?}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn host_allow_accepts_exactly_loopback_on_the_bound_port(
+            bound in prop_oneof![1 => Just(0u16), 15 => 0u16..=65535],
+            name in proptest::sample::select(vec![
+                "127.0.0.1", "localhost", "[::1]", "LOCALHOST", "LocalHost",
+                "localhost.", "[::1%lo0]", "127.0.0.2", "[::2]", "", "example.com",
+            ]),
+            port in 0usize..8,
+            other in 1u16..=65535,
+            space in proptest::sample::select(vec!["", " ", "\t"]),
+            trailing in proptest::sample::select(vec!["", "", " ", "\t"]),
+            before_colon in proptest::sample::select(vec!["", "", "", " "]),
+        ) {
+            let port = match port {
+                0 | 1 => Some(bound.to_string()),
+                2 => Some(other.to_string()),
+                3 => Some(format!("0{bound}")),
+                4 => Some(format!("+{bound}")),
+                5 => Some(String::new()),
+                6 => Some(format!("-{bound}")),
+                _ => None,
+            };
+            let host = match &port {
+                Some(p) => format!("{space}{name}{before_colon}:{p}{trailing}"),
+                None => format!("{space}{name}{trailing}"),
+            };
+            let loopback = ["127.0.0.1", "localhost", "[::1]"]
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(name));
+            let want = space.is_empty()
+                && trailing.is_empty()
+                && before_colon.is_empty()
+                && loopback
+                && port.as_deref() == Some(&bound.to_string());
+            prop_assert_eq!(HostAllow::new(bound).allows(&host), want, "{:?}", host);
+        }
+
+        #[test]
+        fn bearer_credential_takes_the_rest_after_the_scheme(
+            scheme in proptest::sample::select(vec![
+                "bearer ", "Bearer ", "BEARER ", "bEaReR ", "Bearer  ", "Bearer", "Bearer\t",
+                "Basic  ", "bearer_", "", "Bearerx",
+            ]),
+            rest in proptest::collection::vec(any::<u8>(), 0..8),
+        ) {
+            let mut v = scheme.as_bytes().to_vec();
+            v.extend_from_slice(&rest);
+            let want = (v.len() > 7 && v[..7].eq_ignore_ascii_case(b"bearer ")).then(|| &v[7..]);
+            prop_assert_eq!(bearer_credential(&v), want, "{:?}", String::from_utf8_lossy(&v));
+        }
+    }
+}

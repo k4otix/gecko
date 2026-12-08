@@ -1162,3 +1162,308 @@ mod tests {
         assert_eq!(NoopIndex.ids(), None);
     }
 }
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use gecko_extension_api::{ActorId, BeliefState};
+    use proptest::prelude::*;
+
+    pub(super) const DIM: usize = 4;
+
+    /// A vector the index accepts: finite components (sometimes all zero).
+    pub(super) fn valid_vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![
+            8 => proptest::collection::vec(-4.0f32..4.0, DIM),
+            1 => Just(vec![0.0; DIM]),
+        ]
+    }
+
+    /// A vector the index refuses: the wrong length, a non-finite component, a
+    /// component whose square overflows `f32`, or a squared norm below the floor.
+    pub(super) fn invalid_vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![
+            Just(vec![1.0; DIM - 1]),
+            Just(vec![1.0; DIM + 1]),
+            Just(vec![f32::NAN, 0.0, 0.0, 0.0]),
+            Just(vec![0.0, f32::INFINITY, 0.0, 0.0]),
+            Just(vec![1e38, 0.0, 0.0, 0.0]),
+            Just(vec![1e-20; DIM]),
+        ]
+    }
+
+    fn vector() -> impl Strategy<Value = Vec<f32>> {
+        prop_oneof![9 => valid_vector(), 1 => invalid_vector()]
+    }
+
+    pub(super) fn id() -> impl Strategy<Value = ConceptId> {
+        (0u8..8).prop_map(|i| ConceptId(format!("mem/bel/{i}")))
+    }
+
+    pub(super) fn meta() -> impl Strategy<Value = FilterMeta> {
+        (
+            0u8..2,
+            proptest::sample::select(Visibility::ALL.to_vec()),
+            proptest::sample::select(BeliefState::ALL.to_vec()),
+        )
+            .prop_map(|(owner, visibility, belief_state)| FilterMeta {
+                owner: ActorId::new(format!("actor-{owner}")),
+                visibility,
+                belief_state,
+                valid_from: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            })
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) enum Op {
+        Upsert(ConceptId, Vec<f32>, FilterMeta),
+        UpsertMany(Vec<(ConceptId, Vec<f32>, FilterMeta)>),
+        Remove(ConceptId),
+        RemoveMany(Vec<ConceptId>),
+        Query(Vec<f32>, usize, FilterMeta),
+        Reset,
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            6 => (id(), vector(), meta()).prop_map(|(i, v, m)| Op::Upsert(i, v, m)),
+            3 => proptest::collection::vec((id(), vector(), meta()), 0..5).prop_map(Op::UpsertMany),
+            3 => id().prop_map(Op::Remove),
+            2 => proptest::collection::vec(id(), 0..4).prop_map(Op::RemoveMany),
+            4 => (vector(), 0usize..6, meta()).prop_map(|(v, k, m)| Op::Query(v, k, m)),
+            1 => Just(Op::Reset),
+        ]
+    }
+
+    pub(super) type Model = HashMap<ConceptId, (Vec<f32>, FilterMeta)>;
+
+    /// The stated rule for a vector the index takes: `DIM` components, each of a
+    /// finite square, and a squared norm of zero or at least 1e-30.
+    fn valid(v: &[f32]) -> bool {
+        let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        v.len() == DIM && v.iter().all(|x| (x * x).is_finite()) && (n2 == 0.0 || n2 >= 1e-30)
+    }
+
+    /// Every live entry the index holds, with its stored vector and pre-filter.
+    fn stored(index: &HnswIndex) -> Model {
+        let state = index.state.read().unwrap_or_else(|e| e.into_inner());
+        let inner = &state.inner;
+        inner
+            .active
+            .iter()
+            .map(|(id, internal)| {
+                let e = &inner.entries[internal];
+                assert_eq!(&e.concept, id, "an active id maps to another entry");
+                (id.clone(), (e.vector.clone(), e.meta.clone()))
+            })
+            .collect()
+    }
+
+    /// Applies `op` to both, asserting the index's answer against the model's.
+    pub(super) fn step(
+        index: &HnswIndex,
+        model: &mut Model,
+        op: Op,
+    ) -> std::result::Result<(), TestCaseError> {
+        match op {
+            Op::Upsert(id, v, m) => {
+                let got = index.upsert(id.clone(), &v, m.clone());
+                prop_assert_eq!(got.is_ok(), valid(&v), "upsert {:?}", v);
+                if valid(&v) {
+                    model.insert(id, (v, m));
+                }
+            }
+            Op::UpsertMany(items) => {
+                let all_valid = items.iter().all(|(_, v, _)| valid(v));
+                let got = index.upsert_many(items.clone());
+                prop_assert_eq!(got.is_ok(), all_valid);
+                if all_valid {
+                    for (id, v, m) in items {
+                        model.insert(id, (v, m));
+                    }
+                }
+            }
+            Op::Remove(id) => {
+                prop_assert!(index.remove(id.clone()).is_ok());
+                model.remove(&id);
+            }
+            Op::RemoveMany(ids) => {
+                prop_assert!(index.remove_many(ids.clone()).is_ok());
+                for id in ids {
+                    model.remove(&id);
+                }
+            }
+            Op::Query(v, k, pre) => {
+                let got = index.query(&v, k, &pre);
+                prop_assert_eq!(got.is_ok(), valid(&v), "query {:?}", v);
+                let Ok(hits) = got else { return Ok(()) };
+                prop_assert!(hits.len() <= k);
+                let mut seen = HashSet::new();
+                for (id, sim) in &hits {
+                    prop_assert!(seen.insert(id.clone()), "duplicate hit {:?}", id);
+                    let held = model.get(id);
+                    prop_assert!(held.is_some(), "hit {:?} is not live", id);
+                    let (_, m) = held.unwrap();
+                    prop_assert!(
+                        !(m.visibility == Visibility::Private && m.owner != pre.owner),
+                        "hit {:?} fails the prefilter",
+                        id
+                    );
+                    prop_assert!(sim.is_finite(), "similarity {} for {:?}", sim, id);
+                }
+            }
+            Op::Reset => {
+                index.reset();
+                model.clear();
+            }
+        }
+        prop_assert_eq!(index.len(), model.len());
+        prop_assert_eq!(
+            index.ids().unwrap(),
+            model.keys().cloned().collect::<HashSet<_>>()
+        );
+        prop_assert_eq!(
+            index.held().unwrap(),
+            model
+                .iter()
+                .map(|(id, (_, m))| (id.clone(), m.clone()))
+                .collect::<HashMap<_, _>>()
+        );
+        prop_assert_eq!(&stored(index), &*model);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(64))]
+
+        #[test]
+        fn index_matches_a_map_model(ops in proptest::collection::vec(op(), 0..=40)) {
+            let dir = tempfile::tempdir().unwrap();
+            let index = HnswIndex::open_detached(dir.path().join("i.hnsw"), "m", DIM).unwrap();
+            let mut model = Model::new();
+            for op in ops {
+                step(&index, &mut model, op)?;
+            }
+        }
+
+        #[test]
+        fn reopen_restores_the_model(
+            ops in proptest::collection::vec(
+                prop_oneof![
+                    3 => (id(), valid_vector(), meta()).prop_map(|(i, v, m)| Op::Upsert(i, v, m)),
+                    1 => id().prop_map(Op::Remove),
+                ],
+                0..=15,
+            )
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("i.hnsw");
+            let mut model = Model::new();
+            {
+                let index = HnswIndex::open(&path, "m", DIM).unwrap();
+                for op in ops {
+                    step(&index, &mut model, op)?;
+                }
+            }
+            let reopened = HnswIndex::open(&path, "m", DIM).unwrap();
+            prop_assert_eq!(stored(&reopened), model);
+        }
+    }
+
+    /// One generated index entry.
+    type Item = (ConceptId, Vec<f32>, FilterMeta);
+
+    /// How a generated snapshot file departs from a sound one.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Flaw {
+        None,
+        Truncated,
+        WrongDim,
+        WrongModel,
+        BadEntry,
+        BadEntryAndWrongDim,
+    }
+
+    fn snapshot_file() -> impl Strategy<Value = (Vec<Item>, Flaw, usize)> {
+        (
+            proptest::collection::vec((id(), valid_vector(), meta()), 0..4),
+            proptest::sample::select(vec![
+                Flaw::None,
+                Flaw::Truncated,
+                Flaw::WrongDim,
+                Flaw::WrongModel,
+                Flaw::BadEntry,
+                Flaw::BadEntryAndWrongDim,
+            ]),
+            0usize..2,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(16))]
+
+        #[test]
+        fn load_snapshot_accepts_only_sound_snapshots(
+            (entries, flaw, bad) in snapshot_file(),
+            cap_below in any::<bool>(),
+        ) {
+            let mut entries: Vec<SnapEntry> = entries
+                .into_iter()
+                .map(|(concept_id, vector, meta)| SnapEntry { concept_id, meta, vector })
+                .collect();
+            if matches!(flaw, Flaw::BadEntry | Flaw::BadEntryAndWrongDim) {
+                let vector = if bad == 0 { vec![1e38, 0.0, 0.0, 0.0] } else { vec![1e-20; DIM] };
+                entries.push(SnapEntry {
+                    concept_id: ConceptId("mem/bel/bad".into()),
+                    meta: FilterMeta {
+                        owner: gecko_extension_api::ActorId::new("a"),
+                        visibility: Visibility::Shared,
+                        belief_state: gecko_extension_api::BeliefState::Asserted,
+                        valid_from: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                    },
+                    vector,
+                });
+            }
+            let snap = Snapshot {
+                model_id: if flaw == Flaw::WrongModel { "other".into() } else { "m".into() },
+                dim: if matches!(flaw, Flaw::WrongDim | Flaw::BadEntryAndWrongDim) { DIM + 1 } else { DIM },
+                entries,
+            };
+            let mut bytes = serde_json::to_vec(&snap).unwrap();
+            if flaw == Flaw::Truncated {
+                bytes.truncate(bytes.len() - 1);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("i.hnsw");
+            std::fs::write(&path, &bytes).unwrap();
+            let len = bytes.len() as u64;
+            let cap = if cap_below { len - 1 } else { len };
+
+            let got = load_snapshot(&path, "m", DIM, cap);
+            match (cap_below, flaw, &got) {
+                (true, _, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("cap"), "{}", why)
+                }
+                (false, Flaw::Truncated, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("corrupt"), "{}", why)
+                }
+                (false, Flaw::WrongDim | Flaw::WrongModel | Flaw::BadEntryAndWrongDim, Err(NoWarmStart::OtherEmbedder)) => {}
+                (false, Flaw::BadEntry, Err(NoWarmStart::Unusable(why))) => {
+                    prop_assert!(why.contains("mem/bel/bad"), "{}", why)
+                }
+                (false, Flaw::None, Ok(loaded)) => {
+                    let entry = |e: &SnapEntry| (e.concept_id.clone(), e.meta.clone(), e.vector.clone());
+                    let got: Vec<_> = loaded.iter().map(entry).collect();
+                    let want: Vec<_> = snap.entries.iter().map(entry).collect();
+                    prop_assert_eq!(got, want);
+                }
+                _ => prop_assert!(false, "cap_below={} {:?}: got {:?}", cap_below, flaw, got.map(|e| e.len())),
+            }
+
+            if flaw != Flaw::None {
+                let opened = HnswIndex::open_detached(&path, "m", DIM).unwrap();
+                prop_assert_eq!(opened.len(), 0, "{:?} opens empty", flaw);
+            }
+        }
+    }
+}

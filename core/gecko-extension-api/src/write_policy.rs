@@ -15,6 +15,9 @@ pub enum WritePolicy {
 }
 
 impl WritePolicy {
+    /// Every policy, in declaration order.
+    pub const ALL: [WritePolicy; 2] = [Self::Unrestricted, Self::Agent];
+
     /// The derivation methods an agent may claim: not a human's assertion, and not a
     /// provable or host-run derivation its tool call cannot back.
     pub const AGENT_METHODS: [DerivationMethod; 2] = [
@@ -154,5 +157,59 @@ mod tests {
             Some(ToolDerived)
         );
         assert_eq!(WritePolicy::stricter_cap(None, None), None);
+    }
+
+    #[test]
+    fn all_lists_every_policy() {
+        assert_eq!(WritePolicy::ALL.len(), 2);
+        for p in WritePolicy::ALL {
+            // No wildcard: a new policy fails to compile here until `ALL` lists it.
+            match p {
+                WritePolicy::Unrestricted | WritePolicy::Agent => {}
+            }
+        }
+        assert!(WritePolicy::ALL.contains(&WritePolicy::Unrestricted));
+        assert!(WritePolicy::ALL.contains(&WritePolicy::Agent));
+    }
+
+    /// `None` and every tier.
+    fn caps() -> Vec<Option<Entrenchment>> {
+        std::iter::once(None)
+            .chain(Entrenchment::ALL.into_iter().map(Some))
+            .collect()
+    }
+
+    #[test]
+    fn tighten_is_a_commutative_idempotent_meet_of_the_caps() {
+        for a in WritePolicy::ALL {
+            assert_eq!(a.tighten(a), a, "{a:?}");
+            for b in WritePolicy::ALL {
+                let t = a.tighten(b);
+                assert_eq!(t, b.tighten(a), "{a:?} {b:?}");
+                assert_eq!(
+                    t.tier_cap(),
+                    WritePolicy::stricter_cap(a.tier_cap(), b.tier_cap()),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stricter_cap_is_a_commutative_idempotent_meet_with_none_as_identity() {
+        for a in caps() {
+            assert_eq!(WritePolicy::stricter_cap(a, a), a, "{a:?}");
+            assert_eq!(WritePolicy::stricter_cap(a, None), a, "{a:?}");
+            assert_eq!(WritePolicy::stricter_cap(None, a), a, "{a:?}");
+            for b in caps() {
+                let m = WritePolicy::stricter_cap(a, b);
+                assert_eq!(m, WritePolicy::stricter_cap(b, a), "{a:?} {b:?}");
+                for side in [a, b].into_iter().flatten() {
+                    let m = m.expect("a set side keeps the meet set");
+                    assert!(m.strength() <= side.strength(), "{a:?} {b:?}");
+                }
+                assert!(m.is_none() || m == a || m == b, "{a:?} {b:?}");
+            }
+        }
     }
 }
