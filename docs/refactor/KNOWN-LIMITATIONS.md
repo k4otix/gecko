@@ -87,6 +87,11 @@ proven through the real sandbox against live TypeDB.
 
 ## Schema constraints and rebuilds
 
+- **A signature change a stored caller depends on is not refused at planning (N41).**
+  Re-applying a schema refuses a function signature change only when the function is in
+  a cycle with other new or changed functions of the same fragment. A changed signature
+  that an unchanged stored function calls, and a self-recursive signature change, are
+  planned as a plain `redefine`; whether TypeDB then refuses them is open.
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time
   compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run
@@ -315,6 +320,7 @@ as do same-named databases on two TypeDB servers. Results stay correct, because 
 startup reconciles the index with the graph, but each alternation re-embeds the
 difference. A `gecko.toml` that still sets `[semantic_index] path` is refused by
 `gecko run` with a pointer to `dir`.
+Giving such names distinct files is deferred as N40.
 
 One handle, across all processes, saves a database's index file at a time: the one
 holding the exclusive lock on `<dir>/<database>.hnsw.lock`, taken when the handle opens.
