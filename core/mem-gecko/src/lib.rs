@@ -35,8 +35,9 @@ static MEM_SCHEMA: LazyLock<String> = LazyLock::new(|| {
     format!("{}\n{}", MEM_TYPES.trim_end(), functions_body)
 });
 
-/// The root type of the belief tier mem's writer owns.
-pub const BELIEF_TIER_ROOT: &str = "memory-item";
+/// The root types of the belief tier mem's writer owns: its memory items, and the
+/// agents and runs that own and write them.
+pub const BELIEF_TIER_ROOTS: &[&str] = &["memory-item", "agent", "doc-run"];
 
 /// Cognitive memory extension.
 pub struct MemGecko;

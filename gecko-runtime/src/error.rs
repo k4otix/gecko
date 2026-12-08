@@ -442,6 +442,10 @@ impl RuntimeError {
                 message: message(&err),
                 source: Some(Box::new(err)),
             },
+            DbError::DuplicateConceptId { .. } => RuntimeError::InvalidInput {
+                field: "concept_id".to_string(),
+                message: message(&err),
+            },
         }
     }
 
@@ -1264,5 +1268,21 @@ mod tests {
         );
         let err = RuntimeError::from_db(DbError::Query("boom".into()), "x", Some("ctx"));
         assert_eq!(err.to_string(), "ctx: TypeDB query error: boom");
+    }
+
+    #[test]
+    fn a_duplicate_concept_id_is_invalid_input() {
+        let err = RuntimeError::from_db(
+            DbError::DuplicateConceptId {
+                ids: vec!["a".into()],
+            },
+            "x",
+            Some("Failed to sync bundle"),
+        );
+        let RuntimeError::InvalidInput { field, message } = &err else {
+            panic!("expected InvalidInput, got {err:?}");
+        };
+        assert_eq!(field, "concept_id");
+        assert!(message.contains("ID(s) a"), "{message}");
     }
 }

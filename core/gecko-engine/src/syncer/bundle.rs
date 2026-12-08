@@ -52,6 +52,7 @@ use crate::db::router::{DbError, TypeDbRouter, classify, query_failed};
 use crate::db::surface::{BeliefTierSurface, belief_tier_fingerprint, belief_tier_surface};
 use crate::db::validate_schema_label;
 use crate::db::write_stamp::graph_datetime;
+use crate::okf::parser::duplicate_concept_ids;
 use crate::okf::types::{
     CitationOrigin, CitationTarget, OkfBundle, OkfCitation, OkfConcept, OkfSourceSignals,
     TypedAttrValue,
@@ -209,7 +210,7 @@ pub fn plan_sync(concepts: &[OkfConcept], existing: &HashMap<String, Option<Stri
 /// concept ([`DbError::TypeChangeShared`]) or a belief edge references it
 /// ([`DbError::TypeChangeReferenced`]).
 ///
-/// `belief_tier_root` names the root type of the belief tier, which the schema
+/// `belief_tier_roots` name the root types of the belief tier, which the schema
 /// must contain (otherwise [`DbError::Schema`]). A concept the sync would
 /// garbage-collect that plays a role in a belief-tier relation is retired instead
 /// ([`retire_concepts`]): it keeps its ID, the attributes its type requires, its
@@ -224,9 +225,9 @@ pub async fn sync_bundle(
     db: &mut TypeDbRouter,
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
-    sync_bundle_with(db, manifest, extension_writes, None, belief_tier_root).await
+    sync_bundle_with(db, manifest, extension_writes, None, belief_tier_roots).await
 }
 
 /// [`sync_bundle`], running `hook` after the extension writes, in the same
@@ -237,10 +238,10 @@ pub async fn sync_bundle_with(
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
     hook: Option<&dyn SyncHook>,
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
     let synced =
-        sync_in_one_transaction(db, manifest, extension_writes, hook, belief_tier_root).await;
+        sync_in_one_transaction(db, manifest, extension_writes, hook, belief_tier_roots).await;
     // A server lost inside the transaction is reported by a query, not the router.
     synced.map_err(|e| db.observe(e))
 }
@@ -260,7 +261,7 @@ async fn sync_in_one_transaction(
     manifest: &OkfBundle,
     extension_writes: &[GraphWrite],
     hook: Option<&dyn SyncHook>,
-    belief_tier_root: &str,
+    belief_tier_roots: &[&str],
 ) -> Result<SyncResult, DbError> {
     // One instant stamps the bundle's `synced-at` and any retirement in this sync.
     let now = Utc::now();
@@ -272,11 +273,17 @@ async fn sync_in_one_transaction(
     }) {
         return Err(DbError::InvalidTimeout { concept_id, value });
     }
+    // Refuse a repeated concept ID before opening the transaction: the plan keys
+    // concepts by ID.
+    let ids = duplicate_concept_ids(&manifest.concepts);
+    if !ids.is_empty() {
+        return Err(DbError::DuplicateConceptId { ids });
+    }
     let tx = db.begin_write().await?;
     let name = manifest.bundle_name.as_str();
 
     // 0. Fingerprint the belief tier before anything is read or written.
-    let surface = belief_tier_surface(&tx, belief_tier_root).await?;
+    let surface = belief_tier_surface(&tx, belief_tier_roots).await?;
     let before = belief_tier_fingerprint(&tx, &surface).await?;
 
     // 1. Read every stored concept with its hash and containing bundles.
@@ -452,9 +459,7 @@ async fn sync_in_one_transaction(
         return Err(DbError::BeliefTierWrite { changes });
     }
 
-    tx.commit()
-        .await
-        .map_err(|e| classify(e, DbError::Transaction))?;
+    tx.commit().await?;
 
     let result = SyncResult {
         concepts_inserted: plan.to_insert.len(),
@@ -1705,6 +1710,28 @@ mod tests {
         assert_eq!(json["links_attempted"], 7);
         let back: SyncResult = serde_json::from_value(json).unwrap();
         assert_eq!(back, result.clone());
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_concept_id_is_refused_before_connecting() {
+        // The address is unreachable: the refusal must come before any connection.
+        let mut db = TypeDbRouter::new(crate::db::router::DbConfig {
+            address: "127.0.0.1:1".to_string(),
+            ..Default::default()
+        });
+        let manifest = OkfBundle {
+            bundle_name: "b".to_string(),
+            concepts: vec![concept("x", "1"), concept("y", "2"), concept("x", "3")],
+            ..Default::default()
+        };
+        let err = sync_bundle(&mut db, &manifest, &[], &["memory-item"])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, DbError::DuplicateConceptId { ids } if ids == &["x"]),
+            "{err}"
+        );
+        assert!(!db.has_connected());
     }
 
     fn concept(id: &str, hash: &str) -> OkfConcept {

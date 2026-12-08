@@ -18,7 +18,7 @@ use gecko_engine::okf::types::{HierarchyEdge, OkfBundle, OkfLink, TypedAttrValue
 use gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::GraphWrite;
-use mem_gecko::{BELIEF_TIER_ROOT, MemGecko};
+use mem_gecko::{BELIEF_TIER_ROOTS, MemGecko};
 
 #[path = "common/belief.rs"]
 mod belief;
@@ -78,7 +78,7 @@ async fn test_bundle_sync() {
 
     let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
 
-    let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync bundle");
     assert_eq!(result.concepts_inserted, 1);
@@ -88,7 +88,7 @@ async fn test_bundle_sync() {
 
     // Re-syncing an unchanged bundle must be idempotent: the concept's
     // content hash matches, so it is skipped rather than re-inserted.
-    let result2 = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let result2 = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to re-sync bundle");
     assert_eq!(
@@ -118,7 +118,7 @@ The body has changed.
     )
     .unwrap();
     let edited = parse_bundle(temp_dir.path()).expect("Failed to re-parse bundle");
-    let result3 = sync_bundle(&mut db, &edited, &[], BELIEF_TIER_ROOT)
+    let result3 = sync_bundle(&mut db, &edited, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync edited bundle");
     assert_eq!(result3.concepts_updated, 1, "edited concept should update");
@@ -184,7 +184,7 @@ async fn failing_extension_write_rolls_back_the_whole_sync() {
     let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
 
     let bad = [GraphWrite::plain("insert $x isa no-such-type;")];
-    let result = sync_bundle(&mut db, &bundle, &bad, BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(&mut db, &bundle, &bad, BELIEF_TIER_ROOTS).await;
     assert!(
         result.is_err(),
         "a failing extension write must fail the sync"
@@ -267,7 +267,7 @@ async fn extension_write_into_the_belief_tier_is_refused() {
     )
     .expecting(1);
     let writes = [vec![raw], provenance::seed_provenance()].concat();
-    let result = sync_bundle(&mut db, &bundle, &writes, BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(&mut db, &bundle, &writes, BELIEF_TIER_ROOTS).await;
     let Err(DbError::BeliefTierWrite { changes }) = result else {
         panic!("expected BeliefTierWrite, got {result:?}");
     };
@@ -275,6 +275,8 @@ async fn extension_write_into_the_belief_tier_is_refused() {
     assert_eq!(
         labels,
         HashSet::from([
+            "agent",
+            "doc-run",
             "memory-item",
             "belief",
             "belief-validity",
@@ -291,6 +293,62 @@ async fn extension_write_into_the_belief_tier_is_refused() {
 }
 
 #[tokio::test]
+async fn an_extension_write_deleting_an_agent_is_refused() {
+    let test_db = TestDb::new("gecko_test_sync_agent_delete");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let tx = db.begin_write().await.expect("write tx");
+    tx.query("insert $a isa agent, has agent-id \"orphan\";")
+        .await
+        .expect("insert an orphan agent");
+    tx.commit().await.expect("commit the agent");
+
+    let temp_dir = TempDir::new().unwrap();
+    create_test_bundle(temp_dir.path());
+    let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
+    let delete = GraphWrite::single(
+        "given $aid: string; match $a isa agent, has agent-id == $aid; delete $a;",
+        vec!["aid".into()],
+        vec!["orphan".into()],
+    );
+    let result = sync_bundle(&mut db, &bundle, &[delete], BELIEF_TIER_ROOTS).await;
+    let Err(DbError::BeliefTierWrite { changes }) = result else {
+        panic!("expected BeliefTierWrite, got {result:?}");
+    };
+    let labels: HashSet<&str> = changes.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, HashSet::from(["agent"]));
+    assert_eq!(count(&mut db, "match $a isa agent;").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sync_waits_for_an_open_belief_write() {
+    let test_db = TestDb::new("gecko_test_sync_write_gate");
+    let mut db = test_db.router();
+    apply_core(&mut db, true).await;
+    let temp_dir = TempDir::new().unwrap();
+    create_test_bundle(temp_dir.path());
+    let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
+
+    // A belief writer's handle shares the router's single-writer gate.
+    let held = db
+        .graph_handle()
+        .await
+        .expect("graph handle")
+        .begin_write()
+        .await
+        .expect("held write");
+    let sync = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS);
+    tokio::pin!(sync);
+    tokio::select! {
+        result = &mut sync => panic!("the sync ran while a write held the gate: {result:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+    }
+    drop(held);
+    let result = sync.await.expect("the sync runs once the write ends");
+    assert_eq!(result.concepts_inserted, 1);
+}
+
+#[tokio::test]
 async fn sync_without_the_belief_tier_root_is_refused() {
     let test_db = TestDb::new("gecko_test_sync_no_root");
     let mut db = test_db.router();
@@ -300,7 +358,7 @@ async fn sync_without_the_belief_tier_root_is_refused() {
     create_test_bundle(temp_dir.path());
     let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
 
-    let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS).await;
     let Err(DbError::Schema(m)) = result else {
         panic!("expected a schema error, got {result:?}");
     };
@@ -322,7 +380,7 @@ async fn unknown_type_hint_is_refused_as_a_schema_error() {
         let mut bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
         bundle.concepts[0].type_hint = Some("no-such-type".into());
 
-        let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT).await;
+        let result = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS).await;
         let Err(DbError::Schema(m)) = result else {
             panic!("expected a schema error, got {result:?}");
         };
@@ -338,7 +396,7 @@ async fn unknown_type_hint_is_refused_as_a_schema_error() {
     let temp_dir = TempDir::new().unwrap();
     create_test_bundle(temp_dir.path());
     let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync bundle");
     let stored_hash = sole_file_hash(&mut db).await;
@@ -350,7 +408,7 @@ async fn unknown_type_hint_is_refused_as_a_schema_error() {
         name: "title".into(),
         value: TypedAttrValue::String("t".into()),
     }];
-    let result = sync_bundle(&mut db, &changed, &[], BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(&mut db, &changed, &[], BELIEF_TIER_ROOTS).await;
     let Err(DbError::Schema(m)) = result else {
         panic!("expected a schema error, got {result:?}");
     };
@@ -364,7 +422,7 @@ async fn unknown_type_hint_is_refused_as_a_schema_error() {
         changed.concepts[0].file_hash = format!("{stored_hash}-changed");
         changed.concepts[0].type_hint = Some(hint.into());
         assert!(changed.concepts[0].typed_attributes.is_empty());
-        let result = sync_bundle(&mut db, &changed, &[], BELIEF_TIER_ROOT).await;
+        let result = sync_bundle(&mut db, &changed, &[], BELIEF_TIER_ROOTS).await;
         let Err(DbError::Schema(m)) = result else {
             panic!("expected a schema error for type_hint {hint:?}, got {result:?}");
         };
@@ -407,7 +465,7 @@ async fn synced_with_referenced(
         parent_id: survivor.clone(),
         child_id: referenced.clone(),
     });
-    let r = sync_bundle(db, &full, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(db, &full, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync bundle");
     assert_eq!(r.concepts_inserted, 2);
@@ -493,7 +551,7 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
     let temp_dir = TempDir::new().unwrap();
     let (_full, referenced, dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
 
-    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("dropping a referenced concept retires it");
     assert_eq!(r.concepts_retired, 1);
@@ -545,7 +603,7 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
         "the belief edge still names the retired concept"
     );
 
-    let again = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    let again = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("re-sync with the concept still retired");
     assert_eq!(again.concepts_retired, 0);
@@ -559,11 +617,11 @@ async fn restoring_a_retired_concepts_file_unretires_it() {
     let mut db = test_db.router();
     let temp_dir = TempDir::new().unwrap();
     let (full, referenced, dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
-    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("retire");
 
-    let r = sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("restoring the file");
     assert_eq!(r.concepts_updated, 1);
@@ -608,7 +666,7 @@ async fn a_retired_concept_no_longer_referenced_is_deleted() {
     let mut db = test_db.router();
     let temp_dir = TempDir::new().unwrap();
     let (_full, referenced, dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
-    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("retire");
 
@@ -627,7 +685,7 @@ async fn a_retired_concept_no_longer_referenced_is_deleted() {
     }
     tx.commit().await.expect("commit raw delete");
 
-    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("GC of an unreferenced retired concept");
     assert_eq!(r.concepts_deleted, 1);
@@ -648,7 +706,7 @@ async fn retired_concept_gets_no_new_links_from_live_files() {
     let mut db = test_db.router();
     let temp_dir = TempDir::new().unwrap();
     let (_full, referenced, dropped) = synced_with_referenced(&mut db, temp_dir.path()).await;
-    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("retire");
 
@@ -663,7 +721,7 @@ async fn retired_concept_gets_no_new_links_from_live_files() {
         parent_id: survivor,
         child_id: referenced.clone(),
     });
-    sync_bundle(&mut db, &linking, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &linking, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync with edges to the retired concept");
     assert_eq!(plays(&mut db, &referenced, "concept-link").await, 0);
@@ -687,7 +745,7 @@ async fn a_dropped_concept_another_bundle_contains_is_released_not_retired() {
     .expect("raw beta containment");
     tx.commit().await.expect("commit beta containment");
 
-    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("release");
     assert_eq!(r.concepts_released, 1);
@@ -717,7 +775,7 @@ async fn one_sync_retires_two_linked_referenced_concepts_and_deletes_an_unrefere
     let mut third = with_third.concepts[0].clone();
     third.concept_id = unreferenced.clone();
     with_third.concepts.push(third);
-    let r = sync_bundle(&mut db, &with_third, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &with_third, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync the third concept");
     assert_eq!(r.concepts_inserted, 1);
@@ -727,7 +785,7 @@ async fn one_sync_retires_two_linked_referenced_concepts_and_deletes_an_unrefere
     emptied.links.clear();
     emptied.hierarchy.clear();
     emptied.citations.clear();
-    let r = sync_bundle(&mut db, &emptied, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &emptied, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("dropping every concept");
     assert_eq!(r.concepts_retired, 2);
@@ -771,7 +829,7 @@ async fn synced_untyped_a(db: &mut TypeDbRouter) -> (OkfBundle, TempDir) {
     assert_eq!(bundle.concepts.len(), 1);
     assert_eq!(bundle.concepts[0].concept_id, "a");
     assert!(bundle.concepts[0].type_hint.is_none());
-    let r = sync_bundle(db, &bundle, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("Failed to sync bundle");
     assert_eq!(r.concepts_inserted, 1);
@@ -854,7 +912,7 @@ async fn a_changed_type_hint_retypes_the_concept() {
     assert_ne!(second.concepts[0].file_hash, first.concepts[0].file_hash);
     second.concepts[0].type_hint = Some(RETYPE_PROBE.into());
 
-    let r = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("a changed type_hint retypes the concept");
     assert_eq!(r.concepts_updated, 1);
@@ -873,7 +931,7 @@ async fn a_changed_type_hint_with_an_unchanged_hash_still_retypes() {
     let mut second = first.clone();
     second.concepts[0].type_hint = Some(RETYPE_PROBE.into());
 
-    let r = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("a changed type_hint retypes the concept");
     assert_eq!(r.concepts_updated, 1);
@@ -881,7 +939,7 @@ async fn a_changed_type_hint_with_an_unchanged_hash_still_retypes() {
     assert_eq!(r.concepts_skipped, 0);
     assert_retyped(&mut db, &second, "First").await;
 
-    let again = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOT)
+    let again = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("re-sync of the retyped concept");
     assert_eq!(again.concepts_skipped, 1);
@@ -900,7 +958,7 @@ async fn a_changed_type_hint_on_a_referenced_concept_is_refused() {
     second.concepts[0].file_hash = format!("{stored_hash}-changed");
     second.concepts[0].type_hint = Some(RETYPE_PROBE.into());
 
-    let result = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOT).await;
+    let result = sync_bundle(&mut db, &second, &[], BELIEF_TIER_ROOTS).await;
     let Err(DbError::TypeChangeReferenced { ids }) = result else {
         panic!("expected TypeChangeReferenced, got {result:?}");
     };
@@ -943,7 +1001,7 @@ async fn a_document_linking_the_same_page_twice_gets_one_link() {
         ],
     );
     let bundle = parse_bundle(dir.path()).expect("parse");
-    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync");
     assert_eq!(r.links_attempted, 1, "attempted counts deduplicated rows");
@@ -967,7 +1025,7 @@ async fn a_document_linking_the_same_page_twice_gets_one_link() {
         ],
     );
     let edited = parse_bundle(dir.path()).expect("parse");
-    sync_bundle(&mut db, &edited, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &edited, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("re-sync");
     assert_eq!(count(&mut db, "match $l isa concept-link;").await, 1);
@@ -987,7 +1045,7 @@ async fn a_document_citing_the_same_url_twice_gets_one_citation() {
         )],
     );
     let bundle = parse_bundle(dir.path()).expect("parse");
-    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync");
     assert_eq!(r.citations_attempted, 1);
@@ -1018,7 +1076,7 @@ async fn garbage_collecting_a_concept_deletes_every_non_surface_relation_it_play
         }
         full
     };
-    sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync both concepts");
     // An extension relation between the two concepts that no memory item plays, so
@@ -1056,7 +1114,7 @@ async fn garbage_collecting_a_concept_deletes_every_non_surface_relation_it_play
 
     let mut dropped = full.clone();
     dropped.concepts.retain(|c| c.concept_id != "notes/a");
-    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &dropped, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("garbage-collecting a concept that plays extension relations commits");
     assert_eq!(r.concepts_deleted, 1);
@@ -1231,7 +1289,7 @@ async fn garbage_collecting_a_linked_concept_commits() {
         ],
     );
     let full = parse_bundle(dir.path()).expect("parse");
-    sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &full, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync both concepts");
     assert_eq!(count(&mut db, "match $l isa concept-link;").await, 1);
@@ -1240,7 +1298,7 @@ async fn garbage_collecting_a_linked_concept_commits() {
     // Dropping the link's target deletes the link with it.
     let mut no_target = full.clone();
     no_target.concepts.retain(|c| c.concept_id != "notes/b");
-    let r = sync_bundle(&mut db, &no_target, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &no_target, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("garbage-collecting a link target commits");
     assert_eq!(r.concepts_deleted, 1);
@@ -1250,7 +1308,7 @@ async fn garbage_collecting_a_linked_concept_commits() {
     // cites any more goes with it.
     let mut empty = no_target.clone();
     empty.concepts.retain(|c| c.concept_id != "notes/a");
-    let r = sync_bundle(&mut db, &empty, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &empty, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("garbage-collecting a citing concept commits");
     assert_eq!(r.concepts_deleted, 1);
@@ -1303,14 +1361,14 @@ async fn timeout_ms_round_trips() {
 
     write_timeout_bundle(dir.path(), "timeout-ms: 500");
     let bundle = parse_bundle(dir.path()).expect("parse");
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync");
     assert_eq!(stored_timeouts(&mut db).await, [500]);
 
     write_timeout_bundle(dir.path(), "timeout-ms: 750");
     let bundle = parse_bundle(dir.path()).expect("parse");
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("re-sync");
     assert_eq!(
@@ -1321,7 +1379,7 @@ async fn timeout_ms_round_trips() {
 
     write_timeout_bundle(dir.path(), "");
     let bundle = parse_bundle(dir.path()).expect("parse");
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("re-sync");
     assert!(
@@ -1340,7 +1398,7 @@ async fn an_out_of_range_timeout_is_refused_before_writing() {
     let mut bundle = parse_bundle(dir.path()).expect("parse");
     bundle.concepts[0].timeout_ms = Some(MAX_TIMEOUT_MS + 1);
 
-    let err = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let err = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect_err("an out-of-range timeout");
     assert!(
@@ -1375,7 +1433,7 @@ fn write_concept_with(dir: &Path, rel: &str, frontmatter: &str) {
 
 async fn sync_dir(db: &mut TypeDbRouter, dir: &Path) {
     let bundle = parse_bundle(dir).expect("parse");
-    sync_bundle(db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync");
 }
@@ -1689,7 +1747,7 @@ async fn a_concept_synced_by_the_previous_reader_is_rewritten() {
         .map(|b| format!("{b:02x}"))
         .collect();
     concept.provenance.trust_tier = Some(TrustTier::HumanReviewed);
-    sync_bundle(&mut db, &old, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &old, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("the previous reader's sync");
     assert_eq!(
@@ -1764,7 +1822,7 @@ async fn a_supersession_round_trips() {
     write_concept_with(dir.path(), "new.md", "title: New");
 
     let bundle = parse_bundle(dir.path()).expect("parse");
-    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    let r = sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync");
     assert_eq!(r.supersessions_attempted, 1, "{r:?}");
@@ -2180,7 +2238,7 @@ async fn the_openwiki_bundle_syncs_its_sources() {
         entries,
         "one citation per sources entry"
     );
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("openwiki/ syncs");
     assert_eq!(all_citations(&mut db).await, entries);
@@ -2318,13 +2376,13 @@ async fn a_sync_stamps_synced_at_and_a_resync_moves_it() {
     create_test_bundle(temp_dir.path());
     let bundle = parse_bundle(temp_dir.path()).expect("Failed to parse bundle");
 
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("first sync");
     let first = bundle_synced_at(&mut db).await;
     assert_eq!(first.len(), 1, "one synced-at after the first sync");
 
-    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("unchanged resync");
     let second = bundle_synced_at(&mut db).await;

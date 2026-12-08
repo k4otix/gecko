@@ -3,96 +3,213 @@
 //! Extracts markdown links and code fences from concept bodies, and resolves relative
 //! link paths to concept IDs.
 
-use regex::Regex;
-use std::sync::LazyLock;
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::types::{CitationOrigin, CitationTarget, OkfCitation, OkfLink, ScriptEngine};
 
-/// Matches markdown links `[text](target)`. Group 1 captures an optional leading `!`
-/// (marking an image link), group 2 the link text, group 3 the target.
-static LINK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(!?)\[([^\]]+)\]\(([^)]+)\)").unwrap());
+/// How a concept body is read (OKF §4.2): CommonMark with GFM tables and `[^label]`
+/// footnotes. Old-style footnotes report every reference, defined or not, so a
+/// reference to a label with no `sources` id can be warned about.
+const OKF_MARKDOWN: Options = Options::ENABLE_TABLES.union(Options::ENABLE_OLD_FOOTNOTES);
 
-/// Matches fenced code blocks, capturing the info-string language tag (group 1)
-/// and the block body (group 2). A fence with no line inside is tried first, and
-/// only a bare closing line ends it, so a fence line carrying an info string is
-/// body text; the body is then absent. Extra info-string tokens after the language
-/// are ignored; an untagged fence yields an empty language.
-static CODE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"```(\w*)[^\n]*\n(?:```[ \t\r]*(?:\n|\z)|([\s\S]*?)\n```)").unwrap()
-});
+/// The Markdown events of a body, each with its source range.
+fn events(body: &str) -> pulldown_cmark::OffsetIter<'_> {
+    Parser::new_ext(body, OKF_MARKDOWN).into_offset_iter()
+}
 
 /// Extracts internal concept links and external citations from a markdown body, resolving
-/// internal targets relative to the source concept.
+/// internal targets relative to the source concept. Only `[text](target)` and
+/// reference-style links are links (OKF §6.1): autolinks, images and anything in code
+/// or raw HTML are not.
 pub fn extract_links(body: &str, source_concept_id: &str) -> (Vec<OkfLink>, Vec<OkfCitation>) {
     let mut links = Vec::new();
     let mut citations = Vec::new();
+    // The open link's target and the text read so far, and how many images enclose
+    // the current event (a link in alt text is not a link).
+    let mut open: Option<(String, String)> = None;
+    let mut images = 0usize;
 
-    for cap in LINK_RE.captures_iter(body) {
-        if &cap[1] == "!" {
-            continue; // image link, not a markdown link
-        }
-        let text = cap[2].trim();
-        let target = cap[3].trim();
-
-        if target.starts_with("http://") || target.starts_with("https://") {
-            // External citation
-            citations.push(OkfCitation {
-                source_id: source_concept_id.to_string(),
-                target: CitationTarget::External(target.to_string()),
-                origin: CitationOrigin::BodyLink {
-                    link_text: text.to_string(),
-                },
-            });
-        } else if target.ends_with(".md") || target.contains(".md#") || target.contains(".md?") {
-            // Internal concept link
-            let Some(target_id) = resolve_relative_path(target, source_concept_id) else {
-                continue; // climbs out of the bundle: a tolerated broken link
-            };
-            links.push(OkfLink {
-                source_id: source_concept_id.to_string(),
-                target_id,
-                link_text: text.to_string(),
-            });
+    for (event, _) in events(body) {
+        match event {
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images = images.saturating_sub(1),
+            Event::Start(Tag::Link {
+                link_type:
+                    LinkType::Inline | LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                dest_url,
+                ..
+            }) if images == 0 => open = Some((dest_url.to_string(), String::new())),
+            Event::Text(t) | Event::Code(t) => {
+                if let Some((_, text)) = &mut open {
+                    text.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, text)) = &mut open {
+                    text.push(' ');
+                }
+            }
+            Event::End(TagEnd::Link) if images == 0 => {
+                if let Some((target, text)) = open.take() {
+                    classify_link(
+                        target.trim(),
+                        text.trim(),
+                        source_concept_id,
+                        &mut links,
+                        &mut citations,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
     (links, citations)
 }
 
-/// A fenced code block: its language tag (empty when the fence is untagged) and
-/// its body, both trimmed.
+/// Records one link: an `http(s)` target is a citation, a `.md` target that resolves
+/// inside the bundle a concept link, anything else nothing.
+fn classify_link(
+    target: &str,
+    text: &str,
+    source_concept_id: &str,
+    links: &mut Vec<OkfLink>,
+    citations: &mut Vec<OkfCitation>,
+) {
+    if target.starts_with("http://") || target.starts_with("https://") {
+        citations.push(OkfCitation {
+            source_id: source_concept_id.to_string(),
+            target: CitationTarget::External(target.to_string()),
+            origin: CitationOrigin::BodyLink {
+                link_text: text.to_string(),
+            },
+        });
+    } else if (target.ends_with(".md") || target.contains(".md#") || target.contains(".md?"))
+        && let Some(target_id) = resolve_relative_path(target, source_concept_id)
+    {
+        // A target that climbs out of the bundle is a tolerated broken link.
+        links.push(OkfLink {
+            source_id: source_concept_id.to_string(),
+            target_id,
+            link_text: text.to_string(),
+        });
+    }
+}
+
+/// A fenced code block: its language tag (the leading word characters of its info
+/// string, empty when the fence is untagged), its body, both trimmed, and whether a closing fence
+/// ends it (an unclosed fence runs to the end of the body).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeFence {
     pub lang: String,
     pub code: String,
+    pub closed: bool,
 }
 
-/// Extracts every fenced code block with its language tag, in document order.
+/// Extracts every fenced code block (backtick or tilde) with its language tag, in
+/// document order. Indented code blocks are not fences.
 pub fn extract_code_fences(body: &str) -> Vec<CodeFence> {
-    CODE_BLOCK_RE
-        .captures_iter(body)
-        .map(|cap| CodeFence {
-            lang: cap[1].trim().to_string(),
-            code: cap.get(2).map_or("", |m| m.as_str()).trim().to_string(),
-        })
-        .collect()
+    let mut fences = Vec::new();
+    let mut open: Option<OpenFence> = None;
+    for (event, range) in events(body) {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let word = info.split_whitespace().next().unwrap_or("");
+                let lang = word
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                open = OpenFence::new(lang, body, range.start);
+            }
+            Event::Text(t) => {
+                if let Some(fence) = &mut open {
+                    fence.code.push_str(&t);
+                    fence.content_end = fence.content_end.max(range.end);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(fence) = open.take() {
+                    fences.push(fence.finish(body, range.end));
+                }
+            }
+            _ => {}
+        }
+    }
+    fences
 }
 
-/// Extracts a concept's executable program: the fenced code blocks whose language
-/// resolves to `engine`, concatenated in document order (one program per concept).
+/// A fenced code block being read.
+struct OpenFence {
+    lang: String,
+    code: String,
+    /// The opening fence's character and run length.
+    fence: (char, usize),
+    /// The end of the content read so far: past the opening line, then past the last
+    /// text the parser emitted.
+    content_end: usize,
+}
+
+impl OpenFence {
+    /// The fence whose opening line starts the block at `start`, or `None` when that
+    /// line holds no fence run.
+    fn new(lang: &str, body: &str, start: usize) -> Option<Self> {
+        let block = &body[start..];
+        let line_end = block.find(['\n', '\r']).unwrap_or(block.len());
+        let first = &block[..line_end];
+        let run_start = first.find(['`', '~'])?;
+        let fence_char = first[run_start..].chars().next()?;
+        let run = first[run_start..]
+            .chars()
+            .take_while(|&c| c == fence_char)
+            .count();
+        let after_line = match &block.as_bytes()[line_end..] {
+            [b'\r', b'\n', ..] => line_end + 2,
+            [_, ..] => line_end + 1,
+            [] => line_end,
+        };
+        Some(Self {
+            lang: lang.to_string(),
+            code: String::new(),
+            fence: (fence_char, run),
+            content_end: start + after_line,
+        })
+    }
+
+    /// The finished fence for a block ending at `end`. It is closed when the source
+    /// the parser did not emit as content holds a closing run: the opening fence's
+    /// character, at least as long as the opening run, alone on its line once the
+    /// container prefix (spaces, tabs, `>`) and trailing whitespace are removed.
+    fn finish(self, body: &str, end: usize) -> CodeFence {
+        let (fence_char, run) = self.fence;
+        let tail = body.get(self.content_end..end).unwrap_or("");
+        let closed = tail.split(['\n', '\r']).any(|line| {
+            let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+            line.chars().count() >= run && line.chars().all(|c| c == fence_char)
+        });
+        CodeFence {
+            lang: self.lang,
+            code: self.code.trim().to_string(),
+            closed,
+        }
+    }
+}
+
+/// Extracts a concept's executable program: the closed fenced code blocks whose
+/// language resolves to `engine`, concatenated in document order (one program per
+/// concept).
 ///
 /// Fences in any other language — a *different* engine, or a non-executable
 /// language like `python`/`sql`/`mermaid` — are treated as documentation and
 /// skipped, which is what lets a concept interleave prose, illustrative snippets,
-/// and its actual program. Blank fences are skipped too. Returns `None` when the
-/// concept declares no engine, or declares one but has no non-blank matching fence.
+/// and its actual program. Blank fences are skipped too, and so is an unclosed
+/// fence, so trailing prose never runs as code. Returns `None` when the concept
+/// declares no engine, or declares one but has no non-blank closed matching fence.
 pub fn extract_program(body: &str, engine: Option<&ScriptEngine>) -> Option<String> {
     let engine = engine?;
     let parts: Vec<String> = extract_code_fences(body)
         .into_iter()
-        .filter(|f| ScriptEngine::from_lang(&f.lang).as_ref() == Some(engine))
-        .filter(|f| !f.code.trim().is_empty())
+        .filter(|f| f.closed && ScriptEngine::from_lang(&f.lang).as_ref() == Some(engine))
+        .filter(|f| !f.code.is_empty())
         .map(|f| f.code)
         .collect();
     if parts.is_empty() {
@@ -183,111 +300,18 @@ fn decode_segment(raw: &str) -> Option<String> {
 }
 
 /// Each distinct footnote reference label (`[^label]`) of a Markdown body, in the order
-/// first seen. It skips fenced code (three or more backticks or tildes, closed by a
-/// fence of the same character at least as long; an unclosed fence runs to the end),
-/// lines indented four columns or more, code spans within a line, and the label that
-/// opens a `[^label]:` definition line.
-/// A reference in a definition's text is still read.
+/// first seen, defined or not. References in code or raw HTML are not read, nor is the
+/// label that opens a `[^label]:` definition; a reference in a definition's text is.
 pub fn footnote_labels(body: &str) -> Vec<String> {
     let mut labels: Vec<String> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    for line in body.lines() {
-        // A line indented four columns or more (a tab reaching the next multiple of
-        // four) is an indented code block, or code nested under a list item: skipped.
-        let indent = line
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .fold(
-                0,
-                |col, c| if c == '\t' { col / 4 * 4 + 4 } else { col + 1 },
-            );
-        if indent > 3 {
-            continue;
-        }
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        let run = |c: char| trimmed.chars().take_while(|&x| x == c).count();
-        // A backtick fence's info string holds no backtick (CommonMark), so a one-line
-        // ```` ```code``` ```` span opens nothing.
-        let opener = ['`', '~']
-            .into_iter()
-            .map(|c| (c, run(c)))
-            .find(|&(c, n)| n >= 3 && (c == '~' || !trimmed[n..].contains('`')));
-        match (fence, opener) {
-            (None, Some(open)) => {
-                fence = Some(open);
-                continue;
-            }
-            (Some((c, n)), Some((oc, on)))
-                if c == oc && on >= n && trimmed[on..].trim().is_empty() =>
-            {
-                fence = None;
-                continue;
-            }
-            (Some(_), _) => continue,
-            (None, None) => {}
-        }
-        let text = match trimmed.strip_prefix("[^") {
-            Some(rest) => match rest.find("]:") {
-                Some(end) if is_label(&rest[..end]) => &rest[end + 2..],
-                _ => line,
-            },
-            None => line,
-        };
-        for label in references(text) {
-            if !labels.iter().any(|l| l == label) {
-                labels.push(label.to_string());
-            }
+    for (event, _) in events(body) {
+        if let Event::FootnoteReference(label) = event
+            && !labels.iter().any(|l| l == &*label)
+        {
+            labels.push(label.to_string());
         }
     }
     labels
-}
-
-/// Whether `s` can be a footnote label: non-empty, without whitespace or brackets.
-fn is_label(s: &str) -> bool {
-    !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c == '[' || c == ']')
-}
-
-/// The `[^label]` references of one line outside its code spans.
-fn references(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let n = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let after = i + n;
-            // A code span closes at the next run of exactly `n` backticks.
-            let mut j = after;
-            let mut close = None;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let m = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                    if m == n {
-                        close = Some(j + m);
-                        break;
-                    }
-                    j += m;
-                } else {
-                    j += 1;
-                }
-            }
-            i = close.unwrap_or(after);
-            continue;
-        }
-        // `[`, `^` and `]` are ASCII, so these byte offsets are char boundaries.
-        if bytes[i..].starts_with(b"[^")
-            && let Some(end) = bytes[i + 2..].iter().position(|&b| b == b']')
-        {
-            let label = &line[i + 2..i + 2 + end];
-            if is_label(label) {
-                found.push(label);
-                i += 3 + end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    found
 }
 
 /// Whether a link target or path field value is an absolute URL (OKF §6, rule 1).
@@ -581,9 +605,11 @@ And [Config](config.md#section)."#;
     }
 
     #[test]
-    fn indented_lines_are_code_and_skipped() {
+    fn indented_code_is_skipped_but_a_list_paragraph_is_read() {
+        // A tab-indented line after a list item continues the item (CommonMark), so its
+        // reference is read; code indented past the item's content is skipped.
         let body = "Para.[^a]\n\n    let re = \"[^a-z]\";\n\n- item\n\n      ```\n      [^b-c]\n      ```\n\tx[^tab]\n";
-        assert_eq!(footnote_labels(body), ["a"]);
+        assert_eq!(footnote_labels(body), ["a", "tab"]);
     }
 
     #[test]
@@ -609,6 +635,153 @@ And [Config](config.md#section)."#;
     fn an_unclosed_fence_hides_the_rest() {
         let body = "Before.[^a]\n````\n[^b]\n```\n[^c]\n";
         assert_eq!(footnote_labels(body), ["a"]);
+    }
+
+    fn link_targets(body: &str) -> Vec<String> {
+        extract_links(body, "root")
+            .0
+            .into_iter()
+            .map(|l| l.target_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_fence_line_with_trailing_text_does_not_close_a_fence() {
+        assert_eq!(
+            fences("```js\nfoo\n```bar\nbaz\n```\n"),
+            [pair("js", "foo\n```bar\nbaz")]
+        );
+    }
+
+    #[test]
+    fn links_in_code_are_not_links() {
+        let body =
+            "`[span](a.md)`\n\n```\n[block](b.md)\n```\n\n    [indented](c.md)\n\n[real](d.md)\n";
+        assert_eq!(link_targets(body), ["d"]);
+    }
+
+    #[test]
+    fn a_link_with_a_title_resolves() {
+        assert_eq!(link_targets("[a](a.md \"A title\")"), ["a"]);
+    }
+
+    #[test]
+    fn reference_style_links_are_links() {
+        let body = "[full][r] and [r][] and [r]\n\n[r]: target.md\n";
+        assert_eq!(link_targets(body), ["target", "target", "target"]);
+    }
+
+    #[test]
+    fn autolinks_are_not_citations() {
+        let (_, citations) = extract_links("<https://example.com> and [x](https://a.b)", "root");
+        let targets: Vec<_> = citations.iter().map(|c| c.target.clone()).collect();
+        assert_eq!(targets, [CitationTarget::External("https://a.b".into())]);
+    }
+
+    #[test]
+    fn an_image_inside_a_link_keeps_the_link() {
+        let (links, _) = extract_links("[![badge](b.png) docs](y.md)", "root");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target_id, "y");
+        assert_eq!(links[0].link_text, "badge docs");
+    }
+
+    #[test]
+    fn a_line_break_in_link_text_is_a_space() {
+        let (links, _) = extract_links("[two\nlines](t.md)", "root");
+        assert_eq!(links[0].link_text, "two lines");
+    }
+
+    #[test]
+    fn an_unencoded_space_in_a_target_is_not_a_link() {
+        assert!(link_targets("[a](my file.md)").is_empty());
+        assert_eq!(link_targets("[a](my%20file.md)"), ["my file"]);
+    }
+
+    #[test]
+    fn markdown_inside_a_raw_html_block_is_not_read() {
+        let body = "<details>\ntext [l](h.md) [^n]\n</details>\n\n[out](o.md)\n";
+        assert_eq!(link_targets(body), ["o"]);
+        assert!(footnote_labels(body).is_empty());
+    }
+
+    #[test]
+    fn tilde_fences_are_fences() {
+        assert_eq!(fences("~~~js title=x\nq()\n~~~\n"), [pair("js", "q()")]);
+    }
+
+    #[test]
+    fn an_unclosed_fence_is_not_a_program() {
+        let body = "```js\nconsole.log(1)\nand then prose\n";
+        assert!(extract_program(body, Some(&ScriptEngine::QuickJs)).is_none());
+        assert_eq!(
+            extract_program(
+                "```js\nx()\n```\n```js\ny()\n",
+                Some(&ScriptEngine::QuickJs)
+            )
+            .as_deref(),
+            Some("x()")
+        );
+    }
+
+    #[test]
+    fn a_fence_ending_in_content_is_unclosed() {
+        let js = Some(&ScriptEngine::QuickJs);
+        for body in [
+            "````js\ncode()\n```",             // shorter than the opener
+            "````js\ncode()\n```\nprose\n```", // shorter, then prose
+            "```js\ncode()\n    ```",          // indented four: content
+            "~~~js\ncode()\n> ~~~",            // `>` is content here
+            "```js\ncode()\n```\t\n",          // not a closer to the parser
+            "> ```js\n> code()\nprose\n",      // cut off by its container
+        ] {
+            assert_eq!(extract_program(body, js), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_closed_fence_is_a_program() {
+        let js = Some(&ScriptEngine::QuickJs);
+        for (body, code) in [
+            ("```js\ncode()\n````\n", "code()"),
+            ("- ```js\n  code()\n  ```\n", "code()"),
+            ("> ```js\n> code()\n> ```\n", "code()"),
+            ("```js\r\ncode()\r\n```\r\n", "code()"),
+            ("```js\ncode()\n```", "code()"),
+            // The last content line looks like a closer, but the real closer follows.
+            ("```js\ncode()\n    ```\n```\n", "code()\n    ```"),
+            ("```js\ncode()\n> ```\n```\n", "code()\n> ```"),
+            ("```js\ncode()\n```\t\n```\n", "code()\n```"),
+            ("````js\ncode()\n```\n````\n", "code()\n```"),
+        ] {
+            assert_eq!(extract_program(body, js).as_deref(), Some(code), "{body:?}");
+        }
+        assert!(extract_code_fences("```js\n```\n")[0].closed);
+        // pulldown-cmark ends no fence opener at a bare `\r`: the opener is paragraph text.
+        assert!(extract_program("```js\rcode()\r```\r", js).is_none());
+    }
+
+    #[test]
+    fn the_language_is_the_word_prefix_of_the_info_string() {
+        assert_eq!(fences("```js{1}\nx\n```\n")[0].0, "js");
+        assert_eq!(fences("```js,ignore\nx\n```\n")[0].0, "js");
+        assert_eq!(fences("```c++\nx\n```\n")[0].0, "c");
+    }
+
+    #[test]
+    fn a_link_inside_image_alt_text_is_not_a_link() {
+        assert!(link_targets("![a [b](y.md)](i.png)").is_empty());
+    }
+
+    #[test]
+    fn an_undefined_footnote_reference_is_still_read() {
+        assert_eq!(footnote_labels("Claim.[^nodef]\n"), ["nodef"]);
+    }
+
+    #[test]
+    fn footnotes_in_tables_and_lists_are_read() {
+        let body = "| a | b |\n|---|---|\n| x[^t] | y |\n\n- item[^l]\n";
+        assert_eq!(footnote_labels(body), ["t", "l"]);
     }
 
     #[test]

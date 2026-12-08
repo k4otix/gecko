@@ -63,7 +63,7 @@ pub async fn sync_stix_fixture(db: &TestDb, stix: &str, what: &str) {
         &mut router,
         &manifest,
         &cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOT,
+        mem_gecko::BELIEF_TIER_ROOTS,
     )
     .await
     .unwrap_or_else(|e| panic!("sync {what}: {e:?}"));

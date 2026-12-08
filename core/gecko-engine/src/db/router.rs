@@ -92,6 +92,11 @@ pub enum DbError {
     )]
     InvalidTimeout { concept_id: String, value: u64 },
 
+    /// A sync shipped more than one concept with the same ID; `ids` lists each,
+    /// sorted. Nothing was written.
+    #[error("the bundle carries more than one concept with ID(s) {}", ids.join(", "))]
+    DuplicateConceptId { ids: Vec<String> },
+
     /// A sync changed the `type_hint` of concepts another bundle also contains, and
     /// replacing such a concept would drop that bundle's containment. `ids` lists
     /// every such concept, sorted, as (concept id, stored type, new type). Nothing
@@ -903,15 +908,11 @@ impl TypeDbRouter {
         Ok(())
     }
 
-    /// Begins a write transaction. Caller must commit it.
-    pub async fn begin_write(&mut self) -> Result<Transaction, DbError> {
-        let db_name = self.config.database.clone();
-        let driver = self.driver().await?;
-
-        driver
-            .transaction(&db_name, TransactionType::Write)
-            .await
-            .map_err(driver.failed(DbError::Transaction))
+    /// Begins a write transaction through this database's single-writer gate (see
+    /// [`GraphHandle::begin_write`]), so it never overlaps a belief write. Caller must
+    /// commit it.
+    pub async fn begin_write(&mut self) -> Result<WriteTransaction, DbError> {
+        self.graph_handle().await?.begin_write().await
     }
 
     /// Begins a schema transaction, bypassing [`apply_schema`](Self::apply_schema)'s
@@ -1036,13 +1037,21 @@ impl GraphHandle {
 
 /// A write transaction bound to the single-writer gate.
 ///
-/// Run statements against [`transaction`](Self::transaction), then
-/// [`commit`](Self::commit). The gate permit is released only when this value is
+/// Run statements against [`transaction`](Self::transaction) (or through `Deref`, as
+/// on a [`Transaction`]), then [`commit`](Self::commit). The gate permit is released only when this value is
 /// dropped — after the commit completes — so no other writer can start mid-batch.
 pub struct WriteTransaction {
     tx: Transaction,
     lease: Lease,
     _permit: OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for WriteTransaction {
+    type Target = Transaction;
+
+    fn deref(&self) -> &Transaction {
+        &self.tx
+    }
 }
 
 impl WriteTransaction {

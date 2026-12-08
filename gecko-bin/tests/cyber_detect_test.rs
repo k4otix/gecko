@@ -80,7 +80,7 @@ async fn seed_detection_graph(test_db: &TestDb) {
     )
     .expect("write playbook");
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
-    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
@@ -442,7 +442,7 @@ async fn sync_playbooks(test_db: &TestDb, logic_ids: &[&str]) {
     }
     let playbooks = parse_bundle(dir.path()).expect("parse playbook bundle");
     let mut db = test_db.router();
-    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOT)
+    sync_bundle(&mut db, &playbooks, &[], mem_gecko::BELIEF_TIER_ROOTS)
         .await
         .expect("sync playbook bundle");
 }
@@ -470,7 +470,7 @@ async fn resync_attack(test_db: &TestDb, json: &str) {
         &mut db,
         &manifest,
         &cyber_gecko::stix::cyber_post_sync(&rels),
-        mem_gecko::BELIEF_TIER_ROOT,
+        mem_gecko::BELIEF_TIER_ROOTS,
     )
     .await
     .expect("re-sync the ATT&CK bundle");
@@ -484,7 +484,7 @@ async fn sync_sensor_file(test_db: &TestDb, yaml: &str, bundle_name: &str) {
         &mut db,
         &sensors::to_okf(&file, bundle_name),
         &[],
-        mem_gecko::BELIEF_TIER_ROOT,
+        mem_gecko::BELIEF_TIER_ROOTS,
     )
     .await
     .expect("sync the sensor file");

@@ -65,10 +65,19 @@ proven through the real sandbox against live TypeDB.
   `sync_bundle` must apply the current schema first, since a database without
   `retired-at` cannot retire a concept. `gecko run` works on a database without
   `retired-at`, where no concept can be retired.
-- **Cost.** Every sync reads the surface and takes two fingerprints: nine reads
-  in all, since each fingerprint is one grouped count per measure. With mem and
-  cyber composed, in a debug build on near-empty databases, the guard took a
-  median of about 4.3 ms per sync (23 syncs). The cost grows with the belief
+- **Guarded types.** The guard counts mem's whole tier: the subtypes of
+  `memory-item`, `agent` and `doc-run` (`mem_gecko::BELIEF_TIER_ROOTS`), and every
+  relation one of whose roles only they play.
+- **One writer.** A sync holds the database's single-writer gate for its whole
+  transaction, so an in-process belief write on that database waits for it: up to
+  about 155 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.5 s for
+  a re-sync). In `gecko-server`, `DbLocks` already refuses such a write with `409`
+  while a sync job runs.
+- **Cost.** Every sync reads the surface (one closure read per root, then its role
+  players and attribute owners) and takes two fingerprints: eleven reads in all with
+  mem's three roots, since each fingerprint is one grouped count per measure. With mem
+  and cyber composed, in a debug build on near-empty databases, the guard took a
+  median of about 4.3 ms per sync (23 syncs, measured when it read one root). The cost grows with the belief
   tier, because each read scans its instances.
 
 ## Schema constraints and rebuilds
@@ -146,6 +155,19 @@ whatever `okf_version` a bundle declares. Designs:
 `docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md` and
 `docs/superpowers/specs/2026-11-28-okf-v03-sources-design.md`.
 
+- **The body is CommonMark.** A concept body is read as CommonMark with GFM tables and
+  `[^label]` footnotes (OKF §4.2). Links are `[text](target)` and reference-style links;
+  autolinks (`<https://…>`), images, and anything in code or a raw HTML block (such as
+  `<details>` with no blank line inside) are not. A fence's language is the leading
+  word characters of its info string (```` ```js{1} ```` is `js`). A fence with no closing
+  line runs to the end of the body and is never part of a program. A footnote reference is read
+  whether or not it has a definition, so a typo still warns.
+- **Frontmatter is capped at 1 MiB.** A concept's larger frontmatter fails the parse
+  (`FrontmatterTooLarge`); the bundle index's is warned about and not recorded.
+- **Concept file names must make exact IDs.** A concept file whose bundle-relative path is
+  not valid UTF-8 or holds a `\` fails the parse (`InvalidConceptPath`), and two concepts
+  with one ID fail it too (`DuplicateConceptId`); a sync refuses a manifest with a repeated
+  ID before writing anything.
 - **A malformed value is warned about, not refused.** `title`, `description`, `resource`,
   `generated`, `timestamp`, `verified`, `status`, `stale_after`, `tags`, `sources` and
   `usage_window` follow OKF §11.2: a value the parser can't
@@ -168,7 +190,7 @@ whatever `okf_version` a bundle declares. Designs:
 - **The first sync after a reader change rewrites every Markdown concept once.** The
   change-detection hash is salted with `OKF_READ_VERSION`, so that sync reports each concept
   as updated, at the cost of one full sync per bundle. Cyber's STIX and sensor imports hash
-  their own way and are not rewritten. The reader version is `3`.
+  their own way and are not rewritten. The reader version is `4`.
 - **Which `.md` files are concepts.** A file needs frontmatter with a non-empty `type` (§3.2).
   - One without frontmatter (a `README.md`) is skipped quietly.
   - One that is not valid UTF-8, has no `type`, or has an unclosed `---`, is skipped with a
@@ -245,10 +267,10 @@ whatever `okf_version` a bundle declares. Designs:
   concept whose `sources` is present gets none from its body, even when `sources` can't be
   read (`sources: 5`) or every entry is skipped.
 - **Footnotes are checked, not stored.** In a concept whose sources declare an `id`, a
-  `[^label]` that matches none, compared exactly, is warned about once. Fenced code, lines
-  indented four columns or more, code spans and the label opening a `[^label]:` definition are
-  skipped. Code spans are matched within one line, and a footnote in a paragraph indented that
-  deep under a list item is not checked. A concept whose sources declare no `id` uses plain GFM footnotes and is
+  `[^label]` that matches none, compared exactly, is warned about once, whether or not it has
+  a definition. References are read as CommonMark reads them: one in code (fenced, indented or
+  a span, across lines too) or in a raw HTML block is not checked, nor is the label opening a
+  `[^label]:` definition, while one in a list item's paragraph is. A concept whose sources declare no `id` uses plain GFM footnotes and is
   never warned.
 - **One path rule for links and path fields** (§6). A value with a URI scheme is a URL. Else a
   `#fragment` and then a `?query` are stripped, and each `/` segment is percent-decoded; an

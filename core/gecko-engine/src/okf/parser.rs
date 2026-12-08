@@ -3,8 +3,8 @@
 //! Reads markdown files with YAML frontmatter, extracts typed metadata, code blocks, and
 //! links, and assembles bundles from directory trees.
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -51,6 +51,18 @@ pub enum ParseError {
     )]
     MissingProgram { path: String, engine: String },
 
+    #[error("Concept file '{path}' {reason}, so it has no concept ID")]
+    InvalidConceptPath { path: String, reason: &'static str },
+
+    #[error("Concept ID(s) {} are derived from more than one file", ids.join(", "))]
+    DuplicateConceptId { ids: Vec<String> },
+
+    #[error(
+        "Concept file '{path}' has {bytes} bytes of frontmatter; at most {max} are read",
+        max = MAX_FRONTMATTER_BYTES
+    )]
+    FrontmatterTooLarge { path: String, bytes: usize },
+
     #[error("YAML parsing error in '{path}': {source}")]
     Yaml {
         path: String,
@@ -61,8 +73,10 @@ pub enum ParseError {
 /// Derives a concept ID from a file path relative to the bundle root.
 ///
 /// The concept ID is the pure OKF bundle-relative path with the `.md` extension
-/// removed and no namespace prefix, matching the OKF spec exactly. IDs must not
-/// collide across the bundles that share a database; a colliding sync is refused.
+/// removed and no namespace prefix, matching the OKF spec exactly. Each path
+/// component must be valid UTF-8 without a `\`, so two files never share an ID. IDs
+/// must not collide across the bundles that share a database; a colliding sync is
+/// refused.
 ///
 /// # Example
 /// ```
@@ -70,23 +84,64 @@ pub enum ParseError {
 /// use gecko_engine::okf::parser::file_to_concept_id;
 ///
 /// assert_eq!(
-///     file_to_concept_id(Path::new("bundle/tables/orders.md"), Path::new("bundle")),
+///     file_to_concept_id(Path::new("bundle/tables/orders.md"), Path::new("bundle")).unwrap(),
 ///     "tables/orders"
 /// );
 /// ```
-pub fn file_to_concept_id(file_path: &Path, bundle_root: &Path) -> String {
+pub fn file_to_concept_id(file_path: &Path, bundle_root: &Path) -> Result<String, ParseError> {
+    let invalid = |reason| ParseError::InvalidConceptPath {
+        path: file_path.display().to_string(),
+        reason,
+    };
+    let outside = "is not under the bundle root";
     let relative = file_path
         .strip_prefix(bundle_root)
-        .expect("file_path must be under bundle_root");
-
-    // Strip the .md extension and convert to forward-slash posix path
-    let without_ext = relative.with_extension("");
-    to_posix_string(&without_ext)
+        .map_err(|_| invalid(outside))?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(invalid(outside));
+        };
+        let part = part.to_str().ok_or_else(|| invalid("is not valid UTF-8"))?;
+        if part.contains('\\') {
+            return Err(invalid("contains a backslash"));
+        }
+        parts.push(part);
+    }
+    let last = parts.last_mut().ok_or_else(|| invalid(outside))?;
+    *last = last.strip_suffix(".md").unwrap_or(last);
+    Ok(parts.join("/"))
 }
 
-/// Converts a path to a forward-slash ("posix") string, regardless of platform.
-fn to_posix_string(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+/// Every concept ID that more than one of `concepts` carries, sorted.
+pub fn duplicate_concept_ids(concepts: &[OkfConcept]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let duplicates: BTreeSet<&str> = concepts
+        .iter()
+        .map(|c| c.concept_id.as_str())
+        .filter(|id| !seen.insert(*id))
+        .collect();
+    duplicates.into_iter().map(str::to_string).collect()
+}
+
+/// The hierarchy edges of one concept: the root edge `("", id)` for a root-level
+/// concept, otherwise an edge from each directory to the next one down the ID's
+/// path, ending at the concept. A top-level directory has no root edge.
+fn hierarchy_edges(concept_id: &str) -> Vec<HierarchyEdge> {
+    let edge = |parent: &str, child: &str| HierarchyEdge {
+        parent_id: parent.to_string(),
+        child_id: child.to_string(),
+    };
+    if !concept_id.contains('/') {
+        return vec![edge("", concept_id)];
+    }
+    let mut edges = Vec::new();
+    let mut child = concept_id;
+    while let Some((parent, _)) = child.rsplit_once('/') {
+        edges.push(edge(parent, child));
+        child = parent;
+    }
+    edges
 }
 
 /// Wraps an I/O error with the path that triggered it.
@@ -110,7 +165,7 @@ pub fn is_reserved_file(file_path: &Path) -> bool {
 /// The version of how this parser reads an OKF file, salted into every concept's
 /// `file-hash`. Bump it whenever a parser change alters what an unchanged file stores:
 /// every stored hash then differs once, so the next sync re-reads each file.
-pub const OKF_READ_VERSION: &str = "3";
+pub const OKF_READ_VERSION: &str = "4";
 
 /// A concept's change-detection hash: SHA-256 over [`OKF_READ_VERSION`], a NUL
 /// separator, then the file's raw bytes, as lowercase hex.
@@ -125,6 +180,10 @@ pub fn concept_file_hash(content: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+/// The most frontmatter bytes a concept or the bundle index may carry. serde_yaml
+/// already refuses an alias bomb and deep nesting; this bounds the YAML it is given.
+pub const MAX_FRONTMATTER_BYTES: usize = 1024 * 1024;
 
 /// The OKF keys GECKO reads whose null, empty-string or empty-list value is an absent
 /// key (OKF §11.2). `type` is handled where it is read.
@@ -249,6 +308,13 @@ pub(crate) fn parse_concept(
         }
     };
 
+    if yaml.len() > MAX_FRONTMATTER_BYTES {
+        return Err(ParseError::FrontmatterTooLarge {
+            path: path.to_string(),
+            bytes: yaml.len(),
+        });
+    }
+
     // Empty or null frontmatter is an empty mapping; anything but a mapping is refused.
     let yaml_err = |source| ParseError::Yaml {
         path: path.to_string(),
@@ -328,8 +394,8 @@ pub(crate) fn parse_concept(
         .map(|(k, v)| (k, kept_as_written(v)))
         .collect();
 
-    let concept_id = file_to_concept_id(file_path, bundle_root);
-    let source_path = to_posix_string(file_path.strip_prefix(bundle_root).unwrap_or(file_path));
+    let concept_id = file_to_concept_id(file_path, bundle_root)?;
+    let source_path = format!("{concept_id}.md");
 
     // One program per concept: pull only the fences whose language matches the
     // declared engine and concatenate them in document order.
@@ -422,48 +488,16 @@ pub fn parse_bundle(bundle_root_path: &Path) -> Result<OkfBundle, ParseError> {
             citations.extend(concept_citations);
         }
 
-        // Determine parent directory for hierarchy. Since concept IDs are the
-        // bundle-relative path (no prefix), a parent directory's path IS the
-        // parent concept ID directly.
-        let rel_path = file_path.strip_prefix(&bundle_root).unwrap();
-        let parent_dir = rel_path.parent();
-
-        if let Some(parent) = parent_dir {
-            let parent_str = to_posix_string(parent);
-
-            if parent_str.is_empty() || parent_str == "." {
-                // Root-level concept
-                hierarchy.push(HierarchyEdge {
-                    parent_id: String::new(),
-                    child_id: concept.concept_id.clone(),
-                });
-            } else {
-                hierarchy.push(HierarchyEdge {
-                    parent_id: parent_str,
-                    child_id: concept.concept_id.clone(),
-                });
-
-                // Walk up parent directories to connect the directory hierarchy.
-                let mut current = parent.to_path_buf();
-                while let Some(grandparent) = current.parent() {
-                    let gp_str = to_posix_string(grandparent);
-                    if gp_str.is_empty() || gp_str == "." {
-                        break;
-                    }
-                    let child_str = to_posix_string(&current);
-
-                    hierarchy.push(HierarchyEdge {
-                        parent_id: gp_str,
-                        child_id: child_str,
-                    });
-                    current = grandparent.to_path_buf();
-                }
-            }
-        }
+        // A directory's path is its concept ID, so the hierarchy follows the ID.
+        hierarchy.extend(hierarchy_edges(&concept.concept_id));
 
         concepts.push(concept);
         superseded.push(superseded_by);
         sources.push(concept_sources);
+    }
+    let duplicates = duplicate_concept_ids(&concepts);
+    if !duplicates.is_empty() {
+        return Err(ParseError::DuplicateConceptId { ids: duplicates });
     }
     let fallback = path_fallback(root_index.okf_version.as_deref());
     let ids: HashSet<String> = concepts.iter().map(|c| c.concept_id.clone()).collect();
@@ -635,6 +669,12 @@ fn read_root_index(bundle_root: &Path, warnings: &mut Vec<String>) -> RootIndex 
         }
         Frontmatter::None => return RootIndex::default(),
     };
+    if yaml.len() > MAX_FRONTMATTER_BYTES {
+        return skip(format!(
+            "has {} bytes of frontmatter, more than the {MAX_FRONTMATTER_BYTES} read",
+            yaml.len()
+        ));
+    }
     let mut map = match serde_yaml::from_str::<serde_yaml::Value>(yaml) {
         Ok(serde_yaml::Value::Mapping(m)) => m,
         Ok(serde_yaml::Value::Null) => return RootIndex::default(),
@@ -1402,18 +1442,113 @@ def calculate_monthly_revenue():
     #[test]
     fn test_file_to_concept_id() {
         let root = Path::new("bundle");
-        assert_eq!(
-            "tables/orders",
-            file_to_concept_id(Path::new("bundle/tables/orders.md"), root)
+        for (file, id) in [
+            ("bundle/tables/orders.md", "tables/orders"),
+            ("bundle/simple.md", "simple"),
+            ("bundle/a/b/c.md", "a/b/c"),
+            ("bundle/a.b.md", "a.b"),
+        ] {
+            assert_eq!(file_to_concept_id(Path::new(file), root).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn file_to_concept_id_outside_the_root_is_an_error() {
+        for file in ["elsewhere/x.md", "bundle/../x.md"] {
+            let err = file_to_concept_id(Path::new(file), Path::new("bundle")).unwrap_err();
+            assert!(
+                matches!(err, ParseError::InvalidConceptPath { reason, .. } if reason == "is not under the bundle root"),
+                "{file}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchy_edges_follow_the_concept_id() {
+        let pairs = |id| {
+            hierarchy_edges(id)
+                .into_iter()
+                .map(|e| (e.parent_id, e.child_id))
+                .collect::<Vec<_>>()
+        };
+        let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(pairs("root"), [p("", "root")]);
+        assert_eq!(pairs("a/b/c"), [p("a/b", "a/b/c"), p("a", "a/b")]);
+    }
+
+    #[test]
+    fn duplicate_concept_ids_are_found_sorted_once() {
+        let concept = |id: &str| OkfConcept {
+            concept_id: id.to_string(),
+            ..concept_of("---\ntype: note\n---\n")
+        };
+        let concepts = [
+            concept("b"),
+            concept("a"),
+            concept("b"),
+            concept("a"),
+            concept("b"),
+            concept("c"),
+        ];
+        assert_eq!(duplicate_concept_ids(&concepts), ["a", "b"]);
+        assert!(duplicate_concept_ids(&[concept("x")]).is_empty());
+    }
+
+    #[cfg(unix)]
+    fn concept_file(dir: &Path, name: &std::ffi::OsStr) {
+        fs::write(dir.join(name), "---\ntype: note\n---\nBody.\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_a_concept_file_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        concept_file(&dir.path().join("a"), "b.md".as_ref());
+        concept_file(dir.path(), r"a\b.md".as_ref());
+        let err = parse_bundle(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidConceptPath { reason, .. } if *reason == "contains a backslash"),
+            "{err}"
         );
-        assert_eq!(
-            "simple",
-            file_to_concept_id(Path::new("bundle/simple.md"), root)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_concept_file_name_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"bundle/\xff.md"));
+        let err = file_to_concept_id(path, Path::new("bundle")).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidConceptPath { reason, .. } if *reason == "is not valid UTF-8"),
+            "{err}"
         );
-        assert_eq!(
-            "a/b/c",
-            file_to_concept_id(Path::new("bundle/a/b/c.md"), root)
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"\xff.md");
+        // Some file systems (APFS) refuse a name that is not UTF-8.
+        if fs::write(dir.path().join(name), "---\ntype: note\n---\n").is_err() {
+            return;
+        }
+        let err = parse_bundle(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::InvalidConceptPath { reason, .. } if *reason == "is not valid UTF-8"),
+            "{err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_concept_file_with_an_odd_name_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(r"notes\draft.md"), "No frontmatter.\n").unwrap();
+        concept_file(dir.path(), "real.md".as_ref());
+        let bundle = parse_bundle(dir.path()).unwrap();
+        let ids: Vec<_> = bundle
+            .concepts
+            .iter()
+            .map(|c| c.concept_id.as_str())
+            .collect();
+        assert_eq!(ids, ["real"]);
     }
 
     #[test]
@@ -1436,7 +1571,7 @@ def calculate_monthly_revenue():
     fn the_read_version_salts_the_file_hash() {
         let raw = "---\ntype: guide\n---\n";
         let c = concept_of(raw);
-        assert_eq!(OKF_READ_VERSION, "3");
+        assert_eq!(OKF_READ_VERSION, "4");
         assert_eq!(c.file_hash, concept_file_hash(raw.as_bytes()));
         assert_ne!(c.file_hash, sha256_hex(raw.as_bytes()));
         assert_eq!(c.file_hash.len(), 64);
@@ -2535,6 +2670,56 @@ Playbook body.
         );
         assert!(
             bundle.warnings[1].contains("bad-b.md"),
+            "{:?}",
+            bundle.warnings
+        );
+    }
+
+    fn parse_err(content: &str) -> ParseError {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        fs::write(&path, content).unwrap();
+        super::parse_concept(&path, dir.path()).unwrap_err()
+    }
+
+    #[test]
+    fn oversized_frontmatter_is_refused() {
+        let padding = "#".repeat(MAX_FRONTMATTER_BYTES);
+        let err = parse_err(&format!("---\ntype: note\n{padding}\n---\nBody.\n"));
+        assert!(
+            matches!(err, ParseError::FrontmatterTooLarge { bytes, .. } if bytes > MAX_FRONTMATTER_BYTES),
+            "{err}"
+        );
+        // Frontmatter at the cap is read.
+        let at_cap = "#".repeat(MAX_FRONTMATTER_BYTES - "type: note\n".len() - 1);
+        assert!(matches!(
+            parse_file(&format!("---\ntype: note\n{at_cap}\n---\n")),
+            ParsedFile::Concept { .. }
+        ));
+    }
+
+    #[test]
+    fn a_yaml_alias_bomb_is_a_yaml_error() {
+        let mut yaml = String::from("type: note\na: &a [x,x,x,x,x,x,x,x,x]\n");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for pair in names.windows(2) {
+            let refs = vec![format!("*{}", pair[0]); 9].join(",");
+            yaml.push_str(&format!("{}: &{} [{refs}]\n", pair[1], pair[1]));
+        }
+        let err = parse_err(&format!("---\n{yaml}---\n"));
+        assert!(matches!(err, ParseError::Yaml { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_root_index_is_warned_and_ignored() {
+        let padding = "#".repeat(MAX_FRONTMATTER_BYTES);
+        let bundle = bundle_with_index(Some(&format!("---\ntitle: Big\n{padding}\n---\n")));
+        assert_eq!(bundle.bundle_title, None);
+        assert!(
+            bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("bytes of frontmatter")),
             "{:?}",
             bundle.warnings
         );

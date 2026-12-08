@@ -258,7 +258,7 @@ pub struct HierarchyEdge {
 /// NOT used to namespace concept IDs. `bundle_title`, `bundle_description` and
 /// `bundle_license` come from the bundle-root `index.md` (OKF §8.1), and the
 /// description falls back to `bundle.json`'s.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OkfBundle {
     pub bundle_path: String,
     pub bundle_name: String,

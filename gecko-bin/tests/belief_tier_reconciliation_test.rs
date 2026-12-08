@@ -32,7 +32,7 @@ use gecko_extension_api::{
     RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
-use mem_gecko::{BELIEF_TIER_ROOT, BeliefEdgeRegistry, MemWriter};
+use mem_gecko::{BELIEF_TIER_ROOTS, BeliefEdgeRegistry, MemWriter};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
@@ -366,7 +366,7 @@ async fn setup(rig: &Rig, db: &TestDb) {
 async fn fingerprint(db: &TestDb) -> BeliefTierFingerprint {
     let mut router = db.router();
     let tx = router.begin_read().await.expect("read tx");
-    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+    let surface = belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
         .await
         .expect("belief-tier surface");
     belief_tier_fingerprint(&tx, &surface)
@@ -913,7 +913,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     let surface = {
         let mut router = rig_prod.router();
         let tx = router.begin_read().await.expect("read tx");
-        belief_tier_surface(&tx, BELIEF_TIER_ROOT)
+        belief_tier_surface(&tx, BELIEF_TIER_ROOTS)
             .await
             .expect("production surface")
     };
@@ -1011,7 +1011,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
 
     // Raw belief and belief-edge inserts alongside the real extension writes.
     let writes = [cyber_post_sync(&rels), hostile_writes(&belief_id)].concat();
-    let refused = match sync_bundle(&mut db.router(), &manifest, &writes, BELIEF_TIER_ROOT).await {
+    let refused = match sync_bundle(&mut db.router(), &manifest, &writes, BELIEF_TIER_ROOTS).await {
         Err(DbError::BeliefTierWrite { changes }) => changes,
         other => panic!("raw belief writes: expected BeliefTierWrite, got {other:?}"),
     };
@@ -1019,6 +1019,8 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
     assert_eq!(
         guard_labels,
         [
+            "agent",
+            "doc-run",
             "memory-item",
             "belief",
             "belief-validity",
@@ -1047,7 +1049,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
         &mut db.router(),
         &manifest,
         std::slice::from_ref(&confidence),
-        BELIEF_TIER_ROOT,
+        BELIEF_TIER_ROOTS,
     )
     .await
     {
@@ -1078,7 +1080,7 @@ async fn hostile_extension_raw_belief_write_is_flagged() {
     hostile.typed_attributes = Vec::new();
     hostile.file_hash = "hostile-anomaly".to_string();
     imported.concepts.push(hostile);
-    match sync_bundle(&mut db.router(), &imported, &[], BELIEF_TIER_ROOT).await {
+    match sync_bundle(&mut db.router(), &imported, &[], BELIEF_TIER_ROOTS).await {
         Err(DbError::Schema(m)) => assert!(
             m.contains("type_hint \"anomaly\" is not a subtype of `concept`"),
             "importer type_hint: error does not refuse anomaly as a non-concept: {m}"
@@ -1113,7 +1115,7 @@ async fn gc_of_a_concept_a_belief_edge_references_retires_it() {
     let f0 = fingerprint(&db).await;
 
     let without_cyber = parse_bundle(&rig.okf_dir_without_cyber).expect("parse");
-    let result = sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOT)
+    let result = sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("dropping a referenced concept retires it");
     assert_eq!(result.concepts_retired, 1);
@@ -1200,7 +1202,7 @@ async fn a_sync_leaves_intervals_unchanged() {
     );
 
     let bundle = parse_bundle(&rig.okf_dir).expect("parse");
-    sync_bundle(&mut db.router(), &bundle, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db.router(), &bundle, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("in-process re-sync");
     assert_eq!(
@@ -1210,7 +1212,7 @@ async fn a_sync_leaves_intervals_unchanged() {
     );
 
     let without_cyber = parse_bundle(&rig.okf_dir_without_cyber).expect("parse");
-    sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOT)
+    sync_bundle(&mut db.router(), &without_cyber, &[], BELIEF_TIER_ROOTS)
         .await
         .expect("sync that drops a concept");
     assert_eq!(

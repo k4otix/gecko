@@ -1,8 +1,8 @@
 //! The belief-tier surface and fingerprint.
 //!
-//! The **surface** is read from the live schema: the reflexive `sub` closure of a
-//! root type, and every relation owning a role that is played only by that
-//! closure. The **fingerprint** counts, for every surface label, its instances,
+//! The **surface** is read from the live schema: the reflexive `sub` closures of
+//! the root types, and every relation owning a role that is played only by those
+//! closures. The **fingerprint** counts, for every surface label, its instances,
 //! its owned attributes and (for relations) its role players, so two
 //! fingerprints of one surface show whether anything in the belief tier changed.
 //! A fingerprint is at most three grouped reads, one per measure, whatever the
@@ -19,11 +19,11 @@ use typedb_driver::answer::ConceptRow;
 use crate::db::router::{DbError, query_failed};
 use crate::db::validate_schema_label;
 
-/// The belief-tier types of a schema: the root's subtype closure and the
-/// relations whose roles only that closure plays.
+/// The belief-tier types of a schema: the root types' subtype closures and the
+/// relations whose roles only those closures play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeliefTierSurface {
-    /// The reflexive `sub` closure of the root type.
+    /// The union of the reflexive `sub` closures of the root types.
     pub entities: BTreeSet<String>,
     /// Every relation owning a role played by at least one type and only by
     /// types in `entities`.
@@ -142,36 +142,21 @@ fn string_col(row: &ConceptRow, col: &str, what: &str) -> Result<String, DbError
         .ok_or_else(|| DbError::Query(format!("{what}: column `{col}` is not a string")))
 }
 
-/// Reads the belief-tier surface rooted at `root` from the schema `tx` sees.
+/// Reads the belief-tier surface rooted at `roots` from the schema `tx` sees.
 ///
-/// An unknown `root`, a closure that lacks `root`, and a closure that plays roles
-/// but yields no relation are schema errors; every other failure is a query error.
+/// No root, an unknown root, a closure that lacks its root, and closures that play
+/// roles but yield no relation are schema errors; every other failure is a query
+/// error.
 pub async fn belief_tier_surface(
     tx: &Transaction,
-    root: &str,
+    roots: &[&str],
 ) -> Result<BeliefTierSurface, DbError> {
-    validate_schema_label(root)?;
-
-    let closure = format!("match $t sub {root}; let $l = label($t); select $l;");
-    let answer = tx
-        .query(closure)
-        .await
-        .map_err(|e| closure_error(root, e))?;
-    if !answer.is_row_stream() {
-        return Err(DbError::Query(format!(
-            "belief-tier closure of `{root}`: expected a row stream"
-        )));
+    if roots.is_empty() {
+        return Err(DbError::Schema("no belief-tier root type".to_string()));
     }
-    let mut rows = answer.into_rows();
     let mut entities = BTreeSet::new();
-    while let Some(item) = rows.next().await {
-        let row = item.map_err(|e| closure_error(root, e))?;
-        entities.insert(string_col(&row, "l", "belief-tier closure")?);
-    }
-    if !entities.contains(root) {
-        return Err(DbError::Schema(format!(
-            "belief-tier root type `{root}` is not in the schema"
-        )));
+    for root in roots {
+        entities.extend(sub_closure(tx, root).await?);
     }
 
     let what = "belief-tier role players";
@@ -211,8 +196,9 @@ pub async fn belief_tier_surface(
         .collect();
     if closure_plays && relations.is_empty() {
         return Err(DbError::Schema(format!(
-            "belief-tier root `{root}`: its subtypes play roles but no relation's role is \
-             played only by them"
+            "belief-tier roots `{}`: their subtypes play roles but no relation's role is \
+             played only by them",
+            roots.join("`, `")
         )));
     }
     let owners = attribute_owners(tx).await?;
@@ -227,6 +213,33 @@ pub async fn belief_tier_surface(
         relations,
         attribute_owners,
     })
+}
+
+/// The labels of `root` and its subtypes; an unknown `root` is a schema error.
+async fn sub_closure(tx: &Transaction, root: &str) -> Result<BTreeSet<String>, DbError> {
+    validate_schema_label(root)?;
+    let closure = format!("match $t sub {root}; let $l = label($t); select $l;");
+    let answer = tx
+        .query(closure)
+        .await
+        .map_err(|e| closure_error(root, e))?;
+    if !answer.is_row_stream() {
+        return Err(DbError::Query(format!(
+            "belief-tier closure of `{root}`: expected a row stream"
+        )));
+    }
+    let mut rows = answer.into_rows();
+    let mut labels = BTreeSet::new();
+    while let Some(item) = rows.next().await {
+        let row = item.map_err(|e| closure_error(root, e))?;
+        labels.insert(string_col(&row, "l", "belief-tier closure")?);
+    }
+    if !labels.contains(root) {
+        return Err(DbError::Schema(format!(
+            "belief-tier root type `{root}` is not in the schema"
+        )));
+    }
+    Ok(labels)
 }
 
 /// Counts `measure` for every label in `labels` with one grouped read, adding a
