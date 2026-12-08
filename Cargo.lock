@@ -1866,6 +1866,7 @@ dependencies = [
  "futures-util",
  "gecko-extension-api",
  "libc",
+ "proptest",
  "pulldown-cmark",
  "regex",
  "schemars",
