@@ -193,3 +193,16 @@ async fn sync_stix_runs_both_gates_in_order() {
         "the cyber gate answers first: {message}"
     );
 }
+
+// A regression guard: the check wraps the handler, inside the method filter.
+#[tokio::test]
+async fn method_not_allowed_answers_before_the_key_check() {
+    let (status, body) = send(
+        plain_state(),
+        Method::DELETE,
+        "/api/v0/health?bogus=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, 405, "{body}");
+}

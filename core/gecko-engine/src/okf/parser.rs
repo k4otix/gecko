@@ -583,7 +583,8 @@ pub fn bundle_name(bundle_root_path: &Path) -> Result<String, ParseError> {
 /// when the manifest is absent, unreadable, or has no `name` field. Parse/IO
 /// errors are tolerated (OKF favors permissive consumption) — a bad manifest just
 /// means we fall back to the directory name. A symlinked manifest, or one of more
-/// than [`MAX_MANIFEST_BYTES`], is not read, and a warning says why.
+/// than [`MAX_MANIFEST_BYTES`], is not read, and a warning says why; one that is not
+/// a regular file is not read either.
 fn read_bundle_manifest(
     bundle_root: &Path,
     warnings: &mut Vec<String>,
@@ -597,6 +598,14 @@ fn read_bundle_manifest(
     match manifest_path.symlink_metadata() {
         Ok(meta) if meta.file_type().is_symlink() => {
             warnings.push("bundle.json is a symlink; it is not read".to_string());
+            return (dir_name, None);
+        }
+        // A directory or FIFO is no manifest, and opening a FIFO would block.
+        Ok(meta) if !meta.is_file() => return (dir_name, None),
+        Ok(meta) if meta.len() > MAX_MANIFEST_BYTES => {
+            warnings.push(format!(
+                "bundle.json has more than {MAX_MANIFEST_BYTES} bytes; it is not read"
+            ));
             return (dir_name, None);
         }
         Ok(_) => {}
@@ -2048,6 +2057,28 @@ Playbook body.
             "{:?}",
             bundle.warnings
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_that_is_not_a_regular_file_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        create_minimal_bundle(dir.path());
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("bundle.json"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(parse_bundle(&root).map(|b| b.bundle_name));
+        });
+        let name = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO manifest does not block the parse")
+            .unwrap();
+        assert_eq!(name, dir_name(dir.path()));
     }
 
     #[test]

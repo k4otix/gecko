@@ -223,8 +223,11 @@ impl JobStore {
     pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<SubscribeOutcome> {
         let inner = self.lock();
         let job = inner.jobs.get(id)?;
-        let terminal = job.terminal();
-        if terminal.is_some() && after == Some(job.last_seq) {
+        let finished = matches!(
+            job.record.state,
+            JobState::Succeeded { .. } | JobState::Failed { .. }
+        );
+        if finished && after == Some(job.last_seq) {
             return Some(SubscribeOutcome::Finished);
         }
         let after = after.filter(|&a| a <= job.last_seq).unwrap_or(0);
@@ -235,7 +238,7 @@ impl JobStore {
             .filter(|event| event.seq > after)
             .cloned()
             .collect();
-        backlog.extend(terminal);
+        backlog.extend(job.terminal());
         Some(SubscribeOutcome::Stream(Subscription {
             after,
             backlog,
