@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TypeDbRouter};
 use gecko_extension_api::GeckoExtension;
 
+pub mod bounded;
 pub(crate) mod builder;
 pub mod config;
 pub mod doctor;

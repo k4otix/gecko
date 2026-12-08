@@ -181,12 +181,19 @@ pub(crate) async fn apply_all_schemas(
     custom_schema: Option<&Path>,
 ) -> Result<(), RuntimeError> {
     let core_schema = if let Some(path) = custom_schema {
-        tokio::fs::read_to_string(path).await.map_err(|e| {
-            RuntimeError::io(
-                &format!("Failed to read schema file: {}", path.display()),
-                e,
-            )
-        })?
+        let opened = {
+            let path = path.to_path_buf();
+            blocking("schema file open", move || {
+                std::fs::File::open(&path).map_err(|e| {
+                    RuntimeError::io(
+                        &format!("Failed to read schema file: {}", path.display()),
+                        e,
+                    )
+                })
+            })
+            .await??
+        };
+        crate::bounded::read_bounded(opened, crate::bounded::MAX_SCHEMA_BYTES, "schema").await?
     } else {
         gecko_engine::db::CORE_SCHEMA.to_string()
     };

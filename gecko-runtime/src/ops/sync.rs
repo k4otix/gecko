@@ -9,6 +9,8 @@ use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::syncer::bundle::SyncResult;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "cyber")]
+use crate::bounded::{InputFile, MAX_SENSOR_BYTES, MAX_STIX_BYTES};
 use crate::error::RuntimeError;
 use crate::observer::{BundleKind, Observer, RuntimeEvent};
 use crate::ops::lifecycle::parse_error;
@@ -54,13 +56,6 @@ pub struct SyncSensorsOutcome {
     pub result: SyncResult,
     /// What the file declares that ATT&CK does not use.
     pub notices: Vec<String>,
-}
-
-/// Classifies a failure to read an input file: a file that does not exist is
-/// [`RuntimeError::NotFound`], any other failure [`RuntimeError::Io`].
-#[cfg(feature = "cyber")]
-fn read_error(context: &str, path: &Path, err: std::io::Error) -> RuntimeError {
-    crate::ops::read_failure("file", context, path, err.kind(), err)
 }
 
 /// Replaces a concept-ID collision from a STIX import with STIX guidance: imports
@@ -212,9 +207,10 @@ impl Database {
     #[cfg(feature = "cyber")]
     pub async fn sync_stix(
         &self,
-        bundle_path: &Path,
+        source: impl Into<InputFile>,
         bundle_name: Option<&str>,
     ) -> Result<SyncStixOutcome, RuntimeError> {
+        let source = source.into();
         let extensions = self.inner.extensions()?;
         require_cyber(&extensions)?;
         if let Some(name) = bundle_name {
@@ -222,11 +218,11 @@ impl Database {
         }
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Stix,
-            path: bundle_path.to_path_buf(),
+            path: source.path().to_path_buf(),
         });
-        let bundle_json = tokio::fs::read_to_string(bundle_path)
-            .await
-            .map_err(|e| read_error("Failed to read STIX JSON", bundle_path, e))?;
+        let (bundle_json, canonical) = source
+            .read(MAX_STIX_BYTES, "bundle_path", "Failed to read STIX JSON")
+            .await?;
         let (mut manifest, rels, writes) = blocking("STIX conversion", move || {
             cyber_gecko::stix::to_okf(&bundle_json).map(|(manifest, rels)| {
                 let writes = cyber_gecko::stix::cyber_post_sync(&rels);
@@ -241,11 +237,7 @@ impl Database {
         if let Some(name) = bundle_name {
             manifest.bundle_name = name.to_string();
         }
-        manifest.bundle_path = tokio::fs::canonicalize(bundle_path)
-            .await
-            .map_err(|e| RuntimeError::io("Failed to resolve STIX file path", e))?
-            .to_string_lossy()
-            .into_owned();
+        manifest.bundle_path = canonical.to_string_lossy().into_owned();
 
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Stix,
@@ -290,9 +282,10 @@ impl Database {
     #[cfg(feature = "cyber")]
     pub async fn sync_sensors(
         &self,
-        file: &Path,
+        source: impl Into<InputFile>,
         bundle_name: Option<&str>,
     ) -> Result<SyncSensorsOutcome, RuntimeError> {
+        let source = source.into();
         use cyber_gecko::sensors;
         use gecko_engine::db::RouterGraphStore;
         use gecko_extension_api::GraphReader;
@@ -319,11 +312,11 @@ impl Database {
 
         self.observer.event(RuntimeEvent::ParsingBundle {
             kind: BundleKind::Sensors,
-            path: file.to_path_buf(),
+            path: source.path().to_path_buf(),
         });
-        let yaml = tokio::fs::read_to_string(file)
-            .await
-            .map_err(|e| read_error("Failed to read sensor file", file, e))?;
+        let (yaml, canonical) = source
+            .read(MAX_SENSOR_BYTES, "file", "Failed to read sensor file")
+            .await?;
         let parsed = sensors::parse(&yaml).map_err(|e| RuntimeError::InvalidInput {
             field: "file".to_string(),
             message: format!("sensor file error: {e}"),
@@ -370,11 +363,7 @@ impl Database {
             })?;
 
         let mut manifest = sensors::to_okf(&parsed, bundle_name);
-        manifest.bundle_path = tokio::fs::canonicalize(file)
-            .await
-            .map_err(|e| RuntimeError::io("Failed to resolve sensor file path", e))?
-            .to_string_lossy()
-            .into_owned();
+        manifest.bundle_path = canonical.to_string_lossy().into_owned();
         self.observer.event(RuntimeEvent::BundleConceptsFound {
             kind: BundleKind::Sensors,
             count: parsed.sensors.len(),
