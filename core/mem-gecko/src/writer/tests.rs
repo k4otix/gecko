@@ -3429,6 +3429,43 @@ mod write_policy {
     }
 
     #[tokio::test]
+    async fn agent_supersede_refuses_a_non_agent_method() {
+        let s = store(tier("inferred"));
+        let err = agent(&s)
+            .supersede_with(
+                &ctx(),
+                MemId::new("mem/bel-old"),
+                belief(),
+                "r",
+                SupersedeMode::WorldChange,
+                Some(DerivationMethod::TypeJoin),
+            )
+            .await
+            .expect_err("refused");
+        let msg = violation(err);
+        assert!(msg.contains("type-join"), "{msg}");
+        untouched(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_supersede_with_an_agent_method_passes_the_method_check() {
+        let s = store(tier("llm"));
+        let result = agent(&s)
+            .supersede_with(
+                &ctx(),
+                MemId::new("mem/bel-old"),
+                belief(),
+                "r",
+                SupersedeMode::WorldChange,
+                Some(DerivationMethod::ExternalTool),
+            )
+            .await;
+        if let Err(EpistemicError::EntrenchmentViolation(m)) = &result {
+            assert!(!m.contains("may claim"), "method refused: {m}");
+        }
+    }
+
+    #[tokio::test]
     async fn agent_assert_accepts_llm_and_external_tool() {
         for m in WritePolicy::AGENT_METHODS {
             let s = store(vec![]);

@@ -13,7 +13,7 @@ use gecko_engine::sandbox::mem_host::{
 };
 use gecko_extension_api::{
     DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
-    SupersedeMode,
+    SupersedeMode, SupersedeTier,
 };
 use mem_gecko::{MemWriter, RetractReport};
 use serde::{Deserialize, Serialize};
@@ -386,7 +386,8 @@ impl MemSession {
             opts.valid_from,
             opts.valid_to,
             opts.mode,
-            opts.entrenchment,
+            opts.entrenchment
+                .map_or(SupersedeTier::Inherit, SupersedeTier::Entrenchment),
         )?;
         let (writer, run_index) = self.indexed_writer("superseding").await?;
         let ctx = self.context(opts.source);

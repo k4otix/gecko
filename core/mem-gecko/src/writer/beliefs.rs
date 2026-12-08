@@ -115,17 +115,7 @@ impl MemWriter {
         evidence: &[MemId],
         method: DerivationMethod,
     ) -> Result<CheckedAssert> {
-        if !self.write_policy.allows_method(method) {
-            let allowed: Vec<&str> = WritePolicy::AGENT_METHODS
-                .iter()
-                .map(DerivationMethod::as_str)
-                .collect();
-            return Err(EpistemicError::EntrenchmentViolation(format!(
-                "an agent's belief cannot be derived by '{}'; it may claim {}",
-                method.as_str(),
-                allowed.join(", ")
-            )));
-        }
+        self.write_policy.check_method(method)?;
         let entrenchment = draft
             .entrenchment
             .unwrap_or_else(|| Entrenchment::for_method(method));
@@ -377,14 +367,18 @@ impl EpistemicWriter for MemWriter {
         Ok(id)
     }
 
-    async fn supersede(
+    async fn supersede_with(
         &self,
         ctx: &RunContext,
         old: MemId,
         new: BeliefDraft,
         reason: &str,
         mode: SupersedeMode,
+        method: Option<DerivationMethod>,
     ) -> Result<Superseded> {
+        if let Some(method) = method {
+            self.write_policy.check_method(method)?;
+        }
         validate_confidence(new.confidence, None)?;
         // The new belief's window: a world change starts it at `eff`; a correction
         // takes the draft's bounds, or inherits old's rows when the draft gives none.

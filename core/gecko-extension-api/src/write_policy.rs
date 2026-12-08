@@ -1,6 +1,6 @@
 //! The write policy a belief writer enforces for the caller it serves.
 
-use crate::{DerivationMethod, Entrenchment};
+use crate::{DerivationMethod, Entrenchment, EpistemicError};
 
 /// Which belief writes a caller may make: everything invariant 7 allows, or the
 /// narrower set allowed to writes an AI agent causes.
@@ -28,6 +28,23 @@ impl WritePolicy {
             Self::Unrestricted => true,
             Self::Agent => Self::AGENT_METHODS.contains(&method),
         }
+    }
+
+    /// Refuses a belief derived by `method` that this policy does not allow, with the
+    /// one message every write path reports.
+    pub fn check_method(self, method: DerivationMethod) -> Result<(), EpistemicError> {
+        if self.allows_method(method) {
+            return Ok(());
+        }
+        let allowed: Vec<&str> = Self::AGENT_METHODS
+            .iter()
+            .map(DerivationMethod::as_str)
+            .collect();
+        Err(EpistemicError::EntrenchmentViolation(format!(
+            "an agent's belief cannot be derived by '{}'; it may claim {}",
+            method.as_str(),
+            allowed.join(", ")
+        )))
     }
 
     /// The most entrenched tier this policy may write or retract; `None` is no cap.
@@ -74,6 +91,27 @@ mod tests {
                 ),
                 "{m:?}"
             );
+        }
+    }
+
+    #[test]
+    fn check_method_refuses_only_non_agent_methods_for_agents() {
+        for m in DerivationMethod::ALL {
+            assert!(WritePolicy::Unrestricted.check_method(m).is_ok(), "{m:?}");
+            let checked = WritePolicy::Agent.check_method(m);
+            assert_eq!(
+                checked.is_ok(),
+                WritePolicy::AGENT_METHODS.contains(&m),
+                "{m:?}"
+            );
+            if let Err(e) = checked {
+                match e {
+                    crate::EpistemicError::EntrenchmentViolation(msg) => {
+                        assert!(msg.contains(m.as_str()), "{msg}");
+                    }
+                    other => panic!("expected EntrenchmentViolation, got {other:?}"),
+                }
+            }
         }
     }
 

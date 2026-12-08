@@ -131,6 +131,29 @@ pub struct BeliefDraft {
     pub valid_to: Option<DateTime>,
 }
 
+/// Where a superseding belief's tier comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SupersedeTier {
+    /// The writer's policy decides: the old belief's tier, or `llm` under a tier cap.
+    #[default]
+    Inherit,
+    /// This tier, named directly.
+    Entrenchment(Entrenchment),
+    /// The tier of this derivation method, which the writer's policy must allow.
+    Method(DerivationMethod),
+}
+
+impl SupersedeTier {
+    /// The tier the draft names and the method the writer checks.
+    pub fn parts(self) -> (Option<Entrenchment>, Option<DerivationMethod>) {
+        match self {
+            Self::Inherit => (None, None),
+            Self::Entrenchment(e) => (Some(e), None),
+            Self::Method(m) => (Some(Entrenchment::for_method(m)), Some(m)),
+        }
+    }
+}
+
 /// How a supersede relates the new belief to the old one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -272,6 +295,21 @@ pub trait EpistemicWriter: Send + Sync {
         new: BeliefDraft,
         reason: &str,
         mode: SupersedeMode,
+    ) -> Result<Superseded> {
+        self.supersede_with(ctx, old, new, reason, mode, None).await
+    }
+
+    /// [`supersede`](EpistemicWriter::supersede) for a new belief derived by
+    /// `method`: the writer's policy refuses a method it does not allow before any
+    /// I/O. `None` names no method, and the draft's tier alone applies.
+    async fn supersede_with(
+        &self,
+        ctx: &RunContext,
+        old: MemId,
+        new: BeliefDraft,
+        reason: &str,
+        mode: SupersedeMode,
+        method: Option<DerivationMethod>,
     ) -> Result<Superseded>;
 
     /// Withdraws belief `id` with no replacement, recording the caller, the run and

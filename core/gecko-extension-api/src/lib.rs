@@ -53,7 +53,8 @@ pub use bitemporal::{BitemporalPoint, ClaimsBasis};
 pub use clock::{FixedClock, StepClock, SystemClock, WriteClock};
 pub use epistemic::{
     BeliefDraft, Chunk, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
-    EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, Superseded,
+    EpistemicWriter, KnowledgeChange, Outcome, RecallQuery, SupersedeMode, SupersedeTier,
+    Superseded,
 };
 pub use error::EpistemicError;
 pub use graph::{

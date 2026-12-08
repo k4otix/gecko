@@ -631,13 +631,14 @@ impl gecko_extension_api::EpistemicWriter for UnreachableWriter {
     ) -> Result<gecko_extension_api::MemId, gecko_extension_api::EpistemicError> {
         unreachable!("assert_belief")
     }
-    async fn supersede(
+    async fn supersede_with(
         &self,
         _: &gecko_extension_api::RunContext,
         _: gecko_extension_api::MemId,
         _: gecko_extension_api::BeliefDraft,
         _: &str,
         _: gecko_extension_api::SupersedeMode,
+        _: Option<gecko_extension_api::DerivationMethod>,
     ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
         unreachable!("supersede")
     }
