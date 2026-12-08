@@ -119,15 +119,7 @@ impl MemWriter {
         let entrenchment = draft
             .entrenchment
             .unwrap_or_else(|| Entrenchment::for_method(method));
-        let ceiling = assert_ceiling(method);
-        if entrenchment.strength() > ceiling.strength() {
-            return Err(EpistemicError::EntrenchmentViolation(format!(
-                "a belief derived by '{}' may claim at most '{}', not '{}'",
-                method.as_str(),
-                ceiling.as_str(),
-                entrenchment.as_str()
-            )));
-        }
+        check_ceiling(method, entrenchment)?;
         self.check_tier(entrenchment)?;
         let confidence_method = if entrenchment == Entrenchment::Llm {
             DerivationMethod::LlmSynthesis
@@ -241,6 +233,20 @@ fn assert_ceiling(method: DerivationMethod) -> Entrenchment {
         DerivationMethod::HumanAssertion => Entrenchment::Axiom,
         other => Entrenchment::for_method(other),
     }
+}
+
+/// Refuses `tier` when it ranks above what a belief derived by `method` may claim.
+fn check_ceiling(method: DerivationMethod, tier: Entrenchment) -> Result<()> {
+    let ceiling = assert_ceiling(method);
+    if tier.strength() > ceiling.strength() {
+        return Err(EpistemicError::EntrenchmentViolation(format!(
+            "a belief derived by '{}' may claim at most '{}', not '{}'",
+            method.as_str(),
+            ceiling.as_str(),
+            tier.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// The start of draft `b`'s world-time window: its `valid_from`, else the run's
@@ -376,8 +382,16 @@ impl EpistemicWriter for MemWriter {
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
     ) -> Result<Superseded> {
+        // A named method is checked against the write policy, gives a draft with no
+        // tier the method's tier, and caps an explicit tier at the method's ceiling,
+        // as an assertion's method does.
+        let mut new = new;
         if let Some(method) = method {
             self.write_policy.check_method(method)?;
+            let tier = *new
+                .entrenchment
+                .get_or_insert_with(|| Entrenchment::for_method(method));
+            check_ceiling(method, tier)?;
         }
         validate_confidence(new.confidence, None)?;
         // The new belief's window: a world change starts it at `eff`; a correction

@@ -3448,21 +3448,44 @@ mod write_policy {
     }
 
     #[tokio::test]
-    async fn agent_supersede_with_an_agent_method_passes_the_method_check() {
+    async fn supersede_with_an_agent_method_writes_that_methods_tier() {
+        for (method, tier_name) in [
+            (DerivationMethod::LlmSynthesis, "llm"),
+            (DerivationMethod::ExternalTool, "tool-derived"),
+        ] {
+            let s = store(tier("llm"));
+            agent(&s)
+                .supersede_with(
+                    &ctx(),
+                    MemId::new("mem/bel/OLD"),
+                    belief(),
+                    "revised",
+                    SupersedeMode::Correction,
+                    Some(method),
+                )
+                .await
+                .expect("allowed");
+            assert!(wrote(&s, tier_name), "{method:?} writes {tier_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supersede_with_a_method_refuses_a_tier_above_its_ceiling() {
         let s = store(tier("llm"));
-        let result = agent(&s)
+        let err = MemWriter::without_index(s.clone())
             .supersede_with(
                 &ctx(),
-                MemId::new("mem/bel-old"),
-                belief(),
-                "r",
-                SupersedeMode::WorldChange,
-                Some(DerivationMethod::ExternalTool),
+                MemId::new("mem/bel/OLD"),
+                tiered(Entrenchment::UserStated),
+                "revised",
+                SupersedeMode::Correction,
+                Some(DerivationMethod::LlmSynthesis),
             )
-            .await;
-        if let Err(EpistemicError::EntrenchmentViolation(m)) = &result {
-            assert!(!m.contains("may claim"), "method refused: {m}");
-        }
+            .await
+            .expect_err("refused");
+        let msg = violation(err);
+        assert!(msg.contains("llm-synthesis"), "{msg}");
+        untouched(&s);
     }
 
     #[tokio::test]

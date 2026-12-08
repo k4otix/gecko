@@ -300,8 +300,10 @@ pub trait EpistemicWriter: Send + Sync {
     }
 
     /// [`supersede`](EpistemicWriter::supersede) for a new belief derived by
-    /// `method`: the writer's policy refuses a method it does not allow before any
-    /// I/O. `None` names no method, and the draft's tier alone applies.
+    /// `method`: before any I/O, the writer's policy refuses a method it does not
+    /// allow, a draft with no tier takes the method's tier, and an explicit tier
+    /// above the method's ceiling is refused. `None` names no method, and the draft's
+    /// tier alone applies.
     async fn supersede_with(
         &self,
         ctx: &RunContext,
