@@ -709,9 +709,11 @@ mod prop_tests {
                 "127.0.0.1", "localhost", "[::1]", "LOCALHOST", "LocalHost", "[::1]",
                 "localhost.", "[::1%lo0]", "127.0.0.2", "[::2]", "", "example.com",
             ]),
-            port in 0usize..7,
+            port in 0usize..8,
             other in 1u16..=65535,
             space in proptest::sample::select(vec!["", " ", "\t"]),
+            trailing in proptest::sample::select(vec!["", "", " ", "\t"]),
+            before_colon in proptest::sample::select(vec!["", "", "", " "]),
         ) {
             let port = match port {
                 0 | 1 => Some(bound.to_string()),
@@ -719,16 +721,21 @@ mod prop_tests {
                 3 => Some(format!("0{bound}")),
                 4 => Some(format!("+{bound}")),
                 5 => Some(String::new()),
+                6 => Some(format!("-{bound}")),
                 _ => None,
             };
             let host = match &port {
-                Some(p) => format!("{space}{name}:{p}"),
-                None => format!("{space}{name}"),
+                Some(p) => format!("{space}{name}{before_colon}:{p}{trailing}"),
+                None => format!("{space}{name}{trailing}"),
             };
             let loopback = ["127.0.0.1", "localhost", "[::1]"]
                 .iter()
                 .any(|l| l.eq_ignore_ascii_case(name));
-            let want = space.is_empty() && loopback && port.as_deref() == Some(&bound.to_string());
+            let want = space.is_empty()
+                && trailing.is_empty()
+                && before_colon.is_empty()
+                && loopback
+                && port.as_deref() == Some(&bound.to_string());
             prop_assert_eq!(HostAllow::new(bound).allows(&host), want, "{:?}", host);
         }
 

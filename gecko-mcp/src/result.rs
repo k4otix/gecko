@@ -2133,6 +2133,8 @@ mod prop_tests {
             if !whole {
                 prop_assert_eq!(n, 1, "only a lone newest line is cut");
                 prop_assert!(logs[first].len() > MAX_RESULT_LOG_BYTES);
+                // The tail is as long as the budget allows, short only of a char.
+                prop_assert!(kept[0].len() > MAX_RESULT_LOG_BYTES - 4, "{} bytes", kept[0].len());
             } else if first > 0 {
                 let older = logs[first - 1].len();
                 prop_assert!(
@@ -2188,6 +2190,16 @@ mod prop_tests {
             ((MAX_RESULT_BYTES as i64 + delta).max(0) as usize) / item_len.max(1)
         }
 
+        /// Room a cut may leave unused: a note's count shrinking by a digit, a comma,
+        /// a cursor's length.
+        const SLACK: usize = 64;
+
+        /// A cut that dropped `next_len` bytes' worth of item was needed: keeping it
+        /// would have broken the limit.
+        fn needed(len: usize, next_len: usize) -> bool {
+            len + next_len + SLACK > MAX_RESULT_BYTES
+        }
+
         fn delta() -> impl Strategy<Value = i64> {
             prop_oneof![5 => -65_536i64..65_536, 1 => Just(-1_000_000i64)]
         }
@@ -2230,7 +2242,8 @@ mod prop_tests {
                     blast_radius: read.then(|| ids.clone()),
                     blast_radius_error: error.clone(),
                 };
-                let v = fitted(&retract_result(outcome, vec![]))?;
+                let r = retract_result(outcome, vec![]);
+                let v = fitted(&r)?;
                 let notes = notes(&v);
                 if !read {
                     prop_assert!(v["blast_radius"].is_null());
@@ -2253,6 +2266,9 @@ mod prop_tests {
                             prop_assert_eq!(&v["blast_radius_total"], &json!(n));
                             let cut = format!("; {} blast-radius ids were left out", n - kept.len());
                             prop_assert!(notes[0].contains(&cut), "{}", notes[0]);
+                            prop_assert!(kept.len() < n);
+                            let (_, len) = body(&r);
+                            prop_assert!(needed(len, escaped_len(&ids[kept.len()]) + 3), "over-cut at {}", len);
                         }
                         None => {
                             prop_assert_eq!(kept.len(), n);
@@ -2293,7 +2309,8 @@ mod prop_tests {
                         dependents: (0..n).map(dependent).collect(),
                     },
                 };
-                let v = fitted(&blast_radius_result(preview))?;
+                let r = blast_radius_result(preview);
+                let v = fitted(&r)?;
                 let kept: Vec<String> = v["dependents"]
                     .as_array()
                     .unwrap()
@@ -2305,6 +2322,8 @@ mod prop_tests {
                 match v.get("dependents_truncated") {
                     Some(_) => {
                         prop_assert_eq!(&v["dependents_total"], &json!(n));
+                        prop_assert!(kept.len() < n);
+                        prop_assert!(needed(body(&r).1, item), "over-cut at {}", body(&r).1);
                         prop_assert_eq!(
                             &notes(&v),
                             &vec![format!("{} dependents were left out to fit the {MAX_RESULT_BYTES}-byte result limit", n - kept.len())]
@@ -2323,7 +2342,11 @@ mod prop_tests {
                 rep in 1usize..=4096,
                 delta in delta(),
                 had_more in any::<bool>(),
+                huge in prop_oneof![2 => Just(false), 1 => Just(true)],
+                over in 0i64..65_536,
             ) {
+                // A huge first row has its description cut; otherwise rows are dropped.
+                let rep = if huge { count_near(escaped_len(&unit), over) } else { rep };
                 let row = |i: usize| PlaybookSummary {
                     concept_id: format!("playbooks/p{i}"),
                     title: None,
@@ -2343,7 +2366,8 @@ mod prop_tests {
                     has_more: had_more,
                 };
                 let input = outcome.clone();
-                let v = fitted(&playbooks_result(outcome))?;
+                let r = playbooks_result(outcome);
+                let v = fitted(&r)?;
                 let rows = v["playbooks"].as_array().unwrap();
                 let k = rows.len();
                 prop_assert!(k >= 1);
@@ -2356,14 +2380,27 @@ mod prop_tests {
                 let original = input.playbooks[0].description.as_deref().unwrap();
                 prop_assert!(original.starts_with(first));
                 prop_assert_eq!(description_cut, first.len() < original.len());
+                let (_, len) = body(&r);
                 if description_cut {
                     prop_assert_eq!(k, 1);
+                    let next = original[first.len()..].chars().next().unwrap();
+                    // The cut reserves room for a page note and a cursor it may not
+                    // emit, so it may stop short by those as well.
+                    let reserved = json_item_len(&page_cut(n))
+                        + escaped_len(&input.playbooks[0].concept_id)
+                        + "true".len();
+                    prop_assert!(
+                        needed(len, escaped_char_len(next) + reserved),
+                        "over-cut at {}",
+                        len
+                    );
                 }
                 if k < n {
                     prop_assert_eq!(&v["has_more"], &json!(true));
                     prop_assert_eq!(v["next_cursor"].as_str(), Some(input.playbooks[k - 1].concept_id.as_str()));
                     let page_cut = format!("{} playbook", n - k);
                     prop_assert!(notes.iter().any(|x| x.starts_with(&page_cut)), "{:?}", notes);
+                    prop_assert!(needed(len, item), "over-cut at {}", len);
                 } else {
                     prop_assert_eq!(&v["has_more"], &json!(had_more));
                     prop_assert_eq!(v["next_cursor"].as_str(), input.next_cursor.as_deref());
@@ -2388,6 +2425,7 @@ mod prop_tests {
                     body: Some(body.clone()),
                 };
                 let r = playbook_result(detail);
+                let body_len = |r: &CallToolResult| super::super::prop_tests::limits::body(r).1;
                 if body.is_empty() {
                     return Ok(());
                 }
@@ -2397,6 +2435,10 @@ mod prop_tests {
                 let cut = got.len() < body.len();
                 prop_assert_eq!(v.get("body_truncated").is_some(), cut);
                 prop_assert_eq!(v.get("notes").is_some(), cut);
+                if cut {
+                    let next = body[got.len()..].chars().next().unwrap();
+                    prop_assert!(needed(body_len(&r), escaped_char_len(next)));
+                }
             }
 
             #[test]
@@ -2411,7 +2453,9 @@ mod prop_tests {
                     warnings: warnings.clone(),
                     result: gecko_runtime::SyncResult::default(),
                 };
-                let v = fitted(&sync_result(outcome))?;
+                let r = sync_result(outcome);
+                let v = fitted(&r)?;
+                let len = body(&r).1;
                 prop_assert!(v.get("notes").is_none());
                 let got = strs(&v["warnings"]);
                 if got == warnings {
@@ -2420,6 +2464,7 @@ mod prop_tests {
                 let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
                 prop_assert_eq!(kept, &warnings[..kept.len()]);
                 prop_assert_eq!(last, &left_out(n - kept.len(), "warnings"));
+                prop_assert!(needed(len, escaped_len(&warnings[kept.len()]) + 3), "over-cut at {}", len);
             }
 
             #[test]
@@ -2443,6 +2488,7 @@ mod prop_tests {
                 let (last, kept) = got.split_last().expect("a cut keeps its left-out line");
                 prop_assert_eq!(kept, &notes_in[..kept.len()]);
                 prop_assert_eq!(last, &left_out(n - kept.len(), "notes"));
+                prop_assert!(needed(len, escaped_len(&notes_in[kept.len()]) + 3), "over-cut at {}", len);
             }
 
             #[test]
@@ -2492,6 +2538,10 @@ mod prop_tests {
                         got.len() < message.len(),
                         notes.iter().any(|n| n.starts_with("failure message of"))
                     );
+                    if got.len() < message.len() {
+                        let next = message[got.len()..].chars().next().unwrap();
+                        prop_assert!(needed(len, escaped_char_len(next)), "over-cut at {}", len);
+                    }
                 }
             }
         }
@@ -2511,20 +2561,52 @@ mod prop_tests {
                 let len = escaped_len(&item(0, "m")) + 3;
                 let main: Vec<String> = (0..count_near(len, main_delta)).map(|i| item(i, "m")).collect();
                 let secondary: Vec<String> =
-                    (0..count_near(len, secondary_delta) / 2).map(|i| item(i, "s")).collect();
+                    (0..count_near(len, secondary_delta)).map(|i| item(i, "s")).collect();
                 let value = json!({ "main": main, "secondary": secondary });
                 let v = fitted(&listed_result(value, &["main", "secondary"]))?;
+                let notes = notes(&v);
+                let mut cut_any = false;
                 for (name, input) in [("main", &main), ("secondary", &secondary)] {
                     let kept = strs(&v[name]);
                     prop_assert_eq!(&kept[..], &input[..kept.len()], "{}", name);
+                    let note = left_out(input.len() - kept.len(), &format!("`{name}` entries"));
                     match v.get(format!("{name}_truncated")) {
                         Some(t) => {
+                            cut_any = true;
                             prop_assert_eq!(t, &json!(true));
                             prop_assert_eq!(&v[format!("{name}_total")], &json!(input.len()));
+                            prop_assert!(kept.len() < input.len(), "{}", name);
+                            prop_assert!(notes.contains(&note), "{} {:?}", name, notes);
                         }
                         None => prop_assert_eq!(kept.len(), input.len(), "{}", name),
                     }
                 }
+                prop_assert_eq!(!notes.is_empty(), cut_any);
+                // A small main list stays whole beside a secondary too big for the
+                // limit alone; the secondary is cut first.
+                let main_len: usize = main.iter().map(|m| escaped_len(m) + 3).sum();
+                let secondary_len: usize = secondary.iter().map(|m| escaped_len(m) + 3).sum();
+                if secondary_len > MAX_RESULT_BYTES && main_len + SLACK < MAX_RESULT_BYTES / 2 {
+                    prop_assert!(v.get("main_truncated").is_none(), "main cut before secondary");
+                }
+            }
+
+            #[test]
+            fn listed_result_cuts_an_oversized_secondary_before_a_small_main(
+                unit in unit(),
+                main_items in 1usize..=20,
+                over in 0i64..65_536,
+            ) {
+                let item = |i: usize, l: &str| format!("{l}{i} {}", unit.repeat(64));
+                let len = escaped_len(&item(0, "m")) + 3;
+                let main: Vec<String> = (0..main_items).map(|i| item(i, "m")).collect();
+                let secondary: Vec<String> =
+                    (0..count_near(len, over)).map(|i| item(i, "s")).collect();
+                let value = json!({ "main": main, "secondary": secondary });
+                let v = fitted(&listed_result(value, &["main", "secondary"]))?;
+                prop_assert_eq!(strs(&v["main"]), main);
+                prop_assert!(v.get("main_truncated").is_none());
+                prop_assert_eq!(&v["secondary_truncated"], &json!(true));
             }
         }
     }

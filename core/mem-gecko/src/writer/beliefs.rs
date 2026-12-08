@@ -893,15 +893,22 @@ mod prop_tests {
     }
 
     /// Up to six non-overlapping windows in time order, the last possibly open, and a
-    /// world-change time that may fall before, inside, between or after them.
+    /// world-change time that may fall before, inside, between or after them, or on a
+    /// boundary.
     fn rows_and_eff() -> impl Strategy<Value = (Vec<Window>, DateTime)> {
         (
             proptest::collection::btree_set(0i64..10_000, 0..=12),
             any::<bool>(),
             -10i64..10_010,
+            proptest::option::of(any::<prop::sample::Index>()),
         )
-            .prop_map(|(points, open_last, eff)| {
+            .prop_map(|(points, open_last, eff, on_boundary)| {
                 let points: Vec<i64> = points.into_iter().collect();
+                // Half the time `eff` lands exactly on a row's start or end.
+                let eff = match on_boundary {
+                    Some(i) if !points.is_empty() => points[i.index(points.len())],
+                    _ => eff,
+                };
                 let mut rows: Vec<Window> = points
                     .chunks_exact(2)
                     .map(|p| (at(p[0]), Some(at(p[1]))))

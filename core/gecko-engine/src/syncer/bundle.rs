@@ -2002,17 +2002,32 @@ mod prop_tests {
         }
 
         #[test]
-        fn collisions_are_the_ids_held_elsewhere(concepts in manifest(), stored in stored()) {
-            let mut want: Vec<(String, Option<String>)> = concepts
+        fn collisions_are_the_ids_held_elsewhere(
+            ids in proptest::collection::vec((id(), hash()), 0..10),
+            stored in stored(),
+        ) {
+            // Manifest ids may repeat here; a repeated collision is reported once.
+            let concepts: Vec<OkfConcept> = ids
                 .iter()
-                .filter_map(|c| {
-                    let s = stored.get(&c.concept_id)?;
-                    (!s.bundles.iter().any(|b| b == BUNDLE))
-                        .then(|| (c.concept_id.clone(), s.bundles.first().cloned()))
-                })
+                .map(|(id, h)| super::tests::concept(id, h))
                 .collect();
-            want.sort();
-            prop_assert_eq!(find_collisions(BUNDLE, &concepts, &stored), want);
+            let got = find_collisions(BUNDLE, &concepts, &stored);
+            prop_assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "sorted, once each: {:?}", got);
+            for c in &concepts {
+                let held_elsewhere = stored
+                    .get(&c.concept_id)
+                    .is_some_and(|s| !s.bundles.iter().any(|b| b == BUNDLE));
+                let reported = got.iter().find(|(id, _)| *id == c.concept_id);
+                prop_assert_eq!(reported.is_some(), held_elsewhere, "{}", c.concept_id);
+                if let Some((id, partner)) = reported {
+                    let bundles = &stored[id].bundles;
+                    match partner {
+                        None => prop_assert!(bundles.is_empty(), "{}", id),
+                        Some(b) => prop_assert!(bundles.contains(b), "{} {}", id, b),
+                    }
+                }
+            }
+            prop_assert!(got.iter().all(|(id, _)| concepts.iter().any(|c| &c.concept_id == id)));
         }
     }
 }

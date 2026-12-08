@@ -830,7 +830,9 @@ mod prop_tests {
     /// non-ASCII included.
     fn name(len: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = String> {
         proptest::collection::vec(
-            proptest::sample::select(vec!['a', 'B', '0', '_', '-', '~', '.', ' ', '/', '%', 'é']),
+            proptest::sample::select(vec![
+                'a', 'B', '0', '_', '-', '~', '.', ' ', '/', '%', 'é', '2', 'F', '7', 'E', '5',
+            ]),
             len,
         )
         .prop_map(|cs| cs.into_iter().collect())
@@ -850,6 +852,26 @@ mod prop_tests {
 
         #[test]
         fn stems_are_injective(a in any_name(), b in any_name()) {
+            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
+        }
+
+        /// A name and a near neighbour (one char changed, inserted or removed, or the
+        /// name's own stem, which spells the escapes) never share a stem.
+        #[test]
+        fn near_names_get_distinct_stems(
+            a in any_name(),
+            at in any::<prop::sample::Index>(),
+            c in proptest::sample::select(vec!['%', '2', 'F', '7', 'E', '~', '/', 'a']),
+            edit in 0u8..4,
+        ) {
+            let mut chars: Vec<char> = a.chars().collect();
+            let i = at.index(chars.len());
+            let b: String = match edit {
+                0 => { chars[i] = c; chars.into_iter().collect() }
+                1 => { chars.insert(i, c); chars.into_iter().collect() }
+                2 if chars.len() > 1 => { chars.remove(i); chars.into_iter().collect() }
+                _ => stem(&a),
+            };
             prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
         }
 
