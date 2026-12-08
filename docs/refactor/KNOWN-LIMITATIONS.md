@@ -661,10 +661,12 @@ are held to the agent policy below.
 - **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
   database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
   enforces on every belief its tools and its `run`s write. A belief may claim only
-  `llm-synthesis` (the default) and `external-tool`. Any other method is refused with
-  `ENTRENCHMENT_VIOLATION` and the same message on every path (the MCP tools, and
-  `mem.*` inside a run), before anything connects; a name that is no method at all is
-  `INVALID_INPUT` on `method`. A supersede gives the new belief the
+  `llm-synthesis` (the default) and `external-tool`. Any other method is refused with the
+  same policy message on every path: the MCP tools answer `ENTRENCHMENT_VIOLATION` before
+  connecting, and `mem.*` inside an agent-policy run throws an `entrenchment violation`
+  error before any graph I/O for that write. A name that is no method at all is
+  `INVALID_INPUT` on `method`. A supersede's method also sets the new belief's tier, and
+  an explicit tier above what the method may claim is refused. A supersede gives the new belief the
   tier of its method (`llm` when it names none) instead of inheriting the old one's, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
   and so is replacing a `tool-derived` belief with the default method, or a belief whose
