@@ -31,7 +31,11 @@ jobs:
   # loudly on a detected bump unless the PR carries the `tier3-validated` label,
   # so the rule is explicit and hard to bypass silently. The gate diffs
   # gecko-runtime/src/config.rs and, rename-aware (-M), gecko-bin/src/config.rs,
-  # so a move of the config file between them is not read as a bump. To be
+  # so a move of the config file between them is not read as a bump. It also
+  # compares the PINNED_MODEL_REVISION and BGE_LARGE_EN_V15_CHECKSUMS declarations
+  # of core/gecko-semantic-index/src/fetch.rs between base and head
+  # (scripts/model-pin-decls.sh), where a declaration that is missing on either
+  # side counts as a bump. To be
   # load-bearing this job must be added as a required status check in branch
   # protection.
   model-bump-gate:
@@ -53,6 +57,19 @@ jobs:
           CONFIG_DIFF="$(git diff -M -U10 "$BASE_SHA" "$HEAD_SHA" -- gecko-bin/src/config.rs gecko-runtime/src/config.rs || true)"
           WORKFLOW_DIFF="$(git diff "$BASE_SHA" "$HEAD_SHA" -- .github/workflows/model-integration.yml || true)"
 
+          # fetch.rs: the pinned revision and its checksum table, compared as whole
+          # declarations so a digest edit far below the const name is still seen. A
+          # failing `git show` aborts the job; a missing declaration is a bump.
+          FETCH_RS=core/gecko-semantic-index/src/fetch.rs
+          BASE_SRC="$(git show "$BASE_SHA:$FETCH_RS")"
+          HEAD_SRC="$(git show "$HEAD_SHA:$FETCH_RS")"
+          BASE_PIN="$(printf '%s\n' "$BASE_SRC" | sh scripts/model-pin-decls.sh)" || BASE_PIN=MISSING
+          HEAD_PIN="$(printf '%s\n' "$HEAD_SRC" | sh scripts/model-pin-decls.sh)" || HEAD_PIN=MISSING
+          FETCH_HITS=""
+          if [ "$BASE_PIN" = MISSING ] || [ "$HEAD_PIN" = MISSING ] || [ "$BASE_PIN" != "$HEAD_PIN" ]; then
+            FETCH_HITS="fetch.rs: PINNED_MODEL_REVISION or BGE_LARGE_EN_V15_CHECKSUMS changed or missing"
+          fi
+
           # Token-adjacency hits: direct references to model_id / default_model_id.
           CONFIG_TOKEN_HITS="$(printf '%s\n' "$CONFIG_DIFF" | grep -E '^[+-].*(default_model_id|model_id\s*[:=])' || true)"
           # Literal-model hits: a bump can slip through the token check above by
@@ -64,7 +81,7 @@ jobs:
           # context includes `fn default_model_id`, so an edit anywhere in that
           # function's body can't slip through by avoiding every recognized token.
           CONFIG_FN_REGION_HITS="$(printf '%s\n' "$CONFIG_DIFF" | awk '
-            /^@@/ { hunk = $0 "\n"; in_hunk = 1; has_fn = 0; next }
+            /^@@/ { if (in_hunk && has_fn) print hunk; hunk = $0 "\n"; in_hunk = 1; has_fn = 0; next }
             in_hunk { hunk = hunk $0 "\n" }
             in_hunk && /fn default_model_id/ { has_fn = 1 }
             /^(diff|--- |\+\+\+ )/ { if (in_hunk && has_fn) print hunk; in_hunk = 0 }
@@ -75,7 +92,7 @@ jobs:
           # literal model string wherever it appears (e.g. in a comment example).
           WORKFLOW_HITS="$(printf '%s\n' "$WORKFLOW_DIFF" | grep -E '^[+-].*(MODEL_REVISION|MODEL_ID\s*:|bge-large-en-v1\.5@)' || true)"
 
-          CHANGED="$(printf '%s\n%s\n%s\n%s\n' "$CONFIG_TOKEN_HITS" "$CONFIG_LITERAL_HITS" "$CONFIG_FN_REGION_HITS" "$WORKFLOW_HITS" | sed '/^$/d')"
+          CHANGED="$(printf '%s\n%s\n%s\n%s\n%s\n' "$CONFIG_TOKEN_HITS" "$CONFIG_LITERAL_HITS" "$CONFIG_FN_REGION_HITS" "$WORKFLOW_HITS" "$FETCH_HITS" | sed '/^$/d')"
           if [ -n "$CHANGED" ]; then
             echo "Detected a model_id/MODEL_REVISION change:"
             echo "$CHANGED"
@@ -114,6 +131,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+          targets: wasm32-wasip1
 
       - name: Install nextest, cargo-audit, cargo-deny
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
@@ -141,6 +159,14 @@ jobs:
 
       - name: Clippy (candle-free, cyber)
         run: cargo clippy --workspace --exclude js-sandbox --no-default-features --features cyber --all-targets --locked -- -D warnings
+
+      # The prebuilt guest is never rebuilt in CI, but its source is linted for the
+      # target it ships on, so a guest edit that doesn't compile fails here.
+      - name: Clippy (js-sandbox guest, wasm32-wasip1)
+        run: cargo clippy -p js-sandbox --target wasm32-wasip1 --locked -- -D warnings
+
+      - name: Model pin extraction (scripts/model-pin-decls.sh)
+        run: sh scripts/test-model-pin-decls.sh
 
       # The workspace build unifies `orchestrate` on through gecko-bin; this is the
       # only step that compiles gecko-runtime without it.
