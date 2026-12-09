@@ -443,16 +443,20 @@ impl<'g> Eval<'g> {
     /// The live end of `t`'s `revoked-by` chain, by attack-id: none for a cycle, a
     /// dead end, or an end without an attack-id.
     pub fn replacement(&self, t: usize) -> Option<String> {
-        // A chain without a cycle visits each technique at most once, so one that
-        // still has an edge after `len` hops cycles.
-        let mut end = t;
-        for _ in 0..self.g.techniques.len() {
-            match self.g.techniques[end].revoked_by {
-                Some(next) => end = next,
-                None => {
-                    let l = self.g.techniques[end].lifecycle;
-                    return (l.is_live() && l.final_attack_id()).then(|| technique_attack_id(end));
-                }
+        // A chain without a cycle visits each technique at most once, so one that has
+        // not ended after every technique has been passed cycles.
+        let mut end = Replacement::Technique(t);
+        for _ in 0..=self.g.techniques.len() {
+            match end {
+                Replacement::Malware(m) => return Some(malware_attack_id(m)),
+                Replacement::Technique(i) => match self.g.techniques[i].revoked_by {
+                    Some(next) => end = next,
+                    None => {
+                        let l = self.g.techniques[i].lifecycle;
+                        return (l.is_live() && l.final_attack_id())
+                            .then(|| technique_attack_id(i));
+                    }
+                },
             }
         }
         None
@@ -1035,11 +1039,11 @@ mod tests {
                 lifecycle: Lifecycle::RetireAfterClaims {
                     flag: DeadFlag::Revoked,
                 },
-                revoked_by: Some(1),
+                revoked_by: Some(Replacement::Technique(1)),
                 ..live_t()
             },
             GenTechnique {
-                revoked_by: Some(2),
+                revoked_by: Some(Replacement::Technique(2)),
                 ..dead(true)
             },
             live_t(),
@@ -1063,10 +1067,34 @@ mod tests {
         );
         g.techniques[1].revoked_by = None;
         assert_eq!(replaced(&g).unwrap().replaced_by, None, "dead end");
-        g.techniques[1].revoked_by = Some(0);
+        g.techniques[1].revoked_by = Some(Replacement::Technique(0));
         assert_eq!(replaced(&g).unwrap().replaced_by, None, "cycle");
         let b = Eval::new(&g).blinded(W0).unwrap();
         assert_eq!(b.blinded_detections[0].technique, None);
+    }
+
+    #[test]
+    fn replacement_reaches_a_live_malware() {
+        let mut g = base(vec![], vec![]);
+        g.techniques = vec![
+            GenTechnique {
+                lifecycle: Lifecycle::RetireAfterClaims {
+                    flag: DeadFlag::Revoked,
+                },
+                revoked_by: Some(Replacement::Technique(1)),
+                ..live_t()
+            },
+            GenTechnique {
+                lifecycle: Lifecycle::DeadFromStart {
+                    flag: DeadFlag::Revoked,
+                    has_retired_id: true,
+                },
+                revoked_by: Some(Replacement::Malware(0)),
+                ..live_t()
+            },
+        ];
+        g.malware = 1;
+        assert_eq!(Eval::new(&g).replacement(0), Some("S0000".to_string()));
     }
 
     #[test]

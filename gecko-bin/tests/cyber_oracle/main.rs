@@ -192,6 +192,7 @@ pub fn hand_graph() -> graph::GenGraph {
             .collect(),
         motif: Motif::StaleFallback,
         explicit_false: true,
+        malware: 0,
     }
 }
 
@@ -262,7 +263,7 @@ fn an_inserted_graph_reads_back() {
                 .map(|r| {
                     (
                         parse_time(&r["vf"]).expect("valid-from"),
-                        parse_time(&r["vt"]),
+                        (!r["vt"].is_null()).then(|| parse_time(&r["vt"]).expect("valid-to")),
                         !r["rt"].is_null(),
                     )
                 })
@@ -292,11 +293,13 @@ fn cyber_matches_the_reference_evaluator() {
     let result = runner.run(&graph::case(), |g| {
         db.rt.block_on(check::run_case(&db, &g, &fault, &cov))
     });
-    if let Some(fault) = fault.get() {
-        panic!("TypeDB failed during the run: {fault}");
-    }
-    if let Err(e) = result {
-        panic!("{e}");
+    match (fault.get(), result) {
+        (Some(fault), Err(e)) => {
+            panic!("TypeDB failed while shrinking a failing case: {fault}\nthe failing case: {e}")
+        }
+        (Some(fault), Ok(())) => panic!("TypeDB failed during the run: {fault}"),
+        (None, Err(e)) => panic!("{e}"),
+        (None, Ok(())) => {}
     }
     if std::env::var_os("PROPTEST_CASES").is_none() {
         let thin: Vec<_> = cov.counts().into_iter().filter(|(_, n)| *n < 3).collect();
@@ -312,7 +315,10 @@ fn cyber_matches_the_reference_evaluator() {
 /// live run.
 #[test]
 fn serviceless_counters_reach_every_trigger() {
-    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(DEFAULT_CASES));
+    // Always the default profile, whatever `PROPTEST_CASES` asks of the live run.
+    let mut cfg = oracle_config(DEFAULT_CASES);
+    cfg.cases = DEFAULT_CASES;
+    let mut runner = proptest::test_runner::TestRunner::new(cfg);
     let cov = coverage::Coverage::default();
     runner
         .run(&graph::case(), |g| {
@@ -399,18 +405,25 @@ fn an_infrastructure_fault_stops_the_run() {
     assert!(fault.get().is_none());
 }
 
-/// Once a fault is recorded, a case returns at once without touching the database.
+/// Once a fault is recorded, a case returns at once: it neither checks nor counts the
+/// graph. The graph here breaks the schema, so a case that ran would fail.
 #[test]
 fn a_case_after_a_fault_returns_at_once() {
     let db = dead_db();
     let fault = std::sync::OnceLock::new();
     fault.set("down".to_string()).expect("unset");
     let cov = coverage::Coverage::default();
+    let mut g = hand_graph();
+    g.claims[0].technique = 99;
     let digest = db
         .rt
-        .block_on(check::run_case_digest(&db, &hand_graph(), &fault, &cov))
+        .block_on(check::run_case_digest(&db, &g, &fault, &cov))
         .expect("returns at once");
     assert!(digest.is_empty());
+    assert!(
+        cov.counts().values().all(|&n| n == 0),
+        "the case was counted"
+    );
 }
 
 /// A `Db` whose server is not there.

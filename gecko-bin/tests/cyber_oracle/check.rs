@@ -71,9 +71,10 @@ pub fn claim_platform_rows(ids: &IdMap, rows: &[Value]) -> Result<BTreeSet<Row>,
             if !PLATFORMS.contains(&p) {
                 return Err(format!("unknown platform in {r}"));
             }
+            let raw = field(r, "s")?;
             let s = ["covered", "blind", "unassessed"]
                 .into_iter()
-                .find(|s| *s == field(r, "s").unwrap_or_default())
+                .find(|s| *s == raw)
                 .ok_or_else(|| format!("unknown status in {r}"))?;
             Ok((d.to_string(), t.to_string(), p.to_string(), s))
         })
@@ -131,8 +132,11 @@ pub async fn run_case_digest(
     if fault.get().is_some() {
         return Ok(Digest::new());
     }
-    crate::coverage::count(g, cov);
-    settle(case(db, g).await, fault)
+    let outcome = case(db, g).await;
+    if outcome.is_ok() {
+        crate::coverage::count(g, cov);
+    }
+    settle(outcome, fault)
 }
 
 fn mismatch<T: std::fmt::Debug>(what: &str, got: &T, want: &T, g: &GenGraph) -> CaseError {
@@ -192,10 +196,6 @@ async fn case(db: &Db, g: &GenGraph) -> Result<Digest, CaseError> {
     for actor in WRITERS.iter().copied().chain([FRESH]) {
         let who = ActorId::new(actor);
         let got: BTreeSet<Row> = detect::claim_platform_statuses(&store, &who, now()).await?;
-        for (d, t, _, _) in &got {
-            ids.parse("logic", d).map_err(CaseError::Fail)?;
-            ids.parse("technique", t).map_err(CaseError::Fail)?;
-        }
         let want = e.statuses(actor);
         if got != want {
             return Err(mismatch(

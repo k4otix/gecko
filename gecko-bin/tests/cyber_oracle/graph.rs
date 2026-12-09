@@ -119,13 +119,21 @@ impl Lifecycle {
     }
 }
 
+/// What a `revoked-by` edge points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    Technique(usize),
+    /// A live malware with an attack-id: a replacement need not be a technique.
+    Malware(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenTechnique {
     pub lifecycle: Lifecycle,
     /// The parent technique, at a lower index.
     pub parent: Option<usize>,
-    /// The technique this one is `revoked-by`.
-    pub revoked_by: Option<usize>,
+    /// What this technique is `revoked-by`.
+    pub revoked_by: Option<Replacement>,
     pub tactics: Vec<usize>,
 }
 
@@ -267,6 +275,8 @@ pub struct GenGraph {
     /// Whether every flag an item does not set true is written `false`, as STIX ingest
     /// writes `revoked: false` and `x_mitre_deprecated: false`.
     pub explicit_false: bool,
+    /// The number of live malware a `revoked-by` edge may point at.
+    pub malware: usize,
 }
 
 /// A graph with nothing in it.
@@ -283,6 +293,7 @@ pub fn empty_graph() -> GenGraph {
         claims: vec![],
         motif: Motif::StaleFallback,
         explicit_false: false,
+        malware: 0,
     }
 }
 
@@ -295,6 +306,10 @@ pub fn concept_id(kind: &str, i: usize) -> String {
 
 pub fn technique_attack_id(i: usize) -> String {
     format!("T{i:04}")
+}
+
+pub fn malware_attack_id(i: usize) -> String {
+    format!("S{i:04}")
 }
 
 pub fn tactic_attack_id(i: usize) -> String {
@@ -460,7 +475,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
         .prop_map(|(lifecycle, parent, revoked_by, tactics)| GenTechnique {
             lifecycle,
             parent,
-            revoked_by,
+            revoked_by: revoked_by.map(Replacement::Technique),
             tactics,
         });
     let tactic = (liveness(), any::<bool>()).prop_map(|(liveness, has_title)| GenTactic {
@@ -551,6 +566,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
                     claims,
                     motif: Motif::StaleFallback,
                     explicit_false,
+                    malware: 0,
                 }
             },
         )
@@ -636,6 +652,16 @@ impl GenGraph {
         self.components.push(GenComponent {
             liveness: Liveness::Live,
             has_key: true,
+        });
+        self.components.len() - 1
+    }
+
+    /// A component with `has_key` whose title is its index's, for a caller that
+    /// needs no particular title.
+    fn push_raw_component(&mut self, has_key: bool) -> usize {
+        self.components.push(GenComponent {
+            liveness: Liveness::Live,
+            has_key,
         });
         self.components.len() - 1
     }
@@ -737,8 +763,7 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             g.push_claim(z, p);
             // A third technique is blind on k1 alone, missing it under both spellings
             // through two components.
-            let c2 = g.push_component(p);
-            g.components[c2].has_key = false;
+            let c2 = g.push_raw_component(false);
             let spelled = |component, spelling| GenRequirement {
                 spelling,
                 ..req(component, k1)
@@ -776,20 +801,34 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
                 flag: DeadFlag::Revoked,
                 has_retired_id: true,
             });
-            g.techniques[t].revoked_by = Some(mid);
+            g.techniques[t].revoked_by = Some(Replacement::Technique(mid));
             match m {
+                // The chain ends at a live technique; a second claimed technique's
+                // chain ends at a live malware.
                 Motif::ReplacementChain => {
                     let end = g.push_technique(LIVE_TECHNIQUE);
-                    g.techniques[mid].revoked_by = Some(end);
+                    g.techniques[mid].revoked_by = Some(Replacement::Technique(end));
+                    let t2 = g.push_technique(Lifecycle::RetireAfterClaims { flag: p.flag });
+                    g.push_detection(t2, p, vec![vec![]]);
+                    let mid2 = g.push_technique(Lifecycle::DeadFromStart {
+                        flag: DeadFlag::Deprecated,
+                        has_retired_id: false,
+                    });
+                    g.techniques[t2].revoked_by = Some(Replacement::Technique(mid2));
+                    g.malware += 1;
+                    g.techniques[mid2].revoked_by = Some(Replacement::Malware(g.malware - 1));
+                    g.push_claim(t2, p);
                 }
-                Motif::ReplacementCycle => g.techniques[mid].revoked_by = Some(t),
+                Motif::ReplacementCycle => {
+                    g.techniques[mid].revoked_by = Some(Replacement::Technique(t))
+                }
                 _ => {}
             }
             g.push_environment(p);
             g.push_claim(t, p);
         }
         Motif::StaleFallback => {
-            g.push_sensor(p, vec![], vec![Fallback::Stale(p.component)]);
+            g.push_sensor(p, vec![], vec![Fallback::Stale(p.component % STALE.len())]);
             g.push_environment(p);
         }
         Motif::NoLiveEnvironment => {
@@ -841,15 +880,11 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             // component's requirement reads k1, which nothing collects.
             for s in &mut g.sensors {
                 if s.platforms.contains(&p.platform) {
-                    s.keys.retain(|k| k.0 != k1);
+                    s.keys.retain(|k| k.0 != k1 && k.0 != k2);
                 }
             }
-            for s in &mut g.sensors {
-                if s.platforms.contains(&p.platform) {
-                    s.keys.retain(|k| k.0 != k2);
-                }
-            }
-            let c = g.push_component(p);
+            // No fallback can match a keyless component, so only collected keys count.
+            let c = g.push_raw_component(false);
             g.push_sensor(p, vec![(k0, 0)], vec![]);
             g.push_environment(p);
             for dead in [Liveness::RetiredAt, Liveness::Revoked, Liveness::Deprecated] {
@@ -860,9 +895,8 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
                 let last = g.sensors.len() - 1;
                 g.sensors[last].liveness = dead;
                 g.push_claim(w, p);
-                let cd = g.push_component(p);
+                let cd = g.push_raw_component(false);
                 g.components[cd].liveness = dead;
-                g.components[cd].has_key = false;
                 let t = g.push_technique(LIVE_TECHNIQUE);
                 g.push_detection(t, p, vec![vec![req(c, k0), req(cd, k1)]]);
                 g.push_claim(t, p);
@@ -910,7 +944,13 @@ pub fn normalise(mut g: GenGraph) -> GenGraph {
     );
     for (i, t) in g.techniques.iter_mut().enumerate() {
         t.parent = t.parent.and_then(|p| wrap(p, i));
-        t.revoked_by = t.revoked_by.and_then(|r| wrap(r, nt)).filter(|&r| r != i);
+        t.revoked_by = match t.revoked_by {
+            Some(Replacement::Technique(r)) => {
+                wrap(r, nt).filter(|&r| r != i).map(Replacement::Technique)
+            }
+            Some(Replacement::Malware(m)) => wrap(m, g.malware).map(Replacement::Malware),
+            None => None,
+        };
         wrap_all(&mut t.tactics, nta);
     }
     for s in &mut g.strategies {
@@ -979,7 +1019,35 @@ pub fn normalise(mut g: GenGraph) -> GenGraph {
 
 /// Every way `g` breaks a schema rule or a generator invariant.
 pub fn schema_violations(g: &GenGraph) -> Vec<String> {
+    fn has_dups<T: Ord>(xs: &[T]) -> bool {
+        xs.iter().collect::<std::collections::BTreeSet<_>>().len() != xs.len()
+    }
     let mut v = Vec::new();
+    let mut dup = |what: String, bad: bool| {
+        if bad {
+            v.push(format!("{what}: a repeated entry"));
+        }
+    };
+    for (i, t) in g.techniques.iter().enumerate() {
+        dup(format!("technique {i} tactics"), has_dups(&t.tactics));
+    }
+    for (i, s) in g.strategies.iter().enumerate() {
+        dup(format!("strategy {i} detects"), has_dups(&s.detects));
+    }
+    for (i, a) in g.analytics.iter().enumerate() {
+        dup(format!("analytic {i} strategies"), has_dups(&a.strategies));
+        dup(format!("analytic {i} platforms"), has_dups(&a.platforms));
+        for r in &a.requirements {
+            dup(format!("analytic {i} channels"), has_dups(&r.channels));
+        }
+    }
+    for (i, s) in g.sensors.iter().enumerate() {
+        dup(format!("sensor {i} platforms"), has_dups(&s.platforms));
+        dup(format!("sensor {i} keys"), has_dups(&s.keys));
+    }
+    for (i, e) in g.environments.iter().enumerate() {
+        dup(format!("environment {i} platforms"), has_dups(&e.platforms));
+    }
     let (nt, nta, nc, ns) = (
         g.techniques.len(),
         g.tactics.len(),
@@ -990,7 +1058,11 @@ pub fn schema_violations(g: &GenGraph) -> Vec<String> {
         if t.parent.is_some_and(|p| p >= i) {
             v.push(format!("technique {i}: parent {:?} not below it", t.parent));
         }
-        if t.revoked_by.is_some_and(|r| r >= nt || r == i) {
+        if match t.revoked_by {
+            Some(Replacement::Technique(r)) => r >= nt || r == i,
+            Some(Replacement::Malware(m)) => m >= g.malware,
+            None => false,
+        } {
             v.push(format!("technique {i}: revoked_by {:?}", t.revoked_by));
         }
         if t.tactics.iter().any(|&x| x >= nta) {
@@ -1126,6 +1198,7 @@ mod tests {
             }],
             motif: Motif::StaleFallback,
             explicit_false: false,
+            malware: 0,
         };
         let g = normalise(empty);
         assert!(schema_violations(&g).is_empty(), "{g:?}");
@@ -1139,7 +1212,7 @@ mod tests {
                         has_retired_id: true,
                     },
                     parent: Some(0),
-                    revoked_by: Some(0),
+                    revoked_by: Some(Replacement::Technique(0)),
                     tactics: vec![4],
                 },
                 GenTechnique {
@@ -1147,7 +1220,7 @@ mod tests {
                         has_attack_id: false,
                     },
                     parent: Some(6),
-                    revoked_by: Some(9),
+                    revoked_by: Some(Replacement::Technique(9)),
                     tactics: vec![],
                 },
             ],
@@ -1175,6 +1248,16 @@ mod tests {
         assert!(g.claims.is_empty(), "neither technique is claimable");
         assert_eq!(g.techniques[0].parent, None);
         assert_eq!(g.techniques[0].revoked_by, None, "no self-replacement");
+    }
+
+    #[test]
+    fn duplicate_list_entries_are_violations() {
+        let mut g = normalise(crate::hand_graph());
+        assert!(schema_violations(&g).is_empty());
+        g.environments[0].platforms = vec![0, 0];
+        g.analytics[0].requirements[0].channels = vec![2, 2];
+        let v = schema_violations(&g);
+        assert_eq!(v.len(), 2, "{v:?}");
     }
 
     #[test]

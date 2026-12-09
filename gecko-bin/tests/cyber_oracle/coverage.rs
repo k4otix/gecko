@@ -1,10 +1,8 @@
 //! Counters for the trigger classes the oracle must reach, so a generator change that
 //! makes one unreachable fails the run instead of passing quietly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-
-use std::collections::BTreeSet;
 
 use crate::graph::*;
 use crate::model::{Eval, Met};
@@ -61,10 +59,11 @@ pub enum Trigger {
     ClockBlinded,
     ClockRecommend,
     MissingKeyTwoSpellings,
+    ReplacementMalware,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 49] = [
+    pub const ALL: [Trigger; 50] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -114,25 +113,21 @@ impl Trigger {
         Trigger::ClockBlinded,
         Trigger::ClockRecommend,
         Trigger::MissingKeyTwoSpellings,
+        Trigger::ReplacementMalware,
     ];
 }
 
 const W0: &str = WRITERS[0];
 
-/// Everything the evaluator predicts for `g`, for comparing two graphs.
-fn predictions(g: &GenGraph) -> String {
+/// Every actor's `coverage_gaps`.
+fn gap_reads(g: &GenGraph) -> String {
     let e = Eval::new(g);
-    let mut out = format!("{:?}{:?}", e.claim_platform_rows(), e.undetected());
-    for actor in WRITERS.iter().copied().chain([FRESH]) {
-        out.push_str(&format!(
-            "{:?}{:?}{:?}{:?}",
-            e.statuses(actor),
-            e.coverage_gaps(actor),
-            e.blinded(actor),
-            e.recommend_facts(actor)
-        ));
-    }
-    out
+    WRITERS
+        .iter()
+        .copied()
+        .chain([FRESH])
+        .map(|actor| format!("{:?}", e.coverage_gaps(actor)))
+        .collect()
 }
 
 /// The claims' status rows: `claim-platforms` and every actor's statuses.
@@ -161,18 +156,24 @@ fn dead_changes(
     })
 }
 
-/// The `revoked-by` chain from `t`: the techniques visited, and whether it cycles.
-fn chain(g: &GenGraph, t: usize) -> (Vec<usize>, bool) {
+/// The `revoked-by` chain from `t`: how many objects it visits, whether it ends at a
+/// malware, and whether it cycles.
+fn chain(g: &GenGraph, t: usize) -> (usize, bool, bool) {
     let mut seen = vec![t];
     let mut cur = t;
-    while let Some(next) = g.techniques[cur].revoked_by {
-        if seen.contains(&next) {
-            return (seen, true);
+    loop {
+        match g.techniques[cur].revoked_by {
+            None => return (seen.len(), false, false),
+            Some(Replacement::Malware(_)) => return (seen.len() + 1, true, false),
+            Some(Replacement::Technique(next)) => {
+                if seen.contains(&next) {
+                    return (seen.len(), false, true);
+                }
+                seen.push(next);
+                cur = next;
+            }
         }
-        seen.push(next);
-        cur = next;
     }
-    (seen, false)
 }
 
 /// Counts every trigger class `g` reaches, once each, from the graph and the
@@ -314,7 +315,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.tactics.len(),
-                predictions,
+                gap_reads,
                 |g, i| !g.tactics[i].liveness.is_live(),
                 |g, i| g.tactics[i].liveness = Liveness::Live,
             ),
@@ -327,6 +328,8 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
     }
 
     // Claims.
+    // Claimed techniques retired after their claims, whose replacements `blinded` reads.
+    let mut retired_claimed = Vec::new();
     for (i, c) in g.claims.iter().enumerate() {
         hit.insert(match c.state {
             ClaimState::Holding { .. } => Trigger::ClaimHolding,
@@ -353,15 +356,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             match g.techniques[c.technique].lifecycle {
                 Lifecycle::RetireAfterClaims { .. } => {
                     hit.insert(Trigger::ClaimRetiredAfter);
-                    let (visited, cycles) = chain(g, c.technique);
-                    let end = *visited.last().expect("the start");
-                    if cycles {
-                        hit.insert(Trigger::ReplacementCycle);
-                    } else if visited.len() >= 3 && e.replacement(c.technique).is_some() {
-                        hit.insert(Trigger::ReplacementTwoHopLive);
-                    } else if !g.techniques[end].lifecycle.is_live() {
-                        hit.insert(Trigger::ReplacementNone);
-                    }
+                    retired_claimed.push(c.technique);
                 }
                 Lifecycle::RetiredAt { .. } => {
                     hit.insert(Trigger::ClaimOnRetiredAt);
@@ -385,19 +380,6 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         hit.insert(Trigger::FreshSawTeamOrShared);
     }
 
-    // Sensors.
-    for s in g.sensors.iter().filter(|s| s.liveness.is_live()) {
-        for f in &s.fallbacks {
-            if let Fallback::Component { component, case } = f
-                && *case != NameCase::Lower
-                && g.components[*component].liveness.is_live()
-                && component_key(g, *component).is_some()
-            {
-                hit.insert(Trigger::MixedCaseFallbackNotStale);
-            }
-        }
-    }
-
     // Judgeability, blinded and recommend, as w0 sees them.
     match e.judge() {
         Err("sensor-file") => {
@@ -416,6 +398,30 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             }
             if !e.stale().is_empty() {
                 hit.insert(Trigger::StaleComponent);
+            }
+            for s in g.sensors.iter().filter(|s| s.liveness.is_live()) {
+                for f in &s.fallbacks {
+                    if let Fallback::Component { component, case } = f
+                        && *case != NameCase::Lower
+                        && g.components[*component].liveness.is_live()
+                        && component_key(g, *component).is_some()
+                    {
+                        hit.insert(Trigger::MixedCaseFallbackNotStale);
+                    }
+                }
+            }
+            for &t in &retired_claimed {
+                let (visited, malware, cycles) = chain(g, t);
+                let replaced = e.replacement(t).is_some();
+                if cycles {
+                    hit.insert(Trigger::ReplacementCycle);
+                } else if !replaced {
+                    hit.insert(Trigger::ReplacementNone);
+                } else if malware {
+                    hit.insert(Trigger::ReplacementMalware);
+                } else if visited >= 3 {
+                    hit.insert(Trigger::ReplacementTwoHopLive);
+                }
             }
             for actor in WRITERS.iter().copied().chain([FRESH]) {
                 let f = e.recommend_facts(actor).expect("judgeable");

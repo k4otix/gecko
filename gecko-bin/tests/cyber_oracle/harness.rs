@@ -203,9 +203,15 @@ impl From<EpistemicError> for CaseError {
     }
 }
 
-/// When a `retired-at` item was retired.
-fn retired_at() -> DateTime<Utc> {
-    crate::now() - chrono::Duration::days(30)
+/// When the item keyed `key` was retired: 30 days before `NOW` or ten years after it,
+/// by the key's byte sum, so a check that compares `retired-at` with a time instead of
+/// testing its presence disagrees.
+fn retired_at(key: &str) -> DateTime<Utc> {
+    if key.bytes().map(u32::from).sum::<u32>() % 2 == 0 {
+        crate::now() - chrono::Duration::days(30)
+    } else {
+        crate::now() + chrono::Duration::days(3650)
+    }
 }
 
 /// One insert of an entity of `kind`, its attributes passed as `given` parameters.
@@ -250,7 +256,11 @@ impl Insert {
         match l {
             Liveness::Live => {}
             Liveness::RetiredAt => {
-                self.has("retired-at", GraphValue::Datetime(retired_at()));
+                let key = match &self.values[0] {
+                    GraphValue::String(id) => id.clone(),
+                    other => unreachable!("the first value is the concept id, not {other:?}"),
+                };
+                self.has("retired-at", GraphValue::Datetime(retired_at(&key)));
             }
             Liveness::Revoked => self.flag("revoked"),
             Liveness::Deprecated => self.flag("deprecated"),
@@ -264,7 +274,7 @@ impl Insert {
     }
 
     /// The insert; with `explicit_false`, each flag not set true is written `false`.
-    fn write(&mut self, explicit_false: bool) -> GraphWrite {
+    fn write(mut self, explicit_false: bool) -> GraphWrite {
         if explicit_false {
             for f in ["revoked", "deprecated"] {
                 if !self.flags.contains(&f) {
@@ -280,7 +290,8 @@ impl Insert {
                 let ty = match x {
                     GraphValue::Datetime(_) => "datetime",
                     GraphValue::Boolean(_) => "boolean",
-                    _ => "string",
+                    GraphValue::String(_) => "string",
+                    other => unreachable!("an insert never binds {other:?}"),
                 };
                 format!("${v}: {ty}")
             })
@@ -292,8 +303,8 @@ impl Insert {
                 self.kind,
                 self.clauses.join(", ")
             ),
-            self.vars.clone(),
-            self.values.clone(),
+            self.vars,
+            self.values,
         )
     }
 }
@@ -477,6 +488,11 @@ impl Db {
             .liveness(e.liveness);
             w.push(ins.write(g.explicit_false));
         }
+        for m in 0..g.malware {
+            let mut ins = Insert::new("malware", concept_id("malware", m));
+            ins.has("attack-id", GraphValue::from(malware_attack_id(m)));
+            w.push(ins.write(g.explicit_false));
+        }
         for l in 0..g.logics {
             w.push(Insert::new("concept", concept_id("logic", l)).write(false));
         }
@@ -493,12 +509,13 @@ impl Db {
                 ));
             }
             if let Some(r) = t.revoked_by {
+                let replacement = match r {
+                    Replacement::Technique(r) => ("replacement", AP, technique_concept_id(g, r)),
+                    Replacement::Malware(m) => ("replacement", "malware", concept_id("malware", m)),
+                };
                 w.push(link(
                     "revoked-by",
-                    &[
-                        ("revoked", AP, tc.clone()),
-                        ("replacement", AP, technique_concept_id(g, r)),
-                    ],
+                    &[("revoked", AP, tc.clone()), replacement],
                 ));
             }
             for &k in &t.tactics {

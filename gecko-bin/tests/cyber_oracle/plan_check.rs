@@ -44,18 +44,19 @@ pub fn check_plan(f: &RecommendFacts, got: &SourceRecommendation) -> Result<(), 
     let mut added: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut fixed = vec![false; f.pairs.len()];
     let mut cumulative = 0u64;
+    let none = BTreeSet::new();
     for (n, step) in got.steps.iter().enumerate() {
         let fail = |p: u8, m: String| Err(format!("step {n}: property {p}: {m}; plan {got:?}"));
-        let here = added.get(&step.platform).cloned().unwrap_or_default();
+        let here = added.get(&step.platform).unwrap_or(&none);
         // Every candidate: a remaining gap set of an unfixed pair, by platform.
         let mut candidates: BTreeSet<(String, BTreeSet<String>)> = BTreeSet::new();
         for (i, p) in f.pairs.iter().enumerate() {
             if fixed[i] {
                 continue;
             }
-            let done = added.get(&p.platform).cloned().unwrap_or_default();
+            let done = added.get(&p.platform).unwrap_or(&none);
             for g in &p.gap_sets {
-                let remaining: BTreeSet<String> = g.difference(&done).cloned().collect();
+                let remaining: BTreeSet<String> = g.difference(done).cloned().collect();
                 candidates.insert((p.platform.clone(), remaining));
             }
         }
@@ -84,7 +85,7 @@ pub fn check_plan(f: &RecommendFacts, got: &SourceRecommendation) -> Result<(), 
         // 3: no candidate fixes more per key, nor as much per key with more pairs.
         let (pairs, cost) = (newly.len() as u64, keys.len() as u64);
         for (platform, cand) in &candidates {
-            let done = added.get(platform).cloned().unwrap_or_default();
+            let done = added.get(platform).unwrap_or(&none);
             let with: BTreeSet<String> = done.union(cand).cloned().collect();
             let (p2, c2) = (
                 fixes(f, &fixed, platform, &with).len() as u64,
