@@ -551,7 +551,11 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
     (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
     process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
     Equal stamps pass the guard, and `assert_belief`, `contest` and `rests_on` carry no
-    clock step-back guard across processes (owed to N38/N39).
+    clock step-back guard across processes (owed to N39): a belief asserted at a
+    stepped-back stamp is recorded from that stamp, so an earlier `believed-as-of` read at
+    or after it can change. The memory oracle generates such steps and counts each
+    history read they change as excused rather than failing on it
+    (`memory_matches_the_reference_model`).
   - **A refusal for both skew and the world-change window reports the window.** The reason
     is inferred in the order not visible, then window, then concurrent change, then skew,
     so a write that fails both guards is worded as a window refusal. The wording never
