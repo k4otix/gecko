@@ -1,0 +1,102 @@
+//! A live-TypeDB differential oracle for epistemic memory: random multi-actor write
+//! sequences run through the real `MemWriter`, and a pure-Rust reference model
+//! predicts every outcome and every read (design:
+//! `docs/superpowers/specs/2026-12-08-n38a-mem-differential-oracle-design.md`).
+//!
+//! One throwaway database on `localhost:1729` (admin/password) holds every case; it is
+//! wiped before each one and dropped when the binary's tests end. The real `gecko`
+//! database is never touched.
+
+mod harness;
+
+use std::sync::Arc;
+
+use gecko_engine::db::RouterGraphStore;
+use gecko_extension_api::{
+    ActorId, BeliefDraft, DerivationMethod, EpistemicWriter, ProvenanceSource, RunContext,
+    Visibility,
+};
+use mem_gecko::MemWriter;
+use proptest::test_runner::{Config, RngSeed};
+
+use harness::Db;
+
+/// The seed every oracle run uses, so a failure reproduces byte for byte.
+const ORACLE_SEED: u64 = 0x6e33_375f_6765_636b;
+
+/// The oracle's proptest config: a fixed seed, no regression files, and
+/// `default_cases` unless `PROPTEST_CASES` is set (the rule of mem-gecko's
+/// `src/prop.rs`, which a test binary cannot reach), with shrinking bounded so a
+/// failure against live TypeDB stays short.
+pub fn oracle_config(default_cases: u32) -> Config {
+    let mut cfg = Config {
+        rng_seed: RngSeed::Fixed(ORACLE_SEED),
+        failure_persistence: None,
+        max_shrink_iters: 64,
+        max_shrink_time: 120_000,
+        ..Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        cfg.cases = default_cases;
+    }
+    cfg
+}
+
+#[test]
+fn the_reset_leaves_no_instances() {
+    let db = Db::create();
+    let rt = db.rt.clone();
+    rt.block_on(async {
+        let w = MemWriter::new(
+            Arc::new(RouterGraphStore::new(db.router.clone())),
+            None,
+            None,
+        );
+        let ctx = RunContext::new(
+            ActorId::new("oracle-w0"),
+            ProvenanceSource::Manual,
+            chrono::Utc::now(),
+        );
+        w.assert_belief(
+            &ctx,
+            BeliefDraft {
+                text: "a belief".into(),
+                visibility: Visibility::Private,
+                confidence: Some(0.5),
+                entrenchment: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .expect("assert");
+        let (entities, relations) = db.counts().await.expect("counts");
+        assert!(entities > 0 && relations > 0, "the write left instances");
+        db.reset().await.expect("reset");
+        assert_eq!(db.counts().await.expect("counts"), (0, 0));
+        db.seed_concepts().await.expect("concepts");
+        assert_eq!(
+            db.counts().await.expect("counts"),
+            (harness::CONCEPTS.len(), 0)
+        );
+    });
+}
+
+#[test]
+fn the_guard_drops_the_database_after_a_panic() {
+    let name = std::sync::Mutex::new(String::new());
+    let outcome = std::panic::catch_unwind(|| {
+        let db = Db::create();
+        *name.lock().unwrap() = db.name.clone();
+        panic!("a failing case");
+    });
+    assert!(outcome.is_err());
+    let name = name.into_inner().unwrap();
+    assert!(!name.is_empty());
+    let db = Db::create();
+    let rt = db.rt.clone();
+    let names = rt.block_on(async { db.router.lock().await.list_databases().await.unwrap() });
+    assert!(!names.contains(&name), "{name} was left behind");
+}
