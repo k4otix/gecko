@@ -196,7 +196,10 @@ derived attribute (`log-source-key`, `component-key`, `covered-component-key`) i
 derived the way ingest derives it, so the graph is one ingest could write, except for
 liveness, which is set freely. In about half the graphs every flag an item does not set
 true is written `false`, as STIX ingest writes `revoked: false`, so a check that treats
-any flag value as dead disagrees.
+any flag value as dead disagrees. A `retired-at` stamp falls 30 days before `NOW` or ten years
+after it, by the item's concept id, so a check that compares it with a time instead of
+testing its presence disagrees. A `revoked-by` edge may end at a live malware with an
+attack-id, as the replacement rule reads any live cyber object.
 
 **Claims.** Writers `oracle-w0` and `oracle-w1`, each claim `private`, `team` or
 `shared`, in one `ClaimState` (an enum, so insertion and the evaluator match every
@@ -408,7 +411,9 @@ liveness changed `claim-platforms`. The dead-inputs motif (see Motifs) closed bo
 final review added nine rows (explicit `false` flags, one clock row per host read, and
 technique, strategy and sensor liveness); `function sensor liveness` and both false-flag
 rows were green until the generator wrote explicit `false` flags and the dead-inputs
-motif gained dead sensors.
+motif gained dead sensors. A second review added two more: replacements limited to
+techniques (red once a chain ended at a live malware) and `retired-at` compared with a
+date (red once retired items were stamped on both sides of `NOW`).
 
 | Mutation | Edit | First failing check | Shrunk graph (techniques / analytics / claims, motif) |
 |---|---|---|---|
@@ -417,7 +422,7 @@ motif gained dead sensors.
 | function component liveness | `analytic-gaps` drops the component liveness checks | `claim-platforms(NOW)` | 10 / 9 / 9, DeadInputs |
 | function environment | `claim-platforms` drops the environment's `retired-at` check | `claim-platforms(NOW)` | 2 / 0 / 1, NoLiveEnvironment |
 | function holds-at | `undetected-techniques` ignores `holds-at` (any claim covers) | `undetected-techniques(NOW)` | 6 / 5 / 2, ReplacementCycle |
-| function technique liveness | `live-analytic` drops the technique's `revoked` check | `claim-platforms(NOW)` | 4 / 1 / 1, ReplacementChain |
+| function technique liveness | `live-analytic` drops the technique's `revoked` check | `claim-platforms(NOW)` | 6 / 2 / 2, ReplacementChain |
 | function strategy liveness | `live-analytic` drops the strategy's `deprecated` check | `claim-platforms(NOW)` | 2 / 1 / 1, OnlyDeadStrategies |
 | function sensor liveness | `requirement-covered` drops the sensor's `retired-at` check | `claim-platforms(NOW)` | 10 / 9 / 9, DeadInputs |
 | false flag (function) | `live-analytic` treats any `deprecated` value as dead | `claim-platforms(NOW)` | 3 / 3 / 2, RatioTie |
@@ -437,6 +442,8 @@ motif gained dead sensors.
 | clock: claim_platform_statuses | `claim_platform_statuses` passes `Utc::now()` | `claim_platform_statuses(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
 | clock: blinded | `blinded` passes `Utc::now()` | `blinded(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
 | clock: recommend_sources | `recommend_sources` passes `Utc::now()` | `recommend_sources(oracle-w0)`, property 4 | 4 / 4 / 4, BlindBesideCovered |
+| replacement kind | `blinded` looks for replacements among techniques only | `blinded(oracle-w0)` | 6 / 2 / 2, ReplacementChain |
+| retired-at compared | `live-analytic` counts an analytic retired after 2027-01-01 as live | `claim-platforms(NOW)` | 10 / 13 / 9, DeadInputs |
 
 ### What a finding becomes
 
