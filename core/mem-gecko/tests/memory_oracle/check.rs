@@ -9,6 +9,7 @@ use proptest::test_runner::TestCaseError;
 use crate::harness::{Applied, Db, IdMap, Snapshot};
 use crate::model::{Expected, Interval, Lineage, Mode, Model, Outcome, T};
 use crate::ops::{self, ClockStep, Step};
+use crate::reads::{ReadDigest, ReadError, end_reads};
 
 /// A live error, as the oracle tells it apart.
 #[derive(Debug)]
@@ -70,14 +71,24 @@ fn infra(fault: &OnceLock<String>, e: EpistemicError) -> TestCaseError {
     TestCaseError::fail(format!("TypeDB read failed: {e}"))
 }
 
-/// Runs `steps` on a freshly reset database and checks every step against the model.
+/// Runs `steps` on a freshly reset database and checks every step and every read
+/// against the model.
 pub async fn run_case(
     db: &Db,
     steps: &[Step],
     fault: &OnceLock<String>,
 ) -> Result<(), TestCaseError> {
+    run_case_digest(db, steps, fault).await.map(|_| ())
+}
+
+/// [`run_case`], returning the end reads' digest; empty after an infrastructure fault.
+pub async fn run_case_digest(
+    db: &Db,
+    steps: &[Step],
+    fault: &OnceLock<String>,
+) -> Result<ReadDigest, TestCaseError> {
     if fault.get().is_some() {
-        return Ok(());
+        return Ok(ReadDigest::new());
     }
     db.reset().await.map_err(|e| infra(fault, e))?;
     db.seed_concepts().await.map_err(|e| infra(fault, e))?;
@@ -114,7 +125,7 @@ pub async fn run_case(
                 }
                 Classified::Infrastructure(m) => {
                     let _ = fault.set(m);
-                    return Ok(());
+                    return Ok(ReadDigest::new());
                 }
                 Classified::Unclassified(m) => {
                     return Err(TestCaseError::fail(format!(
@@ -126,7 +137,7 @@ pub async fn run_case(
             (Outcome::Ok(_), Err(e)) => {
                 if let Classified::Infrastructure(m) = classify(&e, &ids) {
                     let _ = fault.set(m);
-                    return Ok(());
+                    return Ok(ReadDigest::new());
                 }
                 return Err(TestCaseError::fail(format!(
                     "{}: refused, the model expected success: {e}",
@@ -166,7 +177,14 @@ pub async fn run_case(
     check_history(db, &ids, &stamps, &probes)
         .await
         .map_err(|e| infra(fault, e))?
-        .map_err(TestCaseError::fail)
+        .map_err(TestCaseError::fail)?;
+    let times: Vec<T> = stamps.iter().map(|(t, _)| *t).collect();
+    let now = times.iter().max().copied().unwrap_or_else(ops::start) + chrono::Duration::seconds(1);
+    match end_reads(db, &model, &ids, &times, now).await {
+        Ok(digest) => Ok(digest),
+        Err(ReadError::Db(e)) => Err(infra(fault, e)),
+        Err(ReadError::Mismatch(m)) => Err(TestCaseError::fail(format!("end reads: {m}"))),
+    }
 }
 
 /// Appends a successful write's new ids in the model's commit order.

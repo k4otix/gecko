@@ -12,6 +12,7 @@ mod harness;
 mod ops;
 #[path = "../common/provenance.rs"]
 mod provenance;
+mod reads;
 // Parts of the model serve later checks; the allow goes once every check uses them.
 #[allow(dead_code)]
 mod model;
@@ -154,4 +155,28 @@ fn memory_matches_the_reference_model() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+/// One generated sequence, run twice on a reset database, reads the same.
+#[test]
+fn a_sequence_reads_the_same_twice() {
+    use proptest::strategy::{Strategy, ValueTree};
+    let db = Db::create();
+    let mut gen_runner = proptest::test_runner::TestRunner::deterministic();
+    let steps = ops::sequence(16..=16)
+        .new_tree(&mut gen_runner)
+        .expect("a sequence")
+        .current();
+    let fault = std::sync::OnceLock::new();
+    let first = db
+        .rt
+        .block_on(check::run_case_digest(&db, &steps, &fault))
+        .expect("first run");
+    let second = db
+        .rt
+        .block_on(check::run_case_digest(&db, &steps, &fault))
+        .expect("second run");
+    assert!(fault.get().is_none());
+    assert!(!first.is_empty());
+    assert_eq!(first, second);
 }
