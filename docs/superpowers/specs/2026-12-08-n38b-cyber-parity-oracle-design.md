@@ -154,7 +154,10 @@ run.
 
 Generated values never contain live ids: the graph is `Clone + Debug`, built from small
 index pools, so it shrinks and reproduces deterministically. Concept ids are minted from
-indices (`oracle/technique/3`, …), attack-ids from indices (`T0003`, `AN0002`, …).
+indices (`oracle/technique/3`, …), attack-ids from indices (`T0003`, `AN0002`, …). A
+technique or analytic without an attack-id gets the concept id `T0003~c` or `AN0002~c`,
+so it sorts among the attack-ids and the two sort rules (gap rows with `None` last; the
+listing and `by_tactic` gaps as one string order) are observable.
 
 | Kind | Pool | Generated |
 |---|---|---|
@@ -219,8 +222,10 @@ holds at `NOW`. Every fact the reads keep per claim is a fact of the technique, 
 the merge loses nothing; the evaluator keys claims the same way and orders them by that
 key.
 
-**Motifs.** Random weights rarely reach some shapes, so a case is either fully random or
-a random graph with one templated motif spliced in, with random parameters:
+**Motifs.** Random weights rarely reach some shapes, so every case is a random graph
+with one templated motif spliced in, with random parameters, and each motif carries
+what it needs to be observed (its own holding claim, live environment and, where
+relevant, a technique retired after the claims):
 one analytic blind and another covered on the same
 pair (`claim-platforms` returns both rows); a `revoked-by` chain to a live end, to a
 dead end, and a cycle; a stale fallback component; a judgeability edge (no live
@@ -365,8 +370,9 @@ gap parent with a claimed live sub-technique (`claimed > 0`); a gap in two tacti
 
 ### Case counts
 
-The default case count is set so the oracle runs in about 20–25 s serially locally,
-which by N38a's ratio lands well under 90 s in CI's parallel run; the CI time is read
+The default case count is set so the oracle runs in at most 18 s serially locally:
+N38a's 24 cases took 18 s serially and 85 s in CI's parallel run (about 4.7×), so 18 s
+is the ceiling for the 90 s target; the CI time is read
 from the PR run and recorded in the ledger row. `PROPTEST_CASES` overrides it for local
 stress runs; the coverage assertion applies only to the default profile.
 
