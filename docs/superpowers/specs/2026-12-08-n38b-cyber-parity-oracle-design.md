@@ -136,7 +136,8 @@ state), with the cyber schema (`cyber_schema.tql` + `cyber_functions.tql`, as
 ### Runner and reset
 
 As N38a: a plain `#[test]` builds one multi-thread runtime and one throwaway database
-`cyberoracle_<ulid>`, then `TestRunner::run(&case(), |g| rt.block_on(run_case(&db, g)))`.
+`cyberoracle_<uuid v4, simple>` (`uuid` is already a gecko-bin dev-dependency; no
+`ulid` is added), then `TestRunner::run(&case(), |g| rt.block_on(run_case(&db, g)))`.
 Before each case and each shrink attempt, one write transaction deletes every relation,
 then entity, then attribute instance (TypeQL 3.15 kind matching). This removes `agent`
 nodes, so the fresh actor is fresh in every case.
@@ -160,25 +161,42 @@ indices (`oracle/technique/3`, …), attack-ids from indices (`T0003`, `AN0002`,
 | platform | 3 exact strings (`windows`, `linux`, `macos`) | platform matching is exact in both implementations; case folding is ingest's job |
 | log-source key | 4 | each requirement and sensor key; each key has 1–2 spellings (`name`) whose trimmed lowercase is the key, as ingest derives it |
 | data component | 0–3 | title always present; `component-key` (trimmed lowercase title) present or absent |
-| technique | 1–5 | attack-id present (most) or absent; parent of 0–2 sub-techniques; 0–2 tactics; some marked *retire after claims* (see Insertion) |
-| tactic | 0–3 | attack-id always, shortname, title present or absent |
+| technique | 1–5 | a lifecycle (below); `parent: Option<index>` below its own index; `revoked_by: Option<index>`; 0–2 tactics |
+| tactic | 0–3 | attack-id always, shortname, title present or absent; live or dead |
 | strategy | 0–4 | detects 1–2 techniques |
 | analytic | 0–8 | belongs to 1–2 strategies; 1–3 platforms; 0–3 requirements; attack-id present or absent, distinct (`@unique`) |
 | requirement | per analytic | (component, log-source name/key, 0–2 channels) |
-| sensor | 0–4 | title always; 1–3 platforms; 0–3 log-source keys (with names); 0–2 fallback components by `covered-component-name`, its key derived as ingest does, or a name matching no live component (stale) |
+| sensor | 0–4 | title always; 1–3 platforms; 0–3 log-source keys (with names); 0–2 fallback components by `covered-component-name`, its key derived as ingest does, or a name matching no live component (stale); a name may be mixed- or upper-case while its lowercase matches a live `component-key` (not stale) |
 | environment | 0–2 | 1–3 platforms |
-| `revoked-by` | 0–3 edges | technique → technique, chains and a cycle by motif |
 | logic | 1–3 | plain `concept`s the claims name |
 | claim | 0–6 | (writer, logic, claimed technique, visibility, state) |
 
-Liveness: each technique, strategy, analytic, data component, sensor, environment and
-tactic is live, `retired-at`, `revoked true` or `deprecated true` (mostly live). Every
+Liveness: each strategy, analytic, data component, sensor, environment and tactic is
+live, `retired-at`, `revoked true` or `deprecated true` (mostly live). A technique's
+liveness and attack-id are one lifecycle enum, so no state ingest could not write is
+representable:
+
+| Lifecycle | Structure transaction | Claimable |
+|---|---|---|
+| `Live { has_attack_id }` | attack-id iff `has_attack_id` | iff `has_attack_id` |
+| `RetiredAt { has_attack_id }` | `retired-at`, attack-id kept (as GC leaves it) | iff `has_attack_id`; the claim's row has `technique: Some`, `retired: None`, every platform unassessed |
+| `DeadFromStart { flag, has_retired_id }` | `revoked true` or `deprecated true`; no attack-id; `retired-attack-id` iff `has_retired_id` | never |
+| `RetireAfterClaims { flag }` | inserted live with an attack-id; retired by the final transaction (Insertion) | yes; the row has `technique: None`, `retired: Some` |
+
+Schema invariants hold by construction: a sub-technique has at most one parent
+(`subtechnique-of:subtechnique @card(0..1)`), and the parent index is below the
+sub-technique's, so the hierarchy is acyclic; a technique has at most one outgoing
+`revoked-by` (`revoked-by:revoked @card(0..1)`), chains and a cycle by motif; attack-ids
+are `@unique` across all of `cyber-object`, so each kind mints from its own prefix
+(`T`, `TA`, `DS`, `AN`, `DC`, `SE`, `EN`) and index. Every
 derived attribute (`log-source-key`, `component-key`, `covered-component-key`) is
 derived the way ingest derives it, so the graph is one ingest could write, except for
 liveness, which is set freely.
 
 **Claims.** Writers `oracle-w0` and `oracle-w1`, each claim `private`, `team` or
-`shared`, in one state:
+`shared`, in one `ClaimState` (an enum, so insertion and the evaluator match every
+variant exhaustively: `Holding { bounded }`, `Future`, `Expired`, `Retracted`,
+`Corrected`, `WorldChangePast`, `WorldChangeFuture`):
 
 | State | Writes (stamps around `NOW`) | Holds at `NOW` |
 |---|---|---|
@@ -219,11 +237,9 @@ a fresh `FixedClock` handle at its stamp. Stamps strictly increase within a case
 final write transaction then retires the techniques marked *retire after claims*, as a
 re-sync of a revoked or deprecated ATT&CK object leaves them: it deletes the
 technique's `attack-id`, adds the same value as `retired-attack-id`, and sets
-`revoked true` or `deprecated true`. A technique that is dead from the start (flag in
-the structure transaction) also has no `attack-id`, carries `retired-attack-id` or
-nothing, and so is never claimed; `retired-at` techniques keep their `attack-id`, as
-GC leaves them. So a claimed retired technique's row has `technique: None` and its
-`retired` names the retired id, matching the graph ingest writes.
+`revoked true` or `deprecated true`. So a claim on a revoked or deprecated technique
+has `technique: None` and `retired` naming the retired id, matching the graph a re-sync
+writes; a claim on a `RetiredAt` technique keeps its attack-id and has no `retired`.
 
 **Ruling (listing).** `cyber-object` owns `attack-id @unique`, and `telemetry` already
 drops a repeated (attack-id, concept id) entry when one analytic reaches a technique
@@ -253,7 +269,8 @@ Written from the stated rules, never from the code:
 - **Pair status**: covered if any live analytic is covered; blind if it has live
   analytics and none is covered; unassessed if none (every pair of a dead technique).
 - **Listing**: one analytic per attack-id, the smallest concept id, or per concept id
-  for one without, sorted by that key. Status counts every live analytic; `blinded` and
+  for one without, sorted by that key as one string order (rows without an attack-id
+  interleave by concept id, unlike the gap rows). Status counts every live analytic; `blinded` and
   `recommend_sources` read the listing.
 
 Predictions:
@@ -268,11 +285,14 @@ Predictions:
 - `claim_platform_statuses` (actor): visible holding claims × declared platforms, one
   status each (covered over blind over unassessed).
 - `coverage_gaps` (actor): exact equality on the whole report, order included: gap rows
-  (live techniques with no visible holding claim) sorted by attack-id then concept id;
+  (live techniques with no visible holding claim) ordered with the rows that have an attack-id first, by attack-id, then the rows
+  without one, by concept id (`None` last, unlike `Option`'s order);
   each row's live tactics' attack-ids (from live `technique-tactic` to a live tactic);
   sub-technique counts (live sub-techniques of the row's technique, and how many are not
   gaps) present iff it has a live sub-technique; `by_tactic` per live tactic with a live
-  technique: live count, gap count, gaps by attack-id or concept id.
+  technique, sorted by tactic attack-id, including a tactic with no gaps: live count,
+  gap count, and its gaps as one sorted list of strings, each a gap's attack-id or, for
+  one without, its concept id. Each row's tactic attack-ids are sorted.
 - `blinded` (actor): exact equality. `NotJudgeable` when no live environment exists
   (`sensor-file`) or no `strategy-detects` exists at all, dead ones included
   (`attack-detection-strategies`), checked in that order. Otherwise one detection per
@@ -283,30 +303,42 @@ Predictions:
   `retired-attack-id`, naming the attack-id of the end of its `revoked-by` chain when
   that end is a live cyber object with an attack-id (none for a cycle or a dead end).
   `stale_sensor_components`: each live sensor's covered-component name whose lowercase
-  matches no live component's `component-key`, sorted by (sensor title, name).
+  matches no live component's `component-key`, sorted by (sensor title, name), whether
+  or not any live environment declares the sensor's platforms.
 - `recommend_sources` (actor): the same `NotJudgeable` errors. Otherwise, from the
   evaluator's blind pairs (a visible holding claim's blind declared platform with a
   listed analytic that has a live requirement, its gap sets the listed analytics'
   missing keys) and unfixable pairs:
-  1. **Non-empty, strictly missing keys.** Each step adds a non-empty set of keys, each
-     missing on `step.platform` for some blind pair, and none collected by a live sensor
-     on that platform or added by an earlier step there.
+  1. **One candidate, strictly missing keys.** Each step's keys are distinct, sorted
+     and non-empty, and equal one candidate exactly: the remaining missing-key set
+     (missing keys less those added by earlier steps there) of some listed analytic of
+     a still-unfixed blind pair on `step.platform`. So none is collected by a live
+     sensor there or added earlier, and two disjoint analytics' keys are never merged
+     into one step (a merged `{a, b}` fixing two pairs would otherwise tie `{a}` on
+     ratio and win on pairs).
   2. **Exact unblinds.** `step.unblinds` is exactly the set of still-unfixed blind pairs
      on `step.platform` that become runnable (some listed analytic's remaining gap set
-     ⊆ keys added so far there) once `step.add` is added; none was runnable before.
+     ⊆ keys added so far there) once `step.add` is added; none was runnable before. Its claim refs have no
+     duplicates and follow claim-key order.
   3. **Greedy optimality.** At each step, no candidate (a remaining gap set of a
      listed analytic of a still-unfixed pair) fixes strictly more pairs per new key
      (compared by cross-multiplication), and on an equal ratio none fixes strictly more
      pairs. Platform and key order on full ties are not checked.
   4. **Exact metadata and unfixable.** Each `LogSourceToAdd` carries the smallest
      spelling and the union of channels of that (platform, key) over the blind pairs'
-     listed analytics' missing requirements; `cumulative_unblinded` is the running total;
+     listed analytics' missing requirements, never over an analytic of a covered pair
+     (a covered pair contributes no metadata, even when another of its analytics is
+     blind); `cumulative_unblinded` is the running total;
      every blind pair is unblinded exactly once and the plan ends when all are; and
      `unfixable` equals the evaluator's list exactly: `no-analytic` for an unassessed
      pair, `no-requirements` for a blind pair whose listed analytics have no live
      requirement, in claim then platform order.
 
 ### Per-case checks
+
+Raw rows from `claim-platforms` and `undetected-techniques`, and every concept id in a
+host report, are parsed strictly against the case's id map: an unknown id, an id of the
+wrong kind or an unparseable status is a mismatch, never dropped by a `filter_map`.
 
 Each case runs the two actor-free predictions once and the four host reads for
 `oracle-w0`, `oracle-w1` and `oracle-fresh` (who never writes). After the reads, the
@@ -319,13 +351,17 @@ property failure.
 Counted per test, asserted at the end of the default profile (each at least 3 hits):
 each pair status; a pair with both `blind` and `covered` function rows; a requirement
 met only by fallback; collected and fallback both present; a zero-requirement analytic
-on a blind pair; each of the six kinds dead and changing a prediction (an outcome that would
-differ were it live); each claim state; a private claim hidden from another actor; a
+on a blind pair; each of the six kinds and a tactic dead and changing a prediction (an
+outcome that would differ were it live); a live tactic with no gaps; each claim state; a private claim hidden from another actor; a
 `team`/`shared` claim seen by the fresh actor; a claim on a technique retired after it;
 two beliefs on one (logic, technique) with different visibilities or states; `retired`
-with a live replacement, with none, and through a cycle; a stale component; both
+with a live replacement at the end of a chain of at least two hops (claimed and
+retired → dead → live), with none, and through a cycle; a claim on a `RetiredAt`
+technique; a stale component; a mixed-case fallback name matching a live
+`component-key` (not stale); both
 `NotJudgeable` reasons; dead-strategies-only judged; a multi-step plan; a ratio tie;
-both unfixable reasons; a sub-technique count; a gap in two tactics.
+both unfixable reasons; a gap parent with a dead sub-technique beside a live one; a
+gap parent with a claimed live sub-technique (`claimed > 0`); a gap in two tactics.
 
 ### Case counts
 
@@ -338,7 +374,10 @@ stress runs; the coverage assertion applies only to the default profile.
 
 Copied from N38a and adapted: `the_reset_leaves_no_instances`,
 `the_guard_drops_the_database_after_a_panic`, `an_infrastructure_fault_stops_the_run`,
-`a_case_after_a_fault_returns_at_once`, `a_coverage_counter_names_its_own_rule`, plus
+`a_case_after_a_fault_returns_at_once`, `a_dead_server_stops_the_case_without_failing`
+(a `DetectError::Epistemic(EpistemicError::Unreachable(_))` from a host read records the
+fault and stops without shrinking), `a_coverage_counter_names_its_own_rule`,
+`unknown_and_repeated_ids_are_mismatches`, plus
 `a_graph_reads_the_same_twice` (one generated graph inserted twice gives equal reads)
 and serviceless unit tests of the evaluator on hand-built graphs (each rule above, the
 listing, the replacement chain end, the recommend property checker accepting a known
