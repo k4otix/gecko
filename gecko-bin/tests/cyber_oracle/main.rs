@@ -28,7 +28,7 @@ use harness::Db;
 const ORACLE_SEED: u64 = 0x6e33_3862_6379_6265;
 
 /// The number of cases a run without `PROPTEST_CASES` checks.
-pub const DEFAULT_CASES: u32 = 16;
+pub const DEFAULT_CASES: u32 = 64;
 
 /// The oracle's proptest config: a fixed seed, no regression files, and
 /// `default_cases` unless `PROPTEST_CASES` is set (the rule of the memory oracle's
@@ -297,6 +297,49 @@ fn cyber_matches_the_reference_evaluator() {
     if let Err(e) = result {
         panic!("{e}");
     }
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        let thin: Vec<_> = cov.counts().into_iter().filter(|(_, n)| *n < 3).collect();
+        assert!(
+            thin.is_empty(),
+            "the default run reached these fewer than 3 times: {thin:?}"
+        );
+    }
+}
+
+/// The default profile's graphs, drawn as the live run draws them and counted without
+/// TypeDB, reach every trigger at least three times: weights are tuned here before any
+/// live run.
+#[test]
+fn serviceless_counters_reach_every_trigger() {
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(DEFAULT_CASES));
+    let cov = coverage::Coverage::default();
+    runner
+        .run(&graph::case(), |g| {
+            coverage::count(&g, &cov);
+            Ok(())
+        })
+        .expect("counting never fails");
+    let thin: Vec<_> = cov.counts().into_iter().filter(|(_, n)| *n < 3).collect();
+    assert!(thin.is_empty(), "reached fewer than 3 times: {thin:?}");
+}
+
+#[test]
+fn a_coverage_counter_names_its_own_rule() {
+    use coverage::Trigger;
+    use graph::*;
+    let mut g = hand_graph();
+    // Only the windows sensor's fallback covers the requirement now.
+    g.sensors[0].keys.clear();
+    g.sensors[0].fallbacks = vec![Fallback::Component {
+        component: 0,
+        case: NameCase::Lower,
+    }];
+    let cov = coverage::Coverage::default();
+    coverage::count(&g, &cov);
+    let counts = cov.counts();
+    assert_eq!(counts[&Trigger::FallbackOnly], 1);
+    assert_eq!(counts[&Trigger::ClaimHolding], 1);
+    assert_eq!(counts[&Trigger::StaleComponent], 0);
 }
 
 #[test]

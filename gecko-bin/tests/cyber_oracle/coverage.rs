@@ -4,11 +4,456 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use std::collections::BTreeSet;
+
+use crate::graph::*;
+use crate::model::{Eval, Met};
+
+/// One trigger class of the design's "Coverage counters".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Trigger {}
+pub enum Trigger {
+    StatusCovered,
+    StatusBlind,
+    StatusUnassessed,
+    BlindAndCoveredRows,
+    FallbackOnly,
+    CollectedAndFallback,
+    ZeroRequirementBlind,
+    DeadTechniqueChanged,
+    DeadStrategyChanged,
+    DeadAnalyticChanged,
+    DeadComponentChanged,
+    DeadSensorChanged,
+    DeadEnvironmentChanged,
+    DeadTacticChanged,
+    LiveTacticNoGaps,
+    ClaimHolding,
+    ClaimFuture,
+    ClaimExpired,
+    ClaimRetracted,
+    ClaimCorrected,
+    ClaimWorldChangePast,
+    ClaimWorldChangeFuture,
+    PrivateHidden,
+    FreshSawTeamOrShared,
+    ClaimRetiredAfter,
+    TwoBeliefsOneKey,
+    ReplacementTwoHopLive,
+    ReplacementNone,
+    ReplacementCycle,
+    ClaimOnRetiredAt,
+    StaleComponent,
+    MixedCaseFallbackNotStale,
+    NoLiveEnvironment,
+    NoStrategies,
+    OnlyDeadStrategiesJudged,
+    MultiStepPlan,
+    RatioTie,
+    UnfixableNoAnalytic,
+    UnfixableNoRequirements,
+    DeadSubBesideLive,
+    ClaimedSub,
+    GapInTwoTactics,
+}
 
 impl Trigger {
-    pub const ALL: [Trigger; 0] = [];
+    pub const ALL: [Trigger; 42] = [
+        Trigger::StatusCovered,
+        Trigger::StatusBlind,
+        Trigger::StatusUnassessed,
+        Trigger::BlindAndCoveredRows,
+        Trigger::FallbackOnly,
+        Trigger::CollectedAndFallback,
+        Trigger::ZeroRequirementBlind,
+        Trigger::DeadTechniqueChanged,
+        Trigger::DeadStrategyChanged,
+        Trigger::DeadAnalyticChanged,
+        Trigger::DeadComponentChanged,
+        Trigger::DeadSensorChanged,
+        Trigger::DeadEnvironmentChanged,
+        Trigger::DeadTacticChanged,
+        Trigger::LiveTacticNoGaps,
+        Trigger::ClaimHolding,
+        Trigger::ClaimFuture,
+        Trigger::ClaimExpired,
+        Trigger::ClaimRetracted,
+        Trigger::ClaimCorrected,
+        Trigger::ClaimWorldChangePast,
+        Trigger::ClaimWorldChangeFuture,
+        Trigger::PrivateHidden,
+        Trigger::FreshSawTeamOrShared,
+        Trigger::ClaimRetiredAfter,
+        Trigger::TwoBeliefsOneKey,
+        Trigger::ReplacementTwoHopLive,
+        Trigger::ReplacementNone,
+        Trigger::ReplacementCycle,
+        Trigger::ClaimOnRetiredAt,
+        Trigger::StaleComponent,
+        Trigger::MixedCaseFallbackNotStale,
+        Trigger::NoLiveEnvironment,
+        Trigger::NoStrategies,
+        Trigger::OnlyDeadStrategiesJudged,
+        Trigger::MultiStepPlan,
+        Trigger::RatioTie,
+        Trigger::UnfixableNoAnalytic,
+        Trigger::UnfixableNoRequirements,
+        Trigger::DeadSubBesideLive,
+        Trigger::ClaimedSub,
+        Trigger::GapInTwoTactics,
+    ];
+}
+
+const W0: &str = WRITERS[0];
+
+/// Everything the evaluator predicts for `g`, for comparing two graphs.
+fn predictions(g: &GenGraph) -> String {
+    let e = Eval::new(g);
+    let mut out = format!("{:?}{:?}", e.claim_platform_rows(), e.undetected());
+    for actor in WRITERS.iter().copied().chain([FRESH]) {
+        out.push_str(&format!(
+            "{:?}{:?}{:?}{:?}",
+            e.statuses(actor),
+            e.coverage_gaps(actor),
+            e.blinded(actor),
+            e.recommend_facts(actor)
+        ));
+    }
+    out
+}
+
+/// Whether making one dead item of `g` live, by `revive`, changes a prediction.
+fn dead_changes(
+    g: &GenGraph,
+    n: usize,
+    dead: impl Fn(&GenGraph, usize) -> bool,
+    revive: impl Fn(&mut GenGraph, usize),
+) -> bool {
+    let base = predictions(g);
+    (0..n).filter(|&i| dead(g, i)).any(|i| {
+        let mut h = g.clone();
+        revive(&mut h, i);
+        predictions(&h) != base
+    })
+}
+
+/// The `revoked-by` chain from `t`: the techniques visited, and whether it cycles.
+fn chain(g: &GenGraph, t: usize) -> (Vec<usize>, bool) {
+    let mut seen = vec![t];
+    let mut cur = t;
+    while let Some(next) = g.techniques[cur].revoked_by {
+        if seen.contains(&next) {
+            return (seen, true);
+        }
+        seen.push(next);
+        cur = next;
+    }
+    (seen, false)
+}
+
+/// Counts every trigger class `g` reaches, once each, from the graph and the
+/// evaluator alone.
+pub fn count(g: &GenGraph, cov: &Coverage) {
+    let e = Eval::new(g);
+    let mut hit = BTreeSet::new();
+    let declared: Vec<usize> = e
+        .declared()
+        .iter()
+        .map(|p| Eval::platform_index(p))
+        .collect();
+
+    // Pair statuses and requirements, over every holding claim's declared platforms.
+    let all = e.claims(None);
+    let pairs: BTreeSet<(usize, usize)> = all
+        .values()
+        .flat_map(|&t| declared.iter().map(move |&p| (t, p)))
+        .collect();
+    for &(t, p) in &pairs {
+        let s = e.pair_statuses(t, p);
+        match e.status(t, p) {
+            "covered" => hit.insert(Trigger::StatusCovered),
+            "blind" => hit.insert(Trigger::StatusBlind),
+            _ => hit.insert(Trigger::StatusUnassessed),
+        };
+        if s.contains("blind") && s.contains("covered") {
+            hit.insert(Trigger::BlindAndCoveredRows);
+        }
+        for a in e.live_analytics(t, p) {
+            let met = e.requirement_status(a, p);
+            if e.status(t, p) == "blind" && met.is_empty() {
+                hit.insert(Trigger::ZeroRequirementBlind);
+            }
+            if e.covered(a, p) && met.contains(&Met::Fallback) {
+                hit.insert(Trigger::FallbackOnly);
+            }
+            for (r, m) in e.live_requirements(a).into_iter().zip(&met) {
+                let fallback_too = component_key(g, r.component).is_some_and(|ck| {
+                    g.sensors.iter().any(|s| {
+                        s.liveness.is_live()
+                            && s.platforms.contains(&p)
+                            && s.fallbacks
+                                .iter()
+                                .any(|f| fallback_name(f).trim().to_lowercase() == ck)
+                    })
+                });
+                if *m == Met::Collected && fallback_too {
+                    hit.insert(Trigger::CollectedAndFallback);
+                }
+            }
+        }
+    }
+
+    // Dead items whose liveness changes a prediction.
+    let dead_kinds: [(Trigger, bool); 7] = [
+        (
+            Trigger::DeadTechniqueChanged,
+            dead_changes(
+                g,
+                g.techniques.len(),
+                |g, i| !g.techniques[i].lifecycle.is_live(),
+                |g, i| {
+                    g.techniques[i].lifecycle = match g.techniques[i].lifecycle {
+                        Lifecycle::RetiredAt { has_attack_id } => Lifecycle::Live { has_attack_id },
+                        _ => Lifecycle::Live {
+                            has_attack_id: true,
+                        },
+                    }
+                },
+            ),
+        ),
+        (
+            Trigger::DeadStrategyChanged,
+            dead_changes(
+                g,
+                g.strategies.len(),
+                |g, i| !g.strategies[i].liveness.is_live(),
+                |g, i| g.strategies[i].liveness = Liveness::Live,
+            ),
+        ),
+        (
+            Trigger::DeadAnalyticChanged,
+            dead_changes(
+                g,
+                g.analytics.len(),
+                |g, i| !g.analytics[i].liveness.is_live(),
+                |g, i| g.analytics[i].liveness = Liveness::Live,
+            ),
+        ),
+        (
+            Trigger::DeadComponentChanged,
+            dead_changes(
+                g,
+                g.components.len(),
+                |g, i| !g.components[i].liveness.is_live(),
+                |g, i| g.components[i].liveness = Liveness::Live,
+            ),
+        ),
+        (
+            Trigger::DeadSensorChanged,
+            dead_changes(
+                g,
+                g.sensors.len(),
+                |g, i| !g.sensors[i].liveness.is_live(),
+                |g, i| g.sensors[i].liveness = Liveness::Live,
+            ),
+        ),
+        (
+            Trigger::DeadEnvironmentChanged,
+            dead_changes(
+                g,
+                g.environments.len(),
+                |g, i| !g.environments[i].liveness.is_live(),
+                |g, i| g.environments[i].liveness = Liveness::Live,
+            ),
+        ),
+        (
+            Trigger::DeadTacticChanged,
+            dead_changes(
+                g,
+                g.tactics.len(),
+                |g, i| !g.tactics[i].liveness.is_live(),
+                |g, i| g.tactics[i].liveness = Liveness::Live,
+            ),
+        ),
+    ];
+    for (t, changed) in dead_kinds {
+        if changed {
+            hit.insert(t);
+        }
+    }
+
+    // Claims.
+    for (i, c) in g.claims.iter().enumerate() {
+        hit.insert(match c.state {
+            ClaimState::Holding { .. } => Trigger::ClaimHolding,
+            ClaimState::Future => Trigger::ClaimFuture,
+            ClaimState::Expired => Trigger::ClaimExpired,
+            ClaimState::Retracted => Trigger::ClaimRetracted,
+            ClaimState::Corrected => Trigger::ClaimCorrected,
+            ClaimState::WorldChangePast => Trigger::ClaimWorldChangePast,
+            ClaimState::WorldChangeFuture => Trigger::ClaimWorldChangeFuture,
+        });
+        let holds = crate::model::ClaimModel::new(i, c.state).holds_at_now();
+        let key = (
+            concept_id("logic", c.logic),
+            technique_concept_id(g, c.technique),
+        );
+        let other = WRITERS[1 - c.writer];
+        if holds
+            && c.visibility == gecko_extension_api::Visibility::Private
+            && !e.claims(Some(other)).contains_key(&key)
+        {
+            hit.insert(Trigger::PrivateHidden);
+        }
+        if holds {
+            match g.techniques[c.technique].lifecycle {
+                Lifecycle::RetireAfterClaims { .. } => {
+                    hit.insert(Trigger::ClaimRetiredAfter);
+                    let (visited, cycles) = chain(g, c.technique);
+                    let end = *visited.last().expect("the start");
+                    if cycles {
+                        hit.insert(Trigger::ReplacementCycle);
+                    } else if visited.len() >= 3 && e.replacement(c.technique).is_some() {
+                        hit.insert(Trigger::ReplacementTwoHopLive);
+                    } else if !g.techniques[end].lifecycle.is_live() {
+                        hit.insert(Trigger::ReplacementNone);
+                    }
+                }
+                Lifecycle::RetiredAt { .. } => {
+                    hit.insert(Trigger::ClaimOnRetiredAt);
+                }
+                _ => {}
+            }
+        }
+        for (j, d) in g.claims.iter().enumerate().skip(i + 1) {
+            if (d.logic, d.technique) == (c.logic, c.technique)
+                && (d.visibility != c.visibility || d.state != c.state)
+            {
+                let _ = j;
+                hit.insert(Trigger::TwoBeliefsOneKey);
+            }
+        }
+    }
+    if !e.claims(Some(FRESH)).is_empty()
+        && g.claims
+            .iter()
+            .any(|c| c.visibility != gecko_extension_api::Visibility::Private)
+    {
+        hit.insert(Trigger::FreshSawTeamOrShared);
+    }
+
+    // Sensors.
+    for s in g.sensors.iter().filter(|s| s.liveness.is_live()) {
+        for f in &s.fallbacks {
+            if let Fallback::Component { component, case } = f {
+                if *case != NameCase::Lower
+                    && g.components[*component].liveness.is_live()
+                    && component_key(g, *component).is_some()
+                {
+                    hit.insert(Trigger::MixedCaseFallbackNotStale);
+                }
+            }
+        }
+    }
+
+    // Judgeability, blinded and recommend, as w0 sees them.
+    match e.judge() {
+        Err("sensor-file") => {
+            hit.insert(Trigger::NoLiveEnvironment);
+        }
+        Err(_) => {
+            hit.insert(Trigger::NoStrategies);
+        }
+        Ok(()) => {
+            if !g
+                .strategies
+                .iter()
+                .any(|s| s.liveness.is_live() && !s.detects.is_empty())
+            {
+                hit.insert(Trigger::OnlyDeadStrategiesJudged);
+            }
+            if !e.stale().is_empty() {
+                hit.insert(Trigger::StaleComponent);
+            }
+            for actor in WRITERS.iter().copied().chain([FRESH]) {
+                let f = e.recommend_facts(actor).expect("judgeable");
+                for u in &f.unfixable {
+                    hit.insert(match u.reason {
+                        cyber_gecko::detect::UnfixableReason::NoAnalytic => {
+                            Trigger::UnfixableNoAnalytic
+                        }
+                        cyber_gecko::detect::UnfixableReason::NoRequirements => {
+                            Trigger::UnfixableNoRequirements
+                        }
+                    });
+                }
+                // The first step's candidates: each pair's gap sets, by platform.
+                let candidates: BTreeSet<(&str, &BTreeSet<String>)> = f
+                    .pairs
+                    .iter()
+                    .flat_map(|p| p.gap_sets.iter().map(move |s| (p.platform.as_str(), s)))
+                    .collect();
+                let fixes = |platform: &str, keys: &BTreeSet<String>| {
+                    f.pairs
+                        .iter()
+                        .filter(|p| {
+                            p.platform == platform && p.gap_sets.iter().any(|s| s.is_subset(keys))
+                        })
+                        .count()
+                };
+                if f.pairs.len() >= 2 && candidates.iter().all(|(p, k)| fixes(p, k) < f.pairs.len())
+                {
+                    hit.insert(Trigger::MultiStepPlan);
+                }
+                let scores: Vec<(usize, usize)> = candidates
+                    .iter()
+                    .map(|(p, k)| (fixes(p, k), k.len()))
+                    .collect();
+                if let Some(&(bf, bk)) = scores.iter().max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))
+                {
+                    if scores.iter().filter(|(f, k)| f * bk == bf * k).count() >= 2 {
+                        hit.insert(Trigger::RatioTie);
+                    }
+                }
+            }
+        }
+    }
+
+    // Coverage gaps.
+    let gaps = e.coverage_gaps(W0);
+    for t in &gaps.by_tactic {
+        if t.undetected == 0 {
+            hit.insert(Trigger::LiveTacticNoGaps);
+        }
+    }
+    for row in &gaps.undetected_techniques {
+        if row.tactics.len() >= 2 {
+            hit.insert(Trigger::GapInTwoTactics);
+        }
+        if row.sub_techniques.is_some_and(|s| s.claimed > 0) {
+            hit.insert(Trigger::ClaimedSub);
+        }
+    }
+    for (p, t) in g.techniques.iter().enumerate() {
+        let _ = t;
+        let subs: Vec<&GenTechnique> = g
+            .techniques
+            .iter()
+            .filter(|s| s.parent == Some(p))
+            .collect();
+        if gaps
+            .undetected_techniques
+            .iter()
+            .any(|r| r.concept_id == technique_concept_id(g, p))
+            && subs.iter().any(|s| s.lifecycle.is_live())
+            && subs.iter().any(|s| !s.lifecycle.is_live())
+        {
+            hit.insert(Trigger::DeadSubBesideLive);
+        }
+    }
+
+    for t in hit {
+        cov.hit(t);
+    }
 }
 
 /// Per-test counts of each trigger class reached.

@@ -126,11 +126,12 @@ pub async fn run_case_digest(
     db: &Db,
     g: &GenGraph,
     fault: &OnceLock<String>,
-    _cov: &Coverage,
+    cov: &Coverage,
 ) -> Result<Digest, TestCaseError> {
     if fault.get().is_some() {
         return Ok(Digest::new());
     }
+    crate::coverage::count(g, cov);
     settle(case(db, g).await, fault)
 }
 

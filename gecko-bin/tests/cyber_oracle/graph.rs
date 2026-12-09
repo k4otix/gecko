@@ -582,14 +582,15 @@ fn motif_params() -> impl Strategy<Value = MotifParams> {
         )
 }
 
-/// Every case: a random graph with one motif spliced in, normalised.
+/// Every case: a normalised random graph with one motif spliced in, so no random link
+/// reaches the motif's items.
 pub fn case() -> impl Strategy<Value = GenGraph> {
     (
         random_graph(),
         proptest::sample::select(Motif::ALL.to_vec()),
         motif_params(),
     )
-        .prop_map(|(g, m, p)| normalise(splice(g, m, &p)))
+        .prop_map(|(g, m, p)| normalise(splice(normalise(g), m, &p)))
 }
 
 const LIVE_TECHNIQUE: Lifecycle = Lifecycle::Live {
@@ -763,11 +764,23 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             g.push_claim(t, p);
         }
         Motif::RatioTie => {
+            // Two pairs, each missing its own key, with nothing else able to cover
+            // them: no random sensor collects either key on the platform, and the
+            // component has no key for a fallback to match.
+            for s in &mut g.sensors {
+                if s.platforms.contains(&p.platform) {
+                    s.keys.retain(|k| k.0 != k1 && k.0 != k2);
+                }
+            }
             let c = g.push_component(p);
+            g.components[c].has_key = false;
             let t0 = g.push_technique(LIVE_TECHNIQUE);
             g.push_detection(t0, p, vec![vec![req(c, k1)]]);
             let t1 = g.push_technique(LIVE_TECHNIQUE);
-            g.push_detection(t1, p, vec![vec![req(c, k2)]]);
+            // A deprecated, requirement-free second analytic: live, it would be listed
+            // on the blind pair.
+            let dead = g.push_detection(t1, p, vec![vec![req(c, k2)], vec![]])[1];
+            g.analytics[dead].liveness = Liveness::Deprecated;
             g.push_environment(p);
             g.push_claim(t0, p);
             g.push_claim(t1, p);
@@ -784,6 +797,7 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             }
             g.push_environment(p);
             g.push_claim(claimed, p);
+            g.push_claim(dead, p);
         }
     }
     g

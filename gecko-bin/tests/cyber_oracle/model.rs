@@ -178,7 +178,7 @@ impl<'g> Eval<'g> {
     }
 
     /// The analytic's requirements on a live data component.
-    fn live_requirements(&self, a: usize) -> Vec<&GenRequirement> {
+    pub fn live_requirements(&self, a: usize) -> Vec<&GenRequirement> {
         self.g.analytics[a]
             .requirements
             .iter()
@@ -296,7 +296,7 @@ impl<'g> Eval<'g> {
             .collect()
     }
 
-    fn platform_index(p: &str) -> usize {
+    pub fn platform_index(p: &str) -> usize {
         PLATFORMS
             .iter()
             .position(|x| *x == p)
@@ -337,7 +337,7 @@ impl<'g> Eval<'g> {
         out
     }
 
-    fn technique_attack(&self, t: usize) -> Option<String> {
+    pub fn technique_attack(&self, t: usize) -> Option<String> {
         self.g.techniques[t]
             .lifecycle
             .final_attack_id()
