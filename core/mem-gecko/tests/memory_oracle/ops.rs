@@ -336,9 +336,10 @@ fn method() -> impl Strategy<Value = DerivationMethod> {
     proptest::sample::select(DerivationMethod::ALL.to_vec())
 }
 
-fn tier() -> impl Strategy<Value = Option<Entrenchment>> {
+/// An explicit tier with probability `p`.
+fn tier(p: f64) -> impl Strategy<Value = Option<Entrenchment>> {
     proptest::option::weighted(
-        0.4,
+        p,
         proptest::sample::select(vec![
             Entrenchment::Axiom,
             Entrenchment::UserStated,
@@ -399,7 +400,7 @@ fn op() -> impl Strategy<Value = Op> {
         actor(),
         visibility(),
         method(),
-        tier(),
+        tier(0.4),
         confidence(),
         proptest::option::weighted(0.4, -60i64..=20),
         window_end(),
@@ -442,7 +443,7 @@ fn op() -> impl Strategy<Value = Op> {
         ),
         (visibility(), confidence(), from_choice(), window_end()),
         (
-            proptest::option::weighted(0.5, tier()).prop_map(Option::flatten),
+            tier(0.2),
             proptest::option::weighted(0.3, method()),
             prop_oneof![5 => Just(WritePolicy::Unrestricted), 1 => Just(WritePolicy::Agent)],
         ),
@@ -582,11 +583,11 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
         writer(),
         shared(),
         prop_oneof![shared(), Just(Visibility::Private)],
-        0u8..4,
+        0u8..2,
     )
         .prop_map(|(w, vis, next_vis, by)| {
             let a = ActorSlot::Writer(w);
-            let late = if by == 3 {
+            let late = if by == 1 {
                 ActorSlot::Fresh
             } else {
                 ActorSlot::Writer((w + 1) % 3)
@@ -685,7 +686,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
             ),
         ]
     });
-    prop_oneof![same_stamp, successor, resolution, multi, tie, skew]
+    prop_oneof![1 => same_stamp, 2 => successor, 1 => resolution, 1 => multi, 1 => tie, 1 => skew]
 }
 
 /// A sequence of `len` chunks, each a random step or (one time in five) a motif.

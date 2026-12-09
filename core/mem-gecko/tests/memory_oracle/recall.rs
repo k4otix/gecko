@@ -3,7 +3,7 @@
 //! writer's order; with retrieval provenance on, one event records exactly the
 //! returned chunks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,11 +16,10 @@ use gecko_extension_api::{
 use mem_gecko::MemWriter;
 use serde_json::Value;
 
-use crate::coverage::{self, Trigger};
+use crate::coverage::{Coverage, Trigger};
 use crate::harness::{Db, IdMap};
 use crate::model::{FRESH, Model, T};
-use crate::ops::WRITERS;
-use crate::reads::{R, ReadError};
+use crate::reads::{R, ReadError, actors, bix_str};
 
 /// The similarity the stub index gives the i-th model belief; repeats make ties.
 const SIMS: [f32; 4] = [0.9, 0.5, 0.5, 0.1];
@@ -137,10 +136,21 @@ fn query(as_of: Option<T>, known_at: Option<T>) -> RecallQuery {
     }
 }
 
-/// The retrieval events in the database, each with the ids it surfaced.
-async fn events(db: &Db) -> Result<Vec<(String, BTreeSet<String>)>, EpistemicError> {
-    let docs = db
-        .store()
+/// Every retrieval event in the database, each with the ids it surfaced (none
+/// included).
+async fn events(db: &Db) -> Result<BTreeMap<String, BTreeSet<String>>, EpistemicError> {
+    let store = db.store();
+    let mut out: BTreeMap<String, BTreeSet<String>> = store
+        .read(
+            "match $re isa retrieval-event, has concept-id $id; fetch { \"re\": $id };",
+            &[],
+            &[],
+        )
+        .await?
+        .iter()
+        .filter_map(|d| d["re"].as_str().map(|re| (re.to_string(), BTreeSet::new())))
+        .collect();
+    for d in store
         .read(
             "match $re isa retrieval-event, has concept-id $id;
                surfaced (surfacer: $re, item: $i); $i has concept-id $iid;
@@ -148,14 +158,38 @@ async fn events(db: &Db) -> Result<Vec<(String, BTreeSet<String>)>, EpistemicErr
             &[],
             &[],
         )
-        .await?;
-    let mut out: std::collections::BTreeMap<String, BTreeSet<String>> = Default::default();
-    for d in docs {
+        .await?
+    {
         if let (Some(re), Some(i)) = (d["re"].as_str(), d["i"].as_str()) {
             out.entry(re.into()).or_default().insert(i.into());
         }
     }
-    Ok(out.into_iter().collect())
+    Ok(out)
+}
+
+/// The events in `after` that are not in `before`.
+fn new_events(
+    before: &BTreeMap<String, BTreeSet<String>>,
+    after: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<BTreeSet<String>> {
+    after
+        .iter()
+        .filter(|(re, _)| !before.contains_key(*re))
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
+/// The model indices of `chunks`, failing on an unknown id or a repeated one.
+pub fn chunk_ids(ids: &IdMap, chunks: &[gecko_extension_api::Chunk], what: &str) -> R<Vec<usize>> {
+    let got: Vec<usize> = chunks
+        .iter()
+        .map(|c| bix_str(ids, &c.id.0))
+        .collect::<R<_>>()?;
+    let set: BTreeSet<usize> = got.iter().copied().collect();
+    if set.len() != got.len() {
+        return Err(mismatch(format!("{what} returned a belief twice: {got:?}")));
+    }
+    Ok(got)
 }
 
 /// `x` ranks strictly above `y` on the inputs rank is monotone in: salience and
@@ -206,15 +240,21 @@ fn recall_writer(
     (w, store)
 }
 
-/// Every recall check for every actor; `now` is after every committed stamp.
-pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()> {
+/// Every recall check for every actor; `now` is after every committed stamp, and
+/// `sample` holds (world time, system time) pairs before it for as-of recall.
+pub async fn recall_checks(
+    db: &Db,
+    model: &Model,
+    ids: &IdMap,
+    now: T,
+    sample: &[(T, T)],
+    cov: &Coverage,
+) -> R<()> {
     let nb = model.beliefs.len();
     let candidates: Vec<(ConceptId, f32)> = (0..nb)
         .map(|b| (ConceptId(ids.beliefs[b].0.clone()), SIMS[b % SIMS.len()]))
         .collect();
-    let mut actors: Vec<&str> = WRITERS.to_vec();
-    actors.push(FRESH);
-    for actor in actors {
+    for actor in actors() {
         let provenance = actor != FRESH;
         let ctx = RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, now);
         let writer = |index: bool| recall_writer(db, index, &candidates, now, provenance);
@@ -235,60 +275,53 @@ pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()>
                 )));
             }
         }
+        cov.hit(Trigger::ZeroChunkRecall);
 
-        coverage::hit(Trigger::ZeroChunkRecall);
         let gated = model.select_for_context(actor, now);
         if gated.len() < nb {
-            coverage::hit(Trigger::IndexedRecallGatedOut);
+            cov.hit(Trigger::IndexedRecallGatedOut);
         }
         for max in [nb + 1, (gated.len() / 2).max(1)] {
             let budget = ContextBudget { max_chunks: max };
-            // Fallback recall.
+            let before = events(db).await?;
+
+            // Fallback recall records no retrieval event.
             let (w, _) = writer(false);
-            let got: Vec<usize> = w
-                .recall(&ctx, query(None, None), budget)
-                .await?
-                .iter()
-                .filter_map(|c| ids.belief_index(&c.id.0))
-                .collect();
+            let chunks = w.recall(&ctx, query(None, None), budget).await?;
+            let what = format!("fallback recall({actor}, {max})");
+            let got = chunk_ids(ids, &chunks, &what)?;
             let set: BTreeSet<usize> = got.iter().copied().collect();
             if !set.is_subset(&gated) || got.len() != max.min(gated.len()) {
-                return Err(mismatch(format!(
-                    "fallback recall({actor}, {max}): {got:?}, gated {gated:?}"
-                )));
+                return Err(mismatch(format!("{what}: {got:?}, gated {gated:?}")));
+            }
+            let mid = events(db).await?;
+            if !new_events(&before, &mid).is_empty() {
+                return Err(mismatch(format!("{what} recorded a retrieval event")));
             }
 
             // Indexed recall.
-            let before = events(db).await?;
             let (w, _) = writer(true);
             let chunks = w.recall(&ctx, query(None, None), budget).await?;
-            let got: Vec<usize> = chunks
-                .iter()
-                .map(|c| {
-                    ids.belief_index(&c.id.0)
-                        .ok_or_else(|| mismatch(format!("recall returned unknown {}", c.id.0)))
-                })
-                .collect::<R<_>>()?;
+            let what = format!("indexed recall({actor}, {max})");
+            let got = chunk_ids(ids, &chunks, &what)?;
             let set: BTreeSet<usize> = got.iter().copied().collect();
             if !set.is_subset(&gated) || got.len() != max.min(gated.len()) {
-                return Err(mismatch(format!(
-                    "indexed recall({actor}, {max}): {got:?}, gated {gated:?}"
-                )));
+                return Err(mismatch(format!("{what}: {got:?}, gated {gated:?}")));
             }
             if provenance && gated.len() > max {
-                coverage::hit(Trigger::IndexedRecallTruncatedWithProvenance);
+                cov.hit(Trigger::IndexedRecallTruncatedWithProvenance);
             }
             if got.iter().enumerate().any(|(i, &a)| {
                 got[i + 1..].iter().any(|&b| {
                     same_rank_inputs(model, a, b) && SIMS[a % SIMS.len()] == SIMS[b % SIMS.len()]
                 })
             }) {
-                coverage::hit(Trigger::IndexedRecallRankTie);
+                cov.hit(Trigger::IndexedRecallRankTie);
             }
             for w2 in got.windows(2) {
                 if !may_precede(model, ids, w2[0], w2[1]) {
                     return Err(mismatch(format!(
-                        "indexed recall({actor}, {max}): {} before {} breaks the order: {got:?}",
+                        "{what}: {} before {} breaks the order: {got:?}",
                         w2[0], w2[1]
                     )));
                 }
@@ -297,49 +330,57 @@ pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()>
                 for &c in gated.difference(&set) {
                     if !may_precede(model, ids, last, c) {
                         return Err(mismatch(format!(
-                            "indexed recall({actor}, {max}): omitted {c} ranks above returned {last}"
+                            "{what}: omitted {c} ranks above returned {last}"
                         )));
                     }
                 }
             }
             let after = events(db).await?;
-            let new: Vec<&(String, BTreeSet<String>)> =
-                after.iter().filter(|e| !before.contains(e)).collect();
+            let new = new_events(&mid, &after);
             let returned: BTreeSet<String> = chunks.iter().map(|c| c.id.0.clone()).collect();
-            let want_events = usize::from(provenance && !returned.is_empty());
-            if new.len() != want_events || new.iter().any(|(_, s)| *s != returned) {
+            let want = if provenance && !returned.is_empty() {
+                vec![returned.clone()]
+            } else {
+                Vec::new()
+            };
+            if new != want {
                 return Err(mismatch(format!(
-                    "indexed recall({actor}, {max}): events {new:?}, returned {returned:?}"
+                    "{what}: events {new:?}, returned {returned:?}"
                 )));
             }
         }
 
-        // As-of and known-at recall, at a budget above every set.
+        // As-of and known-at recall at earlier points, at a budget above every set;
+        // none records a retrieval event.
         let budget = ContextBudget { max_chunks: nb + 1 };
         let (w, _) = writer(false);
-        for (q, want) in [
-            (query(Some(now), None), model.believed_at(Some(actor), now)),
-            (
-                query(Some(now), Some(now)),
-                model.believed_as_of(Some(actor), now, now),
-            ),
-            (
-                query(None, Some(now)),
-                model.believed_as_of(Some(actor), now, now),
-            ),
-        ] {
-            let got: BTreeSet<usize> = w
-                .recall(&ctx, q.clone(), budget)
-                .await?
-                .iter()
-                .filter_map(|c| ids.belief_index(&c.id.0))
-                .collect();
-            if got != want {
-                return Err(mismatch(format!(
-                    "as-of recall({actor}, {:?}, {:?}): {got:?}, the model expected {want:?}",
-                    q.as_of, q.known_at
-                )));
+        let before = events(db).await?;
+        for &(vt, s) in sample {
+            for (q, want) in [
+                (query(Some(vt), None), model.believed_at(Some(actor), vt)),
+                (
+                    query(Some(vt), Some(s)),
+                    model.believed_as_of(Some(actor), vt, s),
+                ),
+                (
+                    query(None, Some(s)),
+                    model.believed_as_of(Some(actor), s, s),
+                ),
+            ] {
+                let what = format!("as-of recall({actor}, {:?}, {:?})", q.as_of, q.known_at);
+                let chunks = w.recall(&ctx, q, budget).await?;
+                let got: BTreeSet<usize> = chunk_ids(ids, &chunks, &what)?.into_iter().collect();
+                if got != want {
+                    return Err(mismatch(format!(
+                        "{what}: {got:?}, the model expected {want:?}"
+                    )));
+                }
             }
+        }
+        if !new_events(&before, &events(db).await?).is_empty() {
+            return Err(mismatch(format!(
+                "as-of recall({actor}) recorded a retrieval event"
+            )));
         }
     }
     Ok(())

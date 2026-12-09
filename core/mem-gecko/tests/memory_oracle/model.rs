@@ -21,7 +21,9 @@ type Tier = Entrenchment;
 /// The id of the actor that never commits a write.
 pub const FRESH: &str = "oracle-fresh";
 
-/// The base instant every generated time is an offset from.
+/// The base instant every generated time is an offset from. It lies in the past, so
+/// a read that used the wall clock instead of the case's `now` would read far after
+/// every row and disagree with the model.
 pub fn base() -> T {
     Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
 }
@@ -218,7 +220,11 @@ fn for_method(m: DerivationMethod) -> Entrenchment {
     match m {
         DerivationMethod::HumanAssertion => Entrenchment::UserStated,
         DerivationMethod::LlmSynthesis => Entrenchment::Llm,
-        _ => Entrenchment::ToolDerived,
+        DerivationMethod::TypeJoin
+        | DerivationMethod::Cardinality
+        | DerivationMethod::FunctionalDependency
+        | DerivationMethod::TypeDbFunction
+        | DerivationMethod::ExternalTool => Entrenchment::ToolDerived,
     }
 }
 

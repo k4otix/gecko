@@ -148,8 +148,10 @@ and shrinkable.
 - `ActorSlot::Writer(0..3)` (three writing actors, `team` membership is not modelled
   beyond visibility tags) and `ActorSlot::Fresh` (never the actor of a successful write;
   used for reads and for writes the model predicts are refused).
-- `Target::Live(i)` (the i-th belief the model holds, modulo count), `Target::Missing`
-  (an id never written). Evidence and assumptions take an `ItemTarget`:
+- `Target::Live(i)` (the i-th belief the model holds, modulo count), `Target::Current(i)`
+  (the i-th belief still asserted; any belief when none is), `Target::Latest(k)` (the
+  k-th most recently written belief), `Target::Missing` (an id never written). Uniform
+  targeting alone left half of all supersedes refused as not current. Evidence and assumptions take an `ItemTarget`:
   `Belief(Target)` or `Episode(i)` (the i-th observed episode, modulo count), so observed
   episodes are referenced.
 - `Stamp`: each op carries a `ClockStep`: `Advance(1..=N seconds)`, `SameStamp` (the
@@ -197,8 +199,15 @@ and shrinkable.
 - `ActorSlot::Fresh` on a write: when the model predicts the write succeeds, the harness
   skips it (it would write the fresh actor's `agent` node) and counts the skip. The
   decision is the model's, so it is stable under shrinking.
-- Sequence length 4–16 in CI; offsets are whole seconds on a fixed base date so every
-  instant is exact.
+- A sequence is 4–16 chunks. A chunk is one random step or, one time in five, a
+  motif: a short template, random in its parameters, setting up a trigger class random
+  steps rarely line up (a bounded belief corrected at its own stamp; a superseded
+  belief superseded again by another writer or the fresh actor, its successor visible
+  or private; a provable resolution superseded by a future-effective world change; a
+  world change at a later row of a multi-interval seed; two beliefs equal in every
+  rank input; a retract stamped before its belief's row). Offsets are whole seconds on
+  a fixed base date in the past, so every instant is exact and a read that used the
+  wall clock would read after every row.
 
 ### The model
 
@@ -279,13 +288,22 @@ After every op:
    `recorded_from <= recorded_to`, and rule 6a: a row's `(valid_from, valid_to,
    recorded_from)` never changes, and `recorded_to` goes from unset to set at most once
    (checked against the previous step's snapshot).
-4. History immutability. After each step at stamp `t`, probes `(vt, S)` are recorded
-   with `S` at most the largest stamp so far, each with its `believed-as-of(vt, S)`
-   result. At a later step with stamp `t'`, every probe with `S < t'` must be unchanged.
-   A probe with `t' <= S` is re-baselined: counted as excused when the step is a
-   `StepBack` (today's behaviour; N39 owns the guard), silently on `SameStamp`.
-5. Model rows equal live rows, per belief, and each belief's stored state,
-   entrenchment, confidence, visibility and owner equal the model's.
+4. History immutability. After each step at stamp `t`, up to three probes `(vt, t)` are
+   recorded with their `believed-as-of(vt, t)` result. At the end of the case each is
+   read again and must be unchanged, unless a later step that committed a write was
+   stamped at or before `t`; a probe excused by a write stamped strictly before `t` (a
+   step back in time) is counted (today's behaviour; N39 owns the guard). A refused or
+   skipped step excuses nothing.
+5. The stored beliefs are exactly those the model holds (listed by id, so a belief
+   missing an attribute or an owner is still listed), no `belief-validity` row hangs on
+   an unknown belief, model rows equal live rows, and each belief's state, entrenchment,
+   confidence, salience, base activation, last access and (owner, visibility)
+   ownerships equal the model's. Entity and relation counts by type are part of the
+   refused-write snapshot.
+
+Every id a read returns must be one the model holds, of the kind the read promises
+(belief, item, concept or anomaly); an unknown id is a mismatch, never dropped. A
+listed page must not report more pages.
 
 ### End-of-sequence read checks
 
@@ -336,8 +354,8 @@ sample of probes.
   (reads and writes). Writing actors recall with retrieval provenance on; the fresh
   actor recalls with it off, so it still writes no `agent` node.
   - `max_chunks == 0` returns nothing and the counter sees zero reads and zero writes;
-  - fallback recall returns ids within the model's visible, holding set, truncated to
-    `max_chunks`;
+  - fallback recall returns distinct ids within the model's visible, holding set,
+    truncated to `max_chunks`, and records no retrieval event;
   - indexed recall over a `StubIndex` returning every belief id the model knows
     (superseded, retracted, invisible and future-effective included), each with a
     similarity from a small set so ties occur, and `max_chunks` drawn both above and
@@ -347,10 +365,14 @@ sample of probes.
     `last-access` both at least another's, one strictly, ranks strictly higher; equal
     salience and `last-access` compare by similarity, then id. The check applies to
     adjacent returned chunks and to every omitted gated candidate against the last
-    returned one. With provenance on, exactly one `retrieval-event` per non-empty
-    recall, surfacing exactly the returned ids;
-  - as-of and known-at recall: with `max_chunks` at least the set size, the id sets
-    equal the model's as-of sets.
+    returned one. Ids are distinct. With provenance on, exactly one `retrieval-event`
+    per non-empty recall, surfacing exactly the returned ids; events are listed whether
+    or not they surfaced anything;
+  - as-of and known-at recall at (world time, system time) pairs before `now`, where
+    the three query shapes differ (`as_of` alone, both, `known_at` alone read as
+    `(S, S)`): with `max_chunks` at least the set size, the id sets equal the model's,
+    and none records a retrieval event;
+  - after recall, the fresh actor still has no `agent` node.
 
 Out of scope, recorded: `reads::provenance`, `reads::runs`, `linked_beliefs` and
 `knowledge_watermark`. They read run, provenance, domain-edge and watermark data the
@@ -391,9 +413,14 @@ half-open bound, a dropped visibility clause in one read).
 
 ### Case counts
 
-Default CI profile: 24 sequences (measured in the plan; the target is under 90 s for the
-binary on CI). `PROPTEST_CASES` overrides it for local stress runs (e.g. 500), and the
-coverage counters scale their minimums only in the CI profile.
+Default CI profile: 48 sequences of 4–16 chunks (about 40 s alone, 57 s within the
+parallel workspace run, against a 90 s target). `PROPTEST_CASES` overrides it for local
+stress runs (e.g. 500); the coverage assertion applies only to the default profile.
+Coverage counts belong to each test, not the process.
+
+An unreachable server anywhere in a case (reset, seeding, a write, a snapshot or a
+read) records the fault: every later case and shrink attempt returns at once, and the
+test fails naming it.
 
 ### What a finding becomes
 
@@ -443,6 +470,7 @@ of the shrunk failing sequence.
 | N32 bug 6, similarity | similarity dropped from the order (rank, then id descending) | indexed recall order: lower similarity before higher at equal rank | 6 |
 | supersede order | under `Agent`, the `llm` confidence check moved after the unreadable-tier refusal | an agent supersede of a missing belief at confidence 1.0 refused as an entrenchment violation; the model expected invalid input | 4 |
 | invariant 7 | skipped when the draft names a tier | a lower-tier supersede of a visible, superseded belief reached the link (`Superseded`); the model expected an entrenchment refusal | 5 |
+| as-of recall | `recall` reads `known_at` as `as_of` and drops recorded time | known-at recall at an earlier stamp: `{}`, the model `{0}` | — |
 | `holds-at` | `valid-to` treated as inclusive | `holds-at(*, vt)` at a row's `valid-to` | 4 |
 | `knowledge_diff_read` | the visibility clause dropped | reader `knowledge_diff` showed another actor's private belief | 4 |
 

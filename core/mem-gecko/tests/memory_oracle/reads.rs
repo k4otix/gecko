@@ -11,7 +11,7 @@ use gecko_extension_api::{
 use mem_gecko::reads::{self, BeliefQuery, DiffQuery, ReadScope};
 use serde_json::Value;
 
-use crate::coverage::{self, Trigger};
+use crate::coverage::{Coverage, Trigger};
 use crate::harness::{CONCEPTS, Db, IdMap, dt};
 use crate::model::{FRESH, ItemRef, Lineage, Mode, Model, T, WritePolicy};
 use crate::ops::WRITERS;
@@ -38,14 +38,14 @@ impl From<EpistemicError> for ReadError {
 
 pub type R<X> = Result<X, ReadError>;
 
-fn actors() -> Vec<&'static str> {
+pub fn actors() -> Vec<&'static str> {
     let mut a = WRITERS.to_vec();
     a.push(FRESH);
     a
 }
 
 /// `n` items of `xs`, evenly spaced, keeping the first and last.
-fn spread<X: Copy>(xs: &[X], n: usize) -> Vec<X> {
+pub fn spread<X: Copy>(xs: &[X], n: usize) -> Vec<X> {
     if xs.len() <= n {
         return xs.to_vec();
     }
@@ -86,10 +86,51 @@ pub fn probe_times(model: &Model, stamps: &[T], cap: usize) -> Vec<T> {
     out.into_iter().collect()
 }
 
-fn ids_of(docs: &[Value], ids: &IdMap, key: &str) -> BTreeSet<usize> {
-    docs.iter()
-        .filter_map(|d| d[key].as_str().and_then(|id| ids.belief_index(id)))
-        .collect()
+fn mismatch(m: String) -> ReadError {
+    ReadError::Mismatch(m)
+}
+
+/// The model index of belief id `id`; any other id is a mismatch.
+pub fn bix_str(ids: &IdMap, id: &str) -> R<usize> {
+    ids.belief_index(id).ok_or_else(|| {
+        mismatch(format!(
+            "a belief read returned {id}, not a belief the model holds"
+        ))
+    })
+}
+
+/// [`bix_str`] of a fetched id.
+pub fn bix(ids: &IdMap, v: &Value) -> R<usize> {
+    let id = v
+        .as_str()
+        .ok_or_else(|| mismatch(format!("a read returned a non-string id {v}")))?;
+    bix_str(ids, id)
+}
+
+/// The concept-pool index of concept id `id`; any other id is a mismatch.
+fn cix(v: &str) -> R<usize> {
+    CONCEPTS
+        .iter()
+        .position(|c| *c == v)
+        .ok_or_else(|| mismatch(format!("a concept read returned {v}, not a pooled concept")))
+}
+
+/// The model item live id `id` names; any other id is a mismatch.
+fn item_ref(ids: &IdMap, id: &str) -> R<ItemRef> {
+    ids.belief_index(id)
+        .map(ItemRef::Belief)
+        .or_else(|| {
+            ids.episodes
+                .iter()
+                .position(|e| e.0 == id)
+                .map(ItemRef::Episode)
+        })
+        .ok_or_else(|| mismatch(format!("a read returned {id}, not an item the model holds")))
+}
+
+/// A fetched datetime, or a mismatch.
+fn need_dt(v: &Value) -> R<T> {
+    dt(v).ok_or_else(|| mismatch(format!("a read returned a non-datetime {v}")))
 }
 
 fn check<X: PartialEq + std::fmt::Debug>(what: &str, got: X, want: X) -> R<()> {
@@ -121,7 +162,14 @@ fn ctx(actor: &str, now: T) -> RunContext {
 
 /// Runs every holds-at, as-of, diff and visibility check; `now` is after every
 /// committed stamp.
-pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T) -> R<ReadDigest> {
+pub async fn end_reads(
+    db: &Db,
+    model: &Model,
+    ids: &IdMap,
+    stamps: &[T],
+    now: T,
+    cov: &Coverage,
+) -> R<ReadDigest> {
     let store = db.store();
     let mut digest = ReadDigest::new();
     let mut sorted: Vec<T> = stamps.to_vec();
@@ -147,8 +195,11 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
         )
         .await?;
     for &vt in &vts {
-        let got: Vec<&Value> = docs.iter().filter(|d| dt(&d["vt"]) == Some(vt)).collect();
-        let got = ids_of(&got.into_iter().cloned().collect::<Vec<_>>(), ids, "id");
+        let got: BTreeSet<usize> = docs
+            .iter()
+            .filter(|d| dt(&d["vt"]) == Some(vt))
+            .map(|d| bix(ids, &d["id"]))
+            .collect::<R<_>>()?;
         check(
             &format!("believed-at({vt})"),
             &got,
@@ -186,20 +237,15 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             let got: BTreeSet<usize> = holds
                 .iter()
                 .filter(|d| dt(&d["vt"]) == Some(vt))
-                .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
-                .collect();
+                .map(|d| bix(ids, &d["id"]))
+                .collect::<R<_>>()?;
             let want: BTreeSet<usize> = (0..nb).filter(|&b| model.holds_at(b, vt)).collect();
             check(&format!("holds-at(*, {vt})"), got, want)?;
             let got: BTreeMap<usize, Option<T>> = since
                 .iter()
                 .filter(|d| dt(&d["vt"]) == Some(vt))
-                .filter_map(|d| {
-                    d["id"]
-                        .as_str()
-                        .and_then(|i| ids.belief_index(i))
-                        .map(|b| (b, dt(&d["s"])))
-                })
-                .collect();
+                .map(|d| Ok((bix(ids, &d["id"])?, Some(need_dt(&d["s"])?))))
+                .collect::<R<_>>()?;
             let want: BTreeMap<usize, Option<T>> = (0..nb)
                 .filter_map(|b| model.held_since(b, vt).map(|s| (b, Some(s))))
                 .collect();
@@ -232,8 +278,8 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
         let got: BTreeSet<usize> = as_of
             .iter()
             .filter(at)
-            .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
-            .collect();
+            .map(|d| bix(ids, &d["id"]))
+            .collect::<R<_>>()?;
         check(
             &format!("believed-as-of({vt}, {s})"),
             &got,
@@ -246,16 +292,16 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
         let got: BTreeMap<usize, KnowledgeChange> = diff
             .iter()
             .filter(at)
-            .filter_map(|d| {
-                let b = d["id"].as_str().and_then(|i| ids.belief_index(i))?;
-                let c = match d["c"].as_str()? {
-                    "dropped" => KnowledgeChange::Dropped,
-                    "added" => KnowledgeChange::Added,
-                    _ => return None,
+            .map(|d| {
+                let b = bix(ids, &d["id"])?;
+                let c = match d["c"].as_str() {
+                    Some("dropped") => KnowledgeChange::Dropped,
+                    Some("added") => KnowledgeChange::Added,
+                    _ => return Err(mismatch(format!("knowledge-diff change {}", d["c"]))),
                 };
-                Some((b, c))
+                Ok((b, c))
             })
-            .collect();
+            .collect::<R<_>>()?;
         check(
             &format!("knowledge-diff({vt}, {s})"),
             got,
@@ -293,20 +339,15 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             let got: BTreeSet<usize> = held
                 .iter()
                 .filter(at)
-                .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
-                .collect();
+                .map(|d| bix(ids, &d["id"]))
+                .collect::<R<_>>()?;
             let want: BTreeSet<usize> = (0..nb).filter(|&b| model.held_as_of(b, vt, s)).collect();
             check(&format!("held-as-of(*, {vt}, {s})"), got, want)?;
             let got: BTreeMap<usize, Option<T>> = since
                 .iter()
                 .filter(at)
-                .filter_map(|d| {
-                    d["id"]
-                        .as_str()
-                        .and_then(|i| ids.belief_index(i))
-                        .map(|b| (b, dt(&d["s"])))
-                })
-                .collect();
+                .map(|d| Ok((bix(ids, &d["id"])?, Some(need_dt(&d["s"])?))))
+                .collect::<R<_>>()?;
             let want: BTreeMap<usize, Option<T>> = (0..nb)
                 .filter_map(|b| model.held_since_as_of(b, vt, s).map(|x| (b, Some(x))))
                 .collect();
@@ -373,7 +414,7 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             .await?
     };
 
-    let reader = db.writer_at(now, WritePolicy::Unrestricted).await;
+    let reader = db.writer_at(now, WritePolicy::Unrestricted).await?;
     let rust_vts = spread(&vts, 3);
     let rust_ss = spread(&ss, 2);
     let limit = NonZeroUsize::new(10_000).expect("positive");
@@ -384,8 +425,8 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             let got: BTreeSet<usize> = sfc
                 .iter()
                 .filter(here)
-                .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
-                .collect();
+                .map(|d| bix(ids, &d["id"]))
+                .collect::<R<_>>()?;
             check(
                 &format!("select-for-context({actor}, {vt})"),
                 &got,
@@ -395,8 +436,8 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             let got: BTreeSet<usize> = gate
                 .iter()
                 .filter(here)
-                .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
-                .collect();
+                .map(|d| bix(ids, &d["id"]))
+                .collect::<R<_>>()?;
             check(
                 &format!("gate(*, {actor}, {vt})"),
                 got,
@@ -425,11 +466,16 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
             limit,
             ..BeliefQuery::default()
         };
-        let page_ids = |page: reads::BeliefPage| -> BTreeSet<usize> {
+        let page_ids = |page: reads::BeliefPage| -> R<BTreeSet<usize>> {
+            if page.has_more {
+                return Err(mismatch(format!(
+                    "belief_list({actor}) has more than one page"
+                )));
+            }
             page.beliefs
                 .iter()
-                .filter_map(|r| ids.belief_index(&r.id))
-                .collect()
+                .map(|r| bix_str(ids, &r.id))
+                .collect::<R<_>>()
         };
         for &vt in &rust_vts {
             let want = model.believed_at(Some(actor), vt);
@@ -437,13 +483,13 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                 .believed_at(&c, vt)
                 .await?
                 .iter()
-                .filter_map(|m| ids.belief_index(&m.0))
-                .collect();
+                .map(|m| bix_str(ids, &m.0))
+                .collect::<R<_>>()?;
             check(&format!("reader believed_at({actor}, {vt})"), &got, &want)?;
             if actor == FRESH && !got.is_empty() {
-                coverage::hit(Trigger::FreshSawTeamOrShared);
+                cov.hit(Trigger::FreshSawTeamOrShared);
             }
-            let got = page_ids(reads::belief_list(&scope, &list(Some(vt), None)).await?);
+            let got = page_ids(reads::belief_list(&scope, &list(Some(vt), None)).await?)?;
             check(&format!("belief_list({actor}, as_of {vt})"), &got, &want)?;
             for &s in &rust_ss {
                 let want = model.believed_as_of(Some(actor), vt, s);
@@ -451,28 +497,28 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                     .believed_as_of(&c, vt, s)
                     .await?
                     .iter()
-                    .filter_map(|m| ids.belief_index(&m.0))
-                    .collect();
+                    .map(|m| bix_str(ids, &m.0))
+                    .collect::<R<_>>()?;
                 check(
                     &format!("reader believed_as_of({actor}, {vt}, {s})"),
                     &got,
                     &want,
                 )?;
-                let got = page_ids(reads::belief_list(&scope, &list(Some(vt), Some(s))).await?);
+                let got = page_ids(reads::belief_list(&scope, &list(Some(vt), Some(s))).await?)?;
                 check(&format!("belief_list({actor}, {vt}, {s})"), &got, &want)?;
                 if model.knowledge_diff(None, vt, s).keys().any(|&b| {
                     model.beliefs[b].visibility == gecko_extension_api::Visibility::Private
                         && model.beliefs[b].owner != actor
                 }) {
-                    coverage::hit(Trigger::PrivateDiffForNonOwner);
+                    cov.hit(Trigger::PrivateDiffForNonOwner);
                 }
                 let want = model.knowledge_diff(Some(actor), vt, s);
                 let got: BTreeMap<usize, KnowledgeChange> = reader
                     .knowledge_diff(&c, vt, s)
                     .await?
                     .into_iter()
-                    .filter_map(|(m, k)| ids.belief_index(&m.0).map(|b| (b, k)))
-                    .collect();
+                    .map(|(m, k)| Ok((bix_str(ids, &m.0)?, k)))
+                    .collect::<R<_>>()?;
                 check(
                     &format!("reader knowledge_diff({actor}, {vt}, {s})"),
                     &got,
@@ -487,27 +533,46 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                     },
                 )
                 .await?;
-                let got: BTreeMap<usize, KnowledgeChange> = d
+                let what = format!("belief_diff({actor}, {s}→now, as_of {vt})");
+                let removed: Vec<usize> = d
                     .removed
                     .iter()
-                    .filter_map(|r| {
-                        ids.belief_index(&r.row.id)
-                            .map(|b| (b, KnowledgeChange::Dropped))
-                    })
-                    .chain(d.added.iter().filter_map(|a| {
-                        ids.belief_index(&a.row.id)
-                            .map(|b| (b, KnowledgeChange::Added))
-                    }))
-                    .collect();
+                    .map(|r| bix_str(ids, &r.row.id))
+                    .collect::<R<_>>()?;
+                let added: Vec<usize> = d
+                    .added
+                    .iter()
+                    .map(|a| bix_str(ids, &a.row.id))
+                    .collect::<R<_>>()?;
+                let side = |c: KnowledgeChange| -> Vec<usize> {
+                    want.iter()
+                        .filter(|(_, k)| **k == c)
+                        .map(|(b, _)| *b)
+                        .collect()
+                };
+                let mut sorted_removed = removed.clone();
+                sorted_removed.sort();
+                let mut sorted_added = added.clone();
+                sorted_added.sort();
                 check(
-                    &format!("belief_diff({actor}, {s}→now, as_of {vt})"),
-                    got,
-                    want,
+                    &format!("{what} removed"),
+                    sorted_removed,
+                    side(KnowledgeChange::Dropped),
+                )?;
+                check(
+                    &format!("{what} added"),
+                    sorted_added,
+                    side(KnowledgeChange::Added),
+                )?;
+                check(
+                    &format!("{what} totals and truncation"),
+                    (d.removed_total, d.added_total, d.truncated),
+                    (removed.len() as u64, added.len() as u64, false),
                 )?;
             }
         }
         for &s in &rust_ss {
-            let got = page_ids(reads::belief_list(&scope, &list(None, Some(s))).await?);
+            let got = page_ids(reads::belief_list(&scope, &list(None, Some(s))).await?)?;
             check(
                 &format!("belief_list({actor}, known_at {s})"),
                 got,
@@ -518,27 +583,7 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
 
     lineage_reads(db, model, ids, &pairs, now, &mut digest).await?;
 
-    // The fresh actor's reads wrote no agent node.
-    let agents = store
-        .read(
-            "given $aid: string; match $a isa agent, has agent-id $x; $x == $aid;
-             fetch { \"id\": $x };",
-            &["aid".into()],
-            &[FRESH.into()],
-        )
-        .await?;
-    check("agent nodes of the fresh actor", agents.len(), 0)?;
     Ok(digest)
-}
-
-/// The model item a live id names.
-fn item_of(ids: &IdMap, id: &str) -> Option<ItemRef> {
-    ids.belief_index(id).map(ItemRef::Belief).or_else(|| {
-        ids.episodes
-            .iter()
-            .position(|e| e.0 == id)
-            .map(ItemRef::Episode)
-    })
 }
 
 /// Lineage, edge and identity reads: timeline, `is-superseded`, cards, contradictions,
@@ -552,7 +597,7 @@ async fn lineage_reads(
     digest: &mut ReadDigest,
 ) -> R<()> {
     let store = db.store();
-    let reader = db.writer_at(now, WritePolicy::Unrestricted).await;
+    let reader = db.writer_at(now, WritePolicy::Unrestricted).await?;
     let nb = model.beliefs.len();
     let limit = NonZeroUsize::new(10_000).expect("positive");
     let stamps: BTreeSet<T> = pairs.iter().map(|&(_, s)| s).collect();
@@ -568,8 +613,8 @@ async fn lineage_reads(
             .derivation_chain(id.clone())
             .await?
             .iter()
-            .filter_map(|m| item_of(ids, &m.0))
-            .collect();
+            .map(|m| item_ref(ids, &m.0))
+            .collect::<R<_>>()?;
         check(
             &format!("derivation_chain({})", id.0),
             got,
@@ -589,8 +634,8 @@ async fn lineage_reads(
             .blast_radius(id.clone())
             .await?
             .iter()
-            .filter_map(|m| item_of(ids, &m.0))
-            .collect();
+            .map(|m| item_ref(ids, &m.0))
+            .collect::<R<_>>()?;
         check(
             &format!("blast_radius({})", id.0),
             got,
@@ -622,13 +667,8 @@ async fn lineage_reads(
             .await?;
         let got: BTreeSet<(usize, usize)> = docs
             .iter()
-            .filter_map(|d| {
-                Some((
-                    ids.belief_index(d["a"].as_str()?)?,
-                    ids.belief_index(d["b"].as_str()?)?,
-                ))
-            })
-            .collect();
+            .map(|d| Ok((bix(ids, &d["a"])?, bix(ids, &d["b"])?)))
+            .collect::<R<_>>()?;
         let want: BTreeSet<(usize, usize)> = (0..nb)
             .flat_map(|a| (0..nb).map(move |b| (a, b)))
             .filter(|&(a, b)| model.contradicts(a, b))
@@ -652,8 +692,8 @@ async fn lineage_reads(
             .await?;
         let got: BTreeSet<(usize, T)> = docs
             .iter()
-            .filter_map(|d| Some((ids.belief_index(d["id"].as_str()?)?, dt(&d["tt"])?)))
-            .collect();
+            .map(|d| Ok((bix(ids, &d["id"])?, need_dt(&d["tt"])?)))
+            .collect::<R<_>>()?;
         let want: BTreeSet<(usize, T)> = (0..nb)
             .flat_map(|b| stamps.iter().map(move |&s| (b, s)))
             .filter(|&(b, s)| model.contested_as_of(b, s))
@@ -676,7 +716,6 @@ async fn lineage_reads(
             &concept_rows,
         )
         .await?;
-    let concept = |id: &str| CONCEPTS.iter().position(|c| *c == id);
     for (k, &kid) in CONCEPTS.iter().enumerate() {
         for &(vt, s) in pairs {
             let got: BTreeSet<usize> = docs
@@ -686,8 +725,8 @@ async fn lineage_reads(
                         && dt(&d["vt"]) == Some(vt)
                         && dt(&d["tt"]) == Some(s)
                 })
-                .filter_map(|d| concept(d["m"].as_str()?))
-                .collect();
+                .map(|d| cix(d["m"].as_str().unwrap_or_default()))
+                .collect::<R<_>>()?;
             check(
                 &format!("canonical-entity-as-of({kid}, {vt}, {s})"),
                 got,
@@ -700,16 +739,16 @@ async fn lineage_reads(
             .canonical_entity(&rec)
             .await?
             .iter()
-            .filter_map(|c| concept(&c.0))
-            .collect();
+            .map(|c| cix(&c.0))
+            .collect::<R<_>>()?;
         check(&format!("canonical_entity({kid})"), &got, &want)?;
         digest.insert(format!("canonical {kid}"), got.into_iter().collect());
         let got: BTreeSet<usize> = reader
             .canonical_entity_as_of(&rec, now, now)
             .await?
             .iter()
-            .filter_map(|c| concept(&c.0))
-            .collect();
+            .map(|c| cix(&c.0))
+            .collect::<R<_>>()?;
         check(
             &format!("canonical_entity_as_of({kid}, now, now)"),
             &got,
@@ -727,8 +766,8 @@ async fn lineage_reads(
             .await?;
         let got: BTreeSet<usize> = at
             .iter()
-            .filter_map(|d| concept(d["m"].as_str()?))
-            .collect();
+            .map(|d| cix(d["m"].as_str().unwrap_or_default()))
+            .collect::<R<_>>()?;
         check(&format!("canonical-entity-at({kid}, now)"), got, want)?;
     }
 
@@ -739,7 +778,15 @@ async fn lineage_reads(
         let vis = |b: usize| model.visible(ItemRef::Belief(b), actor);
 
         let page = reads::timeline(&scope, &reads::TimelineQuery { limit, after: None }).await?;
+        check(&format!("timeline({actor}) has_more"), page.has_more, false)?;
         let mut got: BTreeSet<(usize, Option<usize>, Option<Mode>)> = BTreeSet::new();
+        let mut insert = |e: (usize, Option<usize>, Option<Mode>)| -> R<()> {
+            if got.insert(e) {
+                Ok(())
+            } else {
+                Err(mismatch(format!("timeline({actor}) lists {e:?} twice")))
+            }
+        };
         for e in page.events {
             match e {
                 reads::TimelineEvent::Supersede {
@@ -754,24 +801,18 @@ async fn lineage_reads(
                         }
                         reads::SupersedeEffect::Correction => Mode::Correction,
                     };
-                    let (Some(o), Some(n)) = (
-                        ids.belief_index(&superseded),
-                        ids.belief_index(&superseding),
-                    ) else {
-                        return Err(ReadError::Mismatch(format!(
-                            "timeline({actor}): unknown supersede {superseded} → {superseding}"
-                        )));
-                    };
-                    got.insert((o, Some(n), Some(mode)));
+                    insert((
+                        bix_str(ids, &superseded)?,
+                        Some(bix_str(ids, &superseding)?),
+                        Some(mode),
+                    ))?;
                 }
                 reads::TimelineEvent::Retract { belief, .. } => {
-                    let b = ids.belief_index(&belief).ok_or_else(|| {
-                        ReadError::Mismatch(format!("timeline({actor}): unknown retract {belief}"))
-                    })?;
-                    got.insert((b, None, None));
+                    insert((bix_str(ids, &belief)?, None, None))?;
                 }
             }
         }
+        drop(insert);
         let want: BTreeSet<(usize, Option<usize>, Option<Mode>)> = (0..nb)
             .filter_map(|b| match model.beliefs[b].lineage {
                 Lineage::Superseded { by, mode } if vis(b) && vis(by) => {
@@ -786,12 +827,13 @@ async fn lineage_reads(
         for b in 0..nb {
             let id = &ids.beliefs[b].0;
             let card = reads::belief_card(&scope, id).await?;
-            let got = card.map(|c| {
-                (
+            let got = match card {
+                None => None,
+                Some(c) => Some((
                     c.row.state.as_str().to_string(),
-                    c.superseded_by.and_then(|l| ids.belief_index(&l.id)),
-                )
-            });
+                    c.superseded_by.map(|l| bix_str(ids, &l.id)).transpose()?,
+                )),
+            };
             let want = vis(b).then(|| {
                 let next = match model.beliefs[b].lineage {
                     Lineage::Superseded { by, .. } if vis(by) => Some(by),
@@ -802,12 +844,15 @@ async fn lineage_reads(
             check(&format!("belief_card({actor}, {id})"), got, want)?;
 
             let preview = reads::blast_radius_preview(&scope, id).await?;
-            let got = preview.map(|p| {
-                p.dependents
-                    .iter()
-                    .filter_map(|d| ids.belief_index(&d.id))
-                    .collect::<BTreeSet<usize>>()
-            });
+            let got = match preview {
+                None => None,
+                Some(p) => Some(
+                    p.dependents
+                        .iter()
+                        .map(|d| bix_str(ids, &d.id))
+                        .collect::<R<BTreeSet<usize>>>()?,
+                ),
+            };
             let want = vis(b).then(|| {
                 model
                     .blast_radius(ItemRef::Belief(b))
@@ -832,11 +877,21 @@ async fn lineage_reads(
             },
         )
         .await?;
+        check(
+            &format!("anomaly_list({actor}) has_more"),
+            page.has_more,
+            false,
+        )?;
         let got: BTreeSet<usize> = page
             .anomalies
             .iter()
-            .filter_map(|a| ids.anomalies.iter().position(|x| *x == a.id))
-            .collect();
+            .map(|a| {
+                ids.anomalies
+                    .iter()
+                    .position(|x| *x == a.id)
+                    .ok_or_else(|| mismatch(format!("anomaly_list returned unknown {}", a.id)))
+            })
+            .collect::<R<_>>()?;
         check(
             &format!("anomaly_list({actor})"),
             &got,

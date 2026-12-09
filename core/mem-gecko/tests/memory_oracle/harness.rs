@@ -58,26 +58,29 @@ impl Db {
                 .expect("a runtime"),
         );
         let name = format!("memoracle_{}", Ulid::generate().to_string().to_lowercase());
-        let router = rt.block_on(async {
-            let mut router = TypeDbRouter::new(DbConfig {
-                address: "localhost:1729".to_string(),
-                database: name.clone(),
-                username: "admin".to_string(),
-                password: "password".to_string(),
-                tls: TlsMode::Disabled,
-            });
+        let router = TypeDbRouter::new(DbConfig {
+            address: "localhost:1729".to_string(),
+            database: name.clone(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        });
+        // The guard exists before the first schema apply creates the database, so a
+        // failed apply still drops it.
+        let db = Db {
+            rt,
+            router: Arc::new(Mutex::new(router)),
+            name,
+        };
+        db.rt.block_on(async {
+            let mut router = db.router.lock().await;
             router.apply_schema(CORE_SCHEMA).await.expect("core schema");
             router
                 .apply_schema(mem_gecko::MemGecko::new().schema())
                 .await
                 .expect("mem schema");
-            router
         });
-        Db {
-            rt,
-            router: Arc::new(Mutex::new(router)),
-            name,
-        }
+        db
     }
 
     /// A store over the database's shared router.
@@ -88,14 +91,11 @@ impl Db {
     /// Deletes every relation, then every entity, then every attribute instance, in
     /// one transaction.
     pub async fn reset(&self) -> Result<(), EpistemicError> {
-        let mut router = self.router.lock().await;
-        let tx = router.begin_write().await.map_err(db_error)?;
-        for kind in ["relation", "entity", "attribute"] {
-            tx.query(&format!("match {kind} $t; $x isa! $t; delete $x;"))
-                .await
-                .map_err(storage)?;
-        }
-        tx.commit().await.map_err(db_error)
+        let writes: Vec<GraphWrite> = ["relation", "entity", "attribute"]
+            .iter()
+            .map(|kind| GraphWrite::plain(format!("match {kind} $t; $x isa! $t; delete $x;")))
+            .collect();
+        self.store().write(&writes).await.map(|_| ())
     }
 
     /// Writes the concept pool [`CONCEPTS`].
@@ -231,7 +231,11 @@ fn ts(t: DateTime<Utc>) -> GraphValue {
 impl Db {
     /// A writer whose every write is stamped exactly `t`, whose own clock reads `t`,
     /// under `policy`, with retrieval provenance off.
-    pub async fn writer_at(&self, t: DateTime<Utc>, policy: WritePolicy) -> MemWriter {
+    pub async fn writer_at(
+        &self,
+        t: DateTime<Utc>,
+        policy: WritePolicy,
+    ) -> Result<MemWriter, EpistemicError> {
         let clock = Arc::new(FixedClock(t));
         let handle = self
             .router
@@ -239,11 +243,13 @@ impl Db {
             .await
             .graph_handle()
             .await
-            .expect("graph handle")
+            .map_err(db_error)?
             .with_clock(clock.clone());
-        MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
-            .with_clock(clock)
-            .with_write_policy(policy)
+        Ok(
+            MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
+                .with_clock(clock)
+                .with_write_policy(policy),
+        )
     }
 
     /// Applies `op` at stamp `t` to the live database.
@@ -266,7 +272,7 @@ impl Db {
                 evidence,
                 policy,
             } => {
-                let w = self.writer_at(t, *policy).await;
+                let w = self.writer_at(t, *policy).await?;
                 let evidence: Vec<MemId> = evidence.iter().map(|e| ids.item(*e)).collect();
                 let d = draft(*visibility, *confidence, *tier, *valid_from, *valid_to);
                 out.belief = Some(
@@ -286,7 +292,7 @@ impl Db {
                 method,
                 policy,
             } => {
-                let w = self.writer_at(t, *policy).await;
+                let w = self.writer_at(t, *policy).await?;
                 let d = draft(*visibility, *confidence, *tier, *valid_from, *valid_to);
                 let s = w
                     .supersede_with(
@@ -306,11 +312,11 @@ impl Db {
                 target,
                 policy,
             } => {
-                let w = self.writer_at(t, *policy).await;
+                let w = self.writer_at(t, *policy).await?;
                 out.radius = w.retract(&ctx(actor, t), ids.belief(*target), None).await?;
             }
             ResolvedOp::Contest { actor, claims } => {
-                let w = self.writer_at(t, WritePolicy::Unrestricted).await;
+                let w = self.writer_at(t, WritePolicy::Unrestricted).await?;
                 let claims: Vec<MemId> = claims.iter().map(|c| ids.belief(*c)).collect();
                 out.anomaly = Some(w.contest(&ctx(actor, t), &claims).await?.0);
             }
@@ -319,13 +325,13 @@ impl Db {
                 resting,
                 assumptions,
             } => {
-                let w = self.writer_at(t, WritePolicy::Unrestricted).await;
+                let w = self.writer_at(t, WritePolicy::Unrestricted).await?;
                 let assumptions: Vec<MemId> = assumptions.iter().map(|a| ids.item(*a)).collect();
                 w.rests_on(&ctx(actor, t), ids.belief(*resting), &assumptions)
                     .await?;
             }
             ResolvedOp::Observe { actor } => {
-                let w = self.writer_at(t, WritePolicy::Unrestricted).await;
+                let w = self.writer_at(t, WritePolicy::Unrestricted).await?;
                 let ep = EpisodeDraft {
                     text: "oracle episode".into(),
                     event_time: t,
@@ -391,35 +397,55 @@ impl Db {
         Ok(out)
     }
 
-    /// Every belief's stored state and rows, relation counts by type, and agent ids.
+    /// Every belief's stored attributes, owners and rows, entity and relation counts by
+    /// type, and agent ids. A belief is listed by id alone, so one missing an attribute
+    /// or an owner is still listed.
     pub async fn snapshot(&self) -> Result<Snapshot, EpistemicError> {
         let store = self.store();
         let mut snap = Snapshot::default();
-        let docs = store
+        for d in store
             .read(
-                "match $b isa belief, has concept-id $id, has belief-state $s,
-                   has entrenchment $e;
-                 ownership (owned: $b, owner: $ag), has visibility $v;
-                 $ag has agent-id $a;
-                 fetch { \"id\": $id, \"s\": $s, \"e\": $e, \"v\": $v, \"a\": $a,
-                         \"c\": $b.confidence };",
+                "match $b isa belief, has concept-id $id;
+                 fetch { \"id\": $id, \"s\": $b.belief-state, \"e\": $b.entrenchment,
+                         \"c\": $b.confidence, \"sal\": $b.salience,
+                         \"ba\": $b.base-activation, \"la\": $b.last-access };",
                 &[],
                 &[],
             )
-            .await?;
-        for d in docs {
+            .await?
+        {
             let s = |k: &str| d[k].as_str().unwrap_or_default().to_string();
             snap.beliefs.insert(
                 s("id"),
                 StoredBelief {
                     state: s("s"),
                     entrenchment: s("e"),
-                    visibility: s("v"),
-                    owner: s("a"),
                     confidence: d["c"].as_f64(),
-                    rows: Vec::new(),
+                    salience: d["sal"].as_f64(),
+                    base_activation: d["ba"].as_f64(),
+                    last_access: opt_dt(&d["la"], "last-access")?,
+                    owners: Vec::new(),
                 },
             );
+        }
+        for d in store
+            .read(
+                "match $b isa belief, has concept-id $id;
+                   $o isa ownership, links (owned: $b, owner: $ag); $ag has agent-id $a;
+                 fetch { \"id\": $id, \"a\": $a, \"v\": $o.visibility };",
+                &[],
+                &[],
+            )
+            .await?
+        {
+            let id = d["id"].as_str().unwrap_or_default();
+            if let Some(b) = snap.beliefs.get_mut(id) {
+                b.owners.push((
+                    d["a"].as_str().unwrap_or_default().to_string(),
+                    d["v"].as_str().unwrap_or_default().to_string(),
+                ));
+                b.owners.sort();
+            }
         }
         let rows = store
             .read(
@@ -433,25 +459,31 @@ impl Db {
         for d in rows {
             let id = d["id"].as_str().unwrap_or_default().to_string();
             let row = Interval {
-                valid_from: dt(&d["vf"]).ok_or_else(|| bad("valid-from", &d))?,
-                valid_to: dt(&d["vt"]),
-                recorded_from: dt(&d["rf"]).ok_or_else(|| bad("recorded-from", &d))?,
-                recorded_to: dt(&d["rt"]),
+                valid_from: opt_dt(&d["vf"], "valid-from")?.ok_or_else(|| bad("valid-from", &d))?,
+                valid_to: opt_dt(&d["vt"], "valid-to")?,
+                recorded_from: opt_dt(&d["rf"], "recorded-from")?
+                    .ok_or_else(|| bad("recorded-from", &d))?,
+                recorded_to: opt_dt(&d["rt"], "recorded-to")?,
             };
             snap.rows.entry(id).or_default().push(row);
         }
         for v in snap.rows.values_mut() {
             v.sort();
         }
-        for d in store
-            .read(
-                "match relation $t; $r isa! $t; fetch { \"t\": $t };",
-                &[],
-                &[],
-            )
-            .await?
-        {
-            *snap.relations.entry(d["t"].to_string()).or_default() += 1;
+        for (kind, counts) in [
+            ("relation", &mut snap.relations),
+            ("entity", &mut snap.entities),
+        ] {
+            for d in store
+                .read(
+                    &format!("match {kind} $t; $x isa! $t; fetch {{ \"t\": $t }};"),
+                    &[],
+                    &[],
+                )
+                .await?
+            {
+                *counts.entry(d["t"].to_string()).or_default() += 1;
+            }
         }
         for d in store
             .read(
@@ -473,6 +505,17 @@ fn bad(field: &str, d: &serde_json::Value) -> EpistemicError {
 }
 
 /// A fetched datetime, or `None` when absent.
+/// A fetched optional datetime: `None` when absent, an error when present but not a
+/// datetime.
+pub fn opt_dt(v: &serde_json::Value, field: &str) -> Result<Option<DateTime<Utc>>, EpistemicError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    dt(v).map(Some).ok_or_else(|| {
+        EpistemicError::Storage(format!("snapshot: `{field}` is not a datetime: {v}"))
+    })
+}
+
 pub fn dt(v: &serde_json::Value) -> Option<DateTime<Utc>> {
     let s = v.as_str()?;
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
@@ -601,10 +644,12 @@ fn derivation(ep: &MemId, b: &MemId, method: DerivationMethod) -> GraphWrite {
 pub struct StoredBelief {
     pub state: String,
     pub entrenchment: String,
-    pub visibility: String,
-    pub owner: String,
     pub confidence: Option<f64>,
-    pub rows: Vec<Interval>,
+    pub salience: Option<f64>,
+    pub base_activation: Option<f64>,
+    pub last_access: Option<DateTime<Utc>>,
+    /// Each ownership's (owner agent id, visibility), sorted.
+    pub owners: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -613,5 +658,6 @@ pub struct Snapshot {
     /// Each belief's rows, sorted.
     pub rows: BTreeMap<String, Vec<Interval>>,
     pub relations: BTreeMap<String, usize>,
+    pub entities: BTreeMap<String, usize>,
     pub agents: BTreeSet<String>,
 }
