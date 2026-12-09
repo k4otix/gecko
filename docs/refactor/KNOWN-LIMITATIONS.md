@@ -1030,6 +1030,13 @@ settings parses `gecko.toml`, or its own file, itself.
   query or belief spanning domains needs two databases.
 - **Validated against Enterprise ATT&CK 20.1** (`stix_full_bundle_resync_is_stable`,
   opt-in); other releases are untested.
+- **Checked against a reference evaluator on random graphs.** The persisted
+  `claim-platforms` and `undetected-techniques` functions and the host reads
+  `claim_platform_statuses`, `coverage_gaps`, `blinded` and `recommend_sources` agree with
+  an independent evaluator on random detection graphs, liveness, claim histories and
+  visibility (`cyber_matches_the_reference_evaluator`); `recommend_sources` is checked by
+  the properties of a greedy plan, not its tie-break order. The listing's one analytic
+  per attack-id never drops one, because `attack-id` is unique across the graph.
 
 ## cyber-gecko matrix and Navigator
 
