@@ -325,6 +325,11 @@ pub fn tactic_shortname(i: usize) -> String {
     format!("tactic-{i}")
 }
 
+/// A tactic's title, when it has one.
+pub fn tactic_title(i: usize) -> String {
+    format!("Tactic {i}")
+}
+
 pub fn sensor_title(i: usize) -> String {
     format!("sensor-{i}")
 }

@@ -11,6 +11,7 @@
 
 mod graph;
 mod harness;
+mod model;
 
 use chrono::{DateTime, TimeZone, Utc};
 use gecko_extension_api::{
