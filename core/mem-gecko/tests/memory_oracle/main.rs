@@ -8,6 +8,9 @@
 //! database is never touched.
 
 mod harness;
+// Parts of the model serve later checks; the allow goes once every check uses them.
+#[allow(dead_code)]
+mod model;
 
 use std::sync::Arc;
 
