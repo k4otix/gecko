@@ -368,7 +368,8 @@ outcome that would differ were it live); a live tactic with no gaps; each claim 
 `team`/`shared` claim seen by the fresh actor; a claim on a technique retired after it;
 two beliefs on one (logic, technique) with different visibilities or states; `retired`
 with a live replacement at the end of a chain of at least two hops (claimed and
-retired → dead → live), with none, and through a cycle; a claim on a `RetiredAt`
+retired → dead → live), with a live malware as the replacement, with none, and through
+a cycle; a claim on a `RetiredAt`
 technique; a stale component; a mixed-case fallback name matching a live
 `component-key` (not stale); both
 `NotJudgeable` reasons; dead-strategies-only judged; a multi-step plan; a ratio tie;
