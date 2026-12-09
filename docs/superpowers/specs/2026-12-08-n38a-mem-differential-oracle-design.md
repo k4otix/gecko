@@ -231,8 +231,10 @@ mapped in after each successful write.
     window → `InvalidInput`; then missing or invisible evidence → `MissingVisibleItem`;
   - supersede: the prechecks run before any link refusal, in the writer's stated order
     (agent method, tier ceiling, confidence with no method applied, invalid window,
-    agent tier cap, the agent policy's "entrenchment is not readable" refusal, the
-    `llm` tier at confidence 1.0 including an inherited `llm` tier, invariant 7), then
+    then a policy-dependent tail: under `Agent`, the agent tier cap, the `llm` tier at
+    confidence 1.0, the "entrenchment is not readable" refusal, invariant 7; under
+    `Unrestricted`, the old tier is read first, then the `llm` tier at confidence 1.0,
+    explicit or inherited, then invariant 7), then
     the link refusals (not visible → superseded with the latest visible successor, or
     not current → window → clock skew). Under `Agent` a draft with no tier is `llm`,
     never the old tier. Two rulings follow from the stated contracts: under
