@@ -55,10 +55,16 @@ pub enum Trigger {
     ClaimedSub,
     GapInTwoTactics,
     MotifDeadInputs,
+    ExplicitFalseOnLivePair,
+    ClockStatuses,
+    ClockCoverageGaps,
+    ClockBlinded,
+    ClockRecommend,
+    MissingKeyTwoSpellings,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 43] = [
+    pub const ALL: [Trigger; 49] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -102,6 +108,12 @@ impl Trigger {
         Trigger::ClaimedSub,
         Trigger::GapInTwoTactics,
         Trigger::MotifDeadInputs,
+        Trigger::ExplicitFalseOnLivePair,
+        Trigger::ClockStatuses,
+        Trigger::ClockCoverageGaps,
+        Trigger::ClockBlinded,
+        Trigger::ClockRecommend,
+        Trigger::MissingKeyTwoSpellings,
     ];
 }
 
@@ -123,18 +135,29 @@ fn predictions(g: &GenGraph) -> String {
     out
 }
 
-/// Whether making one dead item of `g` live, by `revive`, changes a prediction.
+/// The claims' status rows: `claim-platforms` and every actor's statuses.
+fn claim_rows(g: &GenGraph) -> String {
+    let e = Eval::new(g);
+    let mut out = format!("{:?}", e.claim_platform_rows());
+    for actor in WRITERS.iter().copied().chain([FRESH]) {
+        out.push_str(&format!("{:?}", e.statuses(actor)));
+    }
+    out
+}
+
+/// Whether making one dead item of `g` live, by `revive`, changes what `seen` reads.
 fn dead_changes(
     g: &GenGraph,
     n: usize,
+    seen: fn(&GenGraph) -> String,
     dead: impl Fn(&GenGraph, usize) -> bool,
     revive: impl Fn(&mut GenGraph, usize),
 ) -> bool {
-    let base = predictions(g);
+    let base = seen(g);
     (0..n).filter(|&i| dead(g, i)).any(|i| {
         let mut h = g.clone();
         revive(&mut h, i);
-        predictions(&h) != base
+        seen(&h) != base
     })
 }
 
@@ -181,6 +204,19 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         }
         for a in e.live_analytics(t, p) {
             let met = e.requirement_status(a, p);
+            let mut spellings: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for (r, m) in e.live_requirements(a).into_iter().zip(&met) {
+                if *m == Met::Missing {
+                    spellings.insert((r.key, r.spelling));
+                }
+            }
+            if e.status(t, p) == "blind"
+                && spellings
+                    .iter()
+                    .any(|&(k, sp)| sp == 0 && spellings.contains(&(k, 1)))
+            {
+                hit.insert(Trigger::MissingKeyTwoSpellings);
+            }
             if e.status(t, p) == "blind" && met.is_empty() {
                 hit.insert(Trigger::ZeroRequirementBlind);
             }
@@ -211,6 +247,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.techniques.len(),
+                claim_rows,
                 |g, i| !g.techniques[i].lifecycle.is_live(),
                 |g, i| {
                     g.techniques[i].lifecycle = match g.techniques[i].lifecycle {
@@ -227,6 +264,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.strategies.len(),
+                claim_rows,
                 |g, i| !g.strategies[i].liveness.is_live(),
                 |g, i| g.strategies[i].liveness = Liveness::Live,
             ),
@@ -236,6 +274,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.analytics.len(),
+                claim_rows,
                 |g, i| !g.analytics[i].liveness.is_live(),
                 |g, i| g.analytics[i].liveness = Liveness::Live,
             ),
@@ -245,6 +284,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.components.len(),
+                claim_rows,
                 |g, i| !g.components[i].liveness.is_live(),
                 |g, i| g.components[i].liveness = Liveness::Live,
             ),
@@ -254,6 +294,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.sensors.len(),
+                claim_rows,
                 |g, i| !g.sensors[i].liveness.is_live(),
                 |g, i| g.sensors[i].liveness = Liveness::Live,
             ),
@@ -263,6 +304,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.environments.len(),
+                claim_rows,
                 |g, i| !g.environments[i].liveness.is_live(),
                 |g, i| g.environments[i].liveness = Liveness::Live,
             ),
@@ -272,6 +314,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             dead_changes(
                 g,
                 g.tactics.len(),
+                predictions,
                 |g, i| !g.tactics[i].liveness.is_live(),
                 |g, i| g.tactics[i].liveness = Liveness::Live,
             ),
@@ -446,6 +489,27 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             && subs.iter().any(|s| !s.lifecycle.is_live())
         {
             hit.insert(Trigger::DeadSubBesideLive);
+        }
+    }
+
+    if g.explicit_false && pairs.iter().any(|&(t, p)| e.status(t, p) != "unassessed") {
+        hit.insert(Trigger::ExplicitFalseOnLivePair);
+    }
+
+    // Reads that a year later would differ: a read on the wall clock disagrees.
+    let later = Eval::at(g, crate::now() + chrono::Duration::days(365));
+    for actor in WRITERS.iter().copied().chain([FRESH]) {
+        if e.statuses(actor) != later.statuses(actor) {
+            hit.insert(Trigger::ClockStatuses);
+        }
+        if e.coverage_gaps(actor) != later.coverage_gaps(actor) {
+            hit.insert(Trigger::ClockCoverageGaps);
+        }
+        if e.blinded(actor) != later.blinded(actor) {
+            hit.insert(Trigger::ClockBlinded);
+        }
+        if e.recommend_facts(actor) != later.recommend_facts(actor) {
+            hit.insert(Trigger::ClockRecommend);
         }
     }
 

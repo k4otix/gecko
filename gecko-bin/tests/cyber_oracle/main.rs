@@ -191,6 +191,7 @@ pub fn hand_graph() -> graph::GenGraph {
             })
             .collect(),
         motif: Motif::StaleFallback,
+        explicit_false: true,
     }
 }
 

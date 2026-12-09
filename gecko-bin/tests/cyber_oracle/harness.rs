@@ -211,6 +211,8 @@ fn retired_at() -> DateTime<Utc> {
 /// One insert of an entity of `kind`, its attributes passed as `given` parameters.
 struct Insert {
     kind: &'static str,
+    /// The flags set true.
+    flags: Vec<&'static str>,
     clauses: Vec<String>,
     vars: Vec<String>,
     values: Vec<GraphValue>,
@@ -220,6 +222,7 @@ impl Insert {
     fn new(kind: &'static str, concept_id: String) -> Insert {
         let mut i = Insert {
             kind,
+            flags: vec![],
             clauses: vec![],
             vars: vec![],
             values: vec![],
@@ -249,17 +252,26 @@ impl Insert {
             Liveness::RetiredAt => {
                 self.has("retired-at", GraphValue::Datetime(retired_at()));
             }
-            Liveness::Revoked => {
-                self.has("revoked", GraphValue::Boolean(true));
-            }
-            Liveness::Deprecated => {
-                self.has("deprecated", GraphValue::Boolean(true));
-            }
+            Liveness::Revoked => self.flag("revoked"),
+            Liveness::Deprecated => self.flag("deprecated"),
         }
         self
     }
 
-    fn write(&self) -> GraphWrite {
+    fn flag(&mut self, flag: &'static str) {
+        self.flags.push(flag);
+        self.has(flag, GraphValue::Boolean(true));
+    }
+
+    /// The insert; with `explicit_false`, each flag not set true is written `false`.
+    fn write(&mut self, explicit_false: bool) -> GraphWrite {
+        if explicit_false {
+            for f in ["revoked", "deprecated"] {
+                if !self.flags.contains(&f) {
+                    self.has(f, GraphValue::Boolean(false));
+                }
+            }
+        }
         let given: Vec<String> = self
             .vars
             .iter()
@@ -324,10 +336,10 @@ fn link(relation: &str, players: &[(&str, &str, String)]) -> GraphWrite {
 }
 
 fn technique_flag(i: &mut Insert, flag: DeadFlag) {
-    match flag {
-        DeadFlag::Revoked => i.has("revoked", GraphValue::Boolean(true)),
-        DeadFlag::Deprecated => i.has("deprecated", GraphValue::Boolean(true)),
-    };
+    i.flag(match flag {
+        DeadFlag::Revoked => "revoked",
+        DeadFlag::Deprecated => "deprecated",
+    });
 }
 
 fn ctx(actor: &str, t: DateTime<Utc>) -> RunContext {
@@ -383,7 +395,7 @@ impl Db {
                     ins.has("attack-id", GraphValue::from(technique_attack_id(i)));
                 }
             }
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (k, t) in g.tactics.iter().enumerate() {
             let mut ins = Insert::new("tactic", concept_id("tactic", k));
@@ -393,7 +405,7 @@ impl Db {
             if t.has_title {
                 ins.has("title", GraphValue::from(tactic_title(k)));
             }
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (c, comp) in g.components.iter().enumerate() {
             let mut ins = Insert::new("data-component", concept_id("component", c));
@@ -402,12 +414,12 @@ impl Db {
             if let Some(key) = component_key(g, c) {
                 ins.has("component-key", GraphValue::from(key));
             }
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (s, st) in g.strategies.iter().enumerate() {
             let mut ins = Insert::new("detection-strategy", concept_id("strategy", s));
             ins.liveness(st.liveness);
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (a, an) in g.analytics.iter().enumerate() {
             let mut ins = Insert::new("analytic", analytic_concept_id(g, a));
@@ -419,7 +431,7 @@ impl Db {
                 an.platforms.iter().map(|&p| PLATFORMS[p].to_string()),
             )
             .liveness(an.liveness);
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (i, s) in g.sensors.iter().enumerate() {
             let mut ins = Insert::new("sensor", concept_id("sensor", i));
@@ -454,7 +466,7 @@ impl Db {
                         .collect::<BTreeSet<_>>(),
                 )
                 .liveness(s.liveness);
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for (i, e) in g.environments.iter().enumerate() {
             let mut ins = Insert::new("monitored-environment", concept_id("environment", i));
@@ -463,10 +475,10 @@ impl Db {
                 e.platforms.iter().map(|&p| PLATFORMS[p].to_string()),
             )
             .liveness(e.liveness);
-            w.push(ins.write());
+            w.push(ins.write(g.explicit_false));
         }
         for l in 0..g.logics {
-            w.push(Insert::new("concept", concept_id("logic", l)).write());
+            w.push(Insert::new("concept", concept_id("logic", l)).write(false));
         }
 
         for (i, t) in g.techniques.iter().enumerate() {
@@ -643,13 +655,19 @@ impl Db {
                 DeadFlag::Revoked => "revoked",
                 DeadFlag::Deprecated => "deprecated",
             };
+            // A graph with explicit `false` flags holds `{flag} false` to replace.
+            let (false_match, false_delete) = if g.explicit_false {
+                (format!("$t has {flag} $f; $f == false; "), "has $f of $t; ")
+            } else {
+                (String::new(), "")
+            };
             w.push(
                 GraphWrite::single(
                     format!(
                         "given $id: string, $aid: string, $yes: boolean; \
                          match $t isa attack-pattern, has concept-id $tc, has attack-id $a; \
-                               $tc == $id; $a == $aid; \
-                         delete has $a of $t; \
+                               $tc == $id; $a == $aid; {false_match}\
+                         delete has $a of $t; {false_delete}\
                          insert $t has retired-attack-id == $aid, has {flag} == $yes;"
                     ),
                     vec!["id".into(), "aid".into(), "yes".into()],

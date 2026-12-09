@@ -117,10 +117,13 @@ impl ClaimModel {
 
     /// Whether a currently believed row contains `NOW`.
     pub fn holds_at_now(&self) -> bool {
+        self.holds_at(now())
+    }
+
+    /// Whether a currently believed row contains world time `t`.
+    pub fn holds_at(&self, t: DateTime<Utc>) -> bool {
         self.rows.iter().any(|r| {
-            r.recorded_to.is_none()
-                && r.valid_from <= now()
-                && r.valid_to.is_none_or(|end| end > now())
+            r.recorded_to.is_none() && r.valid_from <= t && r.valid_to.is_none_or(|end| end > t)
         })
     }
 }
@@ -137,6 +140,8 @@ pub enum Met {
 
 pub struct Eval<'g> {
     pub g: &'g GenGraph,
+    /// The world time claims are read at.
+    pub at: DateTime<Utc>,
 }
 
 const COVERED: &str = "covered";
@@ -144,8 +149,14 @@ const BLIND: &str = "blind";
 const UNASSESSED: &str = "unassessed";
 
 impl<'g> Eval<'g> {
+    /// The evaluator at `NOW`.
     pub fn new(g: &'g GenGraph) -> Eval<'g> {
-        Eval { g }
+        Eval::at(g, now())
+    }
+
+    /// The evaluator with claims read at world time `at`.
+    pub fn at(g: &'g GenGraph, at: DateTime<Utc>) -> Eval<'g> {
+        Eval { g, at }
     }
 
     /// The platforms of live environments, as strings, sorted.
@@ -257,18 +268,14 @@ impl<'g> Eval<'g> {
     /// The listed analytics of (`t`, `p`): one per listing key, the smallest concept
     /// id, sorted by key as strings.
     pub fn listed(&self, t: usize, p: usize) -> Vec<usize> {
-        let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
-        for a in self.live_analytics(t, p) {
-            let key = self.listing_key(a);
-            let keep = match by_key.get(&key) {
-                Some(&k) => analytic_concept_id(self.g, a) < analytic_concept_id(self.g, k),
-                None => true,
-            };
-            if keep {
-                by_key.insert(key, a);
-            }
-        }
-        by_key.into_values().collect()
+        let mut all: Vec<(String, String, usize)> = self
+            .live_analytics(t, p)
+            .into_iter()
+            .map(|a| (self.listing_key(a), analytic_concept_id(self.g, a), a))
+            .collect();
+        all.sort();
+        all.dedup_by(|later, first| later.0 == first.0);
+        all.into_iter().map(|(_, _, a)| a).collect()
     }
 
     fn visible(&self, c: &GenClaim, actor: &str) -> bool {
@@ -282,7 +289,7 @@ impl<'g> Eval<'g> {
             .claims
             .iter()
             .enumerate()
-            .filter(|(i, c)| ClaimModel::new(*i, c.state).holds_at_now())
+            .filter(|(i, c)| ClaimModel::new(*i, c.state).holds_at(self.at))
             .filter(|(_, c)| actor.is_none_or(|a| self.visible(c, a)))
             .map(|(_, c)| {
                 (
@@ -436,47 +443,53 @@ impl<'g> Eval<'g> {
     /// The live end of `t`'s `revoked-by` chain, by attack-id: none for a cycle, a
     /// dead end, or an end without an attack-id.
     pub fn replacement(&self, t: usize) -> Option<String> {
-        let mut seen = BTreeSet::new();
-        let mut cur = t;
-        while let Some(next) = self.g.techniques[cur].revoked_by {
-            if !seen.insert(cur) {
-                return None;
+        // A chain without a cycle visits each technique at most once, so one that
+        // still has an edge after `len` hops cycles.
+        let mut end = t;
+        for _ in 0..self.g.techniques.len() {
+            match self.g.techniques[end].revoked_by {
+                Some(next) => end = next,
+                None => {
+                    let l = self.g.techniques[end].lifecycle;
+                    return (l.is_live() && l.final_attack_id()).then(|| technique_attack_id(end));
+                }
             }
-            cur = next;
         }
-        let end = self.g.techniques[cur].lifecycle;
-        (end.is_live() && end.final_attack_id()).then(|| technique_attack_id(cur))
+        None
     }
 
     /// The missing live requirements of analytic `a` on `p`, grouped by key: the
     /// smallest spelling and the sorted component titles, sorted by spelling.
     pub fn missing(&self, a: usize, p: usize) -> Vec<MissingLogSource> {
-        let mut groups: BTreeMap<usize, (String, BTreeSet<String>)> = BTreeMap::new();
-        for (r, met) in self
+        let gaps: Vec<(usize, &str, &str)> = self
             .live_requirements(a)
             .into_iter()
             .zip(self.requirement_status(a, p))
-        {
-            if met != Met::Missing {
-                continue;
-            }
-            let spelling = KEYS[r.key].1[r.spelling].to_string();
-            let entry = groups
-                .entry(r.key)
-                .or_insert_with(|| (spelling.clone(), BTreeSet::new()));
-            if spelling < entry.0 {
-                entry.0 = spelling;
-            }
-            entry.1.insert(component_title(r.component).to_string());
-        }
-        let mut out: Vec<MissingLogSource> = groups
-            .into_values()
-            .map(|(log_source, comps)| MissingLogSource {
-                log_source,
-                data_components: comps.into_iter().collect(),
+            .filter(|(_, met)| *met == Met::Missing)
+            .map(|(r, _)| {
+                (
+                    r.key,
+                    KEYS[r.key].1[r.spelling],
+                    component_title(r.component),
+                )
             })
             .collect();
-        out.sort_by(|a, b| a.log_source.cmp(&b.log_source));
+        let keys: BTreeSet<usize> = gaps.iter().map(|g| g.0).collect();
+        let mut out: Vec<MissingLogSource> = keys
+            .into_iter()
+            .map(|k| {
+                let of_key = || gaps.iter().filter(move |g| g.0 == k);
+                let spelling = of_key().map(|g| g.1).min().expect("a gap of the key");
+                let mut titles: Vec<String> = of_key().map(|g| g.2.to_string()).collect();
+                titles.sort();
+                titles.dedup();
+                MissingLogSource {
+                    log_source: spelling.to_string(),
+                    data_components: titles,
+                }
+            })
+            .collect();
+        out.sort_by(|x, y| x.log_source.cmp(&y.log_source));
         out
     }
 

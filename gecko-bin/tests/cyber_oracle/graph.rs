@@ -264,6 +264,9 @@ pub struct GenGraph {
     pub logics: usize,
     pub claims: Vec<GenClaim>,
     pub motif: Motif,
+    /// Whether every flag an item does not set true is written `false`, as STIX ingest
+    /// writes `revoked: false` and `x_mitre_deprecated: false`.
+    pub explicit_false: bool,
 }
 
 /// A graph with nothing in it.
@@ -279,6 +282,7 @@ pub fn empty_graph() -> GenGraph {
         logics: 0,
         claims: vec![],
         motif: Motif::StaleFallback,
+        explicit_false: false,
     }
 }
 
@@ -520,6 +524,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
         proptest::collection::vec(environment, 0..=2),
         1..=3usize,
         proptest::collection::vec(claim, 0..=6),
+        any::<bool>(),
     )
         .prop_map(
             |(
@@ -532,6 +537,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
                 environments,
                 logics,
                 claims,
+                explicit_false,
             )| {
                 GenGraph {
                     techniques,
@@ -544,6 +550,7 @@ fn random_graph() -> impl Strategy<Value = GenGraph> {
                     logics,
                     claims,
                     motif: Motif::StaleFallback,
+                    explicit_false,
                 }
             },
         )
@@ -589,7 +596,15 @@ fn motif_params() -> impl Strategy<Value = MotifParams> {
 pub fn case() -> impl Strategy<Value = GenGraph> {
     (
         random_graph(),
-        proptest::sample::select(Motif::ALL.to_vec()),
+        // The no-live-environment motif refuses `blinded` and `recommend_sources`
+        // whole, and is drawn twice as often so its counter stays met.
+        proptest::sample::select(
+            Motif::ALL
+                .iter()
+                .copied()
+                .chain([Motif::NoLiveEnvironment])
+                .collect::<Vec<_>>(),
+        ),
         motif_params(),
     )
         .prop_map(|(g, m, p)| normalise(splice(normalise(g), m, &p)))
@@ -702,12 +717,35 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
     let [k0, k1, k2] = p.keys;
     match m {
         Motif::BlindBesideCovered => {
+            // One analytic reads the collected k0, the other the uncollected k1, of a
+            // component no fallback can match. A second technique's only analytic
+            // reads nothing: blind, and no log source can fix it.
+            for s in &mut g.sensors {
+                if s.platforms.contains(&p.platform) {
+                    s.keys.retain(|k| k.0 != k1);
+                }
+            }
             let t = g.push_technique(LIVE_TECHNIQUE);
             let c = g.push_component(p);
+            g.components[c].has_key = false;
             g.push_detection(t, p, vec![vec![req(c, k0)], vec![req(c, k1)]]);
             g.push_sensor(p, vec![(k0, 1)], vec![]);
             g.push_environment(p);
             g.push_claim(t, p);
+            let z = g.push_technique(LIVE_TECHNIQUE);
+            g.push_detection(z, p, vec![vec![]]);
+            g.push_claim(z, p);
+            // A third technique is blind on k1 alone, missing it under both spellings
+            // through two components.
+            let c2 = g.push_component(p);
+            g.components[c2].has_key = false;
+            let spelled = |component, spelling| GenRequirement {
+                spelling,
+                ..req(component, k1)
+            };
+            let y = g.push_technique(LIVE_TECHNIQUE);
+            g.push_detection(y, p, vec![vec![spelled(c, 1), spelled(c2, 0)]]);
+            g.push_claim(y, p);
         }
         Motif::FallbackOnly => {
             let t = g.push_technique(LIVE_TECHNIQUE);
@@ -725,7 +763,15 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             g.push_claim(t, p);
         }
         Motif::ReplacementChain | Motif::ReplacementDeadEnd | Motif::ReplacementCycle => {
-            let t = g.push_technique(Lifecycle::RetireAfterClaims { flag: p.flag });
+            // The claimed technique keeps a live detection on the platform, so only
+            // its own liveness keeps it unassessed.
+            let flag = match m {
+                Motif::ReplacementChain => DeadFlag::Revoked,
+                Motif::ReplacementDeadEnd => DeadFlag::Deprecated,
+                _ => p.flag,
+            };
+            let t = g.push_technique(Lifecycle::RetireAfterClaims { flag });
+            g.push_detection(t, p, vec![vec![]]);
             let mid = g.push_technique(Lifecycle::DeadFromStart {
                 flag: DeadFlag::Revoked,
                 has_retired_id: true,
@@ -798,10 +844,22 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
                     s.keys.retain(|k| k.0 != k1);
                 }
             }
+            for s in &mut g.sensors {
+                if s.platforms.contains(&p.platform) {
+                    s.keys.retain(|k| k.0 != k2);
+                }
+            }
             let c = g.push_component(p);
             g.push_sensor(p, vec![(k0, 0)], vec![]);
             g.push_environment(p);
             for dead in [Liveness::RetiredAt, Liveness::Revoked, Liveness::Deprecated] {
+                // A technique whose only requirement, k2, only a dead sensor collects.
+                let w = g.push_technique(LIVE_TECHNIQUE);
+                g.push_detection(w, p, vec![vec![req(c, k2)]]);
+                g.push_sensor(p, vec![(k2, 0)], vec![]);
+                let last = g.sensors.len() - 1;
+                g.sensors[last].liveness = dead;
+                g.push_claim(w, p);
                 let cd = g.push_component(p);
                 g.components[cd].liveness = dead;
                 g.components[cd].has_key = false;
@@ -1067,6 +1125,7 @@ mod tests {
                 state: ClaimState::Future,
             }],
             motif: Motif::StaleFallback,
+            explicit_false: false,
         };
         let g = normalise(empty);
         assert!(schema_violations(&g).is_empty(), "{g:?}");
