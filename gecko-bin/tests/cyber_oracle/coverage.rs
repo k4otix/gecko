@@ -54,10 +54,11 @@ pub enum Trigger {
     DeadSubBesideLive,
     ClaimedSub,
     GapInTwoTactics,
+    MotifDeadInputs,
 }
 
 impl Trigger {
-    pub const ALL: [Trigger; 42] = [
+    pub const ALL: [Trigger; 43] = [
         Trigger::StatusCovered,
         Trigger::StatusBlind,
         Trigger::StatusUnassessed,
@@ -100,6 +101,7 @@ impl Trigger {
         Trigger::DeadSubBesideLive,
         Trigger::ClaimedSub,
         Trigger::GapInTwoTactics,
+        Trigger::MotifDeadInputs,
     ];
 }
 
@@ -449,6 +451,10 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
         {
             hit.insert(Trigger::DeadSubBesideLive);
         }
+    }
+
+    if g.motif == Motif::DeadInputs {
+        hit.insert(Trigger::MotifDeadInputs);
     }
 
     for t in hit {

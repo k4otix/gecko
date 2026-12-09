@@ -232,10 +232,11 @@ pub enum Motif {
     RatioTie,
     FallbackOnly,
     SubTechniques,
+    DeadInputs,
 }
 
 impl Motif {
-    pub const ALL: [Motif; 10] = [
+    pub const ALL: [Motif; 11] = [
         Motif::BlindBesideCovered,
         Motif::ReplacementChain,
         Motif::ReplacementDeadEnd,
@@ -246,6 +247,7 @@ impl Motif {
         Motif::RatioTie,
         Motif::FallbackOnly,
         Motif::SubTechniques,
+        Motif::DeadInputs,
     ];
 }
 
@@ -784,6 +786,33 @@ pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
             g.push_environment(p);
             g.push_claim(t0, p);
             g.push_claim(t1, p);
+        }
+        Motif::DeadInputs => {
+            // For each way to die: a covered analytic that also reads a dead
+            // component (the dead requirement must not count as a gap), and a
+            // technique whose only analytic is dead (it must stay unassessed). The
+            // live requirements read key k0, which a sensor collects; the dead
+            // component's requirement reads k1, which nothing collects.
+            for s in &mut g.sensors {
+                if s.platforms.contains(&p.platform) {
+                    s.keys.retain(|k| k.0 != k1);
+                }
+            }
+            let c = g.push_component(p);
+            g.push_sensor(p, vec![(k0, 0)], vec![]);
+            g.push_environment(p);
+            for dead in [Liveness::RetiredAt, Liveness::Revoked, Liveness::Deprecated] {
+                let cd = g.push_component(p);
+                g.components[cd].liveness = dead;
+                g.components[cd].has_key = false;
+                let t = g.push_technique(LIVE_TECHNIQUE);
+                g.push_detection(t, p, vec![vec![req(c, k0), req(cd, k1)]]);
+                g.push_claim(t, p);
+                let u = g.push_technique(LIVE_TECHNIQUE);
+                let a = g.push_detection(u, p, vec![vec![req(c, k0)]])[0];
+                g.analytics[a].liveness = dead;
+                g.push_claim(u, p);
+            }
         }
         Motif::SubTechniques => {
             let parent = g.push_technique(LIVE_TECHNIQUE);
