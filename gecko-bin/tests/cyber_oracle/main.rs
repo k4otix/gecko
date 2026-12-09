@@ -111,3 +111,168 @@ fn the_guard_drops_the_database_after_a_panic() {
     let names = rt.block_on(async { db.router.lock().await.list_databases().await.unwrap() });
     assert!(!names.contains(&name), "{name} was left behind");
 }
+
+/// A small graph holding one claim in every state, on a live technique and on one
+/// retired after the claims.
+pub fn hand_graph() -> graph::GenGraph {
+    use gecko_extension_api::Visibility as V;
+    use graph::*;
+    let states = [
+        ClaimState::Holding { bounded: false },
+        ClaimState::Holding { bounded: true },
+        ClaimState::Future,
+        ClaimState::Expired,
+        ClaimState::Retracted,
+        ClaimState::Corrected,
+        ClaimState::WorldChangePast,
+        ClaimState::WorldChangeFuture,
+    ];
+    let technique = |lifecycle| GenTechnique {
+        lifecycle,
+        parent: None,
+        revoked_by: None,
+        tactics: vec![0],
+    };
+    GenGraph {
+        techniques: vec![
+            technique(Lifecycle::Live {
+                has_attack_id: true,
+            }),
+            technique(Lifecycle::RetireAfterClaims {
+                flag: DeadFlag::Revoked,
+            }),
+        ],
+        tactics: vec![GenTactic {
+            liveness: Liveness::Live,
+            has_title: true,
+        }],
+        components: vec![GenComponent {
+            liveness: Liveness::Live,
+            has_key: true,
+        }],
+        strategies: vec![GenStrategy {
+            liveness: Liveness::Live,
+            detects: vec![0, 1],
+        }],
+        analytics: vec![GenAnalytic {
+            liveness: Liveness::Live,
+            has_attack_id: true,
+            strategies: vec![0],
+            platforms: vec![0, 1],
+            requirements: vec![GenRequirement {
+                component: 0,
+                key: 0,
+                spelling: 1,
+                channels: vec![0, 2],
+            }],
+        }],
+        sensors: vec![GenSensor {
+            liveness: Liveness::Live,
+            platforms: vec![0],
+            keys: vec![(0, 0)],
+            fallbacks: vec![Fallback::Stale(0)],
+        }],
+        environments: vec![GenEnvironment {
+            liveness: Liveness::Live,
+            platforms: vec![0, 1],
+        }],
+        logics: 2,
+        claims: states
+            .iter()
+            .enumerate()
+            .map(|(i, &state)| GenClaim {
+                writer: i % 2,
+                logic: i % 2,
+                technique: i % 2,
+                visibility: [V::Private, V::Team, V::Shared][i % 3],
+                state,
+            })
+            .collect(),
+        motif: Motif::StaleFallback,
+    }
+}
+
+/// A fetched datetime, as TypeDB writes it.
+fn parse_time(v: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let s = v.as_str()?;
+    chrono::NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
+        .ok()
+        .map(|n| n.and_utc())
+}
+
+#[test]
+fn an_inserted_graph_reads_back() {
+    use gecko_extension_api::GraphReader;
+    let db = Db::create();
+    let rt = db.rt.clone();
+    let g = hand_graph();
+    rt.block_on(async {
+        db.insert_structure(&g).await.expect("structure");
+        let beliefs = db.write_claims(&g).await.expect("claims");
+        db.retire_after_claims(&g).await.expect("retire");
+        let store = db.store();
+        let read = |q: &'static str| {
+            let store = &store;
+            async move { store.read(q, &[], &[]).await.expect(q) }
+        };
+        for (kind, n) in [
+            ("attack-pattern", 2),
+            ("tactic", 1),
+            ("data-component", 1),
+            ("detection-strategy", 1),
+            ("analytic", 1),
+            ("sensor", 1),
+            ("monitored-environment", 1),
+            ("analytic-requirement", 1),
+            ("strategy-detects", 2),
+            ("strategy-analytic", 1),
+            ("technique-tactic", 2),
+            ("technique-detection", 8),
+        ] {
+            let q = format!("match $t label {kind}; $x isa $t; fetch {{ \"t\": $t }};");
+            let rows = store.read(&q, &[], &[]).await.expect("count");
+            assert_eq!(rows.len(), n, "{kind}");
+        }
+        let retired = read(
+            "match $t isa attack-pattern, has concept-id \"oracle/technique/1\"; \
+             fetch { \"aid\": $t.attack-id, \"rid\": $t.retired-attack-id, \"rev\": $t.revoked };",
+        )
+        .await;
+        assert_eq!(
+            retired,
+            vec![serde_json::json!({ "aid": null, "rid": "T0001", "rev": true })]
+        );
+        for (i, c) in g.claims.iter().enumerate() {
+            let rows = store
+                .read(
+                    "given $id: string; \
+                     match $b isa belief, has concept-id $bc; $bc == $id; \
+                           $v isa belief-validity, links (subject: $b); \
+                     fetch { \"vf\": $v.valid-from, \"vt\": $v.valid-to, \"rt\": $v.recorded-to };",
+                    &["id".into()],
+                    &[GraphValue::from(beliefs[i].0.as_str())],
+                )
+                .await
+                .expect("validity rows");
+            let mut got: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, bool)> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        parse_time(&r["vf"]).expect("valid-from"),
+                        parse_time(&r["vt"]),
+                        !r["rt"].is_null(),
+                    )
+                })
+                .collect();
+            let mut want: Vec<(DateTime<Utc>, Option<DateTime<Utc>>, bool)> =
+                model::ClaimModel::new(i, c.state)
+                    .rows
+                    .iter()
+                    .map(|r| (r.valid_from, r.valid_to, r.recorded_to.is_some()))
+                    .collect();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "claim {i} {:?}", c.state);
+        }
+    });
+}

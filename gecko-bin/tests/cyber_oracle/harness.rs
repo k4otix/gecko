@@ -1,5 +1,6 @@
 //! The oracle's database: one throwaway TypeDB database per test, wiped per case.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -9,10 +10,15 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 use gecko_engine::db::write_stamp::FixedClock;
 use gecko_extension_api::{
-    BeliefEdgeWriter, EpistemicError, GeckoExtension, GraphReader, GraphStore, GraphWrite,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, EpistemicError,
+    EpistemicWriter, GeckoExtension, GraphReader, GraphStore, GraphValue, GraphWrite, MemId,
+    ProvenanceSource, RunContext, SupersedeMode,
 };
 use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
 use tokio::sync::Mutex;
+
+use crate::graph::*;
+use crate::model::{FollowUp, claim_times};
 
 /// A throwaway database with core, mem and cyber schema, and the runtime that drives
 /// it. Dropping it deletes the database without panicking.
@@ -177,5 +183,497 @@ impl Drop for Db {
             return;
         }
         rt.block_on(delete);
+    }
+}
+
+// ── inserting a generated graph ─────────────────────────────────────────────────
+
+/// Why a case stopped before its end.
+#[derive(Debug)]
+pub enum CaseError {
+    /// A database error: an unreachable server stops the run, anything else fails.
+    Db(EpistemicError),
+    /// A disagreement with the evaluator, or a setup write refused.
+    Fail(String),
+}
+
+impl From<EpistemicError> for CaseError {
+    fn from(e: EpistemicError) -> Self {
+        CaseError::Db(e)
+    }
+}
+
+/// When a `retired-at` item was retired.
+fn retired_at() -> DateTime<Utc> {
+    crate::now() - chrono::Duration::days(30)
+}
+
+/// One insert of an entity of `kind`, its attributes passed as `given` parameters.
+struct Insert {
+    kind: &'static str,
+    clauses: Vec<String>,
+    vars: Vec<String>,
+    values: Vec<GraphValue>,
+}
+
+impl Insert {
+    fn new(kind: &'static str, concept_id: String) -> Insert {
+        let mut i = Insert {
+            kind,
+            clauses: vec![],
+            vars: vec![],
+            values: vec![],
+        };
+        i.has("concept-id", GraphValue::from(concept_id));
+        i
+    }
+
+    fn has(&mut self, attr: &str, value: GraphValue) -> &mut Self {
+        let var = format!("v{}", self.vars.len());
+        self.clauses.push(format!("has {attr} == ${var}"));
+        self.vars.push(var);
+        self.values.push(value);
+        self
+    }
+
+    fn has_all(&mut self, attr: &str, values: impl IntoIterator<Item = String>) -> &mut Self {
+        for v in values {
+            self.has(attr, GraphValue::from(v));
+        }
+        self
+    }
+
+    fn liveness(&mut self, l: Liveness) -> &mut Self {
+        match l {
+            Liveness::Live => {}
+            Liveness::RetiredAt => {
+                self.has("retired-at", GraphValue::Datetime(retired_at()));
+            }
+            Liveness::Revoked => {
+                self.has("revoked", GraphValue::Boolean(true));
+            }
+            Liveness::Deprecated => {
+                self.has("deprecated", GraphValue::Boolean(true));
+            }
+        }
+        self
+    }
+
+    fn write(&self) -> GraphWrite {
+        let given: Vec<String> = self
+            .vars
+            .iter()
+            .zip(&self.values)
+            .map(|(v, x)| {
+                let ty = match x {
+                    GraphValue::Datetime(_) => "datetime",
+                    GraphValue::Boolean(_) => "boolean",
+                    _ => "string",
+                };
+                format!("${v}: {ty}")
+            })
+            .collect();
+        GraphWrite::single(
+            format!(
+                "given {}; insert $x isa {}, {};",
+                given.join(", "),
+                self.kind,
+                self.clauses.join(", ")
+            ),
+            self.vars.clone(),
+            self.values.clone(),
+        )
+    }
+}
+
+const AP: &str = "attack-pattern";
+
+/// A relation of `relation` linking the cyber objects whose concept ids are given,
+/// by role; it must insert exactly one row.
+fn link(relation: &str, players: &[(&str, &str, String)]) -> GraphWrite {
+    let given: Vec<String> = (0..players.len())
+        .map(|i| format!("$p{i}: string"))
+        .collect();
+    let matches: Vec<String> = (0..players.len())
+        .map(|i| {
+            format!(
+                "$x{i} isa {}, has concept-id $c{i}; $c{i} == $p{i};",
+                players[i].1
+            )
+        })
+        .collect();
+    let roles: Vec<String> = players
+        .iter()
+        .enumerate()
+        .map(|(i, (role, _, _))| format!("{role}: $x{i}"))
+        .collect();
+    GraphWrite::single(
+        format!(
+            "given {}; match {} insert $r isa {relation}, links ({});",
+            given.join(", "),
+            matches.join(" "),
+            roles.join(", ")
+        ),
+        (0..players.len()).map(|i| format!("p{i}")).collect(),
+        players
+            .iter()
+            .map(|(_, _, id)| GraphValue::from(id.as_str()))
+            .collect(),
+    )
+    .expecting(1)
+}
+
+fn technique_flag(i: &mut Insert, flag: DeadFlag) {
+    match flag {
+        DeadFlag::Revoked => i.has("revoked", GraphValue::Boolean(true)),
+        DeadFlag::Deprecated => i.has("deprecated", GraphValue::Boolean(true)),
+    };
+}
+
+fn ctx(actor: &str, t: DateTime<Utc>) -> RunContext {
+    RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, t)
+}
+
+fn claim_draft(
+    c: &GenClaim,
+    valid_from: Option<DateTime<Utc>>,
+    valid_to: Option<DateTime<Utc>>,
+) -> BeliefDraft {
+    BeliefDraft {
+        text: format!("oracle/logic/{} detects technique {}", c.logic, c.technique),
+        visibility: c.visibility,
+        confidence: Some(0.9),
+        entrenchment: None,
+        valid_from,
+        valid_to,
+    }
+}
+
+impl Db {
+    /// Inserts `g`'s structure in one transaction, entities before relations.
+    pub async fn insert_structure(&self, g: &GenGraph) -> Result<(), EpistemicError> {
+        let mut w: Vec<GraphWrite> = Vec::new();
+        for (i, t) in g.techniques.iter().enumerate() {
+            let mut ins = Insert::new("attack-pattern", technique_concept_id(g, i));
+            match t.lifecycle {
+                Lifecycle::Live { has_attack_id } => {
+                    if has_attack_id {
+                        ins.has("attack-id", GraphValue::from(technique_attack_id(i)));
+                    }
+                }
+                Lifecycle::RetiredAt { has_attack_id } => {
+                    if has_attack_id {
+                        ins.has("attack-id", GraphValue::from(technique_attack_id(i)));
+                    }
+                    ins.liveness(Liveness::RetiredAt);
+                }
+                Lifecycle::DeadFromStart {
+                    flag,
+                    has_retired_id,
+                } => {
+                    if has_retired_id {
+                        ins.has(
+                            "retired-attack-id",
+                            GraphValue::from(technique_attack_id(i)),
+                        );
+                    }
+                    technique_flag(&mut ins, flag);
+                }
+                Lifecycle::RetireAfterClaims { .. } => {
+                    ins.has("attack-id", GraphValue::from(technique_attack_id(i)));
+                }
+            }
+            w.push(ins.write());
+        }
+        for (k, t) in g.tactics.iter().enumerate() {
+            let mut ins = Insert::new("tactic", concept_id("tactic", k));
+            ins.has("attack-id", GraphValue::from(tactic_attack_id(k)))
+                .has("tactic-shortname", GraphValue::from(tactic_shortname(k)))
+                .liveness(t.liveness);
+            if t.has_title {
+                ins.has("title", GraphValue::from(tactic_title(k)));
+            }
+            w.push(ins.write());
+        }
+        for (c, comp) in g.components.iter().enumerate() {
+            let mut ins = Insert::new("data-component", concept_id("component", c));
+            ins.has("title", GraphValue::from(component_title(c)))
+                .liveness(comp.liveness);
+            if let Some(key) = component_key(g, c) {
+                ins.has("component-key", GraphValue::from(key));
+            }
+            w.push(ins.write());
+        }
+        for (s, st) in g.strategies.iter().enumerate() {
+            let mut ins = Insert::new("detection-strategy", concept_id("strategy", s));
+            ins.liveness(st.liveness);
+            w.push(ins.write());
+        }
+        for (a, an) in g.analytics.iter().enumerate() {
+            let mut ins = Insert::new("analytic", analytic_concept_id(g, a));
+            if an.has_attack_id {
+                ins.has("attack-id", GraphValue::from(analytic_attack_id(a)));
+            }
+            ins.has_all(
+                "platform",
+                an.platforms.iter().map(|&p| PLATFORMS[p].to_string()),
+            )
+            .liveness(an.liveness);
+            w.push(ins.write());
+        }
+        for (i, s) in g.sensors.iter().enumerate() {
+            let mut ins = Insert::new("sensor", concept_id("sensor", i));
+            ins.has("title", GraphValue::from(sensor_title(i)))
+                .has_all(
+                    "platform",
+                    s.platforms.iter().map(|&p| PLATFORMS[p].to_string()),
+                )
+                .has_all(
+                    "log-source-name",
+                    s.keys.iter().map(|&(k, sp)| KEYS[k].1[sp].to_string()),
+                )
+                .has_all(
+                    "log-source-key",
+                    s.keys
+                        .iter()
+                        .map(|&(k, _)| KEYS[k].0.to_string())
+                        .collect::<BTreeSet<_>>(),
+                )
+                .has_all(
+                    "covered-component-name",
+                    s.fallbacks
+                        .iter()
+                        .map(fallback_name)
+                        .collect::<BTreeSet<_>>(),
+                )
+                .has_all(
+                    "covered-component-key",
+                    s.fallbacks
+                        .iter()
+                        .map(|f| fallback_name(f).trim().to_lowercase())
+                        .collect::<BTreeSet<_>>(),
+                )
+                .liveness(s.liveness);
+            w.push(ins.write());
+        }
+        for (i, e) in g.environments.iter().enumerate() {
+            let mut ins = Insert::new("monitored-environment", concept_id("environment", i));
+            ins.has_all(
+                "platform",
+                e.platforms.iter().map(|&p| PLATFORMS[p].to_string()),
+            )
+            .liveness(e.liveness);
+            w.push(ins.write());
+        }
+        for l in 0..g.logics {
+            w.push(Insert::new("concept", concept_id("logic", l)).write());
+        }
+
+        for (i, t) in g.techniques.iter().enumerate() {
+            let tc = technique_concept_id(g, i);
+            if let Some(p) = t.parent {
+                w.push(link(
+                    "subtechnique-of",
+                    &[
+                        ("subtechnique", AP, tc.clone()),
+                        ("parent", AP, technique_concept_id(g, p)),
+                    ],
+                ));
+            }
+            if let Some(r) = t.revoked_by {
+                w.push(link(
+                    "revoked-by",
+                    &[
+                        ("revoked", AP, tc.clone()),
+                        ("replacement", AP, technique_concept_id(g, r)),
+                    ],
+                ));
+            }
+            for &k in &t.tactics {
+                w.push(link(
+                    "technique-tactic",
+                    &[
+                        ("technique", AP, tc.clone()),
+                        ("tactic", "tactic", concept_id("tactic", k)),
+                    ],
+                ));
+            }
+        }
+        for (s, st) in g.strategies.iter().enumerate() {
+            for &t in &st.detects {
+                w.push(link(
+                    "strategy-detects",
+                    &[
+                        ("strategy", "detection-strategy", concept_id("strategy", s)),
+                        ("technique", AP, technique_concept_id(g, t)),
+                    ],
+                ));
+            }
+        }
+        for (a, an) in g.analytics.iter().enumerate() {
+            let ac = analytic_concept_id(g, a);
+            for &s in &an.strategies {
+                w.push(link(
+                    "strategy-analytic",
+                    &[
+                        ("strategy", "detection-strategy", concept_id("strategy", s)),
+                        ("analytic", "analytic", ac.clone()),
+                    ],
+                ));
+            }
+            for r in &an.requirements {
+                let (key, spellings) = KEYS[r.key];
+                let mut vars = vec![
+                    "a".to_string(),
+                    "c".to_string(),
+                    "n".to_string(),
+                    "k".to_string(),
+                ];
+                let mut values = vec![
+                    GraphValue::from(ac.as_str()),
+                    GraphValue::from(concept_id("component", r.component)),
+                    GraphValue::from(spellings[r.spelling]),
+                    GraphValue::from(key),
+                ];
+                let mut channels = String::new();
+                for (j, &ch) in r.channels.iter().enumerate() {
+                    vars.push(format!("ch{j}"));
+                    values.push(GraphValue::from(CHANNELS[ch]));
+                    channels.push_str(&format!(", has log-source-channel == $ch{j}"));
+                }
+                let given: Vec<String> = vars.iter().map(|v| format!("${v}: string")).collect();
+                w.push(
+                    GraphWrite::single(
+                        format!(
+                            "given {}; \
+                             match $an isa analytic, has concept-id $ac; $ac == $a; \
+                                   $co isa data-component, has concept-id $cc; $cc == $c; \
+                             insert $r isa analytic-requirement, links (analytic: $an, component: $co), \
+                                    has log-source-name == $n, has log-source-key == $k{channels};",
+                            given.join(", ")
+                        ),
+                        vars,
+                        values,
+                    )
+                    .expecting(1),
+                );
+            }
+        }
+        self.store().write(&w).await.map(|_| ())
+    }
+
+    /// Writes every claim of `g` through the cyber belief-edge writer on fixed-clock
+    /// handles, with its follow-up; returns each claim's belief id, in claim order.
+    pub async fn write_claims(&self, g: &GenGraph) -> Result<Vec<MemId>, CaseError> {
+        let mut ids = Vec::new();
+        for (i, c) in g.claims.iter().enumerate() {
+            let w = claim_times(i, c.state);
+            let actor = WRITERS[c.writer];
+            let (_, edges) = self.claim_writer_at(w.stamp).await?;
+            let edge = BeliefEdge {
+                relation: "technique-detection".into(),
+                players: vec![
+                    (
+                        "detecting-logic".into(),
+                        GraphValue::from(concept_id("logic", c.logic)),
+                    ),
+                    (
+                        "detected-technique".into(),
+                        GraphValue::from(technique_attack_id(c.technique)),
+                    ),
+                ],
+                attrs: vec![],
+            };
+            let id = edges
+                .assert_belief_with_edges(
+                    &ctx(actor, w.stamp),
+                    claim_draft(c, Some(w.valid_from), w.valid_to),
+                    &[],
+                    DerivationMethod::HumanAssertion,
+                    &[edge],
+                )
+                .await
+                .map_err(|e| setup(i, c, "assert", e))?;
+            if let Some((t, follow_up)) = w.follow_up {
+                let (mem, _) = self.claim_writer_at(t).await?;
+                let ctx = ctx(actor, t);
+                let result = match follow_up {
+                    FollowUp::Retract => mem
+                        .retract(&ctx, id.clone(), Some("oracle"))
+                        .await
+                        .map(|_| ()),
+                    FollowUp::Correct => mem
+                        .supersede(
+                            &ctx,
+                            id.clone(),
+                            claim_draft(c, None, None),
+                            "oracle",
+                            SupersedeMode::Correction,
+                        )
+                        .await
+                        .map(|_| ()),
+                    FollowUp::WorldChange { eff } => mem
+                        .supersede(
+                            &ctx,
+                            id.clone(),
+                            claim_draft(c, Some(eff), None),
+                            "oracle",
+                            SupersedeMode::WorldChange,
+                        )
+                        .await
+                        .map(|_| ()),
+                };
+                result.map_err(|e| setup(i, c, "follow-up", e))?;
+            }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Retires each technique marked to retire after the claims, as a re-sync leaves
+    /// a revoked or deprecated technique: its attack-id becomes its
+    /// `retired-attack-id`, and its flag is set.
+    pub async fn retire_after_claims(&self, g: &GenGraph) -> Result<(), EpistemicError> {
+        let mut w = Vec::new();
+        for (i, t) in g.techniques.iter().enumerate() {
+            let Lifecycle::RetireAfterClaims { flag } = t.lifecycle else {
+                continue;
+            };
+            let flag = match flag {
+                DeadFlag::Revoked => "revoked",
+                DeadFlag::Deprecated => "deprecated",
+            };
+            w.push(
+                GraphWrite::single(
+                    format!(
+                        "given $id: string, $aid: string, $yes: boolean; \
+                         match $t isa attack-pattern, has concept-id $tc, has attack-id $a; \
+                               $tc == $id; $a == $aid; \
+                         delete has $a of $t; \
+                         insert $t has retired-attack-id == $aid, has {flag} == $yes;"
+                    ),
+                    vec!["id".into(), "aid".into(), "yes".into()],
+                    vec![
+                        GraphValue::from(technique_concept_id(g, i)),
+                        GraphValue::from(technique_attack_id(i)),
+                        GraphValue::Boolean(true),
+                    ],
+                )
+                .expecting(1),
+            );
+        }
+        if w.is_empty() {
+            return Ok(());
+        }
+        self.store().write(&w).await.map(|_| ())
+    }
+}
+
+/// A claim write refused or failed: an unreachable server stays a database error,
+/// anything else is a setup failure naming the claim.
+fn setup(i: usize, c: &GenClaim, what: &str, e: EpistemicError) -> CaseError {
+    match e {
+        EpistemicError::Unreachable(_) => CaseError::Db(e),
+        e => CaseError::Fail(format!("claim {i} {c:?}: the {what} was refused: {e}")),
     }
 }
