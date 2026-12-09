@@ -8,15 +8,14 @@
 //! database is never touched.
 
 mod check;
+mod coverage;
 mod harness;
+mod model;
 mod ops;
 #[path = "../common/provenance.rs"]
 mod provenance;
 mod reads;
 mod recall;
-// Parts of the model serve later checks; the allow goes once every check uses them.
-#[allow(dead_code)]
-mod model;
 
 use std::sync::Arc;
 
@@ -146,7 +145,7 @@ static FAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[test]
 fn memory_matches_the_reference_model() {
     let db = Db::create();
-    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(24));
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(48));
     let result = runner.run(&ops::sequence(4..=16), |steps| {
         db.rt.block_on(check::run_case(&db, &steps, &FAULT))
     });
@@ -155,6 +154,14 @@ fn memory_matches_the_reference_model() {
     }
     if let Err(e) = result {
         panic!("{e}");
+    }
+    eprintln!("oracle coverage: {:?}", coverage::counts());
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        let unreached = coverage::unreached();
+        assert!(
+            unreached.is_empty(),
+            "the default run never reached {unreached:?}"
+        );
     }
 }
 

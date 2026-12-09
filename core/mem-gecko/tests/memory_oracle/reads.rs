@@ -11,6 +11,7 @@ use gecko_extension_api::{
 use mem_gecko::reads::{self, BeliefQuery, DiffQuery, ReadScope};
 use serde_json::Value;
 
+use crate::coverage::{self, Trigger};
 use crate::harness::{CONCEPTS, Db, IdMap, dt};
 use crate::model::{FRESH, ItemRef, Lineage, Mode, Model, T, WritePolicy};
 use crate::ops::WRITERS;
@@ -396,6 +397,9 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                 .filter(here)
                 .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
                 .collect();
+            if actor == FRESH && !got.is_empty() {
+                coverage::hit(Trigger::FreshSawTeamOrShared);
+            }
             check(
                 &format!("gate(*, {actor}, {vt})"),
                 got,
@@ -456,6 +460,12 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                 )?;
                 let got = page_ids(reads::belief_list(&scope, &list(Some(vt), Some(s))).await?);
                 check(&format!("belief_list({actor}, {vt}, {s})"), &got, &want)?;
+                if model.knowledge_diff(None, vt, s).keys().any(|&b| {
+                    model.beliefs[b].visibility == gecko_extension_api::Visibility::Private
+                        && model.beliefs[b].owner != actor
+                }) {
+                    coverage::hit(Trigger::PrivateDiffForNonOwner);
+                }
                 let want = model.knowledge_diff(Some(actor), vt, s);
                 let got: BTreeMap<usize, KnowledgeChange> = reader
                     .knowledge_diff(&c, vt, s)

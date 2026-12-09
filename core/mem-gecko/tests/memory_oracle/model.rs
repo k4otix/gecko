@@ -1046,6 +1046,23 @@ mod tests {
     }
 
     #[test]
+    fn a_future_effective_world_change_keeps_the_old_belief_until_eff() {
+        let mut m = Model::default();
+        let a = new_belief(&run(
+            &mut m,
+            assert_op(W0, V::Team, M::HumanAssertion, None),
+            1,
+        ));
+        let mut wc = supersede_op(W0, Some(a), SupersedeMode::WorldChange);
+        if let ResolvedOp::Supersede { valid_from, .. } = &mut wc {
+            *valid_from = Some(at(50));
+        }
+        let o = run(&mut m, wc, 10);
+        assert_eq!(effect(&o).mode, Some(Mode::WorldChange { eff: at(50) }));
+        assert!(m.holds_at(a, at(49)) && !m.holds_at(a, at(50)));
+    }
+
+    #[test]
     fn list_validation() {
         let mut m = Model::default();
         let a = new_belief(&run(

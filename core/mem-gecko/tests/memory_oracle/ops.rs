@@ -6,8 +6,8 @@ use std::ops::RangeInclusive;
 use proptest::prelude::*;
 
 use crate::model::{
-    DerivationMethod, Entrenchment, ItemRef, Model, ResolvedOp, SupersedeMode, T, Visibility,
-    WritePolicy, at,
+    DerivationMethod, Entrenchment, ItemRef, Lineage, Model, ResolvedOp, SupersedeMode, T,
+    Visibility, WritePolicy, at,
 };
 
 /// The writing actors' ids; `ActorSlot::Fresh` is [`crate::model::FRESH`].
@@ -36,10 +36,14 @@ impl ActorSlot {
     }
 }
 
-/// A belief: the i-th the model holds (modulo their count), or one never written.
+/// A belief: the i-th the model holds (modulo their count), the i-th still asserted
+/// (any belief when none is), or one never written.
 #[derive(Debug, Clone, Copy)]
 pub enum Target {
     Live(usize),
+    Current(usize),
+    /// The k-th most recently written belief.
+    Latest(usize),
     Missing,
 }
 
@@ -146,8 +150,16 @@ pub fn resolve_stamp(step: &ClockStep, prev: Option<T>) -> T {
 }
 
 pub fn resolve_target(target: &Target, model: &Model) -> Option<usize> {
+    let current: Vec<usize> = (0..model.beliefs.len())
+        .filter(|&b| model.beliefs[b].lineage == Lineage::Asserted)
+        .collect();
+    let n = model.beliefs.len();
     match *target {
-        Target::Live(i) if !model.beliefs.is_empty() => Some(i % model.beliefs.len()),
+        Target::Latest(k) if k < n => Some(n - 1 - k),
+        Target::Current(i) if !current.is_empty() => Some(current[i % current.len()]),
+        Target::Live(i) | Target::Current(i) | Target::Latest(i) if n > 0 => {
+            Some(i % model.beliefs.len())
+        }
         _ => None,
     }
 }
@@ -346,7 +358,11 @@ fn policy() -> impl Strategy<Value = WritePolicy> {
 }
 
 fn target() -> impl Strategy<Value = Target> {
-    prop_oneof![12 => (0usize..8).prop_map(Target::Live), 1 => Just(Target::Missing)]
+    prop_oneof![
+        6 => (0usize..8).prop_map(Target::Live),
+        6 => (0usize..8).prop_map(Target::Current),
+        1 => Just(Target::Missing)
+    ]
 }
 
 fn item() -> impl Strategy<Value = ItemTarget> {
@@ -368,8 +384,9 @@ fn from_choice() -> impl Strategy<Value = FromChoice> {
     prop_oneof![
         3 => Just(FromChoice::Unset),
         3 => Just(FromChoice::EarliestRowStart),
-        3 => (0usize..3).prop_map(FromChoice::LaterRowStart),
-        4 => (-120i64..=60).prop_map(FromChoice::Offset)
+        5 => (0usize..3).prop_map(FromChoice::LaterRowStart),
+        2 => (-120i64..=0).prop_map(FromChoice::Offset),
+        4 => (1i64..=60).prop_map(FromChoice::Offset)
     ]
 }
 
@@ -424,7 +441,11 @@ fn op() -> impl Strategy<Value = Op> {
             ],
         ),
         (visibility(), confidence(), from_choice(), window_end()),
-        (tier(), proptest::option::weighted(0.3, method()), policy()),
+        (
+            proptest::option::weighted(0.5, tier()).prop_map(Option::flatten),
+            proptest::option::weighted(0.3, method()),
+            prop_oneof![5 => Just(WritePolicy::Unrestricted), 1 => Just(WritePolicy::Agent)],
+        ),
     )
         .prop_map(
             |(
@@ -480,21 +501,198 @@ fn op() -> impl Strategy<Value = Op> {
             methods,
         });
     prop_oneof![
-        5 => assert,
-        5 => supersede,
+        4 => assert,
+        8 => supersede,
         2 => retract,
         1 => contest,
         2 => rests_on,
-        2 => observe,
-        2 => multi,
+        1 => observe,
+        3 => multi,
         2 => resolution
     ]
 }
 
-/// A sequence of `len` steps.
-pub fn sequence(len: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Step>> {
-    proptest::collection::vec(
-        (clock(), op()).prop_map(|(clock, op)| Step { clock, op }),
-        len,
+fn step(clock: ClockStep, op: Op) -> Step {
+    Step { clock, op }
+}
+
+fn shared() -> impl Strategy<Value = Visibility> {
+    prop_oneof![Just(Visibility::Team), Just(Visibility::Shared)]
+}
+
+fn plain_assert(actor: ActorSlot, visibility: Visibility, valid_to: Option<i64>) -> Op {
+    Op::Assert {
+        actor,
+        visibility,
+        method: DerivationMethod::HumanAssertion,
+        tier: None,
+        confidence: Some(0.5),
+        valid_from: None,
+        valid_to,
+        evidence: vec![],
+        policy: WritePolicy::Unrestricted,
+    }
+}
+
+fn plain_supersede(
+    actor: ActorSlot,
+    old: Target,
+    mode: SupersedeMode,
+    visibility: Visibility,
+    valid_from: FromChoice,
+) -> Op {
+    Op::Supersede {
+        actor,
+        old,
+        mode,
+        visibility,
+        confidence: Some(0.5),
+        valid_from,
+        valid_to: None,
+        tier: None,
+        method: None,
+        policy: WritePolicy::Unrestricted,
+    }
+}
+
+/// Short setups for the trigger classes random steps rarely line up, random in their
+/// parameters: a bounded belief corrected at its own stamp; a superseded belief
+/// another actor then supersedes, with its successor visible or private; and a
+/// resolution superseded by a future-effective world change; a world change at a later
+/// row of a multi-interval belief; two beliefs equal in every rank input; and a
+/// retract stamped before the belief's own row.
+fn motif() -> impl Strategy<Value = Vec<Step>> {
+    let same_stamp = (writer(), visibility(), 10i64..=60).prop_map(|(w, vis, end)| {
+        let a = ActorSlot::Writer(w);
+        vec![
+            step(ClockStep::Advance(1), plain_assert(a, vis, Some(end))),
+            step(
+                ClockStep::SameStamp,
+                plain_supersede(
+                    a,
+                    Target::Latest(0),
+                    SupersedeMode::Correction,
+                    vis,
+                    FromChoice::Unset,
+                ),
+            ),
+        ]
+    });
+    let successor = (
+        writer(),
+        shared(),
+        prop_oneof![shared(), Just(Visibility::Private)],
+        0u8..4,
     )
+        .prop_map(|(w, vis, next_vis, by)| {
+            let a = ActorSlot::Writer(w);
+            let late = if by == 3 {
+                ActorSlot::Fresh
+            } else {
+                ActorSlot::Writer((w + 1) % 3)
+            };
+            vec![
+                step(ClockStep::Advance(1), plain_assert(a, vis, None)),
+                step(
+                    ClockStep::Advance(1),
+                    plain_supersede(
+                        a,
+                        Target::Latest(0),
+                        SupersedeMode::Correction,
+                        next_vis,
+                        FromChoice::Unset,
+                    ),
+                ),
+                step(
+                    ClockStep::Advance(1),
+                    plain_supersede(
+                        late,
+                        Target::Latest(1),
+                        SupersedeMode::Correction,
+                        vis,
+                        FromChoice::Unset,
+                    ),
+                ),
+            ]
+        });
+    let resolution = (writer(), (0usize..4, 0usize..4), 1i64..=60).prop_map(|(w, records, eff)| {
+        vec![
+            step(
+                ClockStep::Advance(1),
+                Op::SeedResolution {
+                    owner: w,
+                    records,
+                    methods: vec![DerivationMethod::TypeJoin],
+                },
+            ),
+            step(
+                ClockStep::Advance(1),
+                plain_supersede(
+                    ActorSlot::Writer(w),
+                    Target::Latest(0),
+                    SupersedeMode::WorldChange,
+                    Visibility::Team,
+                    FromChoice::Offset(eff),
+                ),
+            ),
+        ]
+    });
+    let multi = (writer(), visibility(), 0usize..3).prop_map(|(w, vis, later)| {
+        vec![
+            step(
+                ClockStep::Advance(1),
+                Op::SeedMultiInterval {
+                    owner: w,
+                    visibility: vis,
+                    rows: vec![(0, 20), (5, 20), (5, 0)],
+                },
+            ),
+            step(
+                ClockStep::Advance(1),
+                plain_supersede(
+                    ActorSlot::Writer(w),
+                    Target::Latest(0),
+                    SupersedeMode::WorldChange,
+                    vis,
+                    FromChoice::LaterRowStart(later),
+                ),
+            ),
+        ]
+    });
+    let tie = (writer(), writer(), shared()).prop_map(|(a, b, vis)| {
+        vec![
+            step(
+                ClockStep::Advance(1),
+                plain_assert(ActorSlot::Writer(a), vis, None),
+            ),
+            step(
+                ClockStep::SameStamp,
+                plain_assert(ActorSlot::Writer(b), vis, None),
+            ),
+        ]
+    });
+    let skew = (writer(), visibility(), 1u32..=4).prop_map(|(w, vis, back)| {
+        let a = ActorSlot::Writer(w);
+        vec![
+            step(ClockStep::Advance(5), plain_assert(a, vis, None)),
+            step(
+                ClockStep::StepBack(back),
+                Op::Retract {
+                    actor: a,
+                    target: Target::Latest(0),
+                    policy: WritePolicy::Unrestricted,
+                },
+            ),
+        ]
+    });
+    prop_oneof![same_stamp, successor, resolution, multi, tie, skew]
+}
+
+/// A sequence of `len` chunks, each a random step or (one time in five) a motif.
+pub fn sequence(len: RangeInclusive<usize>) -> impl Strategy<Value = Vec<Step>> {
+    let chunk = prop_oneof![
+        4 => (clock(), op()).prop_map(|(clock, op)| vec![Step { clock, op }]),
+        1 => motif()
+    ];
+    proptest::collection::vec(chunk, len).prop_map(|chunks| chunks.concat())
 }

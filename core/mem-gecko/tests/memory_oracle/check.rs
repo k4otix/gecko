@@ -6,8 +6,12 @@ use std::sync::OnceLock;
 use gecko_extension_api::{EpistemicError, GraphReader, GraphValue, SupersedeMode};
 use proptest::test_runner::TestCaseError;
 
+use crate::coverage::{self, Trigger};
 use crate::harness::{Applied, Db, IdMap, Snapshot};
-use crate::model::{Expected, Interval, Lineage, Mode, Model, Outcome, T};
+use crate::model::{
+    DerivationMethod, Entrenchment, Expected, FRESH, Interval, ItemRef, Lineage, Mode, Model,
+    Outcome, ResolvedOp, T, WritePolicy,
+};
 use crate::ops::{self, ClockStep, Step};
 use crate::reads::{ReadDigest, ReadError, end_reads};
 use crate::recall::recall_checks;
@@ -104,6 +108,7 @@ pub async fn run_case_digest(
         last = Some(t);
         stamps.push((t, matches!(step.clock, ClockStep::StepBack(_))));
         let expected = model.predict(&op, t);
+        count_write(&model, &op, t, &expected);
         if expected == Outcome::Skipped {
             continue;
         }
@@ -181,6 +186,20 @@ pub async fn run_case_digest(
         .map_err(TestCaseError::fail)?;
     let times: Vec<T> = stamps.iter().map(|(t, _)| *t).collect();
     let now = times.iter().max().copied().unwrap_or_else(ops::start) + chrono::Duration::seconds(1);
+    for (b, mb) in model.beliefs.iter().enumerate() {
+        let provable = model.derivations.iter().any(|&(_, d, m)| {
+            d == b
+                && matches!(
+                    m,
+                    DerivationMethod::TypeJoin
+                        | DerivationMethod::Cardinality
+                        | DerivationMethod::FunctionalDependency
+                )
+        });
+        if mb.resolves.is_some() && provable && !model.holds_at(b, now) {
+            coverage::hit(Trigger::RetractedOrExpiredProvableResolution);
+        }
+    }
     let reads = async {
         let digest = end_reads(db, &model, &ids, &times, now).await?;
         recall_checks(db, &model, &ids, now).await?;
@@ -377,7 +396,14 @@ async fn check_history(
     probes: &[Probe],
 ) -> Result<Result<(), String>, EpistemicError> {
     for p in probes {
-        if stamps[p.step + 1..].iter().any(|(t, _)| *t <= p.s) {
+        let excusing: Vec<&(T, bool)> = stamps[p.step + 1..]
+            .iter()
+            .filter(|(t, _)| *t <= p.s)
+            .collect();
+        if !excusing.is_empty() {
+            if excusing.iter().any(|(_, step_back)| *step_back) {
+                coverage::hit(Trigger::StepBackExcusedProbe);
+            }
             continue;
         }
         let now = believed_as_of(db, ids, p.vt, p.s).await?;
@@ -389,4 +415,99 @@ async fn check_history(
         }
     }
     Ok(Ok(()))
+}
+
+/// Counts the trigger classes one write's predicted outcome reaches.
+fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome) {
+    use Trigger::*;
+    let actor = op.actor();
+    let policy = match op {
+        ResolvedOp::Assert { policy, .. }
+        | ResolvedOp::Supersede { policy, .. }
+        | ResolvedOp::Retract { policy, .. } => *policy,
+        _ => WritePolicy::Unrestricted,
+    };
+    let target = match op {
+        ResolvedOp::Supersede { old, .. } => *old,
+        ResolvedOp::Retract { target, .. } => *target,
+        _ => None,
+    };
+    match out {
+        Outcome::Skipped => coverage::hit(FreshWriteSkipped),
+        Outcome::Refused(e) => match e {
+            Expected::Superseded(_) if actor == FRESH => coverage::hit(FreshSupersededSuccessor),
+            Expected::NotCurrent => {
+                if let Some(b) = target
+                    && model.visible(ItemRef::Belief(b), actor)
+                    && matches!(model.beliefs[b].lineage, Lineage::Superseded { .. })
+                {
+                    coverage::hit(HiddenSuccessorNotCurrent);
+                }
+            }
+            Expected::Window => coverage::hit(Window),
+            Expected::ClockSkew => coverage::hit(ClockSkew),
+            Expected::Entrenchment if policy == WritePolicy::Agent => {
+                coverage::hit(AgentEntrenchmentRefusal)
+            }
+            Expected::Entrenchment if matches!(op, ResolvedOp::Assert { .. }) => {
+                coverage::hit(AssertTierCeiling)
+            }
+            Expected::InvalidInput => {
+                let full = match op {
+                    ResolvedOp::Assert {
+                        confidence,
+                        method,
+                        tier,
+                        ..
+                    } => {
+                        *confidence == Some(1.0)
+                            && (*method == DerivationMethod::LlmSynthesis
+                                || *tier == Some(Entrenchment::Llm))
+                    }
+                    ResolvedOp::Supersede { confidence, .. } => *confidence == Some(1.0),
+                    _ => false,
+                };
+                if full {
+                    coverage::hit(LlmFullConfidence);
+                }
+            }
+            _ => {}
+        },
+        Outcome::Ok(effect) => {
+            let (ResolvedOp::Supersede { mode, .. }, Some(b)) = (op, target) else {
+                return;
+            };
+            let old = &model.beliefs[b];
+            let open: Vec<&Interval> = old
+                .rows
+                .iter()
+                .filter(|r| r.recorded_to.is_none())
+                .collect();
+            match effect.mode {
+                Some(Mode::Correction) => {
+                    if *mode == gecko_extension_api::SupersedeMode::WorldChange {
+                        coverage::hit(WorldChangeAppliedAsCorrection);
+                    }
+                    if open
+                        .iter()
+                        .any(|r| r.valid_to.is_some() && r.recorded_from == t)
+                    {
+                        coverage::hit(SameStampCorrectionOfBounded);
+                    }
+                }
+                Some(Mode::WorldChange { eff }) => {
+                    if open.len() >= 2 {
+                        coverage::hit(WorldChangeOverMultiInterval);
+                    }
+                    if eff > t {
+                        coverage::hit(FutureEffectiveWorldChange);
+                        if old.resolves.is_some() {
+                            coverage::hit(FutureSupersededResolution);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
 }

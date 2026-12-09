@@ -16,6 +16,7 @@ use gecko_extension_api::{
 use mem_gecko::MemWriter;
 use serde_json::Value;
 
+use crate::coverage::{self, Trigger};
 use crate::harness::{Db, IdMap};
 use crate::model::{FRESH, Model, T};
 use crate::ops::WRITERS;
@@ -235,7 +236,11 @@ pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()>
             }
         }
 
+        coverage::hit(Trigger::ZeroChunkRecall);
         let gated = model.select_for_context(actor, now);
+        if gated.len() < nb {
+            coverage::hit(Trigger::IndexedRecallGatedOut);
+        }
         for max in [nb + 1, (gated.len() / 2).max(1)] {
             let budget = ContextBudget { max_chunks: max };
             // Fallback recall.
@@ -269,6 +274,16 @@ pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()>
                 return Err(mismatch(format!(
                     "indexed recall({actor}, {max}): {got:?}, gated {gated:?}"
                 )));
+            }
+            if provenance && gated.len() > max {
+                coverage::hit(Trigger::IndexedRecallTruncatedWithProvenance);
+            }
+            if got
+                .iter()
+                .enumerate()
+                .any(|(i, &a)| got[i + 1..].iter().any(|&b| same_rank_inputs(model, a, b)))
+            {
+                coverage::hit(Trigger::IndexedRecallRankTie);
             }
             for w2 in got.windows(2) {
                 if !may_precede(model, ids, w2[0], w2[1]) {
