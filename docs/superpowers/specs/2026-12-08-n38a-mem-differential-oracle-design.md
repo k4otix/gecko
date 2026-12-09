@@ -413,7 +413,7 @@ half-open bound, a dropped visibility clause in one read).
 
 ### Case counts
 
-Default CI profile: 48 sequences of 4–16 chunks (about 40 s alone, 57 s within the
+Default CI profile: 48 sequences of 4–16 chunks (about 40 s alone, 59 s within the
 parallel workspace run, against a 90 s target). `PROPTEST_CASES` overrides it for local
 stress runs (e.g. 500); the coverage assertion applies only to the default profile.
 Coverage counts belong to each test, not the process.
@@ -470,7 +470,7 @@ of the shrunk failing sequence.
 | N32 bug 6, similarity | similarity dropped from the order (rank, then id descending) | indexed recall order: lower similarity before higher at equal rank | 6 |
 | supersede order | under `Agent`, the `llm` confidence check moved after the unreadable-tier refusal | an agent supersede of a missing belief at confidence 1.0 refused as an entrenchment violation; the model expected invalid input | 4 |
 | invariant 7 | skipped when the draft names a tier | a lower-tier supersede of a visible, superseded belief reached the link (`Superseded`); the model expected an entrenchment refusal | 5 |
-| as-of recall | `recall` reads `known_at` as `as_of` and drops recorded time | known-at recall at an earlier stamp: `{}`, the model `{0}` | — |
+| as-of recall | `recall` reads `known_at` as `as_of` and drops recorded time | known-at recall at an earlier stamp: `{}`, the model `{0}` | 4 |
 | `holds-at` | `valid-to` treated as inclusive | `holds-at(*, vt)` at a row's `valid-to` | 4 |
 | `knowledge_diff_read` | the visibility clause dropped | reader `knowledge_diff` showed another actor's private belief | 4 |
 

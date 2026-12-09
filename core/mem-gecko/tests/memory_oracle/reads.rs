@@ -812,7 +812,6 @@ async fn lineage_reads(
                 }
             }
         }
-        drop(insert);
         let want: BTreeSet<(usize, Option<usize>, Option<Mode>)> = (0..nb)
             .filter_map(|b| match model.beliefs[b].lineage {
                 Lineage::Superseded { by, mode } if vis(b) && vis(by) => {

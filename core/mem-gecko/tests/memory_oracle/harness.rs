@@ -504,7 +504,6 @@ fn bad(field: &str, d: &serde_json::Value) -> EpistemicError {
     EpistemicError::Storage(format!("snapshot: a row without {field}: {d}"))
 }
 
-/// A fetched datetime, or `None` when absent.
 /// A fetched optional datetime: `None` when absent, an error when present but not a
 /// datetime.
 pub fn opt_dt(v: &serde_json::Value, field: &str) -> Result<Option<DateTime<Utc>>, EpistemicError> {
@@ -516,6 +515,7 @@ pub fn opt_dt(v: &serde_json::Value, field: &str) -> Result<Option<DateTime<Utc>
     })
 }
 
+/// A fetched datetime, or `None` when absent or not a datetime.
 pub fn dt(v: &serde_json::Value) -> Option<DateTime<Utc>> {
     let s = v.as_str()?;
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
