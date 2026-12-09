@@ -326,11 +326,10 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
                 _ => {}
             }
         }
-        for (j, d) in g.claims.iter().enumerate().skip(i + 1) {
+        for d in g.claims.iter().skip(i + 1) {
             if (d.logic, d.technique) == (c.logic, c.technique)
                 && (d.visibility != c.visibility || d.state != c.state)
             {
-                let _ = j;
                 hit.insert(Trigger::TwoBeliefsOneKey);
             }
         }
@@ -346,13 +345,12 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
     // Sensors.
     for s in g.sensors.iter().filter(|s| s.liveness.is_live()) {
         for f in &s.fallbacks {
-            if let Fallback::Component { component, case } = f {
-                if *case != NameCase::Lower
-                    && g.components[*component].liveness.is_live()
-                    && component_key(g, *component).is_some()
-                {
-                    hit.insert(Trigger::MixedCaseFallbackNotStale);
-                }
+            if let Fallback::Component { component, case } = f
+                && *case != NameCase::Lower
+                && g.components[*component].liveness.is_live()
+                && component_key(g, *component).is_some()
+            {
+                hit.insert(Trigger::MixedCaseFallbackNotStale);
             }
         }
     }
@@ -411,10 +409,9 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
                     .map(|(p, k)| (fixes(p, k), k.len()))
                     .collect();
                 if let Some(&(bf, bk)) = scores.iter().max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))
+                    && scores.iter().filter(|(f, k)| f * bk == bf * k).count() >= 2
                 {
-                    if scores.iter().filter(|(f, k)| f * bk == bf * k).count() >= 2 {
-                        hit.insert(Trigger::RatioTie);
-                    }
+                    hit.insert(Trigger::RatioTie);
                 }
             }
         }
@@ -435,8 +432,7 @@ pub fn count(g: &GenGraph, cov: &Coverage) {
             hit.insert(Trigger::ClaimedSub);
         }
     }
-    for (p, t) in g.techniques.iter().enumerate() {
-        let _ = t;
+    for p in 0..g.techniques.len() {
         let subs: Vec<&GenTechnique> = g
             .techniques
             .iter()

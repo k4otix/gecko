@@ -966,8 +966,8 @@ mod tests {
         g.techniques[3].lifecycle = Lifecycle::RetiredAt {
             has_attack_id: true,
         };
-        for sub in 1..4 {
-            g.techniques[sub].parent = Some(0);
+        for sub in g.techniques.iter_mut().skip(1) {
+            sub.parent = Some(0);
         }
         g.claims = vec![claim(0, 1, Visibility::Team, HOLD)];
         let gaps = Eval::new(&g).coverage_gaps(W0);
