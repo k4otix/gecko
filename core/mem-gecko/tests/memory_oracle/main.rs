@@ -7,7 +7,11 @@
 //! wiped before each one and dropped when the binary's tests end. The real `gecko`
 //! database is never touched.
 
+mod check;
 mod harness;
+mod ops;
+#[path = "../common/provenance.rs"]
+mod provenance;
 // Parts of the model serve later checks; the allow goes once every check uses them.
 #[allow(dead_code)]
 mod model;
@@ -102,4 +106,52 @@ fn the_guard_drops_the_database_after_a_panic() {
     let rt = db.rt.clone();
     let names = rt.block_on(async { db.router.lock().await.list_databases().await.unwrap() });
     assert!(!names.contains(&name), "{name} was left behind");
+}
+
+#[test]
+fn degenerate_steps_resolve_deterministically() {
+    use ops::{ClockStep, Target, resolve_stamp, resolve_target};
+    let empty = model::Model::default();
+    assert_eq!(resolve_target(&Target::Live(3), &empty), None);
+    assert_eq!(resolve_stamp(&ClockStep::SameStamp, None), ops::start());
+    assert_eq!(resolve_stamp(&ClockStep::StepBack(10), None), ops::start());
+    assert_eq!(
+        resolve_stamp(&ClockStep::StepBack(10), Some(ops::start())),
+        ops::start()
+    );
+}
+
+#[test]
+fn an_infrastructure_fault_stops_the_run() {
+    use check::{Classified, classify};
+    use gecko_extension_api::EpistemicError;
+    let ids = harness::IdMap::default();
+    assert!(matches!(
+        classify(&EpistemicError::Unreachable("x".into()), &ids),
+        Classified::Infrastructure(m) if m.contains('x')
+    ));
+    assert!(matches!(
+        classify(&EpistemicError::Storage("boom".into()), &ids),
+        Classified::Unclassified(m) if m.contains("boom")
+    ));
+}
+
+/// The first infrastructure fault a case met; once set, every later case passes at
+/// once and the test fails naming it.
+static FAULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Random write sequences agree with the reference model at every step.
+#[test]
+fn memory_matches_the_reference_model() {
+    let db = Db::create();
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(24));
+    let result = runner.run(&ops::sequence(4..=16), |steps| {
+        db.rt.block_on(check::run_case(&db, &steps, &FAULT))
+    });
+    if let Some(fault) = FAULT.get() {
+        panic!("TypeDB failed during the run: {fault}");
+    }
+    if let Err(e) = result {
+        panic!("{e}");
+    }
 }

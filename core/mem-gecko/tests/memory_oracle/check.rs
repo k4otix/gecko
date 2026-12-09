@@ -1,0 +1,368 @@
+//! Running one case and comparing the live database with the model.
+
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+use gecko_extension_api::{EpistemicError, GraphReader, GraphValue, SupersedeMode};
+use proptest::test_runner::TestCaseError;
+
+use crate::harness::{Applied, Db, IdMap, Snapshot};
+use crate::model::{Expected, Interval, Lineage, Mode, Model, Outcome, T};
+use crate::ops::{self, ClockStep, Step};
+
+/// A live error, as the oracle tells it apart.
+#[derive(Debug)]
+pub enum Classified {
+    Kind(Expected),
+    /// A refusal whose words the oracle does not know.
+    Unclassified(String),
+    /// TypeDB could not be reached: the run stops.
+    Infrastructure(String),
+}
+
+/// The refusal kind of `e`, matched by its variant and message stem.
+pub fn classify(e: &EpistemicError, ids: &IdMap) -> Classified {
+    const SUCCESSOR: &str = "its latest visible successor is ";
+    match e {
+        EpistemicError::Unreachable(m) => Classified::Infrastructure(m.clone()),
+        EpistemicError::EntrenchmentViolation(_) => Classified::Kind(Expected::Entrenchment),
+        EpistemicError::InvalidInput(_) => Classified::Kind(Expected::InvalidInput),
+        EpistemicError::Storage(m) => {
+            if let Some(i) = m.find(SUCCESSOR) {
+                let rest = &m[i + SUCCESSOR.len()..];
+                let id = rest.split(';').next().unwrap_or_default();
+                return match ids.belief_index(id) {
+                    Some(b) => Classified::Kind(Expected::Superseded(b)),
+                    None => Classified::Unclassified(format!("unknown successor in: {m}")),
+                };
+            }
+            let kind = if m.contains("not a current belief visible to the caller") {
+                Expected::NotCurrent
+            } else if m.contains("(clock skew)") {
+                Expected::ClockSkew
+            } else if m.contains("does not hold at the effective time") {
+                Expected::Window
+            } else if m.contains(" visible to the caller matches one of [") {
+                Expected::MissingVisibleItem
+            } else {
+                return Classified::Unclassified(m.clone());
+            };
+            Classified::Kind(kind)
+        }
+        other => Classified::Unclassified(other.to_string()),
+    }
+}
+
+/// A historical read recorded during a case: `believed-as-of(vt, s)` as it stood.
+struct Probe {
+    /// The index in `stamps` of the step after which it was read.
+    step: usize,
+    vt: T,
+    s: T,
+    seen: BTreeSet<usize>,
+}
+
+/// Turns an infrastructure fault into a stop, and any other error into a failure.
+fn infra(fault: &OnceLock<String>, e: EpistemicError) -> TestCaseError {
+    if let EpistemicError::Unreachable(m) = &e {
+        let _ = fault.set(m.clone());
+    }
+    TestCaseError::fail(format!("TypeDB read failed: {e}"))
+}
+
+/// Runs `steps` on a freshly reset database and checks every step against the model.
+pub async fn run_case(
+    db: &Db,
+    steps: &[Step],
+    fault: &OnceLock<String>,
+) -> Result<(), TestCaseError> {
+    if fault.get().is_some() {
+        return Ok(());
+    }
+    db.reset().await.map_err(|e| infra(fault, e))?;
+    db.seed_concepts().await.map_err(|e| infra(fault, e))?;
+    let mut model = Model::default();
+    let mut ids = IdMap::default();
+    let mut stamps: Vec<(T, bool)> = Vec::new();
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut prev = db.snapshot().await.map_err(|e| infra(fault, e))?;
+    let mut last: Option<T> = None;
+    for (n, step) in steps.iter().enumerate() {
+        let (op, t) = ops::resolve(step, &model, last);
+        last = Some(t);
+        stamps.push((t, matches!(step.clock, ClockStep::StepBack(_))));
+        let expected = model.predict(&op, t);
+        if expected == Outcome::Skipped {
+            continue;
+        }
+        let live = db.apply(&op, t, &ids).await;
+        let ctx = || format!("step {n} at {t}: {op:?}");
+        match (&expected, live) {
+            (Outcome::Ok(effect), Ok(applied)) => {
+                record(&mut ids, &applied);
+                compare_effect(&ids, effect, &applied)
+                    .map_err(|m| TestCaseError::fail(format!("{}: {m}", ctx())))?;
+                model.commit(&op, t, &expected);
+            }
+            (Outcome::Refused(want), Err(e)) => match classify(&e, &ids) {
+                Classified::Kind(got) if &got == want => {}
+                Classified::Kind(got) => {
+                    return Err(TestCaseError::fail(format!(
+                        "{}: refused as {got:?}, the model expected {want:?}: {e}",
+                        ctx()
+                    )));
+                }
+                Classified::Infrastructure(m) => {
+                    let _ = fault.set(m);
+                    return Ok(());
+                }
+                Classified::Unclassified(m) => {
+                    return Err(TestCaseError::fail(format!(
+                        "{}: unclassified error: {m}",
+                        ctx()
+                    )));
+                }
+            },
+            (Outcome::Ok(_), Err(e)) => {
+                if let Classified::Infrastructure(m) = classify(&e, &ids) {
+                    let _ = fault.set(m);
+                    return Ok(());
+                }
+                return Err(TestCaseError::fail(format!(
+                    "{}: refused, the model expected success: {e}",
+                    ctx()
+                )));
+            }
+            (Outcome::Refused(want), Ok(_)) => {
+                return Err(TestCaseError::fail(format!(
+                    "{}: succeeded, the model expected {want:?}",
+                    ctx()
+                )));
+            }
+            (Outcome::Skipped, _) => unreachable!("skipped before applying"),
+        }
+        let now = db.snapshot().await.map_err(|e| infra(fault, e))?;
+        if matches!(expected, Outcome::Refused(_)) && now != prev {
+            return Err(TestCaseError::fail(format!(
+                "{}: a refused write changed the database",
+                ctx()
+            )));
+        }
+        per_step(&model, &ids, &prev, &now)
+            .map_err(|m| TestCaseError::fail(format!("{}: {m}", ctx())))?;
+        prev = now;
+        for vt in probe_sample(&model, t) {
+            let seen = believed_as_of(db, &ids, vt, t)
+                .await
+                .map_err(|e| infra(fault, e))?;
+            probes.push(Probe {
+                step: stamps.len() - 1,
+                vt,
+                s: t,
+                seen,
+            });
+        }
+    }
+    check_history(db, &ids, &stamps, &probes)
+        .await
+        .map_err(|e| infra(fault, e))?
+        .map_err(TestCaseError::fail)
+}
+
+/// Appends a successful write's new ids in the model's commit order.
+fn record(ids: &mut IdMap, applied: &Applied) {
+    if let Some(e) = &applied.episode {
+        ids.episodes.push(e.clone());
+    }
+    if let Some(b) = &applied.belief {
+        ids.beliefs.push(b.clone());
+    }
+    if let Some(a) = &applied.anomaly {
+        ids.anomalies.push(a.clone());
+    }
+}
+
+/// A retract's returned radius and a supersede's applied mode equal the model's.
+fn compare_effect(
+    ids: &IdMap,
+    effect: &crate::model::Effect,
+    applied: &Applied,
+) -> Result<(), String> {
+    let radius: BTreeSet<usize> = applied
+        .radius
+        .iter()
+        .map(|id| {
+            ids.belief_index(&id.0)
+                .ok_or(format!("unknown id {}", id.0))
+        })
+        .collect::<Result<_, _>>()?;
+    if radius != effect.radius {
+        return Err(format!(
+            "retract radius {radius:?}, the model expected {:?}",
+            effect.radius
+        ));
+    }
+    let mode = applied.mode.map(|m| match m {
+        SupersedeMode::WorldChange => "world-change",
+        SupersedeMode::Correction => "correction",
+    });
+    let want = effect.mode.map(|m| match m {
+        Mode::WorldChange { .. } => "world-change",
+        Mode::Correction => "correction",
+    });
+    if mode != want {
+        return Err(format!(
+            "applied mode {mode:?}, the model expected {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn state(l: Lineage) -> &'static str {
+    match l {
+        Lineage::Asserted => "asserted",
+        Lineage::Superseded { .. } => "superseded",
+        Lineage::Retracted => "retracted",
+    }
+}
+
+/// The raw-row invariants, rule 6a against `prev`, and the model's rows and stored
+/// attributes against `now`.
+fn per_step(model: &Model, ids: &IdMap, prev: &Snapshot, now: &Snapshot) -> Result<(), String> {
+    for (id, rows) in &now.rows {
+        for r in rows {
+            if r.valid_to.is_some_and(|vt| vt <= r.valid_from) {
+                return Err(format!("{id}: empty world window {r:?}"));
+            }
+            if r.recorded_to.is_some_and(|rt| rt < r.recorded_from) {
+                return Err(format!("{id}: inverted system window {r:?}"));
+            }
+        }
+        let open: Vec<&Interval> = rows.iter().filter(|r| r.recorded_to.is_none()).collect();
+        for (i, a) in open.iter().enumerate() {
+            for b in &open[i + 1..] {
+                let overlap = a.valid_to.is_none_or(|e| b.valid_from < e)
+                    && b.valid_to.is_none_or(|e| a.valid_from < e);
+                if overlap {
+                    return Err(format!("{id}: OP-7, current rows {a:?} and {b:?} overlap"));
+                }
+            }
+        }
+    }
+    for (id, rows) in &prev.rows {
+        let after = now.rows.get(id).map(Vec::as_slice).unwrap_or_default();
+        for r in rows {
+            let kept = after.iter().any(|a| {
+                a.valid_from == r.valid_from
+                    && a.valid_to == r.valid_to
+                    && a.recorded_from == r.recorded_from
+                    && (r.recorded_to.is_none() || a.recorded_to == r.recorded_to)
+            });
+            if !kept {
+                return Err(format!("{id}: rule 6a, row {r:?} was rewritten or removed"));
+            }
+        }
+    }
+    for (b, mb) in model.beliefs.iter().enumerate() {
+        let id = &ids.beliefs[b].0;
+        let mut want = mb.rows.clone();
+        want.sort();
+        let got = now.rows.get(id).cloned().unwrap_or_default();
+        if got != want {
+            return Err(format!("{id}: rows {got:?}, the model expected {want:?}"));
+        }
+        let stored = now
+            .beliefs
+            .get(id)
+            .ok_or(format!("{id}: no stored belief"))?;
+        let expect = (
+            state(mb.lineage),
+            mb.tier.as_str(),
+            mb.visibility.as_str(),
+            mb.owner.as_str(),
+            mb.confidence,
+        );
+        let got = (
+            stored.state.as_str(),
+            stored.entrenchment.as_str(),
+            stored.visibility.as_str(),
+            stored.owner.as_str(),
+            stored.confidence,
+        );
+        if got != expect {
+            return Err(format!(
+                "{id}: stored (state, tier, visibility, owner, confidence) {got:?}, the model expected {expect:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Up to three world times to probe after a step at `t`: the earliest and latest row
+/// bound in the model, and `t`.
+fn probe_sample(model: &Model, t: T) -> Vec<T> {
+    let mut bounds: BTreeSet<T> = model
+        .beliefs
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .flat_map(|r| [Some(r.valid_from), r.valid_to])
+        .flatten()
+        .collect();
+    bounds.insert(t);
+    let mut out: Vec<T> = [bounds.first(), bounds.last()]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    out.push(t);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The model indices `believed-as-of(vt, tt)` returns.
+pub async fn believed_as_of(
+    db: &Db,
+    ids: &IdMap,
+    vt: T,
+    tt: T,
+) -> Result<BTreeSet<usize>, EpistemicError> {
+    let docs = db
+        .store()
+        .read(
+            "given $vt: datetime, $tt: datetime;
+             match let $b in believed-as-of($vt, $tt); $b has concept-id $id;
+             fetch { \"id\": $id };",
+            &["vt".into(), "tt".into()],
+            &[GraphValue::Datetime(vt), GraphValue::Datetime(tt)],
+        )
+        .await?;
+    Ok(docs
+        .iter()
+        .filter_map(|d| d["id"].as_str().and_then(|id| ids.belief_index(id)))
+        .collect())
+}
+
+/// Each probe's read is unchanged at the end of the case, unless a later step was
+/// stamped at or before its system time (a step-back or the same stamp), which can
+/// record history at that time.
+async fn check_history(
+    db: &Db,
+    ids: &IdMap,
+    stamps: &[(T, bool)],
+    probes: &[Probe],
+) -> Result<Result<(), String>, EpistemicError> {
+    for p in probes {
+        if stamps[p.step + 1..].iter().any(|(t, _)| *t <= p.s) {
+            continue;
+        }
+        let now = believed_as_of(db, ids, p.vt, p.s).await?;
+        if now != p.seen {
+            return Ok(Err(format!(
+                "believed-as-of({}, {}) changed from {:?} to {now:?}",
+                p.vt, p.s, p.seen
+            )));
+        }
+    }
+    Ok(Ok(()))
+}
