@@ -561,7 +561,8 @@ fn plain_supersede(
 /// another actor then supersedes, with its successor visible or private; and a
 /// resolution superseded by a future-effective world change; a world change at a later
 /// row of a multi-interval belief; two beliefs equal in every rank input; and a
-/// retract stamped before the belief's own row.
+/// retract stamped before the belief's own row; a world change at a belief's own start,
+/// applied as a correction; and a write by the fresh actor, which is skipped.
 fn motif() -> impl Strategy<Value = Vec<Step>> {
     let same_stamp = (writer(), visibility(), 10i64..=60).prop_map(|(w, vis, end)| {
         let a = ActorSlot::Writer(w);
@@ -686,7 +687,38 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
             ),
         ]
     });
-    prop_oneof![1 => same_stamp, 2 => successor, 1 => resolution, 1 => multi, 1 => tie, 1 => skew]
+    let downgrade = (writer(), visibility()).prop_map(|(w, vis)| {
+        let a = ActorSlot::Writer(w);
+        vec![
+            step(ClockStep::Advance(1), plain_assert(a, vis, None)),
+            step(
+                ClockStep::Advance(1),
+                plain_supersede(
+                    a,
+                    Target::Latest(0),
+                    SupersedeMode::WorldChange,
+                    vis,
+                    FromChoice::EarliestRowStart,
+                ),
+            ),
+        ]
+    });
+    let fresh_write = Just(vec![step(
+        ClockStep::Advance(1),
+        Op::Observe {
+            actor: ActorSlot::Fresh,
+        },
+    )]);
+    prop_oneof![
+        1 => same_stamp,
+        3 => successor,
+        1 => resolution,
+        1 => multi,
+        1 => tie,
+        2 => skew,
+        1 => downgrade,
+        1 => fresh_write
+    ]
 }
 
 /// A sequence of `len` chunks, each a random step or (one time in five) a motif.
