@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use cyber_gecko::detect::{
-    BlindAnalytic, Blinded, BlindedDetection, CoverageGaps, MissingLogSource, RetiredTechnique,
-    StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique,
+    BlindAnalytic, Blinded, BlindedDetection, ClaimRef, CoverageGaps, MissingLogSource,
+    RetiredTechnique, StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason,
 };
 use gecko_extension_api::Visibility;
 
 use crate::graph::*;
 use crate::now;
+use crate::plan_check::{BlindPair, RecommendFacts};
 
 /// (logic concept id, technique concept id, platform, status).
 pub type Row = (String, String, String, &'static str);
@@ -547,6 +549,76 @@ impl<'g> Eval<'g> {
         Ok(Blinded {
             blinded_detections: detections,
             stale_sensor_components: self.stale(),
+        })
+    }
+
+    /// What `recommend_sources` for `actor` is checked against, or the `NotJudgeable`
+    /// resource.
+    pub fn recommend_facts(&self, actor: &str) -> Result<RecommendFacts, &'static str> {
+        self.judge()?;
+        let mut pairs = Vec::new();
+        let mut sources: BTreeMap<(String, String), (String, BTreeSet<String>)> = BTreeMap::new();
+        let mut unfixable = Vec::new();
+        for ((logic, tc), t) in self.claims(Some(actor)) {
+            let claim = ClaimRef {
+                concept_id: logic,
+                technique: self.technique_attack(t),
+                technique_concept_id: tc,
+            };
+            for p in self.declared() {
+                let pi = Self::platform_index(&p);
+                let reason = match self.status(t, pi) {
+                    COVERED => continue,
+                    BLIND => UnfixableReason::NoRequirements,
+                    _ => UnfixableReason::NoAnalytic,
+                };
+                let mut gap_sets = Vec::new();
+                if reason == UnfixableReason::NoRequirements {
+                    for a in self.listed(t, pi) {
+                        let reqs = self.live_requirements(a);
+                        if reqs.is_empty() {
+                            continue;
+                        }
+                        let mut keys = BTreeSet::new();
+                        for (r, met) in reqs.into_iter().zip(self.requirement_status(a, pi)) {
+                            if met != Met::Missing {
+                                continue;
+                            }
+                            let (key, spellings) = KEYS[r.key];
+                            let spelling = spellings[r.spelling].to_string();
+                            let entry = sources
+                                .entry((p.clone(), key.to_string()))
+                                .or_insert_with(|| (spelling.clone(), BTreeSet::new()));
+                            if spelling < entry.0 {
+                                entry.0 = spelling;
+                            }
+                            entry
+                                .1
+                                .extend(r.channels.iter().map(|&c| CHANNELS[c].to_string()));
+                            keys.insert(key.to_string());
+                        }
+                        gap_sets.push(keys);
+                    }
+                }
+                if gap_sets.is_empty() {
+                    unfixable.push(UnfixableClaim {
+                        claim: claim.clone(),
+                        platform: p.clone(),
+                        reason,
+                    });
+                } else {
+                    pairs.push(BlindPair {
+                        claim: claim.clone(),
+                        platform: p.clone(),
+                        gap_sets,
+                    });
+                }
+            }
+        }
+        Ok(RecommendFacts {
+            pairs,
+            sources,
+            unfixable,
         })
     }
 }
