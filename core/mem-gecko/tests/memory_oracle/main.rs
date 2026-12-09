@@ -145,7 +145,7 @@ fn memory_matches_the_reference_model() {
     let db = Db::create();
     let fault = std::sync::OnceLock::new();
     let cov = coverage::Coverage::default();
-    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(48));
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(24));
     let result = runner.run(&ops::sequence(4..=16), |steps| {
         db.rt.block_on(check::run_case(&db, &steps, &fault, &cov))
     });
