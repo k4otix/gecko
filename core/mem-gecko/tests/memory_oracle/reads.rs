@@ -35,7 +35,7 @@ impl From<EpistemicError> for ReadError {
     }
 }
 
-type R<X> = Result<X, ReadError>;
+pub type R<X> = Result<X, ReadError>;
 
 fn actors() -> Vec<&'static str> {
     let mut a = WRITERS.to_vec();

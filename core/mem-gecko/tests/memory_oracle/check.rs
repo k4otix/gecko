@@ -10,6 +10,7 @@ use crate::harness::{Applied, Db, IdMap, Snapshot};
 use crate::model::{Expected, Interval, Lineage, Mode, Model, Outcome, T};
 use crate::ops::{self, ClockStep, Step};
 use crate::reads::{ReadDigest, ReadError, end_reads};
+use crate::recall::recall_checks;
 
 /// A live error, as the oracle tells it apart.
 #[derive(Debug)]
@@ -180,7 +181,12 @@ pub async fn run_case_digest(
         .map_err(TestCaseError::fail)?;
     let times: Vec<T> = stamps.iter().map(|(t, _)| *t).collect();
     let now = times.iter().max().copied().unwrap_or_else(ops::start) + chrono::Duration::seconds(1);
-    match end_reads(db, &model, &ids, &times, now).await {
+    let reads = async {
+        let digest = end_reads(db, &model, &ids, &times, now).await?;
+        recall_checks(db, &model, &ids, now).await?;
+        Ok(digest)
+    };
+    match reads.await {
         Ok(digest) => Ok(digest),
         Err(ReadError::Db(e)) => Err(infra(fault, e)),
         Err(ReadError::Mismatch(m)) => Err(TestCaseError::fail(format!("end reads: {m}"))),

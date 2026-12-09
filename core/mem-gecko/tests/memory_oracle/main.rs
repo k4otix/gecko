@@ -13,6 +13,7 @@ mod ops;
 #[path = "../common/provenance.rs"]
 mod provenance;
 mod reads;
+mod recall;
 // Parts of the model serve later checks; the allow goes once every check uses them.
 #[allow(dead_code)]
 mod model;
