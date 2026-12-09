@@ -397,9 +397,6 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                 .filter(here)
                 .filter_map(|d| d["id"].as_str().and_then(|i| ids.belief_index(i)))
                 .collect();
-            if actor == FRESH && !got.is_empty() {
-                coverage::hit(Trigger::FreshSawTeamOrShared);
-            }
             check(
                 &format!("gate(*, {actor}, {vt})"),
                 got,
@@ -443,6 +440,9 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
                 .filter_map(|m| ids.belief_index(&m.0))
                 .collect();
             check(&format!("reader believed_at({actor}, {vt})"), &got, &want)?;
+            if actor == FRESH && !got.is_empty() {
+                coverage::hit(Trigger::FreshSawTeamOrShared);
+            }
             let got = page_ids(reads::belief_list(&scope, &list(Some(vt), None)).await?);
             check(&format!("belief_list({actor}, as_of {vt})"), &got, &want)?;
             for &s in &rust_ss {

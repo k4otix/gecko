@@ -278,11 +278,11 @@ pub async fn recall_checks(db: &Db, model: &Model, ids: &IdMap, now: T) -> R<()>
             if provenance && gated.len() > max {
                 coverage::hit(Trigger::IndexedRecallTruncatedWithProvenance);
             }
-            if got
-                .iter()
-                .enumerate()
-                .any(|(i, &a)| got[i + 1..].iter().any(|&b| same_rank_inputs(model, a, b)))
-            {
+            if got.iter().enumerate().any(|(i, &a)| {
+                got[i + 1..].iter().any(|&b| {
+                    same_rank_inputs(model, a, b) && SIMS[a % SIMS.len()] == SIMS[b % SIMS.len()]
+                })
+            }) {
                 coverage::hit(Trigger::IndexedRecallRankTie);
             }
             for w2 in got.windows(2) {

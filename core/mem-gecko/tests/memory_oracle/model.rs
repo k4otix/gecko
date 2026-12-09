@@ -210,6 +210,48 @@ pub struct Model {
     pub anomalies: Vec<(Vec<usize>, T)>,
 }
 
+// ── the rule tables, restated from the design and the public doc comments ──
+
+/// The tier a fresh belief derived by `m` takes: a human assertion is user-stated,
+/// LLM synthesis `llm`, every other method tool-derived.
+fn for_method(m: DerivationMethod) -> Entrenchment {
+    match m {
+        DerivationMethod::HumanAssertion => Entrenchment::UserStated,
+        DerivationMethod::LlmSynthesis => Entrenchment::Llm,
+        _ => Entrenchment::ToolDerived,
+    }
+}
+
+/// Entrenchment strength, `axiom` highest and `llm` lowest.
+fn strength(e: Entrenchment) -> u8 {
+    match e {
+        Entrenchment::Axiom => 4,
+        Entrenchment::UserStated => 3,
+        Entrenchment::ToolDerived => 2,
+        Entrenchment::Inferred => 1,
+        Entrenchment::Llm => 0,
+    }
+}
+
+/// An agent may claim only `llm-synthesis` or `external-tool`.
+fn allows_method(p: WritePolicy, m: DerivationMethod) -> bool {
+    p == WritePolicy::Unrestricted
+        || matches!(
+            m,
+            DerivationMethod::LlmSynthesis | DerivationMethod::ExternalTool
+        )
+}
+
+/// An agent neither writes nor retracts above `tool-derived`.
+fn tier_cap(p: WritePolicy) -> Option<Entrenchment> {
+    (p == WritePolicy::Agent).then_some(Entrenchment::ToolDerived)
+}
+
+/// Only LLM synthesis is forbidden full confidence by its method.
+fn probabilistic(m: DerivationMethod) -> bool {
+    m == DerivationMethod::LlmSynthesis
+}
+
 /// The provable derivation methods: those a resolution must carry to join records.
 fn provable(m: DerivationMethod) -> bool {
     matches!(
@@ -234,7 +276,7 @@ fn confidence_ok(c: Option<f64>, full_refused: bool) -> bool {
 }
 
 fn above(tier: Entrenchment, cap: Entrenchment) -> bool {
-    tier.strength() > cap.strength()
+    strength(tier) > strength(cap)
 }
 
 impl Model {
@@ -553,22 +595,22 @@ impl Model {
                 policy,
                 ..
             } => {
-                if !policy.allows_method(*method) {
+                if !allows_method(*policy, *method) {
                     return refuse(Entrenchment);
                 }
-                let tier = tier.unwrap_or(Tier::for_method(*method));
+                let tier = tier.unwrap_or(for_method(*method));
                 let ceiling = if *method == DerivationMethod::HumanAssertion {
                     Tier::Axiom
                 } else {
-                    Tier::for_method(*method)
+                    for_method(*method)
                 };
                 if above(tier, ceiling) {
                     return refuse(Entrenchment);
                 }
-                if policy.tier_cap().is_some_and(|cap| above(tier, cap)) {
+                if tier_cap(*policy).is_some_and(|cap| above(tier, cap)) {
                     return refuse(Entrenchment);
                 }
-                let full_refused = method.probabilistic() || tier == Tier::Llm;
+                let full_refused = probabilistic(*method) || tier == Tier::Llm;
                 if !confidence_ok(*confidence, full_refused) || has_duplicate(evidence) {
                     return refuse(InvalidInput);
                 }
@@ -595,14 +637,14 @@ impl Model {
             } => {
                 let mut draft_tier = *tier;
                 if let Some(m) = method {
-                    if !policy.allows_method(*m) {
+                    if !allows_method(*policy, *m) {
                         return refuse(Entrenchment);
                     }
-                    let t_ = *draft_tier.get_or_insert(Tier::for_method(*m));
+                    let t_ = *draft_tier.get_or_insert(for_method(*m));
                     let ceiling = if *m == DerivationMethod::HumanAssertion {
                         Tier::Axiom
                     } else {
-                        Tier::for_method(*m)
+                        for_method(*m)
                     };
                     if above(t_, ceiling) {
                         return refuse(Entrenchment);
@@ -619,8 +661,8 @@ impl Model {
                     }
                 }
                 let llm = Tier::Llm;
-                let capped = policy.tier_cap().map(|_| draft_tier.unwrap_or(llm));
-                if let (Some(c), Some(cap)) = (capped, policy.tier_cap()) {
+                let capped = tier_cap(*policy).map(|_| draft_tier.unwrap_or(llm));
+                if let (Some(c), Some(cap)) = (capped, tier_cap(*policy)) {
                     if above(c, cap) {
                         return refuse(Entrenchment);
                     }
@@ -638,7 +680,7 @@ impl Model {
                     return refuse(InvalidInput);
                 }
                 if let (Some(n), Some(o)) = (new_tier, old_tier)
-                    && n.strength() < o.strength()
+                    && strength(n) < strength(o)
                 {
                     return refuse(Entrenchment);
                 }
@@ -650,7 +692,7 @@ impl Model {
                 target,
                 policy,
             } => {
-                if let Some(cap) = policy.tier_cap() {
+                if let Some(cap) = tier_cap(*policy) {
                     match self.readable_tier(*target, actor) {
                         Some(tier) if !above(tier, cap) => {}
                         _ => return refuse(Entrenchment),
@@ -738,7 +780,7 @@ impl Model {
                 evidence,
                 ..
             } => {
-                let tier = tier.unwrap_or(Entrenchment::for_method(*method));
+                let tier = tier.unwrap_or(for_method(*method));
                 let rows = vec![Interval::open(valid_from.unwrap_or(t), *valid_to, t)];
                 let b = self.push_belief(belief(actor, *visibility, tier, *confidence, rows));
                 for e in evidence.iter().flatten() {
@@ -759,8 +801,8 @@ impl Model {
                 policy,
             } => {
                 let old = old.expect("a successful supersede names a belief");
-                let draft_tier = tier.or(method.map(Entrenchment::for_method));
-                let new_ent = match policy.tier_cap() {
+                let draft_tier = tier.or(method.map(for_method));
+                let new_ent = match tier_cap(*policy) {
                     Some(_) => draft_tier.unwrap_or(Entrenchment::Llm),
                     None => draft_tier.unwrap_or(self.beliefs[old].tier),
                 };

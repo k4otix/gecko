@@ -99,14 +99,18 @@ pub async fn run_case_digest(
     db.seed_concepts().await.map_err(|e| infra(fault, e))?;
     let mut model = Model::default();
     let mut ids = IdMap::default();
-    let mut stamps: Vec<(T, bool)> = Vec::new();
+    let mut stamps: Vec<Later> = Vec::new();
     let mut probes: Vec<Probe> = Vec::new();
     let mut prev = db.snapshot().await.map_err(|e| infra(fault, e))?;
     let mut last: Option<T> = None;
     for (n, step) in steps.iter().enumerate() {
         let (op, t) = ops::resolve(step, &model, last);
         last = Some(t);
-        stamps.push((t, matches!(step.clock, ClockStep::StepBack(_))));
+        stamps.push(Later {
+            t,
+            step_back: matches!(step.clock, ClockStep::StepBack(_)),
+            committed: false,
+        });
         let expected = model.predict(&op, t);
         count_write(&model, &op, t, &expected);
         if expected == Outcome::Skipped {
@@ -117,6 +121,9 @@ pub async fn run_case_digest(
         match (&expected, live) {
             (Outcome::Ok(effect), Ok(applied)) => {
                 record(&mut ids, &applied);
+                if let Some(last) = stamps.last_mut() {
+                    last.committed = true;
+                }
                 compare_effect(&ids, effect, &applied)
                     .map_err(|m| TestCaseError::fail(format!("{}: {m}", ctx())))?;
                 model.commit(&op, t, &expected);
@@ -184,7 +191,7 @@ pub async fn run_case_digest(
         .await
         .map_err(|e| infra(fault, e))?
         .map_err(TestCaseError::fail)?;
-    let times: Vec<T> = stamps.iter().map(|(t, _)| *t).collect();
+    let times: Vec<T> = stamps.iter().map(|l| l.t).collect();
     let now = times.iter().max().copied().unwrap_or_else(ops::start) + chrono::Duration::seconds(1);
     for (b, mb) in model.beliefs.iter().enumerate() {
         let provable = model.derivations.iter().any(|&(_, d, m)| {
@@ -271,7 +278,14 @@ fn state(l: Lineage) -> &'static str {
 
 /// The raw-row invariants, rule 6a against `prev`, and the model's rows and stored
 /// attributes against `now`.
-fn per_step(model: &Model, ids: &IdMap, prev: &Snapshot, now: &Snapshot) -> Result<(), String> {
+pub fn per_step(model: &Model, ids: &IdMap, prev: &Snapshot, now: &Snapshot) -> Result<(), String> {
+    let live: BTreeSet<&str> = now.beliefs.keys().map(String::as_str).collect();
+    let known: BTreeSet<&str> = ids.beliefs.iter().map(|b| b.0.as_str()).collect();
+    if live != known {
+        return Err(format!(
+            "stored beliefs {live:?}, the model knows {known:?}"
+        ));
+    }
     for (id, rows) in &now.rows {
         for r in rows {
             if r.valid_to.is_some_and(|vt| vt <= r.valid_from) {
@@ -386,24 +400,38 @@ pub async fn believed_as_of(
         .collect())
 }
 
-/// Each probe's read is unchanged at the end of the case, unless a later step was
-/// stamped at or before its system time (a step-back or the same stamp), which can
-/// record history at that time.
+/// A step after a probe: its stamp, whether its clock stepped back, and whether it
+/// committed a write.
+#[derive(Debug, Clone, Copy)]
+pub struct Later {
+    pub t: T,
+    pub step_back: bool,
+    pub committed: bool,
+}
+
+/// Whether the steps `later` than a probe at system time `s` excuse it (a committed
+/// write stamped at or before `s` can record history there), and whether a step-back
+/// is among those that do.
+pub fn excusal(later: &[Later], s: T) -> (bool, bool) {
+    let excusing: Vec<&Later> = later.iter().filter(|l| l.committed && l.t <= s).collect();
+    (!excusing.is_empty(), excusing.iter().any(|l| l.step_back))
+}
+
+/// Each probe's read is unchanged at the end of the case, unless a later committed
+/// step was stamped at or before its system time (a step-back or the same stamp),
+/// which can record history at that time.
 async fn check_history(
     db: &Db,
     ids: &IdMap,
-    stamps: &[(T, bool)],
+    stamps: &[Later],
     probes: &[Probe],
 ) -> Result<Result<(), String>, EpistemicError> {
     for p in probes {
-        let excusing: Vec<&(T, bool)> = stamps[p.step + 1..]
-            .iter()
-            .filter(|(t, _)| *t <= p.s)
-            .collect();
-        if !excusing.is_empty() {
-            if excusing.iter().any(|(_, step_back)| *step_back) {
-                coverage::hit(Trigger::StepBackExcusedProbe);
-            }
+        let (excused, by_step_back) = excusal(&stamps[p.step + 1..], p.s);
+        if by_step_back {
+            coverage::hit(Trigger::StepBackExcusedProbe);
+        }
+        if excused {
             continue;
         }
         let now = believed_as_of(db, ids, p.vt, p.s).await?;
@@ -446,30 +474,22 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome) {
             }
             Expected::Window => coverage::hit(Window),
             Expected::ClockSkew => coverage::hit(ClockSkew),
-            Expected::Entrenchment if policy == WritePolicy::Agent => {
-                coverage::hit(AgentEntrenchmentRefusal)
-            }
-            Expected::Entrenchment if matches!(op, ResolvedOp::Assert { .. }) => {
-                coverage::hit(AssertTierCeiling)
-            }
-            Expected::InvalidInput => {
-                let full = match op {
-                    ResolvedOp::Assert {
-                        confidence,
-                        method,
-                        tier,
-                        ..
-                    } => {
-                        *confidence == Some(1.0)
-                            && (*method == DerivationMethod::LlmSynthesis
-                                || *tier == Some(Entrenchment::Llm))
-                    }
-                    ResolvedOp::Supersede { confidence, .. } => *confidence == Some(1.0),
-                    _ => false,
-                };
-                if full {
-                    coverage::hit(LlmFullConfidence);
+            Expected::Entrenchment => {
+                if refused_by_policy(model, op, t) {
+                    coverage::hit(AgentEntrenchmentRefusal);
                 }
+                if policy == WritePolicy::Unrestricted
+                    && let ResolvedOp::Assert { tier: Some(_), .. } = op
+                    && !matches!(
+                        model.predict(&with_tier(op, None), t),
+                        Outcome::Refused(Expected::Entrenchment)
+                    )
+                {
+                    coverage::hit(AssertTierCeiling);
+                }
+            }
+            Expected::InvalidInput if refused_by_full_confidence(model, op, t) => {
+                coverage::hit(LlmFullConfidence)
             }
             _ => {}
         },
@@ -501,7 +521,16 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome) {
                     }
                     if eff > t {
                         coverage::hit(FutureEffectiveWorldChange);
-                        if old.resolves.is_some() {
+                        let provable = model.derivations.iter().any(|&(_, d, m)| {
+                            d == b
+                                && matches!(
+                                    m,
+                                    DerivationMethod::TypeJoin
+                                        | DerivationMethod::Cardinality
+                                        | DerivationMethod::FunctionalDependency
+                                )
+                        });
+                        if old.resolves.is_some() && provable {
                             coverage::hit(FutureSupersededResolution);
                         }
                     }
@@ -510,4 +539,59 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome) {
             }
         }
     }
+}
+
+/// `op` with its write policy replaced.
+fn with_policy(op: &ResolvedOp, p: WritePolicy) -> ResolvedOp {
+    let mut op = op.clone();
+    match &mut op {
+        ResolvedOp::Assert { policy, .. }
+        | ResolvedOp::Supersede { policy, .. }
+        | ResolvedOp::Retract { policy, .. } => *policy = p,
+        _ => {}
+    }
+    op
+}
+
+/// `op` with its draft confidence replaced.
+fn with_confidence(op: &ResolvedOp, c: Option<f64>) -> ResolvedOp {
+    let mut op = op.clone();
+    match &mut op {
+        ResolvedOp::Assert { confidence, .. } | ResolvedOp::Supersede { confidence, .. } => {
+            *confidence = c
+        }
+        _ => {}
+    }
+    op
+}
+
+/// `op` with its draft tier replaced.
+fn with_tier(op: &ResolvedOp, tier: Option<Entrenchment>) -> ResolvedOp {
+    let mut op = op.clone();
+    match &mut op {
+        ResolvedOp::Assert { tier: x, .. } | ResolvedOp::Supersede { tier: x, .. } => *x = tier,
+        _ => {}
+    }
+    op
+}
+
+/// Whether the model refuses `op` as an entrenchment violation only because of the
+/// agent write policy: the same op under no policy is not refused so.
+pub fn refused_by_policy(model: &Model, op: &ResolvedOp, t: T) -> bool {
+    let entrenchment =
+        |o: &ResolvedOp| model.predict(o, t) == Outcome::Refused(Expected::Entrenchment);
+    entrenchment(op) && !entrenchment(&with_policy(op, WritePolicy::Unrestricted))
+}
+
+/// Whether the model refuses `op` as invalid input only because of its confidence of
+/// 1.0: at 0.5 it is not refused so.
+pub fn refused_by_full_confidence(model: &Model, op: &ResolvedOp, t: T) -> bool {
+    let invalid = |o: &ResolvedOp| model.predict(o, t) == Outcome::Refused(Expected::InvalidInput);
+    let full = match op {
+        ResolvedOp::Assert { confidence, .. } | ResolvedOp::Supersede { confidence, .. } => {
+            *confidence == Some(1.0)
+        }
+        _ => false,
+    };
+    full && invalid(op) && !invalid(&with_confidence(op, Some(0.5)))
 }

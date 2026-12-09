@@ -188,3 +188,113 @@ fn a_sequence_reads_the_same_twice() {
     assert!(!first.is_empty());
     assert_eq!(first, second);
 }
+
+#[test]
+fn a_dead_server_in_reset_is_an_infrastructure_fault() {
+    use gecko_engine::db::router::DbError;
+    use gecko_extension_api::EpistemicError;
+    assert!(matches!(
+        harness::db_error(DbError::Unreachable("down".into())),
+        EpistemicError::Unreachable(m) if m.contains("down")
+    ));
+}
+
+#[test]
+fn only_a_committed_step_excuses_a_probe() {
+    use check::{Later, excusal};
+    let s = model::at(10);
+    let refused = Later {
+        t: model::at(5),
+        step_back: true,
+        committed: false,
+    };
+    assert_eq!(excusal(&[refused], s), (false, false));
+    let committed = Later {
+        committed: true,
+        ..refused
+    };
+    assert_eq!(excusal(&[committed], s), (true, true));
+    let after = Later {
+        t: model::at(11),
+        ..committed
+    };
+    assert_eq!(excusal(&[after], s), (false, false));
+}
+
+#[test]
+fn an_unknown_live_belief_fails_the_step() {
+    let empty = harness::Snapshot::default();
+    let mut extra = harness::Snapshot::default();
+    extra.beliefs.insert(
+        "mem/bel/stray".into(),
+        harness::StoredBelief {
+            state: "asserted".into(),
+            entrenchment: "llm".into(),
+            visibility: "team".into(),
+            owner: "oracle-w0".into(),
+            confidence: None,
+            rows: Vec::new(),
+        },
+    );
+    let ids = harness::IdMap::default();
+    let m = model::Model::default();
+    assert!(check::per_step(&m, &ids, &empty, &empty).is_ok());
+    assert!(check::per_step(&m, &ids, &empty, &extra).is_err());
+}
+
+#[test]
+fn a_coverage_counter_names_its_own_rule() {
+    use model::{DerivationMethod, Entrenchment, ResolvedOp, Visibility, WritePolicy};
+    let m = model::Model::default();
+    let assert = |method, tier, confidence, policy| ResolvedOp::Assert {
+        actor: "oracle-w0".into(),
+        visibility: Visibility::Team,
+        method,
+        tier,
+        confidence,
+        valid_from: None,
+        valid_to: None,
+        evidence: vec![],
+        policy,
+    };
+    let t = model::at(1);
+    // An agent's ceiling refusal also happens without the policy.
+    let ceiling = assert(
+        DerivationMethod::LlmSynthesis,
+        Some(Entrenchment::Axiom),
+        None,
+        WritePolicy::Agent,
+    );
+    assert!(!check::refused_by_policy(&m, &ceiling, t));
+    let method = assert(
+        DerivationMethod::HumanAssertion,
+        None,
+        None,
+        WritePolicy::Agent,
+    );
+    assert!(check::refused_by_policy(&m, &method, t));
+    // A full-confidence refusal of an empty window is not the confidence rule.
+    let mut empty_window = assert(
+        DerivationMethod::ExternalTool,
+        None,
+        Some(1.0),
+        WritePolicy::Unrestricted,
+    );
+    if let ResolvedOp::Assert {
+        valid_from,
+        valid_to,
+        ..
+    } = &mut empty_window
+    {
+        *valid_from = Some(model::at(5));
+        *valid_to = Some(model::at(5));
+    }
+    assert!(!check::refused_by_full_confidence(&m, &empty_window, t));
+    let llm = assert(
+        DerivationMethod::LlmSynthesis,
+        None,
+        Some(1.0),
+        WritePolicy::Unrestricted,
+    );
+    assert!(check::refused_by_full_confidence(&m, &llm, t));
+}

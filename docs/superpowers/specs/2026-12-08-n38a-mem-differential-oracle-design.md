@@ -441,8 +441,14 @@ of the shrunk failing sequence.
 | N32 bug 6, recording | the retrieval event records every gated candidate, before truncation | indexed recall at `max_chunks` 1: the event surfaced 3 ids, 1 returned | 5 |
 | N32 bug 6, ties | the id tie-break removed (ties in hash order) | indexed recall order: equal rank and similarity out of id order | 6 |
 | N32 bug 6, similarity | similarity dropped from the order (rank, then id descending) | indexed recall order: lower similarity before higher at equal rank | 6 |
+| supersede order | under `Agent`, the `llm` confidence check moved after the unreadable-tier refusal | an agent supersede of a missing belief at confidence 1.0 refused as an entrenchment violation; the model expected invalid input | 4 |
+| invariant 7 | skipped when the draft names a tier | a lower-tier supersede of a visible, superseded belief reached the link (`Superseded`); the model expected an entrenchment refusal | 5 |
 | `holds-at` | `valid-to` treated as inclusive | `holds-at(*, vt)` at a row's `valid-to` | 4 |
 | `knowledge_diff_read` | the visibility clause dropped | reader `knowledge_diff` showed another actor's private belief | 4 |
+
+The model restates the rule tables (method tiers, tier strengths, the agent's methods
+and cap, the probabilistic method) as its own literals; it calls no `gecko_extension_api`
+rule function.
 
 Bug 4's mutation keeps a `$t == $t;` line, because TypeDB 3.15 refuses a function with an
 unused argument (`[FRP1]`).

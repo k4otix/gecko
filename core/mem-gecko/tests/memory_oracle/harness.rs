@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::db::RouterGraphStore;
-use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
+use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 use gecko_engine::db::write_stamp::FixedClock;
 use gecko_extension_api::{
     ActorId, BeliefDraft, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
@@ -36,6 +36,15 @@ pub struct Db {
 
 fn storage(e: impl std::fmt::Display) -> EpistemicError {
     EpistemicError::Storage(e.to_string())
+}
+
+/// A router error as the oracle reads it: an unreachable server is an infrastructure
+/// fault, anything else a storage error.
+pub fn db_error(e: DbError) -> EpistemicError {
+    match e {
+        DbError::Unreachable(m) => EpistemicError::Unreachable(m),
+        other => storage(other),
+    }
 }
 
 impl Db {
@@ -80,13 +89,13 @@ impl Db {
     /// one transaction.
     pub async fn reset(&self) -> Result<(), EpistemicError> {
         let mut router = self.router.lock().await;
-        let tx = router.begin_write().await.map_err(storage)?;
+        let tx = router.begin_write().await.map_err(db_error)?;
         for kind in ["relation", "entity", "attribute"] {
             tx.query(&format!("match {kind} $t; $x isa! $t; delete $x;"))
                 .await
                 .map_err(storage)?;
         }
-        tx.commit().await.map_err(storage)
+        tx.commit().await.map_err(db_error)
     }
 
     /// Writes the concept pool [`CONCEPTS`].
