@@ -9,6 +9,8 @@
 //! database is never touched.
 #![cfg(feature = "cyber")]
 
+mod check;
+mod coverage;
 mod graph;
 mod harness;
 mod model;
@@ -275,4 +277,178 @@ fn an_inserted_graph_reads_back() {
             assert_eq!(got, want, "claim {i} {:?}", c.state);
         }
     });
+}
+
+/// The cyber reads agree with the reference evaluator on random detection graphs. The
+/// first infrastructure fault a case meets stops the run: every later case passes at
+/// once, and the test then fails naming the fault.
+#[test]
+fn cyber_matches_the_reference_evaluator() {
+    let db = Db::create();
+    let fault = std::sync::OnceLock::new();
+    let cov = coverage::Coverage::default();
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(DEFAULT_CASES));
+    let result = runner.run(&graph::case(), |g| {
+        db.rt.block_on(check::run_case(&db, &g, &fault, &cov))
+    });
+    if let Some(fault) = fault.get() {
+        panic!("TypeDB failed during the run: {fault}");
+    }
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn a_hand_graph_matches_the_evaluator() {
+    let db = Db::create();
+    let fault = std::sync::OnceLock::new();
+    let cov = coverage::Coverage::default();
+    let digest = db
+        .rt
+        .block_on(check::run_case_digest(&db, &hand_graph(), &fault, &cov))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(fault.get().is_none(), "{:?}", fault.get());
+    assert!(!digest.is_empty());
+}
+
+#[test]
+fn a_graph_reads_the_same_twice() {
+    use proptest::strategy::{Strategy, ValueTree};
+    let db = Db::create();
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config(1));
+    let g = graph::case()
+        .new_tree(&mut runner)
+        .expect("a graph")
+        .current();
+    let fault = std::sync::OnceLock::new();
+    let cov = coverage::Coverage::default();
+    let once = db
+        .rt
+        .block_on(check::run_case_digest(&db, &g, &fault, &cov))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let twice = db
+        .rt
+        .block_on(check::run_case_digest(&db, &g, &fault, &cov))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(fault.get().is_none(), "{:?}", fault.get());
+    assert_eq!(once, twice);
+}
+
+#[test]
+fn an_infrastructure_fault_stops_the_run() {
+    use gecko_extension_api::EpistemicError;
+    use harness::CaseError;
+    let fault = std::sync::OnceLock::new();
+    let down = check::settle(
+        Err(CaseError::Db(EpistemicError::Unreachable("down".into()))),
+        &fault,
+    );
+    assert!(down.expect("a fault is not a failure").is_empty());
+    assert_eq!(fault.get().map(String::as_str), Some("down"));
+    let fault = std::sync::OnceLock::new();
+    let storage = check::settle(
+        Err(CaseError::Db(EpistemicError::Storage("boom".into()))),
+        &fault,
+    );
+    assert!(storage.is_err());
+    assert!(fault.get().is_none());
+}
+
+/// Once a fault is recorded, a case returns at once without touching the database.
+#[test]
+fn a_case_after_a_fault_returns_at_once() {
+    let db = dead_db();
+    let fault = std::sync::OnceLock::new();
+    fault.set("down".to_string()).expect("unset");
+    let cov = coverage::Coverage::default();
+    let digest = db
+        .rt
+        .block_on(check::run_case_digest(&db, &hand_graph(), &fault, &cov))
+        .expect("returns at once");
+    assert!(digest.is_empty());
+}
+
+/// A `Db` whose server is not there.
+fn dead_db() -> Db {
+    Db {
+        rt: harness::runtime(),
+        router: std::sync::Arc::new(tokio::sync::Mutex::new(harness::router(
+            "127.0.0.1:1",
+            "cyberoracle_unreachable",
+        ))),
+        name: "cyberoracle_unreachable".to_string(),
+        registry: harness::registry(),
+    }
+}
+
+/// A case against a server that is not there records the fault and returns, rather
+/// than failing and shrinking.
+#[test]
+fn a_dead_server_stops_the_case_without_failing() {
+    let db = dead_db();
+    let fault = std::sync::OnceLock::new();
+    let cov = coverage::Coverage::default();
+    let digest = db
+        .rt
+        .block_on(check::run_case_digest(&db, &hand_graph(), &fault, &cov))
+        .expect("a fault is not a failure");
+    assert!(digest.is_empty());
+    assert!(fault.get().is_some());
+}
+
+/// A detect read that cannot reach TypeDB is an infrastructure fault, not a failure.
+#[test]
+fn a_detect_unreachable_is_an_infrastructure_fault() {
+    use cyber_gecko::detect::DetectError;
+    use gecko_extension_api::{ActorId, EpistemicError};
+    use harness::CaseError;
+    assert!(matches!(
+        CaseError::from(DetectError::Epistemic(EpistemicError::Unreachable(
+            "x".into()
+        ))),
+        CaseError::Db(EpistemicError::Unreachable(_))
+    ));
+    assert!(matches!(
+        CaseError::from(DetectError::Malformed("x".into())),
+        CaseError::Fail(_)
+    ));
+    let db = dead_db();
+    let err = db
+        .rt
+        .block_on(cyber_gecko::detect::coverage_gaps(
+            &db.store(),
+            &ActorId::new("oracle-w0"),
+            now(),
+        ))
+        .expect_err("no server");
+    assert!(
+        matches!(
+            CaseError::from(err),
+            CaseError::Db(EpistemicError::Unreachable(_))
+        ),
+        "a closed port reads as unreachable"
+    );
+}
+
+/// An id a function returns that the graph does not hold, or holds as another kind,
+/// is a mismatch; so is a technique `undetected-techniques` returns twice.
+#[test]
+fn unknown_and_repeated_ids_are_mismatches() {
+    let g = hand_graph();
+    let ids = check::IdMap::new(&g);
+    assert_eq!(ids.parse("technique", "oracle/technique/1"), Ok(1));
+    assert!(ids.parse("technique", "oracle/technique/7").is_err());
+    assert!(ids.parse("logic", "oracle/technique/0").is_err());
+    assert!(ids.parse("technique", "oracle/logic/0").is_err());
+    let row = |id: &str| serde_json::json!({ "id": id });
+    assert!(check::undetected_ids(&ids, &[row("oracle/technique/0")]).is_ok());
+    assert!(
+        check::undetected_ids(
+            &ids,
+            &[row("oracle/technique/0"), row("oracle/technique/0")]
+        )
+        .is_err()
+    );
+    assert!(check::undetected_ids(&ids, &[row("oracle/analytic/0")]).is_err());
 }
