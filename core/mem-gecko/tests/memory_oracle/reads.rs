@@ -11,7 +11,7 @@ use gecko_extension_api::{
 use mem_gecko::reads::{self, BeliefQuery, DiffQuery, ReadScope};
 use serde_json::Value;
 
-use crate::harness::{Db, IdMap, dt};
+use crate::harness::{CONCEPTS, Db, IdMap, dt};
 use crate::model::{FRESH, ItemRef, Lineage, Mode, Model, T, WritePolicy};
 use crate::ops::WRITERS;
 
@@ -506,6 +506,8 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
         }
     }
 
+    lineage_reads(db, model, ids, &pairs, now, &mut digest).await?;
+
     // The fresh actor's reads wrote no agent node.
     let agents = store
         .read(
@@ -517,4 +519,328 @@ pub async fn end_reads(db: &Db, model: &Model, ids: &IdMap, stamps: &[T], now: T
         .await?;
     check("agent nodes of the fresh actor", agents.len(), 0)?;
     Ok(digest)
+}
+
+/// The model item a live id names.
+fn item_of(ids: &IdMap, id: &str) -> Option<ItemRef> {
+    ids.belief_index(id).map(ItemRef::Belief).or_else(|| {
+        ids.episodes
+            .iter()
+            .position(|e| e.0 == id)
+            .map(ItemRef::Episode)
+    })
+}
+
+/// Lineage, edge and identity reads: timeline, `is-superseded`, cards, contradictions,
+/// anomalies, blast radius, derivation chains and canonical entities.
+async fn lineage_reads(
+    db: &Db,
+    model: &Model,
+    ids: &IdMap,
+    pairs: &[(T, T)],
+    now: T,
+    digest: &mut ReadDigest,
+) -> R<()> {
+    let store = db.store();
+    let reader = db.writer_at(now, WritePolicy::Unrestricted).await;
+    let nb = model.beliefs.len();
+    let limit = NonZeroUsize::new(10_000).expect("positive");
+    let stamps: BTreeSet<T> = pairs.iter().map(|&(_, s)| s).collect();
+
+    for b in 0..nb {
+        let id = &ids.beliefs[b];
+        check(
+            &format!("is_superseded({})", id.0),
+            reader.is_superseded(id).await?,
+            model.is_superseded(b),
+        )?;
+        let got: BTreeSet<ItemRef> = reader
+            .derivation_chain(id.clone())
+            .await?
+            .iter()
+            .filter_map(|m| item_of(ids, &m.0))
+            .collect();
+        check(
+            &format!("derivation_chain({})", id.0),
+            got,
+            model.derivation_chain(b),
+        )?;
+    }
+    let items: Vec<ItemRef> = (0..nb)
+        .map(ItemRef::Belief)
+        .chain((0..model.episodes.len()).map(ItemRef::Episode))
+        .collect();
+    for &item in &items {
+        let id = match item {
+            ItemRef::Belief(b) => ids.beliefs[b].clone(),
+            ItemRef::Episode(e) => ids.episodes[e].clone(),
+        };
+        let got: BTreeSet<ItemRef> = reader
+            .blast_radius(id.clone())
+            .await?
+            .iter()
+            .filter_map(|m| item_of(ids, &m.0))
+            .collect();
+        check(
+            &format!("blast_radius({})", id.0),
+            got,
+            model.blast_radius(item),
+        )?;
+    }
+
+    // Contradictions and contested-as-of, batched.
+    if nb > 1 {
+        let pair_rows: Vec<Vec<GraphValue>> = (0..nb)
+            .flat_map(|a| (0..nb).map(move |b| (a, b)))
+            .map(|(a, b)| {
+                vec![
+                    ids.beliefs[a].0.as_str().into(),
+                    ids.beliefs[b].0.as_str().into(),
+                ]
+            })
+            .collect();
+        let docs = store
+            .read_rows(
+                "given $x: string, $y: string;
+                 match $a isa belief, has concept-id $ac; $ac == $x;
+                   $b isa belief, has concept-id $bc; $bc == $y;
+                   true == contradicts($a, $b);
+                 fetch { \"a\": $ac, \"b\": $bc };",
+                &["x".into(), "y".into()],
+                &pair_rows,
+            )
+            .await?;
+        let got: BTreeSet<(usize, usize)> = docs
+            .iter()
+            .filter_map(|d| {
+                Some((
+                    ids.belief_index(d["a"].as_str()?)?,
+                    ids.belief_index(d["b"].as_str()?)?,
+                ))
+            })
+            .collect();
+        let want: BTreeSet<(usize, usize)> = (0..nb)
+            .flat_map(|a| (0..nb).map(move |b| (a, b)))
+            .filter(|&(a, b)| model.contradicts(a, b))
+            .collect();
+        check("contradicts", got, want)?;
+    }
+    if nb > 0 {
+        let rows: Vec<Vec<GraphValue>> = (0..nb)
+            .flat_map(|b| stamps.iter().map(move |&s| (b, s)))
+            .map(|(b, s)| vec![ids.beliefs[b].0.as_str().into(), dtv(s)])
+            .collect();
+        let docs = store
+            .read_rows(
+                "given $bid: string, $tt: datetime;
+                 match $b isa belief, has concept-id $bc; $bc == $bid;
+                   true == contested-as-of($b, $tt);
+                 fetch { \"id\": $bc, \"tt\": $tt };",
+                &["bid".into(), "tt".into()],
+                &rows,
+            )
+            .await?;
+        let got: BTreeSet<(usize, T)> = docs
+            .iter()
+            .filter_map(|d| Some((ids.belief_index(d["id"].as_str()?)?, dt(&d["tt"])?)))
+            .collect();
+        let want: BTreeSet<(usize, T)> = (0..nb)
+            .flat_map(|b| stamps.iter().map(move |&s| (b, s)))
+            .filter(|&(b, s)| model.contested_as_of(b, s))
+            .collect();
+        check("contested-as-of", got, want)?;
+    }
+
+    // Canonical entities, at now and as recorded at each probe.
+    let concept_rows: Vec<Vec<GraphValue>> = (0..CONCEPTS.len())
+        .flat_map(|k| pairs.iter().map(move |&p| (k, p)))
+        .map(|(k, (v, s))| vec![CONCEPTS[k].into(), dtv(v), dtv(s)])
+        .collect();
+    let docs = store
+        .read_rows(
+            "given $kid: string, $vt: datetime, $tt: datetime;
+             match $k isa concept, has concept-id $kc; $kc == $kid;
+               let $m in canonical-entity-as-of($k, $vt, $tt); $m has concept-id $mc;
+             fetch { \"k\": $kc, \"m\": $mc, \"vt\": $vt, \"tt\": $tt };",
+            &["kid".into(), "vt".into(), "tt".into()],
+            &concept_rows,
+        )
+        .await?;
+    let concept = |id: &str| CONCEPTS.iter().position(|c| *c == id);
+    for (k, &kid) in CONCEPTS.iter().enumerate() {
+        for &(vt, s) in pairs {
+            let got: BTreeSet<usize> = docs
+                .iter()
+                .filter(|d| {
+                    d["k"].as_str() == Some(kid)
+                        && dt(&d["vt"]) == Some(vt)
+                        && dt(&d["tt"]) == Some(s)
+                })
+                .filter_map(|d| concept(d["m"].as_str()?))
+                .collect();
+            check(
+                &format!("canonical-entity-as-of({kid}, {vt}, {s})"),
+                got,
+                model.canonical(k, vt, Some(s)),
+            )?;
+        }
+        let want = model.canonical(k, now, None);
+        let rec = gecko_extension_api::ConceptId(kid.to_string());
+        let got: BTreeSet<usize> = reader
+            .canonical_entity(&rec)
+            .await?
+            .iter()
+            .filter_map(|c| concept(&c.0))
+            .collect();
+        check(&format!("canonical_entity({kid})"), &got, &want)?;
+        digest.insert(format!("canonical {kid}"), got.into_iter().collect());
+        let got: BTreeSet<usize> = reader
+            .canonical_entity_as_of(&rec, now, now)
+            .await?
+            .iter()
+            .filter_map(|c| concept(&c.0))
+            .collect();
+        check(
+            &format!("canonical_entity_as_of({kid}, now, now)"),
+            &got,
+            &want,
+        )?;
+        let at = store
+            .read(
+                "given $kid: string, $t: datetime;
+                 match $k isa concept, has concept-id $kc; $kc == $kid;
+                   let $m in canonical-entity-at($k, $t); $m has concept-id $mc;
+                 fetch { \"m\": $mc };",
+                &["kid".into(), "t".into()],
+                &[kid.into(), dtv(now)],
+            )
+            .await?;
+        let got: BTreeSet<usize> = at
+            .iter()
+            .filter_map(|d| concept(d["m"].as_str()?))
+            .collect();
+        check(&format!("canonical-entity-at({kid}, now)"), got, want)?;
+    }
+
+    // Per-actor read models.
+    for actor in actors() {
+        let aid = ActorId::new(actor);
+        let scope = ReadScope::new(&store, &aid, now);
+        let vis = |b: usize| model.visible(ItemRef::Belief(b), actor);
+
+        let page = reads::timeline(&scope, &reads::TimelineQuery { limit, after: None }).await?;
+        let mut got: BTreeSet<(usize, Option<usize>, Option<Mode>)> = BTreeSet::new();
+        for e in page.events {
+            match e {
+                reads::TimelineEvent::Supersede {
+                    superseded,
+                    superseding,
+                    effect,
+                    ..
+                } => {
+                    let mode = match effect {
+                        reads::SupersedeEffect::WorldChange { effective_at } => {
+                            Mode::WorldChange { eff: effective_at }
+                        }
+                        reads::SupersedeEffect::Correction => Mode::Correction,
+                    };
+                    let (Some(o), Some(n)) = (
+                        ids.belief_index(&superseded),
+                        ids.belief_index(&superseding),
+                    ) else {
+                        return Err(ReadError::Mismatch(format!(
+                            "timeline({actor}): unknown supersede {superseded} → {superseding}"
+                        )));
+                    };
+                    got.insert((o, Some(n), Some(mode)));
+                }
+                reads::TimelineEvent::Retract { belief, .. } => {
+                    let b = ids.belief_index(&belief).ok_or_else(|| {
+                        ReadError::Mismatch(format!("timeline({actor}): unknown retract {belief}"))
+                    })?;
+                    got.insert((b, None, None));
+                }
+            }
+        }
+        let want: BTreeSet<(usize, Option<usize>, Option<Mode>)> = (0..nb)
+            .filter_map(|b| match model.beliefs[b].lineage {
+                Lineage::Superseded { by, mode } if vis(b) && vis(by) => {
+                    Some((b, Some(by), Some(mode)))
+                }
+                Lineage::Retracted if vis(b) => Some((b, None, None)),
+                _ => None,
+            })
+            .collect();
+        check(&format!("timeline({actor})"), &got, &want)?;
+
+        for b in 0..nb {
+            let id = &ids.beliefs[b].0;
+            let card = reads::belief_card(&scope, id).await?;
+            let got = card.map(|c| {
+                (
+                    c.row.state.as_str().to_string(),
+                    c.superseded_by.and_then(|l| ids.belief_index(&l.id)),
+                )
+            });
+            let want = vis(b).then(|| {
+                let next = match model.beliefs[b].lineage {
+                    Lineage::Superseded { by, .. } if vis(by) => Some(by),
+                    _ => None,
+                };
+                (state_of(model.beliefs[b].lineage).to_string(), next)
+            });
+            check(&format!("belief_card({actor}, {id})"), got, want)?;
+
+            let preview = reads::blast_radius_preview(&scope, id).await?;
+            let got = preview.map(|p| {
+                p.dependents
+                    .iter()
+                    .filter_map(|d| ids.belief_index(&d.id))
+                    .collect::<BTreeSet<usize>>()
+            });
+            let want = vis(b).then(|| {
+                model
+                    .blast_radius(ItemRef::Belief(b))
+                    .into_iter()
+                    .filter_map(|i| match i {
+                        ItemRef::Belief(d) if d != b => Some(d),
+                        _ => None,
+                    })
+                    .filter(|&d| vis(d) && model.holds_at(d, now))
+                    .collect()
+            });
+            check(&format!("blast_radius_preview({actor}, {id})"), got, want)?;
+        }
+
+        let page = reads::anomaly_list(
+            &scope,
+            &reads::AnomalyQuery {
+                status: None,
+                known_at: None,
+                limit,
+                cursor: None,
+            },
+        )
+        .await?;
+        let got: BTreeSet<usize> = page
+            .anomalies
+            .iter()
+            .filter_map(|a| ids.anomalies.iter().position(|x| *x == a.id))
+            .collect();
+        check(
+            &format!("anomaly_list({actor})"),
+            &got,
+            &model.anomalies_visible_to(actor),
+        )?;
+        digest.insert(format!("anomalies {actor}"), got.into_iter().collect());
+    }
+    Ok(())
+}
+
+fn state_of(l: Lineage) -> &'static str {
+    match l {
+        Lineage::Asserted => "asserted",
+        Lineage::Superseded { .. } => "superseded",
+        Lineage::Retracted => "retracted",
+    }
 }

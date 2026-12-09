@@ -61,7 +61,7 @@ impl Interval {
 }
 
 /// How a supersede was applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
     WorldChange { eff: T },
     Correction,
