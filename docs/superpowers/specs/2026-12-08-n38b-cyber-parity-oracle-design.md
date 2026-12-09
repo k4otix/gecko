@@ -230,7 +230,9 @@ one analytic blind and another covered on the same
 pair (`claim-platforms` returns both rows); a `revoked-by` chain to a live end, to a
 dead end, and a cycle; a stale fallback component; a judgeability edge (no live
 environment; only dead strategies); a recommend ratio tie; a requirement covered only
-by fallback.
+by fallback; and dead inputs: for each of `retired-at`, `revoked` and `deprecated`, a
+covered analytic that also reads a component dead that way, and a claimed technique
+whose only analytic is dead that way.
 
 ### Insertion
 
@@ -366,7 +368,8 @@ technique; a stale component; a mixed-case fallback name matching a live
 `component-key` (not stale); both
 `NotJudgeable` reasons; dead-strategies-only judged; a multi-step plan; a ratio tie;
 both unfixable reasons; a gap parent with a dead sub-technique beside a live one; a
-gap parent with a claimed live sub-technique (`claimed > 0`); a gap in two tactics.
+gap parent with a claimed live sub-technique (`claimed > 0`); a gap in two tactics; the
+dead-inputs motif.
 
 ### Case counts
 
@@ -391,27 +394,30 @@ good plan and rejecting each of four broken ones).
 
 ### Proving the oracle can fail
 
-Each mutation is applied alone on a scratch branch (never pushed) and the oracle run at
-the default profile; every row must be red. The table is filled in when run.
+Each mutation was applied alone to the working tree (never committed) and the oracle
+run at the default profile (64 cases, fixed seed), then reverted. Every row is red.
+The first run left two rows green, `function liveness` and `function component
+liveness`: no generated graph put a dead analytic or a dead component where its
+liveness changed `claim-platforms`. The dead-inputs motif (see Motifs) closed both.
 
-| Mutation | Edit |
-|---|---|
-| function liveness | `live-analytic` drops the analytic's `deprecated` check |
-| function fallback | `requirement-covered` drops the fallback branch |
-| function component liveness | `analytic-gaps` drops the component liveness checks |
-| function environment | `claim-platforms` drops the environment's `retired-at` check |
-| function holds-at | `undetected-techniques` ignores `holds-at` (any claim covers) |
-| evaluator zero-requirement | `AnalyticCheck::covered` drops the non-empty check |
-| evaluator platform | `check_requirements` drops the sensor platform filter |
-| visibility | `visible_claims` drops the visibility clause |
-| sub-techniques | `coverage_gaps` counts dead sub-techniques |
-| judgeability | `require_judgeable` requires a live strategy |
-| recommend gap sets | `blind_gap_sets` drops its non-empty-requirements filter |
-| recommend ratio | `plan` compares pairs fixed, ignoring keys added |
-| spelling | `missing_log_sources` keeps the largest spelling |
-| stale components | `stale_sensor_components` compares case-sensitively |
-| replacement | `replacement_of` returns the first hop |
-| clock | a host read uses `Utc::now()` in place of `now` |
+| Mutation | Edit | First failing check | Shrunk graph (techniques / analytics / claims, motif) |
+|---|---|---|---|
+| function liveness | `live-analytic` drops the analytic's `deprecated` check | `claim-platforms(NOW)` | 7 / 6 / 6, DeadInputs |
+| function fallback | `requirement-covered` drops the fallback branch | `claim-platforms(NOW)` | 6 / 7 / 2, BlindBesideCovered |
+| function component liveness | `analytic-gaps` drops the component liveness checks | `claim-platforms(NOW)` | 7 / 6 / 6, DeadInputs |
+| function environment | `claim-platforms` drops the environment's `retired-at` check | `claim-platforms(NOW)` | 2 / 0 / 1, NoLiveEnvironment |
+| function holds-at | `undetected-techniques` ignores `holds-at` (any claim covers) | `undetected-techniques(NOW)` | 2 / 2 / 2, BlindBesideCovered |
+| evaluator zero-requirement | `AnalyticCheck::covered` drops the non-empty check | `claim_platform_statuses(oracle-w0)` | 2 / 3 / 2, BlindBesideCovered |
+| evaluator platform | `check_requirements` drops the sensor platform filter | `claim_platform_statuses(oracle-w0)` | 3 / 3 / 2, RatioTie |
+| visibility | `visible_claims` drops the visibility clause | `claim_platform_statuses(oracle-w1)` | 2 / 2 / 2, BlindBesideCovered |
+| sub-techniques | `coverage_gaps` counts dead sub-techniques | `coverage_gaps(oracle-w0)` | 5 / 0 / 2, SubTechniques |
+| judgeability | `require_judgeable` requires a live strategy | `blinded(oracle-w0)` | 2 / 1 / 1, OnlyDeadStrategies |
+| recommend gap sets | `blind_gap_sets` drops its non-empty-requirements filter | `recommend_sources`: the planner errs on a pair with an empty gap set | 2 / 3 / 2, BlindBesideCovered |
+| recommend ratio | `plan` compares pairs fixed, ignoring keys added | `recommend_sources(oracle-w0)`, property 3 | 5 / 4 / 3, ReplacementCycle |
+| spelling | `missing_log_sources` keeps the largest spelling | `blinded(oracle-w0)` | 6 / 7 / 4, ReplacementCycle |
+| stale components | `stale_sensor_components` compares case-sensitively | `blinded(oracle-w0)` | 2 / 1 / 1, OnlyDeadStrategies |
+| replacement | `replacement_of` returns the first hop | `blinded(oracle-w0)` | 4 / 0 / 1, ReplacementChain |
+| clock | a host read uses `Utc::now()` in place of `now` | `claim_platform_statuses(oracle-w0)` | 2 / 2 / 2, BlindBesideCovered |
 
 ### What a finding becomes
 
