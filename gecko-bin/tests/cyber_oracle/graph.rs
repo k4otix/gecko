@@ -1,0 +1,1089 @@
+//! The generated detection graph: index pools only, never live ids, so a graph is
+//! `Clone + Debug`, shrinks, and reproduces from the oracle's seed.
+
+use gecko_extension_api::Visibility;
+use proptest::prelude::*;
+
+/// The platforms a graph uses, matched exactly by both implementations.
+pub const PLATFORMS: [&str; 3] = ["windows", "linux", "macos"];
+
+/// Log-source keys, each with two spellings whose trimmed lowercase is the key.
+pub const KEYS: [(&str, [&str; 2]); 4] = [
+    (
+        "wineventlog:security",
+        ["WinEventLog:Security", "WINEVENTLOG:SECURITY"],
+    ),
+    ("auditd:syscall", ["auditd:SYSCALL", "Auditd:Syscall"]),
+    ("nsm:flow", ["NSM:Flow", "nsm:flow"]),
+    ("linux:syslog", ["linux:syslog", "Linux:Syslog"]),
+];
+
+/// Log-source channels a requirement may name.
+pub const CHANNELS: [&str; 3] = ["4688", "EventCode=1", "execve"];
+
+/// Data-component titles; a component's key is its title lowercased.
+pub const COMPONENTS: [&str; 3] = [
+    "Process Creation",
+    "Command Execution",
+    "Network Connection Creation",
+];
+
+/// Fallback component names that match no data component.
+pub const STALE: [&str; 2] = ["Registry Key Access", "Kernel Module Load"];
+
+/// The actors that write claims.
+pub const WRITERS: [&str; 2] = ["oracle-w0", "oracle-w1"];
+
+/// The actor that never writes.
+pub const FRESH: &str = "oracle-fresh";
+
+/// Whether an item is live, and if not, how it died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    Live,
+    RetiredAt,
+    Revoked,
+    Deprecated,
+}
+
+impl Liveness {
+    pub fn is_live(self) -> bool {
+        self == Liveness::Live
+    }
+}
+
+/// The ATT&CK flag that retires a technique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeadFlag {
+    Revoked,
+    Deprecated,
+}
+
+/// A technique's liveness and attack-id, as ingest leaves them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// Live, with an attack-id or without one.
+    Live { has_attack_id: bool },
+    /// `retired-at` by bundle GC, keeping its attack-id if it had one.
+    RetiredAt { has_attack_id: bool },
+    /// Revoked or deprecated when synced: no attack-id, and a `retired-attack-id` or
+    /// nothing.
+    DeadFromStart {
+        flag: DeadFlag,
+        has_retired_id: bool,
+    },
+    /// Live with an attack-id when the claims are written, then revoked or deprecated
+    /// by a re-sync: its attack-id becomes its `retired-attack-id`.
+    RetireAfterClaims { flag: DeadFlag },
+}
+
+impl Lifecycle {
+    /// Whether a claim edge can find the technique by attack-id when claims are
+    /// written.
+    pub fn claimable(self) -> bool {
+        match self {
+            Lifecycle::Live { has_attack_id } | Lifecycle::RetiredAt { has_attack_id } => {
+                has_attack_id
+            }
+            Lifecycle::DeadFromStart { .. } => false,
+            Lifecycle::RetireAfterClaims { .. } => true,
+        }
+    }
+
+    /// Whether the technique is live when the reads run.
+    pub fn is_live(self) -> bool {
+        matches!(self, Lifecycle::Live { .. })
+    }
+
+    /// Whether the technique holds an attack-id when the reads run.
+    pub fn final_attack_id(self) -> bool {
+        matches!(
+            self,
+            Lifecycle::Live {
+                has_attack_id: true
+            } | Lifecycle::RetiredAt {
+                has_attack_id: true
+            }
+        )
+    }
+
+    /// Whether the technique holds a `retired-attack-id` when the reads run.
+    pub fn retired_id(self) -> bool {
+        matches!(
+            self,
+            Lifecycle::DeadFromStart {
+                has_retired_id: true,
+                ..
+            } | Lifecycle::RetireAfterClaims { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenTechnique {
+    pub lifecycle: Lifecycle,
+    /// The parent technique, at a lower index.
+    pub parent: Option<usize>,
+    /// The technique this one is `revoked-by`.
+    pub revoked_by: Option<usize>,
+    pub tactics: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenTactic {
+    pub liveness: Liveness,
+    pub has_title: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenComponent {
+    pub liveness: Liveness,
+    pub has_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenStrategy {
+    pub liveness: Liveness,
+    pub detects: Vec<usize>,
+}
+
+/// A log source an analytic reads for a data component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenRequirement {
+    pub component: usize,
+    pub key: usize,
+    pub spelling: usize,
+    pub channels: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenAnalytic {
+    pub liveness: Liveness,
+    pub has_attack_id: bool,
+    pub strategies: Vec<usize>,
+    pub platforms: Vec<usize>,
+    pub requirements: Vec<GenRequirement>,
+}
+
+/// How a sensor file spells a fallback component's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameCase {
+    Title,
+    Lower,
+    Upper,
+}
+
+/// A data component a sensor declares it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fallback {
+    /// The component's title, spelled in `case`.
+    Component { component: usize, case: NameCase },
+    /// A name that matches no data component.
+    Stale(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenSensor {
+    pub liveness: Liveness,
+    pub platforms: Vec<usize>,
+    /// (key, spelling) pairs.
+    pub keys: Vec<(usize, usize)>,
+    pub fallbacks: Vec<Fallback>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenEnvironment {
+    pub liveness: Liveness,
+    pub platforms: Vec<usize>,
+}
+
+/// A claim's bitemporal history (the spec's claim table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ClaimState {
+    Holding { bounded: bool },
+    Future,
+    Expired,
+    Retracted,
+    Corrected,
+    WorldChangePast,
+    WorldChangeFuture,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenClaim {
+    /// An index into [`WRITERS`].
+    pub writer: usize,
+    pub logic: usize,
+    pub technique: usize,
+    pub visibility: Visibility,
+    pub state: ClaimState,
+}
+
+/// A templated shape spliced into every case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Motif {
+    BlindBesideCovered,
+    ReplacementChain,
+    ReplacementDeadEnd,
+    ReplacementCycle,
+    StaleFallback,
+    NoLiveEnvironment,
+    OnlyDeadStrategies,
+    RatioTie,
+    FallbackOnly,
+    SubTechniques,
+}
+
+impl Motif {
+    pub const ALL: [Motif; 10] = [
+        Motif::BlindBesideCovered,
+        Motif::ReplacementChain,
+        Motif::ReplacementDeadEnd,
+        Motif::ReplacementCycle,
+        Motif::StaleFallback,
+        Motif::NoLiveEnvironment,
+        Motif::OnlyDeadStrategies,
+        Motif::RatioTie,
+        Motif::FallbackOnly,
+        Motif::SubTechniques,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenGraph {
+    pub techniques: Vec<GenTechnique>,
+    pub tactics: Vec<GenTactic>,
+    pub components: Vec<GenComponent>,
+    pub strategies: Vec<GenStrategy>,
+    pub analytics: Vec<GenAnalytic>,
+    pub sensors: Vec<GenSensor>,
+    pub environments: Vec<GenEnvironment>,
+    /// The number of detection-logic concepts.
+    pub logics: usize,
+    pub claims: Vec<GenClaim>,
+    pub motif: Motif,
+}
+
+/// A graph with nothing in it.
+pub fn empty_graph() -> GenGraph {
+    GenGraph {
+        techniques: vec![],
+        tactics: vec![],
+        components: vec![],
+        strategies: vec![],
+        analytics: vec![],
+        sensors: vec![],
+        environments: vec![],
+        logics: 0,
+        claims: vec![],
+        motif: Motif::StaleFallback,
+    }
+}
+
+// ── ids ─────────────────────────────────────────────────────────────────────────
+
+/// The concept id of item `i` of `kind`.
+pub fn concept_id(kind: &str, i: usize) -> String {
+    format!("oracle/{kind}/{i}")
+}
+
+pub fn technique_attack_id(i: usize) -> String {
+    format!("T{i:04}")
+}
+
+pub fn tactic_attack_id(i: usize) -> String {
+    format!("TA{i:04}")
+}
+
+pub fn analytic_attack_id(i: usize) -> String {
+    format!("AN{i:04}")
+}
+
+/// A technique's concept id: one without an attack-id sorts among the attack-ids.
+pub fn technique_concept_id(g: &GenGraph, i: usize) -> String {
+    match g.techniques[i].lifecycle {
+        Lifecycle::Live {
+            has_attack_id: false,
+        }
+        | Lifecycle::RetiredAt {
+            has_attack_id: false,
+        } => format!("{}~c", technique_attack_id(i)),
+        _ => concept_id("technique", i),
+    }
+}
+
+/// An analytic's concept id: one without an attack-id sorts among the attack-ids.
+pub fn analytic_concept_id(g: &GenGraph, i: usize) -> String {
+    if g.analytics[i].has_attack_id {
+        concept_id("analytic", i)
+    } else {
+        format!("{}~c", analytic_attack_id(i))
+    }
+}
+
+pub fn tactic_shortname(i: usize) -> String {
+    format!("tactic-{i}")
+}
+
+pub fn sensor_title(i: usize) -> String {
+    format!("sensor-{i}")
+}
+
+/// A component's title.
+pub fn component_title(i: usize) -> &'static str {
+    COMPONENTS[i % COMPONENTS.len()]
+}
+
+/// A component's `component-key`, when it has one.
+pub fn component_key(g: &GenGraph, i: usize) -> Option<String> {
+    g.components[i]
+        .has_key
+        .then(|| component_title(i).to_lowercase())
+}
+
+/// A fallback's name as the sensor file spells it.
+pub fn fallback_name(f: &Fallback) -> String {
+    match f {
+        Fallback::Component { component, case } => {
+            let title = component_title(*component);
+            match case {
+                NameCase::Title => title.to_string(),
+                NameCase::Lower => title.to_lowercase(),
+                NameCase::Upper => title.to_uppercase(),
+            }
+        }
+        Fallback::Stale(i) => STALE[i % STALE.len()].to_string(),
+    }
+}
+
+// ── strategies ──────────────────────────────────────────────────────────────────
+
+fn liveness() -> impl Strategy<Value = Liveness> {
+    prop_oneof![
+        7 => Just(Liveness::Live),
+        1 => Just(Liveness::RetiredAt),
+        1 => Just(Liveness::Revoked),
+        1 => Just(Liveness::Deprecated),
+    ]
+}
+
+fn dead_flag() -> impl Strategy<Value = DeadFlag> {
+    prop_oneof![Just(DeadFlag::Revoked), Just(DeadFlag::Deprecated)]
+}
+
+fn lifecycle() -> impl Strategy<Value = Lifecycle> {
+    prop_oneof![
+        8 => any::<u8>().prop_map(|b| Lifecycle::Live { has_attack_id: b % 6 != 0 }),
+        1 => any::<bool>().prop_map(|has_attack_id| Lifecycle::RetiredAt { has_attack_id }),
+        1 => (dead_flag(), any::<bool>())
+            .prop_map(|(flag, has_retired_id)| Lifecycle::DeadFromStart { flag, has_retired_id }),
+        1 => dead_flag().prop_map(|flag| Lifecycle::RetireAfterClaims { flag }),
+    ]
+}
+
+fn index() -> impl Strategy<Value = usize> {
+    0..8usize
+}
+
+fn some_indices(max: usize) -> impl Strategy<Value = Vec<usize>> {
+    proptest::collection::vec(index(), 0..=max)
+}
+
+fn platforms() -> impl Strategy<Value = Vec<usize>> {
+    proptest::sample::subsequence(vec![0usize, 1, 2], 1..=3)
+}
+
+fn visibility() -> impl Strategy<Value = Visibility> {
+    prop_oneof![
+        Just(Visibility::Private),
+        Just(Visibility::Team),
+        Just(Visibility::Shared)
+    ]
+}
+
+fn claim_state() -> impl Strategy<Value = ClaimState> {
+    prop_oneof![
+        3 => any::<bool>().prop_map(|bounded| ClaimState::Holding { bounded }),
+        1 => Just(ClaimState::Future),
+        1 => Just(ClaimState::Expired),
+        1 => Just(ClaimState::Retracted),
+        1 => Just(ClaimState::Corrected),
+        1 => Just(ClaimState::WorldChangePast),
+        1 => Just(ClaimState::WorldChangeFuture),
+    ]
+}
+
+fn requirement() -> impl Strategy<Value = GenRequirement> {
+    (index(), 0..KEYS.len(), 0..2usize, some_indices(2)).prop_map(
+        |(component, key, spelling, channels)| GenRequirement {
+            component,
+            key,
+            spelling,
+            channels,
+        },
+    )
+}
+
+fn name_case() -> impl Strategy<Value = NameCase> {
+    prop_oneof![
+        Just(NameCase::Title),
+        Just(NameCase::Lower),
+        Just(NameCase::Upper)
+    ]
+}
+
+fn fallback() -> impl Strategy<Value = Fallback> {
+    prop_oneof![
+        4 => (index(), name_case()).prop_map(|(component, case)| Fallback::Component { component, case }),
+        1 => (0..STALE.len()).prop_map(Fallback::Stale),
+    ]
+}
+
+fn random_graph() -> impl Strategy<Value = GenGraph> {
+    let technique = (
+        lifecycle(),
+        proptest::option::weighted(0.3, index()),
+        proptest::option::weighted(0.15, index()),
+        some_indices(2),
+    )
+        .prop_map(|(lifecycle, parent, revoked_by, tactics)| GenTechnique {
+            lifecycle,
+            parent,
+            revoked_by,
+            tactics,
+        });
+    let tactic = (liveness(), any::<bool>()).prop_map(|(liveness, has_title)| GenTactic {
+        liveness,
+        has_title,
+    });
+    let component = (liveness(), any::<u8>()).prop_map(|(liveness, b)| GenComponent {
+        liveness,
+        has_key: b % 5 != 0,
+    });
+    let strategy = (liveness(), proptest::collection::vec(index(), 1..=2))
+        .prop_map(|(liveness, detects)| GenStrategy { liveness, detects });
+    let analytic = (
+        liveness(),
+        any::<u8>(),
+        proptest::collection::vec(index(), 1..=2),
+        platforms(),
+        proptest::collection::vec(requirement(), 0..=3),
+    )
+        .prop_map(
+            |(liveness, b, strategies, platforms, requirements)| GenAnalytic {
+                liveness,
+                has_attack_id: b % 5 != 0,
+                strategies,
+                platforms,
+                requirements,
+            },
+        );
+    let sensor = (
+        liveness(),
+        platforms(),
+        proptest::collection::vec((0..KEYS.len(), 0..2usize), 0..=3),
+        proptest::collection::vec(fallback(), 0..=2),
+    )
+        .prop_map(|(liveness, platforms, keys, fallbacks)| GenSensor {
+            liveness,
+            platforms,
+            keys,
+            fallbacks,
+        });
+    let environment = (liveness(), platforms()).prop_map(|(liveness, platforms)| GenEnvironment {
+        liveness,
+        platforms,
+    });
+    let claim = (0..2usize, index(), index(), visibility(), claim_state()).prop_map(
+        |(writer, logic, technique, visibility, state)| GenClaim {
+            writer,
+            logic,
+            technique,
+            visibility,
+            state,
+        },
+    );
+    (
+        proptest::collection::vec(technique, 1..=5),
+        proptest::collection::vec(tactic, 0..=3),
+        proptest::collection::vec(component, 0..=3),
+        proptest::collection::vec(strategy, 0..=4),
+        proptest::collection::vec(analytic, 0..=8),
+        proptest::collection::vec(sensor, 0..=4),
+        proptest::collection::vec(environment, 0..=2),
+        1..=3usize,
+        proptest::collection::vec(claim, 0..=6),
+    )
+        .prop_map(
+            |(
+                techniques,
+                tactics,
+                components,
+                strategies,
+                analytics,
+                sensors,
+                environments,
+                logics,
+                claims,
+            )| {
+                GenGraph {
+                    techniques,
+                    tactics,
+                    components,
+                    strategies,
+                    analytics,
+                    sensors,
+                    environments,
+                    logics,
+                    claims,
+                    motif: Motif::StaleFallback,
+                }
+            },
+        )
+}
+
+/// Random parameters a motif draws from.
+#[derive(Debug, Clone)]
+pub struct MotifParams {
+    pub platform: usize,
+    pub keys: [usize; 3],
+    pub writer: usize,
+    pub visibility: Visibility,
+    pub flag: DeadFlag,
+    pub case: NameCase,
+    pub component: usize,
+}
+
+fn motif_params() -> impl Strategy<Value = MotifParams> {
+    (
+        0..PLATFORMS.len(),
+        proptest::sample::subsequence((0..KEYS.len()).collect::<Vec<_>>(), 3),
+        0..2usize,
+        prop_oneof![Just(Visibility::Team), Just(Visibility::Shared)],
+        dead_flag(),
+        name_case(),
+        0..COMPONENTS.len(),
+    )
+        .prop_map(
+            |(platform, keys, writer, visibility, flag, case, component)| MotifParams {
+                platform,
+                keys: [keys[0], keys[1], keys[2]],
+                writer,
+                visibility,
+                flag,
+                case,
+                component,
+            },
+        )
+}
+
+/// Every case: a random graph with one motif spliced in, normalised.
+pub fn case() -> impl Strategy<Value = GenGraph> {
+    (
+        random_graph(),
+        proptest::sample::select(Motif::ALL.to_vec()),
+        motif_params(),
+    )
+        .prop_map(|(g, m, p)| normalise(splice(g, m, &p)))
+}
+
+const LIVE_TECHNIQUE: Lifecycle = Lifecycle::Live {
+    has_attack_id: true,
+};
+
+impl GenGraph {
+    fn push_technique(&mut self, lifecycle: Lifecycle) -> usize {
+        self.techniques.push(GenTechnique {
+            lifecycle,
+            parent: None,
+            revoked_by: None,
+            tactics: vec![],
+        });
+        self.techniques.len() - 1
+    }
+
+    fn push_component(&mut self, p: &MotifParams) -> usize {
+        // The title cycles with the index, so pick an index with the drawn title.
+        while self.components.len() % COMPONENTS.len() != p.component {
+            self.components.push(GenComponent {
+                liveness: Liveness::Live,
+                has_key: true,
+            });
+        }
+        self.components.push(GenComponent {
+            liveness: Liveness::Live,
+            has_key: true,
+        });
+        self.components.len() - 1
+    }
+
+    /// A live strategy for technique `t` with one live analytic per requirement list
+    /// in `analytics`, on `p.platform`; returns the analytics' indices.
+    fn push_detection(
+        &mut self,
+        t: usize,
+        p: &MotifParams,
+        analytics: Vec<Vec<GenRequirement>>,
+    ) -> Vec<usize> {
+        self.strategies.push(GenStrategy {
+            liveness: Liveness::Live,
+            detects: vec![t],
+        });
+        let s = self.strategies.len() - 1;
+        analytics
+            .into_iter()
+            .map(|requirements| {
+                self.analytics.push(GenAnalytic {
+                    liveness: Liveness::Live,
+                    has_attack_id: true,
+                    strategies: vec![s],
+                    platforms: vec![p.platform],
+                    requirements,
+                });
+                self.analytics.len() - 1
+            })
+            .collect()
+    }
+
+    fn push_environment(&mut self, p: &MotifParams) {
+        self.environments.push(GenEnvironment {
+            liveness: Liveness::Live,
+            platforms: vec![p.platform],
+        });
+    }
+
+    fn push_sensor(
+        &mut self,
+        p: &MotifParams,
+        keys: Vec<(usize, usize)>,
+        fallbacks: Vec<Fallback>,
+    ) {
+        self.sensors.push(GenSensor {
+            liveness: Liveness::Live,
+            platforms: vec![p.platform],
+            keys,
+            fallbacks,
+        });
+    }
+
+    /// A holding claim on `t` by a fresh logic concept.
+    fn push_claim(&mut self, t: usize, p: &MotifParams) {
+        self.logics += 1;
+        self.claims.push(GenClaim {
+            writer: p.writer,
+            logic: self.logics - 1,
+            technique: t,
+            visibility: p.visibility,
+            state: ClaimState::Holding { bounded: false },
+        });
+    }
+}
+
+fn req(component: usize, key: usize) -> GenRequirement {
+    GenRequirement {
+        component,
+        key,
+        spelling: 0,
+        channels: vec![key % CHANNELS.len()],
+    }
+}
+
+/// `g` with motif `m` appended.
+pub fn splice(mut g: GenGraph, m: Motif, p: &MotifParams) -> GenGraph {
+    g.motif = m;
+    let [k0, k1, k2] = p.keys;
+    match m {
+        Motif::BlindBesideCovered => {
+            let t = g.push_technique(LIVE_TECHNIQUE);
+            let c = g.push_component(p);
+            g.push_detection(t, p, vec![vec![req(c, k0)], vec![req(c, k1)]]);
+            g.push_sensor(p, vec![(k0, 1)], vec![]);
+            g.push_environment(p);
+            g.push_claim(t, p);
+        }
+        Motif::FallbackOnly => {
+            let t = g.push_technique(LIVE_TECHNIQUE);
+            let c = g.push_component(p);
+            g.push_detection(t, p, vec![vec![req(c, k0)]]);
+            g.push_sensor(
+                p,
+                vec![],
+                vec![Fallback::Component {
+                    component: c,
+                    case: p.case,
+                }],
+            );
+            g.push_environment(p);
+            g.push_claim(t, p);
+        }
+        Motif::ReplacementChain | Motif::ReplacementDeadEnd | Motif::ReplacementCycle => {
+            let t = g.push_technique(Lifecycle::RetireAfterClaims { flag: p.flag });
+            let mid = g.push_technique(Lifecycle::DeadFromStart {
+                flag: DeadFlag::Revoked,
+                has_retired_id: true,
+            });
+            g.techniques[t].revoked_by = Some(mid);
+            match m {
+                Motif::ReplacementChain => {
+                    let end = g.push_technique(LIVE_TECHNIQUE);
+                    g.techniques[mid].revoked_by = Some(end);
+                }
+                Motif::ReplacementCycle => g.techniques[mid].revoked_by = Some(t),
+                _ => {}
+            }
+            g.push_environment(p);
+            g.push_claim(t, p);
+        }
+        Motif::StaleFallback => {
+            g.push_sensor(p, vec![], vec![Fallback::Stale(p.component)]);
+            g.push_environment(p);
+        }
+        Motif::NoLiveEnvironment => {
+            for e in &mut g.environments {
+                e.liveness = Liveness::RetiredAt;
+            }
+            let t = g.push_technique(LIVE_TECHNIQUE);
+            g.push_claim(t, p);
+        }
+        Motif::OnlyDeadStrategies => {
+            let t = g.push_technique(LIVE_TECHNIQUE);
+            let c = g.push_component(p);
+            g.push_detection(t, p, vec![vec![req(c, k0)]]);
+            for s in &mut g.strategies {
+                if s.liveness.is_live() {
+                    s.liveness = Liveness::Deprecated;
+                }
+            }
+            g.push_environment(p);
+            g.push_claim(t, p);
+        }
+        Motif::RatioTie => {
+            let c = g.push_component(p);
+            let t0 = g.push_technique(LIVE_TECHNIQUE);
+            g.push_detection(t0, p, vec![vec![req(c, k1)]]);
+            let t1 = g.push_technique(LIVE_TECHNIQUE);
+            g.push_detection(t1, p, vec![vec![req(c, k2)]]);
+            g.push_environment(p);
+            g.push_claim(t0, p);
+            g.push_claim(t1, p);
+        }
+        Motif::SubTechniques => {
+            let parent = g.push_technique(LIVE_TECHNIQUE);
+            let claimed = g.push_technique(LIVE_TECHNIQUE);
+            let dead = g.push_technique(Lifecycle::RetiredAt {
+                has_attack_id: true,
+            });
+            let live = g.push_technique(LIVE_TECHNIQUE);
+            for sub in [claimed, dead, live] {
+                g.techniques[sub].parent = Some(parent);
+            }
+            g.push_environment(p);
+            g.push_claim(claimed, p);
+        }
+    }
+    g
+}
+
+/// `g` with every reference in range and every schema invariant restored; total on
+/// any input.
+pub fn normalise(mut g: GenGraph) -> GenGraph {
+    fn wrap(i: usize, len: usize) -> Option<usize> {
+        (len > 0).then(|| i % len)
+    }
+    fn wrap_all(v: &mut Vec<usize>, len: usize) {
+        let mut out: Vec<usize> = v.iter().filter_map(|&i| wrap(i, len)).collect();
+        out.sort_unstable();
+        out.dedup();
+        *v = out;
+    }
+    let (nt, nta, nc, ns) = (
+        g.techniques.len(),
+        g.tactics.len(),
+        g.components.len(),
+        g.strategies.len(),
+    );
+    for (i, t) in g.techniques.iter_mut().enumerate() {
+        t.parent = t.parent.and_then(|p| wrap(p, i));
+        t.revoked_by = t.revoked_by.and_then(|r| wrap(r, nt)).filter(|&r| r != i);
+        wrap_all(&mut t.tactics, nta);
+    }
+    for s in &mut g.strategies {
+        wrap_all(&mut s.detects, nt);
+    }
+    for a in &mut g.analytics {
+        wrap_all(&mut a.strategies, ns);
+        wrap_all(&mut a.platforms, PLATFORMS.len());
+        if a.platforms.is_empty() {
+            a.platforms = vec![0];
+        }
+        a.requirements.retain_mut(|r| match wrap(r.component, nc) {
+            Some(c) => {
+                r.component = c;
+                r.key %= KEYS.len();
+                r.spelling %= 2;
+                wrap_all(&mut r.channels, CHANNELS.len());
+                true
+            }
+            None => false,
+        });
+    }
+    for s in &mut g.sensors {
+        wrap_all(&mut s.platforms, PLATFORMS.len());
+        if s.platforms.is_empty() {
+            s.platforms = vec![0];
+        }
+        for k in &mut s.keys {
+            *k = (k.0 % KEYS.len(), k.1 % 2);
+        }
+        s.keys.sort_unstable();
+        s.keys.dedup();
+        s.fallbacks.retain_mut(|f| match f {
+            Fallback::Component { component, .. } => match wrap(*component, nc) {
+                Some(c) => {
+                    *component = c;
+                    true
+                }
+                None => false,
+            },
+            Fallback::Stale(i) => {
+                *i %= STALE.len();
+                true
+            }
+        });
+    }
+    for e in &mut g.environments {
+        wrap_all(&mut e.platforms, PLATFORMS.len());
+        if e.platforms.is_empty() {
+            e.platforms = vec![0];
+        }
+    }
+    let logics = g.logics;
+    let techniques = &g.techniques;
+    g.claims.retain_mut(|c| {
+        let (Some(logic), Some(t)) = (wrap(c.logic, logics), wrap(c.technique, nt)) else {
+            return false;
+        };
+        c.writer %= WRITERS.len();
+        c.logic = logic;
+        c.technique = t;
+        techniques[t].lifecycle.claimable()
+    });
+    g
+}
+
+/// Every way `g` breaks a schema rule or a generator invariant.
+pub fn schema_violations(g: &GenGraph) -> Vec<String> {
+    let mut v = Vec::new();
+    let (nt, nta, nc, ns) = (
+        g.techniques.len(),
+        g.tactics.len(),
+        g.components.len(),
+        g.strategies.len(),
+    );
+    for (i, t) in g.techniques.iter().enumerate() {
+        if t.parent.is_some_and(|p| p >= i) {
+            v.push(format!("technique {i}: parent {:?} not below it", t.parent));
+        }
+        if t.revoked_by.is_some_and(|r| r >= nt || r == i) {
+            v.push(format!("technique {i}: revoked_by {:?}", t.revoked_by));
+        }
+        if t.tactics.iter().any(|&x| x >= nta) {
+            v.push(format!("technique {i}: tactic out of range"));
+        }
+    }
+    for (i, s) in g.strategies.iter().enumerate() {
+        if s.detects.iter().any(|&t| t >= nt) {
+            v.push(format!("strategy {i}: technique out of range"));
+        }
+    }
+    for (i, a) in g.analytics.iter().enumerate() {
+        if a.strategies.iter().any(|&s| s >= ns) {
+            v.push(format!("analytic {i}: strategy out of range"));
+        }
+        if a.platforms.is_empty() || a.platforms.iter().any(|&p| p >= PLATFORMS.len()) {
+            v.push(format!("analytic {i}: platforms {:?}", a.platforms));
+        }
+        for r in &a.requirements {
+            if r.component >= nc || r.key >= KEYS.len() || r.spelling >= 2 {
+                v.push(format!("analytic {i}: requirement {r:?}"));
+            }
+            if r.channels.iter().any(|&c| c >= CHANNELS.len()) {
+                v.push(format!("analytic {i}: channel out of range"));
+            }
+        }
+    }
+    for (i, s) in g.sensors.iter().enumerate() {
+        if s.platforms.is_empty() || s.platforms.iter().any(|&p| p >= PLATFORMS.len()) {
+            v.push(format!("sensor {i}: platforms {:?}", s.platforms));
+        }
+        if s.keys.iter().any(|&(k, sp)| k >= KEYS.len() || sp >= 2) {
+            v.push(format!("sensor {i}: key out of range"));
+        }
+        for f in &s.fallbacks {
+            match f {
+                Fallback::Component { component, .. } if *component >= nc => {
+                    v.push(format!("sensor {i}: fallback component out of range"))
+                }
+                Fallback::Stale(x) if *x >= STALE.len() => {
+                    v.push(format!("sensor {i}: stale name out of range"))
+                }
+                _ => {}
+            }
+        }
+    }
+    for (i, e) in g.environments.iter().enumerate() {
+        if e.platforms.is_empty() || e.platforms.iter().any(|&p| p >= PLATFORMS.len()) {
+            v.push(format!("environment {i}: platforms {:?}", e.platforms));
+        }
+    }
+    for (i, c) in g.claims.iter().enumerate() {
+        if c.writer >= WRITERS.len() || c.logic >= g.logics || c.technique >= nt {
+            v.push(format!("claim {i}: out of range {c:?}"));
+        } else if !g.techniques[c.technique].lifecycle.claimable() {
+            v.push(format!(
+                "claim {i}: technique {} is not claimable",
+                c.technique
+            ));
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::strategy::{Strategy, ValueTree};
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    #[test]
+    fn generated_graphs_are_schema_valid() {
+        let mut runner = TestRunner::new(crate::oracle_config(512));
+        let strategy = case();
+        for _ in 0..512 {
+            let mut tree = strategy.new_tree(&mut runner).expect("a graph");
+            let v = schema_violations(&tree.current());
+            assert!(v.is_empty(), "{v:?} in {:?}", tree.current());
+            for _ in 0..8 {
+                if !tree.simplify() {
+                    break;
+                }
+                let v = schema_violations(&tree.current());
+                assert!(
+                    v.is_empty(),
+                    "after a shrink: {v:?} in {:?}",
+                    tree.current()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalise_is_total() {
+        let empty = GenGraph {
+            techniques: vec![],
+            tactics: vec![],
+            components: vec![],
+            strategies: vec![],
+            analytics: vec![GenAnalytic {
+                liveness: Liveness::Live,
+                has_attack_id: true,
+                strategies: vec![7],
+                platforms: vec![],
+                requirements: vec![GenRequirement {
+                    component: 5,
+                    key: 9,
+                    spelling: 4,
+                    channels: vec![8],
+                }],
+            }],
+            sensors: vec![GenSensor {
+                liveness: Liveness::Live,
+                platforms: vec![],
+                keys: vec![(9, 9)],
+                fallbacks: vec![Fallback::Component {
+                    component: 3,
+                    case: NameCase::Upper,
+                }],
+            }],
+            environments: vec![GenEnvironment {
+                liveness: Liveness::Live,
+                platforms: vec![],
+            }],
+            logics: 0,
+            claims: vec![GenClaim {
+                writer: 5,
+                logic: 4,
+                technique: 3,
+                visibility: Visibility::Team,
+                state: ClaimState::Future,
+            }],
+            motif: Motif::StaleFallback,
+        };
+        let g = normalise(empty);
+        assert!(schema_violations(&g).is_empty(), "{g:?}");
+        assert!(g.claims.is_empty());
+
+        let dangling = GenGraph {
+            techniques: vec![
+                GenTechnique {
+                    lifecycle: Lifecycle::DeadFromStart {
+                        flag: DeadFlag::Revoked,
+                        has_retired_id: true,
+                    },
+                    parent: Some(0),
+                    revoked_by: Some(0),
+                    tactics: vec![4],
+                },
+                GenTechnique {
+                    lifecycle: Lifecycle::Live {
+                        has_attack_id: false,
+                    },
+                    parent: Some(6),
+                    revoked_by: Some(9),
+                    tactics: vec![],
+                },
+            ],
+            claims: vec![
+                GenClaim {
+                    writer: 0,
+                    logic: 0,
+                    technique: 0,
+                    visibility: Visibility::Private,
+                    state: ClaimState::Expired,
+                },
+                GenClaim {
+                    writer: 1,
+                    logic: 0,
+                    technique: 1,
+                    visibility: Visibility::Shared,
+                    state: ClaimState::Retracted,
+                },
+            ],
+            logics: 1,
+            ..empty_graph()
+        };
+        let g = normalise(dangling);
+        assert!(schema_violations(&g).is_empty(), "{g:?}");
+        assert!(g.claims.is_empty(), "neither technique is claimable");
+        assert_eq!(g.techniques[0].parent, None);
+        assert_eq!(g.techniques[0].revoked_by, None, "no self-replacement");
+    }
+
+    #[test]
+    fn every_motif_is_generated() {
+        let mut runner = TestRunner::new(crate::oracle_config(512));
+        let strategy = case();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..512 {
+            seen.insert(
+                strategy
+                    .new_tree(&mut runner)
+                    .expect("a graph")
+                    .current()
+                    .motif,
+            );
+        }
+        assert_eq!(seen.len(), Motif::ALL.len(), "{seen:?}");
+    }
+}

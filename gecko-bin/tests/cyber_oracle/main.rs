@@ -9,6 +9,7 @@
 //! database is never touched.
 #![cfg(feature = "cyber")]
 
+mod graph;
 mod harness;
 
 use chrono::{DateTime, TimeZone, Utc};
