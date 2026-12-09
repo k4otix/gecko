@@ -423,3 +423,26 @@ N37's bug rule, bounded:
 reintroduced alone, turns it red (recorded in the table); CI time is within the target;
 clippy and fmt gates pass; the ledger row for N38a moves to Landed, N38b stays in Next
 up, and `KNOWN-LIMITATIONS.md` records what the oracle found or confirms.
+
+## Mutation results
+
+Each bug was reintroduced alone on a local scratch branch (never pushed) and the oracle
+run at the CI profile (48 cases, fixed seed). Every row is red. "Steps" is the length
+of the shrunk failing sequence.
+
+| Mutation | Edit | First failing check | Steps |
+|---|---|---|---|
+| N32 bug 1 | `precheck_assert` writes the method's tier, ignoring `draft.entrenchment` | an `llm-synthesis` assert claiming `axiom` succeeded; the model expected an entrenchment refusal | 5 |
+| N32 bug 2, read | `timeline` reports a stored world change as a correction | `timeline`: `Correction` where the model has `WorldChange { eff }` | 5 |
+| N32 bug 2, write | a world change applied as a correction stores `world-change` with `effective-at` | `timeline`: `WorldChange` where the model has `Correction` | 7 |
+| N32 bug 3 | `believed_chunks_read` binds `$ag isa agent` for the actor | reader `believed_at` for an actor with no agent node: `{}`, the model `{1}` | 4 |
+| N32 bug 4 | `canonical-step-at` gates on `belief-state "asserted"` instead of `holds-at` (the deleted `canonical-step`) | `canonical_entity`: a resolution superseded by a future world change is dropped before its effective time | 5 |
+| N32 bug 5 | the zero-chunk early return removed | zero-chunk indexed recall did 1 read | 4 |
+| N32 bug 6, recording | the retrieval event records every gated candidate, before truncation | indexed recall at `max_chunks` 1: the event surfaced 3 ids, 1 returned | 5 |
+| N32 bug 6, ties | the id tie-break removed (ties in hash order) | indexed recall order: equal rank and similarity out of id order | 6 |
+| N32 bug 6, similarity | similarity dropped from the order (rank, then id descending) | indexed recall order: lower similarity before higher at equal rank | 6 |
+| `holds-at` | `valid-to` treated as inclusive | `holds-at(*, vt)` at a row's `valid-to` | 4 |
+| `knowledge_diff_read` | the visibility clause dropped | reader `knowledge_diff` showed another actor's private belief | 4 |
+
+Bug 4's mutation keeps a `$t == $t;` line, because TypeDB 3.15 refuses a function with an
+unused argument (`[FRP1]`).
