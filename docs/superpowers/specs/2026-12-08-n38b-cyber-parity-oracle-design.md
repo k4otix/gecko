@@ -194,7 +194,9 @@ are `@unique` across all of `cyber-object`, so each kind mints from its own pref
 (`T`, `TA`, `DS`, `AN`, `DC`, `SE`, `EN`) and index. Every
 derived attribute (`log-source-key`, `component-key`, `covered-component-key`) is
 derived the way ingest derives it, so the graph is one ingest could write, except for
-liveness, which is set freely.
+liveness, which is set freely. In about half the graphs every flag an item does not set
+true is written `false`, as STIX ingest writes `revoked: false`, so a check that treats
+any flag value as dead disagrees.
 
 **Claims.** Writers `oracle-w0` and `oracle-w1`, each claim `private`, `team` or
 `shared`, in one `ClaimState` (an enum, so insertion and the evaluator match every
@@ -369,7 +371,11 @@ technique; a stale component; a mixed-case fallback name matching a live
 `NotJudgeable` reasons; dead-strategies-only judged; a multi-step plan; a ratio tie;
 both unfixable reasons; a gap parent with a dead sub-technique beside a live one; a
 gap parent with a claimed live sub-technique (`claimed > 0`); a gap in two tactics; the
-dead-inputs motif.
+dead-inputs motif; explicit `false` flags on a covered or blind pair; one per host read
+whose prediction a year after `NOW` differs (a read on the wall clock disagrees there);
+a blind analytic missing one key under both spellings. A dead item counts only when
+reviving it changes a claim's status rows (a dead tactic, when it changes
+`coverage_gaps`).
 
 ### Case counts
 
@@ -398,26 +404,39 @@ Each mutation was applied alone to the working tree (never committed) and the or
 run at the default profile (64 cases, fixed seed), then reverted. Every row is red.
 The first run left two rows green, `function liveness` and `function component
 liveness`: no generated graph put a dead analytic or a dead component where its
-liveness changed `claim-platforms`. The dead-inputs motif (see Motifs) closed both.
+liveness changed `claim-platforms`. The dead-inputs motif (see Motifs) closed both. The
+final review added nine rows (explicit `false` flags, one clock row per host read, and
+technique, strategy and sensor liveness); `function sensor liveness` and both false-flag
+rows were green until the generator wrote explicit `false` flags and the dead-inputs
+motif gained dead sensors.
 
 | Mutation | Edit | First failing check | Shrunk graph (techniques / analytics / claims, motif) |
 |---|---|---|---|
-| function liveness | `live-analytic` drops the analytic's `deprecated` check | `claim-platforms(NOW)` | 7 / 6 / 6, DeadInputs |
-| function fallback | `requirement-covered` drops the fallback branch | `claim-platforms(NOW)` | 6 / 7 / 2, BlindBesideCovered |
-| function component liveness | `analytic-gaps` drops the component liveness checks | `claim-platforms(NOW)` | 7 / 6 / 6, DeadInputs |
+| function liveness | `live-analytic` drops the analytic's `deprecated` check | `claim-platforms(NOW)` | 10 / 9 / 9, DeadInputs |
+| function fallback | `requirement-covered` drops the fallback branch | `claim-platforms(NOW)` | 2 / 1 / 1, FallbackOnly |
+| function component liveness | `analytic-gaps` drops the component liveness checks | `claim-platforms(NOW)` | 10 / 9 / 9, DeadInputs |
 | function environment | `claim-platforms` drops the environment's `retired-at` check | `claim-platforms(NOW)` | 2 / 0 / 1, NoLiveEnvironment |
-| function holds-at | `undetected-techniques` ignores `holds-at` (any claim covers) | `undetected-techniques(NOW)` | 2 / 2 / 2, BlindBesideCovered |
-| evaluator zero-requirement | `AnalyticCheck::covered` drops the non-empty check | `claim_platform_statuses(oracle-w0)` | 2 / 3 / 2, BlindBesideCovered |
-| evaluator platform | `check_requirements` drops the sensor platform filter | `claim_platform_statuses(oracle-w0)` | 3 / 3 / 2, RatioTie |
-| visibility | `visible_claims` drops the visibility clause | `claim_platform_statuses(oracle-w1)` | 2 / 2 / 2, BlindBesideCovered |
+| function holds-at | `undetected-techniques` ignores `holds-at` (any claim covers) | `undetected-techniques(NOW)` | 6 / 5 / 2, ReplacementCycle |
+| function technique liveness | `live-analytic` drops the technique's `revoked` check | `claim-platforms(NOW)` | 4 / 1 / 1, ReplacementChain |
+| function strategy liveness | `live-analytic` drops the strategy's `deprecated` check | `claim-platforms(NOW)` | 2 / 1 / 1, OnlyDeadStrategies |
+| function sensor liveness | `requirement-covered` drops the sensor's `retired-at` check | `claim-platforms(NOW)` | 10 / 9 / 9, DeadInputs |
+| false flag (function) | `live-analytic` treats any `deprecated` value as dead | `claim-platforms(NOW)` | 3 / 3 / 2, RatioTie |
+| false flag (host) | `visible_claims` treats any technique flag value as dead | `claim_platform_statuses(oracle-w0)` | 3 / 3 / 2, RatioTie |
+| evaluator zero-requirement | `AnalyticCheck::covered` drops the non-empty check | `claim_platform_statuses(oracle-w0)` | 4 / 5 / 4, BlindBesideCovered |
+| evaluator platform | `check_requirements` drops the sensor platform filter | `claim_platform_statuses(oracle-w0)` | 4 / 4 / 3, BlindBesideCovered |
+| visibility | `visible_claims` drops the visibility clause | `claim_platform_statuses(oracle-w1)` | 4 / 4 / 4, BlindBesideCovered |
 | sub-techniques | `coverage_gaps` counts dead sub-techniques | `coverage_gaps(oracle-w0)` | 5 / 0 / 2, SubTechniques |
 | judgeability | `require_judgeable` requires a live strategy | `blinded(oracle-w0)` | 2 / 1 / 1, OnlyDeadStrategies |
-| recommend gap sets | `blind_gap_sets` drops its non-empty-requirements filter | `recommend_sources`: the planner errs on a pair with an empty gap set | 2 / 3 / 2, BlindBesideCovered |
-| recommend ratio | `plan` compares pairs fixed, ignoring keys added | `recommend_sources(oracle-w0)`, property 3 | 5 / 4 / 3, ReplacementCycle |
-| spelling | `missing_log_sources` keeps the largest spelling | `blinded(oracle-w0)` | 6 / 7 / 4, ReplacementCycle |
-| stale components | `stale_sensor_components` compares case-sensitively | `blinded(oracle-w0)` | 2 / 1 / 1, OnlyDeadStrategies |
-| replacement | `replacement_of` returns the first hop | `blinded(oracle-w0)` | 4 / 0 / 1, ReplacementChain |
-| clock | a host read uses `Utc::now()` in place of `now` | `claim_platform_statuses(oracle-w0)` | 2 / 2 / 2, BlindBesideCovered |
+| recommend gap sets | `blind_gap_sets` drops its non-empty-requirements filter | `recommend_sources`: the planner errs on a pair with an empty gap set | 4 / 5 / 4, BlindBesideCovered |
+| recommend ratio | `plan` compares pairs fixed, ignoring keys added | `recommend_sources(oracle-w0)`, property 3 | 1 / 3 / 2, StaleFallback |
+| spelling | `missing_log_sources` keeps the largest spelling | `blinded(oracle-w0)` | 4 / 4 / 3, BlindBesideCovered |
+| stale components | `stale_sensor_components` compares case-sensitively | `blinded(oracle-w0)` | 2 / 1 / 1, FallbackOnly |
+| replacement | `replacement_of` returns the first hop | `blinded(oracle-w0)` | 6 / 3 / 3, ReplacementCycle |
+| clock | `visible_claims` reads claims at `Utc::now()` | `claim_platform_statuses(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
+| clock: coverage_gaps | `coverage_gaps` passes `Utc::now()` | `coverage_gaps(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
+| clock: claim_platform_statuses | `claim_platform_statuses` passes `Utc::now()` | `claim_platform_statuses(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
+| clock: blinded | `blinded` passes `Utc::now()` | `blinded(oracle-w0)` | 4 / 4 / 4, BlindBesideCovered |
+| clock: recommend_sources | `recommend_sources` passes `Utc::now()` | `recommend_sources(oracle-w0)`, property 4 | 4 / 4 / 4, BlindBesideCovered |
 
 ### What a finding becomes
 
