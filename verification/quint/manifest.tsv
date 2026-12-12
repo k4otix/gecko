@@ -1,0 +1,10 @@
+model	invariant	expect	max_steps	verify
+open_index	I1_oneSaver	hold	30	no
+open_index	I2a_noSaveAfterDetach	hold	30	no
+open_index	I2b_removedEndsDetached	hold	30	no
+open_index	I3_noLostDrift	hold	30	no
+open_index	I4_emptySlotReused	hold	30	no
+open_index	I4strong_noEmptySlotWithoutWaiter	fail	30	no
+open_index	I5_watermarkOnlyAfterCleanReconcile	hold	30	no
+open_index	I6_probeOrder	hold	30	no
+open_index	I7_unlockBeforeRecurse	hold	30	no

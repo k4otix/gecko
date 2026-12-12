@@ -130,3 +130,7 @@ fuzz target secs="60":
 # fuzz every target in turn for `secs` seconds each
 fuzz-all secs="600":
     for t in okf_parse_concept okf_resolve_path stix_to_okf hnsw_snapshot; do just fuzz "$t" {{secs}} || exit 1; done
+
+# the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify)
+verify-models:
+    scripts/verify-models.sh
