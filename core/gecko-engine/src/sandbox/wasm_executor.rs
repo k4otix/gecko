@@ -112,18 +112,37 @@ enum ReadError {
     NotUtf8,
 }
 
-/// Borrows `len` bytes at `ptr` from guest memory `mem` as UTF-8, rejecting a `len`
-/// above `max` before looking at the bytes (untrusted-boundary DoS guard).
-fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<&str, ReadError> {
+/// Borrows `len` bytes at `ptr` from guest memory `mem`, rejecting a `len` above `max`
+/// before looking at the bytes (untrusted-boundary DoS guard).
+fn read_guest_bytes(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<&[u8], ReadError> {
     if len as usize > max {
         return Err(ReadError::TooLong);
     }
     let start = ptr as usize;
-    let bytes = start
+    start
         .checked_add(len as usize)
         .and_then(|end| mem.get(start..end))
-        .ok_or(ReadError::OutOfBounds)?;
+        .ok_or(ReadError::OutOfBounds)
+}
+
+/// Borrows `len` bytes at `ptr` from guest memory `mem` as UTF-8, rejecting a `len`
+/// above `max` before looking at the bytes.
+fn read_guest_str(mem: &[u8], ptr: u32, len: u32, max: usize) -> Result<&str, ReadError> {
+    let bytes = read_guest_bytes(mem, ptr, len, max)?;
     std::str::from_utf8(bytes).map_err(|_| ReadError::NotUtf8)
+}
+
+/// Decodes a host call's args as the guest wrote them: at most [`MAX_ARGS_JSON_LEN`]
+/// bytes of UTF-8 JSON.
+#[doc(hidden)]
+pub fn decode_guest_args(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    const WHAT: &str = "the args JSON";
+    if bytes.len() > MAX_ARGS_JSON_LEN {
+        return Err(read_error(WHAT, "8 MiB", ReadError::TooLong));
+    }
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| read_error(WHAT, "8 MiB", ReadError::NotUtf8))?;
+    serde_json::from_str(text).map_err(|e| format!("invalid args JSON: {e}"))
 }
 
 /// The message for a guest string `what` that failed `e`, `limit` being its cap.
@@ -139,7 +158,16 @@ fn read_error(what: &str, limit: &str, e: ReadError) -> String {
 const MAX_OUTPUT_LEN: usize = 10 * 1024 * 1024;
 
 /// The longest piece of non-JSON guest output an error quotes.
-const MAX_QUOTED_OUTPUT_LEN: usize = 1024;
+#[doc(hidden)]
+pub const MAX_QUOTED_OUTPUT_LEN: usize = 1024;
+
+/// What an `InvalidOutput` refusal says before quoting output that is not JSON.
+#[doc(hidden)]
+pub const NOT_JSON_PREFIX: &str = "guest output is not JSON: ";
+
+/// What an `InvalidOutput` refusal says before quoting JSON that is not a result envelope.
+#[doc(hidden)]
+pub const NOT_ENVELOPE_PREFIX: &str = "guest output is not a result envelope: ";
 
 /// At most [`MAX_QUOTED_OUTPUT_LEN`] bytes of `text`, cut on a char boundary and
 /// marked `…` when cut.
@@ -168,7 +196,7 @@ fn read_guest_output(stdout: &str) -> Result<serde_json::Value, (FailureKind, St
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Err((
             FailureKind::InvalidOutput,
-            format!("guest output is not JSON: {}", quote(text)),
+            format!("{NOT_JSON_PREFIX}{}", quote(text)),
         ));
     };
     // The parsed tree is taken apart in place, never rebuilt, so a large result
@@ -187,8 +215,15 @@ fn read_guest_output(stdout: &str) -> Result<serde_json::Value, (FailureKind, St
     }
     Err((
         FailureKind::InvalidOutput,
-        format!("guest output is not a result envelope: {}", quote(text)),
+        format!("{NOT_ENVELOPE_PREFIX}{}", quote(text)),
     ))
+}
+
+/// Reads the guest's stdout bytes as the run does: lossily as UTF-8, then as a result
+/// envelope (see [`read_guest_output`]).
+#[doc(hidden)]
+pub fn decode_guest_output(bytes: &[u8]) -> Result<serde_json::Value, (FailureKind, String)> {
+    read_guest_output(&String::from_utf8_lossy(bytes))
 }
 
 /// Turns a host-call outcome into the bytes the guest will read and the length it
@@ -656,11 +691,10 @@ impl WasmExecutor {
                             ));
                         }
 
-                        let args_json_str =
-                            read_guest_str(mem, args_json_ptr, args_json_len, MAX_ARGS_JSON_LEN)
+                        let args_json =
+                            read_guest_bytes(mem, args_json_ptr, args_json_len, MAX_ARGS_JSON_LEN)
                                 .map_err(|e| read_error("the args JSON", "8 MiB", e))?;
-                        let args = serde_json::from_str::<serde_json::Value>(args_json_str)
-                            .map_err(|e| format!("invalid args JSON: {e}"))?;
+                        let args = decode_guest_args(args_json)?;
                         let callback = caller
                             .data()
                             .extension_callback
@@ -748,9 +782,7 @@ impl WasmExecutor {
             }
         } else {
             // 6. Parse the JSON the guest wrote to stdout.
-            let output_bytes = stdout.contents();
-            let output_str = String::from_utf8_lossy(&output_bytes);
-            match read_guest_output(&output_str) {
+            match decode_guest_output(&stdout.contents()) {
                 Ok(output) => ExecutionResult::succeeded(output, elapsed_ms()),
                 Err((kind, message)) => fail(kind, message),
             }
@@ -1562,6 +1594,76 @@ gecko.callExtension("t", "f", {});
             Err(ReadError::OutOfBounds)
         );
         assert_eq!(read_guest_str(&mem, 2, 2, 8), Err(ReadError::NotUtf8));
+        assert_eq!(
+            read_guest_str(&mem, 0, u32::MAX, 8),
+            Err(ReadError::TooLong)
+        );
+    }
+
+    #[test]
+    fn read_guest_bytes_checks_the_cap_before_the_bounds() {
+        let mem = b"ok\xff\xfe".to_vec();
+        assert_eq!(
+            read_guest_bytes(&mem, u32::MAX, u32::MAX, 8),
+            Err(ReadError::TooLong)
+        );
+        assert_eq!(read_guest_bytes(&mem, 3, 2, 8), Err(ReadError::OutOfBounds));
+        assert_eq!(read_guest_bytes(&mem, 2, 2, 8), Ok(&b"\xff\xfe"[..]));
+    }
+
+    #[test]
+    fn decode_guest_args_names_each_failure() {
+        assert_eq!(
+            decode_guest_args(&vec![b' '; MAX_ARGS_JSON_LEN + 1]),
+            Err("the args JSON is over 8 MiB".to_string())
+        );
+        assert_eq!(
+            decode_guest_args(b"\xff"),
+            Err("the args JSON is not UTF-8".to_string())
+        );
+        let err = decode_guest_args(b"{").expect_err("not JSON");
+        assert!(err.starts_with("invalid args JSON: "), "{err}");
+        assert_eq!(
+            decode_guest_args(br#"{"a":1}"#),
+            Ok(serde_json::json!({ "a": 1 }))
+        );
+    }
+
+    /// The quote inside an `InvalidOutput` refusal that starts with `NOT_JSON_PREFIX`.
+    fn not_json_quote(bytes: &[u8]) -> String {
+        let (kind, msg) = decode_guest_output(bytes).expect_err("not JSON");
+        assert_eq!(kind, FailureKind::InvalidOutput, "{msg}");
+        msg.strip_prefix(NOT_JSON_PREFIX)
+            .unwrap_or_else(|| panic!("{msg}"))
+            .to_string()
+    }
+
+    #[test]
+    fn decode_guest_output_quotes_invalid_utf8_on_a_char_boundary() {
+        let mut bytes = b"\xff".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 1020));
+        bytes.extend("étail".as_bytes());
+        let quote = not_json_quote(&bytes);
+        assert!(quote.contains('\u{FFFD}'), "{quote}");
+        let cut = quote.strip_suffix('…').expect("marked as cut");
+        assert_eq!(cut.len(), 1023);
+    }
+
+    #[test]
+    fn decode_guest_output_cuts_before_a_replacement_char_across_the_cap() {
+        let mut bytes = vec![b'x'; 1023];
+        bytes.extend(b"\xfftail");
+        let quote = not_json_quote(&bytes);
+        let cut = quote.strip_suffix('…').expect("marked as cut");
+        assert_eq!(cut, "x".repeat(1023));
+    }
+
+    #[test]
+    fn decode_guest_output_reads_an_ok_envelope() {
+        assert_eq!(
+            decode_guest_output(br#"{"ok":5}"#),
+            Ok(serde_json::json!(5))
+        );
     }
 
     #[test]
