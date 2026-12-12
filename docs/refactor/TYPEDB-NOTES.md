@@ -120,6 +120,18 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   different beliefs both commit. So a supersede racing a supersede or a retract commits
   exactly one, as KNOWN-LIMITATIONS' "Bitemporal recall" records. Observed on 3.15.0,
   2026-11-30.
+- **A delete conflicts at commit with a concurrent write that matched what it deletes,
+  in either commit order.** On two connections, transaction A runs `delete $c` for a
+  `concept` (the delete `delete_concepts_gc` runs) and transaction B inserts a
+  `source-link` with that concept as `origin`, both before either commits; no `@card`
+  is on `concept plays source-link:origin`. Delete first: B's commit fails with
+  `[STC2]` "Transaction uses data a concurrent commit deletes". Link first: A's commit
+  fails with `[STC2]` "Transaction deletes data a concurrent commit requires". Either
+  way the first commit stands and no edge is left on a deleted concept, so a sync
+  racing a cross-process belief write fails rather than orphaning the edge
+  (`a_concept_delete_committed_before_a_racing_source_link`,
+  `a_source_link_committed_before_a_racing_concept_delete`). Observed on 3.15.0,
+  2026-12-12.
 - **A `{ belief }` function return is a set.** A belief with two overlapping currently
   believed `belief-validity` rows is returned once by `believed-at`, whether its body calls
   `holds-at` (a `check`) or inlines the window. Observed on 3.15.0, 2026-11-30.

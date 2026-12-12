@@ -286,7 +286,32 @@ pub(crate) fn parse_concept(
     bundle_root: &Path,
 ) -> Result<ParsedFile, ParseError> {
     let bytes = std::fs::read(file_path).map_err(|e| io_err(file_path, e))?;
-    let file_hash = concept_file_hash(&bytes);
+    parse_concept_bytes(&bytes, file_path, bundle_root)
+}
+
+/// Parses `bytes` as the content of the bundle file `file_path`, without reading it.
+/// For fuzzing: the concept it yields, `None` for a file that is not a concept, or the
+/// error [`parse_concept`] would return for that content.
+#[doc(hidden)]
+pub fn parse_concept_source(
+    bytes: &[u8],
+    file_path: &Path,
+    bundle_root: &Path,
+) -> Result<Option<OkfConcept>, ParseError> {
+    Ok(match parse_concept_bytes(bytes, file_path, bundle_root)? {
+        ParsedFile::Concept { concept, .. } => Some(*concept),
+        ParsedFile::NotAConcept(_) => None,
+    })
+}
+
+/// Parses `bytes`, the content of the bundle file `file_path`, as [`parse_concept`]
+/// does after reading it.
+pub(crate) fn parse_concept_bytes(
+    bytes: &[u8],
+    file_path: &Path,
+    bundle_root: &Path,
+) -> Result<ParsedFile, ParseError> {
+    let file_hash = concept_file_hash(bytes);
 
     let path = file_path.display();
     let not_a_concept = |why: &str| {
@@ -295,10 +320,10 @@ pub(crate) fn parse_concept(
         ))))
     };
     // A concept is a UTF-8 Markdown file (OKF §4).
-    let Ok(raw_content) = String::from_utf8(bytes) else {
+    let Ok(raw_content) = std::str::from_utf8(bytes) else {
         return not_a_concept("is not valid UTF-8");
     };
-    let (yaml, body) = match split_frontmatter(&raw_content) {
+    let (yaml, body) = match split_frontmatter(raw_content) {
         Frontmatter::Block { yaml, body } => (yaml, body),
         Frontmatter::None => return Ok(ParsedFile::NotAConcept(None)),
         Frontmatter::Unclosed => {
@@ -1357,6 +1382,70 @@ mod tests {
     fn a_bom_before_frontmatter_is_ignored() {
         let c = concept_of("\u{feff}---\ntype: guide\n---\nBody");
         assert_eq!(c.concept_type, "guide");
+    }
+
+    /// `parse_concept_source` over `bytes` as `page.md`, and `parse_concept` over the
+    /// same bytes written to that file.
+    fn both_parses(bytes: &[u8]) -> (Option<OkfConcept>, ParsedFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        fs::write(&path, bytes).unwrap();
+        let source = parse_concept_source(bytes, &path, dir.path()).unwrap();
+        let file = super::parse_concept(&path, dir.path()).unwrap();
+        (source, file)
+    }
+
+    #[test]
+    fn parse_concept_source_agrees_with_parse_concept() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/okf_v02");
+        let mut inputs: Vec<Vec<u8>> = vec![
+            b"---\ntype: 5\n---\n".to_vec(),
+            "\u{feff}---\ntype: guide\n---\nBody".as_bytes().to_vec(),
+        ];
+        for entry in fs::read_dir(&fixtures).unwrap() {
+            inputs.push(fs::read(entry.unwrap().path()).unwrap());
+        }
+        let mut non_concepts = 0;
+        for bytes in &inputs {
+            match both_parses(bytes) {
+                (Some(source), ParsedFile::Concept { concept, .. }) => assert_eq!(
+                    serde_json::to_value(&source).unwrap(),
+                    serde_json::to_value(&*concept).unwrap()
+                ),
+                (None, ParsedFile::NotAConcept(_)) => non_concepts += 1,
+                (source, file) => panic!("disagree: {source:?} vs {file:?}"),
+            }
+        }
+        // `okf_v02/index.md` has no `type`.
+        assert_eq!(non_concepts, 1);
+    }
+
+    #[test]
+    fn parse_concept_source_is_none_for_a_non_concept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        for bytes in [&b"\xff\xfe"[..], b"no frontmatter", b"---\ntitle: x\n---\n"] {
+            let got = parse_concept_source(bytes, &path, dir.path()).unwrap();
+            assert!(got.is_none(), "{bytes:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn parse_concept_source_returns_the_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.md");
+        let big = format!(
+            "---\ntype: x\nk: \"{}\"\n---\n",
+            "a".repeat(MAX_FRONTMATTER_BYTES)
+        );
+        assert!(matches!(
+            parse_concept_source(big.as_bytes(), &path, dir.path()),
+            Err(ParseError::FrontmatterTooLarge { .. })
+        ));
+        assert!(matches!(
+            parse_concept_source(b"---\ntype: [\n---\n", &path, dir.path()),
+            Err(ParseError::Yaml { .. })
+        ));
     }
 
     #[test]

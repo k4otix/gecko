@@ -20,6 +20,8 @@ default-members = [
     "gecko-bin",
     "gecko-server",
 ]
+# The cargo-fuzz crate builds on nightly as its own workspace (`just fuzz`).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

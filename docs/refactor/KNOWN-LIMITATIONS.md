@@ -78,6 +78,14 @@ proven through the real sandbox against live TypeDB.
   about 155 s while an initial Enterprise ATT&CK 20.1 STIX sync runs (about 2.5 s for
   a re-sync). In `gecko-server`, `DbLocks` already refuses such a write with `409`
   while a sync job runs.
+- **Another process's belief write fails a sync with `[STC2]`.** The gate is
+  in-process. A belief write from another process that links a memory item to a
+  concept the sync deletes conflicts at commit in either order: whichever commits
+  second fails with TypeDB's raw `[STC2]` isolation conflict, so the sync (or the
+  belief write) must be retried, and no edge is left on a deleted concept
+  (`a_concept_delete_committed_before_a_racing_source_link`,
+  `a_source_link_committed_before_a_racing_concept_delete`;
+  `verification/quint/sync_vs_beliefs.qnt`).
 - **Cost.** Every sync reads the surface (one closure read per root, then its role
   players and attribute owners) and takes two fingerprints: eleven reads in all with
   mem's three roots, since each fingerprint is one grouped count per measure. With mem
@@ -421,7 +429,12 @@ them. No run holds an async worker for long:
   index update a write starts still finishes when the caller's future is dropped, and
   raises the index's drift flag: another write to the same id may land before it,
   leaving a vector the graph no longer backs, so the next reconciliation checks.
-  Recall's authoritative gate never returns such a vector meanwhile.
+  Recall's authoritative gate never returns such a vector meanwhile. A reconciliation on
+  a handle that is promoted between its superseded check and its take of the shared
+  drift flag lowers that flag until its recheck raises it again. A run on the promoted
+  handle inside that window skips the reconciliation the late update called for, and the
+  run after it reconciles (`verification/quint/README.md`, `supersedeRacingTakeTest`;
+  N44).
 
 Nothing caps the number of concurrent runs or the CPU the sandbox uses in total. A
 spinning guest keeps its share of the workers until its `timeout-ms`: with 50 spinning
@@ -544,18 +557,26 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
     ended continues from the last stamp
     (`stamps_keep_increasing_after_every_router_onto_the_database_is_dropped`). A
     database deleted and recreated under the same name starts a fresh stamper that reads
-    the clock (`a_recreated_database_starts_a_fresh_stamper`). After a
-    restart, or across two processes on one database, a wall clock that went backwards can
-    produce a stamp earlier than a stored one. The skew guard on `supersede` and `retract`
-    then refuses the write and commits nothing, rather than writing an inverted window
-    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
-    process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
-    Equal stamps pass the guard, and `assert_belief`, `contest` and `rests_on` carry no
-    clock step-back guard across processes (owed to N39): a belief asserted at a
-    stepped-back stamp is recorded from that stamp, so an earlier `believed-as-of` read at
-    or after it can change. The memory oracle generates such steps and counts each
-    history read they change as excused rather than failing on it
-    (`memory_matches_the_reference_model`).
+    the clock (`a_recreated_database_starts_a_fresh_stamper`). Any of the five stamped
+    writes (`assert_belief`, `contest`, `rests_on`, `supersede`, `retract`) can be
+    recorded before an instant already stored, each shape a witness of
+    `verification/quint/stamps.qnt` (`S2_noStampBeforeStoredInstant` fails there by
+    design): after a restart whose wall clock went backwards; across two processes whose
+    clocks are skewed; and across two processes with one clock, since a write takes its
+    stamp when it begins and lands when it commits and no gate spans processes, so
+    process B can stamp later and commit before process A commits its earlier stamp.
+    The skew guard on `supersede` and `retract` checks only the closed belief's own open
+    rows: a close stamped before one of them is refused and commits nothing, rather than
+    writing an inverted window
+    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`; the model's
+    `S1_noInvertedWindow` holds and fails without the guard), but a close that passes it
+    can still be recorded before an instant stored on another belief. Two runs in one
+    process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`). Equal
+    stamps pass the guard. A write recorded at an earlier stamp is recorded from that
+    stamp, so an earlier `believed-as-of` read at or after it can change. The memory
+    oracle generates clock steps and counts each history read they change as excused
+    rather than failing on it (`memory_matches_the_reference_model`). A write-path fix
+    is ledger row **N42**.
   - **A refusal for both skew and the world-change window reports the window.** The reason
     is inferred in the order not visible, then window, then concurrent change, then skew,
     so a write that fails both guards is worded as a window refusal. The wording never

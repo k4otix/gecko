@@ -119,3 +119,18 @@ pre-review-extra:
 # test count per test binary, for closing a ledger row (e.g. `just test-counts -p gecko-server`, add `-E 'test(prop)'` to filter)
 test-counts *args:
     cargo nextest list --no-default-features --features cyber --message-format oneline {{args}} | awk '{n[$1]++; t++} END {for (b in n) printf "%6d  %s\n", n[b], b; printf "%6d  total\n", t}' | sort -k2
+
+# ---------- verification (opt-in; never in per-push CI) ----------
+
+# fuzz one target from its committed seeds (nightly + cargo-fuzz); new inputs go to the ignored fuzz/corpus/
+fuzz target secs="60":
+    mkdir -p fuzz/corpus/{{target}}
+    cd fuzz && cargo +nightly fuzz run {{target}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{secs}} -rss_limit_mb=2048 -seed=1
+
+# fuzz every target in turn for `secs` seconds each
+fuzz-all secs="600":
+    for t in okf_parse_concept okf_resolve_path stix_to_okf hnsw_snapshot; do just fuzz "$t" {{secs}} || exit 1; done
+
+# the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify)
+verify-models:
+    scripts/verify-models.sh

@@ -1,0 +1,47 @@
+[package]
+name = "gecko-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gecko-engine = { path = "../core/gecko-engine", default-features = false }
+gecko-semantic-index = { path = "../core/gecko-semantic-index", default-features = false }
+cyber-gecko = { path = "../extensions/cyber-gecko", default-features = false }
+
+# Its own workspace: the fuzz crate builds on nightly with sanitizer flags, outside the
+# root workspace and its per-push checks.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "okf_parse_concept"
+path = "fuzz_targets/okf_parse_concept.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "okf_resolve_path"
+path = "fuzz_targets/okf_resolve_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stix_to_okf"
+path = "fuzz_targets/stix_to_okf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hnsw_snapshot"
+path = "fuzz_targets/hnsw_snapshot.rs"
+test = false
+doc = false
+bench = false
