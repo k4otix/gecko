@@ -28,6 +28,10 @@ scripts/ci-checks.sh list   # every check by name; run any one as scripts/ci-che
 # Test counts per test binary, for docs and ledger rows that quote them:
 just test-counts -p gecko-server
 
+# Opt-in verification, never in per-push CI (dispatch workflow: .github/workflows/verification.yml):
+just verify-models      # Quint models in verification/quint/ (Node; Java for `quint verify`)
+just fuzz <target>      # cargo-fuzz targets in fuzz/ (nightly + cargo-fuzz; fuzz/ is outside the workspace)
+
 # A single test (nextest substring filter, or plain cargo):
 cargo test -p gecko-bin --test mem_recall_e2e_test recall_then_derive --no-default-features -- --test-threads=1
 ```

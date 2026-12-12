@@ -544,18 +544,23 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
     ended continues from the last stamp
     (`stamps_keep_increasing_after_every_router_onto_the_database_is_dropped`). A
     database deleted and recreated under the same name starts a fresh stamper that reads
-    the clock (`a_recreated_database_starts_a_fresh_stamper`). After a
-    restart, or across two processes on one database, a wall clock that went backwards can
-    produce a stamp earlier than a stored one. The skew guard on `supersede` and `retract`
-    then refuses the write and commits nothing, rather than writing an inverted window
-    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`). Two runs in one
-    process never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`).
-    Equal stamps pass the guard, and `assert_belief`, `contest` and `rests_on` carry no
-    clock step-back guard across processes (owed to N39): a belief asserted at a
-    stepped-back stamp is recorded from that stamp, so an earlier `believed-as-of` read at
-    or after it can change. The memory oracle generates such steps and counts each
-    history read they change as excused rather than failing on it
-    (`memory_matches_the_reference_model`).
+    the clock (`a_recreated_database_starts_a_fresh_stamper`). A write can be recorded
+    before an instant already stored in three ways, each a witness of
+    `verification/quint/stamps.qnt` (`S2_noStampBeforeStoredInstant` fails there by
+    design): after a restart whose wall clock went backwards; across two processes whose
+    clocks are skewed; and across two processes with one clock, since a write takes its
+    stamp when it begins and lands when it commits and no gate spans processes, so
+    process B can stamp later and commit before process A commits its earlier stamp.
+    The skew guard on `supersede` and `retract` then refuses the write and commits
+    nothing, rather than writing an inverted window
+    (`a_close_stamped_before_an_open_row_is_refused_and_commits_nothing`; the model's
+    `S1_noInvertedWindow` holds and fails without the guard). Two runs in one process
+    never trip it (`two_runs_in_one_process_never_trip_the_skew_guard`). Equal stamps
+    pass the guard, and `assert_belief`, `contest` and `rests_on` carry no guard: a
+    belief asserted at an earlier stamp is recorded from that stamp, so an earlier
+    `believed-as-of` read at or after it can change. The memory oracle generates clock
+    steps and counts each history read they change as excused rather than failing on it
+    (`memory_matches_the_reference_model`). A write-path fix is ledger row **N42**.
   - **A refusal for both skew and the world-change window reports the window.** The reason
     is inferred in the order not visible, then window, then concurrent change, then skew,
     so a write that fails both guards is worded as a window refusal. The wording never
