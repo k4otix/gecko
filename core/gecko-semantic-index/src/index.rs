@@ -39,6 +39,12 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// is rebuilt on every open.
 const MAX_SNAPSHOT_BYTES: u64 = 4 << 30;
 
+#[cfg(test)]
+thread_local! {
+    /// How many interiors this thread has built, so a test can show a call built none.
+    static EMPTY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Why a warm start replays nothing.
 #[derive(Debug, PartialEq)]
 enum NoWarmStart {
@@ -77,10 +83,25 @@ fn load_snapshot(
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(over(bytes.len() as u64));
+    parse_snapshot_bytes(&bytes, model_id, dim, max_bytes)
+}
+
+/// The entries of the snapshot `bytes` written for `{model_id, dim}`, when they are at
+/// most `max_bytes`, parse, and every entry's vector is valid, as [`load_snapshot`]
+/// reads them from a file.
+fn parse_snapshot_bytes(
+    bytes: &[u8],
+    model_id: &str,
+    dim: usize,
+    max_bytes: u64,
+) -> std::result::Result<Vec<SnapEntry>, NoWarmStart> {
+    let len = bytes.len() as u64;
+    if len > max_bytes {
+        return Err(NoWarmStart::Unusable(format!(
+            "{len} bytes, over the {max_bytes}-byte cap"
+        )));
     }
-    let snap: Snapshot = serde_json::from_slice(&bytes)
+    let snap: Snapshot = serde_json::from_slice(bytes)
         .map_err(|e| NoWarmStart::Unusable(format!("corrupt: {e}")))?;
     if snap.model_id != model_id || snap.dim != dim {
         return Err(NoWarmStart::OtherEmbedder);
@@ -172,6 +193,8 @@ impl Inner {
     }
 
     fn empty(dim: usize) -> Self {
+        #[cfg(test)]
+        EMPTY_BUILDS.with(|n| n.set(n.get() + 1));
         Self {
             hnsw: Self::fresh_hnsw(),
             dim,
@@ -304,6 +327,32 @@ impl HnswIndex {
             path,
             searching_mode_set: AtomicBool::new(false),
         })
+    }
+
+    /// Replays the snapshot `bytes` written for `{model_id, dim}` as a warm start
+    /// would, and returns how many live entries it holds; `0` when the snapshot is
+    /// rejected, without building an index. For fuzzing the snapshot reader: a
+    /// replayed snapshot also runs one search, so the distance sees its vectors.
+    #[doc(hidden)]
+    pub fn replay_snapshot_bytes(
+        bytes: &[u8],
+        model_id: &str,
+        dim: usize,
+        max_bytes: u64,
+    ) -> usize {
+        let Ok(entries) = parse_snapshot_bytes(bytes, model_id, dim, max_bytes) else {
+            return 0;
+        };
+        let mut inner = Inner::empty(dim);
+        for e in entries {
+            inner.insert_entry(e.concept_id, e.meta, e.vector);
+        }
+        if let Some(probe) = inner.entries.values().next().map(|e| e.vector.clone()) {
+            inner.hnsw.set_searching_mode(true);
+            // An entry exists, so the graph holds at least one point: k = 1 is in range.
+            inner.hnsw.search(&probe, 1, params::EF_SEARCH);
+        }
+        inner.entries.len()
     }
 
     /// Stops this handle from writing its file: every later change stays in memory
@@ -615,6 +664,71 @@ mod tests {
     }
     fn v_b() -> Vec<f32> {
         vec![0.0, 1.0, 0.0, 0.0]
+    }
+
+    /// The bytes of a snapshot holding `ids` (each upserted along `v_a`), written by an
+    /// unlocked handle.
+    fn snapshot_bytes(tag: &str, ids: &[&str]) -> (PathBuf, Vec<u8>) {
+        let path = tmp_path(tag);
+        let idx = HnswIndex::open(&path, "m@4", 4).unwrap();
+        for id in ids {
+            idx.upsert(ConceptId::new(*id), &v_a(), meta("u", Visibility::Private))
+                .unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    }
+
+    #[test]
+    fn replay_agrees_with_open_detached() {
+        let (path, bytes) = snapshot_bytes("replay", &["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
+        let replayed = HnswIndex::replay_snapshot_bytes(&bytes, "m@4", 4, MAX_SNAPSHOT_BYTES);
+        assert_eq!(replayed, 3);
+        let opened = HnswIndex::open_detached(&path, "m@4", 4).unwrap();
+        assert_eq!(replayed, opened.len());
+    }
+
+    #[test]
+    fn replay_rejects_a_truncated_snapshot_without_building() {
+        let (_, bytes) = snapshot_bytes("replay-trunc", &["mem/bel/a", "mem/bel/b"]);
+        let before = EMPTY_BUILDS.with(|n| n.get());
+        let replayed = HnswIndex::replay_snapshot_bytes(
+            &bytes[..bytes.len() / 2],
+            "m@4",
+            4,
+            MAX_SNAPSHOT_BYTES,
+        );
+        assert_eq!(replayed, 0);
+        assert_eq!(EMPTY_BUILDS.with(|n| n.get()), before, "no index was built");
+    }
+
+    #[test]
+    fn replay_rejects_another_dim_without_building() {
+        let (_, bytes) = snapshot_bytes("replay-dim", &["mem/bel/a"]);
+        let before = EMPTY_BUILDS.with(|n| n.get());
+        assert_eq!(
+            HnswIndex::replay_snapshot_bytes(&bytes, "m@4", 5, MAX_SNAPSHOT_BYTES),
+            0
+        );
+        assert_eq!(EMPTY_BUILDS.with(|n| n.get()), before, "no index was built");
+    }
+
+    #[test]
+    fn replay_of_an_empty_snapshot_runs_no_search() {
+        let path = tmp_path("replay-empty");
+        let idx = HnswIndex::open(&path, "m@4", 4).unwrap();
+        idx.upsert(
+            ConceptId::new("mem/bel/a"),
+            &v_a(),
+            meta("u", Visibility::Private),
+        )
+        .unwrap();
+        idx.remove(ConceptId::new("mem/bel/a")).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            HnswIndex::replay_snapshot_bytes(&bytes, "m@4", 4, MAX_SNAPSHOT_BYTES),
+            0
+        );
     }
 
     #[test]
@@ -1440,6 +1554,16 @@ mod prop_tests {
             let cap = if cap_below { len - 1 } else { len };
 
             let got = load_snapshot(&path, "m", DIM, cap);
+            let entry = |e: &SnapEntry| (e.concept_id.clone(), e.meta.clone(), e.vector.clone());
+            let parsed = parse_snapshot_bytes(&bytes, "m", DIM, cap);
+            match (&got, &parsed) {
+                (Ok(a), Ok(b)) => prop_assert_eq!(
+                    a.iter().map(entry).collect::<Vec<_>>(),
+                    b.iter().map(entry).collect::<Vec<_>>()
+                ),
+                (Err(a), Err(b)) => prop_assert_eq!(a, b),
+                _ => prop_assert!(false, "load and parse disagree"),
+            }
             match (cap_below, flaw, &got) {
                 (true, _, Err(NoWarmStart::Unusable(why))) => {
                     prop_assert!(why.contains("cap"), "{}", why)
