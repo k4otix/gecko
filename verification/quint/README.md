@@ -96,3 +96,34 @@ that leaves the watermark unchanged, which `mem-gecko` does not make today.
 Random simulation reaches the deep scenarios (the recursive promotion) rarely: the
 `I7` mutation was caught on the witness path, not by `quint run`. Bounded `quint verify`
 is what covers them exhaustively.
+
+## `stamps.qnt`
+
+Recorded-time stamps across processes and restarts. Two processes, two beliefs, clocks
+up to 8 ticks, steps back of 1–3; `max_steps` 20.
+
+| Action | Rust |
+|---|---|
+| `begin` | `WriteStamper::stamp` (`core/gecko-engine/src/db/write_stamp.rs`): `max(clock, last + 1)`, or the clock with no `last`; one per process at a time under its write gate (`SharedConnection::write_lane`) |
+| `commit` | the write transaction's commit; `supersede` and `retract` carry `skew_guard` (`core/mem-gecko/src/tql.rs`), checked against what is stored then |
+| `restart` | a new process: no `last`, no write in flight |
+| `tick`, `stepBack` | the wall clocks: both advance together; one may step back |
+
+| Invariant | Expect | Meaning |
+|---|---|---|
+| `S1_noInvertedWindow` | hold | every closed `belief-validity` row closes at or after it opened |
+| `S2_noStampBeforeStoredInstant` | **fail** | no write is recorded before an instant already stored |
+
+S2 fails for `assert_belief`, `contest` and `rests_on`, which carry no guard, in three
+shapes, one witness each:
+
+- a restart whose clock stepped back (`stepBackAcrossRestartAcceptedByAssertTest`);
+- two processes with skewed clocks (`twoProcessesWithSkewedClocksTest`);
+- two processes with **one** clock: process A stamps, process B stamps later and
+  commits, then A commits its earlier stamp (`interleavedStampAndCommitWithSyncedClocksTest`).
+  Stamping and committing are separate steps and no gate spans processes, so this
+  needs no clock fault at all.
+
+`supersede` and `retract` refuse the stepped-back close instead
+(`stepBackAcrossRestartRefusedBySkewGuardTest`), which is why S1 holds; removing the
+guard makes S1 fail. Per the N39 ruling R2 this is documented, not fixed.
