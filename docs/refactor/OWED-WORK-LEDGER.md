@@ -43,8 +43,11 @@ The user's working process, in order. Each step waits for the one before.
      picks one.
    - Write `docs/superpowers/specs/<date>-<topic>-design.md`. It is short for a small item,
      and full for an M item, which also gets a builder check by a fresh subagent.
-   - Wait for the user's approval of the doc. When the user pastes another reviewer's
-     findings, verify each one against the code before folding it in.
+   - Wait for the user's approval of the doc.
+   - The row gets a spec review when it has an **Open:** clause or the design touches a
+     schema, an invariant or an S1–S5 tier. The handoff and the review pass through
+     `.superpowers/sdd/<item>/` ([`REVIEW-HANDOFF.md`](./REVIEW-HANDOFF.md)); verify each
+     finding against the code before folding it in.
 2. **Plan.**
    - Use the writing-plans skill to write `docs/superpowers/plans/<date>-<topic>.md`.
    - Fable reviews the plan, and its findings are folded in.
@@ -56,11 +59,13 @@ The user's working process, in order. Each step waits for the one before.
    - The SDD ledger lives at `.superpowers/sdd/<plan-basename>/progress.md`, which git
      ignores. It records each task's completion and every `Ruling:`.
 4. **Final review.**
-   - Fable reviews the whole branch from the review package.
+   - `just pre-review` passes, then Fable reviews the whole branch from the review package.
+     An external code review goes through the mailbox in
+     [`REVIEW-HANDOFF.md`](./REVIEW-HANDOFF.md).
    - Re-grade each finding by what a person using the software would get. Critical and
      Important findings get one fix pass, each fix tested failing first, then the full suite.
-   - Minors are deferred and listed in the PR body. The user may later ask to "do the
-     minors".
+   - Each minor is fixed in this item by default. One large enough to need its own row is
+     deferred: listed in the PR body and added to the ledger.
 5. **PR.**
    - Open it against `main`. The body lists the rulings, the deferred minors and the tests,
      and ends with the session's attribution line.
@@ -69,17 +74,15 @@ The user's working process, in order. Each step waits for the one before.
      cyber-on)" and "Model revision bump gate". Don't wait for CodeQL.
 6. **Close the item here.**
    - Move the row to [Landed since the review](#landed-since-the-review), naming its design
-     doc and its pinning tests.
+     doc and its pinning tests. Any test count it quotes comes from `just test-counts`.
    - Update `KNOWN-LIMITATIONS.md`.
    - Do this in the item's own PR.
 
 ### Standing rules not in `CLAUDE.md`
 
-- **Gates before every commit.** Check each by its own exit code, never through a pipe:
-  - `cargo fmt --all -- --check`;
-  - `cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings`;
-  - the same with `--features cyber`;
-  - the js-sandbox wasm clippy when the guest changes.
+- **Gates before every commit.** `just lint` (fmt, every clippy configuration CI runs, and
+  the structural guards); `just pre-review` before a review or a push. Check the exit code,
+  never through a pipe.
 - **The suite runs one test at a time:**
   `cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber -j 1`.
   TypeDB 3.15 runs on `127.0.0.1:1729`. Never touch the database named `gecko`, and never
