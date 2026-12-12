@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: Seconds to fuzz each target
+        description: Seconds to fuzz each target (at most 3600)
         default: "600"
 
 permissions:
@@ -19,6 +19,7 @@ env:
 jobs:
   models:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       # Rows marked verify=yes in verification/quint/manifest.tsv must run Apalache.
       VERIFY_REQUIRED: "1"
@@ -44,6 +45,7 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -61,12 +63,17 @@ jobs:
         with:
           tool: just,cargo-fuzz
 
+      - name: Check the fuzz crate builds
+        run: cd fuzz && cargo +nightly fuzz check
+
       - name: Fuzz ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
           FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
-          [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] || { echo "fuzz_seconds must be a number"; exit 1; }
+          if ! [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] || (( FUZZ_SECONDS > 3600 )); then
+            echo "fuzz_seconds must be a whole number of at most 3600"; exit 1
+          fi
           just fuzz "$TARGET" "$FUZZ_SECONDS"
 
       - name: Keep the crash input

@@ -713,6 +713,18 @@ mod tests {
         assert_eq!(EMPTY_BUILDS.with(|n| n.get()), before, "no index was built");
     }
 
+    /// Regression: a snapshot written for another model is rejected without building.
+    #[test]
+    fn replay_rejects_another_model_without_building() {
+        let (_, bytes) = snapshot_bytes("replay-model", &["mem/bel/a"]);
+        let before = EMPTY_BUILDS.with(|n| n.get());
+        assert_eq!(
+            HnswIndex::replay_snapshot_bytes(&bytes, "other@4", 4, MAX_SNAPSHOT_BYTES),
+            0
+        );
+        assert_eq!(EMPTY_BUILDS.with(|n| n.get()), before, "no index was built");
+    }
+
     #[test]
     fn replay_of_an_empty_snapshot_runs_no_search() {
         let path = tmp_path("replay-empty");
