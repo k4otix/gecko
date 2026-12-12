@@ -95,11 +95,13 @@ The I4 the plan named ("one handle per slot, a unique cached slot") holds by the
 model's construction (a `OnceCell` slot is set once; the cache has one entry), so I4
 checks instead that an empty cached slot strands no saver.
 
-Witnesses (`open_index_test.qnt`, 8): `contentionThenPromotionTest`,
+Witnesses (`open_index_test.qnt`, 12): `contentionThenPromotionTest`,
 `evictionDuringOpenTest`, `lostPromotionRecursesTest`,
+`contendedRecursionServesItsTargetTest`,
 `supersededWriteReconciledViaDropTest` (through the promoted handle's reconcile),
 `reconcileCancelledMidwayTest`, `cancelledOpenLeavesEmptySlotTest`,
-`partialReconcileTest`, `lateAbandonedUpsertTest`.
+`partialReconcileTest`, `lateAbandonedUpsertTest`, `cancelAfterLateLandingTest`,
+`failAfterLateLandingTest`, `supersedeRacingTakeTest`.
 
 **`I4strong` is accepted.** Its counterexample is an opener cancelled inside
 `get_or_try_init` with no other waiter: `forget_unopened` never runs, so the empty
