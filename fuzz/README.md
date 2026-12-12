@@ -42,3 +42,15 @@ copy the input into `seeds/<target>/`.
 
 `Cargo.lock` here is outside `cargo audit`, `cargo deny` and Dependabot, which cover the
 root only. Run `cargo update` in this directory before a dispatch run.
+
+## Runs
+
+`just fuzz-all 600` on 2026-12-12 (Apple silicon, local): every target ran 601 s with
+no crash, leak or OOM.
+
+| Target | Executions | exec/s | Coverage | Corpus entries | Peak RSS |
+|---|---|---|---|---|---|
+| `okf_parse_concept` | 3,722,639 | 6,194 | 10,557 | 7,879 | 648 MB |
+| `okf_resolve_path` | 5,586,477 | 9,295 | 227 | 257 | 737 MB |
+| `stix_to_okf` | 15,479,480 | 25,756 | 2,214 | 1,965 | 655 MB |
+| `hnsw_snapshot` | 18,102,285 | 30,120 | 3,699 | 2,854 | 432 MB |

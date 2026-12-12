@@ -17,6 +17,9 @@ violation, a `fail` row must report one; any other quint output is an error. A f
 row's trace is written to `traces/` (git-ignored). Quint is pinned to 0.35.0 through
 `npx`.
 
+A full `just verify-models` took 90 s locally (2026-12-12): 13 witnesses, 12 seeded
+runs, no `verify` rows.
+
 `verify=yes` is set on no row yet: Apalache could not be run where the models were
 written (no Java). The dispatch workflow installs Java 17 and sets
 `VERIFY_REQUIRED=1`, so a row switched to `yes` is checked there.
