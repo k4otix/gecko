@@ -5,12 +5,13 @@ per-push CI. It needs the nightly toolchain and `cargo install cargo-fuzz --lock
 
 ```bash
 just fuzz <target> [secs]   # one target, 60 s by default
-just fuzz-all [secs]        # every target, 600 s each by default
+just fuzz-all [secs]        # every target `cargo fuzz list` names, 600 s each by default
 ```
 
 Each run reads the committed seeds in `seeds/<target>/` and writes the inputs it finds
-to `corpus/<target>/` (git-ignored), with `-rss_limit_mb=2048 -seed=1`. The bar for a
-release of N39's verification is 10 minutes per target with no crash, leak or OOM.
+to `corpus/<target>/` (git-ignored), with `-rss_limit_mb=2048 -seed=1`, and passes
+`dicts/<target>.dict` when that file exists. The bar is 10 minutes per target with no
+crash, leak or OOM.
 
 | Target | Feeds | Asserts |
 |---|---|---|
@@ -18,6 +19,10 @@ release of N39's verification is 10 minutes per target with no crash, leak or OO
 | `okf_resolve_path` | one value to `okf::linker::resolve_path` from `b`, `a/b` and `a/b/c` | no panic; no result starts with `/`; a non-empty result has no `""`, `.` or `..` segment; no result holds a NUL |
 | `stix_to_okf` | one STIX bundle (lossy UTF-8) to `cyber_gecko::stix::to_okf` | no panic |
 | `hnsw_snapshot` | snapshot bytes to `HnswIndex::replay_snapshot_bytes(_, "fuzz-model", 4, 1 MiB)` | no panic |
+| `mem_guest_args` | byte 0 picks a `MemHostFn`; the rest to `wasm_executor::decode_guest_args`, then `mem_host::bind_mem_call` with a fixed `RunContext`, then that function's `parse_*` | the stamp is the context's and no reserved provenance key survives it; an accepted payload is an object holding only `allowed_keys(func)` and no host-stamped time key; a refusal has a message |
+| `cyber_guest_args` | byte 0 picks one of `detect::DETECT_FNS`; the rest to `decode_guest_args`, then `detect::decode_detect_args` | accepted args are an object holding only `detect_arg_names(func)`; a refusal has a message |
+| `sensor_file` | UTF-8 bytes to `cyber_gecko::sensors::parse`, then `to_okf(_, "sensors")` | every sensor name is valid; `1 + sensors` concepts, with distinct ids |
+| `guest_output` | stdout bytes to `wasm_executor::decode_guest_output` | a script error has a non-blank message; an invalid-output refusal quotes at most `MAX_QUOTED_OUTPUT_LEN` bytes, which start the trimmed output |
 
 The sources are fixed and valid for `okf_resolve_path` because `resolve_path` copies a
 source's directory segments unchecked, trusting `file_to_concept_id`.
@@ -30,6 +35,24 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
   helper, and one with an indicator and an SCO.
 - `hnsw_snapshot`: 0-, 1- and 5-entry snapshots for `("fuzz-model", 4)`, written once by
   `HnswIndex::open` with `upsert`/`remove`.
+- `mem_guest_args`: one payload per `mem.*` function, in the shapes of `mem_host.rs`'s
+  tests, plus one carrying reserved and host-stamped keys. Byte 0 is the raw
+  `MemHostFn::all()` index (`\x00`–`\x06`).
+- `cyber_guest_args`: one call per detect function, in the shapes of
+  `gecko-bin/tests/cyber_detect_test.rs` and the sample playbooks, plus a misspelt
+  `visiblity`. Byte 0 is the raw `DETECT_FNS` index (`\x00`–`\x05`).
+- `sensor_file`: the sensor files of `gecko-bin/tests/cyber_sensors_sync_test.rs`, and one
+  using a YAML anchor.
+- `guest_output`: the envelopes of `wasm_executor.rs`'s `read_guest_output` tests, and
+  1,025 bytes of invalid UTF-8 with an `é` across the 1024-byte quote cut.
+
+## Dictionaries
+
+`dicts/<target>.dict`, in libFuzzer syntax: one quoted token per line, with `\"`, `\\`
+and `\xNN` escapes. They hold the key names and enum values each decoder accepts
+(`mem_guest_args`, `cyber_guest_args`), the sensor file's field names and YAML anchor
+syntax (`sensor_file`), and the envelope openings (`guest_output`). The other targets
+have none.
 
 ## A crash
 

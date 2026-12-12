@@ -122,14 +122,14 @@ test-counts *args:
 
 # ---------- verification (opt-in; never in per-push CI) ----------
 
-# fuzz one target from its committed seeds (nightly + cargo-fuzz); new inputs go to the ignored fuzz/corpus/
+# fuzz one target from its committed seeds and its dictionary, if any (nightly + cargo-fuzz); new inputs go to the ignored fuzz/corpus/
 fuzz target secs="60":
     mkdir -p fuzz/corpus/{{target}}
-    cd fuzz && cargo +nightly fuzz run {{target}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{secs}} -rss_limit_mb=2048 -seed=1
+    cd fuzz && cargo +nightly fuzz run {{target}} corpus/{{target}} seeds/{{target}} -- -max_total_time={{secs}} -rss_limit_mb=2048 -seed=1 $([ -f dicts/{{target}}.dict ] && echo -dict=dicts/{{target}}.dict)
 
-# fuzz every target in turn for `secs` seconds each
+# fuzz every target `cargo fuzz list` names, in turn, for `secs` seconds each
 fuzz-all secs="600":
-    for t in okf_parse_concept okf_resolve_path stix_to_okf hnsw_snapshot; do just fuzz "$t" {{secs}} || exit 1; done
+    targets=$(cd fuzz && cargo +nightly fuzz list) || exit 1; for t in $targets; do just fuzz "$t" {{secs}} || exit 1; done
 
 # the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify)
 verify-models:

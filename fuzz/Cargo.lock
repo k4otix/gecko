@@ -1056,8 +1056,10 @@ version = "0.0.0"
 dependencies = [
  "cyber-gecko",
  "gecko-engine",
+ "gecko-extension-api",
  "gecko-semantic-index",
  "libfuzzer-sys",
+ "serde_json",
 ]
 
 [[package]]

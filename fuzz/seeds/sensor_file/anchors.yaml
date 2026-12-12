@@ -1,0 +1,4 @@
+platforms: &p [Windows]
+sensors:
+  - name: a
+    platforms: *p
