@@ -120,8 +120,8 @@ a key check modelled on mem's `check_payload`.
 ### Task 2: `parse_recall` and the mem key tables
 
 **Files:**
-- Modify: `core/gecko-engine/src/sandbox/mem_host.rs` (`RESERVED_PROVENANCE_KEYS` :114,
-  `HOST_STAMPED_TIME_KEYS` :118, `allowed_keys` :407, `dispatch_mem_recall` :928, tests)
+- Modify: `core/gecko-engine/src/sandbox/mem_host.rs` (`RESERVED_PROVENANCE_KEYS` :113,
+  `HOST_STAMPED_TIME_KEYS` :117, `allowed_keys` :407, `dispatch_mem_recall` :928, tests)
 
 **Interfaces:**
 - Produces:
@@ -181,7 +181,8 @@ a key check modelled on mem's `check_payload`.
   - `detect_args_must_be_an_object`: each of the six with `json!(null)`, `json!([])` and
     `json!("s")` is `Err`, and the message contains "must be a JSON object".
   - `the_unknown_argument_is_named_before_a_missing_one`: `claim` with `{"zz":1}` gives an
-    error that contains `"zz"` and not `logic_id`.
+    error that contains `"zz"` and does not contain `missing required` (the refusal's
+    "it accepts" list names `logic_id`, so test for the missing-field wording instead).
   - `decode_detect_args_accepts_each_function`: each reader with `{}` is `Ok`. `claim`,
     `disposition` and `precision` with the existing valid args from the tests at :1448 are
     `Ok`. `("nope", {})` and `("nope", json!(1))` both give `"unknown detect function \"nope\""`.
@@ -200,18 +201,22 @@ a key check modelled on mem's `check_payload`.
   - `dispatch` matches on `DetectCall`, and its `other =>` arm moves into
     `decode_detect_call`.
   - `decode_detect_args` maps the result to `()`.
-  - Re-export the three `pub` items beside the existing `pub use` lines.
+  - The three `pub` items are defined in `detect/mod.rs`, so they are already
+    `cyber_gecko::detect::*`; add no `pub use` for them.
 - [ ] **Step 4: Run the module's suite.** All pass, including
   `claim_arguments_are_checked_in_their_documented_order`.
-- [ ] **Step 5: Extend the Tier-2 test.** In `detect_rejects_bad_input_instead_of_fabricating`,
-  call `seed_detection_graph(&test_db)` after `apply_schemas`, so `LOGIC_ID` and
+- [ ] **Step 5: Extend the Tier-2 test, failing first.** Write it together with Step 1, and
+  when TypeDB is up run it at Step 2: it fails, because today the claim is written. In
+  `detect_rejects_bad_input_instead_of_fabricating`, replace `apply_schemas(&test_db)` with
+  `seed_detection_graph(&test_db)`, which applies the three schemas itself
+  (`gecko-bin/tests/common/stix_objects.rs:51`), so `LOGIC_ID` and
   `attack::TECHNIQUE_ATTACK_ID` exist and the claim would otherwise succeed. Clone `graph`
   before it moves into `cyber_extension_callback`, and take `belief_count(&graph)` before.
   The claim uses those two ids. Assert that a `claim` with valid args plus
   `"visiblity":"shared"` is `Err` containing `"visiblity"`, and that `belief_count` is
   unchanged.
   Run: `cargo nextest run -p gecko-bin --no-default-features --features cyber --test cyber_detect_test detect_rejects_bad_input -j 1`.
-  This needs TypeDB; when none is up, record it as not run. Expected: PASS.
+  This needs TypeDB; when none is up, record it as not run. Expected after Step 3: PASS.
 - [ ] **Step 6: Update the README.**
   - Under the `claim`, `disposition` and `precision` tables: "Any other argument is
     refused, naming it."
@@ -224,7 +229,7 @@ a key check modelled on mem's `check_payload`.
 ### Task 4: The four fuzz targets, seeds, dictionaries and recipes
 
 **Files:**
-- Modify: `fuzz/Cargo.toml`, `justfile` (:125–:132), `.github/workflows/verification.yml`
+- Modify: `fuzz/Cargo.toml`, `fuzz/Cargo.lock` (rewritten by `cargo fuzz check`), `justfile` (:125–:132), `.github/workflows/verification.yml`
   (matrix), `fuzz/README.md`
 - Create:
   - `fuzz/fuzz_targets/{mem_guest_args,cyber_guest_args,sensor_file,guest_output}.rs`
@@ -242,22 +247,30 @@ a key check modelled on mem's `check_payload`.
 - [ ] **Step 1: Add dependencies and bins** to `fuzz/Cargo.toml`:
   - `gecko-extension-api = { path = "../core/gecko-extension-api", default-features = false }`;
   - `serde_json = "1"`;
-  - `chrono` only if `RunContext::new` needs a `DateTime` the API does not re-export;
   - four `[[bin]]` blocks in the existing shape.
 - [ ] **Step 2: Write the targets.** The assertions are the design's Targets table, verbatim.
   - `mem_guest_args` builds one `RunContext::new(ActorId::new("fuzz"),
-    ProvenanceSource::ExecutableDoc { concept_id: ConceptId::new("fuzz/doc") }, <fixed
-    epoch instant>)` per input. Inputs are cheap, so it needs no `static`.
-  - The `guest_output` quote assertion:
-    - skip a message equal to "guest wrote no output";
-    - otherwise strip the prefix and any trailing `…`;
+    ProvenanceSource::ExecutableDoc { concept_id: ConceptId::new("fuzz/doc") }, DateTime::default())` (the
+    epoch; `DateTime` is re-exported by `gecko-extension-api`, so no `chrono` dependency) per
+    input. Inputs are cheap, so it needs no `static`.
+  - Both selector targets start with
+    `let Some((&sel, rest)) = data.split_first() else { return };`, then index
+    `MemHostFn::all()[sel as usize % 7]` or `DETECT_FNS[sel as usize % 6]`.
+  - `guest_output` branches on the `FailureKind`, never on the message, because a `Script`
+    error carries any guest string (`{"err":"guest output is not JSON: x"}` is a `Script`).
+    `FailureKind` is `#[non_exhaustive]`, so the match needs a `_ => panic!` arm.
+    - `Script`: assert the message is non-blank.
+    - `InvalidOutput`: the message is "guest wrote no output", or it starts with one of the
+      two prefixes. Strip the prefix and any trailing `…`;
     - assert `quote.len() <= MAX_QUOTED_OUTPUT_LEN`, and that
       `String::from_utf8_lossy(data).trim().starts_with(quote)`.
 - [ ] **Step 3: Seeds.** One file per input, named for its source, from the sources the
   design lists. The first byte of each `mem_guest_args` seed is the `MemHostFn::all()`
-  index, and of each `cyber_guest_args` seed the `DETECT_FNS` index.
+  index, and of each `cyber_guest_args` seed the `DETECT_FNS` index, as a raw byte
+  (`\x00`–`\x06`), not an ASCII digit.
 - [ ] **Step 4: Dictionaries.** Use the design's lists, one quoted token per line in
-  libFuzzer syntax (`"logic_id"`).
+  libFuzzer syntax (`"logic_id"`). Escape `"` and `\` inside a token: `{"ok":` is written
+  `"{\"ok\":"`. A malformed line makes libFuzzer exit at startup.
 - [ ] **Step 5: Recipes.**
   - `just fuzz` adds `$( [ -f dicts/{{target}}.dict ] && echo -dict=dicts/{{target}}.dict )`
     to the libFuzzer args.
@@ -270,8 +283,8 @@ a key check modelled on mem's `check_payload`.
   libFuzzer logs `Dictionary: N entries`.
 - [ ] **Step 7: Update `fuzz/README.md`** with the four target rows, the seeds and
   dictionaries sections, and a note that `fuzz-all` reads `cargo fuzz list`.
-- [ ] **Step 8: Commit.** Run `just lint`, then `git add` each new and changed path by name
-  and commit: `test(fuzz): targets for guest args, guest output and sensor files`.
+- [ ] **Step 8: Commit.** Run `just lint`, then `git add` each new and changed path by name,
+  `fuzz/Cargo.lock` included, and commit: `test(fuzz): targets for guest args, guest output and sensor files`.
 
 ### Task 5: The 10-minute runs
 
@@ -289,7 +302,8 @@ a key check modelled on mem's `check_payload`.
 - [ ] **Step 3: Record the runs.** Add the four new rows to `fuzz/README.md`'s Runs table,
   dated, from libFuzzer's final stats (executions, exec/s, coverage, corpus entries, peak
   RSS).
-- [ ] **Step 4: Commit.** Stage `fuzz/README.md`, plus any seeds and fixes, and commit:
+- [ ] **Step 4: Commit.** Stage `fuzz/README.md`, plus any seeds, fixes and
+  `docs/refactor/KNOWN-LIMITATIONS.md` if Step 2 changed it, and commit:
   `docs(fuzz): ten-minute runs of the N43 targets`.
 
 ### Task 6: Close the item

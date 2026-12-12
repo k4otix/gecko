@@ -101,7 +101,7 @@ function is `unknown detect function {func:?}` whatever its args. It then runs
 - The key check runs before every field check, as mem's does. A payload with both an
   unknown key and a missing `logic_id` names the unknown key.
 - Callers checked on `main`: every repository call of a detect function passes only
-  accepted keys (the sample playbooks, `cyber_detect_test.rs`, `multi_bundle_test.rs`,
+  accepted keys (the sample playbooks, `cyber_detect_test.rs`, `cyber_stix_sync_test.rs`, `multi_bundle_test.rs`,
   `belief_tier_reconciliation_test.rs`). The runtime, MCP and HTTP surfaces build
   `ClaimRequest`/`DispositionRequest`/`PrecisionRequest` from typed values, so this change
   does not reach them.
