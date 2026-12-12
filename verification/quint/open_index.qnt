@@ -276,7 +276,8 @@ module open_index {
         s' = setTask(newHandle(s, hd(k.target).drift, true), t,
                      { ...k, pc: "SwapIn", fresh: f })
       else
-        s' = setTask(releaseProbes(s, t), t, { ...k, pc: "RecLock", probes: List() }),
+        s' = setTask(releaseProbes(s, t), t,
+                     { ...k, pc: "RecLock", probes: List(), h: k.target }),
     }
 
   // `swap_in`: install the fresh handle in a new slot, mark the old superseded,

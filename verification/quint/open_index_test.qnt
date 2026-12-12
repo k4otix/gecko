@@ -1,6 +1,6 @@
 // Reachability witnesses for open_index.qnt: each run drives one scenario to its
 // end state, so an invariant cannot pass only because the scenario is unreachable.
-// witnesses: 8
+// witnesses: 12
 module open_index_test {
   import open_index.* from "./open_index"
 
@@ -166,6 +166,117 @@ module open_index_test {
       .expect(and {
         s.index.get(0).contains(1),
         not(s.present.contains(1)),
+        s.drifts.get(0),
+        I3_noLostDrift,
+      })
+
+  // As in lostPromotionRecursesTest, the lost swap recurses on the cached handle 2;
+  // another process takes the lock first, so the recursion serves handle 2, the
+  // handle it was asked to promote, not the outer call's evicted handle 0.
+  run contendedRecursionServesItsTargetTest =
+    init
+      .then(otherLock)
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(otherUnlock)
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go"))         // PromoteCheck: fresh 1 takes the lock -> SwapIn
+      .then(act(2, "evict")).then(act(2, "go")).then(act(2, "go"))  // evict handle 0
+      .then(act(2, "run")).then(act(2, "go")).then(act(2, "ok"))    // handle 2, detached
+      .then(act(2, "go"))         // Settle -> RecLock
+      .then(act(1, "go"))         // SwapIn lost: detach fresh 1 -> SwapLost
+      .then(act(1, "go"))         // SwapLost: recurse on handle 2 -> Promote
+      .then(act(1, "go"))         // Promote: probe of handle 2
+      .then(otherLock)
+      .then(act(1, "go"))         // PromoteCheck: contended -> RecLock
+      .expect(and {
+        tk(1).pc == "RecLock",
+        tk(1).h == 2,
+      })
+
+  // After lateAbandonedUpsertTest's late landing, the handle's watermark is current
+  // and only the flag says it is stale. A reconciliation that takes the flag and is
+  // then cancelled must raise it again (`DueUnlessDone`).
+  run cancelAfterLateLandingTest =
+    init
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "go")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "ok"))
+      .then(act(0, "go")).then(act(0, "cancel"))
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))
+      .then(act(1, "del")).then(act(1, "ok")).then(act(1, "go"))
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))
+      .then(act(0, "ok"))         // the late landing: handle 0 in step by watermark only
+      .then(act(2, "run")).then(act(2, "go")).then(act(2, "go"))  // IdxInit, Settle
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go"))         // RecLock .. RecRecheck: the flag is taken -> RecEnum
+      .then(act(2, "cancel"))     // RecEnum cancelled
+      .expect(and {
+        s.index.get(0).contains(1),
+        s.drifts.get(0),
+        I3_noLostDrift,
+      })
+
+  // The same state, with the reconciliation failing: its error raises the flag.
+  run failAfterLateLandingTest =
+    init
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "go")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "ok"))
+      .then(act(0, "go")).then(act(0, "cancel"))
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))
+      .then(act(1, "del")).then(act(1, "ok")).then(act(1, "go"))
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))
+      .then(act(0, "ok"))         // the late landing: handle 0 in step by watermark only
+      .then(act(2, "run")).then(act(2, "go")).then(act(2, "go"))  // IdxInit, Settle
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go"))         // RecLock .. RecRecheck: the flag is taken -> RecEnum
+      .then(act(2, "go"))         // RecEnum
+      .then(act(2, "fail"))
+      .expect(and {
+        s.index.get(0).contains(1),
+        s.drifts.get(0),
+        I3_noLostDrift,
+      })
+
+  // Run 0 checks that detached handle 0 is not superseded and pauses before taking
+  // the shared flag. Run 1 promotes handle 0 to handle 1 and reconciles it; its
+  // upsert of item 1 is abandoned; run 2 reconciles item 1 in, removes it and
+  // reconciles at the watermark; the abandoned upsert then lands on handle 1 and
+  // raises the flag. Run 0's take lowers that flag: until its recheck sees the
+  // supersede and raises it again, handle 1 would skip its reconciliation with a
+  // stale item (I3 fails in that window), and after the recheck it would not.
+  run supersedeRacingTakeTest =
+    init
+      .then(otherLock)
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "go"))  // RecLock, RecRead, RecTake
+      .then(otherUnlock)
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go"))  // promotes: handle 1 cached, 0 superseded
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))  // handle 1 clean
+      .then(act(1, "go")).then(act(1, "cancel"))  // Write item 1; Hook abandoned
+      .then(act(2, "run")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "ok"))  // item 1 reconciled in
+      .then(act(2, "del")).then(act(2, "ok")).then(act(2, "go"))  // item 1 removed
+      .then(act(2, "run")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "go")).then(act(2, "go"))
+      .then(act(2, "go")).then(act(2, "go")).then(act(2, "ok"))  // clean at the watermark
+      .then(act(1, "ok"))         // the late landing on handle 1 raises the flag
+      .then(all { assert(s.index.get(1).contains(1) and s.drifts.get(0)), act(0, "go") })  // RecTakeFlag
+      .then(all { assert(not(I3_noLostDrift)), act(0, "go") })  // RecRecheck
+      .expect(and {
+        s.handles.get(0).superseded,
+        s.index.get(1).contains(1),
         s.drifts.get(0),
         I3_noLostDrift,
       })

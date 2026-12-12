@@ -429,7 +429,12 @@ them. No run holds an async worker for long:
   index update a write starts still finishes when the caller's future is dropped, and
   raises the index's drift flag: another write to the same id may land before it,
   leaving a vector the graph no longer backs, so the next reconciliation checks.
-  Recall's authoritative gate never returns such a vector meanwhile.
+  Recall's authoritative gate never returns such a vector meanwhile. A reconciliation on
+  a handle that is promoted between its superseded check and its take of the shared
+  drift flag lowers that flag until its recheck raises it again. A run on the promoted
+  handle inside that window skips the reconciliation the late update called for, and the
+  run after it reconciles (`verification/quint/README.md`, `supersedeRacingTakeTest`;
+  N44).
 
 Nothing caps the number of concurrent runs or the CPU the sandbox uses in total. A
 spinning guest keeps its share of the workers until its `timeout-ms`: with 50 spinning

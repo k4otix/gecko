@@ -32,8 +32,9 @@ row from passing only because the walks never get near the behaviour it is about
 The semantic-index handle protocol of one runtime over one database
 (`gecko-runtime/src/ops/resources.rs`, `gecko-runtime/src/ops/mod.rs`,
 `core/mem-gecko/src/writer/index.rs`). Three tasks; at most 5 handles; 3 commits by
-the runtime's runs and 1 by another process; `max_steps` 60 (the longest witness is
-about 40 steps, and two coverage rows are first reached between 40 and 60).
+the runtime's runs and 1 by another process; `max_steps` 60 (two coverage rows are first
+reached between 40 and 60; the longest witness, `supersedeRacingTakeTest`, is about 55
+steps).
 
 | `pc` / action | Rust |
 |---|---|
@@ -78,6 +79,18 @@ Abstractions:
 | `I7_unlockBeforeRecurse` | hold | `swap_in` detaches its fresh handle before recursing; the ghost is set in the step that recurses, so it guards the model against reordering the two |
 | `R_noHook`, `R_noRemoval`, `R_noPartialReconcile`, `R_noLateLanding`, `R_noPromotion`, `R_noChangedRunOnSupersededHandle`, `R_noTwoProbes` | **fail** | coverage |
 
+**I3 and I5 have a known counterexample the walks do not reach.** `reconcile_if_stale`
+checks that its handle is not superseded, then takes the shared flag. A promotion can
+land between the two, and an abandoned update can then land on the promoted handle
+once its watermark is current, raising the flag. The take lowers that flag again, and
+until the recheck that follows puts it back, the promoted handle would skip its
+reconciliation while out of step with the graph. `supersedeRacingTakeTest` drives this
+path: it asserts that I3 fails in that window and holds after the recheck. The Rust has
+the same window between `self.drift.take()` and the second `is_superseded()`. A run
+that reads the promoted handle inside the window uses the stale index for that run, and
+the next run reconciles it. The manifest's `hold` for I3 and I5 is what 20,000 seeded
+walks show, not a claim that no path breaks them.
+
 The I4 the plan named ("one handle per slot, a unique cached slot") holds by the
 model's construction (a `OnceCell` slot is set once; the cache has one entry), so I4
 checks instead that an empty cached slot strands no saver.
@@ -103,20 +116,29 @@ seed, 50,000 samples and 60 steps:
 | every flag raise is a no-op | `I3` |
 | a partial reconciliation raises no flag | `I3`, `I5` |
 | an abandoned update that lands late raises no flag | `I3` on the `lateAbandonedUpsertTest` path (a stale removed item stays), not by the walks |
+| a cancelled reconciliation raises no flag (`DueUnlessDone`) | `I3` on `cancelAfterLateLandingTest`, and `reconcileCancelledMidwayTest`'s flag check; not by the walks |
+| a failed reconciliation raises no flag | `I3` on `failAfterLateLandingTest`, not by the walks |
+| `reconcile_if_stale` drops its superseded recheck | `I3` on `supersedeRacingTakeTest`, not by the walks |
+| a contended recursive promotion serves the outer call's handle, not its target | `contendedRecursionServesItsTargetTest` |
 | a lost swap keeps its fresh handle attached | `I2b`, `I7` |
 | eviction does not detach | `I2b` |
 | `detach` keeps the file lock | `I1` |
-| a failed hook, an abandoned caller, a cancelled reconciliation, or `RunIndex::drop` raises no flag | not caught |
-| `reconcile_if_stale` drops its superseded recheck, or caches the watermark after a clean finish with the flag raised | not caught |
+| a failed hook, an abandoned caller's immediate raise, or `RunIndex::drop` raises no flag | not caught |
+| `reconcile_if_stale` caches the watermark after a clean finish with the flag raised | not caught |
 
 The flag is load-bearing for what no commit announces: a reconciliation that leaves
 items unembedded, and an abandoned update that lands after a later commit was
-reconciled. The uncaught raises each follow a commit that already moved the watermark
-(a failed hook, an abandoned caller, a write on a superseded handle), or guard a
-handle that has not yet cached a watermark (a promoted handle starts with none), so in
-this model the next reconciliation catches up without them. They are second lines of
+reconciled. A late landing can leave a handle whose watermark is current and whose
+only sign of staleness is the flag, so every raise that restores the flag after a
+reconciliation has taken it is load-bearing too: the cancel raise, the failure raise and
+the superseded recheck. Each has a witness that fails when the raise is deleted. The
+four raises still uncaught follow a commit that already moved the watermark (a failed
+hook, an abandoned caller's immediate raise, a write on a superseded handle), or the
+watermark keep on a clean finish, which a raised flag already overrides, so in this
+model the next reconciliation catches up without them. They are second lines of
 defence for an index write that leaves the watermark unchanged, which `mem-gecko` does
-not make today.
+not make today: every caller of `best_effort_index`, `best_effort_remove`,
+`best_effort_replace` and `index_new_belief` writes or closes a `belief-validity` row.
 
 ## `stamps.qnt`
 
