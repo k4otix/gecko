@@ -127,4 +127,7 @@ module stamps {
 
   // Expected to fail: a write recorded before an instant already stored.
   val S2_noStampBeforeStoredInstant: bool = not(s.stampedBeforeStored)
+
+  // Coverage, expected to fail: `quint run` reaches a refused close.
+  val R_noRefusal: bool = s.refused == 0
 }

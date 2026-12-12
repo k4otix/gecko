@@ -1,4 +1,5 @@
 // Reachability witnesses for sync_vs_beliefs.qnt.
+// witnesses: 3
 module sync_vs_beliefs_test {
   import sync_vs_beliefs.* from "./sync_vs_beliefs"
 

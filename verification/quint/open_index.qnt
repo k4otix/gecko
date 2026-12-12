@@ -7,14 +7,22 @@
 //
 // One action per await point of the Rust. README.md maps each `pc` to its function.
 //
-// Abstractions: the graph only grows (item k is the k-th commit and the watermark is
-// the commit count); removals are symmetric and omitted. A persist is atomic with
-// the index update it follows, as the Rust holds the index's write lock across both.
+// The graph is a set of items; a commit adds a new item or removes one, and the
+// watermark is the commit count (every index hook in mem-gecko follows a commit that
+// moves `IndexWatermark`). A reconciliation reads the held ids, then the graph, and
+// can finish clean, finish with some items unembedded (`Ok` with failures, flag
+// raised), or fail. A persist is atomic with the index update it follows, as the Rust
+// holds the index's write lock across both, so "no save after detach" is not
+// modelled. Cancellation is modelled where it changes state (`get_or_try_init`,
+// `reconcile_if_stale`, the hook's caller); `settle`, `promote_if_free` and
+// `swap_in` run their blocking detach to completion, so cancelling them is omitted.
 module open_index {
   // ---- bounds ----
   pure val TASKS = 3
   pure val TASK_IDS = 0.to(TASKS - 1)
-  pure val MAX_ITEMS = 2
+  // Commits by this runtime's runs, and by another process.
+  pure val MAX_COMMITS = 3
+  pure val OTHER_COMMITS = 1
   pure val MAX_HANDLES = 5
 
   // ---- types ----
@@ -46,11 +54,13 @@ module open_index {
     fresh: int,
     // The watermark read before reconciling.
     wm: int,
-    // The graph commit count the reconciliation enumerated.
-    snap: int,
+    // The ids the index held, read before the graph, and the graph's items.
+    held: Set[int],
+    snap: Set[int],
     took: bool,
-    // The item this run committed, its hook pending.
+    // The item this run's commit added or removed (`del`), its hook pending.
     item: int,
+    del: bool,
     changed: bool,
   }
 
@@ -69,16 +79,21 @@ module open_index {
     fileLock: Holder,
     // The items the snapshot file holds.
     file: Set[int],
-    // Graph commits so far (the watermark).
-    graph: int,
+    // The graph's items, the commit count (the watermark), and the next new item.
+    present: Set[int],
+    commits: int,
+    nextItem: int,
+    otherCommits: int,
     // The items each handle's in-memory index holds.
     index: int -> Set[int],
     probeHolder: int -> int,
     reconHolder: int -> int,
     // Ghost: handles an eviction, a settle or a lost swap removed and detached.
     removed: Set[int],
-    // Ghost: a save was made by a detached handle.
-    savedDetached: bool,
+    // Ghost: reconciliations that finished with items unembedded, and abandoned
+    // updates that landed late.
+    partials: int,
+    lateLandings: int,
     // Ghost: a promotion recursed while its fresh handle still held the lock.
     recursedHoldingLock: bool,
   }
@@ -87,13 +102,13 @@ module open_index {
 
   pure val IDLE: Task = {
     pc: "Idle", slot: -1, h: -1, openedHere: false, probes: List(), target: -1,
-    fresh: -1, wm: -1, snap: -1, took: false, item: -1, changed: false,
+    fresh: -1, wm: -1, held: Set(), snap: Set(), took: false, item: -1, del: false,
+    changed: false,
   }
 
   // ---- helpers ----
   def tk(t: int): Task = s.tasks.get(t)
   def hd(h: int): Handle = s.handles.get(h)
-  def items(n: int): Set[int] = 1.to(n)
   def saves(h: int): bool = hd(h).locked and not(hd(h).detached)
 
   val cachedHandle: int =
@@ -129,16 +144,15 @@ module open_index {
       fileLock: if (takeLock) H(h) else st.fileLock,
     }
 
-  // An index update on `h`, saved when `h` saves.
-  def addItems(st: State, h: int, xs: Set[int]): State =
-    val idx = st.index.get(h).union(xs)
+  // `h`'s index becomes `idx`, saved when `h` saves.
+  def setIndex(st: State, h: int, idx: Set[int]): State =
     val doesSave = st.handles.get(h).locked and not(st.handles.get(h).detached)
-    {
-      ...st,
-      index: st.index.set(h, idx),
-      file: if (doesSave) idx else st.file,
-      savedDetached: st.savedDetached or (doesSave and st.handles.get(h).detached),
-    }
+    { ...st, index: st.index.set(h, idx), file: if (doesSave) idx else st.file }
+
+  // A hook's update: upsert `x`, or remove it when `del`.
+  def applyHook(st: State, h: int, x: int, del: bool): State =
+    val idx = st.index.get(h)
+    setIndex(st, h, if (del) idx.exclude(Set(x)) else idx.union(Set(x)))
 
   def releaseProbes(st: State, t: int): State = {
     ...st,
@@ -152,9 +166,9 @@ module open_index {
     tasks: TASK_IDS.mapBy(_ => IDLE),
     handles: Map(), nextH: 0, drifts: Map(),
     slots: Map(), nextSlot: 0, cached: -1, opener: Map(),
-    fileLock: Free, file: Set(), graph: 0, index: Map(),
-    probeHolder: Map(), reconHolder: Map(),
-    removed: Set(), savedDetached: false, recursedHoldingLock: false,
+    fileLock: Free, file: Set(), present: Set(), commits: 0, nextItem: 1, otherCommits: 0,
+    index: Map(), probeHolder: Map(), reconHolder: Map(),
+    removed: Set(), partials: 0, lateLandings: 0, recursedHoldingLock: false,
   }
 
   // ---- RunResources::index ----
@@ -320,7 +334,7 @@ module open_index {
 
   action recRead(t: int, c: str): bool =
     val k = tk(t)
-    all { k.pc == "RecRead", c == "go", s' = setTask(s, t, { ...k, pc: "RecTake", wm: s.graph }) }
+    all { k.pc == "RecRead", c == "go", s' = setTask(s, t, { ...k, pc: "RecTake", wm: s.commits }) }
 
   // A superseded handle always reconciles and never lowers the shared flag. The
   // check and the take are separate atomics in the Rust, so a supersede can land
@@ -368,13 +382,17 @@ module open_index {
     all {
       k.pc == "RecEnum",
       any {
-        all { c == "go", s' = setTask(s, t, { ...k, pc: "RecFinish", snap: s.graph }) },
+        all { c == "go",
+              s' = setTask(s, t, { ...k, pc: "RecFinish", held: s.index.get(k.h),
+                                   snap: s.present }) },
         all { c == "cancel", s' = cancelReconcile(t) },
       },
     }
 
-  // Success embeds every item the enumeration saw and caches the watermark when the
-  // flag stayed lowered; failure raises the flag and ends the run.
+  // Success removes the held ids the graph lacks and embeds the graph's items, and
+  // caches the watermark when the flag stayed lowered. A partial finish leaves the
+  // index as it was and raises the flag (`MemWriter::reconcile_index` returns `Ok`
+  // with failures); the run goes on. Failure raises the flag and ends the run.
   action recFinish(t: int, c: str): bool =
     val k = tk(t)
     val d = hd(k.h).drift
@@ -382,9 +400,19 @@ module open_index {
       k.pc == "RecFinish",
       any {
         all { c == "ok",
-              val st = addItems(s, k.h, items(k.snap))
+              val stale = k.held.exclude(k.snap)
+              val st = setIndex(s, k.h, s.index.get(k.h).exclude(stale).union(k.snap))
               val keep = not(st.drifts.get(d))
               val st2 = if (keep)
+                          { ...st, handles: st.handles.set(k.h, { ...st.handles.get(k.h), cachedWm: k.wm }) }
+                        else st
+              s' = setTask({ ...st2, reconHolder: st2.reconHolder.set(k.h, -1) }, t,
+                           { ...k, pc: "Write" }) },
+        // As in the Rust, the watermark is cached after any `Ok` when the flag is
+        // lowered; the partial finish raised it, so it is not.
+        all { c == "partial",
+              val st = { ...raise(s, d), partials: s.partials + 1 }
+              val st2 = if (not(st.drifts.get(d)))
                           { ...st, handles: st.handles.set(k.h, { ...st.handles.get(k.h), cachedWm: k.wm }) }
                         else st
               s' = setTask({ ...st2, reconHolder: st2.reconHolder.set(k.h, -1) }, t,
@@ -402,9 +430,16 @@ module open_index {
     all {
       k.pc == "Write",
       any {
-        all { c == "go", s.graph < MAX_ITEMS,
-              s' = setTask({ ...s, graph: s.graph + 1 }, t,
-                           { ...k, pc: "Hook", item: s.graph + 1, changed: true }) },
+        all { c == "go", s.commits - s.otherCommits < MAX_COMMITS,
+              val x = s.nextItem
+              s' = setTask({ ...s, present: s.present.union(Set(x)), commits: s.commits + 1,
+                             nextItem: x + 1 }, t,
+                           { ...k, pc: "Hook", item: x, del: false, changed: true }) },
+        // Removes the graph's lowest item (a retract).
+        all { c == "del", s.commits - s.otherCommits < MAX_COMMITS, s.present != Set(),
+              val x = s.present.fold(s.nextItem, (a, b) => if (b < a) b else a)
+              s' = setTask({ ...s, present: s.present.exclude(Set(x)), commits: s.commits + 1 }, t,
+                           { ...k, pc: "Hook", item: x, del: true, changed: true }) },
         all { c == "skip", s' = setTask(s, t, { ...k, pc: "Drop" }) },
       },
     }
@@ -418,7 +453,7 @@ module open_index {
     all {
       k.pc == "Hook",
       any {
-        all { c == "ok", s' = setTask(addItems(s, k.h, Set(k.item)), t, { ...k, pc: "Drop" }) },
+        all { c == "ok", s' = setTask(applyHook(s, k.h, k.item, k.del), t, { ...k, pc: "Drop" }) },
         all { c == "fail", s' = setTask(raise(s, d), t, { ...k, pc: "Drop" }) },
         all { c == "cancel",
               val st = raise(s, d)
@@ -434,7 +469,9 @@ module open_index {
     all {
       k.pc == "HookBg",
       any {
-        all { c == "ok", s' = setTask(raise(addItems(s, k.h, Set(k.item)), d), t, IDLE) },
+        all { c == "ok",
+              val st = raise(applyHook(s, k.h, k.item, k.del), d)
+              s' = setTask({ ...st, lateLandings: st.lateLandings + 1 }, t, IDLE) },
         all { c == "fail", s' = setTask(raise(s, d), t, IDLE) },
       },
     }
@@ -469,10 +506,14 @@ module open_index {
   // ---- another process ----
   action otherLock = all { s.fileLock == Free, s' = { ...s, fileLock: OtherProc } }
   action otherUnlock = all { s.fileLock == OtherProc, s' = { ...s, fileLock: Free } }
-  action otherCommit = all { s.graph < MAX_ITEMS, s' = { ...s, graph: s.graph + 1 } }
+  action otherCommit = all {
+    s.otherCommits < OTHER_COMMITS,
+    s' = { ...s, present: s.present.union(Set(s.nextItem)), nextItem: s.nextItem + 1,
+                 commits: s.commits + 1, otherCommits: s.otherCommits + 1 },
+  }
 
   // ---- step ----
-  pure val CHOICES = Set("run", "evict", "go", "ok", "fail", "cancel", "skip")
+  pure val CHOICES = Set("run", "evict", "go", "ok", "fail", "cancel", "skip", "del", "partial")
 
   action act(t: int, c: str): bool = any {
     idle(t, c), idxInit(t, c), opening(t, c), forgetUnopened(t, c), settle(t, c),
@@ -483,10 +524,26 @@ module open_index {
     evictTake(t, c), evictDetach(t, c),
   }
 
+  // Every enabled (task, outcome) pair is its own alternative, so a random step
+  // picks among moves that can happen rather than mostly disabled ones.
+  action actAny(t: int): bool = any {
+    idle(t, "run"), idle(t, "evict"),
+    idxInit(t, "go"), idxInit(t, "cancel"),
+    opening(t, "ok"), opening(t, "fail"), opening(t, "cancel"),
+    forgetUnopened(t, "go"), settle(t, "go"),
+    promote(t, "go"), promoteCheck(t, "go"), swapIn(t, "go"), swapLost(t, "go"),
+    recLock(t, "go"), recLock(t, "cancel"), recRead(t, "go"), recTake(t, "go"),
+    recTakeFlag(t, "go"), recRecheck(t, "go"), recEnum(t, "go"), recEnum(t, "cancel"),
+    recFinish(t, "ok"), recFinish(t, "partial"), recFinish(t, "fail"), recFinish(t, "cancel"),
+    write(t, "go"), write(t, "del"), write(t, "skip"),
+    hook(t, "ok"), hook(t, "fail"), hook(t, "cancel"),
+    hookBg(t, "ok"), hookBg(t, "fail"),
+    dropRun(t, "go"), evictTake(t, "go"), evictDetach(t, "go"),
+  }
+
   action step = any {
     nondet t = TASK_IDS.oneOf()
-    nondet c = CHOICES.oneOf()
-    act(t, c),
+    actAny(t),
     otherLock, otherUnlock, otherCommit,
   }
 
@@ -504,22 +561,27 @@ module open_index {
     s.handles.keys().forall(h => s.fileLock == H(h) implies saves(h)),
   }
 
-  // No handle saves once it is detached.
-  val I2a_noSaveAfterDetach: bool = not(s.savedDetached)
-
   // A handle an eviction, a settle or a lost swap removed is detached and unlocked.
   val I2b_removedEndsDetached: bool =
     s.removed.forall(h => hd(h).detached and s.fileLock != H(h))
 
-  // The cached handle, with no reconciliation of it in flight, flag lowered, not
-  // superseded and its cached watermark current, holds every committed item but
-  // those whose hook on it is still running.
+  // `h` would skip its next reconciliation: none in flight, flag lowered, not
+  // superseded, cached watermark current.
+  def skipsReconcile(h: int): bool = and {
+    s.reconHolder.get(h) == -1, not(s.drifts.get(hd(h).drift)),
+    not(hd(h).superseded), hd(h).cachedWm == s.commits,
+  }
+
+  // `h`'s index agrees with the graph on every item but those whose hook on `h` is
+  // still running.
+  def inStep(h: int): bool =
+    s.index.get(h).exclude(pending(h)) == s.present.exclude(pending(h))
+
+  // The cached handle, when it would skip its next reconciliation, is in step with
+  // the graph.
   val I3_noLostDrift: bool =
     val c = cachedHandle
-    if (c >= 0 and s.reconHolder.get(c) == -1 and not(s.drifts.get(hd(c).drift))
-        and not(hd(c).superseded) and hd(c).cachedWm == s.graph)
-      items(s.graph).subseteq(s.index.get(c).union(pending(c)))
-    else true
+    if (c >= 0 and skipsReconcile(c)) inStep(c) else true
 
   // An empty cached slot nobody opens or waits on leaves no handle saving but one a
   // call still holds.
@@ -538,13 +600,10 @@ module open_index {
         or TASK_IDS.exists(u => tk(u).pc == "IdxInit" and tk(u).slot == sl)
     else true
 
-  // A cached watermark w on a handle whose flag is lowered and that is not
-  // superseded means the handle holds every item committed up to w.
-  val I5_watermarkOnlyAfterCleanReconcile: bool =
-    s.handles.keys().forall(h =>
-      if (hd(h).cachedWm >= 0 and not(s.drifts.get(hd(h).drift)) and not(hd(h).superseded))
-        items(hd(h).cachedWm).subseteq(s.index.get(h))
-      else true)
+  // Every handle that would skip its next reconciliation is in step with the graph,
+  // cached or not (one an eviction or a settle left with a run still holding it).
+  val I5_everySkippingHandleInStep: bool =
+    s.handles.keys().forall(h => if (skipsReconcile(h)) inStep(h) else true)
 
   // Probe locks are taken in increasing handle order, so the recursion cannot deadlock.
   val I6_probeOrder: bool =
@@ -552,6 +611,18 @@ module open_index {
       val p = tk(u).probes
       p.indices().forall(i => p.indices().forall(j => i < j implies p[i] < p[j])))
 
-  // `swap_in` detaches its fresh handle, releasing the lock, before it recurses.
+  // `swap_in` detaches its fresh handle, releasing the lock, before it recurses. The
+  // model sets the ghost in the step that recurses, after that step's detach, so it
+  // guards the model against reordering them.
   val I7_unlockBeforeRecurse: bool = not(s.recursedHoldingLock)
+
+  // ---- coverage: each is expected to fail, proving `quint run` reaches the state ----
+  val R_noHook: bool = TASK_IDS.forall(u => tk(u).pc != "Hook")
+  val R_noRemoval: bool = TASK_IDS.forall(u => not(tk(u).pc == "Hook" and tk(u).del))
+  val R_noPartialReconcile: bool = s.partials == 0
+  val R_noLateLanding: bool = s.lateLandings == 0
+  val R_noPromotion: bool = s.handles.keys().forall(h => not(hd(h).superseded))
+  val R_noChangedRunOnSupersededHandle: bool =
+    TASK_IDS.forall(u => not(tk(u).changed and tk(u).h >= 0 and hd(tk(u).h).superseded))
+  val R_noTwoProbes: bool = TASK_IDS.forall(u => tk(u).probes.length() < 2)
 }

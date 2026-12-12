@@ -1,4 +1,5 @@
 // Reachability witnesses for stamps.qnt.
+// witnesses: 5
 module stamps_test {
   import stamps.* from "./stamps"
 
@@ -45,4 +46,22 @@ module stamps_test {
       .then(begin(1, "assert", 1)).then(commit(1))
       .then(commit(0))
       .expect(and { s.clock.get(0) == s.clock.get(1), s.stampedBeforeStored })
+
+  // `skew_guard` checks only the closed belief's own rows: a supersede stamped 1
+  // passes it (the belief was recorded at 1) and is recorded before instant 2,
+  // already stored on another belief.
+  run guardedCloseBeforeStoredInstantTest =
+    init
+      .then(tick)
+      .then(begin(0, "assert", 0)).then(commit(0))
+      .then(tick)
+      .then(begin(0, "assert", 1)).then(commit(0))
+      .then(stepBack(1, 1))
+      .then(begin(1, "supersede", 0)).then(commit(1))
+      .expect(and {
+        s.refused == 0,
+        s.rows.exists(r => r.belief == 0 and r.rt == 1),
+        s.stampedBeforeStored,
+        S1_noInvertedWindow,
+      })
 }

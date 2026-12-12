@@ -89,4 +89,7 @@ module sync_vs_beliefs {
 
   // No belief edge is left on a deleted concept.
   val Y1_noEdgeOnDeletedConcept: bool = s.edges == 0 or s.conceptExists
+
+  // Coverage, expected to fail: `quint run` reaches a commit refused for conflict.
+  val R_noAbortedCommit: bool = s.sync.status != "aborted" and s.belief.status != "aborted"
 }

@@ -1,5 +1,6 @@
 // Reachability witnesses for open_index.qnt: each run drives one scenario to its
 // end state, so an invariant cannot pass only because the scenario is unreachable.
+// witnesses: 8
 module open_index_test {
   import open_index.* from "./open_index"
 
@@ -90,10 +91,15 @@ module open_index_test {
       .then(act(0, "go"))         // Write: commit item 1 -> Hook
       .then(act(0, "ok"))         // Hook indexes item 1 into handle 0 only
       .then(act(0, "go"))         // Drop: changed and superseded -> raise
+      .then(all { assert(not(s.index.get(1).contains(1))), act(1, "go") })  // RecLock
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))  // RecRead, RecTake, RecTakeFlag
+      .then(act(1, "go")).then(act(1, "go"))  // RecRecheck -> RecEnum, RecEnum
+      .then(act(1, "ok"))         // the promoted handle reconciles item 1 in
       .expect(and {
         s.handles.get(0).superseded,
-        s.drifts.get(s.handles.get(1).drift),
-        not(s.index.get(1).contains(1)),
+        s.index.get(1).contains(1),
+        s.handles.get(1).cachedWm == s.commits,
+        I3_noLostDrift,
       })
 
   // A reconciliation cancelled midway raises the drift again.
@@ -120,5 +126,47 @@ module open_index_test {
       .expect(and {
         s.cached == 0,
         s.slots.get(0) == 0,
+      })
+
+  // A reconciliation that finishes with items unembedded returns `Ok`, raises the
+  // flag and caches no watermark, so the next run reconciles again.
+  run partialReconcileTest =
+    init
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(otherCommit)
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "go")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go"))  // RecLock .. RecEnum
+      .then(act(0, "partial"))
+      .expect(and {
+        tk(0).pc == "Write",
+        s.drifts.get(0),
+        s.handles.get(0).cachedWm == -1,
+        not(s.index.get(0).contains(1)),
+      })
+
+  // Run 0's upsert of item 1 is abandoned; run 1 removes item 1 and a clean
+  // reconciliation leaves the index empty; then the abandoned upsert lands, putting
+  // a stale item 1 back, and raises the flag so the next run removes it.
+  run lateAbandonedUpsertTest =
+    init
+      .then(act(0, "run")).then(act(0, "go")).then(act(0, "ok")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "go")).then(act(0, "go"))
+      .then(act(0, "go")).then(act(0, "go")).then(act(0, "ok"))  // reconciled, empty
+      .then(act(0, "go"))         // Write: item 1 -> Hook
+      .then(act(0, "cancel"))     // caller dropped: HookBg
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))  // IdxInit, Settle
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))  // reconciles item 1 in
+      .then(act(1, "del"))        // Write: removes item 1 -> Hook
+      .then(act(1, "ok")).then(act(1, "go"))  // the removal lands; Drop
+      .then(act(1, "run")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "go")).then(act(1, "go"))
+      .then(act(1, "go")).then(act(1, "go")).then(act(1, "ok"))  // clean at the watermark
+      .then(all { assert(s.index.get(0) == Set() and not(s.drifts.get(0))), act(0, "ok") })
+      .expect(and {
+        s.index.get(0).contains(1),
+        not(s.present.contains(1)),
+        s.drifts.get(0),
+        I3_noLostDrift,
       })
 }
