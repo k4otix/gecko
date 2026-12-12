@@ -1,5 +1,5 @@
 //! A link or path value resolved from concepts at three depths. A resolved path never
-//! starts at `/`, and a non-empty one has no empty, `.` or `..` segment.
+//! starts at `/`, a non-empty one has no empty, `.` or `..` segment, and none holds a NUL.
 
 #![no_main]
 
@@ -19,6 +19,7 @@ fuzz_target!(|data: &[u8]| {
                     );
                 }
             }
+            assert!(!p.contains('\0'), "{value:?} from {source}: {p:?}");
         }
     }
 });

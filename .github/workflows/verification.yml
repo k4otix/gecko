@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: Seconds to fuzz each target (at most 3600)
+        description: Seconds to fuzz each target, from 1 to 3600
         default: "600"
 
 permissions:
@@ -71,8 +71,8 @@ jobs:
           TARGET: ${{ matrix.target }}
           FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
-          if ! [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] || (( FUZZ_SECONDS > 3600 )); then
-            echo "fuzz_seconds must be a whole number of at most 3600"; exit 1
+          if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || (( FUZZ_SECONDS > 3600 )); then
+            echo "fuzz_seconds must be a whole number from 1 to 3600"; exit 1
           fi
           just fuzz "$TARGET" "$FUZZ_SECONDS"
 

@@ -15,7 +15,7 @@ release of N39's verification is 10 minutes per target with no crash, leak or OO
 | Target | Feeds | Asserts |
 |---|---|---|
 | `okf_parse_concept` | one file to `gecko_engine::okf::parser::parse_concept_source` as `b/page.md`; a concept's body to `extract_links` and `footnote_labels` | no panic |
-| `okf_resolve_path` | one value to `okf::linker::resolve_path` from `b`, `a/b` and `a/b/c` | no panic; no result starts with `/`; a non-empty result has no `""`, `.` or `..` segment |
+| `okf_resolve_path` | one value to `okf::linker::resolve_path` from `b`, `a/b` and `a/b/c` | no panic; no result starts with `/`; a non-empty result has no `""`, `.` or `..` segment; no result holds a NUL |
 | `stix_to_okf` | one STIX bundle (lossy UTF-8) to `cyber_gecko::stix::to_okf` | no panic |
 | `hnsw_snapshot` | snapshot bytes to `HnswIndex::replay_snapshot_bytes(_, "fuzz-model", 4, 1 MiB)` | no panic |
 
