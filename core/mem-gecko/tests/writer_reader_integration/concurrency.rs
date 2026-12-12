@@ -410,3 +410,121 @@ async fn a_second_supersession_of_one_belief_is_refused_at_commit() {
     assert_eq!(rows.len(), 1, "exactly one supersession of the belief");
     fx.drop_db().await;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A sync deleting a concept races a belief write linking a memory item to it, on
+// two connections, both transactions open before either commits. TypeDB's answer
+// to each commit order is what `verification/quint/sync_vs_beliefs.qnt` assumes.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// What a delete-vs-link race left behind.
+#[derive(Debug)]
+struct RaceOutcome {
+    delete: Result<(), String>,
+    link: Result<(), String>,
+    /// `source-link`s of the belief that have no origin.
+    dangling: usize,
+    /// Whether the concept still exists.
+    concept_survives: bool,
+}
+
+/// Runs `delete $c` for concept `race/c` on one connection and inserts a
+/// `source-link` from a belief to it on another, both queries before either commit,
+/// then commits the delete first when `delete_first`, else the link first.
+async fn race_delete_and_link(delete_first: bool) -> RaceOutcome {
+    let fx = Fixture::new().await;
+    fx.raw_write("insert $c isa concept, has concept-id \"race/c\";")
+        .await;
+    let b = assert_at(
+        &fx.writer(None, None),
+        "agent-1",
+        "2026-01-01T00:00:00Z",
+        "race",
+    )
+    .await;
+    let connect = || {
+        TypeDbRouter::new(DbConfig {
+            address: "localhost:1729".to_string(),
+            database: fx.name.clone(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        })
+    };
+    let (mut a, mut l) = (connect(), connect());
+    let delete_tx = a.begin_write().await.expect("delete tx");
+    delete_tx
+        .query("match $c isa concept, has concept-id \"race/c\"; delete $c;")
+        .await
+        .expect("delete query");
+    let link_tx = l.begin_write().await.expect("link tx");
+    link_tx
+        .query(&format!(
+            "match $m isa memory-item, has concept-id \"{}\";
+                   $c isa concept, has concept-id \"race/c\";
+             insert source-link (memory: $m, origin: $c);",
+            b.0
+        ))
+        .await
+        .expect("link query");
+    let commit = |tx: gecko_engine::db::router::WriteTransaction| async move {
+        tx.commit().await.map_err(|e| e.to_string())
+    };
+    let (delete, link) = if delete_first {
+        let d = commit(delete_tx).await;
+        (d, commit(link_tx).await)
+    } else {
+        let l = commit(link_tx).await;
+        (commit(delete_tx).await, l)
+    };
+    let dangling = fx
+        .raw_fetch(&format!(
+            "match $m isa memory-item, has concept-id \"{}\";
+                   $s isa source-link, links (memory: $m);
+                   not {{ $s links (origin: $o); }};
+             fetch {{ \"s\": iid($s) }};",
+            b.0
+        ))
+        .await
+        .len();
+    let concept_survives = !fx
+        .raw_fetch("match $c isa concept, has concept-id \"race/c\"; fetch { \"c\": iid($c) };")
+        .await
+        .is_empty();
+    fx.drop_db().await;
+    RaceOutcome {
+        delete,
+        link,
+        dangling,
+        concept_survives,
+    }
+}
+
+/// Regression (pins TypeDB 3.15): the delete commits; the link, which matched the
+/// concept the delete removed, is refused with `[STC2]`, and nothing dangles.
+#[tokio::test]
+async fn a_concept_delete_committed_before_a_racing_source_link() {
+    let o = race_delete_and_link(true).await;
+    assert!(o.delete.is_ok(), "{o:?}");
+    let err = o.link.as_ref().expect_err(
+        "the link must be refused; if it commits, TypeDB stopped conflicting a delete with \
+         a write that matched the deleted concept, and the link may dangle",
+    );
+    assert!(err.contains("[STC2]"), "{err}");
+    assert_eq!((o.dangling, o.concept_survives), (0, false), "{o:?}");
+}
+
+/// Regression (pins TypeDB 3.15): the link commits; the delete, which removes the
+/// concept the link now requires, is refused with `[STC2]`, so a sync racing a belief
+/// write fails rather than leaving the edge on a deleted concept.
+#[tokio::test]
+async fn a_source_link_committed_before_a_racing_concept_delete() {
+    let o = race_delete_and_link(false).await;
+    assert!(o.link.is_ok(), "{o:?}");
+    let err = o.delete.as_ref().expect_err(
+        "the delete must be refused; if it commits, TypeDB stopped conflicting a delete \
+         with a concurrent commit that requires the concept, and the link may dangle",
+    );
+    assert!(err.contains("[STC2]"), "{err}");
+    assert_eq!((o.dangling, o.concept_survives), (0, true), "{o:?}");
+}
