@@ -97,8 +97,25 @@ fetch-model:
 fmt:
     cargo fmt
 
+# every clippy configuration CI runs, plus fmt and the structural guards
 lint:
-    cargo clippy --no-default-features --all-targets -- -D warnings
+    scripts/ci-checks.sh static
 
 # pre-push gate: format, lint, fast tests
 check: fmt lint test
+
+# before asking for a review: CI's static checks and every serviceless test (scripts/ci-checks.sh)
+pre-review:
+    scripts/ci-checks.sh serviceless
+
+# pre-review plus CI's TypeDB tests, one test at a time; needs a TypeDB already on localhost:1729 (run `just up` first)
+pre-review-it:
+    NEXTEST_TEST_THREADS=1 scripts/ci-checks.sh serviceless typedb
+
+# CI's network checks (cargo audit, cargo deny) and the candle compile check, kept out of pre-review
+pre-review-extra:
+    scripts/ci-checks.sh network candle
+
+# test count per test binary, for closing a ledger row (e.g. `just test-counts -p gecko-server`, add `-E 'test(prop)'` to filter)
+test-counts *args:
+    cargo nextest list --no-default-features --features cyber --message-format oneline {{args}} | awk '{n[$1]++; t++} END {for (b in n) printf "%6d  %s\n", n[b], b; printf "%6d  total\n", t}' | sort -k2

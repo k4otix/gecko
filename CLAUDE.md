@@ -19,13 +19,14 @@ just test         # Tier 1: lib/bins, serviceless, stub embedder. No candle/mode
 just test-it      # Tier 2: real TypeDB (starts it), still the stub embedder.
 just test-model   # Tier 3: OPT-IN real bge-large model (first run downloads ~1.3GB) + real TypeDB.
 
-# What CI actually runs (candle-free whole-suite + gecko-mcp stdio + lint):
-cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber
-cargo nextest run -p gecko-mcp --no-default-features --features stdio,cyber
-cargo clippy --workspace --exclude js-sandbox --no-default-features --all-targets -- -D warnings
-cargo clippy -p gecko-mcp --no-default-features --features stdio,cyber --all-targets -- -D warnings
-cargo clippy -p js-sandbox --target wasm32-wasip1 -- -D warnings
-cargo fmt --all -- --check
+# What CI runs: each check is a function in scripts/ci-checks.sh, which CI and these recipes share.
+just pre-review         # fmt, every clippy configuration, the structural guards, serviceless tests
+just pre-review-it      # plus the TypeDB tests (needs TypeDB already on localhost:1729)
+just pre-review-extra   # cargo audit + cargo deny (network) and the candle compile check
+scripts/ci-checks.sh list   # every check by name; run any one as scripts/ci-checks.sh <name>
+
+# Test counts per test binary, for docs and ledger rows that quote them:
+just test-counts -p gecko-server
 
 # A single test (nextest substring filter, or plain cargo):
 cargo test -p gecko-bin --test mem_recall_e2e_test recall_then_derive --no-default-features -- --test-threads=1

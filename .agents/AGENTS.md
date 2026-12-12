@@ -1,13 +1,28 @@
 # Agent Instructions for Gecko
 
-This file contains customizations and rules that AI agents should follow when working in this repository.
+`CLAUDE.md` at the repository root is the single source for how to build, test and lint
+this workspace, and for its code conventions. Read it first; where anything here seems to
+disagree with it, `CLAUDE.md` wins. The work queue and the per-item workflow are in
+`docs/refactor/OWED-WORK-LEDGER.md`.
 
-## Development Workflow & Coding Routine
-- **Formatting & Fixing**: Always run `cargo fix --workspace --allow-dirty --allow-no-vcs` (to automatically fix warnings) and `cargo fmt --all` (to format code) as part of your regular coding routine before ending your turn or committing code. Ensure the codebase stays cleanly formatted and warning-free.
-- **Verification**: Always run `cargo clippy --workspace -- -W clippy::pedantic` and `cargo nextest run --workspace` after making changes to verify correctness and idiomatic Rust style.
-- **Hygiene**: Run `cargo audit` to ensure there are no vulnerabilities, and periodically run `cargo outdated` to check for dependency updates.
+## Checks
 
-## Rust Development Guidelines
-- **Expertise**: Act as an expert Rust developer, fluent in idiomatic Rust, safe programming, and software architecture.
-- **Quality First**: Care deeply about quality, readability, and maintainability. Ensure essential code paths are covered by tests.
-- **Pedantic Quality**: Be mindful of pedantic clippy warnings (e.g., redundant closures, collapsed if blocks, missing Default derives) and write idiomatic Rust.
+- **`just pre-review`** runs every check CI's per-push job runs that needs no service: fmt,
+  each clippy configuration, the structural guards, and every serviceless test. Each check
+  is a function in `scripts/ci-checks.sh`, which CI calls too, so the list cannot drift.
+- **`just pre-review-it`** adds CI's TypeDB tests. It needs a TypeDB already running on
+  `localhost:1729`; never start or stop a TypeDB you did not start, and never touch the
+  database named `gecko`.
+- **`just pre-review-extra`** runs `cargo audit`, `cargo deny` (both use the network) and
+  the candle compile check.
+- Build and test with `--no-default-features`, as `CLAUDE.md` describes. A default-features
+  build compiles candle, and `js-sandbox` cannot build for the host.
+- CI's lint bar is `clippy -D warnings`. `clippy::pedantic` is not part of it: don't apply
+  it, and don't report its lints as findings.
+
+## Reviewers
+
+A reviewer agent never modifies the repository. It does not run `cargo fix`, `cargo fmt`
+(without `--check`), `just openapi`, `just build-guest`, or any command that writes to a
+tracked file, commits, or pushes. Its only write is its review file in
+`.superpowers/sdd/` (see `.agents/skills/spec-review` and `.agents/skills/code-review`).
