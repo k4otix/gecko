@@ -73,10 +73,10 @@ no crash, leak or OOM.
 
 | Target | Executions | exec/s | Coverage | Corpus entries | Peak RSS |
 |---|---|---|---|---|---|
-| `okf_parse_concept` | 3,722,639 | 6,194 | 10,557 | 7,879 | 648 MB |
-| `okf_resolve_path` | 5,586,477 | 9,295 | 227 | 257 | 737 MB |
-| `stix_to_okf` | 15,479,480 | 25,756 | 2,214 | 1,965 | 655 MB |
-| `hnsw_snapshot` | 18,102,285 | 30,120 | 3,699 | 2,854 | 432 MB |
+| `okf_parse_concept` | 3,730,504 | 6,207 | 11,286 | 8,283 | 698 MB |
+| `okf_resolve_path` | 5,710,828 | 9,502 | 231 | 263 | 613 MB |
+| `stix_to_okf` | 11,148,209 | 18,549 | 2,309 | 2,127 | 712 MB |
+| `hnsw_snapshot` | 16,435,272 | 27,346 | 3,738 | 2,887 | 413 MB |
 | `mem_guest_args` | 6,291,774 | 10,468 | 2,382 | 1,581 | 873 MB |
 | `cyber_guest_args` | 6,081,943 | 10,119 | 1,696 | 1,643 | 910 MB |
 | `sensor_file` | 12,302,456 | 20,469 | 4,290 | 4,172 | 702 MB |
