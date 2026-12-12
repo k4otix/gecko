@@ -127,3 +127,29 @@ shapes, one witness each:
 `supersede` and `retract` refuse the stepped-back close instead
 (`stepBackAcrossRestartRefusedBySkewGuardTest`), which is why S1 holds; removing the
 guard makes S1 fail. Per the N39 ruling R2 this is documented, not fixed.
+
+## `sync_vs_beliefs.qnt`
+
+A bundle sync dropping concept C races a belief write, in another process, that links
+a memory item to C. `max_steps` 12.
+
+| Action | Rust |
+|---|---|
+| `syncBegin`, `syncCommit` | `sync_in_one_transaction` (`core/gecko-engine/src/syncer/bundle.rs`): retire C when its snapshot shows a belief edge on it (`retire_concepts`), else delete it (`delete_concepts_gc`) |
+| `beliefBegin`, `beliefCommit` | a belief write matching C and inserting a `source-link` to it |
+
+`conflictDeleteFirst` and `conflictEdgeFirst` are TypeDB 3.15's answer for the
+overlapping pair, both `true`, measured by
+`a_concept_delete_committed_before_a_racing_source_link` and
+`a_source_link_committed_before_a_racing_concept_delete`
+(`core/mem-gecko/tests/writer_reader_integration/concurrency.rs`; TYPEDB-NOTES).
+
+| Invariant | Expect | Meaning |
+|---|---|---|
+| `Y1_noEdgeOnDeletedConcept` | hold | no belief edge is left on a deleted concept |
+
+Y1 holds only because both orders conflict: setting either constant to `false` makes
+it fail. A TypeDB upgrade that changes either outcome fails those two tests first.
+
+Witnesses: `syncSeesEdgeAndRetiresTest`, `deleteCommitsFirstTest`,
+`edgeCommitsFirstTest`.

@@ -10,3 +10,4 @@ open_index	I6_probeOrder	hold	30	no
 open_index	I7_unlockBeforeRecurse	hold	30	no
 stamps	S1_noInvertedWindow	hold	20	no
 stamps	S2_noStampBeforeStoredInstant	fail	20	no
+sync_vs_beliefs	Y1_noEdgeOnDeletedConcept	hold	12	no
