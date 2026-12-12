@@ -35,7 +35,9 @@ a key check modelled on mem's `check_payload`.
 - Gates before each commit: `just lint`. Before the review handoff: `just pre-review`, and
   `just pre-review-it` when a TypeDB is already up on `localhost:1729`.
 - The serviceless suite:
-  `cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber -j 1`.
+  `cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber --lib --bins -j 1`
+  (as `scripts/ci-checks.sh test-serviceless`; without `--lib --bins` it reaches the
+  Tier-2 tests).
 
 ## Review Focus
 
@@ -82,10 +84,14 @@ a key check modelled on mem's `check_payload`.
     - `b"{"` gives an error starting `"invalid args JSON: "`;
     - `br#"{"a":1}"#` gives `Ok(json!({"a":1}))`.
   - `decode_guest_output_quotes_invalid_utf8_on_a_char_boundary`. The input is
-    `b"\xff"` followed by 1022 `x` bytes, then `"é"` (2 bytes, crossing byte 1024), then
-    `"tail"`. Expect `Err((InvalidOutput, msg))` where `msg` starts with `NOT_JSON_PREFIX`,
-    the quote contains `'\u{FFFD}'` and ends with `'…'`, and the quote's byte length,
-    without `…`, is at most `MAX_QUOTED_OUTPUT_LEN`.
+    `b"\xff"` followed by 1020 `x` bytes, then `"é"`, then `"tail"`. The lossy text is
+    `U+FFFD` (3 bytes) + 1020 `x`, so `"é"` occupies bytes 1023..1025 across the 1024 cut.
+    Expect `Err((InvalidOutput, msg))` where `msg` starts with `NOT_JSON_PREFIX`, and the
+    quote contains `'\u{FFFD}'` and ends with `'…'`. Without `…`, the quote is exactly
+    1023 bytes, which proves the cut backed up off byte 1024.
+  - `decode_guest_output_cuts_before_a_replacement_char_across_the_cap`: 1023 `x` bytes,
+    then `b"\xff"`, then `"tail"`. The `U+FFFD` straddles byte 1024, so the quote without
+    `…` is 1023 `x` bytes.
   - `decode_guest_output_reads_an_ok_envelope`: `br#"{"ok":5}"#` gives `Ok(json!(5))`.
 
 - [ ] **Step 2: Run them and watch them fail to compile.**
@@ -178,7 +184,7 @@ a key check modelled on mem's `check_payload`.
     error that contains `"zz"` and not `logic_id`.
   - `decode_detect_args_accepts_each_function`: each reader with `{}` is `Ok`. `claim`,
     `disposition` and `precision` with the existing valid args from the tests at :1448 are
-    `Ok`. `("nope", {})` gives `"unknown detect function \"nope\""`.
+    `Ok`. `("nope", {})` and `("nope", json!(1))` both give `"unknown detect function \"nope\""`.
   - `detect_arg_names_covers_every_detect_fn`: `DETECT_FNS.iter().all(|f| detect_arg_names(f).is_some())`,
     and `detect_arg_names("nope")` is `None`.
 - [ ] **Step 2: Run them and watch the U2 tests fail.**
@@ -186,7 +192,9 @@ a key check modelled on mem's `check_payload`.
   Expected: compile errors first. With the new names stubbed, the unknown-key and
   non-object tests fail on `Ok`.
 - [ ] **Step 3: Implement.**
-  - `decode_detect_call` runs `check_args` (object first, then each key against
+  - `decode_detect_call` resolves `func` first with
+    `detect_arg_names(func).ok_or_else(|| format!("unknown detect function {func:?}"))?`,
+    then runs `check_args` (object first, then each key against
     `detect_arg_names`, in the object's iteration order), then the existing
     `*_request`. Unit variants are used for the readers.
   - `dispatch` matches on `DetectCall`, and its `other =>` arm moves into
@@ -196,8 +204,10 @@ a key check modelled on mem's `check_payload`.
 - [ ] **Step 4: Run the module's suite.** All pass, including
   `claim_arguments_are_checked_in_their_documented_order`.
 - [ ] **Step 5: Extend the Tier-2 test.** In `detect_rejects_bad_input_instead_of_fabricating`,
-  apply the detection seed the test file's other claim tests use, so the claim would
-  otherwise succeed. Take `belief_count` before. Assert that a `claim` with valid args plus
+  call `seed_detection_graph(&test_db)` after `apply_schemas`, so `LOGIC_ID` and
+  `attack::TECHNIQUE_ATTACK_ID` exist and the claim would otherwise succeed. Clone `graph`
+  before it moves into `cyber_extension_callback`, and take `belief_count(&graph)` before.
+  The claim uses those two ids. Assert that a `claim` with valid args plus
   `"visiblity":"shared"` is `Err` containing `"visiblity"`, and that `belief_count` is
   unchanged.
   Run: `cargo nextest run -p gecko-bin --no-default-features --features cyber --test cyber_detect_test detect_rejects_bad_input -j 1`.
@@ -251,8 +261,8 @@ a key check modelled on mem's `check_payload`.
 - [ ] **Step 5: Recipes.**
   - `just fuzz` adds `$( [ -f dicts/{{target}}.dict ] && echo -dict=dicts/{{target}}.dict )`
     to the libFuzzer args.
-  - `just fuzz-all` uses `targets=$(cd fuzz && cargo +nightly fuzz list) || exit 1`, then
-    loops over `$targets`.
+  - `just fuzz-all` is one recipe line, because `just` runs each line in its own shell:
+    `targets=$(cd fuzz && cargo +nightly fuzz list) || exit 1; for t in $targets; do just fuzz "$t" {{secs}} || exit 1; done`.
   - The workflow matrix lists all eight targets.
 - [ ] **Step 6: Verify the build and a smoke run.**
   Run `cd fuzz && cargo +nightly fuzz check`. Expected: all eight build.

@@ -80,8 +80,9 @@ called by the production path it stands for.
 
 ### U2: refusing unknown arguments
 
-`decode_detect_call` first runs `check_args(func, args)`, the counterpart of mem's
-`check_payload`:
+`decode_detect_call` first resolves `func` through `detect_arg_names`, so an unknown
+function is `unknown detect function {func:?}` whatever its args. It then runs
+`check_args(func, args)`, the counterpart of mem's `check_payload`:
 
 | Function | Accepts |
 |---|---|
@@ -109,7 +110,7 @@ called by the production path it stands for.
 
 | Target | Feeds | Asserts beyond no panic |
 |---|---|---|
-| `mem_guest_args` | byte 0 picks a `MemHostFn` (`all()[b % 7]`), the rest goes to `decode_guest_args`, and an accepted `Value` goes to `bind_mem_call` with a fixed `RunContext` and then that function's `parse_*` (including `parse_recall`) | the stamped `run_id`, `actor`, `source` and `occurred_at` equal the context's; an object payload holds no `RESERVED_PROVENANCE_KEYS` key; an accepted parse means an object payload whose keys are within `allowed_keys(func)` and hold no `HOST_STAMPED_TIME_KEYS` key; a refusal has a non-empty `field` and `message` |
+| `mem_guest_args` | byte 0 picks a `MemHostFn` (`all()[b % 7]`), the rest goes to `decode_guest_args`, and an accepted `Value` goes to `bind_mem_call` with a fixed `RunContext` and then that function's `parse_*` (including `parse_recall`) | the stamped `run_id`, `actor`, `source` and `occurred_at` equal the context's; an object payload holds no `RESERVED_PROVENANCE_KEYS` key; an accepted parse means an object payload whose keys are within `allowed_keys(func)` and hold no `HOST_STAMPED_TIME_KEYS` key; a refusal has a non-empty `message` (its `field` may be `""`: `check_payload` names an unknown key as written, and `{"": 1}` is valid JSON) |
 | `cyber_guest_args` | byte 0 picks one of `DETECT_FNS`, the rest goes to `decode_guest_args`, then `decode_detect_args` | accepted means an object whose keys are within `detect_arg_names(func)`; a refusal is a non-empty string |
 | `sensor_file` | bytes as the runtime decodes them (strict UTF-8; others skipped), then `sensors::parse`; on success `to_okf(&file, "sensors")` | `to_okf` yields `1 + sensors.len()` concepts with distinct `concept_id`s; every sensor name passes `is_valid_name` |
 | `guest_output` | raw bytes to `decode_guest_output` | `Script` has a non-blank message. An `InvalidOutput` refusal is `"guest wrote no output"`, or one of the two prefixes followed by a quote. The quote is at most `MAX_QUOTED_OUTPUT_LEN` bytes plus `…` when cut, and without its `…` it is a prefix of the trimmed lossy text |
@@ -155,7 +156,8 @@ Serviceless unit tests, in the owning crates:
     test).
   - `decode_guest_args`: over the cap, not UTF-8 and not JSON each give today's message,
     and a valid object round-trips.
-  - `decode_guest_output`: invalid UTF-8 longer than `MAX_QUOTED_OUTPUT_LEN` is
+  - `decode_guest_output`: invalid UTF-8 whose lossy text puts a multi-byte character
+    across byte `MAX_QUOTED_OUTPUT_LEN` is
     `InvalidOutput`, its quote is cut on a char boundary, and it holds `U+FFFD`.
 - `mem_host.rs`: `parse_recall` on a valid payload (text, budget default, `as_of`,
   `known_at`), on an unknown key, on a missing `text` and on `max_chunks: 0`. The existing
