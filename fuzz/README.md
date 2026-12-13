@@ -44,7 +44,7 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
 - `sensor_file`: the sensor files of `gecko-bin/tests/cyber_sensors_sync_test.rs`, and one
   using a YAML anchor.
 - `guest_output`: the envelopes of `wasm_executor.rs`'s `read_guest_output` tests, and
-  1,025 bytes of invalid UTF-8 with an `é` across the 1024-byte quote cut.
+  1,027 bytes of invalid UTF-8 with an `é` across the 1024-byte quote cut.
 
 ## Dictionaries
 

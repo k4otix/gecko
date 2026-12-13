@@ -17,7 +17,8 @@ fuzz_target!(|data: &[u8]| {
     let Some((&sel, rest)) = data.split_first() else {
         return;
     };
-    let func = MemHostFn::all()[sel as usize % 7];
+    let all = MemHostFn::all();
+    let func = all[sel as usize % all.len()];
     let Ok(args) = decode_guest_args(rest) else {
         return;
     };
