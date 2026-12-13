@@ -185,7 +185,8 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "precision" => DetectCall::Precision(precision_request(args)?),
         "coverage_gaps" => DetectCall::CoverageGaps,
         "blinded" => DetectCall::Blinded,
-        _ => DetectCall::RecommendSources,
+        "recommend_sources" => DetectCall::RecommendSources,
+        _ => return Err(format!("unknown detect function {func:?}")),
     })
 }
 
@@ -1607,9 +1608,15 @@ mod tests {
             assert_eq!(decode_detect_args(func, &json!({})), Ok(()), "{func}");
         }
         let claim = with(claim_args(), "visibility", json!("shared"));
+        let claim = with(claim, "evidence", json!(["mem/ep/1"]));
         assert_eq!(decode_detect_args("claim", &claim), Ok(()));
-        let disposition =
-            json!({ "logic_id": "d", "verdict": "true-positive", "visibility": "team" });
+        let disposition = json!({
+            "logic_id": "d",
+            "verdict": "true-positive",
+            "evidence": ["mem/ep/1"],
+            "method": "human-assertion",
+            "visibility": "team",
+        });
         assert_eq!(decode_detect_args("disposition", &disposition), Ok(()));
         let precision = json!({ "logic_id": "d", "window": 60 });
         assert_eq!(decode_detect_args("precision", &precision), Ok(()));
