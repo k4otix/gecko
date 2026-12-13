@@ -4,6 +4,7 @@
 //! (wasmtime + a QuickJS guest). MCP/API/DB/TypeQL access is exposed as
 //! scope-gated host capabilities, not as separate engines.
 
+mod cache_dir;
 pub mod engine;
 mod log_pipe;
 pub mod mem_host;
