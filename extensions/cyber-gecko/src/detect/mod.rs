@@ -5,9 +5,12 @@
 //! synchronous [`GeckoExtension::call_import`] seam cannot supply. They are
 //! dispatched instead through [`cyber_extension_callback`], a host bridge wired at
 //! run time (parallel to mem's `mem.*` bridge) that captures a read-only
-//! [`GraphReader`], a [`BeliefEdgeWriter`] bound to cyber-gecko's declared belief
-//! edges, and the host-minted [`RunContext`]. Every write is a belief committed
-//! atomically with its edges; the bridge holds no raw graph write path.
+//! [`GraphSnapshots`], a [`BeliefEdgeWriter`] bound to cyber-gecko's declared belief
+//! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
+//! `recommend_sources` and `precision` each answer from one snapshot per call, so a
+//! sync landing mid-call is not half seen; `claim` and `disposition` read the store.
+//! Every write is a belief committed atomically with its edges; the bridge holds no
+//! raw graph write path.
 //!
 //! The same functions are a typed API for a host that calls them directly: each
 //! takes a request checked before any I/O ([`ClaimRequest`], [`DispositionRequest`],
@@ -97,7 +100,7 @@ use std::sync::Arc;
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, Entrenchment,
-    ExtensionCallback, GraphReader, GraphValue, MemId, RunContext, Visibility,
+    ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId, RunContext, Visibility,
 };
 use serde_json::Value;
 
@@ -113,9 +116,9 @@ pub const DETECT_FNS: [&str; 6] = [
     "precision",
 ];
 
-/// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`
-/// and the belief-edge writer `edges`. Every other extension call falls through to
-/// `base`.
+/// Wraps `base` so cyber-gecko's detect host imports reach the read-only `graph`,
+/// each detect read through one snapshot of it, and the belief-edge writer `edges`.
+/// Every other extension call falls through to `base`.
 ///
 /// This is the sync→async seam: the sandbox host-call bridge is synchronous but
 /// the graph and writer are async, so each detect call is driven to completion on
@@ -123,7 +126,7 @@ pub const DETECT_FNS: [&str; 6] = [
 /// mechanism the mem bridge uses; requires the multi-thread runtime the binary
 /// and sandbox already run on).
 pub fn cyber_extension_callback(
-    graph: Arc<dyn GraphReader>,
+    graph: Arc<dyn GraphSnapshots>,
     edges: Arc<dyn BeliefEdgeWriter>,
     ctx: RunContext,
     base: ExtensionCallback,
@@ -226,21 +229,46 @@ pub fn decode_detect_args(func: &str, args: &Value) -> Result<(), String> {
 /// Parses a sandbox call's JSON `args`, runs the detect function `func`, and
 /// returns its report as JSON or its failure as the message a playbook sees.
 async fn dispatch(
-    graph: &dyn GraphReader,
+    graph: &dyn GraphSnapshots,
     edges: &dyn BeliefEdgeWriter,
     ctx: &RunContext,
     func: &str,
     args: Value,
 ) -> Result<Value, String> {
     let now = ctx.occurred_at;
+    let actor = &ctx.actor;
+    // A write's check and its commit are separate transactions on every surface, so
+    // the writes read the store; each read answers from one snapshot, dropped when
+    // its arm returns.
     match decode_detect_call(func, &args)? {
         DetectCall::Claim(req) => to_json(claim(graph, edges, ctx, req).await),
         DetectCall::Disposition(req) => to_json(disposition(graph, edges, ctx, req).await),
-        DetectCall::CoverageGaps => to_json(coverage_gaps(graph, &ctx.actor, now).await),
-        DetectCall::Blinded => to_json(blinded(graph, &ctx.actor, now).await),
-        DetectCall::RecommendSources => to_json(recommend_sources(graph, &ctx.actor, now).await),
-        DetectCall::Precision(req) => to_json(precision(graph, &ctx.actor, now, req).await),
+        DetectCall::CoverageGaps => {
+            let snap = snapshot(graph).await?;
+            to_json(coverage_gaps(snap.as_ref(), actor, now).await)
+        }
+        DetectCall::Blinded => {
+            let snap = snapshot(graph).await?;
+            to_json(blinded(snap.as_ref(), actor, now).await)
+        }
+        DetectCall::RecommendSources => {
+            let snap = snapshot(graph).await?;
+            to_json(recommend_sources(snap.as_ref(), actor, now).await)
+        }
+        DetectCall::Precision(req) => {
+            let snap = snapshot(graph).await?;
+            to_json(precision(snap.as_ref(), actor, now, req).await)
+        }
     }
+}
+
+/// One snapshot of `graph`, or its failure as the message a playbook sees for a
+/// failed read.
+async fn snapshot(graph: &dyn GraphSnapshots) -> Result<Box<dyn GraphReader + '_>, String> {
+    graph
+        .snapshot()
+        .await
+        .map_err(|e| DetectError::from(e).to_string())
 }
 
 /// A report as the JSON a playbook reads, or its failure's message.
@@ -2203,5 +2231,129 @@ mod tests {
         assert!(e.contains("'evidence'"), "{e}");
         let e = mem_ids(&json!({ "evidence": ["mem/ep/1", 7] }), "evidence").unwrap_err();
         assert!(e.contains("'evidence'") && e.contains("[1]"), "{e}");
+    }
+
+    /// A store counting the snapshots it opens and the reads it answers directly;
+    /// every read fails, so a detect call stops at its first read.
+    #[derive(Default)]
+    struct CountingStore {
+        snapshots: std::sync::atomic::AtomicUsize,
+        direct_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn counts(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            (self.snapshots.load(SeqCst), self.direct_reads.load(SeqCst))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GraphReader for CountingStore {
+        async fn read(
+            &self,
+            _query: &str,
+            _vars: &[String],
+            _row: &[GraphValue],
+        ) -> Result<Vec<Value>, gecko_extension_api::EpistemicError> {
+            self.direct_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(gecko_extension_api::EpistemicError::Storage(
+                "direct".into(),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl GraphSnapshots for CountingStore {
+        async fn snapshot(
+            &self,
+        ) -> Result<Box<dyn GraphReader + '_>, gecko_extension_api::EpistemicError> {
+            self.snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(FailingReader))
+        }
+    }
+
+    /// A snapshot whose every read fails.
+    struct FailingReader;
+
+    #[async_trait::async_trait]
+    impl GraphReader for FailingReader {
+        async fn read(
+            &self,
+            _query: &str,
+            _vars: &[String],
+            _row: &[GraphValue],
+        ) -> Result<Vec<Value>, gecko_extension_api::EpistemicError> {
+            Err(gecko_extension_api::EpistemicError::Storage(
+                "snapshot".into(),
+            ))
+        }
+    }
+
+    /// A belief-edge writer no call in these tests may reach.
+    struct NoEdges;
+
+    #[async_trait::async_trait]
+    impl BeliefEdgeWriter for NoEdges {
+        async fn assert_belief_with_edges(
+            &self,
+            _ctx: &RunContext,
+            _draft: BeliefDraft,
+            _evidence: &[MemId],
+            _method: DerivationMethod,
+            _edges: &[BeliefEdge],
+        ) -> Result<MemId, gecko_extension_api::EpistemicError> {
+            panic!("no write expected")
+        }
+    }
+
+    #[tokio::test]
+    async fn each_detect_read_opens_one_snapshot_and_writes_open_none() {
+        let ctx = RunContext::new(
+            ActorId::new("a"),
+            gecko_extension_api::ProvenanceSource::Manual,
+            chrono::Utc::now(),
+        );
+        for (func, args) in [
+            ("coverage_gaps", json!({})),
+            ("blinded", json!({})),
+            ("recommend_sources", json!({})),
+            ("precision", json!({ "logic_id": "d", "window": 60 })),
+        ] {
+            let store = CountingStore::default();
+            dispatch(&store, &NoEdges, &ctx, func, args.clone())
+                .await
+                .expect_err("fails at the read");
+            dispatch(&store, &NoEdges, &ctx, func, args)
+                .await
+                .expect_err("fails at the read");
+            assert_eq!(store.counts(), (2, 0), "{func}: (snapshots, direct reads)");
+        }
+        for (func, args) in [
+            (
+                "claim",
+                json!({ "logic_id": "d", "technique_id": "T1",
+                        "method": "external-tool", "confidence": 0.9 }),
+            ),
+            (
+                "disposition",
+                json!({ "logic_id": "d", "verdict": "true-positive" }),
+            ),
+        ] {
+            let store = CountingStore::default();
+            dispatch(&store, &NoEdges, &ctx, func, args)
+                .await
+                .expect_err("fails at the read");
+            let (snapshots, direct) = store.counts();
+            assert_eq!(snapshots, 0, "{func} opens no snapshot");
+            assert!(direct >= 1, "{func} reads the store");
+        }
+        let store = CountingStore::default();
+        dispatch(&store, &NoEdges, &ctx, "blinded", json!({ "x": 1 }))
+            .await
+            .expect_err("refused");
+        assert_eq!(store.counts(), (0, 0), "a refused call opens nothing");
     }
 }

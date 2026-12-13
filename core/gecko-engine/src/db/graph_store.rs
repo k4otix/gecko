@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use gecko_extension_api::{
-    DateTime, EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite, RowCountMismatch,
-    validate_read_rows,
+    DateTime, EpistemicError, GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite,
+    RowCountMismatch, validate_read_rows,
 };
 use tokio::sync::{Mutex, OnceCell};
 use typedb_driver::Transaction;
@@ -29,9 +29,11 @@ use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_sta
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
-/// Reads open independent transactions and run concurrently; writes are serialized
-/// one-at-a-time through the router's writer gate and each commits atomically, so a
-/// belief-tier write never overlaps another and never blocks a recall. A store
+/// Reads open independent transactions and run concurrently, and a
+/// [`snapshot`](GraphSnapshots::snapshot) answers a run of reads from one; writes
+/// are serialized one-at-a-time through the router's writer gate and each commits
+/// atomically, so a belief-tier write never overlaps another and never blocks a
+/// recall. A store
 /// built with [`new`](Self::new) locks its router exactly once, lazily, to
 /// establish the connection and cache a [`GraphHandle`]; one built with
 /// [`from_handle`](Self::from_handle) never locks a router. Every query bypasses
@@ -284,17 +286,9 @@ impl GraphReader for RouterGraphStore {
             .begin_read()
             .await
             .map_err(|e| self.epistemic_error(e))?;
-        let read = async {
-            let answer = if vars.is_empty() {
-                tx.query(query).await?
-            } else {
-                let mut given = GivenRows::new(vars.to_vec(), 1);
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-                tx.query_with_rows(query, given).await?
-            };
-            collect_documents(answer).await
-        };
-        read.await.map_err(|e| self.op_error(handle, e))
+        read_tx(&tx, query, vars, row)
+            .await
+            .map_err(|e| self.op_error(handle, e))
     }
 
     async fn read_rows(
@@ -312,15 +306,62 @@ impl GraphReader for RouterGraphStore {
             .begin_read()
             .await
             .map_err(|e| self.epistemic_error(e))?;
-        let read = async {
-            let mut given = GivenRows::new(vars.to_vec(), rows.len());
-            for row in rows {
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-            }
-            let answer = tx.query_with_rows(query, given).await?;
-            collect_documents(answer).await
-        };
-        read.await.map_err(|e| self.op_error(handle, e))
+        read_rows_tx(&tx, query, vars, rows)
+            .await
+            .map_err(|e| self.op_error(handle, e))
+    }
+}
+
+#[async_trait]
+impl GraphSnapshots for RouterGraphStore {
+    async fn snapshot(&self) -> Result<Box<dyn GraphReader + '_>, EpistemicError> {
+        let handle = self.handle().await?;
+        let tx = handle
+            .begin_read()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
+        Ok(Box::new(StoreSnapshot {
+            store: self,
+            handle,
+            tx,
+        }))
+    }
+}
+
+/// A reader answering every read from one transaction of its store, reporting a
+/// lost server to the store as the store's own reads do.
+struct StoreSnapshot<'a> {
+    store: &'a RouterGraphStore,
+    handle: &'a GraphHandle,
+    tx: Transaction,
+}
+
+#[async_trait]
+impl GraphReader for StoreSnapshot<'_> {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        read_tx(&self.tx, query, vars, row)
+            .await
+            .map_err(|e| self.store.op_error(self.handle, e))
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        validate_read_rows(vars, rows)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        read_rows_tx(&self.tx, query, vars, rows)
+            .await
+            .map_err(|e| self.store.op_error(self.handle, e))
     }
 }
 
@@ -359,17 +400,9 @@ impl GraphReader for TransactionReader {
         vars: &[String],
         row: &[GraphValue],
     ) -> Result<Vec<serde_json::Value>, EpistemicError> {
-        let read = async {
-            let answer = if vars.is_empty() {
-                self.tx.query(query).await?
-            } else {
-                let mut given = GivenRows::new(vars.to_vec(), 1);
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-                self.tx.query_with_rows(query, given).await?
-            };
-            collect_documents(answer).await
-        };
-        read.await.map_err(|e| self.op_error(e))
+        read_tx(&self.tx, query, vars, row)
+            .await
+            .map_err(|e| self.op_error(e))
     }
 
     async fn read_rows(
@@ -382,15 +415,9 @@ impl GraphReader for TransactionReader {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let read = async {
-            let mut given = GivenRows::new(vars.to_vec(), rows.len());
-            for row in rows {
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-            }
-            let answer = self.tx.query_with_rows(query, given).await?;
-            collect_documents(answer).await
-        };
-        read.await.map_err(|e| self.op_error(e))
+        read_rows_tx(&self.tx, query, vars, rows)
+            .await
+            .map_err(|e| self.op_error(e))
     }
 }
 
@@ -420,17 +447,9 @@ impl GraphReader for TxReader<'_> {
         vars: &[String],
         row: &[GraphValue],
     ) -> Result<Vec<serde_json::Value>, EpistemicError> {
-        let read = async {
-            let answer = if vars.is_empty() {
-                self.0.query(query).await?
-            } else {
-                let mut given = GivenRows::new(vars.to_vec(), 1);
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-                self.0.query_with_rows(query, given).await?
-            };
-            collect_documents(answer).await
-        };
-        read.await.map_err(Self::op_error)
+        read_tx(self.0, query, vars, row)
+            .await
+            .map_err(Self::op_error)
     }
 
     async fn read_rows(
@@ -443,16 +462,44 @@ impl GraphReader for TxReader<'_> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let read = async {
-            let mut given = GivenRows::new(vars.to_vec(), rows.len());
-            for row in rows {
-                given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
-            }
-            let answer = self.0.query_with_rows(query, given).await?;
-            collect_documents(answer).await
-        };
-        read.await.map_err(Self::op_error)
+        read_rows_tx(self.0, query, vars, rows)
+            .await
+            .map_err(Self::op_error)
     }
+}
+
+/// Runs read `query` on `tx`, binding `row` through one `given` row when `vars` is
+/// non-empty.
+async fn read_tx(
+    tx: &Transaction,
+    query: &str,
+    vars: &[String],
+    row: &[GraphValue],
+) -> Result<Vec<serde_json::Value>, GraphOpError> {
+    let answer = if vars.is_empty() {
+        tx.query(query).await?
+    } else {
+        let mut given = GivenRows::new(vars.to_vec(), 1);
+        given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+        tx.query_with_rows(query, given).await?
+    };
+    collect_documents(answer).await
+}
+
+/// Runs read `query` on `tx` once over every row of `rows`, bound through a `given`
+/// stage.
+async fn read_rows_tx(
+    tx: &Transaction,
+    query: &str,
+    vars: &[String],
+    rows: &[Vec<GraphValue>],
+) -> Result<Vec<serde_json::Value>, GraphOpError> {
+    let mut given = GivenRows::new(vars.to_vec(), rows.len());
+    for row in rows {
+        given.push_row(entries(row).map_err(GraphOpError::Refused)?)?;
+    }
+    let answer = tx.query_with_rows(query, given).await?;
+    collect_documents(answer).await
 }
 
 /// Drains a document-stream answer into JSON values. A read that ends in anything
@@ -565,5 +612,17 @@ mod tests {
             .expect_err("nothing listens");
         assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
         assert!(flag_raised(&store));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_on_a_store_that_cannot_connect_is_unreachable_and_recorded() {
+        let store = unconnected_store();
+        let err = store.snapshot().await.err().expect("nothing listens");
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+        assert!(flag_raised(&store));
+        assert!(matches!(
+            store.take_unreachable(),
+            Some(DbError::Unreachable(_))
+        ));
     }
 }

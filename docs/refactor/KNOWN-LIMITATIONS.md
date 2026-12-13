@@ -816,10 +816,6 @@ configured actor or `view_as`.
   every claim. The detect reads do not call them: blindness is evaluated host-side
   over the visible claims (`detect/telemetry.rs`), pinned equal to `claim-platforms` by
   `the_evaluator_matches_claim_platforms`.
-- **A playbook's detect read can mix snapshots.** The sandbox's graph reader may give each
-  read its own snapshot, so a sync landing between the reads of one `blinded` or
-  `recommend_sources` call can combine claims, analytics and sensors from before and
-  after it. The runtime, server and MCP read through one snapshot per call.
 
 ## Cyber detection over MCP
 

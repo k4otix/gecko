@@ -457,7 +457,7 @@ pub(crate) async fn build_host_bridge(
     let mem_cb = if cyber_active {
         let cyber_edges = cyber_bridge_handles(&mem_writer)?;
         cyber_gecko::detect::cyber_extension_callback(
-            store as Arc<dyn gecko_extension_api::GraphReader>,
+            store as Arc<dyn gecko_extension_api::GraphSnapshots>,
             cyber_edges,
             run_ctx.clone(),
             mem_cb,

@@ -41,6 +41,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 gecko-engine = { path = "../core/gecko-engine" }
 gecko-semantic-index = { path = "../core/gecko-semantic-index" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
