@@ -203,6 +203,14 @@ pub trait GraphReader: Send + Sync {
     }
 }
 
+/// A graph store that can answer a run of reads from one snapshot.
+#[async_trait]
+pub trait GraphSnapshots: GraphReader {
+    /// Opens a read transaction that answers every read on the returned reader, open
+    /// until the reader drops; each call opens a new one.
+    async fn snapshot(&self) -> Result<Box<dyn GraphReader + '_>, EpistemicError>;
+}
+
 /// Refuses arguments [`GraphReader::read_rows`] cannot run: an empty `vars`, or a
 /// row whose length differs from `vars.len()`.
 ///

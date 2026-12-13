@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gecko_engine::db::router::{DbConfig, DbError, SharedConnection, TlsMode};
 use gecko_engine::db::write_stamp::StepClock;
 use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, TransactionReader};
-use gecko_extension_api::{EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite};
+use gecko_extension_api::{
+    EpistemicError, GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite,
+};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime};
 use tokio::net::{TcpListener, TcpStream};
@@ -219,6 +221,81 @@ async fn a_cut_connection_mid_store_is_unreachable_and_flagged() {
         store.take_unreachable(),
         Some(DbError::Unreachable(_))
     ));
+}
+
+/// A core-schema database `db` reached through a relay: the shared connection, a
+/// store over it, and the relay to cut.
+async fn relayed_store(db: &str) -> (Arc<SharedConnection>, RouterGraphStore, Relay) {
+    let relay = Relay::start(0).await;
+    let conn = Arc::new(SharedConnection::new(server(&relay.address())));
+    let mut router = conn.router(db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let store = RouterGraphStore::from_handle(router.graph_handle().await.expect("handle"));
+    (conn, store, relay)
+}
+
+/// The loss a store's snapshot reports: unreachable, the dead driver dropped, the
+/// store's flag raised and its record taken.
+fn assert_loss_reported(err: EpistemicError, conn: &SharedConnection, store: &RouterGraphStore) {
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    assert!(!conn.is_connected(), "the lost driver is discarded");
+    assert!(store.stop_flag().load(Ordering::SeqCst));
+    assert!(matches!(
+        store.take_unreachable(),
+        Some(DbError::Unreachable(_))
+    ));
+}
+
+const CONCEPT_READ: &str = "match $c isa concept; fetch { \"c\": $c.concept-id };";
+
+/// A store snapshot whose server goes away mid-read reports the loss to its store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_mid_snapshot_read_is_unreachable_and_flagged() {
+    let db = unique("gecko_conn_snapshot_read_cut");
+    let _cleanup = Cleanup(db.clone());
+    let (conn, store, relay) = relayed_store(&db).await;
+    let snap = store.snapshot().await.expect("a snapshot opens");
+    snap.read(CONCEPT_READ, &[], &[])
+        .await
+        .expect("the snapshot reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), snap.read(CONCEPT_READ, &[], &[]))
+        .await
+        .expect("a lost server fails the read in time")
+        .expect_err("the server is gone");
+    drop(snap);
+    assert_loss_reported(err, &conn, &store);
+}
+
+/// A store snapshot whose server goes away mid-read reports the loss of a batched
+/// read to its store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_mid_snapshot_read_rows_is_unreachable_and_flagged() {
+    let db = unique("gecko_conn_snapshot_rows_cut");
+    let _cleanup = Cleanup(db.clone());
+    let (conn, store, relay) = relayed_store(&db).await;
+    let snap = store.snapshot().await.expect("a snapshot opens");
+    snap.read(CONCEPT_READ, &[], &[])
+        .await
+        .expect("the snapshot reads while the server is there");
+
+    relay.cut().await;
+    let rows_read = "given $l: string; match $c isa concept, has concept-id $cid; $cid == $l; \
+                     fetch { \"c\": $cid };";
+    let err = tokio::time::timeout(
+        Duration::from_secs(60),
+        snap.read_rows(
+            rows_read,
+            &["l".to_string()],
+            &[vec![GraphValue::from("x")]],
+        ),
+    )
+    .await
+    .expect("a lost server fails the read in time")
+    .expect_err("the server is gone");
+    drop(snap);
+    assert_loss_reported(err, &conn, &store);
 }
 
 /// A transaction reader whose server goes away mid-view reports the loss as
