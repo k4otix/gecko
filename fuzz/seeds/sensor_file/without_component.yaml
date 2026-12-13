@@ -1,0 +1,5 @@
+platforms: [Windows, Linux]
+sensors:
+  - name: windows-edr
+    platforms: [Windows]
+    log_sources: [WinEventLog:Sysmon, " WinEventLog:Security"]

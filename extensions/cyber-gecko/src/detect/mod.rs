@@ -102,7 +102,9 @@ use gecko_extension_api::{
 use serde_json::Value;
 
 const CYBER_EXT: &str = "cyber-gecko";
-const DETECT_FNS: [&str; 6] = [
+/// The detect functions a playbook may call through the bridge.
+#[doc(hidden)]
+pub const DETECT_FNS: [&str; 6] = [
     "claim",
     "disposition",
     "coverage_gaps",
@@ -141,6 +143,86 @@ pub fn cyber_extension_callback(
     })
 }
 
+/// A detect call decoded from a playbook's JSON args, before any I/O.
+enum DetectCall {
+    Claim(ClaimRequest),
+    Disposition(DispositionRequest),
+    CoverageGaps,
+    Blinded,
+    RecommendSources,
+    Precision(PrecisionRequest),
+}
+
+/// The argument names the detect function `func` accepts, or `None` for a function
+/// the bridge does not serve.
+#[doc(hidden)]
+pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
+    Some(match func {
+        "claim" => &[
+            "logic_id",
+            "technique_id",
+            "method",
+            "confidence",
+            "evidence",
+            "visibility",
+        ],
+        "disposition" => &["logic_id", "verdict", "evidence", "method", "visibility"],
+        "precision" => &["logic_id", "window"],
+        "coverage_gaps" | "blinded" | "recommend_sources" => &[],
+        _ => return None,
+    })
+}
+
+/// Decodes a playbook's call of `func` with `args`, refusing an unknown function or
+/// malformed args with the message the playbook sees.
+fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
+    let accepted =
+        detect_arg_names(func).ok_or_else(|| format!("unknown detect function {func:?}"))?;
+    check_args(func, accepted, args)?;
+    Ok(match func {
+        "claim" => DetectCall::Claim(claim_request(args)?),
+        "disposition" => DetectCall::Disposition(disposition_request(args)?),
+        "precision" => DetectCall::Precision(precision_request(args)?),
+        "coverage_gaps" => DetectCall::CoverageGaps,
+        "blinded" => DetectCall::Blinded,
+        "recommend_sources" => DetectCall::RecommendSources,
+        _ => return Err(format!("unknown detect function {func:?}")),
+    })
+}
+
+/// Refuses `args` unless it is a JSON object holding only `accepted` names, so a
+/// misspelt optional argument is an error rather than a silent default.
+fn check_args(func: &str, accepted: &[&str], args: &Value) -> Result<(), String> {
+    let obj = args.as_object().ok_or_else(|| {
+        format!(
+            "cyber-gecko.{func} arguments must be a JSON object, got {}",
+            gecko_extension_api::shown(args)
+        )
+    })?;
+    match obj.keys().find(|k| !accepted.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => {
+            let shown = gecko_extension_api::shown(&Value::String(k.clone()));
+            Err(if accepted.is_empty() {
+                format!(
+                    "cyber-gecko.{func} does not accept the argument {shown}; it takes no arguments"
+                )
+            } else {
+                format!(
+                    "cyber-gecko.{func} does not accept the argument {shown}; it accepts {}",
+                    accepted.join(", ")
+                )
+            })
+        }
+    }
+}
+
+/// Whether the bridge accepts `args` for `func`, with the refusal a playbook would see.
+#[doc(hidden)]
+pub fn decode_detect_args(func: &str, args: &Value) -> Result<(), String> {
+    decode_detect_call(func, args).map(|_| ())
+}
+
 /// Parses a sandbox call's JSON `args`, runs the detect function `func`, and
 /// returns its report as JSON or its failure as the message a playbook sees.
 async fn dispatch(
@@ -151,20 +233,13 @@ async fn dispatch(
     args: Value,
 ) -> Result<Value, String> {
     let now = ctx.occurred_at;
-    match func {
-        "claim" => {
-            let reply = claim(graph, edges, ctx, claim_request(&args)?).await;
-            to_json(reply)
-        }
-        "disposition" => {
-            let reply = disposition(graph, edges, ctx, disposition_request(&args)?).await;
-            to_json(reply)
-        }
-        "coverage_gaps" => to_json(coverage_gaps(graph, &ctx.actor, now).await),
-        "blinded" => to_json(blinded(graph, &ctx.actor, now).await),
-        "recommend_sources" => to_json(recommend_sources(graph, &ctx.actor, now).await),
-        "precision" => to_json(precision(graph, &ctx.actor, now, precision_request(&args)?).await),
-        other => Err(format!("unknown detect function {other:?}")),
+    match decode_detect_call(func, &args)? {
+        DetectCall::Claim(req) => to_json(claim(graph, edges, ctx, req).await),
+        DetectCall::Disposition(req) => to_json(disposition(graph, edges, ctx, req).await),
+        DetectCall::CoverageGaps => to_json(coverage_gaps(graph, &ctx.actor, now).await),
+        DetectCall::Blinded => to_json(blinded(graph, &ctx.actor, now).await),
+        DetectCall::RecommendSources => to_json(recommend_sources(graph, &ctx.actor, now).await),
+        DetectCall::Precision(req) => to_json(precision(graph, &ctx.actor, now, req).await),
     }
 }
 
@@ -1456,6 +1531,107 @@ mod tests {
         }))
         .expect("a verdict");
         assert_eq!(req.visibility, Visibility::Team);
+    }
+
+    fn claim_args() -> Value {
+        json!({ "logic_id": "d", "technique_id": "T1", "method": "external-tool", "confidence": 0.5 })
+    }
+
+    /// `args` with `key` set to `value`.
+    fn with(mut args: Value, key: &str, value: Value) -> Value {
+        args.as_object_mut()
+            .expect("an object")
+            .insert(key.into(), value);
+        args
+    }
+
+    const READERS: [&str; 3] = ["coverage_gaps", "blinded", "recommend_sources"];
+
+    #[test]
+    fn an_unknown_argument_is_refused_by_name() {
+        let disposition = json!({ "logic_id": "d", "verdict": "true-positive" });
+        for (func, args, key) in [
+            (
+                "claim",
+                with(claim_args(), "visiblity", json!("shared")),
+                "visiblity",
+            ),
+            (
+                "disposition",
+                with(disposition, "evidance", json!([])),
+                "evidance",
+            ),
+            (
+                "precision",
+                json!({ "logic_id": "d", "window": 60, "windows": 1 }),
+                "windows",
+            ),
+        ] {
+            let err = decode_detect_args(func, &args).expect_err(func);
+            assert!(err.contains(&format!("\"{key}\"")), "{err}");
+            assert!(err.contains("it accepts"), "{err}");
+        }
+        for func in READERS {
+            let err = decode_detect_args(func, &json!({ "x": 1 })).expect_err(func);
+            assert!(err.contains("\"x\""), "{err}");
+            assert!(err.ends_with("it takes no arguments"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_argument_is_refused_even_when_null() {
+        let args = with(claim_args(), "visiblity", Value::Null);
+        let err = decode_detect_args("claim", &args).expect_err("refused");
+        assert!(err.contains("\"visiblity\""), "{err}");
+    }
+
+    #[test]
+    fn detect_args_must_be_an_object() {
+        for func in DETECT_FNS {
+            for args in [json!(null), json!([]), json!("s")] {
+                let err = decode_detect_args(func, &args).expect_err(func);
+                assert!(err.contains("must be a JSON object"), "{func}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_unknown_argument_is_named_before_a_missing_one() {
+        let err = decode_detect_args("claim", &json!({ "zz": 1 })).expect_err("refused");
+        assert!(err.contains("\"zz\""), "{err}");
+        assert!(!err.contains("missing required"), "{err}");
+    }
+
+    #[test]
+    fn decode_detect_args_accepts_each_function() {
+        for func in READERS {
+            assert_eq!(decode_detect_args(func, &json!({})), Ok(()), "{func}");
+        }
+        let claim = with(claim_args(), "visibility", json!("shared"));
+        let claim = with(claim, "evidence", json!(["mem/ep/1"]));
+        assert_eq!(decode_detect_args("claim", &claim), Ok(()));
+        let disposition = json!({
+            "logic_id": "d",
+            "verdict": "true-positive",
+            "evidence": ["mem/ep/1"],
+            "method": "human-assertion",
+            "visibility": "team",
+        });
+        assert_eq!(decode_detect_args("disposition", &disposition), Ok(()));
+        let precision = json!({ "logic_id": "d", "window": 60 });
+        assert_eq!(decode_detect_args("precision", &precision), Ok(()));
+        for args in [json!({}), json!(1)] {
+            assert_eq!(
+                decode_detect_args("nope", &args),
+                Err("unknown detect function \"nope\"".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn detect_arg_names_covers_every_detect_fn() {
+        assert!(DETECT_FNS.iter().all(|f| detect_arg_names(f).is_some()));
+        assert_eq!(detect_arg_names("nope"), None);
     }
 
     #[test]

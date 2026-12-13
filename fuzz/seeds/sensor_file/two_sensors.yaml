@@ -1,0 +1,8 @@
+platforms: [windows, Linux, AIX]
+sensors:
+  - name: edr
+    platforms: [MACOS, Linux]
+    components: [No Such Component]
+  - name: ndr.1
+    platforms: [macOS]
+    log_sources: [a]

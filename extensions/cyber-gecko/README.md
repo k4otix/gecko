@@ -222,6 +222,8 @@ and `recommend_sources` read the current claims the reading actor may see: those
 | `evidence` | string array | Optional memory ids that back the claim. |
 | `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
 
+Any other argument is refused, naming it.
+
 Both `logic_id` and `technique_id` must already exist in the graph. A retired technique id is
 refused, naming its live replacement if it has one. The reply is
 `{ "belief_id", "logic_id", "technique_id" }`.
@@ -245,13 +247,16 @@ counts for every actor who may see it.
 | `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
 | `visibility` | string | Optional: `private` (the default), `team` or `shared`. Anything else is refused. |
 
+Any other argument is refused, naming it.
+
 The reply is `{ "belief_id", "logic_id", "verdict" }`.
 
 ## `coverage_gaps`
 
 A playbook granted the `cyber-gecko:coverage_gaps` scope calls
-`gecko.callExtension("cyber-gecko", "coverage_gaps", {})`. It lists the live techniques that
-have no asserted detection claim, and groups them by live tactic:
+`gecko.callExtension("cyber-gecko", "coverage_gaps", {})`. It takes no arguments; any
+argument is refused. It lists the live techniques that have no asserted detection claim, and
+groups them by live tactic:
 
 ```json
 {
@@ -281,9 +286,9 @@ have no asserted detection claim, and groups them by live tactic:
 ## `blinded`
 
 A playbook granted the `cyber-gecko:blinded` scope calls
-`gecko.callExtension("cyber-gecko", "blinded", {})`. For every asserted detection claim
-and every platform a sensor file declares, it looks at the claimed technique's live
-analytics on that platform:
+`gecko.callExtension("cyber-gecko", "blinded", {})`. It takes no arguments; any argument is
+refused. For every asserted detection claim and every platform a sensor file declares, it
+looks at the claimed technique's live analytics on that platform:
 
 - **covered**: at least one analytic can run, because it has requirements and a live
   sensor on that platform collects each requirement's log source or covers its data
@@ -330,7 +335,8 @@ the graph holds no current ATT&CK detection data (sync or re-sync the ATT&CK bun
 ## `recommend_sources`
 
 A playbook granted the `cyber-gecko:recommend_sources` scope calls
-`gecko.callExtension("cyber-gecko", "recommend_sources", {})`. It turns `blinded`'s
+`gecko.callExtension("cyber-gecko", "recommend_sources", {})`. It takes no arguments; any
+argument is refused. It turns `blinded`'s
 blind platforms into an ordered list of ATT&CK log sources to start collecting. Each
 step adds one analytic's remaining missing log sources on one platform: the step that
 unblinds the most (claim, platform) pairs per new log source, ties going to the step
@@ -382,6 +388,8 @@ detection over a trailing window.
 | --- | --- | --- |
 | `logic_id` | string | The detection's concept id. |
 | `window` | integer | The window in seconds: an integer from 1 to 3155760000 (100 years). A whole number written as a float, such as `3600.0`, counts. |
+
+Any other argument is refused, naming it.
 
 ```json
 { "false_positives": 0, "logic_id": "detections/encoded_powershell", "precision": 1.0,

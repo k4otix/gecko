@@ -1,0 +1,1 @@
+{"text": "host is compromised", "evidence": ["mem/ep/1"], "method": "llm-synthesis", "confidence": 0.7, "valid_from": "2026-01-01T00:00:00Z", "valid_to": "2026-02-01T00:00:00Z"}

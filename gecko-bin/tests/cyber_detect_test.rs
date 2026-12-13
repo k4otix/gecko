@@ -282,10 +282,23 @@ async fn precision_with_no_asserted_dispositions_is_null() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detect_rejects_bad_input_instead_of_fabricating() {
     let test_db = TestDb::new("gecko_test_detect_reject");
-    apply_schemas(&test_db).await;
+    seed_detection_graph(&test_db).await;
 
     let (graph, edges) = detect_handles(&test_db);
-    let cb = cyber_extension_callback(graph, edges, run_ctx("x"), base());
+    let beliefs = belief_count(&graph).await;
+    let cb = cyber_extension_callback(graph.clone(), edges, run_ctx("x"), base());
+
+    // A misspelt optional argument is refused by name, not dropped: the same claim
+    // without it would be written.
+    let err = call(
+        &cb,
+        "claim",
+        json!({ "logic_id": LOGIC_ID, "technique_id": attack::TECHNIQUE_ATTACK_ID,
+                "method": "external-tool", "confidence": 0.9, "visiblity": "shared" }),
+    )
+    .expect_err("an unknown argument");
+    assert!(err.contains("\"visiblity\""), "{err}");
+    assert_eq!(belief_count(&graph).await, beliefs);
 
     // Unknown method, out-of-range confidence, and unknown verdict must all error.
     assert!(

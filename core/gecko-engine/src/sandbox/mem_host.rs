@@ -110,11 +110,13 @@ impl MemHostFn {
 
 /// Provenance fields the sandbox is forbidden from supplying — the host stamps
 /// these, so any occurrence in sandbox args is stripped before dispatch.
-const RESERVED_PROVENANCE_KEYS: [&str; 4] = ["run_id", "actor", "source", "occurred_at"];
+#[doc(hidden)]
+pub const RESERVED_PROVENANCE_KEYS: [&str; 4] = ["run_id", "actor", "source", "occurred_at"];
 
 /// Recorded-time fields the sandbox may never supply: the host stamps them from the
 /// write clock, so a payload carrying one is refused rather than stripped.
-const HOST_STAMPED_TIME_KEYS: [&str; 2] = ["recorded_from", "recorded_to"];
+#[doc(hidden)]
+pub const HOST_STAMPED_TIME_KEYS: [&str; 2] = ["recorded_from", "recorded_to"];
 
 /// A host-stamped mem call, ready to dispatch to the injected writer/reader.
 ///
@@ -404,7 +406,8 @@ impl RestsOnRequest {
 /// The payload keys each mem function accepts, after the reserved provenance keys
 /// are stripped. `gecko.callExtension("mem", …)` reaches the dispatchers without the
 /// guest's own checks, so the host refuses anything else itself.
-fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
+#[doc(hidden)]
+pub fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
     match func {
         MemHostFn::Remember => &["text", "event_time"],
         MemHostFn::Derive => &[
@@ -918,6 +921,25 @@ pub async fn dispatch_mem_call(
 /// explicit `max_chunks`.
 pub const DEFAULT_RECALL_MAX_CHUNKS: usize = 8;
 
+/// Parses a `mem.recall` payload into its query and budget; an absent `max_chunks` is
+/// [`DEFAULT_RECALL_MAX_CHUNKS`].
+pub fn parse_recall(p: &Value) -> Input<(RecallQuery, ContextBudget)> {
+    check_payload(MemHostFn::Recall, p)?;
+    let text = req_str(p, "text")?;
+    // A malformed `as_of` is an error, never a silent fall-through to present-state recall.
+    let as_of = opt_rfc3339(p, "as_of")?;
+    let known_at = opt_rfc3339(p, "known_at")?;
+    let max_chunks = opt_positive_int(p, "max_chunks")?.unwrap_or(DEFAULT_RECALL_MAX_CHUNKS);
+    Ok((
+        RecallQuery {
+            text,
+            as_of,
+            known_at,
+        },
+        ContextBudget { max_chunks },
+    ))
+}
+
 /// Dispatches a host-stamped `mem.recall` to the injected [`EpistemicReader`].
 ///
 /// The reader shares the SAME per-run [`RunContext`] as the write bridge. See module
@@ -930,25 +952,7 @@ pub async fn dispatch_mem_recall(
     ctx: &RunContext,
     call: StampedMemCall,
 ) -> Result<Value, String> {
-    let p = &call.payload;
-    let input = |e: MemInputError| e.sandbox_text();
-    check_payload(MemHostFn::Recall, p).map_err(input)?;
-
-    let text = req_str(p, "text").map_err(input)?;
-    // A malformed `as_of` is an error, never a silent fall-through to present-state recall.
-    let as_of = opt_rfc3339(p, "as_of").map_err(input)?;
-    let known_at = opt_rfc3339(p, "known_at").map_err(input)?;
-    let budget = ContextBudget {
-        max_chunks: opt_positive_int(p, "max_chunks")
-            .map_err(input)?
-            .unwrap_or(DEFAULT_RECALL_MAX_CHUNKS),
-    };
-
-    let query = RecallQuery {
-        text,
-        as_of,
-        known_at,
-    };
+    let (query, budget) = parse_recall(&call.payload).map_err(|e| e.sandbox_text())?;
     let chunks = reader
         .recall(ctx, query, budget)
         .await
@@ -1490,6 +1494,29 @@ mod tests {
     }
 
     // ── Writer bridge: id lists ─────────────────────────────────────────────
+
+    #[test]
+    fn parse_recall_reads_and_refuses_like_the_bridge() {
+        let (query, budget) = parse_recall(&json!({ "text": "q" })).expect("text only");
+        assert_eq!(query.text, "q");
+        assert_eq!((query.as_of, query.known_at), (None, None));
+        assert_eq!(budget.max_chunks, DEFAULT_RECALL_MAX_CHUNKS);
+
+        let (query, budget) = parse_recall(&json!({
+            "text": "q", "max_chunks": 3,
+            "as_of": "2026-01-01T00:00:00Z", "known_at": "2026-01-02T00:00:00Z",
+        }))
+        .expect("every field");
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        assert_eq!(query.as_of, Some(at("2026-01-01T00:00:00Z")));
+        assert_eq!(query.known_at, Some(at("2026-01-02T00:00:00Z")));
+        assert_eq!(budget.max_chunks, 3);
+
+        let field = |p: Value| parse_recall(&p).expect_err("refused").field;
+        assert_eq!(field(json!({ "text": "q", "bogus": 1 })), "bogus");
+        assert_eq!(field(json!({})), "text");
+        assert_eq!(field(json!({ "text": "q", "max_chunks": 0 })), "max_chunks");
+    }
 
     #[test]
     fn mem_ids_treats_an_absent_key_as_empty() {

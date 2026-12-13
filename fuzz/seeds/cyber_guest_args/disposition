@@ -1,0 +1,1 @@
+{"logic_id": "detections/encoded_powershell", "verdict": "true-positive", "evidence": [], "method": "human-assertion", "visibility": "team"}

@@ -611,6 +611,18 @@ mod tests {
     use super::*;
     use gecko_extension_api::okf::{OkfConcept, TypedAttrValue};
 
+    #[test]
+    fn a_yaml_alias_bomb_is_refused() {
+        let mut yaml = String::from("a: &a [x,x,x,x,x,x,x,x,x]\n");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for pair in names.windows(2) {
+            let refs = vec![format!("*{}", pair[0]); 9].join(",");
+            yaml.push_str(&format!("{}: &{} [{refs}]\n", pair[1], pair[1]));
+        }
+        let err = parse(&yaml).unwrap_err().to_string();
+        assert!(err.contains("not valid YAML"), "{err}");
+    }
+
     const FILE: &str = r#"
 platforms: [Windows, Linux, macOS]
 sensors:
