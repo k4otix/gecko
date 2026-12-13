@@ -682,7 +682,9 @@ visibility is private. Both take an optional `visibility` on every surface: the 
 options bag, `DeriveOpts`/`SupersedeOpts`, the MCP `derive` and `supersede` tools, and the
 `POST /memory/beliefs` and `POST /memory/supersede` bodies. Over HTTP and MCP the refusal
 carries `field: "input"`, as every writer-side refusal does; a value that is not
-`private`, `team` or `shared` is refused when the request is read.
+`private`, `team` or `shared` is refused when the request is read. A stored visibility
+that is none of the three, which only a hand-written graph can hold, fails the
+supersede rather than being read as private.
 
 ## MCP memory writes
 
@@ -704,6 +706,10 @@ are held to the agent policy below.
   retrieval is.
 - **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
   still held that surfaced one of its evidence ids, and not to older ones.
+- **An agent may publish to the team.** `derive` and `supersede` take `visibility`, and
+  the agent write policy does not restrict it: an MCP agent, or any playbook granted
+  `mem:derive`/`mem:supersede`, may write a `team` or `shared` belief that every actor
+  then recalls. Its `llm` or `tool-derived` entrenchment tells it apart from a human's.
 - **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
   database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
   enforces on every belief its tools and its `run`s write. A belief may claim only

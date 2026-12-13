@@ -367,7 +367,7 @@ fn kebab_value<T>(
     .transpose()
 }
 
-/// A write's `visibility` argument.
+/// A `visibility` argument.
 fn mcp_visibility(raw: Option<String>) -> Result<Option<Visibility>, RuntimeError> {
     kebab_value(
         "visibility",
@@ -403,12 +403,7 @@ fn beliefs_opts(input: BeliefsInput) -> Result<BeliefListOpts, RuntimeError> {
             "axiom, user-stated, tool-derived, inferred, llm",
         )?,
         owner,
-        visibility: kebab_value(
-            "visibility",
-            input.visibility,
-            Visibility::from_str,
-            "private, team, shared",
-        )?,
+        visibility: mcp_visibility(input.visibility)?,
         as_of: rfc3339("as_of", input.as_of)?,
         known_at: rfc3339("known_at", input.known_at)?,
         limit: input.limit,

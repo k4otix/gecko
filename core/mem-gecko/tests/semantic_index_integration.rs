@@ -996,6 +996,15 @@ async fn an_inherited_team_successor_is_indexed_as_team() {
         .await
         .map(|s| s.id)
         .unwrap();
+    let private = w
+        .assert_belief(
+            &ctx,
+            belief("agent-1's private view", 0.6),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
 
     // Another actor's query only reaches a team or shared vector.
     let other = FilterMeta {
@@ -1013,6 +1022,10 @@ async fn an_inherited_team_successor_is_indexed_as_team() {
     assert!(
         seen.contains(&new.0),
         "the successor is indexed as team: {seen:?}"
+    );
+    assert!(
+        !seen.contains(&private.0),
+        "agent-1's private belief stays out of agent-2's results: {seen:?}"
     );
 
     std::fs::remove_file(&path).ok();

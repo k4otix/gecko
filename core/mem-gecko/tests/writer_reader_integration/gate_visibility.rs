@@ -791,7 +791,7 @@ async fn a_team_belief_with_no_stored_tier_inherits_team() {
     .await;
     let old = MemId::new("mem/bel/notier");
 
-    // The agent half is a regression check: an unreadable tier is refused as today.
+    // The agent half is a regression check: an unreadable tier is refused.
     let agent = fx.writer(None, None).with_write_policy(WritePolicy::Agent);
     let err = supersede_vis(&agent, "agent-b", &old, None, SupersedeMode::Correction)
         .await

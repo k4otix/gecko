@@ -13,7 +13,9 @@ use mem_gecko::reads::{
 };
 
 use super::reads_runs::{NOW, assert_in};
-use super::support::{Fixture, belief_vis, ctx_at, dt, make_private, rewrite_rows};
+use super::support::{
+    Fixture, belief_unscoped, belief_vis, ctx_at, dt, make_private, rewrite_rows,
+};
 
 const JAN1: &str = "2026-01-01T00:00:00Z";
 
@@ -60,7 +62,7 @@ async fn supersede_at(
             old.clone(),
             BeliefDraft {
                 visibility: (vis != Visibility::Private).then_some(vis),
-                ..belief_vis("successor", 0.8, vis)
+                ..belief_unscoped("successor", 0.8)
             },
             "changed",
             mode,

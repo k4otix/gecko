@@ -760,4 +760,13 @@ async fn belief_and_supersede_bodies_take_visibility() {
     )
     .await;
     assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON", "{body}");
+    let kept = write(
+        &st,
+        &name,
+        &format!("memory/supersede?id={id}"),
+        json!({"text": "patched and rebooted", "mode": "correction", "visibility": null}),
+    )
+    .await;
+    assert!(kept["id"].is_string(), "{kept}");
 }
