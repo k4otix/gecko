@@ -298,6 +298,27 @@ async fn a_cut_connection_mid_snapshot_read_rows_is_unreachable_and_flagged() {
     assert_loss_reported(err, &conn, &store);
 }
 
+/// A store whose server goes away before a snapshot opens reports the loss to the
+/// store, as a run's store does when its server is lost between two detect calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_connection_before_a_snapshot_is_unreachable_and_flagged() {
+    let db = unique("gecko_conn_snapshot_open_cut");
+    let _cleanup = Cleanup(db.clone());
+    let (conn, store, relay) = relayed_store(&db).await;
+    store
+        .read(CONCEPT_READ, &[], &[])
+        .await
+        .expect("the store reads while the server is there");
+
+    relay.cut().await;
+    let err = tokio::time::timeout(Duration::from_secs(60), store.snapshot())
+        .await
+        .expect("a lost server fails the snapshot in time")
+        .err()
+        .expect("the server is gone");
+    assert_loss_reported(err, &conn, &store);
+}
+
 /// A batched read on a store snapshot is one query over every row, so a `limit`
 /// applies across the rows; an empty batch reads nothing.
 #[tokio::test(flavor = "multi_thread")]
@@ -317,10 +338,11 @@ async fn a_snapshot_batch_is_one_query_and_an_empty_one_reads_nothing() {
         .await
         .expect("the batch reads");
     assert_eq!(docs.len(), 1, "one query, one limit: {docs:?}");
+    // A query the server would refuse: only a batch that never reaches it is Ok.
     let none = snap
-        .read_rows(query, &vars, &[])
+        .read_rows("not a query", &vars, &[])
         .await
-        .expect("an empty batch reads nothing");
+        .expect("an empty batch sends no query");
     assert!(none.is_empty());
 }
 
