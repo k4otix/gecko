@@ -47,3 +47,28 @@ async fn a_model_fetch_creates_the_cache_root_without_group_write_under_umask_00
     let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o755, "{}", root.display());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_fetched_model_directory_is_created_without_group_write_under_umask_002() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: as above; this process runs only this binary's umask-002 tests.
+    unsafe { libc::umask(0o002) };
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("gecko");
+    let dest = root.join("models").join("tiny-model@rev1");
+    // Nothing listens there: the download fails after the destination is created.
+    let fetched = gecko_semantic_index::fetch::fetch_model(
+        "tiny-model@rev1",
+        &dest,
+        Some("http://127.0.0.1:1"),
+        false,
+        &[],
+        &mut |_| {},
+    );
+    assert!(fetched.is_err());
+    for d in [root.clone(), root.join("models"), dest] {
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "{}", d.display());
+    }
+}

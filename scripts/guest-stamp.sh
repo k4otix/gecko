@@ -26,7 +26,6 @@ if [ "$#" -eq 2 ]; then
 else
     cd "$(dirname "$0")/.."
 fi
-ROOT="$(pwd -P)"
 
 SRC=core/js-sandbox/src
 STAMP=core/gecko-engine/src/sandbox/quickjs.wasm.inputs
@@ -41,7 +40,7 @@ else
     exit 2
 fi
 
-# The inputs, one ROOT-relative path a line. Inside a git work tree ignored files
+# The inputs, one repository-relative path a line. Inside a git work tree ignored files
 # (editor swap files, .DS_Store) are left out, so a clean checkout computes the same list.
 inputs() {
     if [ "$(git rev-parse --is-inside-work-tree 2> /dev/null || true)" = true ]; then

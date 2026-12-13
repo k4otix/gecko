@@ -534,7 +534,9 @@ mod tests {
         if let Err(e) = check_cache_dir(Path::new(&dir)) {
             // In CI a refusal means every test process compiles the guest itself.
             assert!(
-                std::env::var_os("CI").is_none() && e.contains("writable by group or others"),
+                std::env::var_os("CI").is_none()
+                    && e.starts_with("ancestor ")
+                    && e.contains("writable by group or others"),
                 "{}: {e}",
                 Path::new(&dir).display()
             );
