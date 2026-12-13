@@ -2656,48 +2656,80 @@ async fn coverage_gaps_matches_undetected_techniques_for_the_owner() {
     assert_eq!(ours, expected);
 }
 
-/// A store that commits one claim of [`LOGIC_ID`] on T1059 right after the first
-/// read anyone makes through it or its snapshots, under the bridge's own run
-/// context so the claim holds for that bridge.
+/// A write a [`WriteMidCall`] commits once.
+type MidCallWrite = Box<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// A store that commits `write` right after the first read anyone makes through it
+/// or its snapshots.
 struct WriteMidCall {
     store: Arc<RouterGraphStore>,
-    edges: Arc<dyn BeliefEdgeWriter>,
-    ctx: RunContext,
+    write: MidCallWrite,
     fired: std::sync::atomic::AtomicBool,
 }
 
 impl WriteMidCall {
-    fn new(
-        store: Arc<RouterGraphStore>,
-        edges: Arc<dyn BeliefEdgeWriter>,
-        ctx: RunContext,
-    ) -> Self {
+    fn new(store: Arc<RouterGraphStore>, write: MidCallWrite) -> Self {
         WriteMidCall {
             store,
-            edges,
-            ctx,
+            write,
             fired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Commits the claim, once.
+    /// Commits the write, once.
     async fn fire(&self) {
-        if self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            (self.write)().await;
         }
-        let req = ClaimRequest::new(
-            LOGIC_ID.to_string(),
-            attack::TECHNIQUE_ATTACK_ID.to_string(),
-            DerivationMethod::ExternalTool,
-            0.9,
-            vec![],
-            Visibility::Private,
-        )
-        .expect("claim request");
-        cyber_gecko::detect::claim(self.store.as_ref(), self.edges.as_ref(), &self.ctx, req)
-            .await
-            .expect("the mid-call claim commits");
     }
+}
+
+/// A claim of [`LOGIC_ID`] on T1059 under `ctx`, the bridge's own run context, so
+/// the claim holds for that bridge.
+fn claim_t1059(
+    store: Arc<RouterGraphStore>,
+    edges: Arc<dyn BeliefEdgeWriter>,
+    ctx: RunContext,
+) -> MidCallWrite {
+    Box::new(move || {
+        let (store, edges, ctx) = (store.clone(), edges.clone(), ctx.clone());
+        Box::pin(async move {
+            let req = ClaimRequest::new(
+                LOGIC_ID.to_string(),
+                attack::TECHNIQUE_ATTACK_ID.to_string(),
+                DerivationMethod::ExternalTool,
+                0.9,
+                vec![],
+                Visibility::Private,
+            )
+            .expect("claim request");
+            cyber_gecko::detect::claim(store.as_ref(), edges.as_ref(), &ctx, req)
+                .await
+                .expect("the mid-call claim commits");
+        })
+    })
+}
+
+/// A sync of the sensor file `yaml` through `router`, replacing the default sensor
+/// bundle.
+fn sync_sensors(
+    router: Arc<Mutex<gecko_engine::db::router::TypeDbRouter>>,
+    yaml: &'static str,
+) -> MidCallWrite {
+    Box::new(move || {
+        let router = router.clone();
+        Box::pin(async move {
+            let file = sensors::parse(yaml).expect("the sensor file parses");
+            sync_bundle(
+                &mut *router.lock().await,
+                &sensors::to_okf(&file, sensors::DEFAULT_BUNDLE_NAME),
+                &[],
+                mem_gecko::BELIEF_TIER_ROOTS,
+            )
+            .await
+            .expect("the mid-call sensor sync commits");
+        })
+    })
 }
 
 #[async_trait::async_trait]
@@ -2775,7 +2807,8 @@ async fn a_detect_read_answers_from_one_snapshot() {
     seed_detection_graph(&test_db).await;
     let (store, edges) = detect_store(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let graph = Arc::new(WriteMidCall::new(store, edges.clone(), ctx.clone()));
+    let write = claim_t1059(store.clone(), edges.clone(), ctx.clone());
+    let graph = Arc::new(WriteMidCall::new(store, write));
     let cb = cyber_extension_callback(graph, edges, ctx, base());
 
     let in_flight = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
@@ -2789,4 +2822,36 @@ async fn a_detect_read_answers_from_one_snapshot() {
         gap_ids(&after).is_empty(),
         "the next call sees the claim: {after}"
     );
+}
+
+/// A sensor sync committed between two reads of one `blinded` call is not seen by
+/// that call; the next call sees the platform covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blinded_read_answers_from_one_snapshot() {
+    let rig = Rig::with_sensors(
+        "gecko_test_blinded_snapshot",
+        "platforms: [Windows]\nsensors: []\n",
+    )
+    .await;
+    let (store, edges) = detect_store(&rig.test_db);
+    let write = sync_sensors(Arc::new(Mutex::new(rig.test_db.router())), WINDOWS_FULL);
+    let graph = Arc::new(WriteMidCall::new(store, write));
+    let cb = cyber_extension_callback(graph, edges, run_ctx(LOGIC_ID), base());
+
+    let in_flight = call(&cb, "blinded", json!({})).expect("blinded");
+    assert_eq!(
+        in_flight,
+        report(vec![entry(
+            LOGIC_ID,
+            json!([blind(
+                "Windows",
+                attack::WINDOWS_ANALYTIC,
+                windows_missing()
+            )]),
+            &[],
+        )]),
+        "the sensor file synced mid-call is not seen"
+    );
+    let after = call(&cb, "blinded", json!({})).expect("blinded");
+    assert_eq!(after, report(vec![]), "the next call sees the sensor file");
 }

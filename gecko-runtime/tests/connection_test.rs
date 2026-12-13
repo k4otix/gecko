@@ -298,6 +298,32 @@ async fn a_cut_connection_mid_snapshot_read_rows_is_unreachable_and_flagged() {
     assert_loss_reported(err, &conn, &store);
 }
 
+/// A batched read on a store snapshot is one query over every row, so a `limit`
+/// applies across the rows; an empty batch reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_batch_is_one_query_and_an_empty_one_reads_nothing() {
+    let db = unique("gecko_conn_snapshot_rows");
+    let _cleanup = Cleanup(db.clone());
+    let (_conn, store, _relay) = relayed_store(&db).await;
+    let snap = store.snapshot().await.expect("a snapshot opens");
+    let vars = ["l".to_string()];
+    let query = "given $l: string; limit 1; fetch { \"l\": $l };";
+    let rows: Vec<Vec<GraphValue>> = ["a", "b", "c"]
+        .into_iter()
+        .map(|l| vec![GraphValue::from(l)])
+        .collect();
+    let docs = snap
+        .read_rows(query, &vars, &rows)
+        .await
+        .expect("the batch reads");
+    assert_eq!(docs.len(), 1, "one query, one limit: {docs:?}");
+    let none = snap
+        .read_rows(query, &vars, &[])
+        .await
+        .expect("an empty batch reads nothing");
+    assert!(none.is_empty());
+}
+
 /// A transaction reader whose server goes away mid-view reports the loss as
 /// unreachable and drops the dead connection.
 #[tokio::test(flavor = "multi_thread")]

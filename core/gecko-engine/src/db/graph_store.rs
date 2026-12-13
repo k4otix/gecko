@@ -29,9 +29,11 @@ use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_sta
 
 /// A [`GraphStore`] backed by a TypeDB connection.
 ///
-/// Reads open independent transactions and run concurrently; writes are serialized
-/// one-at-a-time through the router's writer gate and each commits atomically, so a
-/// belief-tier write never overlaps another and never blocks a recall. A store
+/// Reads open independent transactions and run concurrently, and a
+/// [`snapshot`](GraphSnapshots::snapshot) answers a run of reads from one; writes
+/// are serialized one-at-a-time through the router's writer gate and each commits
+/// atomically, so a belief-tier write never overlaps another and never blocks a
+/// recall. A store
 /// built with [`new`](Self::new) locks its router exactly once, lazily, to
 /// establish the connection and cache a [`GraphHandle`]; one built with
 /// [`from_handle`](Self::from_handle) never locks a router. Every query bypasses
