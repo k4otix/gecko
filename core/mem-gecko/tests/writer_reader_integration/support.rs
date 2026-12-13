@@ -123,7 +123,7 @@ pub(crate) fn ctx_at(actor: &str, at: DateTime) -> RunContext {
 pub(crate) fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(conf),
         entrenchment: None,
         valid_from: None,
@@ -134,7 +134,7 @@ pub(crate) fn belief(text: &str, conf: f64) -> BeliefDraft {
 /// A belief draft with an explicit visibility scope, for gate-visibility tests.
 pub(crate) fn belief_vis(text: &str, conf: f64, vis: Visibility) -> BeliefDraft {
     BeliefDraft {
-        visibility: vis,
+        visibility: Some(vis),
         ..belief(text, conf)
     }
 }

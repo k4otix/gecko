@@ -24,7 +24,7 @@ use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, ConceptId, DerivationMethod, GraphReader,
-    ProvenanceSource, RunContext, Visibility,
+    ProvenanceSource, RunContext,
 };
 use gecko_extension_api::{EpistemicWriter, MemId, SupersedeMode};
 use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
@@ -205,7 +205,7 @@ async fn precision_ignores_a_superseded_disposition() {
             MemId::new(fp_belief),
             BeliefDraft {
                 text: "the alert was reviewed again".into(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.5),
                 entrenchment: None,
                 valid_from: None,
@@ -255,7 +255,7 @@ async fn precision_with_no_asserted_dispositions_is_null() {
             MemId::new(disposed["belief_id"].as_str().unwrap()),
             BeliefDraft {
                 text: "the alert was reviewed again".into(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.5),
                 entrenchment: None,
                 valid_from: None,
@@ -355,7 +355,7 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
     let ctx = run_ctx(LOGIC_ID);
     let draft = BeliefDraft {
         text: format!("detection '{LOGIC_ID}' detects technique 'T1059' (confidence 0.9)"),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.9),
         entrenchment: None,
         valid_from: None,
@@ -641,7 +641,7 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
             rig.claims[0].clone(),
             BeliefDraft {
                 text: "the rule never detected T1059".into(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: None,
                 entrenchment: None,
                 valid_from: None,
@@ -2110,7 +2110,7 @@ async fn claim_with_window(
 ) -> MemId {
     let draft = BeliefDraft {
         text: format!("detection '{LOGIC_ID}' detects technique '{technique}'"),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.9),
         entrenchment: None,
         valid_from: Some(valid_from),
@@ -2221,7 +2221,7 @@ async fn a_corrected_disposition_leaves_precision() {
             MemId::new(fp_belief),
             BeliefDraft {
                 text: "the alert was a true positive after all".into(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: None,
                 entrenchment: None,
                 valid_from: None,

@@ -389,12 +389,12 @@ impl MemWriter {
     /// the pre-filter too.
     pub(super) fn belief_meta(
         owner: &ActorId,
-        b: &BeliefDraft,
+        visibility: Visibility,
         valid_from: DateTime,
     ) -> FilterMeta {
         FilterMeta {
             owner: owner.clone(),
-            visibility: b.visibility,
+            visibility,
             belief_state: BeliefState::Asserted,
             valid_from,
         }
@@ -408,11 +408,12 @@ impl MemWriter {
         owner: &ActorId,
         id: &MemId,
         b: &BeliefDraft,
+        visibility: Visibility,
         valid_from: DateTime,
         now: DateTime,
     ) {
         if not_ended(b.valid_to, now) {
-            let meta = Self::belief_meta(owner, b, valid_from);
+            let meta = Self::belief_meta(owner, visibility, valid_from);
             self.best_effort_index(id, &b.text, meta).await;
         }
     }

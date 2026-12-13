@@ -11,7 +11,7 @@
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BitemporalPoint, ConceptId, DateTime,
     DerivationMethod, Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource,
-    RunContext, SupersedeMode,
+    RunContext, SupersedeMode, Visibility,
 };
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:
@@ -254,6 +254,7 @@ pub(crate) fn insert_belief_ops(
     b: &BeliefDraft,
     id: &MemId,
     entrenchment: Entrenchment,
+    visibility: Visibility,
     window: Option<(DateTime, Option<DateTime>)>,
 ) -> Vec<GraphWrite> {
     let mut p = Params::new();
@@ -263,7 +264,7 @@ pub(crate) fn insert_belief_ops(
     p.s("rid", ctx.run_id.to_string());
     p.s("aid", ctx.actor.0.clone());
     p.s("kind", origin_kind(&ctx.source));
-    p.s("vis", b.visibility.as_str());
+    p.s("vis", visibility.as_str());
     p.s("ent", entrenchment.as_str());
     p.f("sal", b.confidence.unwrap_or(0.5));
     p.f("ba", 1.0);

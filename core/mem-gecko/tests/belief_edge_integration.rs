@@ -23,7 +23,7 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
     ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, DerivationMethod,
     EpistemicError, EpistemicWriter, GeckoExtension, GraphReader, GraphStore, GraphValue,
-    GraphWrite, MemId, ProvenanceSource, RoleDecl, RowCountMismatch, RunContext, Visibility,
+    GraphWrite, MemId, ProvenanceSource, RoleDecl, RowCountMismatch, RunContext,
 };
 use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemWriter};
 use ulid::Ulid;
@@ -270,7 +270,7 @@ async fn expect_rows_counts_an_update() {
             &ctx,
             BeliefDraft {
                 text: "the host is compromised".to_string(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.8),
                 entrenchment: None,
                 valid_from: None,
@@ -410,7 +410,7 @@ fn run_ctx() -> RunContext {
 fn draft(text: &str) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.8),
         entrenchment: None,
         valid_from: None,

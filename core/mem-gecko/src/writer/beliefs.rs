@@ -8,7 +8,7 @@ use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, ConceptId, DateTime, DerivationMethod, Entrenchment,
     EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome,
-    RowCountMismatch, RunContext, SupersedeMode, Superseded, WritePolicy,
+    RowCountMismatch, RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
 };
 
 use super::index::{RaiseOnDrop, not_ended};
@@ -134,6 +134,7 @@ impl MemWriter {
         Ok(CheckedAssert {
             entrenchment,
             valid_from,
+            visibility: draft.visibility.unwrap_or(Visibility::Private),
         })
     }
 
@@ -176,7 +177,8 @@ impl MemWriter {
         checked: &CheckedAssert,
     ) -> BeliefOps {
         let window = Some((checked.valid_from, b.valid_to));
-        let mut ops = tql::insert_belief_ops(ctx, b, id, checked.entrenchment, window);
+        let mut ops =
+            tql::insert_belief_ops(ctx, b, id, checked.entrenchment, checked.visibility, window);
         let derivation =
             tql::derivation_op(id, &ctx.actor, evidence, method, b.confidence).map(|deriv| {
                 ops.push(deriv);
@@ -225,6 +227,7 @@ impl MemWriter {
 pub(super) struct CheckedAssert {
     pub(super) entrenchment: Entrenchment,
     pub(super) valid_from: DateTime,
+    pub(super) visibility: Visibility,
 }
 
 /// The highest tier a belief derived by `method` may claim: a human assertion may
@@ -369,8 +372,15 @@ impl EpistemicWriter for MemWriter {
             name_missing_provenance(e, &provenance, &id)
         })?;
         // Best-effort embed + upsert; a failure warns and never fails the write.
-        self.index_new_belief(&ctx.actor, &id, &b, vf, self.committed_at(stamp))
-            .await;
+        self.index_new_belief(
+            &ctx.actor,
+            &id,
+            &b,
+            checked.visibility,
+            vf,
+            self.committed_at(stamp),
+        )
+        .await;
         Ok(id)
     }
 
@@ -471,7 +481,9 @@ impl EpistemicWriter for MemWriter {
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
         // intervals commit first.
-        let mut ops = tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, new_rows);
+        let visibility = new.visibility.unwrap_or(Visibility::Private);
+        let mut ops =
+            tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, visibility, new_rows);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(
             &ctx.actor, &old, &new_id, reason, res,
@@ -501,13 +513,13 @@ impl EpistemicWriter for MemWriter {
         };
         match (keep_old, index_from) {
             (false, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, &new, vf);
+                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
                 self.best_effort_replace(ConceptId(old.0.clone()), &new_id, &new.text, meta)
                     .await;
             }
             (false, None) => self.best_effort_remove(ConceptId(old.0.clone())).await,
             (true, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, &new, vf);
+                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
                 self.best_effort_index(&new_id, &new.text, meta).await;
             }
             (true, None) => {}

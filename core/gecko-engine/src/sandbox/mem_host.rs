@@ -37,7 +37,7 @@ use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
     EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
-    RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
+    RunContext, RunId, SupersedeMode, SupersedeTier, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -756,7 +756,7 @@ fn draft(
 ) -> BeliefDraft {
     BeliefDraft {
         text,
-        visibility: Visibility::Private,
+        visibility: None,
         confidence,
         entrenchment,
         valid_from,

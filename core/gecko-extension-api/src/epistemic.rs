@@ -110,8 +110,10 @@ pub struct EpisodeDraft {
 pub struct BeliefDraft {
     /// The claim text (also the text the index embeds).
     pub text: String,
-    /// Visibility scope.
-    pub visibility: Visibility,
+    /// Visibility scope. `None` takes the writer's default: `private` on assert, the
+    /// replaced belief's on supersede.
+    #[serde(default)]
+    pub visibility: Option<Visibility>,
     /// Optional confidence in `[0.0, 1.0]`; provable methods may reach 1.0.
     pub confidence: Option<f64>,
     /// Optional explicit entrenchment tier. On assert it is the tier to write: it may

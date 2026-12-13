@@ -361,7 +361,7 @@ pub async fn claim(
         text: format!(
             "detection '{logic_id}' detects technique '{technique_id}' (confidence {confidence})"
         ),
-        visibility,
+        visibility: Some(visibility),
         confidence: Some(confidence),
         entrenchment: None,
         valid_from: None,
@@ -414,7 +414,7 @@ pub async fn disposition(
             "disposition of detection '{logic_id}': {}",
             verdict.as_str()
         ),
-        visibility,
+        visibility: Some(visibility),
         confidence: None,
         entrenchment: None,
         valid_from: None,

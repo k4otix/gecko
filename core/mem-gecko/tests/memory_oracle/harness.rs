@@ -216,7 +216,7 @@ fn draft(
 ) -> BeliefDraft {
     BeliefDraft {
         text: "oracle belief".into(),
-        visibility,
+        visibility: Some(visibility),
         confidence,
         entrenchment: tier,
         valid_from,

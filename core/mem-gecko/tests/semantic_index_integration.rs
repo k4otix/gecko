@@ -99,7 +99,7 @@ fn ctx_at(actor: &str, at: DateTime) -> RunContext {
 fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(conf),
         entrenchment: None,
         valid_from: None,

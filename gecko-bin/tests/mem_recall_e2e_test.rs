@@ -30,7 +30,7 @@ use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
 use gecko_engine::sandbox::wasm_executor::{SandboxRun, WasmExecutor};
 use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, DateTime, DerivationMethod, Embedder, EpistemicWriter,
-    GeckoExtension, ProvenanceSource, RunContext, Visibility,
+    GeckoExtension, ProvenanceSource, RunContext,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use mem_gecko::{MemGecko, MemWriter};
@@ -153,7 +153,7 @@ fn dt(s: &str) -> DateTime {
 fn belief(text: &str, conf: f64) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(conf),
         entrenchment: None,
         valid_from: None,
