@@ -100,8 +100,8 @@ proven through the real sandbox against live TypeDB.
   cyber's functions call mem's `holds-at`. If a fragment changes a function's signature
   incompatibly while a stored function it does not rewrite still calls the old form,
   TypeDB refuses the commit and nothing changes; the error names the stored callers
-  (TypeDB's own message names only the changed function), and the database is dropped and
-  re-initialized. A compatible change, such as a parameter widened to a supertype, applies.
+  (TypeDB's own message names only the changed function), and the remedy is to drop and
+  re-initialize the database. A compatible change, such as a parameter widened to a supertype, applies.
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time
   compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run

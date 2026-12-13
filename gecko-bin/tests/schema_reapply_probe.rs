@@ -233,6 +233,19 @@ async fn arity_change_in_a_cycle_with_an_unchanged_caller_is_refused_at_commit()
 }
 
 #[tokio::test]
+async fn parameter_rename_in_a_cycle_is_accepted() {
+    run_probe(&Probe {
+        before: &[CYCLE],
+        after: "define\n  fun f0($z: thing) -> { thing }:\n    match { $y isa thing; $y is $z; } or { let $y in f1($z); };\n    return { $y };\n  fun f1($z: thing) -> { thing }:\n    match let $y in f0($z);\n    return { $y };\n",
+        before_read: READ_F1,
+        after_read: READ_F1,
+        refused_with: None,
+        fresh_refused_with: None,
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn return_arity_change_with_a_caller_in_another_fragment_is_refused_at_commit() {
     run_probe(&Probe {
         before: &[
@@ -294,7 +307,7 @@ async fn a_query_refusal_carries_no_caller_note() {
 }
 
 #[tokio::test]
-async fn an_accepted_apply_carries_no_note() {
+async fn a_compatible_change_commits_through_apply_schema() {
     let test_db = TestDb::new("gecko_test_schema_reapply_note");
     let mut db = test_db.router();
     setup(&mut db, &[F_ONE, G_CALLS_F]).await.expect("setup");

@@ -881,8 +881,8 @@ impl TypeDbRouter {
     /// exists, given its schema text `current` as [`database_schema`](Self::database_schema)
     /// read it. Only the functions `current` stores are read from it, so one read serves
     /// several fragments applied in turn, as long as no two define the same function.
-    /// The stored callers a refused commit names are read from `current` too, so a
-    /// caller an earlier fragment of the same run rewrote can still be named.
+    /// The stored callers a refused commit names are read from `current` too, so they
+    /// describe the database as it was before the run's first fragment.
     pub async fn apply_schema_over(
         &mut self,
         schema_content: &str,

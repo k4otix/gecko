@@ -101,6 +101,7 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   | self-recursive | `r` gains a parameter, calling itself with it | commits | runs (new arity) | — |
   | `f0 ↔ f1`, `f1` unchanged | `f0` widened to `base` | commits | runs | — |
   | `f0 ↔ f1`, `f1` unchanged | `f0` gains a parameter | refused at commit, `[REP3]` | unchanged, runs | refused, `[REP3]` |
+  | `f0 ↔ f1` | both rename their parameter | commits | runs | — |
   | caller in another fragment | `h() -> { thing }` → `h() -> { thing, base }` | refused at commit, `[REP2]` | unchanged, runs | — |
 
   A re-`define` of an entity with a changed `@doc` is refused at the query (`[DEX15]`), before

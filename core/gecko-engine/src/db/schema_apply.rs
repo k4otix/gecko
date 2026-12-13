@@ -20,6 +20,10 @@ static FUN_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*fun\s+([A-Za-z_][A-Za-z0-9_-]*)\s*\(").expect("valid fun-start regex")
 });
 
+static PARAM_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$[A-Za-z_][A-Za-z0-9_-]*\s*:").expect("valid parameter-name regex")
+});
+
 static CALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^A-Za-z0-9_$@-])([A-Za-z_][A-Za-z0-9_-]*)\s*\(").expect("valid call regex")
 });
@@ -82,8 +86,10 @@ fn code(text: &str, keep_strings: bool) -> String {
 }
 
 impl FunctionDef {
-    /// The parameter and return types, whitespace removed, without annotations: the
-    /// header's code up to the `:` that ends it, however many lines it spans.
+    /// The name, parameter types and return types, whitespace removed, without
+    /// parameter names or annotations: the header's code up to the `:` that ends it,
+    /// however many lines it spans. Calls pass arguments by position, so renaming a
+    /// parameter leaves the signature unchanged.
     fn signature(&self) -> String {
         let code = code(&self.text, false);
         let header = code
@@ -91,7 +97,11 @@ impl FunctionDef {
             .and_then(|arrow| code[arrow..].find(':').map(|colon| &code[..arrow + colon]))
             .unwrap_or(&code);
         let header = header.split('@').next().unwrap_or(header);
-        header.chars().filter(|c| !c.is_whitespace()).collect()
+        PARAM_NAME
+            .replace_all(header, ":")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
     }
 
     /// The definition's code with indentation, blank lines and comments removed, for
@@ -336,7 +346,7 @@ fn unrewritten_callers(
         .filter_map(|(f, _)| {
             let mut callers: Vec<String> = stored
                 .values()
-                .filter(|s| s.name != f.name && !pending_names.contains(s.name.as_str()))
+                .filter(|s| !pending_names.contains(s.name.as_str()))
                 .filter(|s| s.calls().contains(&f.name))
                 .map(|s| s.name.clone())
                 .collect();
@@ -686,7 +696,7 @@ define
         let changed = def(
             "fun f($x: thing,\n      $y: thing) -> boolean:\n  match $x isa thing;\n  return check;\n",
         );
-        assert_eq!(one_line.signature(), "funf($x:thing,$y:name)->boolean");
+        assert_eq!(one_line.signature(), "funf(:thing,:name)->boolean");
         assert_eq!(two_lines.signature(), one_line.signature());
         assert_ne!(changed.signature(), one_line.signature());
     }
@@ -882,6 +892,26 @@ define
                 unrewritten_callers: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_parameter_rename_is_not_a_signature_change() {
+        let fragment = "define
+  fun a($y: thing) -> { thing }:
+      match let $r in b($y);
+      return { $r };
+  fun b($y: thing) -> { thing }:
+      match let $r in a($y);
+      return { $r };
+";
+        let old = [
+            "fun a($x: thing) -> { thing }:\n  match let $y in b($x);\n  return { $y };\n",
+            "fun b($x: thing) -> { thing }:\n  match let $y in a($x);\n  return { $y };\n",
+            "fun h($x: thing) -> { thing }:\n  match let $y in a($x);\n  return { $y };\n",
+        ];
+        let plan =
+            plan_queries(fragment, &stored(&old)).expect("a rename in a cycle is not refused");
+        assert_eq!(plan.unrewritten_callers, []);
     }
 
     #[test]
