@@ -95,11 +95,13 @@ proven through the real sandbox against live TypeDB.
 
 ## Schema constraints and rebuilds
 
-- **A signature change a stored caller depends on is not refused at planning (N41).**
-  Re-applying a schema refuses a function signature change only when the function is in
-  a cycle with other new or changed functions of the same fragment. A changed signature
-  that an unchanged stored function calls, and a self-recursive signature change, are
-  planned as a plain `redefine`; whether TypeDB then refuses them is open.
+- **A signature change that another fragment's stored function depends on cannot reach an
+  existing database in place.** Each schema fragment applies in its own transaction, and
+  cyber's functions call mem's `holds-at`. If a fragment changes a function's signature
+  incompatibly while a stored function it does not rewrite still calls the old form,
+  TypeDB refuses the commit and nothing changes; the error names the stored callers
+  (TypeDB's own message names only the changed function), and the remedy is to drop and
+  re-initialize the database. A compatible change, such as a parameter widened to a supertype, applies.
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time
   compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run

@@ -86,6 +86,27 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   and `canonical-step-at` (shipped) or `canonical-entity-at` (pre-tightening, which has no
   `canonical-step-at`) over `holds-at` before `undefine owns`, and the transaction commits.
   Observed on 3.15.0, 2026-11-30.
+- **A `redefine` that changes a function's signature is checked against every stored caller
+  at commit.** An incompatible change fails the commit (`[SRV18]`/`[TSV6]` over `[SCT5]` and
+  the `[REP*]` cause) and leaves every stored function as it was; a compatible one commits
+  and the callers keep running. The refusal names the changed function, never the stored
+  caller. Types `entity base; entity thing sub base;`, one `thing` instance:
+
+  | Shape | Change | Re-apply | Stored caller after | Fresh database |
+  |---|---|---|---|---|
+  | caller unchanged in the fragment | `f($x: thing)` → `f($x: base)` | commits | runs | — |
+  | caller unchanged in the fragment | `f` gains a parameter | refused at commit, `[REP3]` | unchanged, runs | refused, `[REP3]` |
+  | caller in another fragment | `f` gains a parameter | refused at commit, `[REP3]` | unchanged, runs | — |
+  | caller in another fragment | `f($x: thing)` → `f($x: base)` | commits | runs | — |
+  | self-recursive | `r` gains a parameter, calling itself with it | commits | runs (new arity) | — |
+  | `f0 ↔ f1`, `f1` unchanged | `f0` widened to `base` | commits | runs | — |
+  | `f0 ↔ f1`, `f1` unchanged | `f0` gains a parameter | refused at commit, `[REP3]` | unchanged, runs | refused, `[REP3]` |
+  | `f0 ↔ f1` | both rename their parameter | commits | runs | — |
+  | caller in another fragment | `h() -> { thing }` → `h() -> { thing, base }` | refused at commit, `[REP2]` | unchanged, runs | — |
+
+  A re-`define` of an entity with a changed `@doc` is refused at the query (`[DEX15]`), before
+  any later query of the transaction runs. Observed on 3.15.0, 2026-12-12
+  (`gecko-bin/tests/schema_reapply_probe.rs`).
 - **In an `insert`, a matched attribute instance attaches as `has $vf`, not `has valid-from
   $vf`.** The typed form is refused with `[WCP1]` ("Illegal 'isa' provided for variable 'vf'
   that is input from a previous stage"); `insert … has $vf` and `insert $v has $vt` commit,
