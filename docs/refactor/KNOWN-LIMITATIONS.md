@@ -410,12 +410,27 @@ index update fails.
 ## The sandbox guest's compile cache
 
 The host loads the compiled guest from `<cache root>/wasmtime/` (or
-`GECKO_WASMTIME_CACHE_DIR`) without re-checking it, so anyone who can write that
-directory can run native code as the user. The host refuses a directory that is a
-symlink, is not owned by the effective user, or is writable by group or others, and
-compiles in memory instead. It checks only that last directory: a parent that someone
-else can write, or a parent swapped for a symlink, is not caught. Keep the cache under
-a directory only you can write to (the default, under `~/.cache`, is).
+`GECKO_WASMTIME_CACHE_DIR`) without re-checking it, so anyone who can change that
+directory, or any directory or symlink on the way to it, can run native code as the
+user. On Unix the host walks the path from `/` and uses it only when every directory on
+the way is owned by root or the effective user and not writable by group or others
+unless it is sticky, every symlink on the way is owned by root or the effective user (at
+most 40 are followed), and the cache directory itself is a real directory owned by the
+effective user and writable by no one else. Anything else is refused with a warning
+naming the failing part, and the guest compiles in memory, a few seconds per process.
+
+- **Root can replace any part of the path.** The check defends against other users only.
+- **A parent owned by another non-root user is refused,** even when it grants no write
+  bits (its owner could `chmod` it): an admin's `/opt/shared`, another user's volume.
+- **A group-writable parent is refused.** Under a `002` umask (Ubuntu and Fedora
+  user-private groups) `~/.cache` or a cache root an older gecko created can be `775`;
+  `chmod g-w <dir>` fixes it.
+- **A symlink planted in a sticky parent between the check and the creation** can
+  redirect the creation of a missing directory before the recheck refuses the path:
+  nothing is created below a verified directory, but something may be created where that
+  symlink points.
+- **Outside Unix only the cache directory itself is checked** (absolute, no `..`, not a
+  symlink, a directory).
 
 ## A long-lived host's async workers
 
