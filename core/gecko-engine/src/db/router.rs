@@ -888,14 +888,13 @@ impl TypeDbRouter {
         let driver = self.driver().await?;
 
         let stored = schema_apply::stored_functions(current).map_err(DbError::Schema)?;
-        let queries =
-            schema_apply::plan_queries(schema_content, &stored).map_err(DbError::Schema)?;
+        let plan = schema_apply::plan_queries(schema_content, &stored).map_err(DbError::Schema)?;
 
         let tx = driver
             .transaction(&db_name, TransactionType::Schema)
             .await
             .map_err(driver.failed(DbError::Schema))?;
-        for query in &queries {
+        for query in &plan.queries {
             tx.query(query.as_str())
                 .await
                 .map_err(driver.failed(DbError::SchemaRefused))?;

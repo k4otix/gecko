@@ -205,6 +205,27 @@ pub fn stored_functions(exported: &str) -> Result<HashMap<String, FunctionDef>, 
         .collect())
 }
 
+/// The queries that apply a schema fragment, and the stored functions a refusal of
+/// them would come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaPlan {
+    /// The schema-transaction queries, in the order they run.
+    pub queries: Vec<String>,
+    /// Each function whose signature the plan changes and that a stored function the
+    /// plan does not write calls, sorted by function name.
+    pub unrewritten_callers: Vec<SignatureCallers>,
+}
+
+/// A function whose signature a plan changes, with the stored functions that call it
+/// and that the plan does not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureCallers {
+    /// The function whose signature changes.
+    pub function: String,
+    /// The stored functions calling it, sorted.
+    pub callers: Vec<String>,
+}
+
 /// What the plan does with one of the fragment's functions.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
@@ -212,27 +233,38 @@ enum Change {
     Changed,
 }
 
-/// The schema-transaction queries that apply `schema` to a database storing the
-/// functions in `stored`: one `define` of the type statements, then each new
-/// function `define`d and each changed function `redefine`d, callee-first.
+/// The plan that applies `schema` to a database storing the functions in `stored`:
+/// one `define` of the type statements, then each new function `define`d and each
+/// changed function `redefine`d, callee-first. When none of the fragment's functions
+/// exist yet, or the fragment is an explicit `redefine`/`undefine`, it is applied
+/// unchanged.
+///
 /// New or changed functions in this fragment that call each other are written
 /// together; when one of them already exists with a different signature, the change
-/// cannot be expressed as a sequence of `redefine`s and the plan is refused. When
-/// none of the fragment's functions exist yet, or the fragment is an explicit
-/// `redefine`/`undefine`, it is applied unchanged.
+/// cannot be expressed as a sequence of `redefine`s (each is validated against the
+/// stored versions of its callees) and the plan is refused. Any other signature change
+/// is a plain `redefine`: TypeDB re-checks every stored function at commit and refuses
+/// the transaction atomically when a stored caller no longer matches, and accepts a
+/// compatible change (see `docs/refactor/TYPEDB-NOTES.md`).
+/// [`SchemaPlan::unrewritten_callers`] lists the stored functions such a refusal would
+/// come from.
 pub fn plan_queries(
     schema: &str,
     stored: &HashMap<String, FunctionDef>,
-) -> Result<Vec<String>, String> {
+) -> Result<SchemaPlan, String> {
+    let whole = || SchemaPlan {
+        queries: vec![schema.to_string()],
+        unrewritten_callers: Vec::new(),
+    };
     if code(schema, false)
         .lines()
         .any(|l| matches!(l.trim(), "redefine" | "undefine"))
     {
-        return Ok(vec![schema.to_string()]);
+        return Ok(whole());
     }
     let split = split(schema)?;
     if !split.functions.iter().any(|f| stored.contains_key(&f.name)) {
-        return Ok(vec![schema.to_string()]);
+        return Ok(whole());
     }
 
     let pending: Vec<(FunctionDef, Change)> = split
@@ -283,7 +315,40 @@ pub fn plan_queries(
             }
         }
     }
-    Ok(queries)
+    let unrewritten_callers = unrewritten_callers(&pending, stored);
+    Ok(SchemaPlan {
+        queries,
+        unrewritten_callers,
+    })
+}
+
+/// For each pending function whose signature differs from its stored one, the stored
+/// functions that call it and that are not pending; functions with no such caller are
+/// left out. Sorted by function name, and each caller list lexicographically.
+fn unrewritten_callers(
+    pending: &[(FunctionDef, Change)],
+    stored: &HashMap<String, FunctionDef>,
+) -> Vec<SignatureCallers> {
+    let pending_names: HashSet<&str> = pending.iter().map(|(f, _)| f.name.as_str()).collect();
+    let mut out: Vec<SignatureCallers> = pending
+        .iter()
+        .filter(|(f, c)| *c == Change::Changed && stored[&f.name].signature() != f.signature())
+        .filter_map(|(f, _)| {
+            let mut callers: Vec<String> = stored
+                .values()
+                .filter(|s| s.name != f.name && !pending_names.contains(s.name.as_str()))
+                .filter(|s| s.calls().contains(&f.name))
+                .map(|s| s.name.clone())
+                .collect();
+            callers.sort();
+            (!callers.is_empty()).then(|| SignatureCallers {
+                function: f.name.clone(),
+                callers,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.function.cmp(&b.function));
+    out
 }
 
 /// Groups the functions into strongly connected components of the call graph,
@@ -372,6 +437,14 @@ fn callee_first_groups(functions: &[(FunctionDef, Change)]) -> Vec<Vec<usize>> {
 mod tests {
     use super::*;
 
+    /// The plan's queries.
+    pub(super) fn queries(
+        schema: &str,
+        stored: &HashMap<String, FunctionDef>,
+    ) -> Result<Vec<String>, String> {
+        plan_queries(schema, stored).map(|p| p.queries)
+    }
+
     const SCHEMA: &str = "define
   # a comment
   entity thing, owns name;
@@ -437,14 +510,14 @@ define
     #[test]
     fn fresh_database_applies_the_fragment_unchanged() {
         assert_eq!(
-            plan_queries(SCHEMA, &HashMap::new()).unwrap(),
+            queries(SCHEMA, &HashMap::new()).unwrap(),
             vec![SCHEMA.to_string()]
         );
     }
 
     #[test]
     fn unchanged_functions_are_left_alone() {
-        let q = plan_queries(SCHEMA, &stored(&[ONE, TWO])).unwrap();
+        let q = queries(SCHEMA, &stored(&[ONE, TWO])).unwrap();
         assert_eq!(q.len(), 1);
         assert!(q[0].starts_with("define\n") && q[0].contains("entity thing"));
         assert!(!q[0].contains("fun "));
@@ -454,7 +527,7 @@ define
     fn changed_functions_are_redefined_and_new_ones_defined() {
         let old_one =
             "fun one() -> { thing }:\n  match $t isa thing, has name $n;\n  return { $t };\n";
-        let q = plan_queries(SCHEMA, &stored(&[old_one])).unwrap();
+        let q = queries(SCHEMA, &stored(&[old_one])).unwrap();
         assert_eq!(q.len(), 3);
         assert!(q[0].contains("entity thing") && !q[0].contains("fun "));
         assert!(q[1].starts_with("redefine\n  fun one()"));
@@ -476,7 +549,7 @@ define
             "fun a($x: thing) -> { thing }:\n  match $x isa thing;\n  return { $x };\n",
             "fun b($x: thing) -> boolean:\n  match let $y in a($x);\n  return check;\n",
         ];
-        let q = plan_queries(fragment, &stored(&old)).unwrap();
+        let q = queries(fragment, &stored(&old)).unwrap();
         assert_eq!(q.len(), 2);
         assert!(q[0].starts_with("redefine\n  fun a("), "{q:?}");
         assert!(q[1].starts_with("redefine\n  fun b("), "{q:?}");
@@ -493,7 +566,7 @@ define
       return { $x };
 ";
         let old = ["fun a($x: thing) -> { thing }:\n  match $x isa thing;\n  return { $x };\n"];
-        let q = plan_queries(fragment, &stored(&old)).unwrap();
+        let q = queries(fragment, &stored(&old)).unwrap();
         assert!(q[0].starts_with("redefine\n  fun a("), "{q:?}");
         assert!(q[1].starts_with("define\n  fun c("), "{q:?}");
     }
@@ -512,7 +585,7 @@ define
             "fun a($x: thing) -> { thing }:\n  match let $y in b($x);\n  return { $y };\n",
             "fun b($x: thing) -> { thing }:\n  match let $y in a($x);\n  return { $y };\n",
         ];
-        let err = plan_queries(fragment, &stored(&old)).unwrap_err();
+        let err = queries(fragment, &stored(&old)).unwrap_err();
         assert!(
             err.contains("a, b") && err.contains("changes signature"),
             "{err}"
@@ -533,7 +606,7 @@ define
             "fun a($x: thing) -> { thing }:\n  match let $y in b($x);\n  return { $y };\n",
             "fun b($x: thing) -> { thing }:\n  match let $y in a($x);\n  return { $y };\n",
         ];
-        let q = plan_queries(fragment, &stored(&old)).unwrap();
+        let q = queries(fragment, &stored(&old)).unwrap();
         assert_eq!(
             q,
             vec![format!(
@@ -593,7 +666,7 @@ define
             "fun a($x: thing) -> { thing }:\n  match let $y in b($x);\n  return { $y };\n",
             "fun b($x: thing) -> { thing }:\n  match $x isa thing;\n  return { $x };\n",
         ];
-        let q = plan_queries(fragment, &stored(&old)).unwrap();
+        let q = queries(fragment, &stored(&old)).unwrap();
         assert_eq!(q.len(), 1);
         assert!(q[0].starts_with("redefine\n  fun a("), "{q:?}");
     }
@@ -643,7 +716,7 @@ define
     #[test]
     fn a_trailing_comment_does_not_make_a_function_changed() {
         let fragment = "define\n  fun one() -> { thing }: # all things\n    match $t isa thing; # any\n    return { $t };\n";
-        assert!(plan_queries(fragment, &stored(&[ONE])).unwrap().is_empty());
+        assert!(queries(fragment, &stored(&[ONE])).unwrap().is_empty());
     }
 
     #[test]
@@ -655,22 +728,166 @@ define
         };
         let fragment = format!("define\n{}", with("a#b"));
         assert!(
-            plan_queries(&fragment, &stored(&[&with("a#b")]))
+            queries(&fragment, &stored(&[&with("a#b")]))
                 .unwrap()
                 .is_empty()
         );
-        let q = plan_queries(&fragment, &stored(&[&with("a#c")])).unwrap();
+        let q = queries(&fragment, &stored(&[&with("a#c")])).unwrap();
         assert_eq!(q.len(), 1);
         assert!(q[0].starts_with("redefine\n"), "{q:?}");
+    }
+
+    /// A function `name` over `arity` things whose match body is `body`.
+    fn def(name: &str, arity: usize, body: &str) -> String {
+        let params: Vec<String> = (0..arity).map(|p| format!("$p{p}: thing")).collect();
+        format!(
+            "fun {name}({}) -> {{ thing }}:\n  match {body}\n  return {{ $p0 }};\n",
+            params.join(", ")
+        )
+    }
+
+    /// A function `name` over one thing that calls `callee` with it.
+    fn caller(name: &str, callee: &str) -> String {
+        def(name, 1, &format!("let $y in {callee}($p0);"))
+    }
+
+    /// The plan's unrewritten callers as `(function, callers)` pairs.
+    fn callers(fragment: &str, defs: &[String]) -> Vec<(String, Vec<String>)> {
+        let refs: Vec<&str> = defs.iter().map(String::as_str).collect();
+        plan_queries(fragment, &stored(&refs))
+            .unwrap()
+            .unrewritten_callers
+            .into_iter()
+            .map(|c| (c.function, c.callers))
+            .collect()
+    }
+
+    fn pair(function: &str, callers: &[&str]) -> (String, Vec<String>) {
+        (
+            function.to_string(),
+            callers.iter().map(|c| c.to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn an_unchanged_caller_in_the_fragment_is_reported() {
+        let old = [def("f", 1, "$p0 isa thing;"), caller("g", "f")];
+        let fragment = format!(
+            "define\n{}{}",
+            def("f", 2, "$p0 isa thing;"),
+            caller("g", "f")
+        );
+        assert_eq!(callers(&fragment, &old), [pair("f", &["g"])]);
+    }
+
+    #[test]
+    fn a_caller_outside_the_fragment_is_reported() {
+        let old = [def("f", 1, "$p0 isa thing;"), caller("g", "f")];
+        let fragment = format!("define\n{}", def("f", 2, "$p0 isa thing;"));
+        assert_eq!(callers(&fragment, &old), [pair("f", &["g"])]);
+    }
+
+    #[test]
+    fn a_self_recursive_signature_change_reports_only_other_callers() {
+        let old = [def("f", 1, "let $y in f($p0);"), caller("h", "f")];
+        let fragment = format!("define\n{}", def("f", 2, "let $y in f($p0, $p1);"));
+        assert_eq!(callers(&fragment, &old), [pair("f", &["h"])]);
+    }
+
+    #[test]
+    fn a_body_only_change_reports_nothing() {
+        // Smoke test: with no signature change there is no list to get wrong.
+        let old = [def("f", 1, "$p0 isa thing;"), caller("g", "f")];
+        let fragment = format!("define\n{}", def("f", 1, "$p0 isa base;"));
+        assert_eq!(callers(&fragment, &old), []);
+    }
+
+    #[test]
+    fn a_caller_the_plan_rewrites_is_not_reported() {
+        let old = [
+            def("f", 1, "$p0 isa thing;"),
+            caller("g", "f"),
+            caller("h", "f"),
+        ];
+        let fragment = format!(
+            "define\n{}{}",
+            def("f", 2, "$p0 isa thing;"),
+            def("g", 1, "let $y in f($p0, $p0);")
+        );
+        assert_eq!(callers(&fragment, &old), [pair("f", &["h"])]);
+    }
+
+    #[test]
+    fn callers_are_sorted() {
+        let old = [
+            def("a", 1, "$p0 isa thing;"),
+            def("b", 1, "$p0 isa thing;"),
+            def("c", 1, "$p0 isa thing;"),
+            caller("z", "b"),
+            caller("m", "b"),
+            caller("q", "b"),
+            caller("y", "a"),
+            caller("d", "a"),
+            caller("k", "c"),
+        ];
+        let fragment = format!(
+            "define\n{}{}{}",
+            def("c", 2, "$p0 isa thing;"),
+            def("a", 2, "$p0 isa thing;"),
+            def("b", 2, "$p0 isa thing;")
+        );
+        assert_eq!(
+            callers(&fragment, &old),
+            [
+                pair("a", &["d", "y"]),
+                pair("b", &["m", "q", "z"]),
+                pair("c", &["k"])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mention_in_a_comment_or_string_is_not_a_caller() {
+        let old = [
+            def("f", 1, "$p0 isa thing;"),
+            def("g", 1, "$p0 has name \"f($p0)\"; # f($p0)"),
+            caller("h", "f"),
+        ];
+        let fragment = format!("define\n{}", def("f", 2, "$p0 isa thing;"));
+        assert_eq!(callers(&fragment, &old), [pair("f", &["h"])]);
+    }
+
+    #[test]
+    fn a_call_to_a_longer_name_is_not_a_caller() {
+        let old = [
+            def("f", 1, "$p0 isa thing;"),
+            def("f-at", 1, "$p0 isa thing;"),
+            caller("g", "f-at"),
+            caller("h", "f"),
+        ];
+        let fragment = format!("define\n{}", def("f", 2, "$p0 isa thing;"));
+        assert_eq!(callers(&fragment, &old), [pair("f", &["h"])]);
+    }
+
+    #[test]
+    fn fast_paths_report_no_callers() {
+        // Smoke test: the fast path never computes a list.
+        let old = [def("f", 1, "$p0 isa thing;"), caller("g", "f")];
+        let refs: Vec<&str> = old.iter().map(String::as_str).collect();
+        let fragment = format!("redefine\n{}", def("f", 2, "$p0 isa thing;"));
+        assert_eq!(
+            plan_queries(&fragment, &stored(&refs)).unwrap(),
+            SchemaPlan {
+                queries: vec![fragment.clone()],
+                unrewritten_callers: Vec::new(),
+            }
+        );
     }
 
     #[test]
     fn explicit_redefine_fragment_passes_through() {
         let r = "redefine\n  fun one() -> boolean:\n    match $x isa thing;\n    return check;\n";
-        assert_eq!(
-            plan_queries(r, &stored(&[ONE])).unwrap(),
-            vec![r.to_string()]
-        );
+        assert_eq!(queries(r, &stored(&[ONE])).unwrap(), vec![r.to_string()]);
     }
 }
 
@@ -678,6 +895,7 @@ define
 // The oracle walks an adjacency matrix by index.
 #[allow(clippy::needless_range_loop)]
 mod prop_tests {
+    use super::tests::queries;
     use super::*;
     use proptest::prelude::*;
 
@@ -687,6 +905,8 @@ mod prop_tests {
         ChangedSameSig,
         ChangedDiffSig,
         New,
+        /// In the database, absent from the fragment.
+        StoredOnly,
     }
 
     #[derive(Debug, Clone)]
@@ -728,6 +948,7 @@ mod prop_tests {
                         Just(Status::ChangedSameSig),
                         Just(Status::ChangedDiffSig),
                         Just(Status::New),
+                        Just(Status::StoredOnly),
                     ],
                     0..n,
                 )
@@ -747,9 +968,13 @@ mod prop_tests {
         let mut schema = String::from("define\n  entity thing;\n");
         let mut stored = String::from("define\nentity thing;\n");
         for (i, f) in funs.iter().enumerate() {
-            schema.push_str(&text(i, f, f.arity, "v1", "  "));
+            if f.status != Status::StoredOnly {
+                schema.push_str(&text(i, f, f.arity, "v1", "  "));
+            }
             match f.status {
-                Status::Unchanged => stored.push_str(&text(i, f, f.arity, "v1", "")),
+                Status::Unchanged | Status::StoredOnly => {
+                    stored.push_str(&text(i, f, f.arity, "v1", ""))
+                }
                 Status::ChangedSameSig => stored.push_str(&text(i, f, f.arity, "v0", "")),
                 Status::ChangedDiffSig => stored.push_str(&text(i, f, f.arity + 1, "v1", "")),
                 Status::New => {}
@@ -761,7 +986,12 @@ mod prop_tests {
     /// The pending functions (new or changed) and, for each, the pending functions
     /// it calls, self-calls aside.
     fn pending_graph(funs: &[Fun]) -> Vec<Vec<bool>> {
-        let pending = |i: usize| funs[i].status != Status::Unchanged;
+        let pending = |i: usize| {
+            matches!(
+                funs[i].status,
+                Status::New | Status::ChangedSameSig | Status::ChangedDiffSig
+            )
+        };
         let n = funs.len();
         let mut reach = vec![vec![false; n]; n];
         for (i, f) in funs.iter().enumerate() {
@@ -780,6 +1010,14 @@ mod prop_tests {
             }
         }
         reach
+    }
+
+    /// Whether `f` is a fragment function the database already stores.
+    fn stored_in_fragment(f: &Fun) -> bool {
+        matches!(
+            f.status,
+            Status::Unchanged | Status::ChangedSameSig | Status::ChangedDiffSig
+        )
     }
 
     /// The names each query of a plan writes, and whether it is a `redefine`.
@@ -802,22 +1040,22 @@ mod prop_tests {
         #[test]
         fn plan_is_refused_iff_a_pending_cycle_changes_signature(funs in funs()) {
             let (schema, stored) = fragment(&funs);
-            let any_stored = funs.iter().any(|f| f.status != Status::New);
+            let any_stored = funs.iter().any(stored_in_fragment);
             let reach = pending_graph(&funs);
             let refused = any_stored
                 && (0..funs.len()).any(|i| {
                     funs[i].status == Status::ChangedDiffSig
                         && (0..funs.len()).any(|j| j != i && reach[i][j] && reach[j][i])
                 });
-            let got = plan_queries(&schema, &stored);
+            let got = queries(&schema, &stored);
             prop_assert_eq!(got.is_err(), refused, "{:?}: {:?}", funs, got);
         }
 
         #[test]
         fn plan_writes_callees_first(funs in funs()) {
             let (schema, stored) = fragment(&funs);
-            prop_assume!(funs.iter().any(|f| f.status != Status::New));
-            let Ok(queries) = plan_queries(&schema, &stored) else {
+            prop_assume!(funs.iter().any(stored_in_fragment));
+            let Ok(queries) = queries(&schema, &stored) else {
                 return Ok(());
             };
             prop_assert!(queries[0].starts_with("define\n") && queries[0].contains("entity thing;"));
@@ -833,9 +1071,9 @@ mod prop_tests {
             for (i, f) in funs.iter().enumerate() {
                 let name = format!("f{i}");
                 match f.status {
-                    Status::Unchanged => prop_assert!(!pos.contains_key(&name), "{} is unchanged", name),
+                    Status::Unchanged | Status::StoredOnly => prop_assert!(!pos.contains_key(&name), "{} is not written", name),
                     Status::New => prop_assert_eq!(pos.get(&name).map(|p| p.1), Some(false), "{} is defined", &name),
-                    _ => prop_assert_eq!(pos.get(&name).map(|p| p.1), Some(true), "{} is redefined", &name),
+                    Status::ChangedSameSig | Status::ChangedDiffSig => prop_assert_eq!(pos.get(&name).map(|p| p.1), Some(true), "{} is redefined", &name),
                 }
             }
             for i in 0..funs.len() {
@@ -860,21 +1098,53 @@ mod prop_tests {
         }
 
         #[test]
+        fn unrewritten_callers_match_the_stored_graph(funs in funs()) {
+            let (schema, stored) = fragment(&funs);
+            let Ok(plan) = plan_queries(&schema, &stored) else {
+                return Ok(());
+            };
+            let expected: Vec<SignatureCallers> = (0..funs.len())
+                .filter(|&i| funs[i].status == Status::ChangedDiffSig)
+                .filter_map(|i| {
+                    let callers: Vec<String> = (0..funs.len())
+                        .filter(|&j| {
+                            j != i
+                                && matches!(funs[j].status, Status::Unchanged | Status::StoredOnly)
+                                && funs[j].calls.contains(&i)
+                        })
+                        .map(|j| format!("f{j}"))
+                        .collect();
+                    (!callers.is_empty()).then(|| SignatureCallers { function: format!("f{i}"), callers })
+                })
+                .collect();
+            prop_assert_eq!(plan.unrewritten_callers, expected, "{:?}", funs);
+        }
+
+        #[test]
         fn fast_paths_return_the_fragment(
             funs in funs(),
             explicit in proptest::option::of(proptest::sample::select(vec!["redefine", "undefine"])),
         ) {
             // Without an explicit keyword, the fast path is a fragment none of whose
-            // functions is stored yet.
+            // functions is stored yet, whatever else the database stores.
             let funs: Vec<Fun> = match explicit {
                 Some(_) => funs,
-                None => funs.into_iter().map(|f| Fun { status: Status::New, ..f }).collect(),
+                None => funs
+                    .into_iter()
+                    .map(|f| match f.status {
+                        Status::StoredOnly => f,
+                        _ => Fun { status: Status::New, ..f },
+                    })
+                    .collect(),
             };
             let (mut schema, stored) = fragment(&funs);
             if let Some(keyword) = explicit {
                 schema = format!("{keyword}\n{}", &schema["define\n".len()..]);
             }
-            prop_assert_eq!(plan_queries(&schema, &stored), Ok(vec![schema.clone()]));
+            prop_assert_eq!(
+                plan_queries(&schema, &stored),
+                Ok(SchemaPlan { queries: vec![schema.clone()], unrewritten_callers: Vec::new() })
+            );
         }
     }
 }

@@ -40,7 +40,7 @@ async fn apply_outcome(db: &mut TypeDbRouter, fragment: &str) -> Result<Outcome,
     let stored = stored_functions(&current)?;
     let plan = plan_queries(fragment, &stored)?;
     let tx = db.begin_schema().await.map_err(|e| e.to_string())?;
-    for query in &plan {
+    for query in &plan.queries {
         tx.query(query.as_str())
             .await
             .map_err(|e| format!("refused at query: {e}"))?;
