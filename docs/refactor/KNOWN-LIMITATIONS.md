@@ -41,11 +41,13 @@ proven through the real sandbox against live TypeDB.
   `mem.recall` that mints a `retrieval-event`) has taken effect even though the guest sees
   an error.
 - The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
-  `wasm32-wasip1`); after editing `core/js-sandbox/src/main.rs` you must
-  `just build-guest` and re-commit the wasm (see `docs/refactor/guest-wasm.md`). A binary
-  built before the result envelope fails almost every run with `guest output is not a result
-  envelope`; a stale binary built after it speaks the envelope, so the run silently uses the
-  old guest.
+  `wasm32-wasip1`); after editing the guest you must `just build-guest` and re-commit the
+  wasm with its stamp (see `docs/refactor/guest-wasm.md`). The `guest-stamp` check in
+  `just lint`, `just pre-review` and CI fails when the guest's sources, its `Cargo.toml` or
+  the wasm differ from the stamp. It does not see a `Cargo.lock`-only bump of a guest
+  dependency, a root `Cargo.toml` workspace-dependency or profile change, or a
+  `rust-toolchain.toml` bump: after one of those the committed guest stays on the old build
+  until the next `just build-guest`.
 - A playbook fails only by throwing. Whatever it returns, `{"success": false}` included, is
   its output: the guest wraps it as `{"ok": …}`.
 

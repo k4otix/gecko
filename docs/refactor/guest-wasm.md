@@ -104,7 +104,11 @@ test and host clippy step runs with `--exclude js-sandbox`, which keeps them fre
 multi-minute release Boa compile. One step clippy-checks the guest source for
 `wasm32-wasip1` (`cargo clippy -p js-sandbox --target wasm32-wasip1`), so a source change
 that doesn't compile or lint fails CI. The tradeoff: **after editing the guest source you
-must rebuild and re-commit the binary by hand**, or the change never reaches a run.
+must rebuild and re-commit the binary by hand**, or the change never reaches a run. The
+committed stamp `quickjs.wasm.inputs` catches a forgotten rebuild: it holds the SHA-256 of
+every file under `core/js-sandbox/src/`, the guest's `Cargo.toml` (and `build.rs`) and
+`quickjs.wasm`, and `scripts/ci-checks.sh guest-stamp` (in `just lint`, `just pre-review`
+and CI) fails when any of them differs from it.
 
 ## How to rebuild
 
@@ -112,13 +116,13 @@ must rebuild and re-commit the binary by hand**, or the change never reaches a r
 just build-guest
 ```
 
-This runs `cargo build -p js-sandbox --target wasm32-wasip1 --release` and copies
+This runs `cargo build -p js-sandbox --target wasm32-wasip1 --release`, copies
 `target/wasm32-wasip1/release/js-sandbox.wasm` over the checked-in
-`quickjs.wasm`. The `wasm32-wasip1` target is pinned in `rust-toolchain.toml`
+`quickjs.wasm`, and rewrites its stamp (`scripts/guest-stamp.sh --write`). The `wasm32-wasip1` target is pinned in `rust-toolchain.toml`
 (`just build-guest` also runs `rustup target add wasm32-wasip1` defensively).
 
 Then run the guest-executing tests — they must stay green — and commit the source
-change and the regenerated binary **together**:
+change, the regenerated binary and its stamp **together**:
 
 ```
 cargo test -p gecko-engine --test wasm_tests --test pipeline_tests --no-default-features
@@ -131,6 +135,14 @@ The goal is a **working** guest (the tests above green), not a bit-identical
 rebuild. Release wasm is not byte-reproducible without extra toolchain pinning we
 deliberately don't carry; a rebuild from unchanged source differs by a few bytes
 of build metadata, which is expected and harmless.
+
+So the stamp cannot prove the binary was built from the stamped sources; it records that
+the last `just build-guest` ran on them. It does not cover everything that shapes the
+guest: a `Cargo.lock`-only change to a guest dependency (as in a grouped Dependabot bump),
+a change to the root `Cargo.toml`'s workspace dependencies or profiles (the guest's
+`serde_json` is a workspace dependency), and a `rust-toolchain.toml` bump all leave the
+committed guest on the old build without tripping it. A deliberate `boa_engine` bump edits
+`core/js-sandbox/Cargo.toml` and does trip it.
 
 ## Naming note
 

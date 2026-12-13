@@ -35,7 +35,8 @@ build-guest:
     rustup target add wasm32-wasip1
     cargo build -p js-sandbox --target wasm32-wasip1 --release
     cp target/wasm32-wasip1/release/js-sandbox.wasm core/gecko-engine/src/sandbox/quickjs.wasm
-    @echo "regenerated core/gecko-engine/src/sandbox/quickjs.wasm — run the guest tests, then commit it"
+    sh scripts/guest-stamp.sh --write
+    @echo "regenerated core/gecko-engine/src/sandbox/quickjs.wasm and quickjs.wasm.inputs — run the guest tests, then commit both"
 
 # ---------- test tiers ----------
 
