@@ -424,7 +424,7 @@ naming the failing part, and the guest compiles in memory, a few seconds per pro
   bits (its owner could `chmod` it): an admin's `/opt/shared`, another user's volume.
 - **A group-writable parent is refused.** Under a `002` umask (Ubuntu and Fedora
   user-private groups) `~/.cache` or a cache root an older gecko created can be `775`;
-  `chmod g-w <dir>` fixes it.
+  `chmod g-w <dir>` fixes it. gecko creates its own cache root without group write.
 - **A symlink planted in a sticky parent between the check and the creation** can
   redirect the creation of a missing directory before the recheck refuses the path:
   nothing is created below a verified directory, but something may be created where that

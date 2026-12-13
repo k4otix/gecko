@@ -448,6 +448,13 @@ impl RunResources {
         let (model_id, dim) = (embedder.model_id().to_string(), embedder.dim());
         let open = blocking("index-open", move || {
             let path = config::index_file(&cfg, &name)?;
+            if let Ok(root) = config::cache_root(&cfg)
+                && path.starts_with(&root)
+            {
+                config::ensure_cache_root(&root).map_err(|e| {
+                    RuntimeError::io(&format!("cache dir not creatable: {}", root.display()), e)
+                })?;
+            }
             let (index, mode) = match IndexLock::try_acquire(&index_lock_path(&path)) {
                 Ok(LockAttempt::Acquired(lock)) => (
                     HnswIndex::open_locked(&path, &model_id, dim, lock),
