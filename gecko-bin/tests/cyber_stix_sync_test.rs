@@ -1468,7 +1468,7 @@ async fn stix_full_bundle_resync_is_stable() {
     let base: gecko_engine::sandbox::engine::ExtensionCallback =
         Arc::new(|_, _, _| Err("base".to_string()));
     let cb = cyber_gecko::detect::cyber_extension_callback(
-        store as Arc<dyn gecko_extension_api::GraphReader>,
+        store as Arc<dyn gecko_extension_api::GraphSnapshots>,
         edges,
         ctx,
         base,

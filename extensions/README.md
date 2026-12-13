@@ -200,7 +200,8 @@ Two reference bridges exist, wired in `build_host_bridge` (`gecko-runtime/src/op
 - **mem** — `epistemic_extension_callback` (`core/gecko-engine/src/sandbox/mem_host.rs`)
   routes `mem.*` to the `EpistemicWriter`/`EpistemicReader`.
 - **cyber** — `cyber_extension_callback` (`extensions/cyber-gecko/src/detect/mod.rs`)
-  routes the detect imports to a `GraphReader` and a `BeliefEdgeWriter`.
+  routes the detect imports to a `GraphSnapshots` (one snapshot per detect read call)
+  and a `BeliefEdgeWriter`.
 
 When a host also calls an extension's operations directly (as `gecko-runtime` and
 `gecko-mcp` call cyber's), keep one typed API under the bridge, as `cyber_gecko::detect`

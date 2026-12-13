@@ -14,7 +14,7 @@ use std::fs;
 use std::sync::Arc;
 
 use cyber_gecko::CyberGecko;
-use cyber_gecko::detect::cyber_extension_callback;
+use cyber_gecko::detect::{ClaimRequest, cyber_extension_callback};
 use cyber_gecko::sensors;
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
@@ -24,9 +24,11 @@ use gecko_engine::sandbox::engine::ExtensionCallback;
 use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, ConceptId, DerivationMethod, GraphReader,
-    ProvenanceSource, RunContext,
+    GraphSnapshots, ProvenanceSource, RunContext,
 };
-use gecko_extension_api::{EpistemicWriter, MemId, SupersedeMode};
+use gecko_extension_api::{
+    EpistemicError, EpistemicWriter, GraphValue, MemId, SupersedeMode, Visibility,
+};
 use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -87,7 +89,13 @@ async fn seed_detection_graph(test_db: &TestDb) {
 
 /// The read-only graph handle and the cyber-bound belief-edge writer the host
 /// gives the detect bridge.
-fn detect_handles(test_db: &TestDb) -> (Arc<dyn GraphReader>, Arc<dyn BeliefEdgeWriter>) {
+fn detect_handles(test_db: &TestDb) -> (Arc<dyn GraphSnapshots>, Arc<dyn BeliefEdgeWriter>) {
+    let (store, edges) = detect_store(test_db);
+    (store as Arc<dyn GraphSnapshots>, edges)
+}
+
+/// The store behind [`detect_handles`] and its cyber-bound belief-edge writer.
+fn detect_store(test_db: &TestDb) -> (Arc<RouterGraphStore>, Arc<dyn BeliefEdgeWriter>) {
     let store = Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
         test_db.router(),
     ))));
@@ -100,7 +108,7 @@ fn detect_handles(test_db: &TestDb) -> (Arc<dyn GraphReader>, Arc<dyn BeliefEdge
     let edges = mem
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko declares belief edges");
-    (store as Arc<dyn GraphReader>, edges)
+    (store, edges)
 }
 
 fn run_ctx(concept_id: &str) -> RunContext {
@@ -285,7 +293,7 @@ async fn detect_rejects_bad_input_instead_of_fabricating() {
     seed_detection_graph(&test_db).await;
 
     let (graph, edges) = detect_handles(&test_db);
-    let beliefs = belief_count(&graph).await;
+    let beliefs = belief_count(graph.as_ref()).await;
     let cb = cyber_extension_callback(graph.clone(), edges, run_ctx("x"), base());
 
     // A misspelt optional argument is refused by name, not dropped: the same claim
@@ -298,7 +306,7 @@ async fn detect_rejects_bad_input_instead_of_fabricating() {
     )
     .expect_err("an unknown argument");
     assert!(err.contains("\"visiblity\""), "{err}");
-    assert_eq!(belief_count(&graph).await, beliefs);
+    assert_eq!(belief_count(graph.as_ref()).await, beliefs);
 
     // Unknown method, out-of-range confidence, and unknown verdict must all error.
     assert!(
@@ -323,7 +331,7 @@ async fn detect_rejects_bad_input_instead_of_fabricating() {
 }
 
 /// The number of beliefs in the graph.
-async fn belief_count(graph: &Arc<dyn GraphReader>) -> usize {
+async fn belief_count(graph: &dyn GraphReader) -> usize {
     graph
         .read(
             "match $b isa belief; fetch { \"id\": $b.concept-id };",
@@ -364,12 +372,12 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
     let method = DerivationMethod::ExternalTool;
 
     // Control: an edge to a technique in the graph commits one belief.
-    let before = belief_count(&graph).await;
+    let before = belief_count(graph.as_ref()).await;
     edges
         .assert_belief_with_edges(&ctx, draft.clone(), &[], method, &[edge("T1059")])
         .await
         .expect("an edge to a known technique commits");
-    let after_control = belief_count(&graph).await;
+    let after_control = belief_count(graph.as_ref()).await;
     assert_eq!(after_control, before + 1);
 
     // An edge whose technique matches nothing fails the whole write.
@@ -383,7 +391,7 @@ async fn edge_to_an_unknown_technique_commits_no_belief() {
         "the failure must name the edge write: {msg}"
     );
     assert_eq!(
-        belief_count(&graph).await,
+        belief_count(graph.as_ref()).await,
         after_control,
         "a failed edge must commit no belief"
     );
@@ -1881,7 +1889,7 @@ async fn a_claimed_parent_does_not_cover_its_sub_techniques() {
 /// The error of claiming `attack_id`, after checking it committed no belief.
 async fn refused_claim(test_db: &TestDb, cb: &ExtensionCallback, attack_id: &str) -> String {
     let (graph, _) = detect_handles(test_db);
-    let before = belief_count(&graph).await;
+    let before = belief_count(graph.as_ref()).await;
     let err = call(
         cb,
         "claim",
@@ -1889,7 +1897,7 @@ async fn refused_claim(test_db: &TestDb, cb: &ExtensionCallback, attack_id: &str
     )
     .expect_err("a claim on a retired technique is refused");
     assert_eq!(
-        belief_count(&graph).await,
+        belief_count(graph.as_ref()).await,
         before,
         "a refused claim commits no belief"
     );
@@ -2289,7 +2297,7 @@ async fn claim_platforms_ignores_a_claim_that_does_not_hold_now() {
 }
 
 /// The visibility on belief `id`'s ownership.
-async fn visibility_of(graph: &Arc<dyn GraphReader>, id: &str) -> String {
+async fn visibility_of(graph: &dyn GraphReader, id: &str) -> String {
     let rows = graph
         .read(
             "given $id: string; \
@@ -2324,8 +2332,8 @@ async fn a_team_claim_is_written_team() {
     };
     let team = claim(json!("team"));
     let private = claim(Value::Null);
-    assert_eq!(visibility_of(&graph, &team).await, "team");
-    assert_eq!(visibility_of(&graph, &private).await, "private");
+    assert_eq!(visibility_of(graph.as_ref(), &team).await, "team");
+    assert_eq!(visibility_of(graph.as_ref(), &private).await, "private");
     let verdict = call(
         &cb,
         "disposition",
@@ -2333,7 +2341,7 @@ async fn a_team_claim_is_written_team() {
     )
     .expect("disposition");
     assert_eq!(
-        visibility_of(&graph, verdict["belief_id"].as_str().unwrap()).await,
+        visibility_of(graph.as_ref(), verdict["belief_id"].as_str().unwrap()).await,
         "shared"
     );
 }
@@ -2351,7 +2359,7 @@ async fn raw_write(test_db: &TestDb, query: &str) {
 /// `claim-platforms($now)` reduced to one status per (logic, technique, platform),
 /// covered over blind over unassessed, as the detect reads have always read it.
 async fn function_statuses(
-    graph: &Arc<dyn GraphReader>,
+    graph: &dyn GraphReader,
     now: chrono::DateTime<chrono::Utc>,
 ) -> BTreeSet<(String, String, String, String)> {
     let rows = graph
@@ -2392,7 +2400,7 @@ async fn assert_parity(
 ) -> BTreeSet<(String, String, String, String)> {
     let (graph, _) = detect_handles(test_db);
     let now = chrono::Utc::now();
-    let expected = function_statuses(&graph, now).await;
+    let expected = function_statuses(graph.as_ref(), now).await;
     let ours: BTreeSet<(String, String, String, String)> =
         cyber_gecko::detect::claim_platform_statuses(graph.as_ref(), &ActorId::new("system"), now)
             .await
@@ -2528,7 +2536,7 @@ async fn blinded_ignores_another_actors_private_claim() {
     let steps = call(&other, "recommend_sources", json!({})).expect("recommend");
     assert_eq!(steps, json!({ "steps": [], "unfixable": [] }));
     assert_eq!(
-        agent_nodes(&graph, "someone-else").await,
+        agent_nodes(graph.as_ref(), "someone-else").await,
         0,
         "a read writes no agent node"
     );
@@ -2537,7 +2545,7 @@ async fn blinded_ignores_another_actors_private_claim() {
 // ── visibility of coverage gaps and precision ───────────────────────────────
 
 /// How many `agent` nodes carry `actor`'s id.
-async fn agent_nodes(graph: &Arc<dyn GraphReader>, actor: &str) -> usize {
+async fn agent_nodes(graph: &dyn GraphReader, actor: &str) -> usize {
     graph
         .read(
             "given $id: string; match $a isa agent, has agent-id $aid; $aid == $id; \
@@ -2613,7 +2621,7 @@ async fn a_fresh_actor_sees_team_claims_and_no_private_ones() {
         "{theirs}"
     );
     assert_eq!(
-        agent_nodes(&graph, "fresh-actor").await,
+        agent_nodes(graph.as_ref(), "fresh-actor").await,
         0,
         "a read writes no agent node"
     );
@@ -2646,4 +2654,139 @@ async fn coverage_gaps_matches_undetected_techniques_for_the_owner() {
         .collect();
     assert!(!expected.is_empty());
     assert_eq!(ours, expected);
+}
+
+/// A store that commits one claim of [`LOGIC_ID`] on T1059 right after the first
+/// read anyone makes through it or its snapshots, under the bridge's own run
+/// context so the claim holds for that bridge.
+struct WriteMidCall {
+    store: Arc<RouterGraphStore>,
+    edges: Arc<dyn BeliefEdgeWriter>,
+    ctx: RunContext,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl WriteMidCall {
+    fn new(
+        store: Arc<RouterGraphStore>,
+        edges: Arc<dyn BeliefEdgeWriter>,
+        ctx: RunContext,
+    ) -> Self {
+        WriteMidCall {
+            store,
+            edges,
+            ctx,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Commits the claim, once.
+    async fn fire(&self) {
+        if self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let req = ClaimRequest::new(
+            LOGIC_ID.to_string(),
+            attack::TECHNIQUE_ATTACK_ID.to_string(),
+            DerivationMethod::ExternalTool,
+            0.9,
+            vec![],
+            Visibility::Private,
+        )
+        .expect("claim request");
+        cyber_gecko::detect::claim(self.store.as_ref(), self.edges.as_ref(), &self.ctx, req)
+            .await
+            .expect("the mid-call claim commits");
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphReader for WriteMidCall {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<Value>, EpistemicError> {
+        let out = self.store.read(query, vars, row).await;
+        self.fire().await;
+        out
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<Value>, EpistemicError> {
+        let out = self.store.read_rows(query, vars, rows).await;
+        self.fire().await;
+        out
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphSnapshots for WriteMidCall {
+    async fn snapshot(&self) -> Result<Box<dyn GraphReader + '_>, EpistemicError> {
+        Ok(Box::new(FireAfterRead {
+            inner: self.store.snapshot().await?,
+            owner: self,
+        }))
+    }
+}
+
+/// A snapshot of [`WriteMidCall`]'s store that fires its write after each read.
+struct FireAfterRead<'a> {
+    inner: Box<dyn GraphReader + 'a>,
+    owner: &'a WriteMidCall,
+}
+
+#[async_trait::async_trait]
+impl GraphReader for FireAfterRead<'_> {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<Value>, EpistemicError> {
+        let out = self.inner.read(query, vars, row).await;
+        self.owner.fire().await;
+        out
+    }
+
+    async fn read_rows(
+        &self,
+        query: &str,
+        vars: &[String],
+        rows: &[Vec<GraphValue>],
+    ) -> Result<Vec<Value>, EpistemicError> {
+        let out = self.inner.read_rows(query, vars, rows).await;
+        self.owner.fire().await;
+        out
+    }
+}
+
+/// A claim committed between two reads of one `coverage_gaps` call is not seen by
+/// that call, which answers from the graph as it stood when the call began; the
+/// next call sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detect_read_answers_from_one_snapshot() {
+    let test_db = TestDb::new("gecko_test_detect_snapshot");
+    seed_detection_graph(&test_db).await;
+    let (store, edges) = detect_store(&test_db);
+    let ctx = run_ctx(LOGIC_ID);
+    let graph = Arc::new(WriteMidCall::new(store, edges.clone(), ctx.clone()));
+    let cb = cyber_extension_callback(graph, edges, ctx, base());
+
+    let in_flight = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
+    assert_eq!(
+        gap_ids(&in_flight),
+        BTreeSet::from([attack::TECHNIQUE_ATTACK_ID.to_string()]),
+        "the claim committed mid-call is not seen: {in_flight}"
+    );
+    let after = call(&cb, "coverage_gaps", json!({})).expect("coverage_gaps");
+    assert!(
+        gap_ids(&after).is_empty(),
+        "the next call sees the claim: {after}"
+    );
 }
