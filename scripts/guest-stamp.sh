@@ -34,14 +34,17 @@ WASM=core/gecko-engine/src/sandbox/quickjs.wasm
 
 if command -v sha256sum > /dev/null 2>&1; then
     sha256() { sha256sum "$1"; }
-else
+elif command -v shasum > /dev/null 2>&1; then
     sha256() { shasum -a 256 "$1"; }
+else
+    echo "neither sha256sum nor shasum is on PATH" >&2
+    exit 2
 fi
 
-# The inputs, one repository-relative path a line. In a git work tree ignored files
+# The inputs, one ROOT-relative path a line. Inside a git work tree ignored files
 # (editor swap files, .DS_Store) are left out, so a clean checkout computes the same list.
 inputs() {
-    if [ "$(git rev-parse --show-toplevel 2> /dev/null || true)" = "$ROOT" ]; then
+    if [ "$(git rev-parse --is-inside-work-tree 2> /dev/null || true)" = true ]; then
         git ls-files -co --exclude-standard -- "$SRC"
     else
         find "$SRC" -type f
@@ -60,7 +63,8 @@ done | LC_ALL=C sort -u | while IFS= read -r f; do
 done > "$COMPUTED"
 
 hint() {
-    echo "run \`just build-guest\` and commit quickjs.wasm and quickjs.wasm.inputs"
+    echo "run \`just build-guest\` and commit quickjs.wasm and quickjs.wasm.inputs" \
+        "(a \`--write\` without the rebuild only hides the stale guest)"
 }
 
 if [ "$mode" = --write ]; then

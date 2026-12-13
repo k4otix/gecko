@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks scripts/guest-stamp.sh against edited copies of the sandbox guest's inputs: an
 # edited, added or removed source file, an edited manifest, a replaced wasm and a missing
-# stamp each fail the check, and an ignored file in a git work tree does not.
+# stamp each fail the check, and an ignored file in a git work tree (at its top or below
+# it) does not.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,5 +95,13 @@ git -C "$TMP/ignored-file" init -q
 echo "*.swp" > "$TMP/ignored-file/.gitignore"
 echo "swap" > "$TMP/ignored-file/$SRC/main.rs.swp"
 expect_pass ignored-file
+
+# A copy below the top of a git work tree still leaves ignored files out.
+mkdir -p "$TMP/outer"
+git -C "$TMP/outer" init -q
+echo "*.swp" > "$TMP/outer/.gitignore"
+fresh outer/nested
+echo "swap" > "$TMP/outer/nested/$SRC/main.rs.swp"
+expect_pass outer/nested
 
 exit "$failed"

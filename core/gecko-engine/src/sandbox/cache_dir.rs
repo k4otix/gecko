@@ -532,8 +532,9 @@ mod tests {
         let dir = std::env::var_os("GECKO_WASMTIME_CACHE_DIR")
             .expect("GECKO_WASMTIME_CACHE_DIR is set by .cargo/config.toml");
         if let Err(e) = check_cache_dir(Path::new(&dir)) {
+            // In CI a refusal means every test process compiles the guest itself.
             assert!(
-                e.contains("writable by group or others"),
+                std::env::var_os("CI").is_none() && e.contains("writable by group or others"),
                 "{}: {e}",
                 Path::new(&dir).display()
             );

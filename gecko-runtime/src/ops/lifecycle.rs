@@ -511,14 +511,27 @@ impl GeckoRuntime {
             )));
         }
 
-        let dest = match path {
-            Some(explicit) => explicit.to_path_buf(),
-            None => config::model_dir_for(&self.inner.cfg, &model_id)?,
+        // A destination under the cache root may be the first thing created there, so the
+        // root is created first, without group write (`ensure_cache_root`).
+        let (dest, root) = match path {
+            Some(explicit) => (explicit.to_path_buf(), None),
+            None => (
+                config::model_dir_for(&self.inner.cfg, &model_id)?,
+                Some(config::cache_root(&self.inner.cfg)?),
+            ),
         };
         let mirror = sic.model_source.clone();
         let source = mirror
             .clone()
             .unwrap_or_else(|| fetch::DEFAULT_HF_BASE.to_string());
+        if let Some(root) = root {
+            blocking("cache root", move || {
+                config::ensure_cache_root(&root).map_err(|e| {
+                    RuntimeError::io(&format!("cache dir not creatable: {}", root.display()), e)
+                })
+            })
+            .await??;
+        }
         self.observer.event(RuntimeEvent::FetchingModel {
             model_id: model_id.clone(),
             dest: dest.clone(),

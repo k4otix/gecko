@@ -91,7 +91,8 @@ you and not writable by group or others unless it has the sticky bit (as `/tmp` 
 each symlink on the way must be owned by root or you and is followed from where it
 sits, at most 40 of them; and the directory itself must be a real directory (not a
 symlink) owned by you and not writable by group or others. Every existing part is
-checked before a missing one is created (mode `0o700`), and the cache is used through
+checked before a missing one is created (mode `0o700`, as is any missing directory above
+it, which can include the cache root when a playbook run is the first thing to create it), and the cache is used through
 the resolved path, which holds no symlink. Pre-create a shared one with `mkdir -m 700`, or let gecko create it. The cache is
 best-effort: a directory it refuses, or one that cannot open, is logged and the guest
 compiles in memory. wasmtime keys each entry by the module bytes, its own version
