@@ -278,7 +278,7 @@ async fn a_with_actor_run_is_stamped_and_written_as_that_actor() {
 #[cfg(feature = "cyber")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layer_edge_write_is_held_to_the_handle_policy() {
-    use gecko_extension_api::{BeliefDraft, DerivationMethod, Visibility};
+    use gecko_extension_api::{BeliefDraft, DerivationMethod};
     use gecko_runtime::WritePolicy;
 
     let cfg = GeckoConfig {
@@ -305,7 +305,7 @@ async fn a_layer_edge_write_is_held_to_the_handle_policy() {
             }
             let draft = BeliefDraft {
                 text: "a layer asserts this".to_string(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.9),
                 entrenchment: None,
                 valid_from: None,

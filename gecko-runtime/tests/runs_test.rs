@@ -66,6 +66,7 @@ async fn derive_as(db: &Database, actor: &str, text: &str) -> String {
     as_actor(db, actor)
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: text.into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,

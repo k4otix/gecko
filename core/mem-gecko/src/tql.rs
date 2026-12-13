@@ -11,7 +11,7 @@
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BitemporalPoint, ConceptId, DateTime,
     DerivationMethod, Entrenchment, EpisodeDraft, GraphValue, GraphWrite, MemId, ProvenanceSource,
-    RunContext, SupersedeMode,
+    RunContext, SupersedeMode, Visibility,
 };
 
 /// Open-set `origin-kind` discriminator for a run's provenance source (invariant 9:
@@ -39,6 +39,28 @@ pub(crate) fn read_entrenchment_read(
         "match $b isa belief, has concept-id $bc, has entrenchment $e; $bc == $bid;
                {}
          fetch {{ \"e\": $e }};",
+        visible_to_actor("$b", "b")
+    ))
+}
+
+/// Reads the tier (`e`, absent when it has none) and the ownership visibilities
+/// (`vis`) of belief `old` when it is visible to `actor`. Neither attribute is
+/// required, so a belief missing either still answers.
+pub(crate) fn supersede_old_read(
+    old: &MemId,
+    actor: &ActorId,
+) -> (String, Vec<String>, Vec<GraphValue>) {
+    let mut p = Params::new();
+    p.s("bid", old.0.clone());
+    p.s("aid", actor.0.clone());
+    p.read(&format!(
+        "match $b isa belief, has concept-id $bc; $bc == $bid;
+               {}
+         fetch {{
+           \"e\": $b.entrenchment,
+           \"vis\": [ match $o isa ownership, links (owned: $b), has visibility $v;
+                      fetch {{ \"v\": $v }}; ]
+         }};",
         visible_to_actor("$b", "b")
     ))
 }
@@ -254,6 +276,7 @@ pub(crate) fn insert_belief_ops(
     b: &BeliefDraft,
     id: &MemId,
     entrenchment: Entrenchment,
+    visibility: Visibility,
     window: Option<(DateTime, Option<DateTime>)>,
 ) -> Vec<GraphWrite> {
     let mut p = Params::new();
@@ -263,7 +286,7 @@ pub(crate) fn insert_belief_ops(
     p.s("rid", ctx.run_id.to_string());
     p.s("aid", ctx.actor.0.clone());
     p.s("kind", origin_kind(&ctx.source));
-    p.s("vis", b.visibility.as_str());
+    p.s("vis", visibility.as_str());
     p.s("ent", entrenchment.as_str());
     p.f("sal", b.confidence.unwrap_or(0.5));
     p.f("ba", 1.0);

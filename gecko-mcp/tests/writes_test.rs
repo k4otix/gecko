@@ -127,6 +127,7 @@ async fn human_belief(rt: &GeckoRuntime, db: &TestDb) -> String {
     rt.database(db.0.clone())
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: "a human said so".into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,
@@ -344,5 +345,97 @@ async fn the_read_tools_answer() {
     .await;
     assert_eq!(error_code(&missing), "NOT_FOUND");
     let bad = call(&client, "beliefs", json!({"state": "Asserted"})).await;
+    assert_eq!(error_code(&bad), "INVALID_INPUT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_and_supersede_take_visibility() {
+    let db = TestDb::new("mcp_writes_vis");
+    let rt = runtime_at(None);
+    let client = serve(&rt, &db).await;
+    let tools = client.list_all_tools().await.expect("tools/list");
+    for name in ["derive", "supersede"] {
+        let tool = tools.iter().find(|t| t.name == name).expect("listed");
+        assert!(
+            tool.input_schema["properties"].get("visibility").is_some(),
+            "{name} lists visibility"
+        );
+    }
+
+    let derived = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": "the gateway is patched", "visibility": "team"}),
+        )
+        .await,
+    );
+    let id = derived["id"].as_str().expect("an id").to_string();
+    let superseded = success(
+        &call(
+            &client,
+            "supersede",
+            json!({"old": id, "text": "patched and rebooted", "visibility": null,
+                   "mode": "correction"}),
+        )
+        .await,
+    );
+    let successor = superseded["id"].as_str().expect("an id").to_string();
+    let team = success(
+        &call(
+            &client,
+            "beliefs",
+            json!({"visibility": "team", "state": "asserted"}),
+        )
+        .await,
+    );
+    let ids: Vec<&str> = team["beliefs"]
+        .as_array()
+        .expect("beliefs")
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![successor.as_str()], "{team}");
+
+    let narrowed = call(
+        &client,
+        "supersede",
+        json!({"old": successor, "text": "kept to myself", "visibility": "private",
+               "mode": "correction"}),
+    )
+    .await;
+    assert_eq!(error_code(&narrowed), "INVALID_INPUT");
+    let bad = call(
+        &client,
+        "supersede",
+        json!({"old": successor, "text": "x", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(error_code(&bad), "INVALID_INPUT");
+    let widened = success(
+        &call(
+            &client,
+            "supersede",
+            json!({"old": successor, "text": "for everyone", "visibility": "shared",
+                   "mode": "correction"}),
+        )
+        .await,
+    );
+    let shared = success(
+        &call(
+            &client,
+            "beliefs",
+            json!({"visibility": "shared", "state": "asserted"}),
+        )
+        .await,
+    );
+    assert_eq!(shared["beliefs"][0]["id"], widened["id"], "{shared}");
+
+    let bad = call(
+        &client,
+        "derive",
+        json!({"text": "x", "visibility": "public"}),
+    )
+    .await;
     assert_eq!(error_code(&bad), "INVALID_INPUT");
 }

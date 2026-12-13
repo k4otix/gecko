@@ -1140,6 +1140,7 @@ async fn concept_lists_its_linked_belief() {
     let belief = db
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: "plain is plain".into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,

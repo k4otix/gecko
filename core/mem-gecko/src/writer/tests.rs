@@ -51,7 +51,7 @@ fn ctx() -> RunContext {
 fn belief() -> BeliefDraft {
     BeliefDraft {
         text: "the host is compromised".to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.7),
         entrenchment: None,
         valid_from: None,
@@ -4225,4 +4225,55 @@ fn retract_cap_verdict_matrix() {
             ));
         }
     }
+}
+
+/// The `vis` parameter of the op that writes the belief's ownership.
+fn written_visibility(store: &RecordingGraphStore) -> String {
+    let writes = store.writes.lock().unwrap();
+    let op = writes
+        .iter()
+        .find(|op| {
+            op.query
+                .contains("ownership (owned: $b, owner: $ag), has visibility == $vis")
+        })
+        .expect("a belief ownership op");
+    let at = op
+        .vars
+        .iter()
+        .position(|v| v == "vis")
+        .expect("a vis parameter");
+    match &op.rows[0][at] {
+        gecko_extension_api::GraphValue::String(s) => s.clone(),
+        other => panic!("vis is not a string: {other:?}"),
+    }
+}
+
+/// Regression test: a draft with no visibility is written private.
+#[tokio::test]
+async fn assert_without_visibility_writes_private() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::without_index(store.clone());
+    let draft = BeliefDraft {
+        visibility: None,
+        ..belief()
+    };
+    w.assert_belief(&ctx(), draft, &[], DerivationMethod::LlmSynthesis)
+        .await
+        .unwrap();
+    assert_eq!(written_visibility(&store), "private");
+}
+
+/// Regression test: a draft's explicit visibility is the one written.
+#[tokio::test]
+async fn assert_with_team_visibility_writes_team() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::without_index(store.clone());
+    let draft = BeliefDraft {
+        visibility: Some(Visibility::Team),
+        ..belief()
+    };
+    w.assert_belief(&ctx(), draft, &[], DerivationMethod::LlmSynthesis)
+        .await
+        .unwrap();
+    assert_eq!(written_visibility(&store), "team");
 }

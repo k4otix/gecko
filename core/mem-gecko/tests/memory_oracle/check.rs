@@ -9,8 +9,8 @@ use proptest::test_runner::TestCaseError;
 use crate::coverage::{Coverage, Trigger};
 use crate::harness::{Applied, Db, IdMap, Snapshot, StoredBelief};
 use crate::model::{
-    DerivationMethod, Entrenchment, Expected, FRESH, Interval, ItemRef, Lineage, Mode, Model,
-    Outcome, ResolvedOp, T, WritePolicy,
+    DerivationMethod, Entrenchment, Expected, FRESH, Interval, Lineage, Mode, Model, Outcome,
+    ResolvedOp, T, Visibility, WritePolicy,
 };
 use crate::ops::{self, Step};
 use crate::reads::{R, ReadDigest, ReadError, end_reads, probe_times, spread};
@@ -528,14 +528,6 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome, cov: &Covera
         Outcome::Skipped => cov.hit(FreshWriteSkipped),
         Outcome::Refused(e) => match e {
             Expected::Superseded(_) if actor == FRESH => cov.hit(FreshSupersededSuccessor),
-            Expected::NotCurrent => {
-                if let Some(b) = target
-                    && model.visible(ItemRef::Belief(b), actor)
-                    && matches!(model.beliefs[b].lineage, Lineage::Superseded { .. })
-                {
-                    cov.hit(HiddenSuccessorNotCurrent);
-                }
-            }
             Expected::Window => cov.hit(Window),
             Expected::ClockSkew => cov.hit(ClockSkew),
             Expected::Entrenchment => {
@@ -554,6 +546,9 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome, cov: &Covera
             }
             Expected::InvalidInput if refused_by_full_confidence(model, op, t) => {
                 cov.hit(LlmFullConfidence)
+            }
+            Expected::InvalidInput if refused_by_narrowing(model, op, t) => {
+                cov.hit(NarrowingRefused)
             }
             _ => {}
         },
@@ -613,6 +608,29 @@ fn with_confidence(op: &ResolvedOp, c: Option<f64>) -> ResolvedOp {
             *confidence = c
         }
         _ => {}
+    }
+    op
+}
+
+/// Whether the model refuses `op` as invalid input only because it names a private
+/// successor: without a visibility it is not refused so.
+pub fn refused_by_narrowing(model: &Model, op: &ResolvedOp, t: T) -> bool {
+    let invalid = |o: &ResolvedOp| model.predict(o, t) == Outcome::Refused(Expected::InvalidInput);
+    let private = matches!(
+        op,
+        ResolvedOp::Supersede {
+            visibility: Some(Visibility::Private),
+            ..
+        }
+    );
+    private && invalid(op) && !invalid(&with_visibility(op, None))
+}
+
+/// `op` with its draft visibility replaced.
+fn with_visibility(op: &ResolvedOp, v: Option<Visibility>) -> ResolvedOp {
+    let mut op = op.clone();
+    if let ResolvedOp::Supersede { visibility, .. } = &mut op {
+        *visibility = v;
     }
     op
 }

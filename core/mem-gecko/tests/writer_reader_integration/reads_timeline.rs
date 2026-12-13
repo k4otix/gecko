@@ -13,7 +13,9 @@ use mem_gecko::reads::{
 };
 
 use super::reads_runs::{NOW, assert_in};
-use super::support::{Fixture, belief_vis, ctx_at, dt, rewrite_rows};
+use super::support::{
+    Fixture, belief_unscoped, belief_vis, ctx_at, dt, make_private, rewrite_rows,
+};
 
 const JAN1: &str = "2026-01-01T00:00:00Z";
 
@@ -39,8 +41,9 @@ async fn assert_team(fx: &Fixture, owner: &str, at: &str, text: &str) -> MemId {
     assert_in(&w, &ctx_at(owner, dt(at)), text, Visibility::Team).await
 }
 
-/// Supersedes `old` as `actor`, stamped at `stamp`, effective at `effective`; returns
-/// the successor and the run context the supersede ran in.
+/// Supersedes `old` as `actor`, stamped at `stamp`, effective at `effective`, leaving
+/// the successor with visibility `vis` (a private one is set by hand after the write);
+/// returns the successor and the run context the supersede ran in.
 async fn supersede_at(
     fx: &Fixture,
     actor: &str,
@@ -57,13 +60,19 @@ async fn supersede_at(
         .supersede(
             &ctx,
             old.clone(),
-            belief_vis("successor", 0.8, vis),
+            BeliefDraft {
+                visibility: (vis != Visibility::Private).then_some(vis),
+                ..belief_unscoped("successor", 0.8)
+            },
             "changed",
             mode,
         )
         .await
         .expect("supersede commits")
         .id;
+    if vis == Visibility::Private {
+        make_private(fx, &new).await;
+    }
     (new, ctx)
 }
 

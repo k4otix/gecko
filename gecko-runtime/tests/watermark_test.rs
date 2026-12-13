@@ -123,6 +123,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
     t = moved(&db, &t, "remember").await;
 
     let derive = |text: &str, evidence: Vec<String>| DeriveOpts {
+        visibility: None,
         text: text.into(),
         evidence,
         method: DerivationMethod::LlmSynthesis,
@@ -146,6 +147,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
 
     let sup = s
         .supersede(SupersedeOpts {
+            visibility: None,
             old: b.clone(),
             text: "host a was compromised".into(),
             reason: Some("cleaned".into()),
@@ -168,6 +170,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
         .id;
     t = moved(&db, &t, "a third derive").await;
     s.supersede(SupersedeOpts {
+        visibility: None,
         old: d,
         text: "host b was compromised until the rebuild".into(),
         reason: Some("world changed".into()),

@@ -18,7 +18,7 @@ mod plan_check;
 
 use chrono::{DateTime, TimeZone, Utc};
 use gecko_extension_api::{
-    BeliefDraft, DerivationMethod, GraphStore, GraphValue, ProvenanceSource, RunContext, Visibility,
+    BeliefDraft, DerivationMethod, GraphStore, GraphValue, ProvenanceSource, RunContext,
 };
 use proptest::test_runner::{Config, RngSeed};
 
@@ -78,7 +78,7 @@ fn the_reset_leaves_no_instances() {
                 &ctx,
                 BeliefDraft {
                     text: "a belief".into(),
-                    visibility: Visibility::Private,
+                    visibility: None,
                     confidence: Some(0.9),
                     entrenchment: None,
                     valid_from: None,

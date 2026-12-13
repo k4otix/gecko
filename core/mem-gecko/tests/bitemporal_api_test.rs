@@ -142,7 +142,7 @@ fn ctx_at(actor: &str, at: DateTime) -> RunContext {
 fn draft(text: &str, vf: Option<DateTime>, vt: Option<DateTime>) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.8),
         entrenchment: None,
         valid_from: vf,
@@ -485,7 +485,7 @@ async fn knowledge_diff_for_a_fresh_actor_sees_shared_beliefs() {
     let feb1 = Some(dt("2026-02-01T00:00:00Z"));
     let w = fx.writer_at(mar15).await;
     let shared = BeliefDraft {
-        visibility: Visibility::Shared,
+        visibility: Some(Visibility::Shared),
         ..draft("host y is exposed", feb1, None)
     };
     let late = assert_as(&w, "agent-1", mar15, shared).await;
@@ -920,7 +920,7 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
     let fx = Fixture::new().await;
     let (jan1, feb1) = (dt("2026-01-01T00:00:00Z"), dt("2026-02-01T00:00:00Z"));
     let team = BeliefDraft {
-        visibility: Visibility::Team,
+        visibility: Some(Visibility::Team),
         ..draft("the shared view", None, None)
     };
     let b1 = assert_as(&fx.writer_at(jan1).await, "agent-2", jan1, team).await;
@@ -942,6 +942,14 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
         .await
         .expect("the owner supersedes its team belief")
         .id;
+    // The writer never gives a team belief a private successor; build one by hand.
+    fx.raw_write(&format!(
+        r#"match $b isa belief, has concept-id "{}";
+             $o isa ownership, links (owned: $b);
+           update $o has visibility "private";"#,
+        b2.0
+    ))
+    .await;
     let msg = storage(
         w.retract(&ctx_at("agent-1", feb1), b1.clone(), None)
             .await
@@ -1323,7 +1331,7 @@ async fn knowledge_diff_is_scoped_to_the_callers_visibility() {
     let feb1 = dt("2026-02-01T00:00:00Z");
     let w = fx.writer_at(mar1).await;
     let late = |text: &str, vis: Visibility| BeliefDraft {
-        visibility: vis,
+        visibility: Some(vis),
         ..draft(text, Some(jan1), None)
     };
     let own = assert_as(&w, "agent-1", mar1, late("mine", Visibility::Private)).await;

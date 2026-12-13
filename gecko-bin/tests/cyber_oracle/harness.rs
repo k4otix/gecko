@@ -364,7 +364,7 @@ fn claim_draft(
 ) -> BeliefDraft {
     BeliefDraft {
         text: format!("oracle/logic/{} detects technique {}", c.logic, c.technique),
-        visibility: c.visibility,
+        visibility: Some(c.visibility),
         confidence: Some(0.9),
         entrenchment: None,
         valid_from,

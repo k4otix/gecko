@@ -20,6 +20,7 @@ async fn private_run(db: &str, actor: &str) -> String {
         .with_actor(ActorName::try_from(actor.to_string()).unwrap())
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: format!("{actor}'s view"),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,

@@ -29,7 +29,7 @@ use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::{
     ActorId, BeliefDraft, BeliefEdge, ConceptId, ContextBudget, DerivationMethod, Embedder,
     EpisodeDraft, EpistemicWriter, GraphValue, GraphWrite, MemId, Outcome, ProvenanceSource,
-    RecallQuery, RunContext, SupersedeMode, Visibility,
+    RecallQuery, RunContext, SupersedeMode,
 };
 use gecko_semantic_index::{HnswIndex, StubEmbedder};
 use mem_gecko::{BELIEF_TIER_ROOTS, BeliefEdgeRegistry, MemWriter};
@@ -571,7 +571,7 @@ fn run_ctx(concept_id: &str) -> RunContext {
 fn guest_draft(text: &str, confidence: Option<f64>) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence,
         entrenchment: None,
         valid_from: None,
@@ -819,7 +819,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
                 text: format!(
                     "detection '{CYBER_PLAYBOOK}' detects technique 'T1059' (confidence {confidence})"
                 ),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(confidence),
                 entrenchment: None,
                 valid_from: None,
@@ -843,7 +843,7 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
             &cyber_ctx,
             BeliefDraft {
                 text: format!("disposition of detection '{CYBER_PLAYBOOK}': true-positive"),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: None,
                 entrenchment: None,
                 valid_from: None,

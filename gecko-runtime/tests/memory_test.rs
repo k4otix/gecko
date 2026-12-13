@@ -110,6 +110,7 @@ async fn remember(s: &MemSession, text: &str) -> String {
 
 fn derive_opts(text: &str, evidence: Vec<String>, method: DerivationMethod) -> DeriveOpts {
     DeriveOpts {
+        visibility: None,
         text: text.into(),
         evidence,
         method,
@@ -209,6 +210,7 @@ async fn each_write_round_trips() {
     .await;
     let sup = s
         .supersede(SupersedeOpts {
+            visibility: None,
             old: a.id.clone(),
             text: "host a was compromised".into(),
             reason: Some("cleaned".into()),
@@ -508,6 +510,7 @@ async fn supersede_with_a_lower_tier_is_refused() {
     .await;
     let err = s
         .supersede(SupersedeOpts {
+            visibility: None,
             old: held.clone(),
             text: "an agent thinks otherwise".into(),
             reason: None,
@@ -558,7 +561,7 @@ async fn shared_belief(name: &str, owner: &str, method: DerivationMethod) -> Str
             &ctx,
             BeliefDraft {
                 text: "port 22 open".into(),
-                visibility: Visibility::Shared,
+                visibility: Some(Visibility::Shared),
                 confidence: Some(0.8),
                 entrenchment: None,
                 valid_from: None,
@@ -702,4 +705,86 @@ async fn an_agent_handle_derive_refuses_human_assertion() {
         "{err}"
     );
     assert_eq!(rows(s.database(), "match $b isa belief;").await, 0);
+}
+
+/// The ids of the current team beliefs `db`'s actor can list.
+async fn team_ids(db: &Database) -> Vec<String> {
+    let page = db
+        .belief_list(gecko_runtime::BeliefListOpts {
+            visibility: Some(gecko_runtime::Visibility::Team),
+            state: Some(gecko_runtime::BeliefState::Asserted),
+            ..Default::default()
+        })
+        .await
+        .expect("list");
+    serde_json::to_value(page).unwrap()["beliefs"]
+        .as_array()
+        .expect("beliefs")
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_and_supersede_carry_visibility() {
+    let name = unique("rt_mem_visibility");
+    let _cleanup = Cleanup(name.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(dir.path(), None);
+    let s = session(&rt, &name).await;
+    let other = rt
+        .database(name.as_str())
+        .with_actor(ActorName::try_from("another-actor".to_string()).unwrap());
+
+    let shared = s
+        .derive(DeriveOpts {
+            visibility: Some(gecko_runtime::Visibility::Team),
+            ..derive_opts(
+                "the gateway is patched",
+                vec![],
+                DerivationMethod::HumanAssertion,
+            )
+        })
+        .await
+        .expect("derive")
+        .id;
+    assert_eq!(team_ids(&other).await, vec![shared.clone()]);
+
+    let successor = s
+        .supersede(SupersedeOpts {
+            old: shared.clone(),
+            text: "the gateway is patched and rebooted".into(),
+            reason: None,
+            confidence: None,
+            valid_from: None,
+            valid_to: None,
+            mode: SupersedeMode::Correction,
+            tier: gecko_runtime::SupersedeTier::Inherit,
+            visibility: None,
+            source: tool("supersede"),
+        })
+        .await
+        .expect("supersede")
+        .id;
+    assert_eq!(team_ids(&other).await, vec![successor.clone()]);
+
+    let err = s
+        .supersede(SupersedeOpts {
+            old: successor,
+            text: "kept to myself".into(),
+            reason: None,
+            confidence: None,
+            valid_from: None,
+            valid_to: None,
+            mode: SupersedeMode::Correction,
+            tier: gecko_runtime::SupersedeTier::Inherit,
+            visibility: Some(gecko_runtime::Visibility::Private),
+            source: tool("supersede"),
+        })
+        .await
+        .expect_err("narrowing is refused");
+    assert!(
+        matches!(&err, gecko_runtime::RuntimeError::InvalidInput { field, .. } if field == "input"),
+        "{err:?}"
+    );
 }

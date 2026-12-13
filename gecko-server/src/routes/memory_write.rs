@@ -7,9 +7,9 @@ use axum::extract::State;
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
     ContestOpts, ContestOutcome, DerivationMethod, DeriveOpts, DeriveOutcome, Entrenchment,
-    KebabDerivationMethod, KebabEntrenchment, ProvenanceSource, RememberOpts, RememberOutcome,
-    RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeMode, SupersedeOpts,
-    SupersedeOutcome, kebab,
+    KebabDerivationMethod, KebabEntrenchment, KebabVisibility, ProvenanceSource, RememberOpts,
+    RememberOutcome, RestsOnOpts, RestsOnOutcome, RetractOpts, RetractOutcome, SupersedeMode,
+    SupersedeOpts, SupersedeOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -90,6 +90,10 @@ pub struct BeliefBody {
     pub valid_from: Option<DateTime<Utc>>,
     /// When it stops holding, RFC 3339.
     pub valid_to: Option<DateTime<Utc>>,
+    /// Who may see it; private when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
 }
 
 /// A belief replacing the one named by `?id=`.
@@ -113,6 +117,11 @@ pub struct SupersedeBody {
     #[serde(default, with = "kebab::option")]
     #[schemars(with = "Option<KebabEntrenchment>")]
     pub entrenchment: Option<Entrenchment>,
+    /// Who may see the new belief; the old one's when absent. A team or shared
+    /// belief cannot be replaced by a private one: retract it instead.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
 }
 
 /// The retraction of the belief named by `?id=`.
@@ -246,6 +255,7 @@ async fn derive(
         confidence: body.confidence,
         valid_from: body.valid_from,
         valid_to: body.valid_to,
+        visibility: body.visibility,
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();
@@ -272,6 +282,7 @@ async fn supersede(
             gecko_runtime::SupersedeTier::Inherit,
             gecko_runtime::SupersedeTier::Entrenchment,
         ),
+        visibility: body.visibility,
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();

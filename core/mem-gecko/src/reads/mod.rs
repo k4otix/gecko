@@ -186,7 +186,7 @@ fn opt_parsed<T>(d: &Value, k: &str, parse: fn(&str) -> Option<T>) -> Result<Opt
 }
 
 /// The strings under `field` in each object of the list `d[k]`.
-fn sub_strings(d: &Value, k: &str, field: &str) -> Vec<String> {
+pub(crate) fn sub_strings(d: &Value, k: &str, field: &str) -> Vec<String> {
     d.get(k)
         .and_then(Value::as_array)
         .map(|items| {
@@ -207,7 +207,7 @@ fn sub_datetimes(d: &Value, k: &str, field: &str) -> Vec<DateTime> {
 }
 
 /// The widest visibility among an item's ownerships; none recorded is private.
-fn widest_visibility(values: &[String]) -> Result<Visibility> {
+pub(crate) fn widest_visibility(values: &[String]) -> Result<Visibility> {
     let mut widest = Visibility::Private;
     for v in values {
         let parsed = Visibility::from_str(v)

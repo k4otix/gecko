@@ -667,8 +667,22 @@ it inside its own write, so a refused write commits nothing:
 `record_prediction` and `resolve_prediction` are not reachable from the guest and do not
 check visibility.
 
-Another agent may supersede or retract a team or shared belief; a supersede may use a
-private replacement. Either removes the belief from its original owner's recall.
+Another agent may supersede or retract a team or shared belief. A supersede keeps the
+replaced belief's visibility unless it names one (design:
+[`2026-12-13-n46-belief-write-visibility-design.md`](../superpowers/specs/2026-12-13-n46-belief-write-visibility-design.md)),
+so the successor stays in the original owner's recall
+(`supersede_of_a_team_belief_without_visibility_inherits_team`). A supersede never narrows:
+a private successor to a team or shared belief is refused for every caller, the owner
+included, with `INVALID_INPUT` and nothing written; `retract` is how to withdraw a shared
+belief, and it removes the belief from every reader's recall
+(`narrowing_a_team_belief_is_refused_and_commits_nothing`). The narrowing check runs after
+the invariant-7 guard, so an agent barred by tier is told so first
+(`an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing`). `derive` without a
+visibility is private. Both take an optional `visibility` on every surface: the `mem.*`
+options bag, `DeriveOpts`/`SupersedeOpts`, the MCP `derive` and `supersede` tools, and the
+`POST /memory/beliefs` and `POST /memory/supersede` bodies. Over HTTP and MCP the refusal
+carries `field: "input"`, as every writer-side refusal does; a value that is not
+`private`, `team` or `shared` is refused when the request is read.
 
 ## MCP memory writes
 
@@ -690,6 +704,10 @@ are held to the agent policy below.
   retrieval is.
 - **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
   still held that surfaced one of its evidence ids, and not to older ones.
+- **An agent may publish to the team.** `derive` and `supersede` take `visibility`, and
+  the agent write policy does not restrict it: an MCP agent, or any playbook granted
+  `mem:derive`/`mem:supersede`, may write a `team` or `shared` belief that every actor
+  then recalls. Its `llm` or `tool-derived` entrenchment tells it apart from a human's.
 - **An agent cannot claim or override a human's belief.** `gecko-mcp` scopes its
   database handle to the agent write policy (`WritePolicy::Agent`), which mem's writer
   enforces on every belief its tools and its `run`s write. A belief may claim only
@@ -784,8 +802,9 @@ configured actor or `view_as`.
   `team` or `shared`, and its claims then count in every actor's coverage and
   precision; their `llm` or `tool-derived` entrenchment tells them apart.
 - **Promote a claim with a new claim and a retract, never `supersede`.** `supersede`
-  writes a private replacement and carries no domain edge (`technique-detection`,
-  `alert-disposition`), so superseding a claim drops its edge and reopens the gap. To
+  keeps the claim's visibility but carries no domain edge (`technique-detection`,
+  `alert-disposition`), so superseding a claim drops its edge and reopens the gap
+  (`superseding_a_team_cyber_claim_keeps_team`). To
   promote an agent's `team` claim to a human one: `POST /cyber/claim`
   (`human-assertion`, `team`), then `POST /memory/retract` on the agent's claim, which
   retract allows on another actor's visible belief.
@@ -938,9 +957,10 @@ lands in the `llm` or `tool-derived` tier.
   Stepping to an event's `created_at` shows the state after it (recorded windows are
   half-open); any earlier time shows the state before it.
 - **A supersede whose successor the reader cannot see is not shown.** A supersede is listed
-  only when both beliefs are visible, a retract when the retracted belief is. So a reader
-  can see a team belief leave a diff as `superseded` while the timeline shows no event for
-  it, because its successor is another actor's private belief
+  only when both beliefs are visible, a retract when the retracted belief is. The writer
+  never gives a team or shared belief a private successor, so this arises only in a graph
+  written by hand or before that rule: there a reader can see a team belief leave a diff
+  as `superseded` while the timeline shows no event for it
   (`a_supersede_with_a_private_successor_is_hidden`).
 - **A supersede's `run_id` is the superseding belief's run.** A supersession edge records
   no run, so the timeline names the run the successor is sourced from, and `null` when it

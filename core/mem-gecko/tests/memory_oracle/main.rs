@@ -22,7 +22,6 @@ use std::sync::Arc;
 use gecko_engine::db::RouterGraphStore;
 use gecko_extension_api::{
     ActorId, BeliefDraft, DerivationMethod, EpistemicWriter, ProvenanceSource, RunContext,
-    Visibility,
 };
 use mem_gecko::MemWriter;
 use proptest::test_runner::{Config, RngSeed};
@@ -69,7 +68,7 @@ fn the_reset_leaves_no_instances() {
             &ctx,
             BeliefDraft {
                 text: "a belief".into(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.5),
                 entrenchment: None,
                 valid_from: None,

@@ -23,7 +23,8 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
     ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, DerivationMethod,
     EpistemicError, EpistemicWriter, GeckoExtension, GraphReader, GraphStore, GraphValue,
-    GraphWrite, MemId, ProvenanceSource, RoleDecl, RowCountMismatch, RunContext, Visibility,
+    GraphWrite, MemId, ProvenanceSource, RoleDecl, RowCountMismatch, RunContext, SupersedeMode,
+    Visibility,
 };
 use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemWriter};
 use ulid::Ulid;
@@ -270,7 +271,7 @@ async fn expect_rows_counts_an_update() {
             &ctx,
             BeliefDraft {
                 text: "the host is compromised".to_string(),
-                visibility: Visibility::Private,
+                visibility: None,
                 confidence: Some(0.8),
                 entrenchment: None,
                 valid_from: None,
@@ -410,7 +411,7 @@ fn run_ctx() -> RunContext {
 fn draft(text: &str) -> BeliefDraft {
     BeliefDraft {
         text: text.to_string(),
-        visibility: Visibility::Private,
+        visibility: None,
         confidence: Some(0.8),
         entrenchment: None,
         valid_from: None,
@@ -1345,4 +1346,49 @@ mod card_edges {
 
         fx.drop_db().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseding_a_team_cyber_claim_keeps_team() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let claim = w
+        .assert_belief_with_edges(
+            &ctx,
+            BeliefDraft {
+                visibility: Some(Visibility::Team),
+                ..draft("a team claim")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the claim commits");
+
+    let successor = MemWriter::without_index(Arc::new(fx.store()))
+        .supersede(
+            &ctx,
+            claim,
+            draft("the revised claim"),
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("a team claim may be superseded")
+        .id;
+
+    let vis = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 $o isa ownership, links (owned: $b), has visibility $v;
+               fetch {{ "v": $v }};"#,
+            successor.0
+        ))
+        .await;
+    assert_eq!(vis.len(), 1, "{vis:?}");
+    assert_eq!(vis[0]["v"], "team");
+    fx.drop_db().await;
 }

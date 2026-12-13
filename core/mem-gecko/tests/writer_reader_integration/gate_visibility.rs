@@ -1,13 +1,14 @@
 //! The gate's exclusion of superseded and expired beliefs, and the visibility checks that refuse writes over another agent's private items.
 
 use gecko_extension_api::{
-    ActorId, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicWriter, SupersedeMode,
-    Visibility,
+    ActorId, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader,
+    EpistemicWriter, MemId, SupersedeMode, Visibility, WritePolicy,
 };
 
+use super::reads_timeline::{first_page, timeline_as};
 use super::support::{
-    Fixture, belief, belief_ent, belief_state, belief_vis, ctx_at, dt, observe_as, rewrite_rows,
-    storage_msg, supersessions_of,
+    Fixture, belief, belief_count, belief_ent, belief_state, belief_unscoped, belief_vis, ctx_at,
+    dt, observe_as, rewrite_rows, storage_msg, supersessions_of, visibility_of,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,16 +331,18 @@ async fn superseding_a_team_belief_of_another_agent_is_allowed() {
         .await
         .unwrap();
 
-    w.supersede(
-        &ctx_at("agent-b", at),
-        team.clone(),
-        belief("b's revision", 0.6),
-        "r",
-        SupersedeMode::WorldChange,
-    )
-    .await
-    .map(|s| s.id)
-    .expect("a team belief is visible to another agent and may be superseded");
+    let successor = w
+        .supersede(
+            &ctx_at("agent-b", at),
+            team.clone(),
+            belief("b's revision", 0.6),
+            "r",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .map(|s| s.id)
+        .expect("a team belief is visible to another agent and may be superseded");
+    assert_eq!(visibility_of(&fx, &successor).await, "team");
     assert_eq!(belief_state(&fx, &team).await, "superseded");
     assert_eq!(supersessions_of(&fx, &team).await, 1);
 
@@ -514,5 +517,299 @@ async fn deriving_from_a_team_belief_and_an_own_episode_is_allowed() {
     .await
     .expect("a team belief and the caller's own episode are visible evidence");
 
+    fx.drop_db().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// supersede keeps the replaced belief's visibility and never narrows it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Asserts a belief owned by `owner` with visibility `vis`.
+async fn assert_vis(w: &mem_gecko::MemWriter, owner: &str, vis: Visibility) -> MemId {
+    w.assert_belief(
+        &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
+        belief_vis(&format!("{owner}'s belief"), 0.5, vis),
+        &[],
+        DerivationMethod::HumanAssertion,
+    )
+    .await
+    .unwrap()
+}
+
+/// Supersedes `old` as `actor` with the draft's visibility `vis`.
+async fn supersede_vis(
+    w: &mem_gecko::MemWriter,
+    actor: &str,
+    old: &MemId,
+    vis: Option<Visibility>,
+    mode: SupersedeMode,
+) -> Result<MemId, EpistemicError> {
+    let draft = gecko_extension_api::BeliefDraft {
+        visibility: vis,
+        ..belief_unscoped("the revision", 0.6)
+    };
+    w.supersede(
+        &ctx_at(actor, dt("2026-02-01T00:00:00Z")),
+        old.clone(),
+        draft,
+        "revised",
+        mode,
+    )
+    .await
+    .map(|s| s.id)
+}
+
+#[tokio::test]
+async fn supersede_of_a_team_belief_without_visibility_inherits_team() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Team).await;
+
+    let new = supersede_vis(&w, "agent-b", &old, None, SupersedeMode::WorldChange)
+        .await
+        .expect("a team belief may be superseded");
+
+    assert_eq!(visibility_of(&fx, &new).await, "team");
+    let a_sees = w
+        .believed_at(
+            &ctx_at("agent-a", dt("2026-03-01T00:00:00Z")),
+            dt("2026-03-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        a_sees.contains(&new),
+        "the owner of the old belief sees its successor"
+    );
+    let timeline = timeline_as(&fx, "agent-a", &first_page(25)).await;
+    assert_eq!(timeline.events.len(), 1, "{:?}", timeline.events);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn supersede_of_a_shared_belief_without_visibility_inherits_shared() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Shared).await;
+
+    let new = supersede_vis(&w, "agent-b", &old, None, SupersedeMode::Correction)
+        .await
+        .expect("a shared belief may be superseded");
+
+    assert_eq!(visibility_of(&fx, &new).await, "shared");
+    fx.drop_db().await;
+}
+
+/// Regression test: a private belief's successor stays private.
+#[tokio::test]
+async fn supersede_of_a_private_belief_without_visibility_stays_private() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Private).await;
+
+    let new = supersede_vis(&w, "agent-a", &old, None, SupersedeMode::WorldChange)
+        .await
+        .unwrap();
+
+    assert_eq!(visibility_of(&fx, &new).await, "private");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn narrowing_a_team_belief_is_refused_and_commits_nothing() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Team).await;
+    let before = belief_count(&fx).await;
+
+    for actor in ["agent-a", "agent-b"] {
+        let err = supersede_vis(
+            &w,
+            actor,
+            &old,
+            Some(Visibility::Private),
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .expect_err("narrowing is refused");
+        let EpistemicError::InvalidInput(msg) = err else {
+            panic!("{actor}: expected InvalidInput, got {err:?}");
+        };
+        assert!(msg.contains("retract"), "{msg}");
+    }
+
+    assert_eq!(belief_state(&fx, &old).await, "asserted");
+    assert_eq!(supersessions_of(&fx, &old).await, 0);
+    assert_eq!(belief_count(&fx).await, before, "no successor was written");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn narrowing_a_shared_belief_is_refused() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Shared).await;
+
+    let err = supersede_vis(
+        &w,
+        "agent-a",
+        &old,
+        Some(Visibility::Private),
+        SupersedeMode::Correction,
+    )
+    .await
+    .expect_err("narrowing is refused");
+    assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn narrowing_a_superseded_team_belief_is_refused_as_narrowing() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = assert_vis(&w, "agent-a", Visibility::Team).await;
+    supersede_vis(&w, "agent-a", &old, None, SupersedeMode::Correction)
+        .await
+        .unwrap();
+
+    let err = supersede_vis(
+        &w,
+        "agent-b",
+        &old,
+        Some(Visibility::Private),
+        SupersedeMode::Correction,
+    )
+    .await
+    .expect_err("refused");
+    assert!(matches!(err, EpistemicError::InvalidInput(_)), "{err:?}");
+    fx.drop_db().await;
+}
+
+/// Regression test: invariant 7 is checked before narrowing.
+#[tokio::test]
+async fn an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    let old = w
+        .assert_belief(
+            &ctx_at("human", dt("2026-01-01T00:00:00Z")),
+            gecko_extension_api::BeliefDraft {
+                visibility: Some(Visibility::Team),
+                ..belief_ent("a human's team belief", 0.9, Entrenchment::UserStated)
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let agent = fx.writer(None, None).with_write_policy(WritePolicy::Agent);
+
+    let err = supersede_vis(
+        &agent,
+        "agent-b",
+        &old,
+        Some(Visibility::Private),
+        SupersedeMode::WorldChange,
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        matches!(err, EpistemicError::EntrenchmentViolation(_)),
+        "{err:?}"
+    );
+    fx.drop_db().await;
+}
+
+/// Regression test: widening, and moving between team and shared, are allowed.
+#[tokio::test]
+async fn widening_and_team_shared_moves_are_allowed() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None, None);
+    for (from, to, want) in [
+        (Visibility::Private, Visibility::Team, "team"),
+        (Visibility::Team, Visibility::Shared, "shared"),
+        (Visibility::Shared, Visibility::Team, "team"),
+    ] {
+        let old = assert_vis(&w, "agent-a", from).await;
+        let new = supersede_vis(&w, "agent-a", &old, Some(to), SupersedeMode::Correction)
+            .await
+            .unwrap_or_else(|e| panic!("{from:?} -> {to:?}: {e:?}"));
+        assert_eq!(visibility_of(&fx, &new).await, want, "{from:?} -> {to:?}");
+    }
+    fx.drop_db().await;
+}
+
+/// Regression test: an ownership with no visibility counts as private.
+#[tokio::test]
+async fn a_belief_with_no_stored_visibility_supersedes_to_private() {
+    let fx = Fixture::new().await;
+    observe_as(
+        &fx.writer(None, None),
+        "agent-a",
+        dt("2026-01-01T00:00:00Z"),
+    )
+    .await;
+    fx.raw_seed(
+        r#"match $ag isa agent, has agent-id "agent-a";
+           insert $b isa belief, has concept-id "mem/bel/novis", has title "unscoped",
+               has belief-state "asserted", has entrenchment "inferred";
+             ownership (owned: $b, owner: $ag);"#,
+    )
+    .await;
+    assert_eq!(visibility_of(&fx, &MemId::new("mem/bel/novis")).await, "");
+    let w = fx.writer(None, None);
+
+    let new = supersede_vis(
+        &w,
+        "agent-a",
+        &MemId::new("mem/bel/novis"),
+        None,
+        SupersedeMode::Correction,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(visibility_of(&fx, &new).await, "private");
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_team_belief_with_no_stored_tier_inherits_team() {
+    let fx = Fixture::new().await;
+    observe_as(
+        &fx.writer(None, None),
+        "agent-a",
+        dt("2026-01-01T00:00:00Z"),
+    )
+    .await;
+    fx.raw_seed(
+        r#"match $ag isa agent, has agent-id "agent-a";
+           insert $b isa belief, has concept-id "mem/bel/notier", has title "untiered",
+               has belief-state "asserted";
+             ownership (owned: $b, owner: $ag), has visibility "team";"#,
+    )
+    .await;
+    let old = MemId::new("mem/bel/notier");
+
+    // The agent half is a regression check: an unreadable tier is refused.
+    let agent = fx.writer(None, None).with_write_policy(WritePolicy::Agent);
+    let err = supersede_vis(&agent, "agent-b", &old, None, SupersedeMode::Correction)
+        .await
+        .expect_err("an agent cannot supersede a belief whose tier it cannot read");
+    assert!(
+        matches!(err, EpistemicError::EntrenchmentViolation(_)),
+        "{err:?}"
+    );
+
+    let new = supersede_vis(
+        &fx.writer(None, None),
+        "agent-b",
+        &old,
+        None,
+        SupersedeMode::Correction,
+    )
+    .await
+    .unwrap();
+    assert_eq!(visibility_of(&fx, &new).await, "team");
     fx.drop_db().await;
 }

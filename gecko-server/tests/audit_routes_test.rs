@@ -36,6 +36,7 @@ async fn derive(db: &str, text: &str) -> String {
     alice(db)
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: text.into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,
@@ -80,6 +81,7 @@ async fn audit_routes_serve_and_accept_view_as() {
     let new = alice(db)
         .mem_session()
         .supersede(SupersedeOpts {
+            visibility: None,
             old: old.clone(),
             text: "the office is in York".into(),
             reason: Some("moved".into()),
