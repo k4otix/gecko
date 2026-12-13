@@ -3,7 +3,7 @@
 //! relies on: a compatible change commits and the stored callers keep running; an
 //! incompatible one is refused at commit and leaves every stored function as it was.
 use futures_util::StreamExt;
-use gecko_engine::db::router::TypeDbRouter;
+use gecko_engine::db::router::{DbError, TypeDbRouter};
 use gecko_engine::db::schema_apply::{plan_queries, stored_functions};
 
 mod common;
@@ -246,4 +246,59 @@ async fn return_arity_change_with_a_caller_in_another_fragment_is_refused_at_com
         fresh_refused_with: None,
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_refused_commit_names_the_stored_caller() {
+    let test_db = TestDb::new("gecko_test_schema_reapply_note");
+    let mut db = test_db.router();
+    setup(&mut db, &[F_ONE, G_CALLS_F]).await.expect("setup");
+    let err = db
+        .apply_schema(F_TWO_ARGS)
+        .await
+        .expect_err("the commit is refused");
+    assert!(
+        matches!(&err, DbError::SchemaRefused(m) if m.contains("[REP3]") && m.contains("f (called by g)")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_query_refusal_carries_no_caller_note() {
+    let test_db = TestDb::new("gecko_test_schema_reapply_note");
+    let mut db = test_db.router();
+    let tagged = "define\n  entity tagged @doc(\"one\");\n";
+    setup(&mut db, &[tagged, F_ONE, G_CALLS_F])
+        .await
+        .expect("setup");
+    let fragment = format!(
+        "define\n  entity tagged @doc(\"two\");\n{}",
+        &F_TWO_ARGS["define\n".len()..]
+    );
+
+    let current = db.database_schema().await.expect("schema");
+    let plan = plan_queries(&fragment, &stored_functions(&current).expect("stored")).expect("plan");
+    assert!(
+        !plan.unrewritten_callers.is_empty(),
+        "the plan names a stored caller, so an absent note is meaningful"
+    );
+
+    let err = db
+        .apply_schema(&fragment)
+        .await
+        .expect_err("the changed @doc is refused");
+    assert!(
+        matches!(&err, DbError::SchemaRefused(m) if m.contains("[DEX15]") && !m.contains("called by")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_accepted_apply_carries_no_note() {
+    let test_db = TestDb::new("gecko_test_schema_reapply_note");
+    let mut db = test_db.router();
+    setup(&mut db, &[F_ONE, G_CALLS_F]).await.expect("setup");
+    db.apply_schema(F_BASE)
+        .await
+        .expect("a compatible signature change commits");
 }

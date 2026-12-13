@@ -868,7 +868,9 @@ impl TypeDbRouter {
     /// the fragment omits are left in place. A statement or commit TypeDB refuses, such
     /// as a changed type annotation, is [`DbError::SchemaRefused`]: during alpha a
     /// schema change is met by dropping and re-initializing the database, never by
-    /// migrating it in place.
+    /// migrating it in place. A refused commit names the stored functions that call a
+    /// function whose signature the schema changes, since TypeDB's message names only
+    /// the changed function.
     pub async fn apply_schema(&mut self, schema_content: &str) -> Result<(), DbError> {
         self.ensure_database().await?;
         let current = self.database_schema().await?;
@@ -879,6 +881,8 @@ impl TypeDbRouter {
     /// exists, given its schema text `current` as [`database_schema`](Self::database_schema)
     /// read it. Only the functions `current` stores are read from it, so one read serves
     /// several fragments applied in turn, as long as no two define the same function.
+    /// The stored callers a refused commit names are read from `current` too, so a
+    /// caller an earlier fragment of the same run rewrote can still be named.
     pub async fn apply_schema_over(
         &mut self,
         schema_content: &str,
@@ -901,7 +905,8 @@ impl TypeDbRouter {
         }
         tx.commit()
             .await
-            .map_err(driver.failed(DbError::SchemaRefused))?;
+            .map_err(driver.failed(DbError::SchemaRefused))
+            .map_err(|e| with_caller_note(e, &plan.unrewritten_callers))?;
 
         info!(database = %db_name, "Schema applied");
         Ok(())
@@ -1068,9 +1073,68 @@ impl WriteTransaction {
     }
 }
 
+/// `err` with the stored callers of each changed signature appended, when `err` is a
+/// [`DbError::SchemaRefused`] and `callers` is not empty; any other error is returned
+/// as it is.
+fn with_caller_note(err: DbError, callers: &[schema_apply::SignatureCallers]) -> DbError {
+    match err {
+        DbError::SchemaRefused(message) if !callers.is_empty() => {
+            let entries: Vec<String> = callers
+                .iter()
+                .map(|c| format!("{} (called by {})", c.function, c.callers.join(", ")))
+                .collect();
+            DbError::SchemaRefused(format!(
+                "{message}; stored functions not rewritten by this schema call functions \
+                 whose signature it changes: {}",
+                entries.join("; ")
+            ))
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn signature_callers(function: &str, callers: &[&str]) -> schema_apply::SignatureCallers {
+        schema_apply::SignatureCallers {
+            function: function.to_string(),
+            callers: callers.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn caller_note_is_added_to_a_refused_commit() {
+        let callers = [
+            signature_callers("f", &["g", "h"]),
+            signature_callers("k", &["m"]),
+        ];
+        let err = with_caller_note(DbError::SchemaRefused("boom".into()), &callers);
+        assert!(
+            matches!(&err, DbError::SchemaRefused(m) if m == "boom; stored functions not rewritten by this schema call functions whose signature it changes: f (called by g, h); k (called by m)"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn caller_note_skips_an_empty_list() {
+        let err = with_caller_note(DbError::SchemaRefused("boom".into()), &[]);
+        assert!(
+            matches!(&err, DbError::SchemaRefused(m) if m == "boom"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn caller_note_leaves_other_errors_alone() {
+        let callers = [signature_callers("f", &["g"])];
+        let err = with_caller_note(DbError::Unreachable("down".into()), &callers);
+        assert!(
+            matches!(&err, DbError::Unreachable(m) if m == "down"),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn collision_message_lists_at_most_twenty_ids() {
