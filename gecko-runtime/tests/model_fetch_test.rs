@@ -178,3 +178,15 @@ async fn an_explicit_destination_never_touches_the_cache_root() {
         .await;
     assert!(!cache.exists(), "the cache root was created");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_model_path_never_touches_the_cache_root() {
+    let observer = Arc::new(Recorder::default());
+    let cache = tempfile::tempdir().unwrap().path().join("cache");
+    let models = tempfile::tempdir().unwrap();
+    let mut cfg = config(Some("http://127.0.0.1:1".to_string()));
+    cfg.cache_dir = Some(cache.to_str().unwrap().to_string());
+    cfg.semantic_index.model_path = Some(models.path().to_str().unwrap().to_string());
+    let _ = runtime(cfg, &observer).model_fetch(None, None).await;
+    assert!(!cache.exists(), "the cache root was created");
+}

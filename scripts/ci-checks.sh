@@ -44,6 +44,8 @@ clippy-mcp-stdio() {
 clippy-mcp-lib() { cargo clippy -p gecko-mcp --no-default-features --all-targets --locked -- -D warnings; }
 
 model-pin-decls() { sh scripts/test-model-pin-decls.sh; }
+guest-stamp() { sh scripts/guest-stamp.sh --check; }
+test-guest-stamp() { sh scripts/test-guest-stamp.sh; }
 extension-deps() { scripts/check-extension-deps.sh; }
 no-candle() {
   if cargo tree --workspace --exclude js-sandbox --no-default-features | grep -qi candle; then
@@ -78,7 +80,8 @@ audit() { cargo audit; }
 deny() { cargo deny check licenses bans sources; }
 
 STATIC=(fmt clippy-workspace clippy-workspace-cyber clippy-guest clippy-runtime-no-orchestrate
-  clippy-server-alone clippy-mcp-stdio clippy-mcp-lib model-pin-decls extension-deps no-candle)
+  clippy-server-alone clippy-mcp-stdio clippy-mcp-lib model-pin-decls guest-stamp test-guest-stamp
+  extension-deps no-candle)
 SERVICELESS=("${STATIC[@]}" test-runtime-no-orchestrate test-openapi-contract test-serviceless)
 TYPEDB=(test-mcp-stdio test-workspace)
 NETWORK=(audit deny)

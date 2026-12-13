@@ -41,11 +41,13 @@ proven through the real sandbox against live TypeDB.
   `mem.recall` that mints a `retrieval-event`) has taken effect even though the guest sees
   an error.
 - The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
-  `wasm32-wasip1`); after editing `core/js-sandbox/src/main.rs` you must
-  `just build-guest` and re-commit the wasm (see `docs/refactor/guest-wasm.md`). A binary
-  built before the result envelope fails almost every run with `guest output is not a result
-  envelope`; a stale binary built after it speaks the envelope, so the run silently uses the
-  old guest.
+  `wasm32-wasip1`); after editing the guest you must `just build-guest` and re-commit the
+  wasm with its stamp (see `docs/refactor/guest-wasm.md`). The `guest-stamp` check in
+  `just lint`, `just pre-review` and CI fails when the guest's sources, its `Cargo.toml` or
+  the wasm differ from the stamp. It does not see a `Cargo.lock`-only bump of a guest
+  dependency, a root `Cargo.toml` workspace-dependency or profile change, or a
+  `rust-toolchain.toml` bump: after one of those the committed guest stays on the old build
+  until the next `just build-guest`.
 - A playbook fails only by throwing. Whatever it returns, `{"success": false}` included, is
   its output: the guest wraps it as `{"ok": …}`.
 
@@ -67,9 +69,7 @@ proven through the real sandbox against live TypeDB.
   collision while the belief exists. A later sync keeps the first `retired-at`,
   and the CLI reports `Concepts retired: <n>` for the concepts that sync newly
   retired. The CLI's `sync` applies the schemas itself; a library caller of
-  `sync_bundle` must apply the current schema first, since a database without
-  `retired-at` cannot retire a concept. `gecko run` works on a database without
-  `retired-at`, where no concept can be retired.
+  `sync_bundle` must apply the current schema first.
 - **Guarded types.** The guard counts mem's whole tier: the subtypes of
   `memory-item`, `agent` and `doc-run` (`mem_gecko::BELIEF_TIER_ROOTS`), and every
   relation one of whose roles only they play.
@@ -110,11 +110,6 @@ proven through the real sandbox against live TypeDB.
   TypeDB client such as TypeDB Console.
   Every read and sync assumes the database holds the current core and mem schemas,
   so a stale database fails with TypeDB's own error naming the unknown or changed label.
-- **A database with supersessions written before `supersession-mode` must be rebuilt.**
-  `supersession` owns `supersession-mode` as a required attribute (`@card(1)`; `effective-at`
-  is `@card(0..1)`), so a database holding older supersessions fails the schema, and a
-  `timeline` read of one fails with mem's `Storage` error "a supersession has no readable
-  mode"; rebuild it as above.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
@@ -149,22 +144,14 @@ proven through the real sandbox against live TypeDB.
 
 ## Playbook frontmatter
 
-- **A playbook synced before `timeout-ms` was stored keeps the 30 s default** until its
-  content changes. Change detection hashes the file's content, so a re-sync skips an
-  unchanged file and never writes its `timeout-ms`. Editing the file's content fixes it;
-  touching it doesn't. `consumes` and `produces` behave the same way: an unchanged,
-  already-synced file doesn't gain them in `metadata-json` until it is edited.
 - **A bad `timeout-ms` fails the whole sync.** The parser refuses any value that isn't an
   integer from 1 to 600000 (`MAX_TIMEOUT_MS`), including `0`, `"5s"`, `null` and a blank
-  value, and names the file. A bundle that synced while the old parser ignored such a value
-  no longer syncs until it is fixed.
+  value, and names the file.
 - **A bad `engine`, or an `engine` with no program, fails the whole sync.** A present
   `engine` must be `js`, `javascript` or `quickjs` (any case); anything else, including a
   number, `null` and a blank value, is refused naming the file and the value. A concept
   that declares a supported engine must have non-blank code in a fence in one of those
-  languages. A bundle that synced while such a concept was silently treated as
-  documentation no longer syncs until the file is fixed. A concept with no `engine` key is
-  documentation, as before.
+  languages. A concept with no `engine` key is documentation.
 
 ## OKF frontmatter
 
@@ -313,7 +300,7 @@ whatever `okf_version` a bundle declares. Designs:
   transaction, each `external-resource` that plays no relation is deleted: one no concept of
   any bundle in the database cites any more. A node that plays any relation stays, a mem
   `source-link` included, so a belief that names one keeps it and the belief tier is never
-  touched. The first sync after upgrading collects every orphan already there.
+  touched.
 - **Bundle metadata follows its sources on every sync.** `okf_version`, `title`,
   `description` and `license` (stored as `okf-version` and `okf-license`, as written) come
   from the root `index.md` (§8.1), and `description` falls back to `bundle.json`'s. All four
@@ -364,11 +351,7 @@ route is `404` and opens no index. A `DELETE` of a database that lands between a
 existence check and its hold makes that write fail with `500 STORAGE_ERROR` rather than
 `404` (rare with one user). Nothing caps the number of open index handles: each
 database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
-`GeckoRuntime::evict_index`. `gecko-server` answers synchronously and serves no
-long-running operation (`sync`, `run`, `up`, `down`, model fetch) over HTTP. If the
-client closes stdin while a `run` is in flight, the server waits up to five seconds for
-its reply and then shuts down without waiting for the run to finish: writes the run
-already committed stay in TypeDB, and the index catches up at the next reconcile. `sync`
+`GeckoRuntime::evict_index`. `sync`
 checks the bundle directory before the parse and again after it, before anything is
 written: it must still be a directory and not a symlink, still canonical and under its
 root, and (on Unix) the same directory by device and inode as when the path was
@@ -383,8 +366,8 @@ and then opened by path. `bundle.json` is not read when it is a symlink or large
 A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
 database's index once and reconciles it on the first use. Before every later use (a
 run, or `Database::recall`) it reads the database's watermark, one read of the counts of
-`belief-validity` rows, closed rows and non-retrieval episodes with their latest stamps
-(27 ms over 10,000 beliefs, `TYPEDB-NOTES.md`), and reconciles again when the watermark has moved since the last clean reconciliation,
+`belief-validity` rows and closed rows with their latest stamps
+(`tql::index_watermark_read`), and reconciles again when the watermark has moved since the last clean reconciliation,
 or after an update to the index failed: a reconciliation that could not embed or store
 an item (for example before the model is fetched), or a run's post-commit index update.
 Until that next use, recall misses the affected beliefs. Two costs are accepted. A write
@@ -400,9 +383,10 @@ vector, so the old belief stays a stale extra, taking an over-fetch slot in each
 until the next reconciliation after `eff`
 (`a_future_effective_world_change_keeps_the_old_vector_until_reconcile`); a belief whose
 window ends is dropped at the next reconciliation (`reconcile_drops_a_belief_whose_window_ended`).
-A correction that inherits the old belief's rows indexes the new belief without reading
-them, so when every inherited row has already ended the new belief is a stale extra too,
-until the next reconciliation.
+A correction reads the rows it inherits from the old belief and indexes the new belief
+from the earliest one that has not ended, and not at all when every inherited row has
+ended (`a_correction_inheriting_an_open_row_is_indexed_from_its_start`,
+`a_correction_inheriting_only_ended_rows_is_not_indexed`).
 Recall never returns a stale extra, because the authoritative `gate` filters it. In a
 long-lived host that reconciliation is the next use after the watermark moves or an
 index update fails.
@@ -410,12 +394,27 @@ index update fails.
 ## The sandbox guest's compile cache
 
 The host loads the compiled guest from `<cache root>/wasmtime/` (or
-`GECKO_WASMTIME_CACHE_DIR`) without re-checking it, so anyone who can write that
-directory can run native code as the user. The host refuses a directory that is a
-symlink, is not owned by the effective user, or is writable by group or others, and
-compiles in memory instead. It checks only that last directory: a parent that someone
-else can write, or a parent swapped for a symlink, is not caught. Keep the cache under
-a directory only you can write to (the default, under `~/.cache`, is).
+`GECKO_WASMTIME_CACHE_DIR`) without re-checking it, so anyone who can change that
+directory, or any directory or symlink on the way to it, can run native code as the
+user. On Unix the host walks the path from `/` and uses it only when every directory on
+the way is owned by root or the effective user and not writable by group or others
+unless it is sticky, every symlink on the way is owned by root or the effective user (at
+most 40 are followed), and the cache directory itself is a real directory owned by the
+effective user and writable by no one else. Anything else is refused with a warning
+naming the failing part, and the guest compiles in memory, a few seconds per process.
+
+- **Root can replace any part of the path.** The check defends against other users only.
+- **A parent owned by another non-root user is refused,** even when it grants no write
+  bits (its owner could `chmod` it): an admin's `/opt/shared`, another user's volume.
+- **A group-writable parent is refused.** Under a `002` umask (Ubuntu and Fedora
+  user-private groups) `~/.cache` or a cache root an older gecko created can be `775`;
+  `chmod g-w <dir>` fixes it. gecko creates its own cache root without group write.
+- **A symlink planted in a sticky parent between the check and the creation** can
+  redirect the creation of a missing directory before the recheck refuses the path:
+  nothing is created below a verified directory, but something may be created where that
+  symlink points.
+- **Outside Unix only the cache directory itself is checked** (absolute, no `..`, not a
+  symlink, a directory).
 
 ## A long-lived host's async workers
 
@@ -486,9 +485,9 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   `knowledge-diff` is scoped to the caller's visibility
   (`knowledge_diff_is_scoped_to_the_callers_visibility`). A read at a time before any
   record is empty, not an error (`an_as_of_read_before_any_record_is_empty_not_an_error`).
-- **`asOf` changed for retracted beliefs.** `asOf` is current knowledge about world time,
-  so a retracted belief is no longer returned for times before its retraction; it used to
-  be. `knownAt` still returns it, as recorded
+- **`asOf` leaves out retracted beliefs.** `asOf` is current knowledge about world time,
+  so a retracted belief is not returned for times before its retraction. `knownAt`
+  returns it, as recorded
   (`a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of`).
 - **World change versus correction.** `supersede` defaults to `world-change`: the old
   belief held until the effective time `eff`, and its row is truncated there while its
@@ -713,8 +712,10 @@ are held to the agent policy below.
   `supersede` right after a `derive` in `world-change` mode becomes a correction. Over
   MCP each call has its own time, so the old belief stays valid until the supersede;
   pass `mode: "correction"` to replace it from its start.
-- **The tool name is not stored.** A write's run records the source kind `tool`, not
-  which tool.
+- **Closing stdin ends the session.** If the client closes stdin while a `run` is in
+  flight, `gecko-mcp` waits up to five seconds for its reply and then shuts down without
+  waiting for the run to finish: writes the run already committed stay in TypeDB, and the
+  index catches up at the next reconcile.
 
 ## Belief read views
 
@@ -782,11 +783,6 @@ configured actor or `view_as`.
   HTTP bodies, the MCP tools); without one the belief is private. An MCP agent may write
   `team` or `shared`, and its claims then count in every actor's coverage and
   precision; their `llm` or `tool-derived` entrenchment tells them apart.
-- **Existing claims are private.** Everything written before this rule is private to its
-  writer. By default the CLI, the server and MCP share one `[identity] actor`, so they
-  keep seeing their claims; claims written under another actor drop out of this actor's
-  coverage, blindness, recommendations and precision until rewritten as `team`, or read
-  with `view_as` that actor.
 - **Promote a claim with a new claim and a retract, never `supersede`.** `supersede`
   writes a private replacement and carries no domain edge (`technique-detection`,
   `alert-disposition`), so superseding a claim drops its edge and reopens the gap. To

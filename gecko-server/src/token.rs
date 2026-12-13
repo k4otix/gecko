@@ -82,7 +82,7 @@ pub fn resolve_token(
         ));
     };
     check_cache_root(root)?;
-    std::fs::create_dir_all(root).map_err(|e| {
+    gecko_runtime::config::ensure_cache_root(root).map_err(|e| {
         RuntimeError::config(
             Some(CACHE_FIELD),
             &format!("the cache directory `{}` cannot be created", root.display()),

@@ -335,6 +335,8 @@ impl GeckoConfig {
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
+#[doc(hidden)]
+pub use paths::ensure_cache_root;
 pub use paths::{
     PathEnv, PathSource, cache_dir, cache_root, index_dir, index_file, index_lock_file, model_path,
     path_sources,

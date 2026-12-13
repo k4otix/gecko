@@ -230,7 +230,18 @@ pub fn fetch_model(
         return Ok(FetchOutcome::CacheHit);
     }
 
-    std::fs::create_dir_all(dest_dir)
+    // Without group or other write whatever the umask: the directories created can
+    // include the gecko cache root, which the sandbox guest's compile cache must sit
+    // below untouched by anyone else.
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder
+        .create(dest_dir)
         .with_context(|| format!("cannot create model dir {}", dest_dir.display()))?;
 
     let mut downloaded = Vec::new();

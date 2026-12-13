@@ -152,6 +152,20 @@ pub fn path_sources(cfg: &GeckoConfig, env: &PathEnv) -> Result<Vec<PathSource>,
     Ok(out)
 }
 
+/// Creates the cache root `root` and its missing parents, without group or other
+/// write whatever the umask. An existing directory is left as it is.
+#[doc(hidden)]
+pub fn ensure_cache_root(root: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    builder.create(root)
+}
+
 /// Resolves the GECKO cache root and ensures it exists and is writable.
 ///
 /// Precedence: `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` >
@@ -159,7 +173,7 @@ pub fn path_sources(cfg: &GeckoConfig, env: &PathEnv) -> Result<Vec<PathSource>,
 /// and a downloaded TypeDB) live under the returned directory.
 pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let dir = cache_root(cfg)?;
-    std::fs::create_dir_all(&dir)
+    ensure_cache_root(&dir)
         .map_err(|e| RuntimeError::io(&format!("cache dir not creatable: {}", dir.display()), e))?;
     Ok(dir)
 }

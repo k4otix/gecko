@@ -84,12 +84,16 @@ guest once and later processes load it from disk. `GECKO_WASMTIME_CACHE_DIR`
 overrides that directory; the repository's `.cargo/config.toml` points it at
 `target/wasmtime-cache` so every test process shares one compile. The host loads
 cached native code unchecked, so it uses a cache directory only when the path is
-absolute, below the root and free of `..`, and, on Unix, a real directory (not a
-symlink) owned by the effective user and not writable by group or others; a missing
-one is created with mode `0o700`. A trailing `/` or `/.` is dropped before the check,
-because it would make the symlink test follow the link. Only the directory itself is
-checked, not its parents: keep it under a directory only you can write to.
-Pre-create a shared one with `mkdir -m 700`, or let gecko create it. The cache is
+absolute, below the root and free of `..` (a trailing `/` or `/.` is dropped first),
+and, on Unix, no one but root or you can change any part of it. The path is checked
+one component at a time from `/`: each directory on the way must be owned by root or
+you and not writable by group or others unless it has the sticky bit (as `/tmp` has);
+each symlink on the way must be owned by root or you and is followed from where it
+sits, at most 40 of them; and the directory itself must be a real directory (not a
+symlink) owned by you and not writable by group or others. Every existing part is
+checked before a missing one is created (mode `0o700`, as is any missing directory above
+it, which can include the cache root when a playbook run is the first thing to create it), and the cache is used through
+the resolved path, which holds no symlink. Pre-create a shared one with `mkdir -m 700`, or let gecko create it. The cache is
 best-effort: a directory it refuses, or one that cannot open, is logged and the guest
 compiles in memory. wasmtime keys each entry by the module bytes, its own version
 and the engine configuration, so a rebuilt guest or a wasmtime bump compiles anew.
@@ -101,7 +105,11 @@ test and host clippy step runs with `--exclude js-sandbox`, which keeps them fre
 multi-minute release Boa compile. One step clippy-checks the guest source for
 `wasm32-wasip1` (`cargo clippy -p js-sandbox --target wasm32-wasip1`), so a source change
 that doesn't compile or lint fails CI. The tradeoff: **after editing the guest source you
-must rebuild and re-commit the binary by hand**, or the change never reaches a run.
+must rebuild and re-commit the binary by hand**, or the change never reaches a run. The
+committed stamp `quickjs.wasm.inputs` catches a forgotten rebuild: it holds the SHA-256 of
+every file under `core/js-sandbox/src/`, the guest's `Cargo.toml` (and `build.rs`) and
+`quickjs.wasm`, and `scripts/ci-checks.sh guest-stamp` (in `just lint`, `just pre-review`
+and CI) fails when any of them differs from it.
 
 ## How to rebuild
 
@@ -109,13 +117,13 @@ must rebuild and re-commit the binary by hand**, or the change never reaches a r
 just build-guest
 ```
 
-This runs `cargo build -p js-sandbox --target wasm32-wasip1 --release` and copies
+This runs `cargo build -p js-sandbox --target wasm32-wasip1 --release`, copies
 `target/wasm32-wasip1/release/js-sandbox.wasm` over the checked-in
-`quickjs.wasm`. The `wasm32-wasip1` target is pinned in `rust-toolchain.toml`
+`quickjs.wasm`, and rewrites its stamp (`scripts/guest-stamp.sh --write`). The `wasm32-wasip1` target is pinned in `rust-toolchain.toml`
 (`just build-guest` also runs `rustup target add wasm32-wasip1` defensively).
 
 Then run the guest-executing tests — they must stay green — and commit the source
-change and the regenerated binary **together**:
+change, the regenerated binary and its stamp **together**:
 
 ```
 cargo test -p gecko-engine --test wasm_tests --test pipeline_tests --no-default-features
@@ -128,6 +136,14 @@ The goal is a **working** guest (the tests above green), not a bit-identical
 rebuild. Release wasm is not byte-reproducible without extra toolchain pinning we
 deliberately don't carry; a rebuild from unchanged source differs by a few bytes
 of build metadata, which is expected and harmless.
+
+So the stamp cannot prove the binary was built from the stamped sources; it records that
+the last `just build-guest` ran on them. It does not cover everything that shapes the
+guest: a `Cargo.lock`-only change to a guest dependency (as in a grouped Dependabot bump),
+a change to the root `Cargo.toml`'s workspace dependencies or profiles (the guest's
+`serde_json` is a workspace dependency), and a `rust-toolchain.toml` bump all leave the
+committed guest on the old build without tripping it. A deliberate `boa_engine` bump edits
+`core/js-sandbox/Cargo.toml` and does trip it.
 
 ## Naming note
 

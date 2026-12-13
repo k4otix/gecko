@@ -180,6 +180,13 @@ jobs:
       - name: Model pin extraction (scripts/model-pin-decls.sh)
         run: scripts/ci-checks.sh model-pin-decls
 
+      # quickjs.wasm is prebuilt; its committed stamp must match the guest's sources.
+      - name: Guest stamp (scripts/guest-stamp.sh)
+        run: scripts/ci-checks.sh guest-stamp
+
+      - name: Guest stamp script (scripts/test-guest-stamp.sh)
+        run: scripts/ci-checks.sh test-guest-stamp
+
       # The workspace build unifies `orchestrate` on through gecko-bin; this is the
       # only step that compiles gecko-runtime without it.
       - name: Clippy (gecko-runtime, no orchestrate)

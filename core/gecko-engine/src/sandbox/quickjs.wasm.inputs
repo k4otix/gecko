@@ -1,0 +1,3 @@
+0c43e79e92a13abbd8b791fcc99d541e1bb41e395f5e3224ae157e9a4d279fcc  core/gecko-engine/src/sandbox/quickjs.wasm
+f304a9029adb49f6e94b9ad538954cf7282edec15af5a5d05e890f57caf3f342  core/js-sandbox/Cargo.toml
+2c55dd2074250c5d0a2082fa178c95cdffaf2e4ce62901f96ca60dcf88361b0c  core/js-sandbox/src/main.rs
