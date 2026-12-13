@@ -397,6 +397,40 @@ async fn derive_and_supersede_take_visibility() {
         .collect();
     assert_eq!(ids, vec![successor.as_str()], "{team}");
 
+    let narrowed = call(
+        &client,
+        "supersede",
+        json!({"old": successor, "text": "kept to myself", "visibility": "private",
+               "mode": "correction"}),
+    )
+    .await;
+    assert_eq!(error_code(&narrowed), "INVALID_INPUT");
+    let bad = call(
+        &client,
+        "supersede",
+        json!({"old": successor, "text": "x", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(error_code(&bad), "INVALID_INPUT");
+    let widened = success(
+        &call(
+            &client,
+            "supersede",
+            json!({"old": successor, "text": "for everyone", "visibility": "shared",
+                   "mode": "correction"}),
+        )
+        .await,
+    );
+    let shared = success(
+        &call(
+            &client,
+            "beliefs",
+            json!({"visibility": "shared", "state": "asserted"}),
+        )
+        .await,
+    );
+    assert_eq!(shared["beliefs"][0]["id"], widened["id"], "{shared}");
+
     let bad = call(
         &client,
         "derive",
