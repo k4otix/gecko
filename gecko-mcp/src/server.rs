@@ -213,6 +213,10 @@ pub(crate) struct DeriveInput {
     /// RFC 3339 time it stops holding.
     #[serde(default)]
     pub(crate) valid_to: Option<String>,
+    /// Who may see it: `private`, `team` or `shared`. Private when absent.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
 }
 
 /// The arguments of `supersede`.
@@ -246,6 +250,11 @@ pub(crate) struct SupersedeInput {
     #[serde(default)]
     #[schemars(extend("enum" = ["world-change", "correction", null]))]
     pub(crate) mode: Option<String>,
+    /// Who may see it: `private`, `team` or `shared`. The old belief's when
+    /// absent; a team or shared belief cannot be replaced by a private one.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
 }
 
 /// The arguments of `contest`.
@@ -356,6 +365,16 @@ fn kebab_value<T>(
         })
     })
     .transpose()
+}
+
+/// A write's `visibility` argument.
+fn mcp_visibility(raw: Option<String>) -> Result<Option<Visibility>, RuntimeError> {
+    kebab_value(
+        "visibility",
+        raw,
+        Visibility::from_str,
+        "private, team, shared",
+    )
 }
 
 /// The list options `input` asks for.
@@ -993,9 +1012,10 @@ impl GeckoMcp {
                 method,
                 rfc3339("valid_from", input.valid_from)?,
                 rfc3339("valid_to", input.valid_to)?,
+                mcp_visibility(input.visibility)?,
             ))
         });
-        let (method, valid_from, valid_to) = match parsed {
+        let (method, valid_from, valid_to, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
@@ -1007,6 +1027,7 @@ impl GeckoMcp {
             confidence: input.confidence,
             valid_from,
             valid_to,
+            visibility,
             source: tool("derive"),
         };
         Ok(
@@ -1042,9 +1063,10 @@ impl GeckoMcp {
                 mcp_mode(input.mode)?,
                 rfc3339("valid_from", input.valid_from)?,
                 rfc3339("valid_to", input.valid_to)?,
+                mcp_visibility(input.visibility)?,
             ))
         });
-        let (method, mode, valid_from, valid_to) = match parsed {
+        let (method, mode, valid_from, valid_to, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
@@ -1058,6 +1080,7 @@ impl GeckoMcp {
             valid_to,
             mode,
             tier: gecko_runtime::SupersedeTier::Method(method),
+            visibility,
             source: tool("supersede"),
         };
         Ok(

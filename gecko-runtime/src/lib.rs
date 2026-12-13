@@ -834,6 +834,7 @@ pub(crate) mod tests {
             "derive",
             session
                 .derive(crate::DeriveOpts {
+                    visibility: None,
                     text: "t".into(),
                     evidence: vec![],
                     method: crate::DerivationMethod::LlmSynthesis,
@@ -848,6 +849,7 @@ pub(crate) mod tests {
             "supersede",
             session
                 .supersede(crate::SupersedeOpts {
+                    visibility: None,
                     old: "o".into(),
                     text: "t".into(),
                     reason: None,

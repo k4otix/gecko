@@ -68,6 +68,7 @@ async fn private_belief(db: &Database, actor: &str) -> String {
     as_actor(db, actor)
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: format!("{actor}'s view"),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,

@@ -13,7 +13,7 @@ use gecko_engine::sandbox::mem_host::{
 };
 use gecko_extension_api::{
     DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
-    SupersedeMode, SupersedeTier,
+    SupersedeMode, SupersedeTier, Visibility,
 };
 use mem_gecko::{MemWriter, RetractReport};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct DeriveOpts {
     pub valid_from: Option<DateTime<Utc>>,
     /// When it stops holding.
     pub valid_to: Option<DateTime<Utc>>,
+    /// Who may see it; private when absent.
+    pub visibility: Option<Visibility>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -74,6 +76,9 @@ pub struct SupersedeOpts {
     /// the handle's write policy does not allow is refused; a tier below the old one
     /// is refused (invariant 7).
     pub tier: SupersedeTier,
+    /// Who may see the new belief; the old belief's when absent. A team or shared
+    /// belief cannot be replaced by a private one: retract it instead.
+    pub visibility: Option<Visibility>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -370,7 +375,7 @@ impl MemSession {
             opts.confidence,
             opts.valid_from,
             opts.valid_to,
-            None,
+            opts.visibility,
         )?;
         let (writer, run_index) = self.indexed_writer("deriving").await?;
         let ctx = self.context(opts.source);
@@ -402,7 +407,7 @@ impl MemSession {
             opts.valid_to,
             opts.mode,
             opts.tier,
-            None,
+            opts.visibility,
         )?;
         let (writer, run_index) = self.indexed_writer("superseding").await?;
         let ctx = self.context(opts.source);
@@ -612,6 +617,7 @@ mod tests {
         );
         let err = s
             .derive(DeriveOpts {
+                visibility: None,
                 text: "t".into(),
                 evidence: vec!["a".into(), "a".into()],
                 method: DerivationMethod::LlmSynthesis,

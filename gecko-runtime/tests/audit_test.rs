@@ -99,6 +99,7 @@ async fn derive(db: &Database, text: &str) -> String {
     as_actor(db, "alice")
         .mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: text.into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,
@@ -117,6 +118,7 @@ async fn supersede(db: &Database, old: &str) -> String {
     as_actor(db, "alice")
         .mem_session()
         .supersede(SupersedeOpts {
+            visibility: None,
             old: old.into(),
             text: format!("after {old}"),
             reason: Some("changed".into()),

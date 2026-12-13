@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 async fn derive(db: &Database, text: &str) -> String {
     db.mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: text.to_string(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,
@@ -719,4 +720,44 @@ async fn kebab_values_round_trip() {
     .await;
     assert_eq!(status, 400, "{out}");
     assert_eq!(out["error"]["code"], "INVALID_JSON");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn belief_and_supersede_bodies_take_visibility() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let st = state(ServerConfig::default());
+    let team = write(
+        &st,
+        &name,
+        "memory/beliefs",
+        json!({"text": "the gateway is patched", "method": "human-assertion",
+               "visibility": "team"}),
+    )
+    .await;
+    let id = team["id"].as_str().unwrap().to_string();
+    let (status, body) = post(
+        st.clone(),
+        &name,
+        &format!("memory/supersede?id={id}"),
+        json!({"text": "kept to myself", "mode": "correction", "visibility": "private"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    write(
+        &st,
+        &name,
+        "memory/beliefs",
+        json!({"text": "unscoped", "method": "human-assertion", "visibility": null}),
+    )
+    .await;
+    let (status, body) = post(
+        st.clone(),
+        &name,
+        "memory/beliefs",
+        json!({"text": "x", "method": "human-assertion", "visibility": "public"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
 }

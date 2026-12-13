@@ -393,6 +393,7 @@ mod writes {
             .id;
         let belief = s
             .derive(DeriveOpts {
+                visibility: None,
                 text: "encoded powershell ran on host-7".into(),
                 evidence: vec![ep],
                 method: DerivationMethod::LlmSynthesis,
@@ -811,6 +812,7 @@ async fn sync_probes(db: &Database, dir: &Path, playbooks: &[(&str, &str, &str)]
 async fn human_belief(db: &Database) -> String {
     db.mem_session()
         .derive(DeriveOpts {
+            visibility: None,
             text: "a human said so".into(),
             evidence: vec![],
             method: DerivationMethod::HumanAssertion,
@@ -1981,6 +1983,7 @@ mod detection_reads {
         pause().await;
         db.mem_session()
             .supersede(SupersedeOpts {
+                visibility: None,
                 old: belief.clone(),
                 text: "the rule no longer detects PowerShell".into(),
                 reason: Some("rewritten".into()),

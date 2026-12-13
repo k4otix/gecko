@@ -439,6 +439,20 @@
               "string",
               "null"
             ]
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see it; private when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7780,6 +7794,20 @@
           "valid_to": {
             "description": "When it stops holding, RFC 3339.",
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the new belief; the old one's when absent. A team or shared\nbelief cannot be replaced by a private one: retract it instead.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
             "type": [
               "string",
               "null"
