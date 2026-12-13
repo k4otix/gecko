@@ -43,6 +43,28 @@ pub(crate) fn read_entrenchment_read(
     ))
 }
 
+/// Reads the tier (`e`, absent when it has none) and the ownership visibilities
+/// (`vis`) of belief `old` when it is visible to `actor`. Neither attribute is
+/// required, so a belief missing either still answers.
+pub(crate) fn supersede_old_read(
+    old: &MemId,
+    actor: &ActorId,
+) -> (String, Vec<String>, Vec<GraphValue>) {
+    let mut p = Params::new();
+    p.s("bid", old.0.clone());
+    p.s("aid", actor.0.clone());
+    p.read(&format!(
+        "match $b isa belief, has concept-id $bc; $bc == $bid;
+               {}
+         fetch {{
+           \"e\": $b.entrenchment,
+           \"vis\": [ match $o isa ownership, links (owned: $b), has visibility $v;
+                      fetch {{ \"v\": $v }}; ]
+         }};",
+        visible_to_actor("$b", "b")
+    ))
+}
+
 /// A tiny typed-parameter accumulator: keeps the `given` declaration, the variable
 /// names, and the value row in lock-step so a builder cannot desync them.
 pub(crate) struct Params {

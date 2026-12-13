@@ -116,7 +116,8 @@ pub enum ResolvedOp {
         actor: String,
         old: Option<usize>,
         mode: SupersedeMode,
-        visibility: Visibility,
+        /// The draft's visibility; `None` keeps the replaced belief's.
+        visibility: Option<Visibility>,
         confidence: Option<f64>,
         valid_from: Option<T>,
         valid_to: Option<T>,
@@ -633,13 +634,13 @@ impl Model {
                 actor,
                 old,
                 mode,
+                visibility,
                 confidence,
                 valid_from,
                 valid_to,
                 tier,
                 method,
                 policy,
-                ..
             } => {
                 let mut draft_tier = *tier;
                 if let Some(m) = method {
@@ -689,6 +690,15 @@ impl Model {
                     && strength(n) < strength(o)
                 {
                     return refuse(Entrenchment);
+                }
+                // A team or shared belief is never given a private successor.
+                let old_vis = old
+                    .filter(|b| self.visible(ItemRef::Belief(*b), actor))
+                    .map(|b| self.beliefs[b].visibility);
+                if matches!(old_vis, Some(Visibility::Team | Visibility::Shared))
+                    && visibility.or(old_vis) == Some(Visibility::Private)
+                {
+                    return refuse(InvalidInput);
                 }
                 let eff = (*mode == SupersedeMode::WorldChange).then(|| valid_from.unwrap_or(t));
                 self.link_refusal(*old, actor, t, eff).map_or(ok, refuse)
@@ -854,8 +864,8 @@ impl Model {
                     }
                 }
                 self.beliefs[old].rows.extend(added);
-                let n =
-                    self.push_belief(belief(actor, *visibility, new_ent, *confidence, new_rows));
+                let vis = visibility.unwrap_or(self.beliefs[old].visibility);
+                let n = self.push_belief(belief(actor, vis, new_ent, *confidence, new_rows));
                 self.beliefs[old].lineage = Lineage::Superseded {
                     by: n,
                     mode: applied,
@@ -977,7 +987,7 @@ mod tests {
             actor: actor.into(),
             old,
             mode,
-            visibility: V::Team,
+            visibility: Some(V::Team),
             confidence: Some(0.5),
             valid_from: None,
             valid_to: None,
@@ -1257,7 +1267,7 @@ mod tests {
         let same = supersede_op(W1, Some(a), SupersedeMode::Correction);
         assert_eq!(refused(&run(&mut m, same, 3)), Expected::Superseded(b));
 
-        // A private successor is hidden from W1.
+        // A team belief is never given a private successor, even by its owner.
         let c = new_belief(&run(
             &mut m,
             assert_op(W0, V::Team, M::HumanAssertion, None),
@@ -1265,15 +1275,9 @@ mod tests {
         ));
         let mut private = supersede_op(W0, Some(c), SupersedeMode::Correction);
         if let ResolvedOp::Supersede { visibility, .. } = &mut private {
-            *visibility = V::Private;
+            *visibility = Some(V::Private);
         }
-        run(&mut m, private, 5);
-        let o = run(
-            &mut m,
-            supersede_op(W1, Some(c), SupersedeMode::Correction),
-            6,
-        );
-        assert_eq!(refused(&o), Expected::NotCurrent);
+        assert_eq!(refused(&run(&mut m, private, 5)), Expected::InvalidInput);
 
         // An open row recorded after the write's stamp.
         let d = new_belief(&run(

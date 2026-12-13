@@ -8,7 +8,7 @@ use gecko_extension_api::{
 use mem_gecko::reads::{self, BeliefCardView, ReadScope};
 
 use super::reads_list::{agent_count, assert_as};
-use super::support::{Fixture, belief_vis, ctx_at, dt};
+use super::support::{Fixture, belief_unscoped, belief_vis, ctx_at, dt, make_private};
 
 const NOW: &str = "2026-06-01T00:00:00Z";
 
@@ -135,13 +135,14 @@ async fn card_filters_every_linked_item() {
         .supersede(
             &bctx,
             t.clone(),
-            belief_vis("b's replacement", 0.6, Visibility::Private),
+            belief_unscoped("b's replacement", 0.6),
             "b disagrees",
             SupersedeMode::WorldChange,
         )
         .await
         .unwrap()
         .id;
+    make_private(&fx, &s).await;
 
     let as_a = card_as(&fx, "a", &t.0).await.unwrap();
     assert_eq!(as_a.rests_on, vec![e.0.clone()]);

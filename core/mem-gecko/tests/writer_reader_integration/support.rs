@@ -517,3 +517,46 @@ pub(crate) async fn agents_named(fx: &Fixture, actor: &str) -> Vec<serde_json::V
     ))
     .await
 }
+
+/// The visibility on belief `id`'s ownership, or `""` when it has none.
+pub(crate) async fn visibility_of(fx: &Fixture, id: &MemId) -> String {
+    let rows = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+                 $o isa ownership, links (owned: $b), has visibility $v;
+               fetch {{ "v": $v }};"#,
+            id.0
+        ))
+        .await;
+    rows.first()
+        .and_then(|r| r["v"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The number of beliefs in the database.
+pub(crate) async fn belief_count(fx: &Fixture) -> usize {
+    fx.raw_fetch(r#"match $b isa belief; fetch { "k": "x" };"#)
+        .await
+        .len()
+}
+
+/// A draft that names no visibility, so the writer picks it.
+pub(crate) fn belief_unscoped(text: &str, conf: f64) -> BeliefDraft {
+    BeliefDraft {
+        visibility: None,
+        ..belief(text, conf)
+    }
+}
+
+/// Turns belief `id`'s ownership private by hand. The writer never gives a team or
+/// shared belief a private successor, so a test of how reads hide one builds it so.
+pub(crate) async fn make_private(fx: &Fixture, id: &MemId) {
+    fx.raw_write(&format!(
+        r#"match $b isa belief, has concept-id "{}";
+             $o isa ownership, links (owned: $b);
+           update $o has visibility "private";"#,
+        id.0
+    ))
+    .await;
+}

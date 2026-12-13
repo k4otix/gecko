@@ -11,7 +11,9 @@ use gecko_extension_api::{
 use mem_gecko::MemWriter;
 use mem_gecko::reads::{self, ConceptStatus, ReadScope, RunView};
 
-use super::support::{Fixture, StubEmbedder, StubIndex, belief_vis, ctx_at, dt};
+use super::support::{
+    Fixture, StubEmbedder, StubIndex, belief_unscoped, belief_vis, ctx_at, dt, make_private,
+};
 
 pub(crate) const NOW: &str = "2026-06-01T00:00:00Z";
 pub(crate) const AT: &str = "2026-02-01T00:00:00Z";
@@ -369,13 +371,14 @@ async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
         .supersede(
             &hidden,
             old,
-            belief_vis("new", 0.9, Visibility::Private),
+            belief_unscoped("new", 0.9),
             "revised",
             gecko_extension_api::SupersedeMode::WorldChange,
         )
         .await
         .unwrap()
         .id;
+    make_private(&fx, &private_new).await;
     let own = page_as(&fx, "agent-1", &hidden).await.unwrap();
     assert_eq!(own.superseded.items.len(), 1);
     assert_eq!(own.superseded.items[0].superseded_by, private_new.0);

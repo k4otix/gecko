@@ -942,6 +942,14 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
         .await
         .expect("the owner supersedes its team belief")
         .id;
+    // The writer never gives a team belief a private successor; build one by hand.
+    fx.raw_write(&format!(
+        r#"match $b isa belief, has concept-id "{}";
+             $o isa ownership, links (owned: $b);
+           update $o has visibility "private";"#,
+        b2.0
+    ))
+    .await;
     let msg = storage(
         w.retract(&ctx_at("agent-1", feb1), b1.clone(), None)
             .await

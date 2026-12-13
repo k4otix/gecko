@@ -91,7 +91,8 @@ pub enum Op {
         actor: ActorSlot,
         old: Target,
         mode: SupersedeMode,
-        visibility: Visibility,
+        /// `None` keeps the replaced belief's visibility.
+        visibility: Option<Visibility>,
         confidence: Option<f64>,
         valid_from: FromChoice,
         /// Seconds after the resolved `valid_from`.
@@ -441,7 +442,12 @@ fn op() -> impl Strategy<Value = Op> {
                 Just(SupersedeMode::Correction)
             ],
         ),
-        (visibility(), confidence(), from_choice(), window_end()),
+        (
+            prop_oneof![Just(None), visibility().prop_map(Some)],
+            confidence(),
+            from_choice(),
+            window_end(),
+        ),
         (
             tier(0.2),
             proptest::option::weighted(0.3, method()),
@@ -539,7 +545,7 @@ fn plain_supersede(
     actor: ActorSlot,
     old: Target,
     mode: SupersedeMode,
-    visibility: Visibility,
+    visibility: Option<Visibility>,
     valid_from: FromChoice,
 ) -> Op {
     Op::Supersede {
@@ -558,7 +564,8 @@ fn plain_supersede(
 
 /// Short setups for the trigger classes random steps rarely line up, random in their
 /// parameters: a bounded belief corrected at its own stamp; a superseded belief
-/// another actor then supersedes, with its successor visible or private; and a
+/// another actor then supersedes, its successor inheriting, shared, or refused as
+/// private; and a
 /// resolution superseded by a future-effective world change; a world change at a later
 /// row of a multi-interval belief; two beliefs equal in every rank input; and a
 /// retract stamped before the belief's own row; a world change at a belief's own start,
@@ -574,7 +581,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
                     a,
                     Target::Latest(0),
                     SupersedeMode::Correction,
-                    vis,
+                    Some(vis),
                     FromChoice::Unset,
                 ),
             ),
@@ -583,7 +590,11 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
     let successor = (
         writer(),
         shared(),
-        prop_oneof![shared(), Just(Visibility::Private)],
+        prop_oneof![
+            Just(None),
+            Just(Some(Visibility::Private)),
+            shared().prop_map(Some)
+        ],
         0u8..2,
     )
         .prop_map(|(w, vis, next_vis, by)| {
@@ -611,7 +622,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
                         late,
                         Target::Latest(1),
                         SupersedeMode::Correction,
-                        vis,
+                        Some(vis),
                         FromChoice::Unset,
                     ),
                 ),
@@ -633,7 +644,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
                     ActorSlot::Writer(w),
                     Target::Latest(0),
                     SupersedeMode::WorldChange,
-                    Visibility::Team,
+                    Some(Visibility::Team),
                     FromChoice::Offset(eff),
                 ),
             ),
@@ -655,7 +666,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
                     ActorSlot::Writer(w),
                     Target::Latest(0),
                     SupersedeMode::WorldChange,
-                    vis,
+                    Some(vis),
                     FromChoice::LaterRowStart(later),
                 ),
             ),
@@ -697,7 +708,7 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
                     a,
                     Target::Latest(0),
                     SupersedeMode::WorldChange,
-                    vis,
+                    Some(vis),
                     FromChoice::EarliestRowStart,
                 ),
             ),

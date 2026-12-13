@@ -208,7 +208,7 @@ fn ctx(actor: &str, t: DateTime<Utc>) -> RunContext {
 }
 
 fn draft(
-    visibility: Visibility,
+    visibility: Option<Visibility>,
     confidence: Option<f64>,
     tier: Option<Entrenchment>,
     valid_from: Option<DateTime<Utc>>,
@@ -216,7 +216,7 @@ fn draft(
 ) -> BeliefDraft {
     BeliefDraft {
         text: "oracle belief".into(),
-        visibility: Some(visibility),
+        visibility,
         confidence,
         entrenchment: tier,
         valid_from,
@@ -274,7 +274,13 @@ impl Db {
             } => {
                 let w = self.writer_at(t, *policy).await?;
                 let evidence: Vec<MemId> = evidence.iter().map(|e| ids.item(*e)).collect();
-                let d = draft(*visibility, *confidence, *tier, *valid_from, *valid_to);
+                let d = draft(
+                    Some(*visibility),
+                    *confidence,
+                    *tier,
+                    *valid_from,
+                    *valid_to,
+                );
                 out.belief = Some(
                     w.assert_belief(&ctx(actor, t), d, &evidence, *method)
                         .await?,

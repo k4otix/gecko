@@ -13,6 +13,7 @@ use gecko_extension_api::{
 
 use super::index::{RaiseOnDrop, not_ended};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
+use crate::reads::{sub_strings, widest_visibility};
 use crate::tql;
 
 /// The ops that write one belief, with the indices of the ops that must each
@@ -164,6 +165,20 @@ impl MemWriter {
             .filter(|s| !s.is_empty()))
     }
 
+    /// Reads the tier and visibility of belief `old` when it is visible to `actor`;
+    /// `None` when it is absent or not visible.
+    async fn read_old_belief(&self, old: &MemId, actor: &ActorId) -> Result<Option<OldBelief>> {
+        let (q, v, r) = tql::supersede_old_read(old, actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        let Some(d) = docs.first() else {
+            return Ok(None);
+        };
+        Ok(Some(OldBelief {
+            entrenchment: Entrenchment::from_str(&str_field(d, "e")),
+            visibility: widest_visibility(&sub_strings(d, "vis", "v"))?,
+        }))
+    }
+
     /// The ops that write belief `id`: the belief with its run and actor stamps, its
     /// derivation from `evidence`, and, when retrieval provenance is on, its links to
     /// the run's retrievals whose candidates overlap that evidence.
@@ -220,6 +235,30 @@ impl MemWriter {
             provenance,
         }
     }
+}
+
+/// The visibility of a successor drafted as `new` replacing `old`: the draft's, else
+/// `old`'s, else private. A team or shared belief is never given a private successor.
+fn successor_visibility(new: &BeliefDraft, old: Option<&OldBelief>) -> Result<Visibility> {
+    let old_vis = old.map(|o| o.visibility);
+    let visibility = new.visibility.or(old_vis).unwrap_or(Visibility::Private);
+    if let Some(from @ (Visibility::Team | Visibility::Shared)) = old_vis
+        && visibility == Visibility::Private
+    {
+        return Err(EpistemicError::InvalidInput(format!(
+            "cannot give a private successor to a {} belief; withdraw it with retract instead",
+            from.as_str()
+        )));
+    }
+    Ok(visibility)
+}
+
+/// What a supersede reads of the belief it replaces.
+struct OldBelief {
+    /// Its stored tier, when it has a readable one.
+    entrenchment: Option<Entrenchment>,
+    /// The widest visibility among its ownerships; private when none is stored.
+    visibility: Visibility,
 }
 
 /// What [`MemWriter::precheck_assert`] settled for an assertion: the tier it is
@@ -434,11 +473,8 @@ impl EpistemicWriter for MemWriter {
                 validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
             }
         }
-        let old_tier = self
-            .read_entrenchment(&old, &ctx.actor)
-            .await?
-            .as_deref()
-            .and_then(Entrenchment::from_str);
+        let old_belief = self.read_old_belief(&old, &ctx.actor).await?;
+        let old_tier = old_belief.as_ref().and_then(|o| o.entrenchment);
         if capped_tier.is_some() && old_tier.is_none() {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "cannot supersede {}: its entrenchment is not readable as this actor",
@@ -463,6 +499,8 @@ impl EpistemicWriter for MemWriter {
                 old_ent.as_str()
             )));
         }
+        // Checked after invariant 7, so an agent barred by it is told so first.
+        let visibility = successor_visibility(&new, old_belief.as_ref())?;
         // A world change at `eff` keeps old's rows that start before `eff`, truncated
         // at `eff`; when none does, it closes every row, which is a correction. The
         // resolution is read from old's rows here and proved again by the link op, so
@@ -481,7 +519,6 @@ impl EpistemicWriter for MemWriter {
         let new_id = mint("mem/bel");
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
         // intervals commit first.
-        let visibility = new.visibility.unwrap_or(Visibility::Private);
         let mut ops =
             tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, visibility, new_rows);
         let first_supersession = ops.len();

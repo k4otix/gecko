@@ -964,3 +964,57 @@ async fn plain_sync_produces_zero_retrieval_events() {
     let _ = MemId::new("unused"); // keep MemId import used across cfgs
     fx.drop_db().await;
 }
+
+#[tokio::test]
+async fn an_inherited_team_successor_is_indexed_as_team() {
+    let fx = Fixture::new().await;
+    let path = tmp_index_path();
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
+    let w = MemWriter::new(fx.store(), Some(embedder), Some(index.clone()));
+    let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
+    let old = w
+        .assert_belief(
+            &ctx,
+            BeliefDraft {
+                visibility: Some(Visibility::Team),
+                ..belief("team view", 0.6)
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+    let new = w
+        .supersede(
+            &ctx,
+            old,
+            belief("revised team view", 0.9),
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+        .map(|s| s.id)
+        .unwrap();
+
+    // Another actor's query only reaches a team or shared vector.
+    let other = FilterMeta {
+        owner: ActorId::new("agent-2"),
+        visibility: Visibility::Private,
+        belief_state: gecko_extension_api::BeliefState::Asserted,
+        valid_from: ctx.occurred_at,
+    };
+    let seen = index
+        .query(&[0.0; DIM], 10, &other)
+        .unwrap()
+        .into_iter()
+        .map(|(c, _)| c.0)
+        .collect::<Vec<_>>();
+    assert!(
+        seen.contains(&new.0),
+        "the successor is indexed as team: {seen:?}"
+    );
+
+    std::fs::remove_file(&path).ok();
+    fx.drop_db().await;
+}
