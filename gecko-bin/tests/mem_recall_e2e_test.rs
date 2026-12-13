@@ -715,3 +715,79 @@ async fn a_playbook_bounds_world_time_and_supersedes_as_a_world_change_by_defaul
     std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
+
+// ── A playbook shares a belief with the team and keeps it shared on supersede ──
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn playbook_team_belief_is_shared_and_kept_team_on_supersede() {
+    let fx = Fixture::new().await;
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), None, None));
+    let scopes = vec![
+        "mem:derive".to_string(),
+        "mem:supersede".to_string(),
+        "mem:recall".to_string(),
+    ];
+    let run_as = |actor: &str, code: &'static str| {
+        let ctx = RunContext::new(
+            ActorId::new(actor),
+            ProvenanceSource::ExecutableDoc {
+                concept_id: ConceptId::new("playbooks/team-share"),
+            },
+            dt("2026-01-02T00:00:00Z"),
+        );
+        let cb = run_callback(ctx, writer.clone());
+        let scopes = scopes.clone();
+        async move {
+            WasmExecutor::new()
+                .unwrap()
+                .evaluate(
+                    SandboxRun {
+                        code,
+                        scopes: &scopes,
+                        timeout_ms: Some(30_000),
+                        args: None,
+                        stop: None,
+                    },
+                    Uuid::new_v4(),
+                    &HostImports::default(),
+                    Some(cb),
+                )
+                .await
+        }
+    };
+
+    let a = run_as(
+        "agent-1",
+        r#"
+        const x = mem.derive("the gateway is patched", [], { visibility: "team" });
+        const y = mem.supersede(x.id, "the gateway is patched and rebooted", "rebooted");
+        ({ y: y.id })
+    "#,
+    )
+    .await;
+    assert!(a.success(), "agent-1's run failed: {:?}", a.error());
+    let successor = a.output["y"].as_str().expect("successor id").to_string();
+
+    let b = run_as(
+        "agent-2",
+        r#"({ seen: mem.recall("gateway").map(c => c.id) })"#,
+    )
+    .await;
+    assert!(b.success(), "agent-2's run failed: {:?}", b.error());
+    let seen = b.output["seen"].as_array().expect("recall ids");
+    assert!(
+        seen.iter().any(|id| id == successor.as_str()),
+        "another actor recalls the inherited team successor: {}",
+        b.output
+    );
+    let vis = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{successor}";
+                 $o isa ownership, links (owned: $b), has visibility $v;
+               fetch {{ "v": $v }};"#
+        ))
+        .await;
+    assert_eq!(vis.len(), 1, "{vis:?}");
+    assert_eq!(vis[0]["v"], "team");
+
+    fx.drop_db().await;
+}

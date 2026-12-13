@@ -441,6 +441,26 @@ async fn mem_supersede_passes_method_to_the_host() {
 }
 
 #[tokio::test]
+async fn guest_forwards_visibility_on_derive_and_supersede() {
+    let (cb, calls) = recording(mem_reply);
+    let code = r#"
+        mem.derive("t", [], { visibility: "team" });
+        mem.supersede("b", "u", "r", { visibility: "shared" })
+    "#;
+    let (ok, _, err) = run(code, &MEM_SCOPES, cb).await;
+    assert!(ok, "{err}");
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls[0].2,
+        json!({ "text": "t", "evidence": [], "visibility": "team" })
+    );
+    assert_eq!(
+        calls[1].2,
+        json!({ "old": "b", "text": "u", "reason": "r", "visibility": "shared" })
+    );
+}
+
+#[tokio::test]
 async fn mem_recall_requires_a_chunks_array() {
     for reply in [
         (|_: &str| Ok(json!({}))) as fn(&str) -> Result<Value, String>,

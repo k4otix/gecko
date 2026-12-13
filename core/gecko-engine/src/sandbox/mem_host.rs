@@ -37,7 +37,7 @@ use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
     EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
-    RunContext, RunId, SupersedeMode, SupersedeTier, shown, whole_number,
+    RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -248,11 +248,13 @@ pub struct DeriveRequest {
     confidence: Option<f64>,
     valid_from: Option<DateTime>,
     valid_to: Option<DateTime>,
+    visibility: Option<Visibility>,
 }
 
 impl DeriveRequest {
-    /// A belief `text` derived by `method` from `evidence`. Its confidence is checked
-    /// first, then its evidence for duplicates, as the writer checks them.
+    /// A belief `text` derived by `method` from `evidence`, private when `visibility`
+    /// is `None`. Its confidence is checked first, then its evidence for duplicates,
+    /// as the writer checks them.
     pub fn new(
         text: String,
         evidence: Vec<MemId>,
@@ -260,6 +262,7 @@ impl DeriveRequest {
         confidence: Option<f64>,
         valid_from: Option<DateTime>,
         valid_to: Option<DateTime>,
+        visibility: Option<Visibility>,
     ) -> Input<Self> {
         writer_rule(
             "confidence",
@@ -277,6 +280,7 @@ impl DeriveRequest {
             confidence,
             valid_from,
             valid_to,
+            visibility,
         })
     }
 }
@@ -292,12 +296,13 @@ pub struct SupersedeRequest {
     valid_to: Option<DateTime>,
     mode: SupersedeMode,
     tier: SupersedeTier,
+    visibility: Option<Visibility>,
 }
 
 impl SupersedeRequest {
     /// A belief `text` replacing `old` in `mode`, at the tier `tier` names (chosen by
-    /// the writer's policy for [`SupersedeTier::Inherit`]); an `llm` tier at
-    /// confidence 1.0 is refused.
+    /// the writer's policy for [`SupersedeTier::Inherit`]), with `old`'s visibility
+    /// when `visibility` is `None`; an `llm` tier at confidence 1.0 is refused.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,
@@ -308,6 +313,7 @@ impl SupersedeRequest {
         valid_to: Option<DateTime>,
         mode: SupersedeMode,
         tier: SupersedeTier,
+        visibility: Option<Visibility>,
     ) -> Input<Self> {
         let probabilistic =
             (tier.parts().0 == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
@@ -325,6 +331,7 @@ impl SupersedeRequest {
             valid_to,
             mode,
             tier,
+            visibility,
         })
     }
 }
@@ -417,6 +424,7 @@ pub fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
             "confidence",
             "valid_from",
             "valid_to",
+            "visibility",
         ],
         MemHostFn::Supersede => &[
             "old",
@@ -427,6 +435,7 @@ pub fn allowed_keys(func: MemHostFn) -> &'static [&'static str] {
             "valid_to",
             "mode",
             "method",
+            "visibility",
         ],
         MemHostFn::Contest => &["claims"],
         MemHostFn::Retract => &["id", "reason"],
@@ -642,6 +651,22 @@ fn supersede_mode(p: &Value) -> Input<SupersedeMode> {
     }
 }
 
+/// Parses the optional `visibility`; absent or `null` is `None`.
+fn opt_visibility(p: &Value) -> Input<Option<Visibility>> {
+    match present(p, "visibility") {
+        None => Ok(None),
+        Some(v) => v.as_str().and_then(Visibility::from_str).map(Some).ok_or_else(|| {
+            MemInputError::new(
+                "visibility",
+                format!(
+                    "argument 'visibility' must be one of [\"private\", \"team\", \"shared\"], got {}",
+                    shown(v)
+                ),
+            )
+        }),
+    }
+}
+
 /// Parses a `mem.remember` payload.
 pub fn parse_remember(p: &Value) -> Input<RememberRequest> {
     check_payload(MemHostFn::Remember, p)?;
@@ -657,7 +682,10 @@ pub fn parse_derive(p: &Value) -> Input<DeriveRequest> {
     let valid_to = opt_rfc3339(p, "valid_to")?;
     let evidence = mem_ids(p, "evidence")?;
     let method = derivation_method(p)?;
-    DeriveRequest::new(text, evidence, method, confidence, valid_from, valid_to)
+    let visibility = opt_visibility(p)?;
+    DeriveRequest::new(
+        text, evidence, method, confidence, valid_from, valid_to, visibility,
+    )
 }
 
 /// Parses a `mem.supersede` payload. A `method` sets the new belief's tier; without
@@ -672,8 +700,9 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let reason = opt_str(p, "reason")?.map(str::to_string);
     let mode = supersede_mode(p)?;
     let tier = opt_derivation_method(p)?.map_or(SupersedeTier::Inherit, SupersedeTier::Method);
+    let visibility = opt_visibility(p)?;
     SupersedeRequest::new(
-        old, text, reason, confidence, valid_from, valid_to, mode, tier,
+        old, text, reason, confidence, valid_from, valid_to, mode, tier, visibility,
     )
 }
 
@@ -746,17 +775,19 @@ pub struct RestsOnReply {
 ///
 /// Entrenchment `None` lets a fresh assertion derive it from the method and a
 /// supersede inherit the old belief's tier while the invariant-7 guard blocks a
-/// downgrade.
+/// downgrade; visibility `None` makes an assertion private and a supersede keep the
+/// old belief's.
 fn draft(
     text: String,
     confidence: Option<f64>,
     entrenchment: Option<Entrenchment>,
     valid_from: Option<DateTime>,
     valid_to: Option<DateTime>,
+    visibility: Option<Visibility>,
 ) -> BeliefDraft {
     BeliefDraft {
         text,
-        visibility: None,
+        visibility,
         confidence,
         entrenchment,
         valid_from,
@@ -786,7 +817,14 @@ pub async fn execute_derive(
     ctx: &RunContext,
     req: DeriveRequest,
 ) -> Result<DeriveReply, EpistemicError> {
-    let belief = draft(req.text, req.confidence, None, req.valid_from, req.valid_to);
+    let belief = draft(
+        req.text,
+        req.confidence,
+        None,
+        req.valid_from,
+        req.valid_to,
+        req.visibility,
+    );
     let id = writer
         .assert_belief(ctx, belief, &req.evidence, req.method)
         .await?;
@@ -806,6 +844,7 @@ pub async fn execute_supersede(
         entrenchment,
         req.valid_from,
         req.valid_to,
+        req.visibility,
     );
     let reason = req.reason.as_deref().unwrap_or("");
     let superseded = writer
@@ -1743,6 +1782,73 @@ mod tests {
         assert_eq!(probe.probed(), None, "{args}: the writer never ran");
     }
 
+    /// The draft visibility the probe writer received.
+    fn drafted_visibility(probe: &ProbeWriter) -> Option<Visibility> {
+        probe
+            .draft
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the writer ran")
+            .visibility
+    }
+
+    #[tokio::test]
+    async fn derive_and_supersede_accept_visibility() {
+        let (out, probe) = write_call(
+            MemHostFn::Derive,
+            json!({"text": "t", "visibility": "team"}),
+        )
+        .await;
+        out.unwrap();
+        assert_eq!(drafted_visibility(&probe), Some(Visibility::Team));
+        let (out, probe) = write_call(
+            MemHostFn::Supersede,
+            json!({"old": "mem/bel/1", "text": "t", "visibility": "shared"}),
+        )
+        .await;
+        out.unwrap();
+        assert_eq!(drafted_visibility(&probe), Some(Visibility::Shared));
+    }
+
+    #[tokio::test]
+    async fn omitted_or_null_visibility_is_none() {
+        for (func, args) in [
+            (MemHostFn::Derive, json!({"text": "t"})),
+            (MemHostFn::Derive, json!({"text": "t", "visibility": null})),
+            (
+                MemHostFn::Supersede,
+                json!({"old": "mem/bel/1", "text": "t"}),
+            ),
+            (
+                MemHostFn::Supersede,
+                json!({"old": "mem/bel/1", "text": "t", "visibility": null}),
+            ),
+        ] {
+            let (out, probe) = write_call(func, args.clone()).await;
+            out.unwrap_or_else(|e| panic!("{args}: {e}"));
+            assert_eq!(drafted_visibility(&probe), None, "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_visibility_is_refused_by_name() {
+        for bad in [json!("public"), json!(1), json!(true)] {
+            assert_refused(
+                MemHostFn::Derive,
+                json!({"text": "t", "visibility": bad}),
+                "'visibility'",
+            )
+            .await;
+            assert_refused(
+                MemHostFn::Supersede,
+                json!({"old": "mem/bel/1", "text": "t", "visibility": bad}),
+                "'visibility'",
+            )
+            .await;
+        }
+    }
+
     // ── Typed requests ──────────────────────────────────────────────────────
 
     /// The JSON parse and the typed constructor refuse the same input with the
@@ -1754,6 +1860,7 @@ mod tests {
             "t".into(),
             dup(),
             DerivationMethod::LlmSynthesis,
+            None,
             None,
             None,
             None,
@@ -1870,6 +1977,7 @@ mod tests {
             Some(1.0),
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");
@@ -1903,6 +2011,7 @@ mod tests {
             None,
             Some(t("2026-01-02T00:00:00Z")),
             Some(t("2026-01-02T00:00:00Z")),
+            None,
         )
         .unwrap_err();
         assert_eq!(e.field, "valid_to");
@@ -1967,6 +2076,7 @@ mod tests {
             None,
             SupersedeMode::WorldChange,
             SupersedeTier::Entrenchment(Entrenchment::Llm),
+            None,
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");
@@ -2049,6 +2159,7 @@ mod tests {
             "t".into(),
             vec![],
             DerivationMethod::LlmSynthesis,
+            None,
             None,
             None,
             None,

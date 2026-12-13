@@ -370,6 +370,7 @@ impl MemSession {
             opts.confidence,
             opts.valid_from,
             opts.valid_to,
+            None,
         )?;
         let (writer, run_index) = self.indexed_writer("deriving").await?;
         let ctx = self.context(opts.source);
@@ -401,6 +402,7 @@ impl MemSession {
             opts.valid_to,
             opts.mode,
             opts.tier,
+            None,
         )?;
         let (writer, run_index) = self.indexed_writer("superseding").await?;
         let ctx = self.context(opts.source);
