@@ -2,10 +2,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gecko_runtime::{ErrorCode, RuntimeEventView};
 use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::model::{
     JobEvent, JobFrame, JobId, JobKind, JobOutcome, JobRecord, JobState, JobStatus, JobSummary,
@@ -22,9 +25,11 @@ pub const MAX_FINISHED_JOBS: usize = 128;
 /// The most bytes of finished jobs' results and errors kept, each measured as its
 /// serialized JSON size.
 pub const MAX_FINISHED_BYTES: usize = 256 * 1024 * 1024;
-/// How long a finished job is kept at least; it is removed when a later job is
-/// created.
+/// How long a finished job is kept; a read, a create, a finish or the sweep then
+/// removes it.
 pub const FINISHED_RETENTION: TimeDelta = TimeDelta::hours(1);
+/// How often the server's sweeper removes expired finished jobs.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// The live channel capacity per job before a slow receiver lags.
 pub const DEFAULT_BROADCAST_CAPACITY: usize = 256;
 
@@ -154,7 +159,8 @@ impl JobStore {
             ));
         }
         let now = (inner.clock)();
-        inner.evict(now);
+        inner.evict_expired(now);
+        inner.evict_over_budget(None);
         if inner.active_count() >= MAX_ACTIVE_JOBS {
             return Err(ApiError::server(
                 ServerErrorCode::TooManyJobs,
@@ -195,13 +201,16 @@ impl JobStore {
 
     /// The job's record, if the store holds it.
     pub fn get(&self, id: &JobId) -> Option<JobRecord> {
-        self.lock().jobs.get(id).map(|job| job.record.clone())
+        let mut inner = self.lock();
+        inner.expire();
+        inner.jobs.get(id).map(|job| job.record.clone())
     }
 
     /// The summaries of the jobs matching both filters, newest first; no result or
     /// error is copied.
     pub fn list(&self, database: Option<&str>, status: Option<JobStatus>) -> Vec<JobSummary> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.expire();
         let mut jobs: Vec<&Job> = inner
             .jobs
             .values()
@@ -221,7 +230,8 @@ impl JobStore {
     /// live channel; a running job's channel is subscribed before the buffer is
     /// copied, so nothing falls between the two.
     pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<SubscribeOutcome> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.expire();
         let job = inner.jobs.get(id)?;
         let finished = !job.record.state.is_active();
         if finished && after == Some(job.last_seq) {
@@ -241,6 +251,26 @@ impl JobStore {
             backlog,
             live,
         }))
+    }
+
+    /// Removes the finished jobs older than [`FINISHED_RETENTION`].
+    pub fn sweep(&self) {
+        self.lock().expire();
+    }
+
+    /// Runs [`JobStore::sweep`] every `interval` until `stop` is cancelled.
+    pub fn spawn_sweeper(&self, interval: Duration, stop: CancellationToken) -> JoinHandle<()> {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = ticks.tick() => store.sweep(),
+                }
+            }
+        })
     }
 
     /// Refuses every later [`JobStore::create`].
@@ -281,16 +311,27 @@ impl Inner {
             .count()
     }
 
-    /// Removes finished jobs older than [`FINISHED_RETENTION`], then the oldest
-    /// finished jobs beyond [`MAX_FINISHED_JOBS`] or the byte budget. Active jobs are
-    /// never removed.
-    fn evict(&mut self, now: DateTime<Utc>) {
+    /// [`Inner::evict_expired`] at the store's current time.
+    fn expire(&mut self) {
+        let now = (self.clock)();
+        self.evict_expired(now);
+    }
+
+    /// Removes finished jobs older than [`FINISHED_RETENTION`]. Active jobs are never
+    /// removed.
+    fn evict_expired(&mut self, now: DateTime<Utc>) {
         self.jobs.retain(|_, job| {
             job.record
                 .state
                 .finished_at()
                 .is_none_or(|finished| now - finished <= FINISHED_RETENTION)
         });
+    }
+
+    /// Removes the oldest finished jobs while more than [`MAX_FINISHED_JOBS`] are
+    /// kept or their results and errors exceed the byte budget. `exempt` counts toward
+    /// both totals but is never removed. Active jobs are never removed.
+    fn evict_over_budget(&mut self, exempt: Option<JobId>) {
         let mut finished: Vec<(DateTime<Utc>, u64, JobId, usize)> = self
             .jobs
             .values()
@@ -307,6 +348,9 @@ impl Inner {
         for (_, _, id, size) in finished {
             if count <= MAX_FINISHED_JOBS && bytes <= self.max_finished_bytes {
                 break;
+            }
+            if Some(id) == exempt {
+                continue;
             }
             self.jobs.remove(&id);
             count -= 1;
@@ -482,6 +526,8 @@ impl JobHandle {
         if let Some(terminal) = job.terminal() {
             job.emit(terminal.frame);
         }
+        inner.evict_expired(now);
+        inner.evict_over_budget(Some(self.id));
         let idle = inner.active_count() == 0;
         drop(inner);
         if idle {
@@ -920,14 +966,79 @@ mod tests {
         recent.running();
         recent.finish(ok());
         advance(&now, TimeDelta::minutes(31));
-        assert!(
-            store.get(&old.id()).is_some(),
-            "eviction runs only on create"
-        );
-        start(&store, JobKind::SyncOkf, None);
-        assert!(store.get(&old.id()).is_none());
+        assert!(store.get(&old.id()).is_none(), "a read expires it");
         assert!(store.subscribe(&old.id(), None).is_none());
         assert!(store.get(&recent.id()).is_some());
+    }
+
+    #[test]
+    fn sweep_removes_expired_jobs_with_no_read() {
+        let (store, now) = manual_clock();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.finish(ok());
+        advance(&now, TimeDelta::minutes(61));
+        assert_eq!(store.lock().jobs.len(), 1);
+        store.sweep();
+        assert_eq!(store.lock().jobs.len(), 0);
+    }
+
+    #[test]
+    fn a_129th_finish_leaves_128() {
+        let (store, now) = manual_clock();
+        let ids: Vec<JobId> = (0..=MAX_FINISHED_JOBS)
+            .map(|_| finished_job(&store, &now))
+            .collect();
+        assert_eq!(store.lock().jobs.len(), MAX_FINISHED_JOBS);
+        assert!(!store.lock().jobs.contains_key(&ids[0]), "the oldest goes");
+        assert!(store.lock().jobs.contains_key(ids.last().unwrap()));
+    }
+
+    #[test]
+    fn two_jobs_over_the_byte_budget_together_leave_one() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(ok_bytes() + 1);
+        let first = finished_job(&store, &now);
+        let second = finished_job(&store, &now);
+        let inner = store.lock();
+        assert!(!inner.jobs.contains_key(&first));
+        assert!(inner.jobs.contains_key(&second));
+    }
+
+    #[test]
+    fn an_oversized_job_survives_its_finish_and_reads() {
+        let (store, now) = manual_clock();
+        let store = store.with_finished_bytes(10);
+        let id = finished_job(&store, &now);
+        assert!(store.get(&id).is_some());
+        assert_eq!(store.list(None, None).len(), 1);
+        assert!(store.subscribe(&id, None).is_some());
+        start(&store, JobKind::SyncOkf, None);
+        assert!(store.get(&id).is_none(), "the next create evicts it");
+    }
+
+    #[tokio::test]
+    async fn spawn_sweeper_sweeps_and_stops_when_cancelled() {
+        let (store, now) = manual_clock();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.running();
+        h.finish(ok());
+        advance(&now, TimeDelta::minutes(61));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let sweeper = store.spawn_sweeper(std::time::Duration::from_millis(10), stop.clone());
+        let swept = async {
+            while !store.lock().jobs.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), swept)
+            .await
+            .expect("the sweeper removed the expired job");
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), sweeper)
+            .await
+            .expect("the sweeper stopped")
+            .unwrap();
     }
 
     #[test]
@@ -990,11 +1101,9 @@ mod tests {
         let store = store.with_finished_bytes(2 * ok_bytes() + ok_bytes() / 2);
         let ids: Vec<JobId> = (0..3).map(|_| finished_job(&store, &now)).collect();
         assert!(
-            ids.iter().all(|id| store.get(id).is_some()),
-            "eviction runs only on create"
+            store.get(&ids[0]).is_none(),
+            "the finish that crossed the budget evicted the oldest"
         );
-        start(&store, JobKind::SyncOkf, None);
-        assert!(store.get(&ids[0]).is_none(), "the oldest is evicted");
         assert!(store.get(&ids[1]).is_some());
         assert!(store.get(&ids[2]).is_some());
     }
@@ -1363,10 +1472,21 @@ mod prop_tests {
     /// then the oldest finished by `(finished_at, ordinal)` while over the count or
     /// byte bound.
     fn evict(jobs: &mut Vec<ModelJob>, now: DateTime<Utc>, max_bytes: usize) {
+        expire(jobs, now);
+        over_budget(jobs, max_bytes, None);
+    }
+
+    /// Drops finished jobs older than the retention.
+    fn expire(jobs: &mut Vec<ModelJob>, now: DateTime<Utc>) {
         jobs.retain(|j| match j.life {
             Life::Done { at, .. } => now - at <= FINISHED_RETENTION,
             _ => true,
         });
+    }
+
+    /// Drops the oldest finished jobs while over the count or byte bound; `exempt`
+    /// counts but is never dropped.
+    fn over_budget(jobs: &mut Vec<ModelJob>, max_bytes: usize, exempt: Option<JobId>) {
         let mut done: Vec<(DateTime<Utc>, u64, JobId, usize)> = jobs
             .iter()
             .filter_map(|j| match j.life {
@@ -1380,6 +1500,9 @@ mod prop_tests {
         for (_, _, id, b) in done {
             if count <= MAX_FINISHED_JOBS && total <= max_bytes {
                 break;
+            }
+            if Some(id) == exempt {
+                continue;
             }
             jobs.retain(|j| j.id != id);
             count -= 1;
@@ -1490,6 +1613,8 @@ mod prop_tests {
                                 if let Some(m) = m {
                                     m.life = Life::Done { at: t, bytes: ok_bytes, ok: true };
                                     m.emit(true);
+                                    expire(&mut model, t);
+                                    over_budget(&mut model, max_bytes, Some(h.id()));
                                 }
                             }
                             (_, m) => {
@@ -1497,6 +1622,8 @@ mod prop_tests {
                                 if let Some(m) = m && !matches!(m.life, Life::Done { .. }) {
                                     m.life = Life::Done { at: t, bytes: err_bytes, ok: false };
                                     m.emit(true);
+                                    expire(&mut model, t);
+                                    over_budget(&mut model, max_bytes, Some(h.id()));
                                 }
                             }
                         }
@@ -1510,6 +1637,7 @@ mod prop_tests {
                         let Some(k) = pick(&i) else { continue };
                         let id = handles[k].id();
                         let got = store.subscribe(&id, after);
+                        expire(&mut model, *now.lock().unwrap());
                         let Some(m) = model.iter().find(|j| j.id == id) else {
                             prop_assert!(got.is_none());
                             continue;
@@ -1537,6 +1665,8 @@ mod prop_tests {
                         }
                     }
                 }
+                // The reads below expire old finished jobs first.
+                expire(&mut model, *now.lock().unwrap());
                 // Every live subscriber has received exactly what was emitted since.
                 for w in &mut watchers {
                     loop {

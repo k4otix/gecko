@@ -13,5 +13,5 @@ pub use observer::JobObserver;
 pub use runner::{Accepted, JobPlan, start_job};
 pub use store::{
     BUFFER_CAPACITY, DEFAULT_BROADCAST_CAPACITY, FINISHED_RETENTION, JobHandle, JobStore,
-    MAX_ACTIVE_JOBS, MAX_FINISHED_JOBS, SubscribeOutcome, Subscription,
+    MAX_ACTIVE_JOBS, MAX_FINISHED_JOBS, SWEEP_INTERVAL, SubscribeOutcome, Subscription,
 };

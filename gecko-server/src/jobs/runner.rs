@@ -176,7 +176,7 @@ mod tests {
 
     use super::*;
     use crate::config::ServerConfig;
-    use crate::jobs::{JobEvent, JobFrame, JobState, JobStatus, JobStore};
+    use crate::jobs::{JobEvent, JobFrame, JobState, JobStatus, JobStore, SubscribeOutcome};
     use crate::locks::Holder;
     use crate::token::resolve_token;
 
@@ -307,15 +307,26 @@ mod tests {
             state.locks.holders(Some(DB)),
             vec![Holder::job(JobKind::SyncOkf.into(), id.to_string())]
         );
+        // Subscribed before the work can finish, so the finish is the last clock
+        // read before the stream ends.
+        let mut rx = state
+            .jobs
+            .subscribe(&id, None)
+            .and_then(SubscribeOutcome::into_stream)
+            .and_then(|sub| sub.live)
+            .expect("the job is active");
         gate.notify_one();
-        let (events, holders) = follow(&state, id).await;
-        assert!(holders.is_empty(), "holds outlived the job: {holders:?}");
-        assert!(matches!(
-            events.last().unwrap().frame,
-            JobFrame::Result { .. }
-        ));
-        // Created, running, finished: held while running, released by the finish.
-        assert_eq!(*seen.lock().unwrap(), vec![1, 1, 0]);
+        let terminal = loop {
+            let event = rx.recv().await.expect("events up to the terminal frame");
+            if event.is_terminal() {
+                break event;
+            }
+        };
+        assert!(matches!(terminal.frame, JobFrame::Result { .. }));
+        // Created, running and the subscribe see the hold; the finish is stamped after
+        // the holds were released.
+        assert_eq!(*seen.lock().unwrap(), vec![1, 1, 1, 0]);
+        assert!(state.locks.holders(Some(DB)).is_empty());
         let done = state.jobs.get(&id).unwrap();
         match done.state {
             JobState::Succeeded { result, .. } => assert_eq!(result, outcome()),

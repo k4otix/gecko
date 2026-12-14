@@ -14,7 +14,7 @@ use gecko_runtime::doctor::DoctorOpts;
 use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
-use gecko_server::jobs::JobStore;
+use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
 use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
 use tracing_subscriber::EnvFilter;
@@ -269,6 +269,10 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
 
     let jobs = state.jobs.clone();
     let streams = state.shutdown.clone();
+    // Stopped with the event streams at shutdown, and by the guard on any other exit.
+    let sweeper_stop = streams.child_token();
+    let _sweeper_guard = sweeper_stop.clone().drop_guard();
+    jobs.spawn_sweeper(SWEEP_INTERVAL, sweeper_stop);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(listener, gecko_server::app(state))
         .with_graceful_shutdown(async move {
