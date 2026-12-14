@@ -95,8 +95,9 @@ start the work of a cancelled job anyway.
   queued. When `create` refuses (`503`, `429`, duplicate id), it drops the holds after
   releasing the store's lock, before the error returns, so
   `a_refused_job_releases_its_holds` (`runner.rs:519`) still holds.
-- For a job started cancellable, `create` also makes its `Arc<RunCancel>` and keeps it on
-  the `Job`, with a per-job `Notify`.
+- `create` gives every job a per-job `Arc<Notify>`, since any queued job may be waiting
+  on a permit (`start_job` still takes `plan.permit`). For a job started cancellable it
+  also makes its `Arc<RunCancel>` and keeps it on the `Job`.
 - `JobHandle::try_start(&self) -> Option<Started>`, where `Started { holds, cancel:
   Option<Arc<RunCancel>> }`, is the only `Queued → Running` transition (it replaces
   `running`). Under the store lock it succeeds only when the store is not draining and
@@ -117,8 +118,10 @@ start the work of a cancelled job anyway.
   the runtime-shutdown `Finisher::drop` of a never-started job), it drops them in the same
   critical section before the terminal frame. Whichever of `cancel` and `finish` takes
   the lock first ends the job; the other sees it ended and does nothing.
-- `run_job` waits for its permit with `select!` on the permit and the job's `Notify`. On
-  the `Notify` it behaves as when `try_start` returns `None`: the store has already ended
+- `run_job` waits for its permit with `tokio::select! { biased; () = notify.notified() =>
+  …, acquired = semaphore.acquire_owned() => … }`, the `Notify` first, so a cancel that
+  arrived before the first poll wins even when a permit is free. On the `Notify` it
+  behaves as when `try_start` returns `None`: the store has already ended
   the job.
 
 ### Draining (gap 1)
@@ -127,7 +130,11 @@ start the work of a cancelled job anyway.
 `cancel` does. `try_start` refuses while draining, which closes the window between a
 permit being granted and the job starting; since both run under the store's lock, a job
 `try_start` refuses for draining has already been cancelled. `drain_jobs` then waits only
-on running jobs.
+on running jobs. A drain-cancelled job is never evicted by the drain's own
+over-budget pass: it carries 0 bytes and is the newest finished job (eviction removes the
+oldest first, by `finished_at` then ordinal, `store.rs:305`), and at most
+`MAX_ACTIVE_JOBS` (16) end in the drain, far fewer than the 128 it would take to reach
+it.
 
 ### Running playbook runs
 
@@ -153,8 +160,11 @@ on running jobs.
   `list`, `subscribe` and `sweep`. Reads add no jobs or bytes, so they never need the
   budgets, and they never remove a job a client just saw finish unless it has expired.
 - `evict_over_budget(exempt)`: the oldest finished jobs beyond `MAX_FINISHED_JOBS` or the
-  byte budget, skipping `exempt`, whose count and bytes are left out of the totals, so
-  one oversized outcome does not evict every other finished job. `create` runs both with no exemption; `finish` (and a
+  byte budget. `exempt` counts toward both totals but is never removed: the loop skips it
+  and goes on to the next oldest. A job within the budget therefore leaves the store
+  within both caps after its own `finish`; a single job whose outcome alone exceeds the
+  byte budget evicts the older finished jobs and survives until it expires or the next
+  `create`. `create` runs both with no exemption; `finish` (and a
   queued cancel) runs both exempting the job it just finished, so a job whose own outcome
   exceeds the budget survives until it expires or another job is created or finishes.
 
@@ -171,7 +181,8 @@ sync tests call with no runtime.
 
 ```rust
 pub struct RunCancel { requested: AtomicBool, stopped: AtomicBool }
-// request(), is_requested(); stopped() is set only by the executor.
+// request(), is_requested(), stopped(); mark_stopped() is pub(crate), so only the
+// executor sets it. One-shot: there is no reset.
 ```
 
 `SandboxRun` and `PlaybookRun` gain `cancel: Option<&Arc<RunCancel>>`. Every existing
@@ -240,6 +251,8 @@ Each is watched failing first, or labelled a regression test.
   - cancel twice; cancel a finished job (record unchanged);
   - `begin_draining` cancels queued jobs and leaves running jobs to finish
     (`draining_refuses_new_jobs` updated, r1-F6);
+  - with 128 finished jobs and 16 queued, `begin_draining` leaves all 16 cancelled jobs
+    readable (r2-F3);
   - with no `create`, `sweep` removes finished jobs older than an hour, and `get` never
     returns one;
   - a just-finished job over the byte budget survives its own `finish` and a following
@@ -247,7 +260,8 @@ Each is watched failing first, or labelled a regression test.
   - `subscribe` after a cancelled job's terminal seq is `Finished`;
   - a cancel and a `finish` of the same queued job, in either order, end it once, with
     one terminal frame and no holds left;
-  - an oversized just-finished job does not evict the other finished jobs;
+  - with 128 finished jobs, a 129th `finish` leaves 128, and two jobs each within the
+    byte budget but together over it leave one after the second `finish`;
   - a `create` refused for `429` drops the plan's holds;
   - the `store_matches_a_job_model` proptest (`store.rs:1340`) gains `Cancel` and `Sweep`
     ops; its `Running` op moves to `try_start`, its model `evict` (`store.rs:1301`)
