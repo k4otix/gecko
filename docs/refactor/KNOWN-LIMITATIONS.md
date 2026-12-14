@@ -426,6 +426,11 @@ them. No run holds an async worker for long:
   The timeout is measured from the start of the run, so the guest's setup (linking
   and instantiation), time spent queued behind other tasks and time inside host calls
   all count toward it.
+- A playbook's log lines reach the observer while it runs, on the worker that runs its
+  guest, so time an observer spends blocked counts toward the timeout too. `gecko run`
+  writes each line to stderr: a reader that stops reading (a pager behind `2>&1 |`) for
+  longer than the pipe buffer stalls the guest, and a stall past `timeout-ms` fails the
+  run as a timeout, keeping what it committed. `gecko-server` and MCP never block there.
 - Every embed, index update, index query and index read runs on the blocking pool. An
   index update a write starts still finishes when the caller's future is dropped, and
   raises the index's drift flag: another write to the same id may land before it,
@@ -882,8 +887,8 @@ lands in the `llm` or `tool-derived` tier.
   (`409 NOT_CANCELLABLE`): its blocking work could not be stopped, and a sync may already
   have committed some of its transactions.
 - **A burst of log lines can outrun a live stream.** A running playbook's lines reach its
-  stream as the guest writes them, and the cut notice as soon as the 1 MiB or 10,000-line
-  cap is hit. A job buffers at most 1,000 frames and a live subscriber's channel holds 256,
+  stream as the guest writes them, and the cut notice as soon as a byte or line is dropped
+  at the 1 MiB or 10,000-line cap. A job buffers at most 1,000 frames and a live subscriber's channel holds 256,
   so a playbook that logs thousands of lines at once can leave a lagged subscriber, which
   resubscribes from the buffer, missing frames the buffer already evicted. The job's
   result keeps every kept line.

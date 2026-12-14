@@ -979,6 +979,7 @@ mod tests {
         );
     }
 
+    /// A serialized outcome whose `success` disagrees with its `failure` is refused.
     #[test]
     fn execution_outcome_refuses_a_success_that_disagrees_with_its_failure() {
         for text in [
