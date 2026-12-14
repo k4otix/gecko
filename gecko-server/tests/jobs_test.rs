@@ -16,7 +16,7 @@ use tower::ServiceExt;
 
 use common::{PORT, TOKEN, send, state};
 use gecko_server::config::ServerConfig;
-use gecko_server::jobs::{JobHandle, JobId, JobKind, JobResult};
+use gecko_server::jobs::{JobHandle, JobId, JobKind, JobOutcome, JobResult};
 use gecko_server::state::AppState;
 
 /// How long a stream may take to end once its job has; generous, since it only
@@ -353,7 +353,11 @@ async fn events_for_a_finished_job_replay_and_close() {
 #[tokio::test]
 async fn sse_frames_carry_id_and_event_name() {
     let state = app_state();
-    for finish in [Ok(result()), Err(failure())] {
+    for (finish, terminal) in [
+        (JobOutcome::Succeeded(result()), "result"),
+        (JobOutcome::Failed(failure()), "error"),
+        (JobOutcome::Cancelled, "cancelled"),
+    ] {
         let handle = job(&state, None);
         handle.try_start();
         warn(&handle, 1);
@@ -371,6 +375,7 @@ async fn sse_frames_carry_id_and_event_name() {
             assert_eq!(frame.data["seq"], frame.id, "{frame:?}");
             assert_eq!(frame.data["type"], frame.event.as_str(), "{frame:?}");
         }
+        assert_eq!(frames.last().unwrap().event, terminal);
     }
 }
 

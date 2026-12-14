@@ -1125,6 +1125,60 @@ mod tests {
         assert!(store.get(&recent.id()).is_some());
     }
 
+    /// A store holding one finished job that has just expired, read by nothing yet.
+    fn one_expired_job() -> (JobStore, JobId) {
+        let (store, now) = manual_clock();
+        let h = start(&store, JobKind::SyncOkf, None);
+        h.finish(failed());
+        advance(&now, TimeDelta::minutes(61));
+        assert_eq!(store.lock().jobs.len(), 1);
+        (store, h.id())
+    }
+
+    #[test]
+    fn each_read_expires_the_job_as_the_first_read() {
+        let (store, id) = one_expired_job();
+        assert!(store.get(&id).is_none(), "get");
+        let (store, _) = one_expired_job();
+        assert!(store.list(None, None).is_empty(), "list");
+        let (store, id) = one_expired_job();
+        assert!(store.subscribe(&id, None).is_none(), "subscribe");
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_last_queued_job_wakes_wait_idle() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, None);
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            async move { store.wait_idle().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        assert!(matches!(store.cancel(&h.id()), CancelOutcome::Ended(_)));
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("wait_idle woke")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_drain_cancelling_the_last_queued_job_wakes_wait_idle() {
+        let store = JobStore::default();
+        start(&store, JobKind::PlaybookRun, None);
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            async move { store.wait_idle().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        store.begin_draining();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("wait_idle woke")
+            .unwrap();
+    }
+
     #[test]
     fn sweep_removes_expired_jobs_with_no_read() {
         let (store, now) = manual_clock();
