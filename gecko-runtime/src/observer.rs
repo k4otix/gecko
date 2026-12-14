@@ -100,11 +100,14 @@ pub enum RuntimeEvent {
         extensions: Vec<String>,
         engine: String,
     },
-    /// The running playbook wrote `line` to stderr. A run's lines arrive in order,
-    /// after it ends and before its outcome returns, whether it succeeded or failed.
+    /// The running playbook wrote `line` to stderr. A run's lines arrive in order
+    /// while it runs, each as its `\n` is written, and an unterminated last line once
+    /// the guest exits; all arrive before its outcome returns, including a run that
+    /// then ends in an error.
     PlaybookLog { line: String },
     /// The playbook logged more than `limit_bytes` bytes or `limit_lines` lines; the
-    /// rest were dropped. Follows the run's last [`RuntimeEvent::PlaybookLog`].
+    /// rest were dropped. Sent once, as soon as the cut is final, and after the run's
+    /// last [`RuntimeEvent::PlaybookLog`].
     PlaybookLogsTruncated {
         limit_bytes: usize,
         limit_lines: usize,
@@ -309,7 +312,9 @@ impl From<&RuntimeEvent> for RuntimeEventView {
 
 /// A sink for [`RuntimeEvent`]s.
 pub trait Observer: Send + Sync {
-    /// Receives one event.
+    /// Receives one event. On a long-lived host it must not block: a playbook's log
+    /// events arrive on the worker that runs its guest, which cannot be timed out or
+    /// cancelled until this returns.
     fn event(&self, event: RuntimeEvent);
 
     /// Whether this observer uses events at all. An operation may skip building

@@ -59,7 +59,7 @@ fn terminal_safe(text: &str) -> Cow<'_, str> {
 }
 
 /// Writes one line of a playbook's logs, made terminal-safe. A failed write (a closed
-/// stderr) drops the line: the run already finished, and its outcome still prints.
+/// stderr) drops the line; the run goes on, and its outcome still prints.
 fn write_log_line(out: &mut impl std::io::Write, line: &str) {
     let _ = writeln!(out, "{}", terminal_safe(line));
 }

@@ -108,6 +108,7 @@ mod tests {
             args: None,
             stop: None,
             cancel: None,
+            logs: None,
         }
     }
 
