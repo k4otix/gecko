@@ -139,3 +139,84 @@ async fn a_failed_run_returns_and_announces_its_logs() {
         recorder.events()
     );
 }
+
+/// The `PlaybookLog` lines among `events`, in order.
+fn logged(events: &[RuntimeEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RuntimeEvent::PlaybookLog { line } => Some(line.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_runs_streamed_lines_equal_its_logs_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_logs_once");
+    let _cleanup = Cleanup(name.clone());
+    let recorder = Arc::new(Recorder::default());
+    let db = runtime().database(&name).with_observer(recorder.clone());
+
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    let run = db.run_playbook("playbooks/fail", None).await.expect("run");
+    assert_eq!(run.execution.logs, vec!["before".to_string()]);
+    assert_eq!(logged(&recorder.events()), run.execution.logs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_runs_stream_only_their_own_lines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_logs_two");
+    let _cleanup = Cleanup(name.clone());
+    let rt = runtime();
+    rt.database(&name)
+        .sync_okf(&bundle(tmp.path()))
+        .await
+        .expect("sync");
+    let (r1, r2) = (Arc::new(Recorder::default()), Arc::new(Recorder::default()));
+    let db1 = rt.database(&name).with_observer(r1.clone());
+    let db2 = rt.database(&name).with_observer(r2.clone());
+
+    let (a, b) = tokio::join!(
+        db1.run_playbook("playbooks/say", None),
+        db2.run_playbook("playbooks/fail", None)
+    );
+    a.expect("say");
+    b.expect("fail");
+    assert_eq!(logged(&r1.events()), vec!["hello".to_string()]);
+    assert_eq!(logged(&r2.events()), vec!["before".to_string()]);
+}
+
+/// Records every event, but says it wants none.
+#[derive(Default)]
+struct Uninterested(Recorder);
+
+impl Observer for Uninterested {
+    fn event(&self, event: RuntimeEvent) {
+        self.0.event(event);
+    }
+
+    fn wants_events(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observer_that_wants_no_events_gets_no_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique("gecko_logs_quiet");
+    let _cleanup = Cleanup(name.clone());
+    let quiet = Arc::new(Uninterested::default());
+    let db = runtime().database(&name).with_observer(quiet.clone());
+
+    db.sync_okf(&bundle(tmp.path())).await.expect("sync");
+    let run = db.run_playbook("playbooks/say", None).await.expect("run");
+    assert_eq!(run.execution.logs, vec!["hello".to_string()]);
+    assert!(
+        logged(&quiet.0.events()).is_empty(),
+        "{:?}",
+        quiet.0.events()
+    );
+}

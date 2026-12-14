@@ -19,7 +19,7 @@ use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::playbooks::{check_retired, first_program};
 use crate::{Database, RuntimeInner};
-use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES, RunCancel};
+use gecko_engine::sandbox::{LogSink, RunCancel};
 
 /// How a cancellable playbook run ended.
 #[derive(Debug)]
@@ -299,36 +299,28 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
     outcome.with_logs(result.logs, result.logs_truncated)
 }
 
-/// Sends a settled run's closing events: its logs when it has an outcome, then,
-/// on every settled exit, the note that its index changes were not saved.
-fn close_run(
-    observer: &dyn Observer,
-    database: &str,
-    run_index: Option<&crate::ops::RunIndex>,
-    execution: Option<&ExecutionOutcome>,
-) {
-    if let Some(execution) = execution {
-        emit_logs(observer, execution);
-    }
+/// Sends a settled run's closing event: the note that its index changes were not
+/// saved. Its log lines reached the observer while it ran, so they come first.
+fn close_run(observer: &dyn Observer, database: &str, run_index: Option<&crate::ops::RunIndex>) {
     if let Some(run_index) = run_index {
         run_index.report(observer, database);
     }
 }
 
-/// Sends a run's logs to `observer`: one [`RuntimeEvent::PlaybookLog`] per line, in
-/// order, then [`RuntimeEvent::PlaybookLogsTruncated`] if they were cut. Nothing is
-/// sent to an observer that wants no events.
-fn emit_logs(observer: &dyn Observer, execution: &ExecutionOutcome) {
-    if !observer.wants_events() {
-        return;
+/// A run's [`LogSink`] that hands each line to its observer as
+/// [`RuntimeEvent::PlaybookLog`], and the cut as
+/// [`RuntimeEvent::PlaybookLogsTruncated`].
+struct ObserverLogSink(Arc<dyn Observer>);
+
+impl LogSink for ObserverLogSink {
+    fn line(&self, line: String) {
+        self.0.event(RuntimeEvent::PlaybookLog { line });
     }
-    for line in &execution.logs {
-        observer.event(RuntimeEvent::PlaybookLog { line: line.clone() });
-    }
-    if execution.logs_truncated {
-        observer.event(RuntimeEvent::PlaybookLogsTruncated {
-            limit_bytes: MAX_LOG_LEN,
-            limit_lines: MAX_LOG_LINES,
+
+    fn truncated(&self, limit_bytes: usize, limit_lines: usize) {
+        self.0.event(RuntimeEvent::PlaybookLogsTruncated {
+            limit_bytes,
+            limit_lines,
         });
     }
 }
@@ -603,13 +595,17 @@ impl Database {
         .await
         .map_err(|e| self.inner.with_mode(e))?;
         if cancel.is_requested() {
-            close_run(&*self.observer, &self.name, run_index.as_ref(), None);
+            close_run(&*self.observer, &self.name, run_index.as_ref());
             return Ok(PlaybookRunExit::Cancelled);
         }
 
         // The pipeline owns the state-handle lifecycle (RAII) and the execution
         // record; the sandbox pool and state registry are the runtime's, shared by
         // every run. The playbook's stored timeout bounds the run.
+        let sink: Option<Arc<dyn LogSink>> = self
+            .observer
+            .wants_events()
+            .then(|| Arc::new(ObserverLogSink(Arc::clone(&self.observer))) as Arc<dyn LogSink>);
         let run = PlaybookRun {
             concept_id,
             program: &playbook.code_block,
@@ -618,7 +614,7 @@ impl Database {
             args,
             stop: Some(store.stop_flag()),
             cancel: Some(cancel),
-            logs: None,
+            logs: sink.as_ref(),
         };
         let executed = pipeline::execute_playbook(
             &run,
@@ -635,12 +631,7 @@ impl Database {
             .inner
             .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())
             .map(|result| execution_outcome(result.execution));
-        close_run(
-            &*self.observer,
-            &self.name,
-            run_index.as_ref(),
-            settled.as_ref().ok(),
-        );
+        close_run(&*self.observer, &self.name, run_index.as_ref());
         let execution = settled?;
         if cancel.stopped() {
             return Ok(PlaybookRunExit::Cancelled);
@@ -664,6 +655,7 @@ mod tests {
     use crate::ops::lifecycle::tests::assert_shape;
     use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind};
     use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
+    use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -952,27 +944,9 @@ mod tests {
     }
 
     #[test]
-    fn a_run_closes_with_its_logs_then_its_index_note() {
-        let outcome = ExecutionOutcome::succeeded(json!(1), 1).with_logs(vec!["a".into()], false);
-        let recording = RecordingObserver::default();
-        close_run(&recording, "d", Some(&unsaved_change()), Some(&outcome));
-        assert!(
-            matches!(
-                recording.events().as_slice(),
-                [
-                    RuntimeEvent::PlaybookLog { .. },
-                    RuntimeEvent::IndexNotSaved { .. }
-                ]
-            ),
-            "{:?}",
-            recording.events()
-        );
-    }
-
-    #[test]
     fn a_run_that_ends_in_an_error_still_sends_its_index_note() {
         let recording = RecordingObserver::default();
-        close_run(&recording, "d", Some(&unsaved_change()), None);
+        close_run(&recording, "d", Some(&unsaved_change()));
         assert!(
             matches!(
                 recording.events().as_slice(),
@@ -984,18 +958,12 @@ mod tests {
     }
 
     #[test]
-    fn emit_logs_sends_each_line_then_the_cut_for_failed_runs_too() {
-        let failed = ExecutionOutcome::failed(
-            ExecutionFailure {
-                kind: FailureKind::Script,
-                message: "boom".into(),
-            },
-            Json::Null,
-            1,
-        )
-        .with_logs(vec!["a".into(), "b".into()], true);
-        let recording = RecordingObserver::default();
-        emit_logs(&recording, &failed);
+    fn the_observer_sink_maps_lines_and_the_cut() {
+        let recording = Arc::new(RecordingObserver::default());
+        let sink = ObserverLogSink(recording.clone());
+        sink.line("a".into());
+        sink.line("b".into());
+        sink.truncated(MAX_LOG_LEN, MAX_LOG_LINES);
         assert!(
             matches!(
                 recording.events().as_slice(),
@@ -1009,28 +977,8 @@ mod tests {
             "{:?}",
             recording.events()
         );
-
-        /// Records every event, but says it wants none.
-        #[derive(Default)]
-        struct Uninterested(RecordingObserver);
-        impl Observer for Uninterested {
-            fn event(&self, event: RuntimeEvent) {
-                self.0.event(event);
-            }
-            fn wants_events(&self) -> bool {
-                false
-            }
-        }
-        let uninterested = Uninterested::default();
-        emit_logs(&uninterested, &failed);
-        assert!(uninterested.0.events().is_empty());
-
-        let quiet = RecordingObserver::default();
-        emit_logs(&quiet, &ExecutionOutcome::succeeded(json!(1), 1));
-        assert!(quiet.events().is_empty());
     }
 
-    /// A serialized outcome whose `success` disagrees with its `failure` is refused.
     #[test]
     fn execution_outcome_refuses_a_success_that_disagrees_with_its_failure() {
         for text in [

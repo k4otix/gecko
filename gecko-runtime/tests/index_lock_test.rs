@@ -100,7 +100,7 @@ fn bundle(dir: &std::path::Path) -> std::path::PathBuf {
     playbook(
         "derive.md",
         "mem:derive",
-        r#"const b = mem.derive("host " + Math.random(), []); ({ id: b.id })"#,
+        r#"console.log("deriving"); const b = mem.derive("host " + Math.random(), []); ({ id: b.id })"#,
     );
     playbook(
         "recall.md",
@@ -169,6 +169,16 @@ async fn only_the_lock_holder_saves_and_the_other_run_says_so() {
     assert_eq!(not_saved(&r1.events()), 0);
     let events = r2.events();
     assert_eq!(not_saved(&events), 1, "{events:?}");
+    let log = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::PlaybookLog { line } if line == "deriving"));
+    let note = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::IndexNotSaved { .. }));
+    assert!(
+        matches!((log, note), (Some(l), Some(n)) if l < n),
+        "the run's log comes before its index note: {events:?}"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         RuntimeEvent::IndexNotSaved { database, reason }
