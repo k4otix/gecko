@@ -4,11 +4,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use gecko_runtime::{ErrorCode, ErrorEnvelope, RuntimeEventView};
+use gecko_runtime::{ErrorCode, RuntimeEventView};
 use tokio::sync::{Notify, broadcast};
 
 use super::model::{
-    JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus, JobSummary,
+    JobEvent, JobFrame, JobId, JobKind, JobOutcome, JobRecord, JobState, JobStatus, JobSummary,
 };
 use crate::error::{ApiError, ApiErrorCode, ServerErrorCode};
 
@@ -223,10 +223,7 @@ impl JobStore {
     pub fn subscribe(&self, id: &JobId, after: Option<u64>) -> Option<SubscribeOutcome> {
         let inner = self.lock();
         let job = inner.jobs.get(id)?;
-        let finished = matches!(
-            job.record.state,
-            JobState::Succeeded { .. } | JobState::Failed { .. }
-        );
+        let finished = !job.record.state.is_active();
         if finished && after == Some(job.last_seq) {
             return Some(SubscribeOutcome::Finished);
         }
@@ -362,6 +359,7 @@ impl Job {
             JobState::Queued { .. } | JobState::Running { .. } => return None,
             JobState::Succeeded { .. } => JobFrame::Result { record },
             JobState::Failed { .. } => JobFrame::Error { record },
+            JobState::Cancelled { .. } => JobFrame::Cancelled { record },
         };
         Some(JobEvent {
             seq: self.last_seq,
@@ -431,13 +429,15 @@ impl JobHandle {
 
     /// Writes the job's outcome into its record and emits the terminal frame. Ignored
     /// once the job has finished. Success comes only after [`JobHandle::running`]; a
-    /// job may fail while still queued, and then has no `started_at`. The outcome is
+    /// job may fail or be cancelled while still queued, and then has no `started_at`. The outcome is
     /// measured before the store is locked, and a finish that leaves no job active
     /// wakes [`JobStore::wait_idle`].
-    pub fn finish(&self, outcome: Result<JobResult, ErrorEnvelope>) {
+    pub fn finish(&self, outcome: impl Into<JobOutcome>) {
+        let outcome = outcome.into();
         let result_bytes = match &outcome {
-            Ok(result) => serialized_len(result),
-            Err(error) => serialized_len(error),
+            JobOutcome::Succeeded(result) => serialized_len(result),
+            JobOutcome::Failed(error) => serialized_len(error),
+            JobOutcome::Cancelled => 0,
         };
         let mut inner = self.store.lock();
         let now = (inner.clock)();
@@ -450,26 +450,33 @@ impl JobHandle {
                 created_at,
                 started_at,
             } => (created_at, Some(started_at)),
-            JobState::Succeeded { .. } | JobState::Failed { .. } => return,
+            JobState::Succeeded { .. } | JobState::Failed { .. } | JobState::Cancelled { .. } => {
+                return;
+            }
         };
         debug_assert!(
-            outcome.is_err() || started_at.is_some(),
+            !matches!(outcome, JobOutcome::Succeeded(_)) || started_at.is_some(),
             "job {} succeeded without running",
             job.record.id
         );
         job.result_bytes = result_bytes;
         job.record.state = match outcome {
-            Ok(result) => JobState::Succeeded {
+            JobOutcome::Succeeded(result) => JobState::Succeeded {
                 created_at,
                 started_at: started_at.unwrap_or(now),
                 finished_at: now,
                 result,
             },
-            Err(error) => JobState::Failed {
+            JobOutcome::Failed(error) => JobState::Failed {
                 created_at,
                 started_at,
                 finished_at: now,
                 error,
+            },
+            JobOutcome::Cancelled => JobState::Cancelled {
+                created_at,
+                started_at,
+                finished_at: now,
             },
         };
         if let Some(terminal) = job.terminal() {
@@ -497,8 +504,9 @@ impl JobHandle {
 mod tests {
     use std::sync::Mutex as StdMutex;
 
+    use crate::jobs::JobResult;
     use chrono::TimeZone;
-    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus};
+    use gecko_runtime::{ErrorEnvelope, ModelFetchOutcome, ModelFetchStatus};
     use tokio::sync::broadcast::error::TryRecvError;
 
     use super::*;
@@ -1080,6 +1088,61 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_finish_is_terminal_with_no_result() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, Some("db"));
+        h.running();
+        h.finish(JobOutcome::Cancelled);
+        let record = store.get(&h.id()).unwrap();
+        match record.state {
+            JobState::Cancelled { started_at, .. } => assert!(started_at.is_some()),
+            ref other => panic!("expected cancelled, got {other:?}"),
+        }
+        assert_eq!(record.status(), JobStatus::Cancelled);
+        assert_eq!(store.active_count(), 0);
+        let backlog = stream(store.subscribe(&h.id(), None)).backlog;
+        match &backlog.last().unwrap().frame {
+            JobFrame::Cancelled { record: last } => assert_eq!(last, &record),
+            other => panic!("expected a cancelled frame, got {other:?}"),
+        }
+        assert!(backlog.last().unwrap().is_terminal());
+    }
+
+    #[test]
+    fn subscribe_at_a_cancelled_jobs_last_seq_is_finished() {
+        let store = JobStore::default();
+        let h = start(&store, JobKind::PlaybookRun, None);
+        h.finish(JobOutcome::Cancelled);
+        let last = stream(store.subscribe(&h.id(), None))
+            .backlog
+            .last()
+            .unwrap()
+            .seq;
+        assert!(matches!(
+            store.subscribe(&h.id(), Some(last)),
+            Some(SubscribeOutcome::Finished)
+        ));
+    }
+
+    #[test]
+    fn list_filters_cancelled_apart_from_failed() {
+        let store = JobStore::default();
+        let failed_job = start(&store, JobKind::SyncOkf, None);
+        failed_job.finish(failed());
+        let cancelled = start(&store, JobKind::PlaybookRun, None);
+        cancelled.finish(JobOutcome::Cancelled);
+        let ids = |jobs: Vec<JobSummary>| jobs.into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.list(None, Some(JobStatus::Cancelled))),
+            vec![cancelled.id()]
+        );
+        assert_eq!(
+            ids(store.list(None, Some(JobStatus::Failed))),
+            vec![failed_job.id()]
+        );
+    }
+
+    #[test]
     fn finishing_with_a_live_subscriber_sends_the_terminal_frame_then_closes() {
         let store = JobStore::default();
         let h = start(&store, JobKind::SyncOkf, None);
@@ -1183,8 +1246,9 @@ mod prop_tests {
     use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
 
+    use crate::jobs::JobResult;
     use chrono::TimeZone;
-    use gecko_runtime::{ModelFetchOutcome, ModelFetchStatus};
+    use gecko_runtime::{ErrorEnvelope, ModelFetchOutcome, ModelFetchStatus};
     use proptest::prelude::*;
     use tokio::sync::broadcast::error::TryRecvError;
 

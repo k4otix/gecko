@@ -2683,6 +2683,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobStatus::Running,
         JobStatus::Succeeded,
         JobStatus::Failed,
+        JobStatus::Cancelled,
     ] {
         add("JobStatus", v(status));
     }
@@ -2741,6 +2742,24 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
                 started_at: None,
                 finished_at: finished,
                 error: failure,
+            },
+        ),
+        record(
+            JobKind::PlaybookRun,
+            Some(db()),
+            JobState::Cancelled {
+                created_at: created,
+                started_at: Some(started),
+                finished_at: finished,
+            },
+        ),
+        record(
+            JobKind::SyncOkf,
+            Some(db()),
+            JobState::Cancelled {
+                created_at: created,
+                started_at: None,
+                finished_at: finished,
             },
         ),
     ];
@@ -2885,6 +2904,9 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         },
         JobFrame::Error {
             record: records[3].clone(),
+        },
+        JobFrame::Cancelled {
+            record: records[5].clone(),
         },
     ];
     for (seq, frame) in (1..).zip(frames) {

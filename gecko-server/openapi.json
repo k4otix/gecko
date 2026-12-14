@@ -3613,6 +3613,23 @@
               "record"
             ],
             "type": "object"
+          },
+          {
+            "description": "The job was cancelled; the stream's last frame.",
+            "properties": {
+              "record": {
+                "$ref": "#/components/schemas/JobRecord"
+              },
+              "type": {
+                "const": "cancelled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "record"
+            ],
+            "type": "object"
           }
         ],
         "properties": {
@@ -3761,6 +3778,33 @@
               "error"
             ],
             "type": "object"
+          },
+          {
+            "description": "Ended by a cancel; `started_at` is absent when it was cancelled while queued.",
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "finished_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "const": "cancelled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "created_at",
+              "finished_at"
+            ],
+            "type": "object"
           }
         ],
         "properties": {
@@ -3905,7 +3949,8 @@
           "queued",
           "running",
           "succeeded",
-          "failed"
+          "failed",
+          "cancelled"
         ],
         "type": "string"
       },

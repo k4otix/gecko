@@ -231,6 +231,7 @@ fn sse_frame(event: &JobEvent) -> Result<Event, axum::Error> {
         JobFrame::State { .. } => "state",
         JobFrame::Result { .. } => "result",
         JobFrame::Error { .. } => "error",
+        JobFrame::Cancelled { .. } => "cancelled",
     };
     Event::default()
         .id(event.seq.to_string())

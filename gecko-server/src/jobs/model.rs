@@ -91,6 +91,7 @@ pub enum JobStatus {
     Running,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 /// One job as the store holds it.
@@ -171,6 +172,13 @@ pub enum JobState {
         finished_at: DateTime<Utc>,
         error: ErrorEnvelope,
     },
+    /// Ended by a cancel; `started_at` is absent when it was cancelled while queued.
+    Cancelled {
+        created_at: DateTime<Utc>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
+        finished_at: DateTime<Utc>,
+    },
 }
 
 impl JobState {
@@ -181,6 +189,7 @@ impl JobState {
             JobState::Running { .. } => JobStatus::Running,
             JobState::Succeeded { .. } => JobStatus::Succeeded,
             JobState::Failed { .. } => JobStatus::Failed,
+            JobState::Cancelled { .. } => JobStatus::Cancelled,
         }
     }
 
@@ -190,7 +199,8 @@ impl JobState {
             JobState::Queued { created_at }
             | JobState::Running { created_at, .. }
             | JobState::Succeeded { created_at, .. }
-            | JobState::Failed { created_at, .. } => *created_at,
+            | JobState::Failed { created_at, .. }
+            | JobState::Cancelled { created_at, .. } => *created_at,
         }
     }
 
@@ -201,16 +211,18 @@ impl JobState {
             JobState::Running { started_at, .. } | JobState::Succeeded { started_at, .. } => {
                 Some(*started_at)
             }
-            JobState::Failed { started_at, .. } => *started_at,
+            JobState::Failed { started_at, .. } | JobState::Cancelled { started_at, .. } => {
+                *started_at
+            }
         }
     }
 
     /// When the job finished, if it has.
     pub fn finished_at(&self) -> Option<DateTime<Utc>> {
         match self {
-            JobState::Succeeded { finished_at, .. } | JobState::Failed { finished_at, .. } => {
-                Some(*finished_at)
-            }
+            JobState::Succeeded { finished_at, .. }
+            | JobState::Failed { finished_at, .. }
+            | JobState::Cancelled { finished_at, .. } => Some(*finished_at),
             JobState::Queued { .. } | JobState::Running { .. } => None,
         }
     }
@@ -218,6 +230,24 @@ impl JobState {
     /// Whether the job is still queued or running.
     pub fn is_active(&self) -> bool {
         self.finished_at().is_none()
+    }
+}
+
+/// How a job's work ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobOutcome {
+    Succeeded(JobResult),
+    Failed(ErrorEnvelope),
+    /// The work stopped because the job was cancelled.
+    Cancelled,
+}
+
+impl From<Result<JobResult, ErrorEnvelope>> for JobOutcome {
+    fn from(outcome: Result<JobResult, ErrorEnvelope>) -> Self {
+        match outcome {
+            Ok(result) => JobOutcome::Succeeded(result),
+            Err(error) => JobOutcome::Failed(error),
+        }
     }
 }
 
@@ -261,12 +291,17 @@ pub enum JobFrame {
     Result { record: JobRecord },
     /// The job failed; the stream's last frame.
     Error { record: JobRecord },
+    /// The job was cancelled; the stream's last frame.
+    Cancelled { record: JobRecord },
 }
 
 impl JobFrame {
     /// Whether this frame ends the job's stream.
     pub fn is_terminal(&self) -> bool {
-        matches!(self, JobFrame::Result { .. } | JobFrame::Error { .. })
+        matches!(
+            self,
+            JobFrame::Result { .. } | JobFrame::Error { .. } | JobFrame::Cancelled { .. }
+        )
     }
 }
 
