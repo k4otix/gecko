@@ -100,7 +100,8 @@ pub use ops::cyber::{
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
     ConceptLink, ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE,
-    MAX_CONCEPT_PAGE, MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter, Verification,
+    MAX_CONCEPT_EDGES, MAX_CONCEPT_PAGE, MAX_LINKED_BELIEFS, SchemaOutcome, TrustTierFilter,
+    Verification,
 };
 pub use ops::lifecycle::{
     DatabasesOutcome, DownReport, DownStatus, DropOutcome, InitOutcome, ModelFetchOutcome,
