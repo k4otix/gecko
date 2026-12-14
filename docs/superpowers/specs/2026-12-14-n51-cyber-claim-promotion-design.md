@@ -90,6 +90,14 @@ whenever cyber is disabled or compiled out.
 - **Only a current belief:** the read also requires `old` to be current (not superseded
   or retracted). A visible belief that no longer holds gets the usual `refusal_reason`
   ("already superseded by …"), never the edge refusal. (Builder check; my call.)
+- **The read:** a dedicated query over the belief's relation instances. It never names a
+  relation or role type, so an abstract relation or a role only a subtype plays cannot
+  fail it (`reads/edges.rs:76-77`, `TYPEDB-NOTES.md:199-205`). It reads only each
+  instance's type label, filtered by `belief-state "asserted"` and `visible_to_actor`:
+  `match $b isa belief, has concept-id $bc, has belief-state "asserted"; $bc == $bid;
+  <visible_to_actor>; $rel links ($brole: $b); $rel isa! $rt; let $rtl = label($rt);
+  fetch { "rt": $rtl };`. `MEM_RELATIONS` and `CUT_RELATIONS` move to one shared place,
+  which both this read and `reads/edges.rs` use (review r1, Q2).
 - **No race:** edges are written only with the belief they belong to (in
   `assert_belief_with_edges`, or in the new primitive below). No path adds an edge to an
   existing belief, so a read before the write cannot go stale.
@@ -124,8 +132,12 @@ async fn supersede_belief_with_edges(
 `BoundEdgeWriter` implements it in one transaction:
 
 1. Validate `edges` against the bound extension (`validate_edge`), as assertion does.
-2. Run every supersede check unchanged: the method's policy, tier and ceiling, the window,
-   invariant 7, `successor_visibility`, and the world-change resolution.
+2. Before any graph read or `live_check`, refuse duplicate `evidence` ids with
+   `InvalidInput` (`validate_evidence`, verb `supersede`), as `precheck_assert` does for
+   an assertion. Blank ids are refused earlier by the cyber requests (`checked_evidence`)
+   (review r1-F2). Then run every supersede check unchanged: the method's policy, tier
+   and ceiling, the window, invariant 7, `successor_visibility`, and the world-change
+   resolution.
 3. Run the **edge-coverage check** in place of the guard: read `old`'s domain-edge
    relations (the same visibility-scoped read as §1). Refuse with `InvalidInput` when one
    is not among `edges`' relations, naming it. An extension cannot drop another
@@ -151,11 +163,25 @@ Two typed requests, checked before any I/O, and two functions in `detect/mod.rs`
 - **`promote_claim(graph, edges, ctx, PromoteClaimRequest)`**. Request fields:
   `belief_id`, `method`, `confidence`, `evidence`, optional `visibility` (absent inherits),
   `reason`.
-  1. Read `old`'s `technique-detection` edge as the reader (`visible_to_actor`). Refuse
-     `NotFound` when `old` is not a visible claim, or when it plays `detection-claim` in
-     any number of edges other than one.
-  2. `ensure_logic_and_technique` on the claim's logic and technique, which refuses a
-     retired technique and names its live replacement, as `claim` does.
+  1. Read `old`'s `technique-detection` edge as the reader (`visible_to_actor`), on a
+     current belief. From the edge's own bound `$d` and `$t`, fetch `$d.concept-id`,
+     `$t.concept-id`, `$t.attack-id`, `$t.retired-attack-id`, `$t.revoked`,
+     `$t.deprecated` and `$t.retired-at`, as `visible_claims` does
+     (`detect/mod.rs:734-760`). Zero edges means `old` is absent, hidden from the
+     caller, or not a claim: `NotFound`. More than one edge is corrupt state that `claim`
+     cannot produce: `DetectError::Malformed`, naming `belief_id` and the count
+     (`STORAGE_ERROR`) (review r1-F3).
+  2. Check that the edge's own `$t` is live. It is **not** checked through
+     `ensure_logic_and_technique`, which looks the id up across the whole graph: a
+     STIX-retired technique keeps only `retired-attack-id`, and ATT&CK reuses that id on
+     a live successor, so a lookup by id could retarget the claim onto a different
+     technique (review r1-F1).
+     - When `$t` is revoked, deprecated, has `retired-at`, or owns no `attack-id`, refuse
+       with `DetectError::RetiredTechnique`. Name its live replacements through
+       `live_replacements(graph, &[t_concept_id], "attack-pattern")`, and show
+       `retired-attack-id` when it has one, else its concept id.
+     - When `$t` is live, the logic and technique are the edge's own players, and no
+       further existence lookup is needed.
   3. Build the draft as `claim` does: same text format, the given confidence and
      visibility, no tier (the method sets it).
   4. Call `supersede_belief_with_edges` with mode **`Correction`** and the same edge.
@@ -173,7 +199,7 @@ Two typed requests, checked before any I/O, and two functions in `detect/mod.rs`
 - **`revise_disposition(graph, edges, ctx, ReviseDispositionRequest)`**. Request fields:
   `belief_id`, `verdict`, `method`, `evidence`, optional `visibility`, `reason`.
   - Reads `old`'s `alert-disposition` edge in the same way, giving its logic and current
-    verdict.
+    verdict. Zero edges is `NotFound`; more than one is `Malformed` (review r1-F3).
   - `ensure_concept` on the logic.
   - The draft text is in `disposition`'s format, with the new verdict.
   - Mode **`Correction`**.
@@ -189,13 +215,15 @@ inherits the old belief's validity rows. So the revised verdict keeps its `held-
 still covers its technique from the time the agent's claim did. As-of reads at earlier
 recorded times still show the old belief. A world-change revision has no use case here.
 
-**`reason` is required and non-blank,** as `supersede`'s is. No default reason is made up.
+**`reason` is required and non-blank on `PromoteClaimRequest` and
+`ReviseDispositionRequest`.** No default reason is made up. Plain `supersede` keeps its
+optional `reason` (`mem_host.rs:849`) (review r1-F4).
 
 ### 4. Surfaces
 
 | Surface | Promote a claim | Revise a verdict |
 |---|---|---|
-| Playbook bridge (`DETECT_FNS`, `detect_arg_names`, `decode_detect_call`) | `cyber-gecko:promote_claim` | `cyber-gecko:revise_disposition` |
+| Playbook bridge (`DETECT_FNS`, `detect_arg_names`, `decode_detect_call`, `CyberGecko::host_imports()`) | `cyber-gecko:promote_claim` | `cyber-gecko:revise_disposition` |
 | `MemSession` (`gecko-runtime/src/ops/cyber.rs`) | `promote_claim(PromoteClaimOpts) -> PromoteClaimOutcome` | `revise_disposition(ReviseDispositionOpts) -> ReviseDispositionOutcome` |
 | HTTP (`gecko-server/src/routes/cyber.rs`, `WRITE_ERRORS`) | `POST /api/v0/db/{db}/cyber/claim/promote` | `POST /api/v0/db/{db}/cyber/disposition/revise` |
 | MCP (`gecko-mcp/src/server/cyber.rs`, behind `allow_writes`) | `cyber_promote_claim` | `cyber_revise_disposition` |
@@ -237,12 +265,16 @@ recorded times still show the old belief. A world-change revision has no use cas
   - A failing edge commits nothing (atomicity).
   - An edge of `old` that is not re-supplied is refused.
   - Evidence links to a recall.
+  - Duplicate evidence is refused with `InvalidInput` before `live_check` or any read.
   - Invariant 7 refuses a downgrade.
 - **Cyber:**
   - Promoting an agent `team` claim to `user-stated` keeps the technique out of
     `coverage_gaps`, and the old claim is superseded with lineage.
   - Promoting a non-claim, or a claim invisible to the caller, gives `NotFound`.
-  - Promoting a claim on a since-retired technique is refused.
+  - A belief with two edges gives `Malformed`, for both operations.
+  - Promoting a claim whose technique has since been revoked (with `retired-attack-id`
+    only) is refused with `RetiredTechnique`. If the fixture allows it, a live technique
+    reusing the same id is not retargeted.
   - A revised verdict counts once in `precision` with its original `held-since`.
   - Bridge arg decoding, the scope gate, and the MCP method policy.
 - **Surfaces:** a server route test for each new route, an MCP tool test for each new tool,
@@ -259,8 +291,5 @@ recorded times still show the old belief. A world-change revision has no use cas
 ## Left to the builder
 
 - The exact text of the guard and coverage refusals, within the constraints above.
-- Whether the visibility-scoped edge read reuses `reads/edges.rs::instances` through a
-  shared helper or is a smaller dedicated query. It must use the same `MEM_RELATIONS` and
-  `CUT_RELATIONS` sets, moved to one place.
 - Test placement across `mem-gecko/tests`, `cyber-gecko` unit tests and the surface
   crates.
