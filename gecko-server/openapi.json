@@ -15217,7 +15217,7 @@
                 }
               }
             },
-            "description": "The job is running and stops at its next checkpoint; its terminal frame follows on its event stream."
+            "description": "The job is running and stops at its next checkpoint; its terminal frame follows on its event stream. It ends `cancelled`, unless its work returned first: then it keeps that outcome, `succeeded` or `failed`."
           },
           "400": {
             "content": {

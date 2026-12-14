@@ -866,15 +866,19 @@ lands in the `llm` or `tool-derived` tier.
   or beyond 256 MiB of results and errors in all (each measured as its serialized JSON
   size), are removed, so large results can evict older finished jobs sooner than an hour.
   The job that just finished is never removed by its own finish: a single outcome larger
-  than the budget stays until it expires or the next job is created. Active jobs are never
+  than the budget stays until it expires or another job is created or finishes. Active
+  jobs are never
   evicted. The size bound counts results and errors, not the up to 1,000 buffered progress
   frames per job.
 - **Only queued jobs and running playbook runs can be cancelled.**
   `POST /api/v0/jobs/{id}/cancel` ends a queued job of any kind at once, releasing its
   holds before its `cancelled` frame. A running playbook run stops at its next checkpoint:
-  within one 10 ms tick of the sandbox, or after the host call it is in returns. What it
-  committed before it stopped stays, and its logs so far reach the stream before the
-  `cancelled` frame. A running sync, model fetch, `up` or `down` cannot be cancelled
+  within one 10 ms tick once its guest runs, or after the host call it is in returns. A
+  run still fetching its playbook, building its host bridge or compiling the guest stops
+  only when that step ends, and a run whose work returns before any checkpoint keeps its
+  outcome (`succeeded` or `failed`), never `cancelled`. What a cancelled run committed
+  before it stopped stays, and its logs so far reach the stream before the `cancelled`
+  frame. A running sync, model fetch, `up` or `down` cannot be cancelled
   (`409 NOT_CANCELLABLE`): its blocking work could not be stopped, and a sync may already
   have committed some of its transactions.
 - **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so

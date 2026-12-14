@@ -40,7 +40,7 @@ type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Clone)]
 pub struct JobStore {
     inner: Arc<Mutex<Inner>>,
-    /// Woken when a finish leaves no job queued or running.
+    /// Woken when a finish, a cancel or the drain leaves no job queued or running.
     idle: Arc<Notify>,
 }
 
@@ -293,7 +293,8 @@ impl JobStore {
         })
     }
 
-    /// Refuses every later [`JobStore::create`].
+    /// Refuses every later [`JobStore::create`] and cancels every queued job, in one
+    /// critical section, so no queued job can start once the server is draining.
     pub fn begin_draining(&self) {
         let mut inner = self.lock();
         inner.draining = true;
@@ -325,8 +326,9 @@ impl JobStore {
         };
         match &job.record.state {
             JobState::Queued { .. } => {
-                inner.end(*id, JobOutcome::Cancelled, 0);
-                let record = inner.jobs[id].record.clone();
+                let Some(record) = inner.end(*id, JobOutcome::Cancelled, 0) else {
+                    return CancelOutcome::NotFound;
+                };
                 let idle = inner.active_count() == 0;
                 drop(inner);
                 if idle {
@@ -413,11 +415,10 @@ impl Inner {
     /// kept while queued are released first, under the store's lock (`DbLocks`
     /// never calls into the store), so the finish time is read after they are gone.
     /// The terminal frame is then emitted, the job's queued wait is woken, and the
-    /// store evicts what it now must, never this job.
-    fn end(&mut self, id: JobId, outcome: JobOutcome, result_bytes: usize) {
-        let Some(job) = self.jobs.get_mut(&id) else {
-            return;
-        };
+    /// store evicts what it now must, never this job. Returns the ended record, or
+    /// `None` when the job had already ended or is unknown.
+    fn end(&mut self, id: JobId, outcome: JobOutcome, result_bytes: usize) -> Option<JobRecord> {
+        let job = self.jobs.get_mut(&id)?;
         let (created_at, started_at) = match job.record.state {
             JobState::Queued { created_at } => (created_at, None),
             JobState::Running {
@@ -425,7 +426,7 @@ impl Inner {
                 started_at,
             } => (created_at, Some(started_at)),
             JobState::Succeeded { .. } | JobState::Failed { .. } | JobState::Cancelled { .. } => {
-                return;
+                return None;
             }
         };
         drop(std::mem::take(&mut job.holds));
@@ -460,8 +461,10 @@ impl Inner {
         // One waiter at most, the job's runner; a permit stored before it waits is
         // kept for it.
         job.notify.notify_one();
+        let record = job.record.clone();
         self.evict_expired(now);
         self.evict_over_budget(Some(id));
+        Some(record)
     }
 
     /// [`Inner::evict_expired`] at the store's current time.

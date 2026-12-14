@@ -325,8 +325,9 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Waits up to [`JOB_GRACE`] for every queued or running job to finish; a job still
-/// running then is abandoned when the runtime shuts down.
+/// Waits up to [`JOB_GRACE`] for every running job to finish (the drain has already
+/// cancelled the queued ones); a job still running then is abandoned when the runtime
+/// shuts down.
 async fn drain_jobs(jobs: &JobStore) {
     let running = jobs.active_count();
     if running == 0 {

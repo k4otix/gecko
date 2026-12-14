@@ -170,7 +170,8 @@ impl DescribeOutput for Result<CancelResponse, ApiError> {
         op.set_response(
             202,
             "The job is running and stops at its next checkpoint; its terminal frame \
-             follows on its event stream.",
+             follows on its event stream. It ends `cancelled`, unless its work returned \
+             first: then it keeps that outcome, `succeeded` or `failed`.",
             "application/json",
             schema,
         );
