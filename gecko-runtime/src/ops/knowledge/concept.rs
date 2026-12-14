@@ -194,7 +194,7 @@ pub struct ConceptDetail {
     /// The links to it from other concepts, by `concept_id` then `link_text`, at most
     /// [`MAX_CONCEPT_EDGES`].
     pub links_in: Vec<ConceptLink>,
-    /// Whether more links to it exist than are listed.
+    /// Whether more distinct links to it exist than are listed.
     pub links_in_truncated: bool,
     pub parents: Vec<String>,
     /// The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by
@@ -267,7 +267,7 @@ pub struct ConceptDoc {
     /// The links to it from other concepts, by `concept_id` then `link_text`, at most
     /// [`MAX_CONCEPT_EDGES`].
     pub links_in: Vec<ConceptLink>,
-    /// Whether more links to it exist than are listed.
+    /// Whether more distinct links to it exist than are listed.
     pub links_in_truncated: bool,
     pub parents: Vec<String>,
     /// The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by
@@ -738,7 +738,10 @@ impl Database {
             .read(query, &vars, &row)
             .await
             .map_err(|e| self.read_error(e, "reading a concept"))?;
-        Ok(serde_json::json!({ "l": docs }))
+        Ok(Json::Object(serde_json::Map::from_iter([(
+            "l".to_string(),
+            Json::Array(docs),
+        )])))
     }
 
     /// The inbound lists of the concept `id`, read on `reader`, each cut at

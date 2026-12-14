@@ -1487,7 +1487,7 @@
             "type": "array"
           },
           "links_in_truncated": {
-            "description": "Whether more links to it exist than are listed.",
+            "description": "Whether more distinct links to it exist than are listed.",
             "type": "boolean"
           },
           "links_out": {
@@ -1715,7 +1715,7 @@
             "type": "array"
           },
           "links_in_truncated": {
-            "description": "Whether more links to it exist than are listed.",
+            "description": "Whether more distinct links to it exist than are listed.",
             "type": "boolean"
           },
           "links_out": {
