@@ -855,37 +855,47 @@ lands in the `llm` or `tool-derived` tier.
   cyber tools; the first cyber call reports it as `CONFIG_ERROR` on
   `extensions.enabled`, as `run` does.
 
-## `gecko-server` jobs are in memory and cannot be cancelled
+## `gecko-server` jobs are in memory; only some can be cancelled
 
 - **Jobs live in the server process.** The `JobStore` keeps each job's record and its last
   1,000 events in memory. A restart loses every job, and a client that held a job id gets
   `404`.
-- **Finished jobs are kept for at least one hour, bounded by count and size.** Eviction
-  runs only when a new job is created: it removes, oldest first, finished jobs older than
-  an hour, then beyond 128, then beyond 256 MiB of results and errors in all (each
-  measured as its serialized JSON size). A finished job may stay longer than an hour
-  while no job is created, and large results can evict older finished jobs sooner than an
-  hour. Active jobs are never evicted. The size bound counts results and errors, not
-  the up to 1,000 buffered progress frames per job.
-- **There is no cancel route.** A job runs to its end or to the shutdown deadline.
+- **Finished jobs are kept for one hour, bounded by count and size.** A finished job older
+  than an hour is removed by the next read of the job store, or by the sweep the server
+  runs every 60 s. When a job is created or finishes, the oldest finished jobs beyond 128,
+  or beyond 256 MiB of results and errors in all (each measured as its serialized JSON
+  size), are removed, so large results can evict older finished jobs sooner than an hour.
+  The job that just finished is never removed by its own finish: a single outcome larger
+  than the budget stays until it expires or the next job is created. Active jobs are never
+  evicted. The size bound counts results and errors, not the up to 1,000 buffered progress
+  frames per job.
+- **Only queued jobs and running playbook runs can be cancelled.**
+  `POST /api/v0/jobs/{id}/cancel` ends a queued job of any kind at once, releasing its
+  holds before its `cancelled` frame. A running playbook run stops at its next checkpoint:
+  within one 10 ms tick of the sandbox, or after the host call it is in returns. What it
+  committed before it stopped stays, and its logs so far reach the stream before the
+  `cancelled` frame. A running sync, model fetch, `up` or `down` cannot be cancelled
+  (`409 NOT_CANCELLABLE`): its blocking work could not be stopped, and a sync may already
+  have committed some of its transactions.
 - **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so
   the stream of a running playbook shows state changes and no log lines until the result.
 - **Shutdown abandons what is still running.** The server waits 10 s for running jobs,
   then ends every stream and exits; a job still running at the deadline is abandoned, and
   its work may be left half done (a sync commits per transaction, as it does on a failure).
-- **A job that hangs keeps its holds until the server restarts.** Its `DbLocks` holds and
-  its permit are released only when its work returns.
-- **Abandoned work is aborted only at exit.** Nothing cancels a running job; a job still
-  running when the shutdown grace period ends is dropped with the runtime. Its work is
+- **A job that cannot be cancelled keeps its holds while it hangs.** A running sync, model
+  fetch, `up` or `down` releases its `DbLocks` holds only when its work returns, or when
+  the server restarts.
+- **Abandoned work is aborted only at exit.** A job still running when the shutdown grace
+  period ends is dropped with the runtime, cancellable or not. Its work is
   then aborted asynchronously, and work already inside `spawn_blocking` cannot be
   aborted: it runs on while the process exits. Its `DbLocks` holds are released then,
   when no request can take them.
 - **A resume can start later than asked.** `Last-Event-ID` pointing at events already
   trimmed from the 1,000-event buffer resumes at the oldest event kept; the stream does not
   say how many were lost.
-- **A queued run can take a permit late in the grace period.** A playbook run waiting for
-  a `max_concurrent_runs` permit may get one just before the shutdown deadline, start, and
-  then be abandoned.
+- **Shutdown cancels the queued jobs.** As the server starts to drain, every job still
+  queued ends `cancelled` and its holds are released; no queued job starts during the
+  grace period.
 
 ## Knowledge reads
 
