@@ -63,10 +63,10 @@ where
         holds,
         permit,
     } = plan;
-    let (handle, record) = state.jobs.create(id, kind, database)?;
+    let (handle, record) = state.jobs.create(id, kind, database, holds, false)?;
     let run = Finisher {
         handle,
-        holds,
+        holds: Vec::new(),
         permit: None,
         work: None,
         finished: false,
@@ -81,17 +81,36 @@ where
     Fut: Future<Output = Result<JobResult, RuntimeError>> + Send + 'static,
 {
     if let Some(semaphore) = permit {
-        match semaphore.acquire_owned().await {
-            Ok(permit) => run.permit = Some(permit),
-            Err(_) => {
-                run.finish(Err(internal(
-                    "the job's permits were closed before it started",
-                )));
+        let Some(ended) = run.handle.notify() else {
+            run.finished = true;
+            return;
+        };
+        // The store's signal first: a job it ended before this task first ran never
+        // takes a permit, even a free one.
+        tokio::select! {
+            biased;
+            () = ended.notified() => {
+                run.finished = true;
                 return;
             }
+            acquired = semaphore.acquire_owned() => match acquired {
+                Ok(permit) => run.permit = Some(permit),
+                Err(_) => {
+                    run.finish(Err(internal(
+                        "the job's permits were closed before it started",
+                    )));
+                    return;
+                }
+            },
         }
     }
-    run.handle.running();
+    let Some(started) = run.handle.try_start() else {
+        // The store has ended the job, or will as it drains: its work never starts.
+        run.permit.take();
+        run.finished = true;
+        return;
+    };
+    run.holds = started.holds;
     let id = run.handle.id();
     let observer: Arc<dyn Observer> = Arc::new(JobObserver(run.handle.clone()));
     let task = tokio::spawn(async move { work(observer).await });
@@ -163,6 +182,7 @@ impl Drop for Finisher {
 mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use chrono::Utc;
@@ -176,7 +196,9 @@ mod tests {
 
     use super::*;
     use crate::config::ServerConfig;
-    use crate::jobs::{JobEvent, JobFrame, JobState, JobStatus, JobStore, SubscribeOutcome};
+    use crate::jobs::{
+        CancelOutcome, JobEvent, JobFrame, JobState, JobStatus, JobStore, SubscribeOutcome,
+    };
     use crate::locks::Holder;
     use crate::token::resolve_token;
 
@@ -562,11 +584,143 @@ mod tests {
     }
 
     /// A finisher over a fresh job on [`DB`] holding the plan's holds.
+    /// Waits, up to 5 s, until `alive` has no clone but this one: the job's task,
+    /// which owned the work closure holding the other, has exited.
+    async fn task_exited(alive: &Arc<()>) {
+        let exited = async {
+            while Arc::strong_count(alive) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), exited)
+            .await
+            .expect("the job's task exited");
+    }
+
+    /// Work that records whether it was ever called and keeps `alive` until dropped.
+    fn watched_work(
+        alive: &Arc<()>,
+        called: &Arc<AtomicBool>,
+    ) -> impl FnOnce(Arc<dyn Observer>) -> std::future::Ready<Result<JobResult, RuntimeError>>
+    + Send
+    + 'static {
+        let (alive, called) = (Arc::clone(alive), Arc::clone(called));
+        move |_| {
+            let _alive = alive;
+            called.store(true, Ordering::SeqCst);
+            std::future::ready(Ok(outcome()))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_queued_run_never_runs_its_work() {
+        let state = state();
+        let mut plan = sync_plan(&state);
+        plan.permit = Some(Arc::new(Semaphore::new(0)));
+        let id = plan.id;
+        let (alive, called) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+        start_job(&state, plan, watched_work(&alive, &called)).unwrap();
+        assert!(matches!(state.jobs.cancel(&id), CancelOutcome::Ended(_)));
+        task_exited(&alive).await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(state.locks.holders(Some(DB)).is_empty());
+        assert_eq!(state.jobs.get(&id).unwrap().status(), JobStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_permitless_job_cancelled_before_it_is_polled_never_runs() {
+        let state = state();
+        let plan = sync_plan(&state);
+        let id = plan.id;
+        let (alive, called) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+        start_job(&state, plan, watched_work(&alive, &called)).unwrap();
+        // A current-thread runtime: the job's task has not run yet.
+        assert!(matches!(state.jobs.cancel(&id), CancelOutcome::Ended(_)));
+        task_exited(&alive).await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(state.locks.holders(Some(DB)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_first_poll_is_not_lost() {
+        let state = state();
+        let mut plan = sync_plan(&state);
+        plan.permit = Some(Arc::new(Semaphore::new(0)));
+        let id = plan.id;
+        let (alive, called) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+        start_job(&state, plan, watched_work(&alive, &called)).unwrap();
+        // Cancelled before the task first waits; with no permit ever free, only the
+        // stored signal lets it exit.
+        assert!(matches!(state.jobs.cancel(&id), CancelOutcome::Ended(_)));
+        tokio::time::timeout(Duration::from_secs(5), task_exited(&alive))
+            .await
+            .expect("the job's task exited");
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_queued_run_leaves_the_permit_to_the_next() {
+        let state = state();
+        let runs = Arc::new(Semaphore::new(1));
+        let gate = Arc::new(Notify::new());
+        let plan_with_permit = || {
+            let id = JobId::new();
+            JobPlan {
+                id,
+                kind: JobKind::PlaybookRun,
+                database: None,
+                holds: Vec::new(),
+                permit: Some(Arc::clone(&runs)),
+            }
+        };
+        let first = plan_with_permit();
+        let first_id = first.id;
+        let open = Arc::clone(&gate);
+        start_job(&state, first, move |_| async move {
+            open.notified().await;
+            Ok(outcome())
+        })
+        .unwrap();
+        while runs.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        let cancelled = plan_with_permit();
+        let cancelled_id = cancelled.id;
+        start_job(&state, cancelled, |_| async { Ok(outcome()) }).unwrap();
+        let next = plan_with_permit();
+        let next_id = next.id;
+        start_job(&state, next, |_| async { Ok(outcome()) }).unwrap();
+        assert!(matches!(
+            state.jobs.cancel(&cancelled_id),
+            CancelOutcome::Ended(_)
+        ));
+        gate.notify_one();
+        let wait = async {
+            for id in [first_id, next_id] {
+                while state.jobs.get(&id).unwrap().state.is_active() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("both runs finished");
+        assert_eq!(
+            state.jobs.get(&next_id).unwrap().status(),
+            JobStatus::Succeeded
+        );
+        assert_eq!(
+            state.jobs.get(&cancelled_id).unwrap().status(),
+            JobStatus::Cancelled
+        );
+        assert_eq!(runs.available_permits(), 1);
+    }
+
     fn finisher(state: &AppState) -> (JobId, Finisher) {
         let plan = sync_plan(state);
         let (handle, _) = state
             .jobs
-            .create(plan.id, plan.kind, plan.database)
+            .create(plan.id, plan.kind, plan.database, Vec::new(), false)
             .unwrap();
         let run = Finisher {
             handle,

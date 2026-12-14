@@ -34,6 +34,8 @@ fn job(state: &AppState, database: Option<&str>) -> JobHandle {
             JobId::new(),
             JobKind::ModelFetch,
             database.map(str::to_string),
+            Vec::new(),
+            false,
         )
         .unwrap()
         .0
@@ -157,7 +159,7 @@ fn seqs(frames: &[Frame]) -> Vec<u64> {
 async fn lists_and_gets_jobs() {
     let state = app_state();
     let first = job(&state, Some("alpha"));
-    first.running();
+    first.try_start();
     first.finish(Ok(result()));
     let second = job(&state, Some("beta"));
 
@@ -262,7 +264,7 @@ async fn bad_job_id_is_400() {
 async fn events_stream_replays_then_ends_with_result() {
     let state = app_state();
     let handle = job(&state, None);
-    handle.running();
+    handle.try_start();
     warn(&handle, 1);
     warn(&handle, 2);
     let stream = open(&state, &events_path(&handle), None).await;
@@ -285,7 +287,7 @@ async fn events_stream_replays_then_ends_with_result() {
 async fn events_resume_after_last_event_id() {
     let state = app_state();
     let handle = job(&state, None);
-    handle.running();
+    handle.try_start();
     warn(&handle, 1);
     warn(&handle, 2);
     let stream = open(&state, &events_path(&handle), Some("2")).await;
@@ -301,7 +303,7 @@ async fn events_resume_after_last_event_id() {
 async fn odd_last_event_ids_are_tolerated() {
     let state = app_state();
     let handle = job(&state, None);
-    handle.running();
+    handle.try_start();
     warn(&handle, 1);
     let mut streams = Vec::new();
     for id in ["abc", "-1", "99999999999999999999999", "1000000"] {
@@ -322,7 +324,7 @@ async fn odd_last_event_ids_are_tolerated() {
 async fn events_for_a_finished_job_replay_and_close() {
     let state = app_state();
     let handle = job(&state, None);
-    handle.running();
+    handle.try_start();
     warn(&handle, 1);
     handle.finish(Err(failure()));
 
@@ -353,7 +355,7 @@ async fn sse_frames_carry_id_and_event_name() {
     let state = app_state();
     for finish in [Ok(result()), Err(failure())] {
         let handle = job(&state, None);
-        handle.running();
+        handle.try_start();
         warn(&handle, 1);
         handle.finish(finish);
         let stream = open(&state, &events_path(&handle), None).await;
@@ -399,7 +401,7 @@ async fn events_need_the_bearer_token() {
 async fn streams_end_when_shutdown_is_signalled() {
     let state = app_state();
     let handle = job(&state, None);
-    handle.running();
+    handle.try_start();
     warn(&handle, 1);
     let stream = open(&state, &events_path(&handle), None).await;
     assert_eq!(stream.status, 200);
