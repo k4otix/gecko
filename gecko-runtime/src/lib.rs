@@ -58,6 +58,7 @@ pub use cyber_gecko::detect::{
 pub use error::{ErrorCode, ErrorEnvelope, RuntimeError};
 pub use gecko_engine::db::router::TlsMode;
 pub use gecko_engine::db::surface::BeliefTierChange;
+pub use gecko_engine::sandbox::RunCancel;
 pub use gecko_engine::sandbox::engine::FailureKind;
 pub use gecko_engine::sandbox::wasm_executor::MAX_RUN_ARGS_LEN;
 pub use gecko_engine::syncer::bundle::SyncResult;
@@ -123,7 +124,7 @@ pub use ops::query::{
 };
 pub use ops::recall::{MAX_RECALL_CHUNKS, RecallChunk, RecallOpts, RecallOutcome, RecallRanking};
 pub use ops::run::{
-    ExecutionFailure, ExecutionOutcome, RunOutcome, check_run_args, parse_run_args,
+    ExecutionFailure, ExecutionOutcome, PlaybookRunExit, RunOutcome, check_run_args, parse_run_args,
 };
 pub use ops::runs::{
     DEFAULT_RUN_PAGE, MAX_RUN_ID_LEN, MAX_RUN_PAGE, RunDetail, RunListOpts, RunListOutcome,
