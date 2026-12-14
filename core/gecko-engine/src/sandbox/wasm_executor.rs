@@ -603,7 +603,7 @@ impl WasmExecutor {
         //    logs). No fs or network.
         let stdin = MemoryInputPipe::new(code.to_string());
         let stdout = MemoryOutputPipe::new(MAX_OUTPUT_LEN);
-        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES);
+        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES, None);
 
         let mut wasi_builder = WasiCtxBuilder::new();
         wasi_builder.stdin(stdin);
@@ -819,6 +819,7 @@ impl WasmExecutor {
                 Err((kind, message)) => fail(kind, message),
             }
         };
+        stderr.finish();
         let (logs, truncated) = stderr.logs();
         result.with_logs(logs, truncated)
     }
