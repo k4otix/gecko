@@ -429,3 +429,123 @@ async fn cancel_after_a_run_finished_is_200_unchanged() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, before);
 }
+
+/// The complete SSE blocks in `body`, as (event name, data).
+fn sse_blocks(body: &str) -> Vec<(String, Value)> {
+    let complete = match body.rfind("\n\n") {
+        Some(end) => &body[..end],
+        None => return Vec::new(),
+    };
+    complete
+        .split("\n\n")
+        .filter_map(|block| {
+            let mut event = None;
+            let mut data = None;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    event = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data = Some(serde_json::from_str(v.trim()).expect("JSON data"));
+                }
+            }
+            Some((event?, data?))
+        })
+        .collect()
+}
+
+/// Whether `value` holds, at any depth, a `playbook_log` event of `line`.
+fn holds_log(value: &Value, line: &str) -> bool {
+    match value {
+        Value::Object(map) => {
+            (map.get("name") == Some(&json!("playbook_log"))
+                && map.get("line") == Some(&json!(line)))
+                || map.values().any(|v| holds_log(v, line))
+        }
+        Value::Array(items) => items.iter().any(|v| holds_log(v, line)),
+        _ => false,
+    }
+}
+
+/// Reads `body` until `done` holds for its complete blocks, or it ends.
+async fn read_until(
+    body: &mut axum::body::Body,
+    text: &mut String,
+    done: impl Fn(&[(String, Value)]) -> bool,
+) -> bool {
+    use http_body_util::BodyExt;
+    loop {
+        if done(&sse_blocks(text)) {
+            return true;
+        }
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    text.push_str(std::str::from_utf8(&data).expect("UTF-8 frames"));
+                }
+            }
+            Some(Err(e)) => panic!("the event stream failed: {e}"),
+            None => return done(&sse_blocks(text)),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_playbooks_log_reaches_its_stream_before_it_ends() {
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let (status, body) = run(&state, &db.0, "playbooks/remember_then_loop", json!({})).await;
+    let id = accepted(status, &body);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v0/jobs/{id}/events"))
+        .header(header::HOST, format!("127.0.0.1:{}", common::PORT))
+        .header(header::AUTHORIZATION, format!("Bearer {}", common::TOKEN))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let res = gecko_server::app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let content_type = res.headers()[header::CONTENT_TYPE].to_str().unwrap();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "{content_type}"
+    );
+    let mut body = res.into_body();
+    let mut text = String::new();
+
+    let logged = tokio::time::timeout(
+        Duration::from_secs(20),
+        read_until(&mut body, &mut text, |blocks| {
+            blocks
+                .iter()
+                .any(|(event, data)| event == "progress" && holds_log(data, "looping"))
+        }),
+    )
+    .await
+    .expect("a playbook_log frame within 20 s");
+    assert!(logged, "{text}");
+    let record = state.jobs.get(&id).expect("the job exists");
+    assert!(
+        matches!(record.state, JobState::Running { .. }),
+        "{record:?}"
+    );
+
+    cancel(&state, id).await;
+    let record = finished(&state, id).await;
+    assert!(
+        matches!(record.state, JobState::Cancelled { .. }),
+        "{record:?}"
+    );
+    let ended = tokio::time::timeout(
+        END,
+        read_until(&mut body, &mut text, |blocks| {
+            blocks.last().is_some_and(|(event, _)| event == "cancelled")
+        }),
+    )
+    .await
+    .expect("the stream ends");
+    assert!(ended, "{text}");
+}

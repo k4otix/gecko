@@ -881,8 +881,12 @@ lands in the `llm` or `tool-derived` tier.
   frame. A running sync, model fetch, `up` or `down` cannot be cancelled
   (`409 NOT_CANCELLABLE`): its blocking work could not be stopped, and a sync may already
   have committed some of its transactions.
-- **A playbook run's logs arrive at the end.** The run reports its logs when it finishes, so
-  the stream of a running playbook shows state changes and no log lines until the result.
+- **A burst of log lines can outrun a live stream.** A running playbook's lines reach its
+  stream as the guest writes them, and the cut notice as soon as the 1 MiB or 10,000-line
+  cap is hit. A job buffers at most 1,000 frames and a live subscriber's channel holds 256,
+  so a playbook that logs thousands of lines at once can leave a lagged subscriber, which
+  resubscribes from the buffer, missing frames the buffer already evicted. The job's
+  result keeps every kept line.
 - **Shutdown abandons what is still running.** The server waits 10 s for running jobs,
   then ends every stream and exits; a job still running at the deadline is abandoned, and
   its work may be left half done (a sync commits per transaction, as it does on a failure).
