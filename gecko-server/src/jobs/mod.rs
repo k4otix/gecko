@@ -10,7 +10,7 @@ pub use model::{
     JobSummary,
 };
 pub use observer::JobObserver;
-pub use runner::{Accepted, JobPlan, start_job};
+pub use runner::{Accepted, JobContext, JobExit, JobPlan, start_cancellable_job, start_job};
 pub use store::{
     BUFFER_CAPACITY, CancelOutcome, DEFAULT_BROADCAST_CAPACITY, FINISHED_RETENTION, JobHandle,
     JobStore, MAX_ACTIVE_JOBS, MAX_FINISHED_JOBS, SWEEP_INTERVAL, Started, SubscribeOutcome,

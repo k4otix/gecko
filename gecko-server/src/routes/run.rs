@@ -1,10 +1,8 @@
 //! The playbook run route, each run a job holding its database shared and one of
 //! the server's run permits while it executes.
 
-use std::sync::Arc;
-
 use axum::extract::State;
-use gecko_runtime::{Database, Observer, RuntimeError, check_run_args};
+use gecko_runtime::{Database, PlaybookRunExit, RuntimeError, check_run_args};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -12,7 +10,10 @@ use serde_json::{Map, Value};
 use crate::db::PlainDb;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
-use crate::jobs::{Accepted, JobId, JobKind, JobPlan, JobRecord, JobResult, start_job};
+use crate::jobs::{
+    Accepted, JobContext, JobExit, JobId, JobKind, JobPlan, JobRecord, JobResult,
+    start_cancellable_job,
+};
 use crate::locks::Holder;
 use crate::openapi::{ApiRouter, Op};
 use crate::routes::{IdQuery, required_id};
@@ -57,17 +58,24 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
     )
 }
 
-/// A run's work: executes `concept_id` on `db` with `args`, reporting to `obs`.
+/// A run's work: executes `concept_id` on `db` with `args`, reporting to the job's
+/// observer and stopping when the job is cancelled.
 async fn run_work(
     db: Database,
     concept_id: String,
     args: Option<Map<String, Value>>,
-    obs: Arc<dyn Observer>,
-) -> Result<JobResult, RuntimeError> {
-    db.with_observer(obs)
-        .run_playbook(&concept_id, args.as_ref())
-        .await
-        .map(JobResult::PlaybookRun)
+    ctx: JobContext,
+) -> Result<JobExit, RuntimeError> {
+    let exit = db
+        .with_observer(ctx.observer)
+        .run_playbook_cancellable(&concept_id, args.as_ref(), &ctx.cancel)
+        .await?;
+    Ok(match exit {
+        PlaybookRunExit::Completed(outcome) => {
+            JobExit::Done(Box::new(JobResult::PlaybookRun(*outcome)))
+        }
+        PlaybookRunExit::Cancelled => JobExit::Cancelled,
+    })
 }
 
 async fn run(
@@ -93,8 +101,8 @@ async fn run(
         holds: vec![hold],
         permit: Some(state.runs.clone()),
     };
-    start_job(&state, plan, move |obs| {
-        run_work(db, concept_id, body.args, obs)
+    start_cancellable_job(&state, plan, move |ctx| {
+        run_work(db, concept_id, body.args, ctx)
     })
     .map(Accepted)
 }

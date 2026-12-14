@@ -1860,6 +1860,13 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
     add(
         "ApiErrorBody",
+        envelope(ApiError::server(
+            ServerErrorCode::NotCancellable,
+            "a running sync_okf job cannot be cancelled",
+        )),
+    );
+    add(
+        "ApiErrorBody",
         envelope(
             Conflict {
                 holders: vec![

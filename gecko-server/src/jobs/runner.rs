@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use gecko_runtime::{ErrorCode, ErrorEnvelope, Observer, RuntimeError};
+use gecko_runtime::{ErrorCode, ErrorEnvelope, Observer, RunCancel, RuntimeError};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
-use super::model::{JobId, JobKind, JobRecord, JobResult};
+use super::model::{JobId, JobKind, JobOutcome, JobRecord, JobResult};
 use super::observer::JobObserver;
 use super::store::JobHandle;
 use crate::error::ApiError;
@@ -56,6 +56,63 @@ where
     F: FnOnce(Arc<dyn Observer>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<JobResult, RuntimeError>> + Send + 'static,
 {
+    spawn_job(state, plan, false, |observer, _| async move {
+        match work(observer).await {
+            Ok(result) => JobOutcome::Succeeded(result),
+            Err(error) => JobOutcome::Failed(error.to_envelope()),
+        }
+    })
+}
+
+/// What a cancellable job's work is given: its progress observer and its cancel.
+pub struct JobContext {
+    pub observer: Arc<dyn Observer>,
+    pub cancel: Arc<RunCancel>,
+}
+
+/// How a cancellable job's work ended.
+#[derive(Debug)]
+pub enum JobExit {
+    Done(Box<JobResult>),
+    /// The work stopped because the job's cancel was requested.
+    Cancelled,
+}
+
+/// [`start_job`] for work that can stop when cancelled while it runs: a cancel of
+/// the running job requests its [`JobContext::cancel`], and the job ends
+/// `cancelled` when the work returns [`JobExit::Cancelled`].
+pub fn start_cancellable_job<F, Fut>(
+    state: &AppState,
+    plan: JobPlan,
+    work: F,
+) -> Result<JobRecord, ApiError>
+where
+    F: FnOnce(JobContext) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<JobExit, RuntimeError>> + Send + 'static,
+{
+    spawn_job(state, plan, true, |observer, cancel| async move {
+        let Some(cancel) = cancel else {
+            return JobOutcome::Failed(internal("a cancellable job started without its cancel"));
+        };
+        match work(JobContext { observer, cancel }).await {
+            Ok(JobExit::Done(result)) => JobOutcome::Succeeded(*result),
+            Ok(JobExit::Cancelled) => JobOutcome::Cancelled,
+            Err(error) => JobOutcome::Failed(error.to_envelope()),
+        }
+    })
+}
+
+/// Registers the job and spawns [`run_job`] over `work`.
+fn spawn_job<W, Fut>(
+    state: &AppState,
+    plan: JobPlan,
+    cancellable: bool,
+    work: W,
+) -> Result<JobRecord, ApiError>
+where
+    W: FnOnce(Arc<dyn Observer>, Option<Arc<RunCancel>>) -> Fut + Send + 'static,
+    Fut: Future<Output = JobOutcome> + Send + 'static,
+{
     let JobPlan {
         id,
         kind,
@@ -63,7 +120,7 @@ where
         holds,
         permit,
     } = plan;
-    let (handle, record) = state.jobs.create(id, kind, database, holds, false)?;
+    let (handle, record) = state.jobs.create(id, kind, database, holds, cancellable)?;
     let run = Finisher {
         handle,
         holds: Vec::new(),
@@ -75,10 +132,10 @@ where
     Ok(record)
 }
 
-async fn run_job<F, Fut>(mut run: Finisher, permit: Option<Arc<Semaphore>>, work: F)
+async fn run_job<W, Fut>(mut run: Finisher, permit: Option<Arc<Semaphore>>, work: W)
 where
-    F: FnOnce(Arc<dyn Observer>) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<JobResult, RuntimeError>> + Send + 'static,
+    W: FnOnce(Arc<dyn Observer>, Option<Arc<RunCancel>>) -> Fut + Send + 'static,
+    Fut: Future<Output = JobOutcome> + Send + 'static,
 {
     if let Some(semaphore) = permit {
         let Some(ended) = run.handle.notify() else {
@@ -96,7 +153,7 @@ where
             acquired = semaphore.acquire_owned() => match acquired {
                 Ok(permit) => run.permit = Some(permit),
                 Err(_) => {
-                    run.finish(Err(internal(
+                    run.finish(JobOutcome::Failed(internal(
                         "the job's permits were closed before it started",
                     )));
                     return;
@@ -113,18 +170,18 @@ where
     run.holds = started.holds;
     let id = run.handle.id();
     let observer: Arc<dyn Observer> = Arc::new(JobObserver(run.handle.clone()));
-    let task = tokio::spawn(async move { work(observer).await });
+    let cancel = started.cancel;
+    let task = tokio::spawn(async move { work(observer, cancel).await });
     run.work = Some(task.abort_handle());
     let outcome = match task.await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(error)) => Err(error.to_envelope()),
+        Ok(outcome) => outcome,
         Err(error) if error.is_panic() => {
             tracing::error!(job = %id, %error, "job work panicked");
-            Err(internal("the job's work panicked"))
+            JobOutcome::Failed(internal("the job's work panicked"))
         }
         Err(error) => {
-            tracing::error!(job = %id, %error, "job work was cancelled");
-            Err(internal("the job's work was cancelled"))
+            tracing::error!(job = %id, %error, "job work was aborted");
+            JobOutcome::Failed(internal("the job's work was aborted"))
         }
     };
     run.finish(outcome);
@@ -159,7 +216,7 @@ struct Finisher {
 impl Finisher {
     /// Releases the permit and holds, then records `outcome` and emits the
     /// terminal frame.
-    fn finish(&mut self, outcome: Result<JobResult, ErrorEnvelope>) {
+    fn finish(&mut self, outcome: JobOutcome) {
         self.permit.take();
         self.holds.clear();
         self.handle.finish(outcome);
@@ -173,7 +230,9 @@ impl Drop for Finisher {
             if let Some(work) = self.work.take() {
                 work.abort();
             }
-            self.finish(Err(internal("the job was abandoned before it finished")));
+            self.finish(JobOutcome::Failed(internal(
+                "the job was abandoned before it finished",
+            )));
         }
     }
 }
@@ -716,15 +775,155 @@ mod tests {
         assert_eq!(runs.available_permits(), 1);
     }
 
+    /// Cancellable work that waits until its cancel is requested, then returns
+    /// `exit`.
+    fn stopping_work(
+        exit: JobExit,
+    ) -> impl FnOnce(
+        JobContext,
+    ) -> futures_util::future::BoxFuture<'static, Result<JobExit, RuntimeError>>
+    + Send
+    + 'static {
+        move |ctx: JobContext| {
+            Box::pin(async move {
+                while !ctx.cancel.is_requested() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(exit)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellable_work_returning_cancelled_ends_cancelled() {
+        let mut state = state();
+        let locks = state.locks.clone();
+        let seen: Arc<StdMutex<Vec<usize>>> = Arc::default();
+        let log = seen.clone();
+        state.jobs = JobStore::with_clock(Arc::new(move || {
+            log.lock().unwrap().push(locks.holders(Some(DB)).len());
+            Utc::now()
+        }));
+        let plan = sync_plan(&state);
+        let id = plan.id;
+        start_cancellable_job(&state, plan, stopping_work(JobExit::Cancelled)).unwrap();
+        while state.jobs.get(&id).unwrap().status() != JobStatus::Running {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut rx = state
+            .jobs
+            .subscribe(&id, None)
+            .and_then(SubscribeOutcome::into_stream)
+            .and_then(|sub| sub.live)
+            .expect("the job is active");
+        assert!(matches!(
+            state.jobs.cancel(&id),
+            CancelOutcome::Requested(_)
+        ));
+        let terminal = loop {
+            let event = rx.recv().await.expect("events up to the terminal frame");
+            if event.is_terminal() {
+                break event;
+            }
+        };
+        assert!(matches!(terminal.frame, JobFrame::Cancelled { .. }));
+        // The finish is the last clock read, and it saw no hold.
+        assert_eq!(seen.lock().unwrap().last(), Some(&0));
+        assert!(state.locks.holders(Some(DB)).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellable_work_that_returns_done_after_a_cancel_succeeds() {
+        let state = state();
+        let plan = sync_plan(&state);
+        let id = plan.id;
+        start_cancellable_job(
+            &state,
+            plan,
+            stopping_work(JobExit::Done(Box::new(outcome()))),
+        )
+        .unwrap();
+        while state.jobs.get(&id).unwrap().status() != JobStatus::Running {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(matches!(
+            state.jobs.cancel(&id),
+            CancelOutcome::Requested(_)
+        ));
+        let (events, _) = follow(&state, id).await;
+        assert!(matches!(
+            events.last().unwrap().frame,
+            JobFrame::Result { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_cancels_of_one_run_end_it_once() {
+        let state = state();
+        let plan = sync_plan(&state);
+        let id = plan.id;
+        let gate = Arc::new(Notify::new());
+        let open = Arc::clone(&gate);
+        start_cancellable_job(&state, plan, move |ctx: JobContext| async move {
+            open.notified().await;
+            assert!(ctx.cancel.is_requested());
+            Ok(JobExit::Cancelled)
+        })
+        .unwrap();
+        while state.jobs.get(&id).unwrap().status() != JobStatus::Running {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(matches!(
+            state.jobs.cancel(&id),
+            CancelOutcome::Requested(_)
+        ));
+        assert!(matches!(
+            state.jobs.cancel(&id),
+            CancelOutcome::Requested(_)
+        ));
+        gate.notify_one();
+        let (events, _) = follow(&state, id).await;
+        assert_eq!(events.iter().filter(|e| e.is_terminal()).count(), 1);
+        assert_eq!(state.jobs.get(&id).unwrap().status(), JobStatus::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_running_job_started_by_start_job_is_not_cancellable() {
+        let state = state();
+        let plan = sync_plan(&state);
+        let id = plan.id;
+        let gate = Arc::new(Notify::new());
+        let open = Arc::clone(&gate);
+        start_job(&state, plan, move |_| async move {
+            open.notified().await;
+            Ok(outcome())
+        })
+        .unwrap();
+        while state.jobs.get(&id).unwrap().status() != JobStatus::Running {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(matches!(
+            state.jobs.cancel(&id),
+            CancelOutcome::NotCancellable(JobKind::SyncOkf)
+        ));
+        assert_eq!(state.locks.holders(Some(DB)).len(), 1);
+        gate.notify_one();
+        let (events, _) = follow(&state, id).await;
+        assert!(matches!(
+            events.last().unwrap().frame,
+            JobFrame::Result { .. }
+        ));
+    }
+
     fn finisher(state: &AppState) -> (JobId, Finisher) {
         let plan = sync_plan(state);
         let (handle, _) = state
             .jobs
-            .create(plan.id, plan.kind, plan.database, Vec::new(), false)
+            .create(plan.id, plan.kind, plan.database, plan.holds, false)
             .unwrap();
         let run = Finisher {
             handle,
-            holds: plan.holds,
+            holds: Vec::new(),
             permit: None,
             work: None,
             finished: false,
@@ -766,11 +965,11 @@ mod tests {
         let started = Arc::new(Notify::new());
         let signal_started = started.clone();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-        let outer = tokio::spawn(run_job(run, None, move |_| async move {
+        let outer = tokio::spawn(run_job(run, None, move |_, _| async move {
             let _signal = DropSignal(Some(dropped_tx));
             signal_started.notify_one();
             std::future::pending::<()>().await;
-            Ok(outcome())
+            JobOutcome::Succeeded(outcome())
         }));
         tokio::time::timeout(Duration::from_secs(10), started.notified())
             .await

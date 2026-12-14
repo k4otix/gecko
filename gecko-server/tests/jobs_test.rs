@@ -416,3 +416,85 @@ async fn streams_end_when_shutdown_is_signalled() {
     );
     assert!(state.jobs.get(&handle.id()).unwrap().state.is_active());
 }
+
+/// A job created straight in the store, cancellable while running when `cancellable`.
+fn job_in(state: &AppState, cancellable: bool) -> JobHandle {
+    state
+        .jobs
+        .create(
+            JobId::new(),
+            JobKind::PlaybookRun,
+            None,
+            Vec::new(),
+            cancellable,
+        )
+        .unwrap()
+        .0
+}
+
+async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
+    send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v0/jobs/{id}/cancel"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cancel_of_an_unknown_job_is_404() {
+    let state = app_state();
+    let (status, body) = cancel(&state, JobId::new()).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn cancel_of_a_queued_job_is_200_cancelled() {
+    let state = app_state();
+    let h = job_in(&state, false);
+    let (status, body) = cancel(&state, h.id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "cancelled");
+    assert!(body.get("started_at").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn cancel_of_a_running_non_cancellable_job_is_409() {
+    let state = app_state();
+    let h = job_in(&state, false);
+    let _started = h.try_start().expect("started");
+    let (status, body) = cancel(&state, h.id()).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_CANCELLABLE");
+    assert_eq!(
+        state.jobs.get(&h.id()).unwrap().status(),
+        gecko_server::jobs::JobStatus::Running
+    );
+}
+
+#[tokio::test]
+async fn cancel_of_a_running_cancellable_job_is_202_running() {
+    let state = app_state();
+    let h = job_in(&state, true);
+    let started = h.try_start().expect("started");
+    for _ in 0..2 {
+        let (status, body) = cancel(&state, h.id()).await;
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["status"], "running");
+    }
+    assert!(started.cancel.unwrap().is_requested());
+}
+
+#[tokio::test]
+async fn cancel_of_a_finished_job_is_200_unchanged() {
+    let state = app_state();
+    let h = job_in(&state, false);
+    let _started = h.try_start().expect("started");
+    h.finish(Ok::<_, ErrorEnvelope>(result()));
+    let before = serde_json::to_value(state.jobs.get(&h.id()).unwrap()).unwrap();
+    let (status, body) = cancel(&state, h.id()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, before);
+}
