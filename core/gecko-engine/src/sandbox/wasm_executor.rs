@@ -31,6 +31,7 @@ use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 
 use super::cache_dir::check_cache_dir;
+use super::cancel::RunCancel;
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
 use super::log_pipe::{CappedLogPipe, MAX_LOG_LEN, MAX_LOG_LINES};
 
@@ -95,12 +96,75 @@ pub struct SandboxRun<'a> {
     /// When raised after a host call reaches the extension callback, the guest
     /// stops there with a trap.
     pub stop: Option<&'a Arc<AtomicBool>>,
+    /// When requested, the run stops at its next checkpoint: at entry, at an epoch
+    /// tick, or before or after a host call.
+    pub cancel: Option<&'a Arc<RunCancel>>,
 }
 
 /// The trap a host call raises when the run's stop flag is up after it.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct RunStopped(String);
+
+/// The trap a checkpoint raises when the run's cancel is requested.
+#[derive(Debug, thiserror::Error)]
+#[error("the run was cancelled")]
+struct RunCancelled;
+
+/// What the epoch callback does at a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tick {
+    /// The run is past its deadline.
+    Timeout,
+    /// The run's cancel is requested.
+    Cancel,
+    /// The guest yields its worker and resumes.
+    Yield,
+}
+
+/// The tick's decision: a run past its deadline is a timeout even when a cancel is
+/// requested too.
+fn tick(now: std::time::Instant, deadline: std::time::Instant, cancel: Option<&RunCancel>) -> Tick {
+    if now >= deadline {
+        Tick::Timeout
+    } else if cancel.is_some_and(RunCancel::is_requested) {
+        Tick::Cancel
+    } else {
+        Tick::Yield
+    }
+}
+
+/// Whether a host call may reach the extension callback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallGate {
+    Proceed,
+    /// Refused with a reply the guest sees.
+    Refuse(String),
+    /// The run's cancel is requested: the guest stops here.
+    Cancelled,
+}
+
+/// Checks a host call's names, then its scope (S3), then the run's cancel, so an
+/// ungranted call is refused as ungranted whatever the cancel says.
+fn call_gate(scopes: &[Scope], ext: &str, func: &str, cancel: Option<&RunCancel>) -> CallGate {
+    // A name that could never be a scope half is refused first, so no two calls can
+    // share one scope.
+    if !is_scope_part(ext) || !is_scope_part(func) {
+        return CallGate::Refuse(
+            "the extension and function names must be non-empty, with no ':' or whitespace"
+                .to_string(),
+        );
+    }
+    // S3: default-deny, checked before the args are read, so an ungranted call
+    // learns nothing about its payload.
+    if !scopes.iter().any(|s| s.grants(ext, func)) {
+        return CallGate::Refuse(format!("scope '{ext}:{func}' not granted to this concept"));
+    }
+    if cancel.is_some_and(RunCancel::is_requested) {
+        return CallGate::Cancelled;
+    }
+    CallGate::Proceed
+}
 
 /// Why a guest-supplied string could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +373,8 @@ struct ExecutorCtx {
     /// The run's stop flag, checked after every host call that reached the
     /// extension callback.
     stop: Option<Arc<AtomicBool>>,
+    /// The run's cancel, checked before and after every host call that passes S3.
+    cancel: Option<Arc<RunCancel>>,
 }
 
 /// The environment variable naming a directory for the guest's compile cache. It
@@ -468,12 +534,23 @@ impl WasmExecutor {
             timeout_ms,
             args,
             stop,
+            cancel,
         } = run;
         let start_time = std::time::Instant::now();
         let elapsed_ms = || u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0);
         let fail = |kind: FailureKind, msg: String| {
             ExecutionResult::failed(kind, msg, serde_json::Value::Null, elapsed_ms())
         };
+        let cancelled = || {
+            if let Some(cancel) = cancel {
+                cancel.mark_stopped();
+            }
+            fail(FailureKind::Trap, RunCancelled.to_string())
+        };
+
+        if cancel.is_some_and(|c| c.is_requested()) {
+            return cancelled();
+        }
 
         if let Some(t) = timeout_ms
             && !(1..=MAX_TIMEOUT_MS).contains(&t)
@@ -550,6 +627,7 @@ impl WasmExecutor {
             extension_callback,
             pending_reply: None,
             stop: stop.cloned(),
+            cancel: cancel.cloned(),
         };
         let mut store = Store::new(&self.guest.engine, ctx);
         store.limiter(|ctx| &mut ctx.limits);
@@ -561,14 +639,18 @@ impl WasmExecutor {
         // drivers run before the guest resumes.
         let deadline = start_time + Duration::from_millis(timeout_ms);
         store.set_epoch_deadline(1);
-        store.epoch_deadline_callback(move |_| {
-            if std::time::Instant::now() >= deadline {
-                Ok(UpdateDeadline::Interrupt)
-            } else {
-                Ok(UpdateDeadline::YieldCustom(
+        store.epoch_deadline_callback(move |ctx| {
+            match tick(
+                std::time::Instant::now(),
+                deadline,
+                ctx.data().cancel.as_deref(),
+            ) {
+                Tick::Timeout => Ok(UpdateDeadline::Interrupt),
+                Tick::Cancel => Err(wasmtime::Error::new(RunCancelled)),
+                Tick::Yield => Ok(UpdateDeadline::YieldCustom(
                     1,
                     Box::pin(tokio::task::yield_now()),
-                ))
+                )),
             }
         });
 
@@ -601,6 +683,7 @@ impl WasmExecutor {
                     let memory = guest_memory(&mut caller)?;
 
                     let mut called = None;
+                    let mut cancelled_before = false;
                     let res: Result<String, String> = (|| {
                         let mem = memory.data(&caller);
                         let ext_name =
@@ -610,25 +693,19 @@ impl WasmExecutor {
                             read_guest_str(mem, func_name_ptr, func_name_len, MAX_IMPORT_NAME_LEN)
                                 .map_err(|e| read_error("the function name", "256 bytes", e))?;
 
-                        // A name that could never be a scope half is refused first,
-                        // so no two calls can share one scope.
-                        if !is_scope_part(ext_name) || !is_scope_part(func_name) {
-                            return Err("the extension and function names must be non-empty, \
-                                 with no ':' or whitespace"
-                                .to_string());
-                        }
-
-                        // S3: default-deny, checked before the args are read, so an
-                        // ungranted call learns nothing about its payload.
-                        if !caller
-                            .data()
-                            .allowed_scopes
-                            .iter()
-                            .any(|s| s.grants(ext_name, func_name))
-                        {
-                            return Err(format!(
-                                "scope '{ext_name}:{func_name}' not granted to this concept"
-                            ));
+                        let data = caller.data();
+                        match call_gate(
+                            &data.allowed_scopes,
+                            ext_name,
+                            func_name,
+                            data.cancel.as_deref(),
+                        ) {
+                            CallGate::Proceed => {}
+                            CallGate::Refuse(reply) => return Err(reply),
+                            CallGate::Cancelled => {
+                                cancelled_before = true;
+                                return Err(String::new());
+                            }
                         }
 
                         let args_json =
@@ -643,14 +720,27 @@ impl WasmExecutor {
                         called = Some(format!("{ext_name}.{func_name}"));
                         callback(ext_name, func_name, args).map(|v| v.to_string())
                     })();
+                    if cancelled_before {
+                        return Err(wasmtime::Error::new(RunCancelled));
+                    }
 
-                    // A raised stop flag ends the run at the call that raised it.
+                    // A raised stop flag ends the run at the call that raised it; it
+                    // is checked before the cancel, so a lost server wins.
                     if let (Some(call), Some(stop)) = (&called, &caller.data().stop)
                         && stop.load(Ordering::SeqCst)
                     {
                         return Err(wasmtime::Error::new(RunStopped(format!(
                             "{call}: the run was stopped by the host"
                         ))));
+                    }
+                    if called.is_some()
+                        && caller
+                            .data()
+                            .cancel
+                            .as_deref()
+                            .is_some_and(RunCancel::is_requested)
+                    {
+                        return Err(wasmtime::Error::new(RunCancelled));
                     }
                     let (bytes, ret) = stash_outcome(res);
                     caller.data_mut().pending_reply = Some(bytes);
@@ -711,6 +801,8 @@ impl WasmExecutor {
                 )
             } else if let Some(stopped) = e.downcast_ref::<RunStopped>() {
                 fail(FailureKind::Trap, stopped.to_string())
+            } else if e.downcast_ref::<RunCancelled>().is_some() {
+                cancelled()
             } else if stdout.contents().len() >= MAX_OUTPUT_LEN {
                 // A full pipe refuses the guest's write, and the guest aborts on it.
                 fail(
@@ -759,6 +851,7 @@ mod tests {
                     timeout_ms,
                     args: None,
                     stop: None,
+                    cancel: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -852,6 +945,7 @@ mod tests {
                     timeout_ms: None,
                     args: None,
                     stop: Some(&stop),
+                    cancel: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -969,6 +1063,7 @@ gecko.callExtension("t", "f", {});
                     timeout_ms: None,
                     args: None,
                     stop: Some(stop),
+                    cancel: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -994,6 +1089,170 @@ gecko.callExtension("t", "f", {});
         let (r, calls) = catch_and_retry(&stop, false, Ok(serde_json::json!({}))).await;
         assert!(r.success(), "{:?}", r.error());
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn tick_checks_the_timeout_before_the_cancel() {
+        let now = std::time::Instant::now();
+        let raised = RunCancel::default();
+        raised.request();
+        let earlier = now - Duration::from_millis(1);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(tick(now, earlier, Some(&raised)), Tick::Timeout);
+        assert_eq!(tick(now, later, Some(&raised)), Tick::Cancel);
+        assert_eq!(tick(now, later, Some(&RunCancel::default())), Tick::Yield);
+        assert_eq!(tick(now, later, None), Tick::Yield);
+    }
+
+    #[test]
+    fn call_gate_refuses_an_ungranted_call_before_checking_cancel() {
+        let scopes = [Scope::parse("ext:a").unwrap()];
+        let raised = RunCancel::default();
+        raised.request();
+        assert_eq!(
+            call_gate(&scopes, "ext", "b", Some(&raised)),
+            CallGate::Refuse("scope 'ext:b' not granted to this concept".to_string())
+        );
+        assert_eq!(
+            call_gate(&scopes, "bad name", "b", Some(&raised)),
+            CallGate::Refuse(
+                "the extension and function names must be non-empty, with no ':' or whitespace"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            call_gate(&scopes, "ext", "a", Some(&raised)),
+            CallGate::Cancelled
+        );
+        assert_eq!(call_gate(&scopes, "ext", "a", None), CallGate::Proceed);
+        assert_eq!(
+            call_gate(&scopes, "ext", "a", Some(&RunCancel::default())),
+            CallGate::Proceed
+        );
+    }
+
+    /// Runs `code` with scope `t:f` granted, `cancel`, `stop` and `cb`.
+    async fn evaluate_cancellable(
+        code: &str,
+        timeout_ms: Option<u64>,
+        cancel: &Arc<RunCancel>,
+        stop: Option<&Arc<AtomicBool>>,
+        cb: Option<ExtensionCallback>,
+    ) -> ExecutionResult {
+        WasmExecutor::new()
+            .unwrap()
+            .evaluate(
+                SandboxRun {
+                    code,
+                    scopes: &["t:f".to_string()],
+                    timeout_ms,
+                    args: None,
+                    stop,
+                    cancel: Some(cancel),
+                },
+                Uuid::new_v4(),
+                &HostImports::default(),
+                cb,
+            )
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_raised_cancel_stops_a_spinning_guest() {
+        let cancel = Arc::new(RunCancel::default());
+        // The guest's one host call marks it running; the cancel is raised after
+        // that, so it lands on an epoch tick and not on the entry checkpoint.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (signal, raiser) = (Arc::clone(&started), Arc::clone(&cancel));
+        tokio::spawn(async move {
+            signal.notified().await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            raiser.request();
+        });
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            started.notify_one();
+            Ok(serde_json::json!({}))
+        });
+        let run = evaluate_cancellable(
+            r#"gecko.callExtension("t", "f", {}); console.log("before"); while (true) {}"#,
+            Some(60_000),
+            &cancel,
+            None,
+            Some(cb),
+        );
+        let r = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the cancel stopped the guest");
+        assert_eq!(r.failure_kind(), Some(FailureKind::Trap), "{:?}", r.error());
+        assert_eq!(r.error(), Some("the run was cancelled"));
+        assert_eq!(r.logs, owned(&["before"]));
+        assert!(cancel.stopped());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_raised_before_the_run_stops_it_at_entry() {
+        let cancel = Arc::new(RunCancel::default());
+        cancel.request();
+        let r =
+            evaluate_cancellable(r#"console.log("ran"); ({})"#, None, &cancel, None, None).await;
+        assert_eq!(r.failure_kind(), Some(FailureKind::Trap), "{:?}", r.error());
+        assert_eq!(r.error(), Some("the run was cancelled"));
+        assert!(r.logs.is_empty(), "{:?}", r.logs);
+        assert!(cancel.stopped());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_raised_during_a_host_call_stops_after_it() {
+        let cancel = Arc::new(RunCancel::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (seen, raiser) = (Arc::clone(&calls), Arc::clone(&cancel));
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            raiser.request();
+            Ok(serde_json::json!({ "ok": true }))
+        });
+        let r = evaluate_cancellable(
+            r#"gecko.callExtension("t", "f", {}); console.log("after"); ({})"#,
+            None,
+            &cancel,
+            None,
+            Some(cb),
+        )
+        .await;
+        assert_eq!(r.error(), Some("the run was cancelled"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(r.logs.is_empty(), "{:?}", r.logs);
+        assert!(cancel.stopped());
+    }
+
+    #[tokio::test]
+    async fn a_lost_server_wins_over_a_cancel_at_the_same_call() {
+        let cancel = Arc::new(RunCancel::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (raiser, flag) = (Arc::clone(&cancel), Arc::clone(&stop));
+        let cb: ExtensionCallback = Arc::new(move |_, _, _| {
+            raiser.request();
+            flag.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        });
+        let r = evaluate_cancellable(
+            r#"gecko.callExtension("t", "f", {}); ({})"#,
+            None,
+            &cancel,
+            Some(&stop),
+            Some(cb),
+        )
+        .await;
+        assert_eq!(r.error(), Some("t.f: the run was stopped by the host"));
+        assert!(!cancel.stopped());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_never_raised_changes_nothing() {
+        let cancel = Arc::new(RunCancel::default());
+        let r = evaluate_cancellable("({ result: 1 })", None, &cancel, None, None).await;
+        assert!(r.success(), "{:?}", r.error());
+        assert!(!cancel.stopped());
     }
 
     #[tokio::test]
@@ -1193,6 +1452,7 @@ gecko.callExtension("t", "f", {});
                         timeout_ms: Some(500),
                         args: None,
                         stop: None,
+                        cancel: None,
                     },
                     Uuid::new_v4(),
                     &HostImports::default(),

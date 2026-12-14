@@ -575,6 +575,7 @@ impl Database {
             timeout_ms: playbook.timeout_ms,
             args,
             stop: Some(store.stop_flag()),
+            cancel: None,
         };
         let executed = pipeline::execute_playbook(
             &run,
