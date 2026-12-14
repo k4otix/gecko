@@ -620,3 +620,136 @@ async fn a_refused_playbook_query_is_internal() {
     let one = db.playbook("playbooks/x").await.unwrap_err();
     assert!(matches!(one, RuntimeError::Internal { .. }), "{one:?}");
 }
+
+/// Records every runtime event it is sent.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<gecko_runtime::RuntimeEvent>>);
+
+impl Recorder {
+    fn events(&self) -> Vec<gecko_runtime::RuntimeEvent> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl gecko_runtime::Observer for Recorder {
+    fn event(&self, event: gecko_runtime::RuntimeEvent) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+}
+
+/// A playbook that logs, writes one episode, then spins until it is stopped.
+const REMEMBER_THEN_LOOP: PlaybookFile<'static> = (
+    "remember_then_loop",
+    "scopes: [mem:remember]\ntimeout-ms: 60000\n",
+    r#"console.log("looping"); mem.remember("before the cancel"); while (true) {}"#,
+);
+
+/// How many episodes `db` holds.
+async fn episodes(db: &Database) -> usize {
+    let out = db
+        .query("match $e isa episode; select $e;", QueryOpts::default())
+        .await
+        .expect("query episodes");
+    match out.payload {
+        QueryPayload::Rows { rows } => rows.len(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// A synced database holding `remember_then_loop` and `echo`.
+async fn cancel_bundle(tmp: &Path) -> (Database, Cleanup) {
+    let name = unique("gecko_cancel");
+    let cleanup = Cleanup(name.clone());
+    let okf = write_bundle(
+        tmp,
+        &name,
+        &[REMEMBER_THEN_LOOP, ("echo", "", "({ echoed: 1 })")],
+    );
+    let db = runtime().database(&name);
+    db.sync_okf(&okf).await.expect("sync");
+    (db, cleanup)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_raised_before_the_run_returns_cancelled_without_resolving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cleanup) = cancel_bundle(tmp.path()).await;
+    let recorder = Arc::new(Recorder::default());
+    let cancel = Arc::new(gecko_runtime::RunCancel::default());
+    cancel.request();
+    let exit = db
+        .with_observer(recorder.clone())
+        .run_playbook_cancellable("playbooks/remember_then_loop", None, &cancel)
+        .await
+        .expect("run");
+    assert!(
+        matches!(exit, gecko_runtime::PlaybookRunExit::Cancelled),
+        "{exit:?}"
+    );
+    let events = recorder.events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, gecko_runtime::RuntimeEvent::ExecutingPlaybook { .. }))
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            gecko_runtime::RuntimeEvent::PlaybookResolved { .. }
+                | gecko_runtime::RuntimeEvent::PlaybookLog { .. }
+        )),
+        "{events:?}"
+    );
+    assert_eq!(episodes(&db).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_playbook_cancelled_mid_run_returns_cancelled_with_its_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cleanup) = cancel_bundle(tmp.path()).await;
+    let recorder = Arc::new(Recorder::default());
+    let cancel = Arc::new(gecko_runtime::RunCancel::default());
+    let run = {
+        let (db, cancel, recorder) = (db.clone(), Arc::clone(&cancel), recorder.clone());
+        tokio::spawn(async move {
+            db.with_observer(recorder)
+                .run_playbook_cancellable("playbooks/remember_then_loop", None, &cancel)
+                .await
+        })
+    };
+    let marked = async {
+        while episodes(&db).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), marked)
+        .await
+        .expect("the playbook wrote its marker episode");
+    cancel.request();
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the run stopped")
+        .expect("the run task")
+        .expect("run");
+    assert!(
+        matches!(exit, gecko_runtime::PlaybookRunExit::Cancelled),
+        "{exit:?}"
+    );
+    assert!(
+        recorder.events().iter().any(|e| matches!(
+            e,
+            gecko_runtime::RuntimeEvent::PlaybookLog { line } if line == "looping"
+        )),
+        "{:?}",
+        recorder.events()
+    );
+    assert_eq!(episodes(&db).await, 1, "what the run committed stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_playbook_is_unchanged_for_a_normal_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _cleanup) = cancel_bundle(tmp.path()).await;
+    let run = db.run_playbook("playbooks/echo", None).await.expect("run");
+    assert!(run.execution.success(), "{run:?}");
+}

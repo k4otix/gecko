@@ -502,6 +502,28 @@ fn start_spin(server: &Server, db: &str) -> String {
     body["id"].as_str().expect("a job id").to_string()
 }
 
+/// Waits, up to 30 s, until job `id` is running: the drain cancels a job still queued,
+/// so a test of what shutdown does to a running job must not signal before then.
+fn wait_running(server: &Server, id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut res = agent()
+            .get(server.url(&format!("/api/v0/jobs/{id}")))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .expect("GET job");
+        let body: Value =
+            serde_json::from_str(&res.body_mut().read_to_string().unwrap_or_default()).unwrap();
+        match body["status"].as_str() {
+            Some("running") => return,
+            Some("queued") if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("job {id} is {other:?}, not running: {body}"),
+        }
+    }
+}
+
 /// Opens the event stream of job `id`; once this returns the connection is open, and
 /// the handle yields the whole body when the server ends it.
 fn open_events(server: &Server, id: &str) -> std::thread::JoinHandle<String> {
@@ -552,6 +574,7 @@ async fn sigterm_waits_for_a_short_running_job() {
     let setup = Setup::new(false, "");
     let mut server = Server::start(&setup);
     let id = start_spin(&server, &db.0);
+    wait_running(&server, &id);
     let events = open_events(&server, &id);
 
     let status = server
@@ -584,6 +607,7 @@ async fn sigterm_with_an_open_stream_exits_within_the_deadline() {
     let setup = Setup::new(false, "");
     let mut server = Server::start(&setup);
     let id = start_spin(&server, &db.0);
+    wait_running(&server, &id);
     let events = open_events(&server, &id);
 
     let status = server

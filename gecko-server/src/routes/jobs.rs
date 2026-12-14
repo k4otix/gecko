@@ -15,10 +15,11 @@ use serde_json::json;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ServerErrorCode};
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::jobs::{
-    JobEvent, JobFrame, JobId, JobRecord, JobStatus, JobStore, JobSummary, SubscribeOutcome,
+    Accepted, CancelOutcome, JobEvent, JobFrame, JobId, JobKind, JobRecord, JobStatus, JobStore,
+    JobSummary, SubscribeOutcome,
 };
 use crate::openapi::{ApiRouter, DescribeInput, DescribeOutput, Op, Operation, ParamIn, Schemas};
 use crate::state::AppState;
@@ -140,6 +141,43 @@ impl DescribeOutput for Result<JobEventsResponse, ApiError> {
     }
 }
 
+/// The answer to a cancel: the job's record, `200` when it has ended and `202` while
+/// a running job stops.
+pub enum CancelResponse {
+    Ended(JobRecord),
+    Stopping(JobRecord),
+}
+
+impl IntoResponse for CancelResponse {
+    fn into_response(self) -> Response {
+        match self {
+            CancelResponse::Ended(record) => ApiJson(record).into_response(),
+            CancelResponse::Stopping(record) => Accepted(record).into_response(),
+        }
+    }
+}
+
+impl DescribeOutput for Result<CancelResponse, ApiError> {
+    fn describe(op: &mut Operation, schemas: &mut Schemas) {
+        let schema = schemas.response::<JobRecord>();
+        op.set_response(
+            200,
+            "The job has ended: it was queued and is now cancelled, or it had already \
+             finished, and its record is unchanged.",
+            "application/json",
+            schema.clone(),
+        );
+        op.set_response(
+            202,
+            "The job is running and stops at its next checkpoint; its terminal frame \
+             follows on its event stream. It ends `cancelled`, unless its work returned \
+             first: then it keeps that outcome, `succeeded` or `failed`.",
+            "application/json",
+            schema,
+        );
+    }
+}
+
 impl IntoResponse for JobEventStream {
     fn into_response(self) -> Response {
         self.0.into_response()
@@ -167,6 +205,17 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             errors: &["INVALID_INPUT", "NOT_FOUND"],
         },
         get,
+    )
+    .post(
+        "/api/v0/jobs/{id}/cancel",
+        Op {
+            id: "cancelJob",
+            summary: "Cancel a job: a queued job ends at once and a running playbook run \
+                      stops at its next checkpoint; other running jobs cannot be cancelled",
+            tag: TAG,
+            errors: &["INVALID_INPUT", "NOT_FOUND", "NOT_CANCELLABLE"],
+        },
+        cancel,
     )
     .get(
         "/api/v0/jobs/{id}/events",
@@ -214,6 +263,29 @@ async fn events(
     }
 }
 
+async fn cancel(
+    State(state): State<AppState>,
+    JobIdPath(id): JobIdPath,
+) -> Result<CancelResponse, ApiError> {
+    match state.jobs.cancel(&id) {
+        CancelOutcome::Ended(record) => Ok(CancelResponse::Ended(record)),
+        CancelOutcome::Requested(record) => Ok(CancelResponse::Stopping(record)),
+        CancelOutcome::NotCancellable(kind) => Err(ApiError::server(
+            ServerErrorCode::NotCancellable,
+            format!("a running {} job cannot be cancelled", kind_name(kind)),
+        )),
+        CancelOutcome::NotFound => Err(not_found(id)),
+    }
+}
+
+/// `kind` as it is named on the wire.
+fn kind_name(kind: JobKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{kind:?}"))
+}
+
 fn not_found(id: JobId) -> ApiError {
     RuntimeError::NotFound {
         resource: "job".into(),
@@ -231,6 +303,7 @@ fn sse_frame(event: &JobEvent) -> Result<Event, axum::Error> {
         JobFrame::State { .. } => "state",
         JobFrame::Result { .. } => "result",
         JobFrame::Error { .. } => "error",
+        JobFrame::Cancelled { .. } => "cancelled",
     };
     Event::default()
         .id(event.seq.to_string())
@@ -403,7 +476,7 @@ mod tests {
 
     fn job(store: &JobStore) -> JobHandle {
         store
-            .create(JobId::new(), JobKind::ModelFetch, None)
+            .create(JobId::new(), JobKind::ModelFetch, None, Vec::new(), false)
             .unwrap()
             .0
     }
@@ -440,7 +513,7 @@ mod tests {
     async fn a_lagging_stream_resubscribes_without_gap_or_repeat() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         let stream = stream_of(job_events(
             store.clone(),
             handle.id(),
@@ -458,7 +531,7 @@ mod tests {
     async fn a_resumed_stream_that_lags_before_sending_does_not_repeat() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         warn(&handle, 0);
         let stream = stream_of(job_events(
             store.clone(),
@@ -483,7 +556,7 @@ mod tests {
             Some(5),
             CancellationToken::new(),
         ));
-        handle.running();
+        handle.try_start();
         for n in 0..49 {
             warn(&handle, n);
         }
@@ -495,7 +568,7 @@ mod tests {
     async fn a_stream_parked_on_its_channel_ends_when_shutdown_is_signalled() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         let shutdown = CancellationToken::new();
         let mut stream = Box::pin(stream_of(job_events(
             store.clone(),
@@ -522,7 +595,7 @@ mod tests {
             Utc.timestamp_opt(clock.load(Ordering::SeqCst), 0).unwrap()
         }));
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         let stream = stream_of(job_events(
             store.clone(),
             handle.id(),
@@ -547,7 +620,7 @@ mod tests {
     async fn a_job_finished_before_the_shutdown_still_sends_its_unsent_frames() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         let shutdown = CancellationToken::new();
         let mut stream = Box::pin(stream_of(job_events(
             store.clone(),
@@ -571,7 +644,7 @@ mod tests {
     async fn a_stream_opened_after_the_shutdown_replays_a_finished_job() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         warn(&handle, 0);
         handle.finish(Ok(result()));
         let shutdown = CancellationToken::new();
@@ -584,7 +657,7 @@ mod tests {
     async fn a_stream_ends_at_once_when_shutdown_was_already_signalled() {
         let store = JobStore::new(4);
         let handle = job(&store);
-        handle.running();
+        handle.try_start();
         let shutdown = CancellationToken::new();
         shutdown.cancel();
         let stream = stream_of(job_events(store.clone(), handle.id(), None, shutdown));
@@ -657,8 +730,8 @@ mod prop_tests {
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let _guard = rt.enter();
             let store = JobStore::new(capacity);
-            let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None).unwrap();
-            h.running();
+            let (h, _) = store.create(JobId::new(), JobKind::ModelFetch, None, Vec::new(), false).unwrap();
+            h.try_start();
             // Each emitted seq, and whether it was a coalescing progress frame.
             let mut emitted: Vec<(u64, bool)> = vec![(1, false)];
             let emit = |emitted: &mut Vec<(u64, bool)>, coalesce: bool| {

@@ -5,10 +5,12 @@
 //! scope-gated host capabilities, not as separate engines.
 
 mod cache_dir;
+mod cancel;
 pub mod engine;
 mod log_pipe;
 pub mod mem_host;
 pub mod wasm_executor;
 pub mod wasm_pool;
 
+pub use cancel::RunCancel;
 pub use log_pipe::{MAX_LOG_LEN, MAX_LOG_LINES};

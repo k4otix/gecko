@@ -13,8 +13,9 @@ use gecko_runtime::policy::AllowedRoots;
 use serde_json::{Value, json};
 
 use common::{Throwaway, runtime, send, state, throwaway_name};
+use gecko_runtime::RuntimeEventView;
 use gecko_server::config::{DEFAULT_MAX_CONCURRENT_RUNS, ServerConfig};
-use gecko_server::jobs::{JobId, JobRecord, JobResult, JobState};
+use gecko_server::jobs::{JobFrame, JobId, JobRecord, JobResult, JobState, SubscribeOutcome};
 use gecko_server::locks::{HoldKind, Holder};
 use gecko_server::state::AppState;
 
@@ -29,7 +30,15 @@ const ECHO: &str = "---\ntype: playbook\ntitle: echo\nengine: quickjs\n---\n\n# 
 const FAIL: &str = "---\ntype: playbook\ntitle: fail\nengine: quickjs\n---\n\n# fail\n\n\
                     ```javascript\nthrow new Error(\"boom\");\n```\n";
 
-/// A throwaway database holding the `playbooks/echo` and `playbooks/fail` playbooks.
+/// A playbook that logs, writes one episode, then spins until it is stopped.
+const REMEMBER_THEN_LOOP: &str = "---\ntype: playbook\ntitle: remember_then_loop\nengine: quickjs\n\
+                                  scopes: [mem:remember]\ntimeout-ms: 60000\n---\n\n\
+                                  # remember_then_loop\n\n```javascript\n\
+                                  console.log(\"looping\"); mem.remember(\"before the cancel\"); \
+                                  while (true) {}\n```\n";
+
+/// A throwaway database holding the `playbooks/echo`, `playbooks/fail` and
+/// `playbooks/remember_then_loop` playbooks.
 async fn synced() -> Throwaway {
     let guard = Throwaway(throwaway_name());
     let dir = tempfile::tempdir().unwrap();
@@ -42,6 +51,11 @@ async fn synced() -> Throwaway {
     .unwrap();
     std::fs::write(okf.join("playbooks/echo.md"), ECHO).unwrap();
     std::fs::write(okf.join("playbooks/fail.md"), FAIL).unwrap();
+    std::fs::write(
+        okf.join("playbooks/remember_then_loop.md"),
+        REMEMBER_THEN_LOOP,
+    )
+    .unwrap();
     runtime()
         .database(guard.0.clone())
         .sync_okf(okf)
@@ -285,4 +299,133 @@ async fn a_sync_during_a_run_is_409() {
 
 fn path_str(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+/// How many episodes `db` holds.
+async fn episodes(db: &str) -> usize {
+    let out = runtime()
+        .database(db)
+        .query(
+            "match $e isa episode; select $e;",
+            gecko_runtime::QueryOpts::default(),
+        )
+        .await
+        .expect("query episodes");
+    match out.payload {
+        gecko_runtime::QueryPayload::Rows { rows } => rows.len(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+/// Starts `remember_then_loop` on `db` and waits until it has written its episode,
+/// so it is inside the sandbox.
+async fn running_loop(state: &AppState, db: &str) -> JobId {
+    let (status, body) = run(state, db, "playbooks/remember_then_loop", json!({})).await;
+    let id = accepted(status, &body);
+    let marked = async {
+        while episodes(db).await == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), marked)
+        .await
+        .expect("the playbook wrote its marker episode");
+    id
+}
+
+async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
+    send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v0/jobs/{id}/cancel"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_running_playbook_ends_it_and_frees_its_hold() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let id = running_loop(&state, &db.0).await;
+    let (status, body) = cancel(&state, id).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["status"], "running");
+    let record = finished(&state, id).await;
+    assert!(
+        matches!(record.state, JobState::Cancelled { .. }),
+        "{record:?}"
+    );
+    assert!(state.locks.holders(Some(&db.0)).is_empty());
+    assert_eq!(
+        state.runs.available_permits(),
+        DEFAULT_MAX_CONCURRENT_RUNS,
+        "the permit is returned"
+    );
+    let (status, body) = send(
+        state.clone(),
+        Method::POST,
+        &format!("/api/v0/databases/{}/schema-init", db.0),
+        None,
+    )
+    .await;
+    assert_ne!(status, 409, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_running_playbook_keeps_what_it_committed() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let id = running_loop(&state, &db.0).await;
+    cancel(&state, id).await;
+    let record = finished(&state, id).await;
+    assert!(
+        matches!(record.state, JobState::Cancelled { .. }),
+        "{record:?}"
+    );
+    assert_eq!(episodes(&db.0).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_of_a_cancelled_run_ends_with_cancelled() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let id = running_loop(&state, &db.0).await;
+    cancel(&state, id).await;
+    finished(&state, id).await;
+    let backlog = state
+        .jobs
+        .subscribe(&id, None)
+        .and_then(SubscribeOutcome::into_stream)
+        .expect("the job's frames")
+        .backlog;
+    assert!(matches!(
+        backlog.last().unwrap().frame,
+        JobFrame::Cancelled { .. }
+    ));
+    let logged = backlog.iter().any(|e| {
+        matches!(
+            &e.frame,
+            JobFrame::Progress { event: RuntimeEventView::PlaybookLog { line } } if line == "looping"
+        )
+    });
+    assert!(logged, "{backlog:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_a_run_finished_is_200_unchanged() {
+    let db = synced().await;
+    let state = state(ServerConfig::default());
+    let (status, body) = run(
+        &state,
+        &db.0,
+        "playbooks/echo",
+        json!({ "args": { "k": 1 } }),
+    )
+    .await;
+    let id = accepted(status, &body);
+    let before = serde_json::to_value(finished(&state, id).await).unwrap();
+    let (status, body) = cancel(&state, id).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, before);
 }

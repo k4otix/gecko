@@ -23,11 +23,12 @@ pub enum ServerErrorCode {
     ShuttingDown,
     MethodNotAllowed,
     RouteNotFound,
+    NotCancellable,
 }
 
 impl ServerErrorCode {
     /// Every class, in declaration order.
-    pub const ALL: [ServerErrorCode; 11] = [
+    pub const ALL: [ServerErrorCode; 12] = [
         ServerErrorCode::Unauthorized,
         ServerErrorCode::ForbiddenHost,
         ServerErrorCode::ForbiddenOrigin,
@@ -39,6 +40,7 @@ impl ServerErrorCode {
         ServerErrorCode::ShuttingDown,
         ServerErrorCode::MethodNotAllowed,
         ServerErrorCode::RouteNotFound,
+        ServerErrorCode::NotCancellable,
     ];
 
     /// The HTTP status this class is answered with.
@@ -55,6 +57,7 @@ impl ServerErrorCode {
             ServerErrorCode::ShuttingDown => 503,
             ServerErrorCode::MethodNotAllowed => 405,
             ServerErrorCode::RouteNotFound => 404,
+            ServerErrorCode::NotCancellable => 409,
         }
     }
 }
@@ -212,6 +215,7 @@ mod tests {
             Conflict => (409, "CONFLICT"),
             TooManyJobs => (429, "TOO_MANY_JOBS"),
             ShuttingDown => (503, "SHUTTING_DOWN"),
+            NotCancellable => (409, "NOT_CANCELLABLE"),
             MethodNotAllowed => (405, "METHOD_NOT_ALLOWED"),
             RouteNotFound => (404, "ROUTE_NOT_FOUND"),
         }

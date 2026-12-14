@@ -19,7 +19,16 @@ use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
 use crate::ops::playbooks::{check_retired, first_program};
 use crate::{Database, RuntimeInner};
-use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES};
+use gecko_engine::sandbox::{MAX_LOG_LEN, MAX_LOG_LINES, RunCancel};
+
+/// How a cancellable playbook run ended.
+#[derive(Debug)]
+pub enum PlaybookRunExit {
+    /// The run finished, successfully or not.
+    Completed(Box<RunOutcome>),
+    /// The run stopped because its cancel was requested.
+    Cancelled,
+}
 
 /// Why a sandboxed run failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +530,32 @@ impl Database {
         concept_id: &str,
         args: Option<&Map<String, Json>>,
     ) -> Result<RunOutcome, RuntimeError> {
+        let never = Arc::new(RunCancel::default());
+        match self
+            .run_playbook_cancellable(concept_id, args, &never)
+            .await?
+        {
+            PlaybookRunExit::Completed(outcome) => Ok(*outcome),
+            PlaybookRunExit::Cancelled => Err(RuntimeError::Internal {
+                message: format!(
+                    "the run of {concept_id}, which nothing cancelled, reported a cancel"
+                ),
+                source: None,
+            }),
+        }
+    }
+
+    /// [`Database::run_playbook`], stopped when `cancel` is requested: after the
+    /// playbook is fetched, after the host bridge is built, or at the sandbox's next
+    /// checkpoint. A stopped run is [`PlaybookRunExit::Cancelled`]; what it
+    /// committed before it stopped stays, and its logs still reach the observer. A
+    /// run that lost the server is that error, even when a cancel was requested.
+    pub async fn run_playbook_cancellable(
+        &self,
+        concept_id: &str,
+        args: Option<&Map<String, Json>>,
+        cancel: &Arc<RunCancel>,
+    ) -> Result<PlaybookRunExit, RuntimeError> {
         if let Some(args) = args {
             check_run_args(args)?;
         }
@@ -532,6 +567,9 @@ impl Database {
 
         let mut db = self.inner.router(&self.name);
         let playbook = fetch_playbook(&self.inner, &mut db, concept_id).await?;
+        if cancel.is_requested() {
+            return Ok(PlaybookRunExit::Cancelled);
+        }
         let extension_names: Vec<String> =
             extensions.iter().map(|e| e.name().to_string()).collect();
         self.observer.event(RuntimeEvent::PlaybookResolved {
@@ -564,6 +602,10 @@ impl Database {
         )
         .await
         .map_err(|e| self.inner.with_mode(e))?;
+        if cancel.is_requested() {
+            close_run(&*self.observer, &self.name, run_index.as_ref(), None);
+            return Ok(PlaybookRunExit::Cancelled);
+        }
 
         // The pipeline owns the state-handle lifecycle (RAII) and the execution
         // record; the sandbox pool and state registry are the runtime's, shared by
@@ -575,6 +617,7 @@ impl Database {
             timeout_ms: playbook.timeout_ms,
             args,
             stop: Some(store.stop_flag()),
+            cancel: Some(cancel),
         };
         let executed = pipeline::execute_playbook(
             &run,
@@ -598,14 +641,17 @@ impl Database {
             settled.as_ref().ok(),
         );
         let execution = settled?;
-        Ok(RunOutcome {
+        if cancel.stopped() {
+            return Ok(PlaybookRunExit::Cancelled);
+        }
+        Ok(PlaybookRunExit::Completed(Box::new(RunOutcome {
             database: self.name.clone(),
             run_id: run_ctx.run_id.to_string(),
             actor: run_ctx.actor.as_str().to_string(),
             concept_id: concept_id.to_string(),
             extensions: extension_names,
             execution,
-        })
+        })))
     }
 }
 

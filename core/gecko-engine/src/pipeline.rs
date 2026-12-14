@@ -40,6 +40,8 @@ pub struct PlaybookRun<'a> {
     /// When raised after a host call reaches the extension callback, the run
     /// stops there.
     pub stop: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// When requested, the run stops at its next checkpoint.
+    pub cancel: Option<&'a std::sync::Arc<crate::sandbox::RunCancel>>,
 }
 
 impl<'a> PlaybookRun<'a> {
@@ -53,6 +55,7 @@ impl<'a> PlaybookRun<'a> {
             timeout_ms: concept.timeout_ms,
             args: None,
             stop: None,
+            cancel: None,
         })
     }
 }
@@ -117,6 +120,7 @@ pub async fn execute_playbook(
                 timeout_ms: run.timeout_ms,
                 args: run.args,
                 stop: run.stop,
+                cancel: run.cancel,
             },
             handle_id,
             host_imports,
