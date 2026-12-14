@@ -136,6 +136,7 @@ const y = 2;
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),

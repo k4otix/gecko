@@ -618,6 +618,7 @@ impl Database {
             args,
             stop: Some(store.stop_flag()),
             cancel: Some(cancel),
+            logs: None,
         };
         let executed = pipeline::execute_playbook(
             &run,

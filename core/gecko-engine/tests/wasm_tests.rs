@@ -2,6 +2,7 @@ use gecko_engine::sandbox::engine::{ExecutionResult, ExtensionCallback, FailureK
 use gecko_engine::sandbox::wasm_executor::{
     MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS, SandboxRun, WasmExecutor,
 };
+use gecko_engine::sandbox::{LogSink, RunCancel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -20,6 +21,7 @@ async fn test_wasm_simple_execution() {
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -58,6 +60,7 @@ async fn test_wasm_host_bindings() {
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -89,6 +92,7 @@ async fn test_wasm_scope_denied() {
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -119,6 +123,7 @@ async fn test_wasm_epoch_timeout() {
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -152,6 +157,7 @@ async fn eval_with_timeout(code: &str, timeout_ms: Option<u64>) -> (ExecutionRes
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -236,6 +242,7 @@ async fn run(code: &str, scopes: &[&str], cb: ExtensionCallback) -> (bool, Value
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -761,6 +768,7 @@ async fn eval_with_args(code: &str, args: Option<&serde_json::Value>) -> Executi
                 args: args.map(|a| a.as_object().expect("an object")),
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -859,6 +867,7 @@ async fn oversized_run_args_are_refused() {
                 args: args.as_object(),
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -970,6 +979,7 @@ async fn output_over_the_cap_names_the_cap() {
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -997,6 +1007,7 @@ async fn run_result(code: &str, scopes: &[&str], cb: ExtensionCallback) -> Execu
                 args: None,
                 stop: None,
                 cancel: None,
+                logs: None,
             },
             Uuid::new_v4(),
             &HostImports::default(),
@@ -1079,4 +1090,112 @@ async fn a_bad_call_name_with_oversized_args_reports_the_name() {
     assert!(err.contains("non-empty"), "{err}");
     assert!(!err.contains("8 MiB"), "{err}");
     assert_eq!(count.load(Ordering::SeqCst), 0, "the callback never ran");
+}
+
+/// A sink that records what a run sends and requests the run's cancel on its first
+/// line (`on_line`) or on the cut notice.
+struct Watch {
+    lines: std::sync::Mutex<Vec<String>>,
+    cut: AtomicBool,
+    cancel: Arc<RunCancel>,
+    on_line: bool,
+}
+
+impl Watch {
+    fn new(on_line: bool) -> Arc<Self> {
+        Arc::new(Self {
+            lines: std::sync::Mutex::new(Vec::new()),
+            cut: AtomicBool::new(false),
+            cancel: Arc::new(RunCancel::default()),
+            on_line,
+        })
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+impl LogSink for Watch {
+    fn line(&self, line: String) {
+        self.lines.lock().unwrap().push(line);
+        if self.on_line {
+            self.cancel.request();
+        }
+    }
+
+    fn truncated(&self, _limit_bytes: usize, _limit_lines: usize) {
+        self.cut.store(true, Ordering::SeqCst);
+        if !self.on_line {
+            self.cancel.request();
+        }
+    }
+}
+
+/// Evaluates `code` for up to 30 s with `watch` as its log sink and cancel.
+async fn eval_watched(code: &str, watch: &Arc<Watch>) -> ExecutionResult {
+    let sink: Arc<dyn LogSink> = watch.clone();
+    WasmExecutor::new()
+        .unwrap()
+        .evaluate(
+            SandboxRun {
+                code,
+                scopes: &[],
+                timeout_ms: Some(30_000),
+                args: None,
+                stop: None,
+                cancel: Some(&watch.cancel),
+                logs: Some(&sink),
+            },
+            Uuid::new_v4(),
+            &HostImports::default(),
+            None,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_line_reaches_the_sink_while_the_guest_runs() {
+    let watch = Watch::new(true);
+    let result = eval_watched(r#"console.log("up"); while (true) {}"#, &watch).await;
+    assert_eq!(result.error(), Some("the run was cancelled"), "{result:?}");
+    assert!(watch.cancel.stopped());
+    assert_eq!(result.logs, vec!["up".to_string()]);
+    assert_eq!(watch.lines(), result.logs);
+}
+
+#[tokio::test]
+async fn the_cut_notice_arrives_while_the_guest_runs() {
+    let watch = Watch::new(false);
+    let code = r#"const s = "x".repeat(1023);
+for (let i = 0; i < 2048; i++) console.log(s);
+while (true) {}"#;
+    let result = eval_watched(code, &watch).await;
+    assert_eq!(
+        result.error(),
+        Some("the run was cancelled"),
+        "{:?}",
+        result.error()
+    );
+    assert!(result.logs_truncated);
+    assert!(watch.cut.load(Ordering::SeqCst));
+    assert_eq!(watch.lines(), result.logs);
+}
+
+#[tokio::test]
+async fn a_real_runs_streamed_lines_equal_its_logs() {
+    let watch = Watch {
+        lines: std::sync::Mutex::new(Vec::new()),
+        cut: AtomicBool::new(false),
+        cancel: Arc::new(RunCancel::default()),
+        on_line: false,
+    };
+    let watch = Arc::new(watch);
+    let code = r#"console.log("a", 1); console.log(""); console.log("é€😀"); ({})"#;
+    let result = eval_watched(code, &watch).await;
+    assert!(result.success(), "{result:?}");
+    let expected: Vec<String> = ["a 1", "", "é€😀"].map(String::from).to_vec();
+    assert_eq!(watch.lines(), expected);
+    assert_eq!(result.logs, expected);
+    assert!(!watch.cut.load(Ordering::SeqCst));
 }

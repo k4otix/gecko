@@ -24,7 +24,7 @@ use crate::state::registry::StateRegistry;
 /// [`PlaybookRun::from_concept`]) or reconstructed from the knowledge graph (the
 /// `gecko run <concept-id>` path). Holding only the executable essentials keeps the
 /// pipeline independent of how the concept was obtained.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct PlaybookRun<'a> {
     /// The concept's ID (for logging and the execution record).
     pub concept_id: &'a str,
@@ -42,6 +42,23 @@ pub struct PlaybookRun<'a> {
     pub stop: Option<&'a std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When requested, the run stops at its next checkpoint.
     pub cancel: Option<&'a std::sync::Arc<crate::sandbox::RunCancel>>,
+    /// Hears each log line while the guest runs.
+    pub logs: Option<&'a std::sync::Arc<dyn crate::sandbox::LogSink>>,
+}
+
+impl std::fmt::Debug for PlaybookRun<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybookRun")
+            .field("concept_id", &self.concept_id)
+            .field("program", &self.program)
+            .field("scopes", &self.scopes)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("args", &self.args)
+            .field("stop", &self.stop)
+            .field("cancel", &self.cancel)
+            .field("logs", &self.logs.is_some())
+            .finish()
+    }
 }
 
 impl<'a> PlaybookRun<'a> {
@@ -56,6 +73,7 @@ impl<'a> PlaybookRun<'a> {
             args: None,
             stop: None,
             cancel: None,
+            logs: None,
         })
     }
 }
@@ -121,6 +139,7 @@ pub async fn execute_playbook(
                 args: run.args,
                 stop: run.stop,
                 cancel: run.cancel,
+                logs: run.logs,
             },
             handle_id,
             host_imports,

@@ -33,7 +33,7 @@ use wasmtime_wasi::{WasiCtxBuilder, p1::WasiP1Ctx};
 use super::cache_dir::check_cache_dir;
 use super::cancel::RunCancel;
 use super::engine::{ExecutionResult, ExtensionCallback, FailureKind, HostImports};
-use super::log_pipe::{CappedLogPipe, MAX_LOG_LEN, MAX_LOG_LINES};
+use super::log_pipe::{CappedLogPipe, LogSink, MAX_LOG_LEN, MAX_LOG_LINES};
 
 // Embed the pre-compiled QuickJS (Boa) JavaScript WebAssembly binary.
 const QUICKJS_WASM: &[u8] = include_bytes!("quickjs.wasm");
@@ -81,7 +81,7 @@ const EMPTY_ERROR: &str = "the extension call failed with an empty error";
 pub const MAX_RUN_ARGS_LEN: usize = 1024 * 1024;
 
 /// One program to evaluate, with what the sandbox grants it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SandboxRun<'a> {
     /// The program source, fed to the guest via stdin.
     pub code: &'a str,
@@ -99,6 +99,24 @@ pub struct SandboxRun<'a> {
     /// When requested, the run stops at its next checkpoint: at entry, at an epoch
     /// tick, or before or after a host call.
     pub cancel: Option<&'a Arc<RunCancel>>,
+    /// Hears each log line while the guest runs: a line at its `\n`, an
+    /// unterminated last line once the guest exits, and the cut notice once a cap
+    /// makes the cut final.
+    pub logs: Option<&'a Arc<dyn LogSink>>,
+}
+
+impl std::fmt::Debug for SandboxRun<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRun")
+            .field("code", &self.code)
+            .field("scopes", &self.scopes)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("args", &self.args)
+            .field("stop", &self.stop)
+            .field("cancel", &self.cancel)
+            .field("logs", &self.logs.is_some())
+            .finish()
+    }
 }
 
 /// The trap a host call raises when the run's stop flag is up after it.
@@ -535,6 +553,7 @@ impl WasmExecutor {
             args,
             stop,
             cancel,
+            logs,
         } = run;
         let start_time = std::time::Instant::now();
         let elapsed_ms = || u64::try_from(start_time.elapsed().as_millis()).unwrap_or(0);
@@ -603,7 +622,7 @@ impl WasmExecutor {
         //    logs). No fs or network.
         let stdin = MemoryInputPipe::new(code.to_string());
         let stdout = MemoryOutputPipe::new(MAX_OUTPUT_LEN);
-        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES, None);
+        let stderr = CappedLogPipe::new(MAX_LOG_LEN, MAX_LOG_LINES, logs.map(Arc::clone));
 
         let mut wasi_builder = WasiCtxBuilder::new();
         wasi_builder.stdin(stdin);
@@ -853,6 +872,7 @@ mod tests {
                     args: None,
                     stop: None,
                     cancel: None,
+                    logs: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -947,6 +967,7 @@ mod tests {
                     args: None,
                     stop: Some(&stop),
                     cancel: None,
+                    logs: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -1065,6 +1086,7 @@ gecko.callExtension("t", "f", {});
                     args: None,
                     stop: Some(stop),
                     cancel: None,
+                    logs: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -1150,6 +1172,7 @@ gecko.callExtension("t", "f", {});
                     args: None,
                     stop,
                     cancel: Some(cancel),
+                    logs: None,
                 },
                 Uuid::new_v4(),
                 &HostImports::default(),
@@ -1454,6 +1477,7 @@ gecko.callExtension("t", "f", {});
                         args: None,
                         stop: None,
                         cancel: None,
+                        logs: None,
                     },
                     Uuid::new_v4(),
                     &HostImports::default(),
