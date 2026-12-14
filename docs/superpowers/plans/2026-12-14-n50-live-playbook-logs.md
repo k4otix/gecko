@@ -197,12 +197,15 @@
 **Interfaces:**
 - Consumes: the file's `synced()`, `state()`, `run()`, `accepted()`, `cancel()`, `finished()`, `REMEMBER_THEN_LOOP` (which logs `"looping"` first).
 
-- [ ] **Step 1: Write the test** `a_running_playbooks_log_reaches_its_stream_before_it_ends`.
-  - Start `playbooks/remember_then_loop`, then subscribe with `state.jobs.subscribe(&id, None)` → `into_stream()`.
-  - Within 20 s, find a `JobFrame::Progress { event: RuntimeEventView::PlaybookLog { line } }` with `line == "looping"`, in the backlog or the live receiver (`Lagged` → resubscribe from the last seq, as `finished()` tolerates).
+- [ ] **Step 1: Write the test** `a_running_playbooks_log_reaches_its_stream_before_it_ends`. It reads the real SSE route, so it also proves the live framing end to end.
+  - Start `playbooks/remember_then_loop`.
+  - Open `GET /api/v0/jobs/{id}/events` through `gecko_server::app(state.clone()).oneshot(..)`, with the `Host`/`Authorization` headers `common::send` uses (`common::PORT`, `common::TOKEN`). Assert `200` and `text/event-stream`.
+  - Read the body incrementally with `http_body_util::BodyExt::frame()` (not `collect()`, which waits for the stream's end). Append the data chunks to a `String` until a complete block (ending `\n\n`) has `event: progress` and `data:` JSON with `"name": "playbook_log"` and `"line": "looping"`. Bound the whole read with `tokio::time::timeout(20 s)`.
   - Then assert `state.jobs.get(&id)`'s state is `JobState::Running { .. }`.
   - Then `cancel` and `finished` → `JobState::Cancelled { .. }`.
-- [ ] **Step 2: Watch it fail, then pass.** Temporarily pass `logs: None` in `run_playbook_cancellable` (Task 3's wiring): FAIL, with no log frame within 20 s. Restore it: PASS. Record this as the test's failing-first run in the SDD progress file.
+  - Keep reading the same body to its end, under a timeout: its last block is `event: cancelled`.
+  - Put a small `sse_blocks(&str) -> Vec<(String, Value)>` parser (event name, data) in the test file. `jobs_test.rs`'s `parse` (`:77-100`) is the model.
+- [ ] **Step 2: Watch it fail, then pass.** Temporarily pass `logs: None` in `run_playbook_cancellable` (Task 3's wiring): FAIL, with no `playbook_log` block within 20 s. Restore it: PASS. Record this as the test's failing-first run in the SDD progress file.
   Run: `cargo nextest run -p gecko-server --no-default-features --features cyber -j 1 --test run_jobs_test a_running_playbooks_log`
 - [ ] **Step 3: Docs.**
   - In `KNOWN-LIMITATIONS.md`, replace the "A playbook run's logs arrive at the end" bullet with the burst limit from the design's §What does not change, and keep the N49 cancel bullet's "logs so far" sentence true.
