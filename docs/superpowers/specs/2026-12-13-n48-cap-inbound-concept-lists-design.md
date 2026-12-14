@@ -99,10 +99,19 @@ batched write or one sync rig, at the real cap:
   concepts: `cited_by.len() == cap`, `cited_by_truncated == false`.
 - **r1-F2:** a duplicate `{ concept_id, link_text }` edge at `cap` distinct entries:
   `links_in_truncated == false`. The boundary source with three link texts written out of
-  order: the kept entries are its lexicographically earliest, run to run, and the flag is
-  true.
-- Mutation-check each: drop the `groupby`, drop the `limit`, drop `$lisid <= $last`, and
-  confirm a test goes red.
+  order, among exactly `cap` sources (`cap - 1` single-link sources, so step 1 finds no
+  extra source and only `entries.len() > cap` sets the flag): the kept entries are its
+  lexicographically earliest, run to run, and the flag is true.
+- **Query shape, serviceless** (`concept.rs` `mod tests`, beside
+  `detail_fetch_names_every_section`). The Rust `truncate(cap)` gives the same detail
+  whether or not TypeDB applied the `limit`, so the integration tests cannot see a dropped
+  `limit` or `$lisid <= $last` (r2-F1). These tests assert that `detail_fetch()` no longer
+  names the four lists; that each fan-in id query carries `reduce … groupby`,
+  `sort … asc;` and `limit {MAX_CONCEPT_EDGES + 1};`; and that `links_in` step 2 carries
+  `$lisid <= $last`.
+- Mutation-check each: drop the `groupby`, drop the `limit`, drop `$lisid <= $last`, drop
+  `|| entries.len() > cap`, and confirm a test goes red (the query-shape tests for the
+  first three, the boundary-source test for the last).
 - The OpenAPI drift and contract checks through `just pre-review`.
 
 ## Not in scope
