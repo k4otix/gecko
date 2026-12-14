@@ -893,9 +893,13 @@ lands in the `llm` or `tool-derived` tier.
   structured form of types, attributes, roles or functions.
 - **A concept's linked beliefs are capped at 100 and list beliefs only.** Episodes and
   anomalies linked to a concept are not listed there.
-- **The other lists on a concept are returned whole.** `links_in`, `cited_by`, `children` and
-  `body` have no cap, unlike the linked beliefs; a concept with thousands of inbound links
-  returns every one of them.
+- **A concept's inbound lists stop at 100.** `links_in`, `cited_by`, `children` and
+  `supersedes` list at most 100 entries, first by concept id, each with a `*_truncated` flag
+  and no total, and no route pages past the cap. The cap bounds the response, not the
+  server's work: each capped read still matches every inbound edge to sort it. Nothing lists
+  the children of a directory with more than 100 of them, since `GET /concepts` has no parent
+  or prefix filter. `body` and the lists the concept's own file writes (`links_out`,
+  `citations`, `parents`, `superseded_by`, …) are returned whole.
 - **A playbook's derived beliefs are not among its linked beliefs.** mem links a belief
   derived by a playbook run to its `doc-run`, not to the playbook concept, so it is not in
   `linked_beliefs`. Today only extension belief edges (cyber's detection claims and

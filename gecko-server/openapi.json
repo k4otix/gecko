@@ -1398,10 +1398,15 @@
             "type": "array"
           },
           "children": {
+            "description": "The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by\nconcept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "children_truncated": {
+            "description": "Whether more concepts are beneath it than are listed.",
+            "type": "boolean"
           },
           "citations": {
             "description": "The citations it makes: concept targets first, then external, each by target,\nthen by `source_id`, then by `link_text`.",
@@ -1411,11 +1416,15 @@
             "type": "array"
           },
           "cited_by": {
-            "description": "The concepts citing it.",
+            "description": "The concepts citing it, at most [`MAX_CONCEPT_EDGES`], first by concept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "cited_by_truncated": {
+            "description": "Whether more concepts cite it than are listed.",
+            "type": "boolean"
           },
           "code_blocks": {
             "description": "Its code blocks, sorted.",
@@ -1471,11 +1480,15 @@
             "type": "boolean"
           },
           "links_in": {
-            "description": "The links to it from other concepts, by `concept_id` then `link_text`.",
+            "description": "The links to it from other concepts, by `concept_id` then `link_text`, at most\n[`MAX_CONCEPT_EDGES`].",
             "items": {
               "$ref": "#/components/schemas/ConceptLink"
             },
             "type": "array"
+          },
+          "links_in_truncated": {
+            "description": "Whether more distinct links to it exist than are listed.",
+            "type": "boolean"
           },
           "links_out": {
             "description": "Its links to other concepts, by `concept_id` then `link_text`.",
@@ -1535,11 +1548,15 @@
             "type": "array"
           },
           "supersedes": {
-            "description": "The concepts it replaces.",
+            "description": "The concepts it replaces, at most [`MAX_CONCEPT_EDGES`], first by concept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "supersedes_truncated": {
+            "description": "Whether more concepts are replaced by it than are listed.",
+            "type": "boolean"
           },
           "synced_at": {
             "format": "date-time",
@@ -1593,12 +1610,16 @@
           "verifications",
           "superseded_by",
           "supersedes",
+          "supersedes_truncated",
           "citations",
           "cited_by",
+          "cited_by_truncated",
           "links_out",
           "links_in",
+          "links_in_truncated",
           "parents",
           "children",
+          "children_truncated",
           "linked_beliefs",
           "linked_beliefs_truncated"
         ],
@@ -1619,10 +1640,15 @@
             "type": "array"
           },
           "children": {
+            "description": "The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by\nconcept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "children_truncated": {
+            "description": "Whether more concepts are beneath it than are listed.",
+            "type": "boolean"
           },
           "citations": {
             "description": "The citations it makes: concept targets first, then external, each by target,\nthen by `source_id`, then by `link_text`.",
@@ -1632,11 +1658,15 @@
             "type": "array"
           },
           "cited_by": {
-            "description": "The concepts citing it.",
+            "description": "The concepts citing it, at most [`MAX_CONCEPT_EDGES`], first by concept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "cited_by_truncated": {
+            "description": "Whether more concepts cite it than are listed.",
+            "type": "boolean"
           },
           "code_blocks": {
             "description": "Its code blocks, sorted.",
@@ -1678,11 +1708,15 @@
             "type": "boolean"
           },
           "links_in": {
-            "description": "The links to it from other concepts, by `concept_id` then `link_text`.",
+            "description": "The links to it from other concepts, by `concept_id` then `link_text`, at most\n[`MAX_CONCEPT_EDGES`].",
             "items": {
               "$ref": "#/components/schemas/ConceptLink"
             },
             "type": "array"
+          },
+          "links_in_truncated": {
+            "description": "Whether more distinct links to it exist than are listed.",
+            "type": "boolean"
           },
           "links_out": {
             "description": "Its links to other concepts, by `concept_id` then `link_text`.",
@@ -1742,11 +1776,15 @@
             "type": "array"
           },
           "supersedes": {
-            "description": "The concepts it replaces.",
+            "description": "The concepts it replaces, at most [`MAX_CONCEPT_EDGES`], first by concept id.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "supersedes_truncated": {
+            "description": "Whether more concepts are replaced by it than are listed.",
+            "type": "boolean"
           },
           "synced_at": {
             "format": "date-time",
@@ -1798,12 +1836,16 @@
           "verifications",
           "superseded_by",
           "supersedes",
+          "supersedes_truncated",
           "citations",
           "cited_by",
+          "cited_by_truncated",
           "links_out",
           "links_in",
+          "links_in_truncated",
           "parents",
-          "children"
+          "children",
+          "children_truncated"
         ],
         "type": "object"
       },

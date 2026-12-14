@@ -273,6 +273,7 @@ async fn a_cyber_claim_is_a_linked_belief_by_visibility() {
         "{body}"
     );
     assert_eq!(body["linked_beliefs_truncated"], false, "{body}");
+    assert_eq!(body["links_in_truncated"], false, "{body}");
 
     let (status, body) = get(&guard.0, &format!("concept?id={logic}&view_as=bob")).await;
     assert_eq!(status, 200, "{body}");

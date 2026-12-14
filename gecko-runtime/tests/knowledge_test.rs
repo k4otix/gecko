@@ -14,8 +14,8 @@ use gecko_extension_api::{GeckoExtension, GraphValue, GraphWrite};
 use gecko_runtime::{
     ActorName, BundleInfo, CitationTarget, ConceptDetail, ConceptLink, ConceptListOpts,
     ConceptListOutcome, ConnectionOpts, Database, DerivationMethod, DeriveOpts, GeckoConfig,
-    GeckoRuntime, MAX_CONCEPT_PAGE, PlaybookTimeout, ProvenanceSource, RuntimeError,
-    TrustTierFilter,
+    GeckoRuntime, MAX_CONCEPT_EDGES, MAX_CONCEPT_PAGE, PlaybookTimeout, ProvenanceSource,
+    RuntimeError, TrustTierFilter,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -913,6 +913,17 @@ async fn detail_rig(prefix: &str) -> (tempfile::TempDir, String, Cleanup, Databa
     (tmp, name, cleanup, db)
 }
 
+/// Asserts no inbound list of `d` was cut.
+fn whole(d: &ConceptDetail) {
+    assert!(
+        !(d.links_in_truncated
+            || d.cited_by_truncated
+            || d.children_truncated
+            || d.supersedes_truncated),
+        "{d:?}"
+    );
+}
+
 fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
     s.parse().unwrap()
 }
@@ -994,6 +1005,7 @@ async fn concept_returns_every_section() {
     assert!(full.links_in.is_empty(), "{full:?}");
     assert_eq!(full.parents, just(&["kb"]));
     assert!(full.children.is_empty(), "{full:?}");
+    whole(&full);
 
     let new = db.concept("kb/new").await.expect("kb/new");
     assert_eq!(new.supersedes, just(&["kb/full"]));
@@ -1005,7 +1017,9 @@ async fn concept_returns_every_section() {
         new.code_blocks.is_empty() && new.verifications.is_empty(),
         "{new:?}"
     );
+    whole(&new);
     let other = db.concept("kb/other").await.expect("kb/other");
+    whole(&other);
     assert_eq!(other.cited_by, just(&["kb/full"]));
     assert_eq!(
         other.links_in,
@@ -1021,6 +1035,7 @@ async fn concept_returns_every_section() {
     sorted.sort();
     assert_eq!(root.children, sorted);
     assert!(root.parents.is_empty(), "{root:?}");
+    whole(&root);
 
     let page = serde_json::to_value(&full).unwrap();
     assert_eq!(page["timeout_ms"], 5000, "{page}");
@@ -1193,4 +1208,191 @@ async fn a_concept_no_belief_names_has_an_empty_list() {
         .expect("a concept no belief names");
     assert!(detail.linked_beliefs.is_empty(), "{detail:?}");
     assert!(!detail.linked_beliefs_truncated);
+}
+
+/// Runs `ops` against `db` in one write transaction and commits it.
+async fn raw_writes(db: &str, ops: Vec<GraphWrite>) {
+    let mut router = shared().router(db);
+    let tx = router.begin_write().await.expect("write tx");
+    run_graph_writes(&tx, &ops)
+        .await
+        .unwrap_or_else(|e| panic!("raw writes failed: {e}"));
+    tx.commit().await.expect("commit");
+}
+
+/// One write op of `tql` over `vars`, a row per entry of `rows`.
+fn op(tql: &str, vars: &[&str], rows: Vec<Vec<GraphValue>>) -> GraphWrite {
+    GraphWrite {
+        query: tql.to_string(),
+        vars: vars.iter().map(|v| v.to_string()).collect(),
+        rows,
+        expect_rows: None,
+    }
+}
+
+/// Matches the concepts `$s` (id `$sid`) and `$h` (id `$hid`).
+const ENDS: &str = "match $s isa concept, has concept-id $si; $si == $sid; \
+                    $h isa concept, has concept-id $hi; $hi == $hid; ";
+
+/// Adds a `concept-link` from `source` to `hub` with `text`.
+async fn link_to(db: &str, source: &str, hub: &str, text: &str) {
+    raw_write(
+        db,
+        &format!(
+            "given $sid: string, $hid: string, $t: string; {ENDS}\
+             insert $l isa concept-link, links (source: $s, target: $h), has link-text == $t;"
+        ),
+        &["sid", "hid", "t"],
+        vec![source.into(), hub.into(), text.into()],
+    )
+    .await;
+}
+
+/// A raw database holding the concept `hub` and `n` source concepts, each linking
+/// to it (link text `"t"`), citing it, nested under it and superseded into it.
+/// Returns the source ids sorted. The ids mix case and nesting, so their order is
+/// the bytes', not the numbers'.
+async fn hub_rig(prefix: &str, n: usize) -> (String, Cleanup, Database, Vec<String>) {
+    assert!(n >= 3);
+    let (name, cleanup) = raw_rig(prefix).await;
+    let mut ids: Vec<String> = (0..n - 3).map(|i| format!("s/{i:03}")).collect();
+    ids.extend(["S/upper", "s/a", "s/a/b"].map(String::from));
+    let concepts = std::iter::once("hub".to_string())
+        .chain(ids.iter().cloned())
+        .map(|id| vec![GraphValue::String(id)])
+        .collect();
+    let pairs = || {
+        ids.iter()
+            .map(|id| vec![GraphValue::String(id.clone()), "hub".into()])
+            .collect::<Vec<_>>()
+    };
+    let edge = |insert: &str| format!("given $sid: string, $hid: string; {ENDS}insert {insert}");
+    raw_writes(
+        &name,
+        vec![
+            op(
+                "given $id: string; insert $c isa concept, has concept-id == $id;",
+                &["id"],
+                concepts,
+            ),
+            op(
+                &edge("$l isa concept-link, links (source: $s, target: $h), has link-text \"t\";"),
+                &["sid", "hid"],
+                pairs(),
+            ),
+            op(
+                &edge("$x isa citation, links (citing-concept: $s, cited-resource: $h);"),
+                &["sid", "hid"],
+                pairs(),
+            ),
+            op(
+                &edge("$x isa hierarchy, links (parent: $h, child: $s);"),
+                &["sid", "hid"],
+                pairs(),
+            ),
+            op(
+                &edge(
+                    "$x isa concept-supersession, \
+                     links (superseded-concept: $s, replacing-concept: $h);",
+                ),
+                &["sid", "hid"],
+                pairs(),
+            ),
+        ],
+    )
+    .await;
+    ids.sort();
+    let db = runtime().database(&name);
+    (name, cleanup, db, ids)
+}
+
+fn link_ids(d: &ConceptDetail) -> Vec<String> {
+    d.links_in.iter().map(|l| l.concept_id.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_lists_past_the_cap_keep_the_first_by_id() {
+    let (_n, _c, db, ids) = hub_rig("gecko_kn_hub_over", MAX_CONCEPT_EDGES + 1).await;
+    let d = db.concept("hub").await.expect("hub");
+    let first = ids[..MAX_CONCEPT_EDGES].to_vec();
+    assert_eq!(
+        (d.cited_by.clone(), d.cited_by_truncated),
+        (first.clone(), true)
+    );
+    assert_eq!(
+        (d.children.clone(), d.children_truncated),
+        (first.clone(), true)
+    );
+    assert_eq!(
+        (d.supersedes.clone(), d.supersedes_truncated),
+        (first.clone(), true)
+    );
+    assert_eq!(link_ids(&d), first);
+    assert!(d.links_in_truncated, "{d:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_lists_at_the_cap_are_whole() {
+    let (name, _c, db, ids) = hub_rig("gecko_kn_hub_at", MAX_CONCEPT_EDGES).await;
+    retire(&name, &ids[0]).await;
+    let d = db.concept("hub").await.expect("hub");
+    assert_eq!(d.cited_by, ids);
+    assert_eq!(d.children, ids);
+    assert_eq!(d.supersedes, ids);
+    assert_eq!(link_ids(&d), ids);
+    whole(&d);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_concept_citing_twice_counts_once() {
+    let (name, _c, db, ids) = hub_rig("gecko_kn_hub_cite2", MAX_CONCEPT_EDGES).await;
+    // Two more citations from the first source: 102 citation rows from `cap`
+    // concepts, so a limit over rows rather than concepts would cut the last one.
+    for source_id in ["s2", "s3"] {
+        raw_write(
+            &name,
+            &format!(
+                "given $sid: string, $hid: string, $k: string; {ENDS}\
+                 insert $x isa citation, links (citing-concept: $s, cited-resource: $h), \
+                 has source-id == $k;"
+            ),
+            &["sid", "hid", "k"],
+            vec![ids[0].clone().into(), "hub".into(), source_id.into()],
+        )
+        .await;
+    }
+    let d = db.concept("hub").await.expect("hub");
+    assert_eq!(d.cited_by, ids);
+    assert!(!d.cited_by_truncated, "{d:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_link_is_one_entry() {
+    let (name, _c, db, ids) = hub_rig("gecko_kn_hub_duplink", MAX_CONCEPT_EDGES).await;
+    // Two copies of the first source's link: 102 rows for `cap` entries.
+    link_to(&name, &ids[0], "hub", "t").await;
+    link_to(&name, &ids[0], "hub", "t").await;
+    let d = db.concept("hub").await.expect("hub");
+    assert_eq!(link_ids(&d), ids);
+    assert!(!d.links_in_truncated, "{d:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_kept_source_is_cut_by_link_text_in_order() {
+    let (name, _c, db, ids) = hub_rig("gecko_kn_hub_texts", MAX_CONCEPT_EDGES).await;
+    let last = ids.last().unwrap().clone();
+    for text in ["gamma", "alpha", "beta"] {
+        link_to(&name, &last, "hub", text).await;
+    }
+    let d = db.concept("hub").await.expect("hub");
+    assert!(d.links_in_truncated, "{d:?}");
+    assert_eq!(d.links_in.len(), MAX_CONCEPT_EDGES);
+    assert_eq!(
+        d.links_in.last(),
+        Some(&ConceptLink {
+            concept_id: last,
+            link_text: Some("alpha".into())
+        })
+    );
+    assert_eq!(db.concept("hub").await.expect("hub again"), d);
 }

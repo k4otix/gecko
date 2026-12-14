@@ -178,19 +178,30 @@ pub struct ConceptDetail {
     pub verifications: Vec<Verification>,
     /// The concepts that replace it.
     pub superseded_by: Vec<String>,
-    /// The concepts it replaces.
+    /// The concepts it replaces, at most [`MAX_CONCEPT_EDGES`], first by concept id.
     pub supersedes: Vec<String>,
+    /// Whether more concepts are replaced by it than are listed.
+    pub supersedes_truncated: bool,
     /// The citations it makes: concept targets first, then external, each by target,
     /// then by `source_id`, then by `link_text`.
     pub citations: Vec<Citation>,
-    /// The concepts citing it.
+    /// The concepts citing it, at most [`MAX_CONCEPT_EDGES`], first by concept id.
     pub cited_by: Vec<String>,
+    /// Whether more concepts cite it than are listed.
+    pub cited_by_truncated: bool,
     /// Its links to other concepts, by `concept_id` then `link_text`.
     pub links_out: Vec<ConceptLink>,
-    /// The links to it from other concepts, by `concept_id` then `link_text`.
+    /// The links to it from other concepts, by `concept_id` then `link_text`, at most
+    /// [`MAX_CONCEPT_EDGES`].
     pub links_in: Vec<ConceptLink>,
+    /// Whether more distinct links to it exist than are listed.
+    pub links_in_truncated: bool,
     pub parents: Vec<String>,
+    /// The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by
+    /// concept id.
     pub children: Vec<String>,
+    /// Whether more concepts are beneath it than are listed.
+    pub children_truncated: bool,
     /// The beliefs visible to the actor linked to it by a belief-tier relation, newest
     /// first by id, at most [`MAX_LINKED_BELIEFS`].
     pub linked_beliefs: Vec<LinkedBelief>,
@@ -240,19 +251,30 @@ pub struct ConceptDoc {
     pub verifications: Vec<Verification>,
     /// The concepts that replace it.
     pub superseded_by: Vec<String>,
-    /// The concepts it replaces.
+    /// The concepts it replaces, at most [`MAX_CONCEPT_EDGES`], first by concept id.
     pub supersedes: Vec<String>,
+    /// Whether more concepts are replaced by it than are listed.
+    pub supersedes_truncated: bool,
     /// The citations it makes: concept targets first, then external, each by target,
     /// then by `source_id`, then by `link_text`.
     pub citations: Vec<Citation>,
-    /// The concepts citing it.
+    /// The concepts citing it, at most [`MAX_CONCEPT_EDGES`], first by concept id.
     pub cited_by: Vec<String>,
+    /// Whether more concepts cite it than are listed.
+    pub cited_by_truncated: bool,
     /// Its links to other concepts, by `concept_id` then `link_text`.
     pub links_out: Vec<ConceptLink>,
-    /// The links to it from other concepts, by `concept_id` then `link_text`.
+    /// The links to it from other concepts, by `concept_id` then `link_text`, at most
+    /// [`MAX_CONCEPT_EDGES`].
     pub links_in: Vec<ConceptLink>,
+    /// Whether more distinct links to it exist than are listed.
+    pub links_in_truncated: bool,
     pub parents: Vec<String>,
+    /// The concepts directly beneath it, at most [`MAX_CONCEPT_EDGES`], first by
+    /// concept id.
     pub children: Vec<String>,
+    /// Whether more concepts are beneath it than are listed.
+    pub children_truncated: bool,
 }
 
 /// The `fetch` stage of the detail read over `$c`. A citation target's concept id is a
@@ -280,9 +302,6 @@ fn detail_fetch() -> &'static str {
   "superseded_by": [ match $so isa concept-supersession,
                        links (superseded-concept: $c, replacing-concept: $sr);
                        $sr has concept-id $srid; fetch {{ "id": $srid }}; ],
-  "supersedes": [ match $si isa concept-supersession,
-                    links (superseded-concept: $sd, replacing-concept: $c);
-                    $sd has concept-id $sdid; fetch {{ "id": $sdid }}; ],
   "citations": [ match $ci isa citation, links (citing-concept: $c, cited-resource: $ct);
     fetch {{
         "url": [ match $ct has target-url $ctu; fetch {{ "u": $ctu }}; ],
@@ -294,23 +313,153 @@ fn detail_fetch() -> &'static str {
         "usage_window_from": $ci.usage-window-from,
         "usage_window_to": $ci.usage-window-to
     }}; ],
-  "cited_by": [ match $cb isa citation, links (citing-concept: $cs, cited-resource: $c);
-                $cs has concept-id $csid; fetch {{ "id": $csid }}; ],
   "links_out": [ match $lo isa concept-link, links (source: $c, target: $lot);
                  $lot has concept-id $lotid;
                  fetch {{ "id": $lotid, "text": $lo.link-text }}; ],
-  "links_in": [ match $li isa concept-link, links (source: $lis, target: $c);
-                $lis has concept-id $lisid;
-                fetch {{ "id": $lisid, "text": $li.link-text }}; ],
   "parents": [ match $hp isa hierarchy, links (parent: $hpc, child: $c);
-               $hpc has concept-id $hpid; fetch {{ "id": $hpid }}; ],
-  "children": [ match $hc isa hierarchy, links (parent: $c, child: $hcc);
-                $hcc has concept-id $hcid; fetch {{ "id": $hcid }}; ]
+               $hpc has concept-id $hpid; fetch {{ "id": $hpid }}; ]
 }};"#,
             row = row_fields()
         )
     });
     &TEXT
+}
+
+/// The most entries each of a concept's inbound lists (`links_in`, `cited_by`,
+/// `children`, `supersedes`) carries.
+pub const MAX_CONCEPT_EDGES: usize = 100;
+
+/// [`MAX_CONCEPT_EDGES`] as the cap the inbound reads take.
+const CONCEPT_EDGE_CAP: NonZeroUsize =
+    NonZeroUsize::new(MAX_CONCEPT_EDGES).expect("MAX_CONCEPT_EDGES is not zero");
+
+/// An inbound list of concept ids, each entry written by another concept's file.
+#[derive(Debug, Clone, Copy)]
+enum Inbound {
+    /// The concepts citing it.
+    CitedBy,
+    /// The concepts directly beneath it.
+    Children,
+    /// The concepts it replaces.
+    Supersedes,
+}
+
+/// A read over `$c`, the concept whose id is `$id`, returning the distinct ids
+/// `var` that `pattern` binds, ascending, at most one past [`MAX_CONCEPT_EDGES`]. The
+/// `groupby` makes the ids distinct before the `limit`, so two edges from one
+/// concept take one place.
+fn distinct_ids(pattern: &str, var: &str) -> String {
+    format!(
+        "given $id: string;\n\
+         match $c isa concept, has concept-id $cid; $cid == $id;\n{pattern}\n\
+         reduce $n = count groupby {var};\n\
+         sort {var} asc; limit {limit};\n\
+         fetch {{ \"id\": {var} }};",
+        limit = MAX_CONCEPT_EDGES + 1
+    )
+}
+
+/// The ids of the concepts on the other end of `list`, read by [`distinct_ids`].
+fn inbound_ids_query(list: Inbound) -> &'static str {
+    static CITED_BY: LazyLock<String> = LazyLock::new(|| {
+        distinct_ids(
+            "$cb isa citation, links (citing-concept: $cs, cited-resource: $c);\n\
+             $cs has concept-id $csid;",
+            "$csid",
+        )
+    });
+    static CHILDREN: LazyLock<String> = LazyLock::new(|| {
+        distinct_ids(
+            "$hc isa hierarchy, links (parent: $c, child: $hcc);\n\
+             $hcc has concept-id $hcid;",
+            "$hcid",
+        )
+    });
+    static SUPERSEDES: LazyLock<String> = LazyLock::new(|| {
+        distinct_ids(
+            "$si isa concept-supersession, links (superseded-concept: $sd, replacing-concept: $c);\n\
+             $sd has concept-id $sdid;",
+            "$sdid",
+        )
+    });
+    match list {
+        Inbound::CitedBy => &CITED_BY,
+        Inbound::Children => &CHILDREN,
+        Inbound::Supersedes => &SUPERSEDES,
+    }
+}
+
+/// The pattern binding `$lisid`, the id of a concept linking to `$c`.
+const LINKS_IN: &str = "$li isa concept-link, links (source: $lis, target: $c);\n\
+                        $lis has concept-id $lisid;";
+
+/// The ids of the concepts linking to the concept, read by [`distinct_ids`].
+fn links_in_sources_query() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| distinct_ids(LINKS_IN, "$lisid"));
+    &TEXT
+}
+
+/// The links to the concept from the concepts whose id is at most `$last`: the
+/// sources [`links_in_sources_query`] kept, since it read them in ascending order.
+fn links_in_query() -> &'static str {
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "given $id: string, $last: string;\n\
+             match $c isa concept, has concept-id $cid; $cid == $id;\n{LINKS_IN}\n\
+             $lisid <= $last;\n\
+             fetch {{ \"id\": $lisid, \"text\": $li.link-text }};"
+        )
+    });
+    &TEXT
+}
+
+/// A list cut at a cap, and whether it left an entry out.
+#[derive(Debug, Clone, PartialEq)]
+struct Capped<T> {
+    items: Vec<T>,
+    truncated: bool,
+}
+
+impl<T> Default for Capped<T> {
+    fn default() -> Self {
+        Capped {
+            items: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+
+/// The first `cap` of the sorted, distinct `ids`.
+fn capped_ids(mut ids: Vec<String>, cap: NonZeroUsize) -> Capped<String> {
+    let truncated = ids.len() > cap.get();
+    ids.truncate(cap.get());
+    Capped {
+        items: ids,
+        truncated,
+    }
+}
+
+/// The first `cap` of the sorted, distinct `entries` read from the kept sources;
+/// `more_sources` says whether a source was left out before they were read.
+fn capped_links(
+    more_sources: bool,
+    mut entries: Vec<ConceptLink>,
+    cap: NonZeroUsize,
+) -> Capped<ConceptLink> {
+    let truncated = more_sources || entries.len() > cap.get();
+    entries.truncate(cap.get());
+    Capped {
+        items: entries,
+        truncated,
+    }
+}
+
+/// The last of the ascending source `ids` kept under `cap`, and whether more were
+/// read than the cap keeps; `None` when there are none, so no links are read.
+fn last_kept(ids: &[String], cap: NonZeroUsize) -> Option<(&str, bool)> {
+    let kept = ids.get(..cap.get()).unwrap_or(ids);
+    kept.last()
+        .map(|last| (last.as_str(), ids.len() > cap.get()))
 }
 
 /// The list `field` of the `noun` document `doc`: absent or null is empty; anything
@@ -400,9 +549,22 @@ fn links(doc: &Json, field: &str) -> Result<Vec<ConceptLink>, RuntimeError> {
     Ok(out)
 }
 
-/// The document `doc` of [`detail_fetch`] as a [`ConceptDoc`], `is_stale` judged
-/// against `now`.
-fn concept_doc(doc: &Json, now: DateTime<Utc>) -> Result<ConceptDoc, RuntimeError> {
+/// A concept's four inbound lists, each cut at [`MAX_CONCEPT_EDGES`].
+#[derive(Debug, Clone, Default, PartialEq)]
+struct InboundLists {
+    cited_by: Capped<String>,
+    children: Capped<String>,
+    supersedes: Capped<String>,
+    links_in: Capped<ConceptLink>,
+}
+
+/// The document `doc` of [`detail_fetch`] as a [`ConceptDoc`] with the `inbound`
+/// lists, `is_stale` judged against `now`.
+fn concept_doc(
+    doc: &Json,
+    inbound: InboundLists,
+    now: DateTime<Utc>,
+) -> Result<ConceptDoc, RuntimeError> {
     let row = concept_row(doc, now)?;
     let mut verifications = items(doc, "verifications", CONCEPT)?
         .iter()
@@ -440,13 +602,17 @@ fn concept_doc(doc: &Json, now: DateTime<Utc>) -> Result<ConceptDoc, RuntimeErro
         metadata_raw,
         verifications,
         superseded_by: ids(doc, "superseded_by")?,
-        supersedes: ids(doc, "supersedes")?,
+        supersedes: inbound.supersedes.items,
         citations,
-        cited_by: ids(doc, "cited_by")?,
+        cited_by: inbound.cited_by.items,
+        cited_by_truncated: inbound.cited_by.truncated,
         links_out: links(doc, "links_out")?,
-        links_in: links(doc, "links_in")?,
+        links_in: inbound.links_in.items,
+        links_in_truncated: inbound.links_in.truncated,
         parents: ids(doc, "parents")?,
-        children: ids(doc, "children")?,
+        children: inbound.children.items,
+        children_truncated: inbound.children.truncated,
+        supersedes_truncated: inbound.supersedes.truncated,
         row,
     })
 }
@@ -472,12 +638,16 @@ impl ConceptDetail {
             verifications,
             superseded_by,
             supersedes,
+            supersedes_truncated,
             citations,
             cited_by,
+            cited_by_truncated,
             links_out,
             links_in,
+            links_in_truncated,
             parents,
             children,
+            children_truncated,
         } = doc;
         ConceptDetail {
             database,
@@ -499,12 +669,16 @@ impl ConceptDetail {
             verifications,
             superseded_by,
             supersedes,
+            supersedes_truncated,
             citations,
             cited_by,
+            cited_by_truncated,
             links_out,
             links_in,
+            links_in_truncated,
             parents,
             children,
+            children_truncated,
             linked_beliefs: Vec::new(),
             linked_beliefs_truncated: false,
         }
@@ -537,12 +711,76 @@ impl Database {
             .map_err(|e| self.read_error(e, doing))?;
         match docs.as_slice() {
             [] => Ok(None),
-            [doc] => concept_doc(doc, now).map(Some),
+            [doc] => {
+                let inbound = self.inbound(reader, id).await?;
+                concept_doc(doc, inbound, now).map(Some)
+            }
             _ => Err(RuntimeError::Internal {
                 message: format!("concept `{id}` matched {} documents", docs.len()),
                 source: None,
             }),
         }
+    }
+
+    /// The `{ "id" }` or `{ "id", "text" }` documents `query` reads on `reader` with
+    /// `params`, as the list `"l"` of one document, so [`ids`] and [`links`] parse it.
+    async fn inbound_docs(
+        &self,
+        reader: &TransactionReader,
+        query: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Json, RuntimeError> {
+        let (vars, row): (Vec<String>, Vec<GraphValue>) = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), GraphValue::String(v.to_string())))
+            .unzip();
+        let docs = reader
+            .read(query, &vars, &row)
+            .await
+            .map_err(|e| self.read_error(e, "reading a concept"))?;
+        Ok(Json::Object(serde_json::Map::from_iter([(
+            "l".to_string(),
+            Json::Array(docs),
+        )])))
+    }
+
+    /// The inbound lists of the concept `id`, read on `reader`, each cut at
+    /// [`MAX_CONCEPT_EDGES`].
+    async fn inbound(
+        &self,
+        reader: &TransactionReader,
+        id: &str,
+    ) -> Result<InboundLists, RuntimeError> {
+        let by_id = [("id", id)];
+        let mut lists = Vec::with_capacity(3);
+        for list in [Inbound::CitedBy, Inbound::Children, Inbound::Supersedes] {
+            let doc = self
+                .inbound_docs(reader, inbound_ids_query(list), &by_id)
+                .await?;
+            lists.push(capped_ids(ids(&doc, "l")?, CONCEPT_EDGE_CAP));
+        }
+        let [cited_by, children, supersedes]: [Capped<String>; 3] =
+            lists.try_into().expect("three lists");
+
+        let doc = self
+            .inbound_docs(reader, links_in_sources_query(), &by_id)
+            .await?;
+        let sources = ids(&doc, "l")?;
+        let links_in = match last_kept(&sources, CONCEPT_EDGE_CAP) {
+            None => Capped::default(),
+            Some((last, more_sources)) => {
+                let doc = self
+                    .inbound_docs(reader, links_in_query(), &[("id", id), ("last", last)])
+                    .await?;
+                capped_links(more_sources, links(&doc, "l")?, CONCEPT_EDGE_CAP)
+            }
+        };
+        Ok(InboundLists {
+            cited_by,
+            children,
+            supersedes,
+            links_in,
+        })
     }
 
     /// The concept `id` in full, retired or not, read in one read transaction.
@@ -631,9 +869,28 @@ mod tests {
             "generated-by",
             "timeout-ms",
             "has concept-id $ctid",
-            "cited_by",
         ] {
             assert!(now.contains(label), "{label}: {now}");
+        }
+    }
+
+    #[test]
+    fn detail_fetch_reads_no_inbound_list() {
+        for gone in [
+            "\"cited_by\"",
+            "\"links_in\"",
+            "\"children\"",
+            "\"supersedes\"",
+        ] {
+            assert!(!detail_fetch().contains(gone), "{gone}");
+        }
+        for kept in [
+            "\"links_out\"",
+            "\"parents\"",
+            "\"citations\"",
+            "\"superseded_by\"",
+        ] {
+            assert!(detail_fetch().contains(kept), "{kept}");
         }
     }
 
@@ -697,6 +954,13 @@ mod tests {
                 "parents": [{ "id": "p2" }, { "id": "p1" }],
                 "timeout": [250]
             }),
+            InboundLists {
+                cited_by: Capped {
+                    items: vec!["kb/z".into()],
+                    truncated: true,
+                },
+                ..InboundLists::default()
+            },
             now,
         )
         .unwrap();
@@ -740,7 +1004,9 @@ mod tests {
         );
         assert_eq!(d.parents, ["p1", "p2"]);
         assert_eq!(d.timeout, PlaybookTimeout::Valid(250));
-        assert!(d.supersedes.is_empty() && d.cited_by.is_empty());
+        assert!(d.supersedes.is_empty() && !d.supersedes_truncated);
+        assert_eq!(d.cited_by, ["kb/z"]);
+        assert!(d.cited_by_truncated);
     }
 
     #[test]
@@ -755,6 +1021,7 @@ mod tests {
                        { "url": [{ "u": "https://a" }], "link_text": "a" }]),
                 json!([]),
             ),
+            InboundLists::default(),
             Utc::now(),
         )
         .unwrap();
@@ -766,6 +1033,7 @@ mod tests {
         };
         let bad_link = message(concept_doc(
             &doc(json!([]), json!([{ "id": 1 }])),
+            InboundLists::default(),
             Utc::now(),
         ));
         assert!(
@@ -774,11 +1042,135 @@ mod tests {
         );
         let bad_citation = message(concept_doc(
             &doc(json!([{ "url": "x" }]), json!([])),
+            InboundLists::default(),
             Utc::now(),
         ));
         assert!(
             bad_citation.starts_with("citation field `url`"),
             "{bad_citation}"
+        );
+    }
+
+    /// `s` with every run of whitespace collapsed to one space.
+    fn squash(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn cap(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn link(id: &str, text: &str) -> ConceptLink {
+        ConceptLink {
+            concept_id: id.into(),
+            link_text: Some(text.into()),
+        }
+    }
+
+    #[test]
+    fn inbound_queries_are_distinct_sorted_and_limited() {
+        let limit = format!("limit {};", MAX_CONCEPT_EDGES + 1);
+        // The distinct id is what is grouped, sorted and fetched.
+        for (q, var) in [
+            (inbound_ids_query(Inbound::CitedBy), "$csid"),
+            (inbound_ids_query(Inbound::Children), "$hcid"),
+            (inbound_ids_query(Inbound::Supersedes), "$sdid"),
+            (links_in_sources_query(), "$lisid"),
+        ] {
+            let line = format!("groupby {var}; sort {var} asc; {limit}");
+            assert!(squash(q).contains(&line), "{line}: {q}");
+            assert!(q.contains(&format!("\"id\": {var}")), "{q}");
+            assert!(q.contains("given $id: string;"), "{q}");
+        }
+        for (list, roles) in [
+            (
+                Inbound::CitedBy,
+                "citation, links (citing-concept: $cs, cited-resource: $c)",
+            ),
+            (
+                Inbound::Children,
+                "hierarchy, links (parent: $c, child: $hcc)",
+            ),
+            (
+                Inbound::Supersedes,
+                "concept-supersession, links (superseded-concept: $sd, replacing-concept: $c)",
+            ),
+        ] {
+            let q = inbound_ids_query(list);
+            assert!(squash(q).contains(roles), "{roles}: {q}");
+        }
+        assert!(
+            squash(links_in_sources_query())
+                .contains("concept-link, links (source: $lis, target: $c)"),
+            "{}",
+            links_in_sources_query()
+        );
+    }
+
+    #[test]
+    fn links_in_step_two_reads_only_the_kept_sources() {
+        let q = links_in_query();
+        assert!(q.contains("$lisid <= $last"), "{q}");
+        assert!(q.contains("given $id: string, $last: string;"), "{q}");
+        assert!(
+            squash(q).contains("concept-link, links (source: $lis, target: $c)"),
+            "{q}"
+        );
+        assert!(q.contains("\"text\": $li.link-text"), "{q}");
+        assert!(!q.contains("limit"), "{q}");
+    }
+
+    #[test]
+    fn capped_ids_flags_only_past_the_cap() {
+        let c = capped_ids(strings(&["a", "b"]), cap(2));
+        assert_eq!((c.items, c.truncated), (strings(&["a", "b"]), false));
+        let c = capped_ids(strings(&["a", "b", "c"]), cap(2));
+        assert_eq!((c.items, c.truncated), (strings(&["a", "b"]), true));
+        let c = capped_ids(Vec::new(), cap(2));
+        assert_eq!((c.items, c.truncated), (Vec::<String>::new(), false));
+        let ids: Vec<String> = (0..=MAX_CONCEPT_EDGES).map(|i| format!("{i:03}")).collect();
+        let c = capped_ids(ids[..MAX_CONCEPT_EDGES].to_vec(), CONCEPT_EDGE_CAP);
+        assert_eq!((c.items.len(), c.truncated), (MAX_CONCEPT_EDGES, false));
+        let c = capped_ids(ids.clone(), CONCEPT_EDGE_CAP);
+        assert_eq!(c.items, ids[..MAX_CONCEPT_EDGES]);
+        assert!(c.truncated);
+    }
+
+    #[test]
+    fn capped_links_flags_extra_entries_from_kept_sources() {
+        let c = capped_links(
+            false,
+            vec![link("a", "x"), link("b", "x"), link("b", "y")],
+            cap(2),
+        );
+        assert_eq!(
+            (c.items, c.truncated),
+            (vec![link("a", "x"), link("b", "x")], true)
+        );
+        let c = capped_links(false, vec![link("a", "x"), link("b", "x")], cap(2));
+        assert_eq!(
+            (c.items, c.truncated),
+            (vec![link("a", "x"), link("b", "x")], false)
+        );
+        let c = capped_links(true, vec![link("a", "x"), link("b", "x")], cap(2));
+        assert_eq!(
+            (c.items, c.truncated),
+            (vec![link("a", "x"), link("b", "x")], true)
+        );
+    }
+
+    #[test]
+    fn last_kept_is_none_without_sources() {
+        assert_eq!(last_kept(&[], cap(2)), None);
+        assert_eq!(last_kept(&strings(&["a"]), cap(2)), Some(("a", false)));
+        assert_eq!(last_kept(&strings(&["a", "b"]), cap(2)), Some(("b", false)));
+        assert_eq!(
+            last_kept(&strings(&["a", "b", "c"]), cap(2)),
+            Some(("b", true))
         );
     }
 
