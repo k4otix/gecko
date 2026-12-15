@@ -28,11 +28,12 @@ use gecko_runtime::{
     DownReport, DownStatus, DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure,
     ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd, MissingLogSource,
     ModelFetchOutcome, ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail,
-    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome, ProvNode,
-    ProvenanceOutcome, ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome,
-    RecallRanking, RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome,
-    RetractionView, RetrievalView, RunOutcome, RuntimeError, RuntimeEventView, SchemaInitOutcome,
-    SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
+    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
+    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
+    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RememberOutcome,
+    RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView, RetrievalView,
+    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
+    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
     SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
     SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, SyncOkfOutcome, SyncResult,
     SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory, UndetectedTechnique,
@@ -60,7 +61,7 @@ use serde_json::{Value, json};
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
-use crate::routes::cyber::{ClaimBody, DispositionBody};
+use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseDispositionBody};
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
 use crate::routes::memory_write::{
@@ -2473,6 +2474,36 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             },
         }),
     );
+    add(
+        "PromoteClaimOutcome",
+        v(PromoteClaimOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            reply: PromoteClaimReply {
+                belief_id: "b-2".into(),
+                superseded: "b-1".into(),
+                logic_id: "detections/x".into(),
+                technique_id: "T1059".into(),
+                mode: SupersedeMode::Correction,
+            },
+        }),
+    );
+    add(
+        "ReviseDispositionOutcome",
+        v(ReviseDispositionOutcome {
+            database: db(),
+            actor: actor(),
+            run_id: run(),
+            reply: ReviseDispositionReply {
+                belief_id: "b-2".into(),
+                superseded: "b-1".into(),
+                logic_id: "detections/x".into(),
+                verdict: DetectionVerdict::TruePositive,
+                mode: SupersedeMode::Correction,
+            },
+        }),
+    );
     for verdict in [
         DetectionVerdict::TruePositive,
         DetectionVerdict::FalsePositive,
@@ -3101,6 +3132,28 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "evidence": ["e-1"],
             }),
             deserializes::<DispositionBody>,
+        ),
+        (
+            "PromoteClaimBody",
+            json!({
+                "belief_id": "b-1",
+                "method": "external-tool",
+                "confidence": 0.9,
+                "evidence": ["e-1"],
+                "reason": "confirmed against the alert",
+            }),
+            deserializes::<PromoteClaimBody>,
+        ),
+        (
+            "ReviseDispositionBody",
+            json!({
+                "belief_id": "b-1",
+                "verdict": "true-positive",
+                "method": "human-assertion",
+                "evidence": ["e-1"],
+                "reason": "the analyst reopened the alert",
+            }),
+            deserializes::<ReviseDispositionBody>,
         ),
         (
             "OkfSyncBody",

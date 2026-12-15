@@ -784,3 +784,135 @@ async fn stix_routes_are_403_without_cyber() {
         assert_eq!(body["error"]["code"], "FEATURE_DISABLED", "{body}");
     }
 }
+
+const PROMOTE_LOGIC: &str = "detections/encoded_powershell";
+
+/// Claims `PROMOTE_LOGIC` detects T1059.001 by `method`, returning the belief id.
+async fn claim_by(db: &str, method: &str) -> String {
+    let (status, claim) = cyber(
+        Method::POST,
+        db,
+        "claim",
+        Some(json!({
+            "logic_id": PROMOTE_LOGIC,
+            "technique_id": "T1059.001",
+            "method": method,
+            "confidence": 0.6,
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{claim}");
+    claim["belief_id"].as_str().expect("belief id").to_string()
+}
+
+fn promote_body(belief_id: &str, method: &str) -> Value {
+    json!({
+        "belief_id": belief_id,
+        "method": method,
+        "confidence": 0.9,
+        "reason": "confirmed against the alert",
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_claim_route_round_trip() {
+    let db = seeded().await;
+    let old = claim_by(&db.0, "external-tool").await;
+    let (status, body) = cyber(
+        Method::POST,
+        &db.0,
+        "claim/promote",
+        Some(promote_body(&old, "external-tool")),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["superseded"], old, "{body}");
+    assert_eq!(body["logic_id"], PROMOTE_LOGIC, "{body}");
+    assert_eq!(body["technique_id"], "T1059.001", "{body}");
+    assert_ne!(body["belief_id"], old, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revise_disposition_route_round_trip() {
+    let db = seeded().await;
+    let (status, first) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": PROMOTE_LOGIC,
+            "verdict": "false-positive",
+            "method": "external-tool",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let old = first["belief_id"].as_str().expect("belief id");
+    let (status, body) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition/revise",
+        Some(json!({
+            "belief_id": old,
+            "verdict": "true-positive",
+            "method": "external-tool",
+            "reason": "the analyst reopened the alert",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["superseded"], old, "{body}");
+    assert_eq!(body["verdict"], "true-positive", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_claim_refuses_unknown_fields() {
+    let db = seeded().await;
+    let old = claim_by(&db.0, "external-tool").await;
+    let mut body = promote_body(&old, "external-tool");
+    body["actor"] = json!("someone-else");
+    let (status, body) = cyber(Method::POST, &db.0, "claim/promote", Some(body)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_JSON", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_claim_blank_reason_is_invalid_input() {
+    let db = seeded().await;
+    let old = claim_by(&db.0, "external-tool").await;
+    let mut body = promote_body(&old, "external-tool");
+    body["reason"] = json!("   ");
+    let (status, body) = cyber(Method::POST, &db.0, "claim/promote", Some(body)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_claim_downgrade_is_entrenchment_violation() {
+    let db = seeded().await;
+    let old = claim_by(&db.0, "human-assertion").await;
+    let (status, body) = cyber(
+        Method::POST,
+        &db.0,
+        "claim/promote",
+        Some(promote_body(&old, "llm-synthesis")),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "ENTRENCHMENT_VIOLATION", "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_supersede_route_refuses_a_claim() {
+    let db = seeded().await;
+    let old = claim_by(&db.0, "external-tool").await;
+    let (status, body) = send(
+        state_with(cyber_runtime(), ServerConfig::default()),
+        Method::POST,
+        &format!("/api/v0/db/{}/memory/supersede?id={old}", db.0),
+        Some(json!({"text": "rewritten", "mode": "correction", "reason": "x"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+}
