@@ -199,6 +199,14 @@ async fn cyber_routes_are_disabled_when_cyber_is_not_enabled() {
             "disposition",
             json!({"logic_id": "a", "verdict": "true-positive", "method": "external-tool"}),
         ),
+        (
+            "claim/promote",
+            json!({"belief_id": "mem/bel-x", "method": "external-tool", "confidence": 0.5, "reason": "r"}),
+        ),
+        (
+            "disposition/revise",
+            json!({"belief_id": "mem/bel-x", "verdict": "true-positive", "method": "external-tool", "reason": "r"}),
+        ),
     ] {
         let (status, body) = send(
             state(ServerConfig::default()),
@@ -863,6 +871,9 @@ async fn revise_disposition_route_round_trip() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["superseded"], old, "{body}");
     assert_eq!(body["verdict"], "true-positive", "{body}");
+    assert_eq!(body["logic_id"], PROMOTE_LOGIC, "{body}");
+    assert_eq!(body["mode"], "correction", "{body}");
+    assert_ne!(body["belief_id"], old, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -451,6 +451,11 @@ mod tests {
         use crate::server::tests::{agent_methods, listed_methods};
         assert_eq!(listed_methods::<CyberClaimInput>(), agent_methods());
         assert_eq!(listed_methods::<CyberDispositionInput>(), agent_methods());
+        assert_eq!(listed_methods::<CyberPromoteClaimInput>(), agent_methods());
+        assert_eq!(
+            listed_methods::<CyberReviseDispositionInput>(),
+            agent_methods()
+        );
     }
     use crate::result::MAX_RESULT_BYTES;
 
