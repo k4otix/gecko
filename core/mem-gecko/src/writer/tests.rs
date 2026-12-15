@@ -1633,15 +1633,22 @@ mod edges {
         assert!(store.write_calls.lock().unwrap().is_empty());
 
         // A relation named in `dropped` or supplied as an edge is covered.
-        let store = Arc::new(RecordingGraphStore {
-            read_reply: vec![json!({"e": "tool-derived", "vis": []})],
-            edge_reply: vec![json!({"rt": "probe-link"})],
-            ..Default::default()
-        });
-        supersede_with_edges(&store, &[], &[], &["probe-link"])
-            .await
-            .expect("a dropped relation is covered");
-        assert_eq!(store.write_calls.lock().unwrap().len(), 1);
+        let edge = probe_edge("c/a", "t/1", "yes");
+        let covered: [(&str, &[BeliefEdge], &[&str]); 2] = [
+            ("dropped", &[], &["probe-link"]),
+            ("supplied", std::slice::from_ref(&edge), &[]),
+        ];
+        for (name, edges, dropped) in covered {
+            let store = Arc::new(RecordingGraphStore {
+                read_reply: vec![json!({"e": "tool-derived", "vis": []})],
+                edge_reply: vec![json!({"rt": "probe-link"})],
+                ..Default::default()
+            });
+            supersede_with_edges(&store, &[], edges, dropped)
+                .await
+                .expect(name);
+            assert_eq!(store.write_calls.lock().unwrap().len(), 1, "{name}");
+        }
     }
 
     #[tokio::test]

@@ -2026,3 +2026,41 @@ async fn primitive_on_a_hidden_belief_gets_the_not_visible_refusal() {
     assert_eq!(beliefs_titled(&fx, "agent-2's take").await, 0);
     fx.drop_db().await;
 }
+
+/// A relation in `dropped` that `old` does not carry has no effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_dropping_a_relation_old_lacks_is_a_no_op() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = plain_writer(&fx)
+        .assert_belief(
+            &ctx,
+            draft("edge-free old"),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("old commits");
+
+    let new = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("edge-free new"),
+            "nothing to drop",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[],
+            &["probe-link"],
+        )
+        .await
+        .expect("dropping an absent relation commits")
+        .id;
+
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    assert_eq!(states_of(&fx, &old).await, ["superseded"]);
+    fx.drop_db().await;
+}
