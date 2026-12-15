@@ -290,7 +290,7 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 **Interfaces:**
 - Produces: `PromoteClaimBody` and `ReviseDispositionBody`. Both are `deny_unknown_fields` and kebab-case `method`/`visibility`, as `ClaimBody` (:209).
   - Fields: `belief_id`, `method`, `confidence` (promote only), `verdict` (revise only), `evidence` (default empty), `visibility` (`Option`, absent inherits; the doc comment says so), `reason`.
-  - The revise body's `method` is optional and defaults to `human-assertion`, as `DispositionBody`'s is.
+  - `method` is required on both bodies, as on `ClaimBody` and `DispositionBody` (`routes/cyber.rs:240`). Only the playbook bridge defaults a verdict's method.
 - Routes:
   - `POST /api/v0/db/{db}/cyber/claim/promote`, op id `cyberPromoteClaim`, summary "Promote or revise a detection claim";
   - `POST /api/v0/db/{db}/cyber/disposition/revise`, op id `cyberReviseDisposition`, summary "Revise a verdict on a detection's alert".
@@ -319,6 +319,7 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 - Produces: tools `cyber_promote_claim` and `cyber_revise_disposition`.
   - Inputs: `CyberPromoteClaimInput` and `CyberReviseDispositionInput`, with the HTTP bodies' fields.
   - The method is checked through `mcp_method`, so only `llm-synthesis` and `external-tool` are accepted.
+  - `visibility` is forwarded as `Option<Visibility>`, so an absent visibility inherits the old belief's. Do not reuse the `visibility()` helper (`gecko-mcp/src/server/cyber.rs:80-88`), which turns `None` into `Private`. Parse with `kebab_value(..)` and no `unwrap_or`. Add a test, `cyber_promote_claim_without_visibility_inherits_team`.
   - The source is `super::tool("<name>")`.
 - The doc string at :646 adds one sentence: `cyber_promote_claim` and `cyber_revise_disposition` replace a claim or verdict in one write, keeping its lineage, and plain `supersede` refuses them.
 
