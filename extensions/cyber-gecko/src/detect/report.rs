@@ -42,6 +42,20 @@ pub struct DispositionReply {
     pub verdict: DetectionVerdict,
 }
 
+/// A verdict on a detection revised in one supersede: the successor belief and the
+/// verdict it replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseDispositionReply {
+    /// The successor belief.
+    pub belief_id: String,
+    /// The replaced verdict.
+    pub superseded: String,
+    pub logic_id: String,
+    pub verdict: DetectionVerdict,
+    pub mode: SupersedeMode,
+}
+
 /// The live techniques no claim holding now detects, and coverage by tactic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

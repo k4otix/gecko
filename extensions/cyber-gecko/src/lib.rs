@@ -109,6 +109,10 @@ impl GeckoExtension for CyberGecko {
                 description: "Observe an alert disposition".to_string(),
             },
             HostImportDef {
+                name: "revise_disposition".to_string(),
+                description: "Revise a current alert disposition to a new verdict".to_string(),
+            },
+            HostImportDef {
                 name: "coverage_gaps".to_string(),
                 description: "List undetected techniques".to_string(),
             },

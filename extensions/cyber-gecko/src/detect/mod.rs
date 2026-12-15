@@ -93,7 +93,7 @@ pub use request::{
     DEFAULT_STIX_PAGE, DEFAULT_WINDOW_SECONDS, DetectionVerdict, DispositionRequest, EdgeKind,
     Hops, MAX_MAX_EDGES, MAX_MAX_NODES, MAX_SEED_ID_LEN, MAX_STIX_PAGE, MAX_STIX_TEXT,
     MAX_WINDOW_SECONDS, MIN_MAX_NODES, NeighborhoodRequest, PrecisionRequest, PrecisionWindow,
-    PromoteClaimRequest, StixKind,
+    PromoteClaimRequest, ReviseDispositionRequest, StixKind,
 };
 pub use sensors_read::sensors;
 use telemetry::{
@@ -114,10 +114,11 @@ use serde_json::Value;
 const CYBER_EXT: &str = "cyber-gecko";
 /// The detect functions a playbook may call through the bridge.
 #[doc(hidden)]
-pub const DETECT_FNS: [&str; 7] = [
+pub const DETECT_FNS: [&str; 8] = [
     "claim",
     "promote_claim",
     "disposition",
+    "revise_disposition",
     "coverage_gaps",
     "blinded",
     "recommend_sources",
@@ -159,6 +160,7 @@ enum DetectCall {
     Claim(ClaimRequest),
     PromoteClaim(PromoteClaimRequest),
     Disposition(DispositionRequest),
+    ReviseDisposition(ReviseDispositionRequest),
     CoverageGaps,
     Blinded,
     RecommendSources,
@@ -187,6 +189,14 @@ pub fn detect_arg_names(func: &str) -> Option<&'static [&'static str]> {
             "reason",
         ],
         "disposition" => &["logic_id", "verdict", "evidence", "method", "visibility"],
+        "revise_disposition" => &[
+            "belief_id",
+            "verdict",
+            "method",
+            "evidence",
+            "visibility",
+            "reason",
+        ],
         "precision" => &["logic_id", "window"],
         "coverage_gaps" | "blinded" | "recommend_sources" => &[],
         _ => return None,
@@ -203,6 +213,7 @@ fn decode_detect_call(func: &str, args: &Value) -> Result<DetectCall, String> {
         "claim" => DetectCall::Claim(claim_request(args)?),
         "promote_claim" => DetectCall::PromoteClaim(promote_claim_request(args)?),
         "disposition" => DetectCall::Disposition(disposition_request(args)?),
+        "revise_disposition" => DetectCall::ReviseDisposition(revise_disposition_request(args)?),
         "precision" => DetectCall::Precision(precision_request(args)?),
         "coverage_gaps" => DetectCall::CoverageGaps,
         "blinded" => DetectCall::Blinded,
@@ -262,6 +273,9 @@ async fn dispatch(
         DetectCall::Claim(req) => to_json(claim(graph, edges, ctx, req).await),
         DetectCall::PromoteClaim(req) => to_json(promote_claim(graph, edges, ctx, req).await),
         DetectCall::Disposition(req) => to_json(disposition(graph, edges, ctx, req).await),
+        DetectCall::ReviseDisposition(req) => {
+            to_json(revise_disposition(graph, edges, ctx, req).await)
+        }
         DetectCall::CoverageGaps => {
             let snap = snapshot(graph).await?;
             to_json(coverage_gaps(snap.as_ref(), actor, now).await)
@@ -326,6 +340,7 @@ fn claim_request(args: &Value) -> Result<ClaimRequest, String> {
 /// absent `visibility` keeps the replaced claim's.
 fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
     let belief_id = req_id(args, "belief_id")?;
+    let reason = req_str(args, "reason")?;
     let method_str = req_str(args, "method")?;
     let method = DerivationMethod::from_str(&method_str)
         .ok_or_else(|| format!("unknown detection method {method_str:?}"))?;
@@ -342,7 +357,7 @@ fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
         confidence,
         mem_ids(args, "evidence")?,
         opt_visibility_inherit(args)?,
-        req_str(args, "reason")?,
+        reason,
     )
     .map_err(|e| e.to_string())
 }
@@ -351,11 +366,7 @@ fn promote_claim_request(args: &Value) -> Result<PromoteClaimRequest, String> {
 /// assertion: a playbook records the verdict of the operator who chose to run it.
 fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
     let logic_id = req_id(args, "logic_id")?;
-    let raw_verdict = req_str(args, "verdict")?;
-    let verdict = DetectionVerdict::from_str(&raw_verdict).ok_or_else(|| {
-        let names: Vec<&str> = DetectionVerdict::ALL.iter().map(|v| v.as_str()).collect();
-        format!("unknown verdict {raw_verdict:?}; expected one of {names:?}")
-    })?;
+    let verdict = verdict_arg(args)?;
     // Alert references, if supplied, back the disposition belief.
     DispositionRequest::new(
         logic_id,
@@ -365,6 +376,33 @@ fn disposition_request(args: &Value) -> Result<DispositionRequest, String> {
         opt_visibility(args)?,
     )
     .map_err(|e| e.to_string())
+}
+
+/// `revise_disposition`'s sandbox arguments; `belief_id`, `reason` and `verdict` are
+/// required. Without a `method` the verdict is a human assertion, as for
+/// `disposition`, and an absent `visibility` keeps the replaced verdict's.
+fn revise_disposition_request(args: &Value) -> Result<ReviseDispositionRequest, String> {
+    let belief_id = req_id(args, "belief_id")?;
+    let reason = req_str(args, "reason")?;
+    let verdict = verdict_arg(args)?;
+    ReviseDispositionRequest::new(
+        belief_id,
+        verdict,
+        opt_method(args)?.unwrap_or(DerivationMethod::HumanAssertion),
+        mem_ids(args, "evidence")?,
+        opt_visibility_inherit(args)?,
+        reason,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The required `verdict` argument, refused unless it names a verdict.
+fn verdict_arg(args: &Value) -> Result<DetectionVerdict, String> {
+    let raw_verdict = req_str(args, "verdict")?;
+    DetectionVerdict::from_str(&raw_verdict).ok_or_else(|| {
+        let names: Vec<&str> = DetectionVerdict::ALL.iter().map(|v| v.as_str()).collect();
+        format!("unknown verdict {raw_verdict:?}; expected one of {names:?}")
+    })
 }
 
 /// The optional `method` argument: absent or `null` is `None`; anything but a known
@@ -508,7 +546,11 @@ pub async fn promote_claim(
             return Err(DetectError::RetiredTechnique {
                 message: format!(
                     "cannot promote claim '{belief_id}': {}",
-                    retired_technique_error(&shown, &replacements)
+                    retired_technique_message(
+                        &shown,
+                        &replacements,
+                        "claim a live replacement and retract this claim instead"
+                    )
                 ),
                 technique_id: shown,
             });
@@ -563,6 +605,35 @@ pub async fn promote_claim(
     })
 }
 
+/// The belief and `alert-disposition` edge that record `verdict` on the detection
+/// `logic_id`; the belief plays disposition-belief and the logic is matched by key.
+fn disposition_belief(
+    logic_id: &str,
+    verdict: DetectionVerdict,
+    visibility: Option<Visibility>,
+) -> (BeliefDraft, BeliefEdge) {
+    let belief = BeliefDraft {
+        text: format!(
+            "disposition of detection '{logic_id}': {}",
+            verdict.as_str()
+        ),
+        visibility,
+        confidence: None,
+        entrenchment: None,
+        valid_from: None,
+        valid_to: None,
+    };
+    let edge = BeliefEdge {
+        relation: "alert-disposition".into(),
+        players: vec![("dispositioned-logic".into(), GraphValue::from(logic_id))],
+        attrs: vec![(
+            "detection-verdict".into(),
+            GraphValue::from(verdict.as_str()),
+        )],
+    };
+    (belief, edge)
+}
+
 /// Records a verdict on a detection as a belief committed with its
 /// `alert-disposition` edge carrying the verdict. Refuses when the logic is absent.
 pub async fn disposition(
@@ -579,30 +650,7 @@ pub async fn disposition(
         visibility,
     } = req;
     ensure_concept(graph, &logic_id).await?;
-
-    let belief = BeliefDraft {
-        text: format!(
-            "disposition of detection '{logic_id}': {}",
-            verdict.as_str()
-        ),
-        visibility: Some(visibility),
-        confidence: None,
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
-    };
-    // The belief plays disposition-belief; the logic is matched by key.
-    let edge = BeliefEdge {
-        relation: "alert-disposition".into(),
-        players: vec![(
-            "dispositioned-logic".into(),
-            GraphValue::from(logic_id.as_str()),
-        )],
-        attrs: vec![(
-            "detection-verdict".into(),
-            GraphValue::from(verdict.as_str()),
-        )],
-    };
+    let (belief, edge) = disposition_belief(&logic_id, verdict, Some(visibility));
     let belief_id = edges
         .assert_belief_with_edges(ctx, belief, &evidence, method, &[edge])
         .await?;
@@ -610,6 +658,50 @@ pub async fn disposition(
         belief_id: belief_id.0,
         logic_id,
         verdict,
+    })
+}
+
+/// Revises the current verdict `belief_id` that the caller may see: one correction
+/// supersede re-records a verdict on the verdict's own logic. Refuses when the belief
+/// is absent, hidden from the caller, or not a verdict. A revision to the same
+/// verdict is allowed.
+pub async fn revise_disposition(
+    graph: &dyn GraphReader,
+    edges: &dyn BeliefEdgeWriter,
+    ctx: &RunContext,
+    req: ReviseDispositionRequest,
+) -> Result<ReviseDispositionReply, DetectError> {
+    let ReviseDispositionRequest {
+        belief_id,
+        verdict,
+        method,
+        evidence,
+        visibility,
+        reason,
+    } = req;
+    let logic_id = disposition_logic(graph, &ctx.actor, &belief_id).await?;
+    ensure_concept(graph, &logic_id).await?;
+
+    let (belief, edge) = disposition_belief(&logic_id, verdict, visibility);
+    let superseded = edges
+        .supersede_belief_with_edges(
+            ctx,
+            MemId::new(belief_id.as_str()),
+            belief,
+            &reason,
+            SupersedeMode::Correction,
+            method,
+            &evidence,
+            &[edge],
+            &[],
+        )
+        .await?;
+    Ok(ReviseDispositionReply {
+        belief_id: superseded.id.0,
+        superseded: belief_id,
+        logic_id,
+        verdict,
+        mode: superseded.mode,
     })
 }
 
@@ -940,30 +1032,87 @@ async fn claim_edge(
             ],
         )
         .await?;
-    let row = match rows.as_slice() {
-        [row] => row,
-        [] => {
-            return Err(DetectError::NotFound {
-                resource: "claim".into(),
-                id: belief_id.to_string(),
-                message: format!(
-                    "no current detection claim '{belief_id}': the belief is absent, not \
-                     visible to this actor, or not a detection claim"
-                ),
-            });
-        }
-        many => {
-            return Err(DetectError::Malformed(format!(
-                "claim '{belief_id}' has {} technique-detection edges; a claim has exactly one",
-                many.len()
-            )));
-        }
-    };
+    let row = one_edge_row(
+        &rows,
+        "claim",
+        belief_id,
+        "technique-detection",
+        "no current detection claim '{belief_id}': the belief is absent, not visible to \
+         this actor, or not a detection claim",
+    )?;
     let key = ClaimKey {
         concept_id: field(row, "concept_id")?,
         technique_concept_id: field(row, "technique_concept_id")?,
     };
     Ok((key, claim_facts(row)))
+}
+
+/// The one row of an edge read for the belief `belief_id`. No row is `NotFound` on
+/// `resource` with `absent` as its message (`{belief_id}` is filled in); more than
+/// one is `Malformed`, since the writer commits exactly one `relation` edge.
+fn one_edge_row<'a>(
+    rows: &'a [Value],
+    resource: &str,
+    belief_id: &str,
+    relation: &str,
+    absent: &str,
+) -> Result<&'a Value, DetectError> {
+    match rows {
+        [row] => Ok(row),
+        [] => Err(DetectError::NotFound {
+            resource: resource.into(),
+            id: belief_id.to_string(),
+            message: absent.replace("{belief_id}", belief_id),
+        }),
+        many => Err(DetectError::Malformed(format!(
+            "{resource} '{belief_id}' has {} {relation} edges; a {resource} has exactly one",
+            many.len()
+        ))),
+    }
+}
+
+/// The detecting logic of the asserted verdict `belief_id` that `actor` may see,
+/// from its `alert-disposition` edge. The edge's verdict must be a known one.
+async fn disposition_logic(
+    graph: &dyn GraphReader,
+    actor: &ActorId,
+    belief_id: &str,
+) -> Result<String, DetectError> {
+    let rows = graph
+        .read(
+            &format!(
+                "given $bid: string, $actor: string; \
+                 match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; \
+                       $bc == $bid; \
+                       $d isa alert-disposition, \
+                         links (dispositioned-logic: $l, disposition-belief: $b), \
+                         has detection-verdict $v; \
+                       {} \
+                 fetch {{ \"concept_id\": $l.concept-id, \"verdict\": $v }};",
+                visible_to_actor("$b", "c", "actor")
+            ),
+            &["bid".into(), "actor".into()],
+            &[
+                GraphValue::from(belief_id),
+                GraphValue::from(actor.0.as_str()),
+            ],
+        )
+        .await?;
+    let row = one_edge_row(
+        &rows,
+        "disposition",
+        belief_id,
+        "alert-disposition",
+        "no current disposition '{belief_id}': the belief is absent, not visible to this \
+         actor, or not a disposition",
+    )?;
+    let verdict = field(row, "verdict")?;
+    if DetectionVerdict::from_str(&verdict).is_none() {
+        return Err(DetectError::Malformed(format!(
+            "disposition '{belief_id}' carries the unknown verdict '{verdict}'"
+        )));
+    }
+    field(row, "concept_id")
 }
 
 /// The visible claims holding now, the declared platforms, and the telemetry of
@@ -1612,6 +1761,16 @@ async fn ensure_logic_and_technique(
 /// The refusal of a claim on the retired technique `technique_id`, naming each of
 /// its live `replacements` (attack-ids) or saying it has none.
 fn retired_technique_error(technique_id: &str, replacements: &BTreeSet<String>) -> String {
+    retired_technique_message(technique_id, replacements, "claim that technique instead")
+}
+
+/// The retired-technique refusal, ending in `advice` when `replacements` names a
+/// live technique to move to.
+fn retired_technique_message(
+    technique_id: &str,
+    replacements: &BTreeSet<String>,
+    advice: &str,
+) -> String {
     if replacements.is_empty() {
         return format!(
             "technique '{technique_id}' is deprecated (or revoked) with no replacement"
@@ -1619,7 +1778,7 @@ fn retired_technique_error(technique_id: &str, replacements: &BTreeSet<String>) 
     }
     let names: Vec<String> = replacements.iter().map(|r| format!("'{r}'")).collect();
     format!(
-        "technique '{technique_id}' is revoked; ATT&CK replaces it with {}; claim that technique instead",
+        "technique '{technique_id}' is revoked; ATT&CK replaces it with {}; {advice}",
         names.join(" or ")
     )
 }
@@ -2564,6 +2723,11 @@ mod tests {
                 "disposition",
                 json!({ "logic_id": "d", "verdict": "true-positive" }),
             ),
+            (
+                "revise_disposition",
+                json!({ "belief_id": "mem/b", "verdict": "false-positive",
+                        "reason": "reviewed" }),
+            ),
         ] {
             let store = CountingStore::default();
             dispatch(&store, &NoEdges, &ctx, func, args)
@@ -2754,7 +2918,10 @@ mod tests {
         {
             DetectError::Malformed(message) => {
                 assert!(message.contains("mem/belief/old"), "{message}");
-                assert!(message.contains('2'), "{message}");
+                assert!(
+                    message.contains("has 2 technique-detection edges"),
+                    "{message}"
+                );
             }
             other => panic!("expected Malformed, got {other:?}"),
         }
@@ -2785,6 +2952,14 @@ mod tests {
                 assert_eq!(technique_id, "T9999");
                 assert!(message.contains("'T9999'"), "{message}");
                 assert!(message.contains("'T1001'"), "{message}");
+                assert!(
+                    message.contains("claim a live replacement and retract this claim"),
+                    "{message}"
+                );
+                assert!(
+                    !message.contains("claim that technique instead"),
+                    "{message}"
+                );
             }
             other => panic!("expected RetiredTechnique, got {other:?}"),
         }
@@ -2880,5 +3055,312 @@ mod tests {
             .collect();
         assert!(names.contains(&"promote_claim".to_string()), "{names:?}");
         assert!(DETECT_FNS.contains(&"promote_claim"));
+    }
+
+    fn revise_request(
+        verdict: DetectionVerdict,
+        visibility: Option<Visibility>,
+    ) -> ReviseDispositionRequest {
+        ReviseDispositionRequest::new(
+            "mem/belief/verdict".into(),
+            verdict,
+            DerivationMethod::HumanAssertion,
+            vec![MemId::new("mem/ep/1")],
+            visibility,
+            "analyst triaged the alert".into(),
+        )
+        .expect("a valid request")
+    }
+
+    fn verdict_row(verdict: &str) -> Value {
+        json!({ "concept_id": "detections/d", "verdict": verdict })
+    }
+
+    /// The reads of a revision of a verdict on `detections/d`: the edge, then the
+    /// logic's existence.
+    fn revise_reads(verdict: &str) -> ScriptedReader {
+        ScriptedReader::new(vec![
+            vec![verdict_row(verdict)],
+            vec![json!({ "id": "detections/d" })],
+        ])
+    }
+
+    #[test]
+    fn revise_request_refuses_blank_reason() {
+        let new = |belief_id: &str, reason: &str, evidence: Vec<MemId>| {
+            ReviseDispositionRequest::new(
+                belief_id.into(),
+                DetectionVerdict::TruePositive,
+                DerivationMethod::HumanAssertion,
+                evidence,
+                None,
+                reason.into(),
+            )
+        };
+        for (belief_id, reason, field) in [(" ", "why", "belief_id"), ("mem/b", "  ", "reason")] {
+            match new(belief_id, reason, vec![]).expect_err(field) {
+                DetectError::InvalidInput { field: got, .. } => assert_eq!(got, field),
+                other => panic!("expected InvalidInput on {field}, got {other:?}"),
+            }
+        }
+        let dup = vec![MemId::new("mem/ep/1"), MemId::new("mem/ep/1")];
+        match new("mem/b", "why", dup).expect_err("evidence") {
+            DetectError::InvalidInput { field, .. } => assert_eq!(field, "evidence"),
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn revise_writes_the_new_verdict_on_the_edge() {
+        let graph = revise_reads("true-positive");
+        let edges = RecordingEdges::default();
+        let reply = revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, Some(Visibility::Team)),
+        )
+        .await
+        .expect("revised");
+        assert_eq!(
+            reply,
+            ReviseDispositionReply {
+                belief_id: RecordingEdges::SUCCESSOR.into(),
+                superseded: "mem/belief/verdict".into(),
+                logic_id: "detections/d".into(),
+                verdict: DetectionVerdict::FalsePositive,
+                mode: SupersedeMode::Correction,
+            }
+        );
+        let (query, bound) = &graph.calls()[0];
+        assert!(query.contains("has belief-state \"asserted\""), "{query}");
+        assert!(!query.contains("holds-at"), "{query}");
+        assert!(query.contains("== $actor"), "{query}");
+        assert_eq!(
+            bound,
+            &vec![
+                GraphValue::from("mem/belief/verdict"),
+                GraphValue::from("a")
+            ]
+        );
+        assert_eq!(
+            graph.calls()[1].1,
+            vec![GraphValue::from("detections/d")],
+            "the logic's existence is checked by its own id"
+        );
+
+        let calls = edges.supersedes();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.old, MemId::new("mem/belief/verdict"));
+        assert_eq!(call.mode, SupersedeMode::Correction);
+        assert_eq!(call.method, DerivationMethod::HumanAssertion);
+        assert_eq!(call.reason, "analyst triaged the alert");
+        assert_eq!(call.evidence, vec![MemId::new("mem/ep/1")]);
+        assert!(call.dropped.is_empty(), "{:?}", call.dropped);
+        assert_eq!(
+            call.edges,
+            vec![BeliefEdge {
+                relation: "alert-disposition".into(),
+                players: vec![(
+                    "dispositioned-logic".into(),
+                    GraphValue::from("detections/d")
+                )],
+                attrs: vec![(
+                    "detection-verdict".into(),
+                    GraphValue::from("false-positive")
+                )],
+            }]
+        );
+        assert_eq!(
+            call.draft.text,
+            "disposition of detection 'detections/d': false-positive"
+        );
+        assert_eq!(call.draft.visibility, Some(Visibility::Team));
+        assert_eq!(call.draft.confidence, None);
+    }
+
+    #[tokio::test]
+    async fn revise_absent_visibility_inherits() {
+        let graph = revise_reads("true-positive");
+        let edges = RecordingEdges::default();
+        revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, None),
+        )
+        .await
+        .expect("revised");
+        assert_eq!(edges.supersedes()[0].draft.visibility, None);
+    }
+
+    #[tokio::test]
+    async fn revise_to_the_same_verdict_is_allowed() {
+        let graph = revise_reads("true-positive");
+        let edges = RecordingEdges::default();
+        let reply = revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::TruePositive, None),
+        )
+        .await
+        .expect("revised");
+        assert_eq!(reply.verdict, DetectionVerdict::TruePositive);
+        assert_eq!(
+            edges.supersedes()[0].edges[0].attrs,
+            vec![(
+                "detection-verdict".into(),
+                GraphValue::from("true-positive")
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn revise_missing_is_not_found() {
+        let graph = ScriptedReader::new(vec![vec![]]);
+        let edges = RecordingEdges::default();
+        let err = revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, None),
+        )
+        .await
+        .expect_err("no verdict");
+        let message = err.to_string();
+        assert!(message.contains("mem/belief/verdict"), "{message}");
+        assert!(message.contains("not visible"), "{message}");
+        assert_eq!(
+            not_found(err),
+            ("disposition".to_string(), "mem/belief/verdict".to_string())
+        );
+        assert!(edges.supersedes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revise_two_edges_is_malformed() {
+        let graph = ScriptedReader::new(vec![vec![
+            verdict_row("true-positive"),
+            verdict_row("false-positive"),
+        ]]);
+        let edges = RecordingEdges::default();
+        match revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, None),
+        )
+        .await
+        .expect_err("two edges")
+        {
+            DetectError::Malformed(message) => {
+                assert!(message.contains("mem/belief/verdict"), "{message}");
+                assert!(
+                    message.contains("has 2 alert-disposition edges"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+        assert!(edges.supersedes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revise_refuses_when_the_logic_is_absent() {
+        let graph = ScriptedReader::new(vec![vec![verdict_row("true-positive")], vec![]]);
+        let edges = RecordingEdges::default();
+        let err = revise_disposition(
+            &graph,
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, None),
+        )
+        .await
+        .expect_err("no logic");
+        assert_eq!(
+            not_found(err),
+            ("concept".to_string(), "detections/d".to_string())
+        );
+        assert!(edges.supersedes().is_empty());
+    }
+
+    fn revise_args() -> Value {
+        json!({ "belief_id": "mem/belief/verdict", "verdict": "false-positive",
+                "reason": "reviewed" })
+    }
+
+    #[test]
+    fn revise_disposition_bridge_refuses_an_unknown_argument() {
+        let err = decode_detect_args(
+            "revise_disposition",
+            &with(revise_args(), "reasons", json!("x")),
+        )
+        .expect_err("refused");
+        assert!(err.contains("\"reasons\""), "{err}");
+        assert!(
+            err.contains("belief_id, verdict, method, evidence, visibility, reason"),
+            "{err}"
+        );
+        decode_detect_args("revise_disposition", &revise_args()).expect("accepted");
+        let err = decode_detect_args(
+            "revise_disposition",
+            &json!({ "belief_id": "b", "verdict": "false-positive" }),
+        )
+        .expect_err("reason is required");
+        assert!(err.contains("'reason'"), "{err}");
+        let err = decode_detect_args(
+            "revise_disposition",
+            &with(revise_args(), "reason", json!(" ")),
+        )
+        .expect_err("blank reason");
+        assert!(err.contains("reason"), "{err}");
+        let err = decode_detect_args(
+            "revise_disposition",
+            &with(revise_args(), "verdict", json!("maybe")),
+        )
+        .expect_err("unknown verdict");
+        assert!(err.contains("unknown verdict"), "{err}");
+    }
+
+    #[test]
+    fn revise_disposition_bridge_defaults_method_and_inherits_visibility() {
+        let DetectCall::ReviseDisposition(req) =
+            decode_detect_call("revise_disposition", &revise_args()).expect("decoded")
+        else {
+            panic!("a revise_disposition call");
+        };
+        assert_eq!(req.method, DerivationMethod::HumanAssertion);
+        assert_eq!(req.visibility, None);
+        assert_eq!(req.verdict, DetectionVerdict::FalsePositive);
+        let DetectCall::ReviseDisposition(req) = decode_detect_call(
+            "revise_disposition",
+            &with(
+                with(revise_args(), "method", json!("external-tool")),
+                "visibility",
+                json!("shared"),
+            ),
+        )
+        .expect("decoded") else {
+            panic!("a revise_disposition call");
+        };
+        assert_eq!(req.method, DerivationMethod::ExternalTool);
+        assert_eq!(req.visibility, Some(Visibility::Shared));
+    }
+
+    #[test]
+    fn host_imports_list_revise_disposition() {
+        use gecko_extension_api::GeckoExtension;
+        let names: Vec<String> = crate::CyberGecko::new()
+            .host_imports()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert!(
+            names.contains(&"revise_disposition".to_string()),
+            "{names:?}"
+        );
+        assert!(DETECT_FNS.contains(&"revise_disposition"));
     }
 }

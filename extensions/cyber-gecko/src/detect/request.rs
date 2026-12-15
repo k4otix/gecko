@@ -227,6 +227,45 @@ impl DispositionRequest {
     }
 }
 
+/// A revision of a current verdict on a detection: the same logic, re-recorded with
+/// a new verdict at the method's tier.
+#[derive(Debug, Clone)]
+pub struct ReviseDispositionRequest {
+    pub(crate) belief_id: String,
+    pub(crate) verdict: DetectionVerdict,
+    pub(crate) method: DerivationMethod,
+    pub(crate) evidence: Vec<MemId>,
+    /// Who may see the revised verdict; `None` keeps the replaced verdict's visibility.
+    pub(crate) visibility: Option<Visibility>,
+    /// Why the verdict is revised, recorded on the supersession.
+    pub(crate) reason: String,
+}
+
+impl ReviseDispositionRequest {
+    /// A revision, refused on a blank `belief_id` or `reason`, or a blank or repeated
+    /// evidence id.
+    pub fn new(
+        belief_id: String,
+        verdict: DetectionVerdict,
+        method: DerivationMethod,
+        evidence: Vec<MemId>,
+        visibility: Option<Visibility>,
+        reason: String,
+    ) -> Result<ReviseDispositionRequest, DetectError> {
+        non_blank("belief_id", &belief_id)?;
+        non_blank("reason", &reason)?;
+        checked_evidence(&evidence, "revise_disposition")?;
+        Ok(ReviseDispositionRequest {
+            belief_id,
+            verdict,
+            method,
+            evidence,
+            visibility,
+            reason,
+        })
+    }
+}
+
 /// A detection's precision over a trailing window.
 #[derive(Debug, Clone)]
 pub struct PrecisionRequest {
