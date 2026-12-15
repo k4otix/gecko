@@ -38,6 +38,9 @@ A cyber claim or verdict is a mem belief committed with a domain edge:
   claim: `claim` the new one and `retract` the old.
 - Any schema change. The `supersession` relation and both edges already exist.
 - Per-tier precision (N52) and the missing-cyber-schema error mapping (N53).
+- A product operation that ends a claim or verdict at a world time (`end_claim`). The
+  primitive's `dropped` argument (§2) makes it possible. If Studio needs one, it is a
+  follow-up ledger row over the primitive, and `BeliefEdgeWriter` does not change again.
 
 ## Anti-goals
 
@@ -114,8 +117,9 @@ whenever cyber is disabled or compiled out.
 
 ```rust
 /// Supersedes `old` with a belief backed by `evidence` and written with `edges`, all
-/// or nothing, recording the lineage and `reason`. Refused when `old` carries a domain
-/// edge whose relation is not among `edges`.
+/// or nothing, recording the lineage and `reason`. Each relation in `dropped` ends with
+/// `old` and is not carried to the successor. Refused when `old` carries a domain edge
+/// whose relation is in neither `edges` nor `dropped`.
 async fn supersede_belief_with_edges(
     &self,
     ctx: &RunContext,
@@ -126,12 +130,32 @@ async fn supersede_belief_with_edges(
     method: DerivationMethod,
     evidence: &[MemId],
     edges: &[BeliefEdge],
+    dropped: &[&str],
 ) -> Result<Superseded, EpistemicError>;
 ```
+
+**Why `dropped` exists.** Before the guard, plain `supersede` in `WorldChange` mode could
+end a claim or verdict at a world time: "the rule stopped detecting T1059 on Dec 1".
+`retract` cannot say that, because it withdraws only in recorded time. The guard takes
+the capability away from plain `supersede`, and `dropped` restores it through the
+extension that owns the edge. The drop is always named, never silent. The differential
+oracle (`gecko-bin/tests/cyber_oracle/harness.rs`, its `Correct` and `WorldChange`
+follow-ups) uses it with `dropped = ["technique-detection"]`. N51 ships no product
+operation that drops an edge: `promote_claim` and `revise_disposition` pass an empty
+`dropped` (user ruling, spec r3).
 
 `BoundEdgeWriter` implements it in one transaction:
 
 1. Validate `edges` against the bound extension (`validate_edge`), as assertion does.
+   Then validate `dropped`, also before any graph read or `live_check` (user ruling):
+   - Each relation must be declared by the bound extension:
+     `self.writer.belief_edges.decl(self.extension, rel)`. Otherwise it is refused with
+     `InvalidInput`, worded as `validate_edge` words it: "registered to extension `X`"
+     when `registry.owner(rel)` names another extension, else "no extension declares
+     this relation". So an extension cannot drop another extension's edge, and a
+     misspelt relation is refused, not ignored.
+   - A relation named twice in `dropped`, or named both in `dropped` and by an edge in
+     `edges`, is refused with `InvalidInput`.
 2. Before any graph read or `live_check`, refuse duplicate `evidence` ids with
    `InvalidInput` (`validate_evidence`, verb `supersede`), as `precheck_assert` does for
    an assertion. Blank ids are refused earlier by the cyber requests (`checked_evidence`)
@@ -140,9 +164,14 @@ async fn supersede_belief_with_edges(
    resolution.
 3. Run the **edge-coverage check** in place of the guard: read `old`'s domain-edge
    relations (the same visibility-scoped read as §1). Refuse with `InvalidInput` when one
-   is not among `edges`' relations, naming it. An extension cannot drop another
-   extension's edge, or one of its own that it did not re-supply.
-4. `live_check` each relation.
+   is in neither `edges`' relations nor `dropped`, naming it. An extension cannot drop
+   another extension's edge, or one of its own that it neither re-supplied nor named in
+   `dropped`.
+   - A relation in `dropped` that `old` does not carry is accepted and has no effect.
+     Refusing it would answer differently for a belief the caller cannot see (whose read
+     returns no edges) than the usual not-visible refusal, which is what the caller gets
+     today. (My call.)
+4. `live_check` each relation in `edges`.
 5. One write, in this order: the new belief's ops (the assertion's `belief_ops`, i.e.
    belief, provenance stamp, evidence and derivation, but with the supersede's validity
    rows), then the edge ops, then `supersession_ops`. Error rewriting covers each segment
@@ -267,6 +296,12 @@ optional `reason` (`mem_host.rs:849`) (review r1-F4).
   - Evidence links to a recall.
   - Duplicate evidence is refused with `InvalidInput` before `live_check` or any read.
   - Invariant 7 refuses a downgrade.
+  - `dropped`: a `WorldChange` supersede naming the edge's relation in `dropped` commits
+    a successor with no edge. World-time reads before the boundary still see the old
+    belief and its edge; reads after it do not.
+  - `dropped` is refused with `InvalidInput`, before any read or `live_check`, when it
+    names a relation that another extension declares, that no extension declares, that
+    appears twice, or that also appears in `edges`.
 - **Cyber:**
   - Promoting an agent `team` claim to `user-stated` keeps the technique out of
     `coverage_gaps`, and the old claim is superseded with lineage.
@@ -279,13 +314,24 @@ optional `reason` (`mem_host.rs:849`) (review r1-F4).
   - Bridge arg decoding, the scope gate, and the MCP method policy.
 - **Surfaces:** a server route test for each new route, an MCP tool test for each new tool,
   and the decoder fuzz target extended to the new functions.
+- **Existing tests that plain-supersede an edged belief** move to the new paths. They are
+  migrations, not new tests:
+  - `gecko-runtime/tests/cyber_test.rs` `a_superseded_claim_is_ended_as_superseded` →
+    `promote_claim`.
+  - `gecko-bin/tests/cyber_detect_test.rs`: the precision tests that supersede a
+    disposition (near lines 184 and 240) and the FP→TP correction (near line 2227) →
+    `revise_disposition`. The claim correction that expects a coverage gap (near line 647)
+    → the primitive with `dropped`, since the corrected claim asserts no technique.
+  - `gecko-bin/tests/cyber_oracle/harness.rs` `FollowUp::Correct` and
+    `FollowUp::WorldChange` → the primitive through cyber's bound writer, in the
+    follow-up's own mode, with `dropped = ["technique-detection"]`.
 
 ### 6. Docs
 
 - `KNOWN-LIMITATIONS.md` §Cyber claim and verdict visibility: replace "promote with a new
   claim and a retract" with the guard and the two operations.
-- `extensions/README.md`: the new `BeliefEdgeWriter` method and the guard's rule (an edged
-  belief is revised only through its extension).
+- `extensions/README.md`: the new `BeliefEdgeWriter` method, its `dropped` argument, and
+  the guard's rule (an edged belief is revised or ended only through its extension).
 - The ledger row moves to Landed in the item's PR.
 
 ## Left to the builder
