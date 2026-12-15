@@ -3,14 +3,17 @@
 A GECKO domain extension for detection engineering. It imports STIX 2.1 / MITRE
 ATT&CK bundles into typed cyber entities, loads a sensor file describing what you
 monitor, and gives playbooks the `cyber-gecko` host imports [`claim`](#claim),
-[`disposition`](#disposition), [`coverage_gaps`](#coverage_gaps), [`blinded`](#blinded),
-[`recommend_sources`](#recommend_sources) and [`precision`](#precision). It compiles in under
+[`promote_claim`](#promote_claim), [`disposition`](#disposition),
+[`revise_disposition`](#revise_disposition), [`coverage_gaps`](#coverage_gaps),
+[`blinded`](#blinded), [`recommend_sources`](#recommend_sources) and
+[`precision`](#precision). It compiles in under
 the `cyber` feature and is activated with `"cyber"` in `gecko.toml`'s `[extensions] enabled`.
 An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
-`cyber_disposition`, `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources`
-and `cyber_precision` (the writes only with `[mcp] allow_writes`, and only with the
-methods `llm-synthesis` and `external-tool`).
-The [worked example](#worked-example) walks through all of them. The
+`cyber_promote_claim`, `cyber_disposition`, `cyber_revise_disposition`,
+`cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and `cyber_precision`
+(the writes only with `[mcp] allow_writes`, and only with the methods `llm-synthesis` and
+`external-tool`). The [worked example](#worked-example) walks through all of them but the
+two revisions. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
 are in [`docs/refactor/KNOWN-LIMITATIONS.md`](../../docs/refactor/KNOWN-LIMITATIONS.md).
 
@@ -232,6 +235,39 @@ To withdraw a claim, retract its belief from a playbook granted `mem:retract`:
 `mem.retract(belief_id, reason)`. The belief stays in the graph as `retracted`, and the claim
 stops counting.
 
+Plain `mem.supersede` refuses a claim, since it would drop the claim's edge: revise it with
+[`promote_claim`](#promote_claim), or retract it.
+
+## `promote_claim`
+
+A playbook granted the `cyber-gecko:promote_claim` scope calls
+`gecko.callExtension("cyber-gecko", "promote_claim", args)`. It revises a current detection
+claim the caller may see at a new method, confidence or visibility. One correction supersede
+re-asserts the claim's own logic and technique, so the successor keeps the claim's validity
+and its technique is never swapped for another.
+
+| Argument | Type | |
+| --- | --- | --- |
+| `belief_id` | string | The current claim's memory id. |
+| `method` | string | Required: the derivation method, as for `claim`. |
+| `confidence` | number | In `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`. |
+| `evidence` | string array | Optional memory ids that back the revision. |
+| `visibility` | string | Optional: `private`, `team` or `shared`. When absent, the revision keeps the claim's visibility. |
+| `reason` | string | Required and non-blank: why the claim is revised, recorded on the supersession. |
+
+Any other argument is refused, naming it.
+
+The reply is `{ "belief_id", "superseded", "logic_id", "technique_id", "mode" }`: the
+successor, the replaced claim, the claim's logic and live ATT&CK id, and the mode
+(`correction`).
+
+- A belief that is absent, not visible to the caller, not asserted, or not a detection claim
+  is refused as not found.
+- A claim whose technique is no longer live is refused, naming its live replacements when it
+  has any; claim a replacement and retract this claim instead.
+- A method whose tier is below the claim's is refused as an entrenchment violation. An MCP
+  agent may use only `llm-synthesis` and `external-tool`.
+
 ## `disposition`
 
 A playbook granted the `cyber-gecko:disposition` scope calls
@@ -250,6 +286,35 @@ counts for every actor who may see it.
 Any other argument is refused, naming it.
 
 The reply is `{ "belief_id", "logic_id", "verdict" }`.
+
+Plain `mem.supersede` refuses a verdict, since it would drop the verdict's edge: revise it
+with [`revise_disposition`](#revise_disposition), or retract it.
+
+## `revise_disposition`
+
+A playbook granted the `cyber-gecko:revise_disposition` scope calls
+`gecko.callExtension("cyber-gecko", "revise_disposition", args)`. It revises a current verdict
+the caller may see. One correction supersede re-records a verdict on the verdict's own logic,
+so the successor keeps the verdict's validity and stays in its `precision` window. A revision
+to the same verdict is allowed: it re-records it at a different tier or visibility.
+
+| Argument | Type | |
+| --- | --- | --- |
+| `belief_id` | string | The current verdict's memory id. |
+| `verdict` | string | `true-positive`, `false-positive` or `benign-true`. |
+| `method` | string | Optional derivation method; `human-assertion` when absent. A run an MCP agent starts may record only `llm-synthesis` or `external-tool`. |
+| `evidence` | string array | Optional memory ids that back the revision. |
+| `visibility` | string | Optional: `private`, `team` or `shared`. When absent, the revision keeps the verdict's visibility. |
+| `reason` | string | Required and non-blank: why the verdict is revised, recorded on the supersession. |
+
+Any other argument is refused, naming it.
+
+The reply is `{ "belief_id", "superseded", "logic_id", "verdict", "mode" }`: the successor,
+the replaced verdict, its logic, the new verdict, and the mode (`correction`).
+
+- A belief that is absent, not visible to the caller, not asserted, or not a verdict is
+  refused as not found.
+- A method whose tier is below the verdict's is refused as an entrenchment violation.
 
 ## `coverage_gaps`
 

@@ -841,10 +841,10 @@ configured actor or `view_as`.
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and
-`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim` and
-`cyber_disposition`. They run cyber-gecko's detect operations directly, on the server's
+`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim`,
+`cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
-that recall (with the semantic index on, as for `derive`). Over MCP both writes accept
+that recall (with the semantic index on, as for `derive`). Over MCP the four writes accept
 only `llm-synthesis` (the default) and `external-tool`, so an agent's claim or verdict
 lands in the `llm` or `tool-derived` tier.
 
