@@ -68,13 +68,6 @@ pub(crate) fn supersede_old_read(
 /// Reads the type label (`rt`) of every relation instance that asserted belief `id`
 /// plays a role in, when the belief is visible to `actor`. It names no relation or
 /// role type, so an abstract relation, or a role only a subtype plays, cannot fail it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the supersede guard is its first production caller"
-    )
-)]
 pub(crate) fn domain_edge_relations_read(
     id: &MemId,
     actor: &ActorId,

@@ -767,14 +767,32 @@ fn belief_ops_reports_the_derivation_index() {
     let checked = w
         .precheck_assert(&ctx(), &belief(), &ev, LlmSynthesis)
         .unwrap();
-    let built = w.belief_ops(&ctx(), &belief(), &id, &ev, LlmSynthesis, &checked);
+    let built = w.belief_ops(
+        &ctx(),
+        &belief(),
+        &id,
+        &ev,
+        LlmSynthesis,
+        checked.entrenchment,
+        checked.visibility,
+        Some((checked.valid_from, None)),
+    );
     let at = built.derivation.expect("evidence ⇒ a derivation op");
     assert_eq!(
         built.ops[at],
         crate::tql::derivation_op(&id, &ctx().actor, &ev, LlmSynthesis, belief().confidence)
             .unwrap()
     );
-    let none = w.belief_ops(&ctx(), &belief(), &id, &[], LlmSynthesis, &checked);
+    let none = w.belief_ops(
+        &ctx(),
+        &belief(),
+        &id,
+        &[],
+        LlmSynthesis,
+        checked.entrenchment,
+        checked.visibility,
+        Some((checked.valid_from, None)),
+    );
     assert_eq!(none.derivation, None);
 }
 
@@ -1402,7 +1420,9 @@ mod edges {
                 &id,
                 &[],
                 DerivationMethod::TypeJoin,
-                &checked,
+                checked.entrenchment,
+                checked.visibility,
+                Some((checked.valid_from, belief().valid_to)),
             )
             .ops;
         assert_eq!(ops.len(), base.len() + 2);
@@ -1508,6 +1528,120 @@ mod edges {
                 "attempt {attempt} reads the schema again"
             );
         }
+    }
+
+    /// Calls the primitive on a bound `probe-ext` writer over `store`.
+    async fn supersede_with_edges(
+        store: &Arc<RecordingGraphStore>,
+        evidence: &[MemId],
+        edges: &[BeliefEdge],
+        dropped: &[&str],
+    ) -> Result<gecko_extension_api::Superseded> {
+        writer_over(store)
+            .edge_writer_for("probe-ext")
+            .unwrap()
+            .supersede_belief_with_edges(
+                &ctx(),
+                MemId::new("mem/bel/old"),
+                belief(),
+                "why",
+                gecko_extension_api::SupersedeMode::Correction,
+                DerivationMethod::TypeJoin,
+                evidence,
+                edges,
+                dropped,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn primitive_refuses_bad_dropped_before_any_read() {
+        let edge = probe_edge("c/a", "t/1", "yes");
+        let cases: [(&str, &[BeliefEdge], &[&str], &str); 4] = [
+            (
+                "another extension's relation",
+                &[],
+                &["y-link"],
+                "registered to extension `y`",
+            ),
+            (
+                "an undeclared relation",
+                &[],
+                &["no-such-rel"],
+                "no extension declares",
+            ),
+            (
+                "a duplicate",
+                &[],
+                &["probe-link", "probe-link"],
+                "more than once",
+            ),
+            (
+                "a supplied relation",
+                std::slice::from_ref(&edge),
+                &["probe-link"],
+                "also supplied",
+            ),
+        ];
+        for (name, edges, dropped, want) in cases {
+            let store = passing_store();
+            let e = supersede_with_edges(&store, &[], edges, dropped)
+                .await
+                .expect_err(name);
+            let msg = invalid_input(e);
+            assert!(msg.contains(want), "{name}: {msg}");
+            assert_eq!(*store.reads.lock().unwrap(), 0, "{name}");
+            assert!(store.write_calls.lock().unwrap().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn primitive_refuses_duplicate_evidence_before_io() {
+        let store = passing_store();
+        let dup = MemId::new("mem/ep/dup");
+        let e = supersede_with_edges(
+            &store,
+            &[dup.clone(), dup],
+            &[probe_edge("c/a", "t/1", "yes")],
+            &[],
+        )
+        .await
+        .expect_err("duplicate evidence is refused");
+        let msg = invalid_input(e);
+        assert_eq!(msg, "supersede names evidence mem/ep/dup more than once");
+        assert_eq!(*store.reads.lock().unwrap(), 0);
+        assert!(store.write_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn primitive_coverage_check_names_each_uncovered_relation_sorted() {
+        let store = Arc::new(RecordingGraphStore {
+            read_reply: vec![json!({"e": "tool-derived", "vis": []})],
+            edge_reply: vec![
+                json!({"rt": "y-link"}),
+                json!({"rt": "probe-link"}),
+                json!({"rt": "supersession"}),
+            ],
+            ..Default::default()
+        });
+        let e = supersede_with_edges(&store, &[], &[], &[])
+            .await
+            .expect_err("uncovered edges are refused");
+        let msg = invalid_input(e);
+        assert!(msg.contains("`probe-link`, `y-link`"), "{msg}");
+        assert!(!msg.contains("supersession"), "{msg}");
+        assert!(store.write_calls.lock().unwrap().is_empty());
+
+        // A relation named in `dropped` or supplied as an edge is covered.
+        let store = Arc::new(RecordingGraphStore {
+            read_reply: vec![json!({"e": "tool-derived", "vis": []})],
+            edge_reply: vec![json!({"rt": "probe-link"})],
+            ..Default::default()
+        });
+        supersede_with_edges(&store, &[], &[], &["probe-link"])
+            .await
+            .expect("a dropped relation is covered");
+        assert_eq!(store.write_calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

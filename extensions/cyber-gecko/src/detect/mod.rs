@@ -2307,6 +2307,21 @@ mod tests {
         ) -> Result<MemId, gecko_extension_api::EpistemicError> {
             panic!("no write expected")
         }
+
+        async fn supersede_belief_with_edges(
+            &self,
+            _ctx: &RunContext,
+            _old: MemId,
+            _draft: BeliefDraft,
+            _reason: &str,
+            _mode: gecko_extension_api::SupersedeMode,
+            _method: DerivationMethod,
+            _evidence: &[MemId],
+            _edges: &[BeliefEdge],
+            _dropped: &[&str],
+        ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
+            panic!("no write expected")
+        }
     }
 
     #[tokio::test]
