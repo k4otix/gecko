@@ -277,3 +277,118 @@ async fn cyber_claim_and_disposition_accept_a_visibility() {
     assert!(has_visibility(&rig, &db, claim["belief_id"].as_str().unwrap(), "team").await);
     assert!(has_visibility(&rig, &db, verdict["belief_id"].as_str().unwrap(), "shared").await);
 }
+
+const LOGIC: &str = "detections/encoded_powershell";
+
+async fn writes_rig(name: &str) -> (Rig, TestDb) {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new(name);
+    seed(&rig, &db).await;
+    (rig, db)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_promote_claim_round_trip_over_stdio() {
+    let (rig, db) = writes_rig("mcp_cyber_promote").await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let claim = success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({ "logic_id": LOGIC, "technique_id": "T1059.001", "confidence": 0.8 }),
+        )
+        .await,
+    );
+    let promoted = success(
+        &call(
+            &client,
+            "cyber_promote_claim",
+            json!({ "belief_id": claim["belief_id"], "method": "external-tool",
+                    "confidence": 1.0, "reason": "a sandbox run confirmed it" }),
+        )
+        .await,
+    );
+    assert_ne!(promoted["belief_id"], claim["belief_id"], "{promoted}");
+    assert_eq!(promoted["run_id"], claim["run_id"], "{promoted}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_promote_claim_refuses_human_assertion() {
+    let (rig, db) = writes_rig("mcp_cyber_promote_human").await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let claim = success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({ "logic_id": LOGIC, "technique_id": "T1059.001", "confidence": 0.8 }),
+        )
+        .await,
+    );
+    let refused = call(
+        &client,
+        "cyber_promote_claim",
+        json!({ "belief_id": claim["belief_id"], "method": "human-assertion",
+                "confidence": 1.0, "reason": "an analyst says so" }),
+    )
+    .await;
+    let body = common::error_body(&refused);
+    assert_eq!(body["error"]["code"], "ENTRENCHMENT_VIOLATION", "{body}");
+    client.cancel().await.expect("client closes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_promote_claim_without_visibility_inherits_team() {
+    let (rig, db) = writes_rig("mcp_cyber_promote_team").await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let claim = success(
+        &call(
+            &client,
+            "cyber_claim",
+            json!({ "logic_id": LOGIC, "technique_id": "T1059.001", "confidence": 0.8,
+                    "visibility": "team" }),
+        )
+        .await,
+    );
+    let promoted = success(
+        &call(
+            &client,
+            "cyber_promote_claim",
+            json!({ "belief_id": claim["belief_id"], "method": "external-tool",
+                    "confidence": 1.0, "reason": "confirmed" }),
+        )
+        .await,
+    );
+    client.cancel().await.expect("client closes");
+    assert!(has_visibility(&rig, &db, promoted["belief_id"].as_str().unwrap(), "team").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_revise_disposition_round_trip_over_stdio() {
+    let (rig, db) = writes_rig("mcp_cyber_revise").await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let verdict = success(
+        &call(
+            &client,
+            "cyber_disposition",
+            json!({ "logic_id": LOGIC, "verdict": "false-positive" }),
+        )
+        .await,
+    );
+    let revised = success(
+        &call(
+            &client,
+            "cyber_revise_disposition",
+            json!({ "belief_id": verdict["belief_id"], "verdict": "true-positive",
+                    "method": "external-tool", "reason": "the alert was real" }),
+        )
+        .await,
+    );
+    assert_eq!(revised["verdict"], "true-positive", "{revised}");
+    assert_ne!(revised["belief_id"], verdict["belief_id"], "{revised}");
+    client.cancel().await.expect("client closes");
+}

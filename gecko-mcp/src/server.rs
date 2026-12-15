@@ -66,7 +66,12 @@ pub const CYBER_READ_TOOLS: [&str; 4] = [
 
 /// The cyber detection writes offered when the config enables cyber and
 /// `[mcp] allow_writes` is set.
-pub const CYBER_WRITE_TOOLS: [&str; 2] = ["cyber_claim", "cyber_disposition"];
+pub const CYBER_WRITE_TOOLS: [&str; 4] = [
+    "cyber_claim",
+    "cyber_disposition",
+    "cyber_promote_claim",
+    "cyber_revise_disposition",
+];
 
 /// The tools a server lists under `policy`, with the cyber tools when `cyber`: the
 /// one list that decides what the server routes, logs and describes.
@@ -646,7 +651,9 @@ impl GeckoMcp {
                 " `cyber_claim` records that a detection logic detects an ATT&CK technique; \
                  `cyber_disposition` records a verdict on a detection. They write in this \
                  session's run, and a claim or verdict citing evidence this session recalled \
-                 is linked to that recall.",
+                 is linked to that recall. `cyber_promote_claim` and \
+                 `cyber_revise_disposition` replace a claim or verdict in one write, keeping \
+                 its lineage, and plain `supersede` refuses them.",
             );
         }
         if !self.policy.sync_roots().is_empty() {
