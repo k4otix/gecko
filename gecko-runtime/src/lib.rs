@@ -96,6 +96,7 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
     MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome,
+    PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
     SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome,
 };
 pub use ops::knowledge::{
