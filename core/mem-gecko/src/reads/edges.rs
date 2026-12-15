@@ -2,13 +2,13 @@
 //! belief plays a role in.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
 
 use gecko_extension_api::is_schema_label;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{IdParams, ReadScope, Result, per_id};
+use crate::belief_edge::is_domain_relation;
 use crate::tql::visible_to_actor;
 use crate::writer::required_str;
 
@@ -41,33 +41,8 @@ pub struct KeyHint {
     pub key: String,
 }
 
-/// Relations the cuts removed that older databases keep as inert leftovers.
-const CUT_RELATIONS: &[&str] = &[
-    "scoped",
-    "population-member",
-    "divergence-precedence",
-    "consolidation-step",
-    "goal-hierarchy",
-    "execution",
-    "tool-invocation",
-    "contextualizes",
-    "evidence",
-    "justification",
-    "support",
-    "attack",
-    "sighting-of",
-];
-
 /// The identifying fields shown for every player whose type owns them.
 const COMPACT_FIELDS: [&str; 3] = ["concept-id", "title", "retired-at"];
-
-/// Mem's own relations, which are never domain edges.
-static MEM_RELATIONS: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    use gecko_extension_api::GeckoExtension;
-    crate::belief_edge::relation_labels(crate::MemGecko::new().schema())
-        .into_iter()
-        .collect()
-});
 
 /// The domain edges of belief `id`: each instance of a relation outside mem that the
 /// belief plays a role in, with the relation's attributes and its other players'
@@ -250,7 +225,7 @@ fn instance_rows(docs: &[Value]) -> Result<BTreeMap<(String, String), Instance>>
     let mut out: BTreeMap<(String, String), Instance> = BTreeMap::new();
     for d in docs {
         let relation = required_str(d, "rt")?;
-        if MEM_RELATIONS.contains(&relation) || CUT_RELATIONS.contains(&relation.as_str()) {
+        if !is_domain_relation(&relation) {
             continue;
         }
         let belief_role = short_role(&required_str(d, "br")?);

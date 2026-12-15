@@ -39,9 +39,9 @@ pub use cyber_gecko::detect::{
 pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
     DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
-    PrecisionWindow, RetiredTechnique, SensorRow, Sensors, SourceRecommendation, SourceStep,
-    StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim,
-    UnfixableReason,
+    PrecisionWindow, PromoteClaimReply, RetiredTechnique, ReviseDispositionReply, SensorRow,
+    Sensors, SourceRecommendation, SourceStep, StaleComponent, SubTechniqueCount, TacticCoverage,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{
@@ -96,6 +96,7 @@ pub use ops::cyber::{
     BlindedOutcome, ClaimOpts, ClaimOutcome, CoverageGapsOutcome, DetectionOpts, DetectionOutcome,
     DetectionRow, DetectionsOutcome, DispositionOpts, DispositionOutcome, MatrixOpts,
     MatrixOutcome, NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome,
+    PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
     SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome,
 };
 pub use ops::knowledge::{

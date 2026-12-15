@@ -806,13 +806,28 @@ configured actor or `view_as`.
   HTTP bodies, the MCP tools); without one the belief is private. An MCP agent may write
   `team` or `shared`, and its claims then count in every actor's coverage and
   precision; their `llm` or `tool-derived` entrenchment tells them apart.
-- **Promote a claim with a new claim and a retract, never `supersede`.** `supersede`
-  keeps the claim's visibility but carries no domain edge (`technique-detection`,
-  `alert-disposition`), so superseding a claim drops its edge and reopens the gap
-  (`superseding_a_team_cyber_claim_keeps_team`). To
-  promote an agent's `team` claim to a human one: `POST /cyber/claim`
-  (`human-assertion`, `team`), then `POST /memory/retract` on the agent's claim, which
-  retract allows on another actor's visible belief.
+- **Plain `supersede` refuses a belief that carries a domain edge.** A claim or verdict is
+  a belief with a `technique-detection` or `alert-disposition` edge, and a plain
+  `supersede` would write the successor without it, reopening the coverage gap or taking
+  the verdict out of `precision`. On every surface (`mem.supersede`, `MemSession::supersede`,
+  `POST /memory/supersede`, MCP `supersede`) it answers `INVALID_INPUT` naming the edge
+  and writes nothing. The edge is found from the graph, not from the extensions that are
+  enabled, so the refusal holds with cyber disabled or compiled out.
+- **Promote a claim and revise a claim or verdict with the cyber operations.**
+  `promote_claim` and `revise_disposition` (playbook scopes `cyber-gecko:promote_claim`
+  and `cyber-gecko:revise_disposition`; `MemSession`; `POST /cyber/claim/promote` and
+  `POST /cyber/disposition/revise`; MCP `cyber_promote_claim` and
+  `cyber_revise_disposition`) each supersede in `Correction` mode, keep `held-since`,
+  re-supply the edge and record the lineage in one transaction. `reason` is required;
+  an absent `visibility` inherits the old belief's. Any current claim or verdict the
+  caller can see, and whose tier is no higher than the caller's method may write, can be
+  revised, and the lineage records the reviser. Over MCP the method is `llm-synthesis` or
+  `external-tool`.
+- **No product surface ends a claim or verdict at a world time.** `retract` withdraws in
+  recorded time only, and the two operations replace a belief with one that still holds.
+  Only the primitive `BeliefEdgeWriter::supersede_belief_with_edges`, through its
+  `dropped` argument, ends an edge with its belief, and no route, tool or playbook
+  function reaches it.
 - **Provenance across actors.** A `team` claim citing its writer's private evidence is
   written; another actor reading its provenance sees no sources. A private verdict by B
   that rests on A's `team` claim is not in A's retract blast radius.
@@ -826,12 +841,13 @@ configured actor or `view_as`.
 
 When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` feature),
 `gecko-mcp` lists `cyber_coverage_gaps`, `cyber_blinded`, `cyber_recommend_sources` and
-`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim` and
-`cyber_disposition`. They run cyber-gecko's detect operations directly, on the server's
+`cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim`,
+`cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
-that recall (with the semantic index on, as for `derive`). Over MCP both writes accept
-only `llm-synthesis` (the default) and `external-tool`, so an agent's claim or verdict
-lands in the `llm` or `tool-derived` tier.
+that recall (with the semantic index on, as for `derive`). Over MCP the four writes accept
+only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands in the
+`llm` or `tool-derived` tier. `cyber_claim` and `cyber_disposition` default `method` to
+`llm-synthesis`; `cyber_promote_claim` and `cyber_revise_disposition` require it.
 
 - **`precision` counts every visible verdict that holds now, whatever its tier.** An
   agent's `llm`-tier `team` verdict moves a detection's precision exactly as an analyst's

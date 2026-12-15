@@ -1,6 +1,7 @@
 //! The per-extension [`BeliefEdgeWriter`]: validates a request against the bound
 //! extension's declarations, confirms each relation against the live schema once, and
-//! writes the belief with its edges in one transaction (design §1a, §4).
+//! writes the belief with its edges in one transaction (design §1a, §4), or supersedes
+//! a belief with its successor's edges in one.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -8,10 +9,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use gecko_extension_api::{
     BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, DerivationMethod, EpistemicError,
-    GraphValue, MemId, RowCountMismatch, RunContext,
+    GraphValue, MemId, RowCountMismatch, RunContext, SupersedeMode, Superseded,
 };
 
-use super::beliefs::{BeliefOps, name_missing_evidence, name_missing_provenance};
+use super::beliefs::{
+    BeliefOps, backticked, name_missing_evidence, name_missing_provenance, validate_evidence,
+};
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
 use crate::tql;
@@ -65,6 +68,17 @@ impl BoundEdgeWriter {
             .insert(rel.to_owned());
         Ok(())
     }
+
+    /// Confirms each distinct relation among `decls` against the live schema.
+    async fn live_check_each(&self, decls: &[&BeliefEdgeDecl]) -> Result<()> {
+        let mut seen = HashSet::new();
+        for decl in decls {
+            if seen.insert(decl.relation) {
+                self.live_check(decl).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -84,21 +98,23 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         let checked = self.writer.precheck_assert(ctx, &draft, evidence, method)?;
         let vf = checked.valid_from;
 
-        let mut seen = HashSet::new();
-        for decl in &decls {
-            if seen.insert(decl.relation) {
-                self.live_check(decl).await?;
-            }
-        }
+        self.live_check_each(&decls).await?;
 
         let id = mint("mem/bel");
         let BeliefOps {
             mut ops,
             derivation,
             provenance,
-        } = self
-            .writer
-            .belief_ops(ctx, &draft, &id, evidence, method, &checked);
+        } = self.writer.belief_ops(
+            ctx,
+            &draft,
+            &id,
+            evidence,
+            method,
+            checked.entrenchment,
+            checked.visibility,
+            Some((checked.valid_from, draft.valid_to)),
+        );
         let first_edge = ops.len();
         ops.extend(
             decls
@@ -124,6 +140,83 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             )
             .await;
         Ok(id)
+    }
+
+    async fn supersede_belief_with_edges(
+        &self,
+        ctx: &RunContext,
+        old: MemId,
+        draft: BeliefDraft,
+        reason: &str,
+        mode: SupersedeMode,
+        method: DerivationMethod,
+        evidence: &[MemId],
+        edges: &[BeliefEdge],
+        dropped: &[&str],
+    ) -> Result<Superseded> {
+        let registry = &self.writer.belief_edges;
+        let decls = edges
+            .iter()
+            .map(|e| validate_edge(registry, &self.extension, e))
+            .collect::<Result<Vec<_>>>()?;
+        validate_dropped(registry, &self.extension, dropped, edges)?;
+        validate_evidence(evidence, "supersede")?;
+        let plan = self
+            .writer
+            .plan_supersede(ctx, &old, draft, mode, Some(method))
+            .await?;
+
+        // Every domain edge `old` carries is either written again or named as dropped.
+        // A belief the caller cannot see reads no edge, so it gets the usual refusal.
+        let uncovered = self
+            .writer
+            .domain_edge_relations(&old, &ctx.actor)
+            .await?
+            .into_iter()
+            .filter(|rel| {
+                !edges.iter().any(|e| &e.relation == rel) && !dropped.contains(&rel.as_str())
+            })
+            .collect::<Vec<_>>();
+        if !uncovered.is_empty() {
+            return Err(EpistemicError::InvalidInput(format!(
+                "cannot supersede {}: it carries domain edge(s) {} that are neither supplied \
+                 as edges nor named in dropped; supply each again or name it in dropped",
+                old.0,
+                backticked(&uncovered)
+            )));
+        }
+        self.live_check_each(&decls).await?;
+
+        let new_id = mint("mem/bel");
+        let BeliefOps {
+            mut ops,
+            derivation,
+            provenance,
+        } = self.writer.belief_ops(
+            ctx,
+            &plan.new,
+            &new_id,
+            evidence,
+            method,
+            plan.entrenchment,
+            plan.visibility,
+            plan.new_rows,
+        );
+        let first_edge = ops.len();
+        ops.extend(
+            decls
+                .iter()
+                .zip(edges)
+                .map(|(decl, edge)| tql::belief_edge_op(decl, &new_id, edge)),
+        );
+        // AUTHORITATIVE: the successor, its edges and the lineage commit together.
+        self.writer
+            .commit_supersede(ctx, &old, &plan, &new_id, ops, reason, |e| {
+                let e = name_missing_evidence(e, derivation, &new_id, evidence);
+                let e = name_missing_provenance(e, &provenance, &new_id);
+                name_failing_edge(e, first_edge, &decls, edges)
+            })
+            .await
     }
 }
 
@@ -177,6 +270,48 @@ fn shown(v: &GraphValue) -> String {
     }
 }
 
+/// Why `extension`, which does not declare relation `rel`, may not write or drop it:
+/// another extension declares it, or none does.
+fn unowned(registry: &BeliefEdgeRegistry, extension: &str, rel: &str) -> String {
+    match registry.owner(rel) {
+        Some(owner) => {
+            format!("the relation is registered to extension `{owner}`, not `{extension}`")
+        }
+        None => "no extension declares this relation".to_owned(),
+    }
+}
+
+/// Refuses a `dropped` list naming a relation `extension` does not declare, one named
+/// twice, or one an edge in `edges` also supplies.
+fn validate_dropped(
+    registry: &BeliefEdgeRegistry,
+    extension: &str,
+    dropped: &[&str],
+    edges: &[BeliefEdge],
+) -> Result<()> {
+    let invalid = |rel: &str, why: &str| {
+        EpistemicError::InvalidInput(format!("dropped relation `{rel}`: {why}"))
+    };
+    for rel in dropped {
+        if registry.decl(extension, rel).is_none() {
+            return Err(invalid(rel, &unowned(registry, extension, rel)));
+        }
+    }
+    let mut seen = HashSet::new();
+    for rel in dropped {
+        if !seen.insert(*rel) {
+            return Err(invalid(rel, "named more than once"));
+        }
+    }
+    if let Some(rel) = dropped
+        .iter()
+        .find(|rel| edges.iter().any(|e| e.relation == **rel))
+    {
+        return Err(invalid(rel, "also supplied as an edge"));
+    }
+    Ok(())
+}
+
 /// The declaration `edge` is written under, once `edge` is shown to be a relation
 /// `extension` owns with each declared role supplied once and only declared, well-typed
 /// attributes.
@@ -188,12 +323,7 @@ fn validate_edge<'r>(
     let rel = edge.relation.as_str();
     let invalid = |why: String| EpistemicError::InvalidInput(format!("belief edge `{rel}`: {why}"));
     let Some(decl) = registry.decl(extension, rel) else {
-        return Err(invalid(match registry.owner(rel) {
-            Some(owner) => {
-                format!("the relation is registered to extension `{owner}`, not `{extension}`")
-            }
-            None => "no extension declares this relation".to_owned(),
-        }));
+        return Err(invalid(unowned(registry, extension, rel)));
     };
 
     let mut roles = HashSet::new();

@@ -5213,6 +5213,110 @@
         ],
         "type": "object"
       },
+      "PromoteClaimBody": {
+        "additionalProperties": false,
+        "description": "A claim to replace by a revised one.",
+        "properties": {
+          "belief_id": {
+            "description": "The current claim to replace.",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "How sure the writer is, in `[0, 1]`.",
+            "format": "double",
+            "type": "number"
+          },
+          "evidence": {
+            "default": [],
+            "description": "The memory ids the revised claim is derived from, each named once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How the revised claim was established.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the claim is replaced; required and not blank.",
+            "type": "string"
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the revised claim; the replaced claim's visibility when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief_id",
+          "method",
+          "confidence",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "PromoteClaimOutcome": {
+        "description": "A committed claim revision, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "description": "The successor belief.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SupersedeMode"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "superseded": {
+            "description": "The replaced claim.",
+            "type": "string"
+          },
+          "technique_id": {
+            "description": "The technique's live ATT&CK id.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "superseded",
+          "logic_id",
+          "technique_id",
+          "mode"
+        ],
+        "type": "object"
+      },
       "ProvNode": {
         "description": "One memory item in the DAG.",
         "properties": {
@@ -5993,6 +6097,108 @@
           "method",
           "candidate_count",
           "surfaced"
+        ],
+        "type": "object"
+      },
+      "ReviseDispositionBody": {
+        "additionalProperties": false,
+        "description": "A verdict to replace by a revised one.",
+        "properties": {
+          "belief_id": {
+            "description": "The current verdict to replace.",
+            "type": "string"
+          },
+          "evidence": {
+            "default": [],
+            "description": "The memory ids the revised verdict is derived from, each named once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "How the revised verdict was reached.",
+            "enum": [
+              "type-join",
+              "cardinality",
+              "functional-dependency",
+              "type-db-function",
+              "external-tool",
+              "human-assertion",
+              "llm-synthesis"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the verdict is replaced; required and not blank.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DetectionVerdict",
+            "description": "The revised verdict."
+          },
+          "visibility": {
+            "default": null,
+            "description": "Who may see the revised verdict; the replaced verdict's visibility when absent.",
+            "enum": [
+              "private",
+              "team",
+              "shared",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "belief_id",
+          "verdict",
+          "method",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ReviseDispositionOutcome": {
+        "description": "A committed verdict revision, stamped with the session's run.",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "belief_id": {
+            "description": "The successor belief.",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "logic_id": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SupersedeMode"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "superseded": {
+            "description": "The replaced verdict.",
+            "type": "string"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/DetectionVerdict"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "belief_id",
+          "superseded",
+          "logic_id",
+          "verdict",
+          "mode"
         ],
         "type": "object"
       },
@@ -9682,7 +9888,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
           },
           "413": {
             "content": {
@@ -9726,6 +9932,137 @@
           }
         },
         "summary": "Claim that a detection logic detects a technique",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/claim/promote": {
+      "post": {
+        "operationId": "cyberPromoteClaim",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteClaimBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromoteClaimOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Promote or revise a detection claim",
         "tags": [
           "cyber"
         ]
@@ -10244,7 +10581,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
           },
           "413": {
             "content": {
@@ -10288,6 +10625,137 @@
           }
         },
         "summary": "Record a verdict on a detection's alert",
+        "tags": [
+          "cyber"
+        ]
+      }
+    },
+    "/api/v0/db/{db}/cyber/disposition/revise": {
+      "post": {
+        "operationId": "cyberReviseDisposition",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviseDispositionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviseDispositionOutcome"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FEATURE_DISABLED, FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, SCHEMA_ERROR, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Revise a verdict on a detection's alert",
         "tags": [
           "cyber"
         ]

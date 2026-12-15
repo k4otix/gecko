@@ -482,6 +482,74 @@ mod writes {
         assert_eq!(precision.report.precision, Some(1.0));
     }
 
+    /// A plain supersede of `old` in `s`.
+    async fn plain_supersede(s: &MemSession, old: &str) -> Result<(), RuntimeError> {
+        s.supersede(gecko_runtime::SupersedeOpts {
+            old: old.into(),
+            text: "a plain successor".into(),
+            reason: Some("revised".into()),
+            confidence: None,
+            valid_from: None,
+            valid_to: None,
+            mode: gecko_runtime::SupersedeMode::Correction,
+            tier: gecko_runtime::SupersedeTier::Inherit,
+            visibility: None,
+            source: tool("supersede"),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// The message of an `InvalidInput` error.
+    fn invalid_input_message(err: RuntimeError) -> String {
+        match err {
+            RuntimeError::InvalidInput { message, .. } => message,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_supersede_refuses_a_claim() {
+        let name = unique("gecko_cyber_sup_claim");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let s = db.mem_session();
+        let claim = s
+            .claim(claim_opts(
+                "detections/encoded_powershell",
+                "T1059.001",
+                vec![],
+            ))
+            .await
+            .expect("claim");
+
+        let err = plain_supersede(&s, &claim.reply.belief_id)
+            .await
+            .expect_err("a plain supersede would drop the claim's edge");
+        let m = invalid_input_message(err);
+        assert!(m.contains("`technique-detection`"), "{m}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_supersede_refuses_a_verdict() {
+        let name = unique("gecko_cyber_sup_verdict");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let s = db.mem_session();
+        let verdict = s
+            .disposition(disposition_opts("detections/encoded_powershell"))
+            .await
+            .expect("disposition");
+
+        let err = plain_supersede(&s, &verdict.reply.belief_id)
+            .await
+            .expect_err("a plain supersede would drop the verdict's edge");
+        let m = invalid_input_message(err);
+        assert!(m.contains("`alert-disposition`"), "{m}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_claim_on_a_missing_logic_is_not_found() {
         let name = unique("gecko_cyber_nologic");
@@ -1650,8 +1718,8 @@ mod detection_reads {
     use chrono::{DateTime, Utc};
     use gecko_runtime::{
         ClaimOpts, DerivationMethod, DetectionOpts, DetectionOutcome, DetectionVerdict,
-        DetectionsOutcome, DispositionOpts, EndReason, PrecisionWindow, ProvenanceSource,
-        RestsOnOpts, RetractOpts, RuleStatus, SupersedeMode, SupersedeOpts, Visibility,
+        DetectionsOutcome, DispositionOpts, EndReason, PrecisionWindow, PromoteClaimOpts,
+        ProvenanceSource, RestsOnOpts, RetractOpts, RuleStatus, Visibility,
     };
 
     use super::*;
@@ -1981,27 +2049,28 @@ mod detection_reads {
         pause().await;
         let before = Utc::now();
         pause().await;
-        db.mem_session()
-            .supersede(SupersedeOpts {
+        let promoted = db
+            .mem_session()
+            .promote_claim(PromoteClaimOpts {
+                belief_id: belief.clone(),
+                method: DerivationMethod::HumanAssertion,
+                confidence: 0.9,
+                evidence: vec![],
                 visibility: None,
-                old: belief.clone(),
-                text: "the rule no longer detects PowerShell".into(),
-                reason: Some("rewritten".into()),
-                confidence: None,
-                valid_from: None,
-                valid_to: None,
-                mode: SupersedeMode::Correction,
-                tier: gecko_runtime::SupersedeTier::Inherit,
+                reason: "rewritten".into(),
                 source: source(),
             })
             .await
-            .expect("supersede");
+            .expect("promote")
+            .reply
+            .belief_id;
         pause().await;
         let after = Utc::now();
 
         for opts in [DetectionOpts::default(), at(None, Some(after))] {
             let d = detail(&db, POWERSHELL, opts).await;
-            assert!(d.detail.claims.is_empty(), "{:?}", d.detail.claims);
+            assert_eq!(d.detail.claims.len(), 1, "{:?}", d.detail.claims);
+            assert_eq!(d.detail.claims[0].belief_id, promoted);
             assert_eq!(d.detail.ended_claims.len(), 1);
             let ended = &d.detail.ended_claims[0];
             assert_eq!(ended.belief_id, belief);
@@ -2802,5 +2871,356 @@ mod stix_reads {
         for (what, t) in [("no filter", all_time), ("q=power", q_time)] {
             assert!(t < std::time::Duration::from_secs(5), "{what}: {t:?}");
         }
+    }
+}
+
+// ── Promoting a claim and revising a verdict ────────────────────────────────
+
+mod revisions {
+    use chrono::Utc;
+    use gecko_runtime::{
+        ClaimOpts, DerivationMethod, DetectionOpts, DetectionVerdict, DispositionOpts, EndReason,
+        Entrenchment, PromoteClaimOpts, ProvenanceSource, QueryOpts, QueryPayload,
+        ReviseDispositionOpts, SupersedeMode, Visibility,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    const POWERSHELL: &str = "detections/encoded_powershell";
+
+    fn source() -> ProvenanceSource {
+        ProvenanceSource::Tool {
+            name: "revisions_test".into(),
+        }
+    }
+
+    async fn claim(db: &Database, logic: &str, technique: &str, visibility: Visibility) -> String {
+        db.mem_session()
+            .claim(ClaimOpts {
+                logic_id: logic.into(),
+                technique_id: technique.into(),
+                method: DerivationMethod::LlmSynthesis,
+                confidence: 0.8,
+                evidence: vec![],
+                visibility,
+                source: source(),
+            })
+            .await
+            .expect("claim")
+            .reply
+            .belief_id
+    }
+
+    fn promote(belief_id: &str) -> PromoteClaimOpts {
+        PromoteClaimOpts {
+            belief_id: belief_id.into(),
+            method: DerivationMethod::HumanAssertion,
+            confidence: 0.9,
+            evidence: vec![],
+            visibility: None,
+            reason: "an analyst confirmed it".into(),
+            source: source(),
+        }
+    }
+
+    async fn verdict(db: &Database, verdict: DetectionVerdict) -> String {
+        db.mem_session()
+            .disposition(DispositionOpts {
+                logic_id: POWERSHELL.into(),
+                verdict,
+                method: DerivationMethod::ExternalTool,
+                evidence: vec![],
+                visibility: Visibility::Private,
+                source: source(),
+            })
+            .await
+            .expect("disposition")
+            .reply
+            .belief_id
+    }
+
+    fn someone_else(db: &Database) -> Database {
+        db.with_actor(gecko_runtime::ActorName::try_from("someone-else".to_string()).unwrap())
+    }
+
+    async fn is_gap(db: &Database, attack_id: &str) -> bool {
+        db.coverage_gaps()
+            .await
+            .expect("coverage gaps")
+            .report
+            .undetected_techniques
+            .iter()
+            .any(|t| t.attack_id.as_deref() == Some(attack_id))
+    }
+
+    async fn documents(db: &Database, tql: &str) -> Vec<serde_json::Value> {
+        match db
+            .query(tql, QueryOpts::default())
+            .await
+            .expect("query")
+            .payload
+        {
+            QueryPayload::Documents { documents } => documents,
+            other => panic!("expected documents, got {other:?}"),
+        }
+    }
+
+    /// The `held-since` of belief `id` at the present world time.
+    async fn held_since(db: &Database, id: &str) -> serde_json::Value {
+        let now = Utc::now().naive_utc().format("%Y-%m-%dT%H:%M:%S%.9f");
+        let docs = documents(
+            db,
+            &format!(
+                r#"match $b isa belief, has concept-id "{id}";
+                     let $s = held-since($b, {now});
+                   fetch {{ "s": $s }};"#
+            ),
+        )
+        .await;
+        assert_eq!(docs.len(), 1, "{id}: {docs:?}");
+        docs[0]["s"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn promoting_a_team_agent_claim_to_user_stated_keeps_coverage() {
+        let name = unique("gecko_cyber_promote_team");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Team).await;
+
+        let out = db
+            .mem_session()
+            .promote_claim(promote(&old))
+            .await
+            .expect("promote");
+        assert_eq!(out.database, name);
+        assert_eq!(out.reply.superseded, old);
+        assert_eq!(out.reply.mode, SupersedeMode::Correction);
+        assert_eq!(out.reply.logic_id, POWERSHELL);
+        assert_eq!(out.reply.technique_id, "T1059.001");
+        assert_ne!(out.reply.belief_id, old);
+
+        assert!(!is_gap(&db, "T1059.001").await);
+        assert!(
+            !is_gap(&someone_else(&db), "T1059.001").await,
+            "the promoted claim keeps the team visibility"
+        );
+        let d = db
+            .cyber_detection(POWERSHELL, DetectionOpts::default())
+            .await
+            .expect("detection");
+        assert_eq!(d.detail.claims.len(), 1, "{:?}", d.detail.claims);
+        let held = &d.detail.claims[0];
+        assert_eq!(held.belief_id, out.reply.belief_id);
+        assert_eq!(held.entrenchment, Some(Entrenchment::UserStated));
+        assert_eq!(d.detail.ended_claims.len(), 1);
+        assert_eq!(d.detail.ended_claims[0].belief_id, old);
+        assert_eq!(d.detail.ended_claims[0].reason, EndReason::Superseded);
+    }
+
+    /// Retires the technique `attack_id` in place, as a STIX re-sync of a revoked
+    /// object leaves it, and inserts a live successor that reuses the id.
+    async fn revoke_in_place(name: &str, attack_id: &str) {
+        let conn = Arc::new(SharedConnection::new(DbConfig {
+            address: LIVE.to_string(),
+            database: String::new(),
+            username: "admin".to_string(),
+            password: "password".to_string(),
+            tls: TlsMode::Disabled,
+        }));
+        let mut router = conn.router(name);
+        let tx = router.begin_write().await.expect("begin write");
+        tx.query(format!(
+            "match $t isa attack-pattern, has attack-id $a; $a == \"{attack_id}\"; \
+             delete has $a of $t; \
+             insert $t has retired-attack-id \"{attack_id}\", has revoked true;"
+        ))
+        .await
+        .expect("retire the technique");
+        tx.query(format!(
+            "insert $n isa attack-pattern, has concept-id \"stix/attack-pattern/successor\", \
+                    has attack-id \"{attack_id}\";"
+        ))
+        .await
+        .expect("insert the successor");
+        tx.commit().await.expect("commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn promoting_a_claim_on_a_revoked_technique_names_belief_id() {
+        let name = unique("gecko_cyber_promote_revoked");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        revoke_in_place(&name, "T1059.001").await;
+
+        match db
+            .mem_session()
+            .promote_claim(promote(&old))
+            .await
+            .expect_err("a revoked technique")
+        {
+            RuntimeError::InvalidInput { field, message } => {
+                assert_eq!(field, "belief_id");
+                assert!(message.contains("T1059.001"), "{message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let edges = documents(
+            &db,
+            r#"match $b isa belief, has concept-id $bc, has belief-state "asserted";
+                 technique-detection (detection-claim: $b, detected-technique: $t);
+               fetch { "belief": $bc, "technique": $t.concept-id };"#,
+        )
+        .await;
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(edges[0]["belief"], old.as_str());
+        assert_ne!(edges[0]["technique"], "stix/attack-pattern/successor");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn promoting_a_hidden_claim_is_not_found() {
+        let name = unique("gecko_cyber_promote_hidden");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+
+        match someone_else(&db)
+            .mem_session()
+            .promote_claim(promote(&old))
+            .await
+            .expect_err("another actor's private claim")
+        {
+            RuntimeError::NotFound { id, .. } => assert_eq!(id, old),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        assert!(!is_gap(&db, "T1059.001").await, "the claim still holds");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revising_a_verdict_keeps_its_precision_window() {
+        let name = unique("gecko_cyber_revise_window");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let old = verdict(&db, DetectionVerdict::FalsePositive).await;
+        let since = held_since(&db, &old).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let out = db
+            .mem_session()
+            .revise_disposition(ReviseDispositionOpts {
+                belief_id: old.clone(),
+                verdict: DetectionVerdict::TruePositive,
+                method: DerivationMethod::HumanAssertion,
+                evidence: vec![],
+                visibility: None,
+                reason: "the alert was real".into(),
+                source: source(),
+            })
+            .await
+            .expect("revise");
+        assert_eq!(out.reply.superseded, old);
+        assert_eq!(out.reply.verdict, DetectionVerdict::TruePositive);
+        assert_eq!(out.reply.logic_id, POWERSHELL);
+        assert_eq!(out.reply.mode, SupersedeMode::Correction);
+        assert_eq!(held_since(&db, &out.reply.belief_id).await, since);
+    }
+
+    // ── The playbook path and the S3 gate ──
+
+    const PROMOTE: &str = "const { belief_id } = gecko.args;\n\
+         gecko.callExtension(\"cyber-gecko\", \"promote_claim\", { belief_id, \
+         method: \"human-assertion\", confidence: 0.9, reason: \"an analyst confirmed it\" });";
+
+    const REVISE: &str = "const { belief_id } = gecko.args;\n\
+         gecko.callExtension(\"cyber-gecko\", \"revise_disposition\", { belief_id, \
+         verdict: \"false-positive\", reason: \"benign admin script\" });";
+
+    /// Asserts `outcome` failed on the S3 gate for `scope`.
+    fn scope_denied(outcome: &gecko_runtime::RunOutcome, scope: &str) {
+        assert!(!outcome.execution.success(), "{:?}", outcome.execution);
+        let message = &outcome.execution.failure().expect("a failure").message;
+        assert!(
+            message.contains(&format!("scope '{scope}' not granted")),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playbook_promotes_a_claim_with_its_scope() {
+        let (_c, tmp, db, _agent) = seeded("gecko_pb_promote").await;
+        sync_probes(
+            &db,
+            tmp.path(),
+            &[("promote", "cyber-gecko:promote_claim", PROMOTE)],
+        )
+        .await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        let outcome = run(&db, "probes/promote", json!({ "belief_id": old })).await;
+        let promoted = belief_id(&outcome);
+        assert_eq!(outcome.execution.output["superseded"], old.as_str());
+        assert_eq!(
+            entrenchment(&db, &promoted).await,
+            Some(Entrenchment::UserStated)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playbook_without_the_promote_scope_is_denied() {
+        let (_c, tmp, db, _agent) = seeded("gecko_pb_promote_denied").await;
+        sync_probes(
+            &db,
+            tmp.path(),
+            &[("promote", "cyber-gecko:claim", PROMOTE)],
+        )
+        .await;
+        let old = claim(&db, POWERSHELL, "T1059.001", Visibility::Private).await;
+        let outcome = run(&db, "probes/promote", json!({ "belief_id": old })).await;
+        scope_denied(&outcome, "cyber-gecko:promote_claim");
+        let d = db
+            .cyber_detection(POWERSHELL, DetectionOpts::default())
+            .await
+            .expect("detection");
+        assert_eq!(d.detail.claims.len(), 1);
+        assert_eq!(d.detail.claims[0].belief_id, old);
+        assert!(d.detail.ended_claims.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playbook_revises_a_verdict_with_its_scope() {
+        let (_c, tmp, db, _agent) = seeded("gecko_pb_revise").await;
+        sync_probes(
+            &db,
+            tmp.path(),
+            &[("revise", "cyber-gecko:revise_disposition", REVISE)],
+        )
+        .await;
+        let old = verdict(&db, DetectionVerdict::TruePositive).await;
+        let outcome = run(&db, "probes/revise", json!({ "belief_id": old })).await;
+        let revised = belief_id(&outcome);
+        assert_ne!(revised, old);
+        assert_eq!(outcome.execution.output["superseded"], old.as_str());
+        assert_eq!(outcome.execution.output["verdict"], "false-positive");
+        assert_eq!(true_positives(&db).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playbook_without_the_revise_scope_is_denied() {
+        let (_c, tmp, db, _agent) = seeded("gecko_pb_revise_denied").await;
+        sync_probes(
+            &db,
+            tmp.path(),
+            &[("revise", "cyber-gecko:disposition", REVISE)],
+        )
+        .await;
+        let old = verdict(&db, DetectionVerdict::TruePositive).await;
+        let outcome = run(&db, "probes/revise", json!({ "belief_id": old })).await;
+        scope_denied(&outcome, "cyber-gecko:revise_disposition");
+        assert_eq!(true_positives(&db).await, 1);
     }
 }

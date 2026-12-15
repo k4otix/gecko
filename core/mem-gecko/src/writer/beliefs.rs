@@ -1,6 +1,7 @@
 //! Belief and episode writes: the [`EpistemicWriter`] implementation and its
 //! invariant-7 guards.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use gecko_extension_api::{
 
 use super::index::{RaiseOnDrop, not_ended};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
+use crate::belief_edge::is_domain_relation;
 use crate::reads::{sub_strings, widest_visibility};
 use crate::tql;
 
@@ -129,7 +131,7 @@ impl MemWriter {
             method
         };
         validate_confidence(draft.confidence, Some(confidence_method))?;
-        validate_evidence(evidence)?;
+        validate_evidence(evidence, "derive")?;
         let valid_from = draft_valid_from(ctx, draft);
         validate_window(valid_from, draft.valid_to)?;
         Ok(CheckedAssert {
@@ -179,9 +181,49 @@ impl MemWriter {
         }))
     }
 
-    /// The ops that write belief `id`: the belief with its run and actor stamps, its
-    /// derivation from `evidence`, and, when retrieval provenance is on, its links to
-    /// the run's retrievals whose candidates overlap that evidence.
+    /// The domain-edge relation labels of asserted belief `id`, read from the graph's
+    /// relation instances while the belief is visible to `actor`.
+    pub(crate) async fn domain_edge_relations(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+    ) -> Result<BTreeSet<String>> {
+        Ok(self
+            .relation_labels_of(id, actor)
+            .await?
+            .into_iter()
+            .filter(|label| is_domain_relation(label))
+            .collect())
+    }
+
+    /// The relation type labels asserted belief `id` plays a role in, one per row the
+    /// graph returns, while the belief is visible to `actor`.
+    async fn relation_labels_of(&self, id: &MemId, actor: &ActorId) -> Result<Vec<String>> {
+        let (q, v, r) = tql::domain_edge_relations_read(id, actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        docs.iter().map(|d| required_str(d, "rt")).collect()
+    }
+
+    /// The relation type labels asserted belief `id` plays a role in, one per row the
+    /// graph returns, for integration tests.
+    #[doc(hidden)]
+    pub async fn relation_labels_for_test(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+    ) -> Result<Vec<String>> {
+        self.relation_labels_of(id, actor).await
+    }
+
+    /// The ops that write belief `id` at `entrenchment` and `visibility`: the belief
+    /// with its run and actor stamps and its validity rows (`window`, or `None` for
+    /// rows a correction inherits), its derivation from `evidence`, and, when retrieval
+    /// provenance is on, its links to the run's retrievals whose candidates overlap
+    /// that evidence.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct part of the belief"
+    )]
     pub(super) fn belief_ops(
         &self,
         ctx: &RunContext,
@@ -189,11 +231,11 @@ impl MemWriter {
         id: &MemId,
         evidence: &[MemId],
         method: DerivationMethod,
-        checked: &CheckedAssert,
+        entrenchment: Entrenchment,
+        visibility: Visibility,
+        window: Option<Window>,
     ) -> BeliefOps {
-        let window = Some((checked.valid_from, b.valid_to));
-        let mut ops =
-            tql::insert_belief_ops(ctx, b, id, checked.entrenchment, checked.visibility, window);
+        let mut ops = tql::insert_belief_ops(ctx, b, id, entrenchment, visibility, window);
         let derivation =
             tql::derivation_op(id, &ctx.actor, evidence, method, b.confidence).map(|deriv| {
                 ops.push(deriv);
@@ -405,7 +447,16 @@ impl EpistemicWriter for MemWriter {
             ops,
             derivation,
             provenance,
-        } = self.belief_ops(ctx, &b, &id, evidence, method, &checked);
+        } = self.belief_ops(
+            ctx,
+            &b,
+            &id,
+            evidence,
+            method,
+            checked.entrenchment,
+            checked.visibility,
+            Some((checked.valid_from, b.valid_to)),
+        );
         let stamp = self.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             name_missing_provenance(e, &provenance, &id)
@@ -432,139 +483,25 @@ impl EpistemicWriter for MemWriter {
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
     ) -> Result<Superseded> {
-        // A named method is checked against the write policy, gives a draft with no
-        // tier the method's tier, and caps an explicit tier at the method's ceiling,
-        // as an assertion's method does.
-        let mut new = new;
-        if let Some(method) = method {
-            self.write_policy.check_method(method)?;
-            let tier = *new
-                .entrenchment
-                .get_or_insert_with(|| Entrenchment::for_method(method));
-            check_ceiling(method, tier)?;
+        let plan = self.plan_supersede(ctx, &old, new, mode, method).await?;
+        // A plain supersede would drop every domain edge `old` carries. A belief the
+        // caller cannot see, or one no longer current, reads no edge and gets its usual
+        // refusal at the link op.
+        let edged = self.domain_edge_relations(&old, &ctx.actor).await?;
+        if !edged.is_empty() {
+            return Err(domain_edge_refusal(&old, &edged));
         }
-        validate_confidence(new.confidence, None)?;
-        // The new belief's window: a world change starts it at `eff`; a correction
-        // takes the draft's bounds, or inherits old's rows when the draft gives none.
-        let explicit = new.valid_from.is_some() || new.valid_to.is_some();
-        let new_rows = match mode {
-            SupersedeMode::Correction if !explicit => None,
-            _ => {
-                let vf = draft_valid_from(ctx, &new);
-                validate_window(vf, new.valid_to)?;
-                Some((vf, new.valid_to))
-            }
-        };
-        // Invariant 7 entrenchment guard: a lower-entrenchment belief is STRUCTURALLY
-        // forbidden from superseding a higher-entrenchment one. Read the OLD belief's
-        // entrenchment; the NEW belief's entrenchment is its explicit tier when the
-        // draft carries one, else it INHERITS the old belief's tier (a revision
-        // preserves entrenchment) — falling back to "inferred" only when the old tier
-        // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
-        // Under a tier cap the new belief never inherits: its tier is resolved here, to
-        // its explicit tier or `llm`, and checked before anything is read.
-        let capped_tier = self
-            .write_policy
-            .tier_cap()
-            .map(|_| new.entrenchment.unwrap_or(Entrenchment::Llm));
-        if let Some(tier) = capped_tier {
-            self.check_tier(tier)?;
-            if tier == Entrenchment::Llm {
-                validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
-            }
-        }
-        let old_belief = self.read_old_belief(&old, &ctx.actor).await?;
-        let old_tier = old_belief.as_ref().and_then(|o| o.entrenchment);
-        if capped_tier.is_some() && old_tier.is_none() {
-            return Err(EpistemicError::EntrenchmentViolation(format!(
-                "cannot supersede {}: its entrenchment is not readable as this actor",
-                old.0
-            )));
-        }
-        // `None` inherits the old tier as stored, which can never rank below it.
-        let new_tier = capped_tier.or(new.entrenchment);
-        let new_entrenchment = new_tier.or(old_tier).unwrap_or(Entrenchment::Inferred);
-        // A capped tier's confidence was checked before the read.
-        if capped_tier.is_none() && new_entrenchment == Entrenchment::Llm {
-            validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
-        }
-        // An unknown or absent old tier ranks least, so it never blocks a supersede.
-        if let (Some(tier), Some(old_ent)) = (new_tier, old_tier)
-            && tier.strength() < old_ent.strength()
-        {
-            return Err(EpistemicError::EntrenchmentViolation(format!(
-                "a '{}' belief cannot supersede a more-entrenched \
-                     '{}' belief (invariant 7)",
-                new_entrenchment.as_str(),
-                old_ent.as_str()
-            )));
-        }
-        // Checked after invariant 7, so an agent barred by it is told so first.
-        let visibility = successor_visibility(&new, old_belief.as_ref())?;
-        // A world change at `eff` keeps old's rows that start before `eff`, truncated
-        // at `eff`; when none does, it closes every row, which is a correction. The
-        // resolution is read from old's rows here and proved again by the link op, so
-        // a concurrent change to those rows rolls the write back.
-        let (res, kept) = match mode {
-            SupersedeMode::WorldChange => {
-                let eff = draft_valid_from(ctx, &new);
-                let kept = world_change_kept_rows(&self.current_rows(&old, &ctx.actor).await?, eff);
-                (resolve_world_change(&kept, eff), kept)
-            }
-            SupersedeMode::Correction => (
-                tql::SupersedeResolution::Correction { inherit: !explicit },
-                Vec::new(),
-            ),
-        };
         let new_id = mint("mem/bel");
-        // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
-        // intervals commit first.
-        let mut ops =
-            tql::insert_belief_ops(ctx, &new, &new_id, new_entrenchment, visibility, new_rows);
-        let first_supersession = ops.len();
-        ops.extend(tql::supersession_ops(
-            &ctx.actor, &old, &new_id, reason, res,
-        ));
-        let now = match self.graph.write(&ops).await {
-            Ok(stamp) => self.committed_at(stamp),
-            Err(e) => {
-                return match RowCountMismatch::from_error(&e) {
-                    Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
-                        let why = self
-                            .refusal_reason(&old, &ctx.actor, Some(res))
-                            .await
-                            .map_err(|re| unexplained_refusal(&e, "supersede", &old, &re))?;
-                        Err(refusal(&e, "supersede", &old, why))
-                    }
-                    _ => Err(e),
-                };
-            }
-        };
-        // Best-effort index hooks. Old keeps its vector while a row it keeps has not
-        // ended at the write stamp, until a reconcile after that row ends drops it; the
-        // new belief is indexed from the start of its earliest row that has not ended.
-        let keep_old = kept.iter().any(|&(_, vt)| not_ended(vt, now));
-        let index_from = match new_rows {
-            Some((vf, vt)) => not_ended(vt, now).then_some(vf),
-            None => self.inherited_index_start(ctx, &new_id, now).await,
-        };
-        match (keep_old, index_from) {
-            (false, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
-                self.best_effort_replace(ConceptId(old.0.clone()), &new_id, &new.text, meta)
-                    .await;
-            }
-            (false, None) => self.best_effort_remove(ConceptId(old.0.clone())).await,
-            (true, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
-                self.best_effort_index(&new_id, &new.text, meta).await;
-            }
-            (true, None) => {}
-        }
-        Ok(Superseded {
-            id: new_id,
-            mode: res.applied_mode(),
-        })
+        let ops = tql::insert_belief_ops(
+            ctx,
+            &plan.new,
+            &new_id,
+            plan.entrenchment,
+            plan.visibility,
+            plan.new_rows,
+        );
+        self.commit_supersede(ctx, &old, &plan, &new_id, ops, reason, |e| e)
+            .await
     }
 
     async fn retract(
@@ -710,7 +647,202 @@ fn resolve_world_change(kept: &[Window], eff: DateTime) -> tql::SupersedeResolut
 /// The longest supersession lineage a refusal walks to name a successor.
 const MAX_LINEAGE_WALK: usize = 64;
 
+/// What a supersede settled before its write: the successor's draft, tier,
+/// visibility and window, and how the old belief's rows resolve.
+pub(super) struct PlannedSupersede {
+    /// The successor's draft, with the method's tier filled in when it named none.
+    pub(super) new: BeliefDraft,
+    /// The successor's own window, or `None` when it inherits old's rows.
+    pub(super) new_rows: Option<Window>,
+    /// The successor's tier.
+    pub(super) entrenchment: Entrenchment,
+    /// The successor's visibility.
+    pub(super) visibility: Visibility,
+    /// How the old belief's rows resolve.
+    pub(super) res: tql::SupersedeResolution,
+    /// The old belief's rows a world change keeps.
+    pub(super) kept: Vec<Window>,
+}
+
 impl MemWriter {
+    /// Every check a supersede of `old` by `new` makes before its write: the method's
+    /// policy and ceiling, the confidence, the window, the tier cap, invariant 7 and the
+    /// successor's visibility; then the resolution of old's rows under `mode`.
+    pub(super) async fn plan_supersede(
+        &self,
+        ctx: &RunContext,
+        old: &MemId,
+        new: BeliefDraft,
+        mode: SupersedeMode,
+        method: Option<DerivationMethod>,
+    ) -> Result<PlannedSupersede> {
+        // A named method is checked against the write policy, gives a draft with no
+        // tier the method's tier, and caps an explicit tier at the method's ceiling,
+        // as an assertion's method does.
+        let mut new = new;
+        if let Some(method) = method {
+            self.write_policy.check_method(method)?;
+            let tier = *new
+                .entrenchment
+                .get_or_insert_with(|| Entrenchment::for_method(method));
+            check_ceiling(method, tier)?;
+        }
+        validate_confidence(new.confidence, None)?;
+        // The new belief's window: a world change starts it at `eff`; a correction
+        // takes the draft's bounds, or inherits old's rows when the draft gives none.
+        let explicit = new.valid_from.is_some() || new.valid_to.is_some();
+        let new_rows = match mode {
+            SupersedeMode::Correction if !explicit => None,
+            _ => {
+                let vf = draft_valid_from(ctx, &new);
+                validate_window(vf, new.valid_to)?;
+                Some((vf, new.valid_to))
+            }
+        };
+        // Invariant 7 entrenchment guard: a lower-entrenchment belief is STRUCTURALLY
+        // forbidden from superseding a higher-entrenchment one. Read the OLD belief's
+        // entrenchment; the NEW belief's entrenchment is its explicit tier when the
+        // draft carries one, else it INHERITS the old belief's tier (a revision
+        // preserves entrenchment) — falling back to "inferred" only when the old tier
+        // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
+        // Under a tier cap the new belief never inherits: its tier is resolved here, to
+        // its explicit tier or `llm`, and checked before anything is read.
+        let capped_tier = self
+            .write_policy
+            .tier_cap()
+            .map(|_| new.entrenchment.unwrap_or(Entrenchment::Llm));
+        if let Some(tier) = capped_tier {
+            self.check_tier(tier)?;
+            if tier == Entrenchment::Llm {
+                validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
+            }
+        }
+        let old_belief = self.read_old_belief(old, &ctx.actor).await?;
+        let old_tier = old_belief.as_ref().and_then(|o| o.entrenchment);
+        if capped_tier.is_some() && old_tier.is_none() {
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "cannot supersede {}: its entrenchment is not readable as this actor",
+                old.0
+            )));
+        }
+        // `None` inherits the old tier as stored, which can never rank below it.
+        let new_tier = capped_tier.or(new.entrenchment);
+        let entrenchment = new_tier.or(old_tier).unwrap_or(Entrenchment::Inferred);
+        // A capped tier's confidence was checked before the read.
+        if capped_tier.is_none() && entrenchment == Entrenchment::Llm {
+            validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
+        }
+        // An unknown or absent old tier ranks least, so it never blocks a supersede.
+        if let (Some(tier), Some(old_ent)) = (new_tier, old_tier)
+            && tier.strength() < old_ent.strength()
+        {
+            return Err(EpistemicError::EntrenchmentViolation(format!(
+                "a '{}' belief cannot supersede a more-entrenched \
+                     '{}' belief (invariant 7)",
+                entrenchment.as_str(),
+                old_ent.as_str()
+            )));
+        }
+        // Checked after invariant 7, so an agent barred by it is told so first.
+        let visibility = successor_visibility(&new, old_belief.as_ref())?;
+        // A world change at `eff` keeps old's rows that start before `eff`, truncated
+        // at `eff`; when none does, it closes every row, which is a correction. The
+        // resolution is read from old's rows here and proved again by the link op, so
+        // a concurrent change to those rows rolls the write back.
+        let (res, kept) = match mode {
+            SupersedeMode::WorldChange => {
+                let eff = draft_valid_from(ctx, &new);
+                let kept = world_change_kept_rows(&self.current_rows(old, &ctx.actor).await?, eff);
+                (resolve_world_change(&kept, eff), kept)
+            }
+            SupersedeMode::Correction => (
+                tql::SupersedeResolution::Correction { inherit: !explicit },
+                Vec::new(),
+            ),
+        };
+        Ok(PlannedSupersede {
+            new,
+            new_rows,
+            entrenchment,
+            visibility,
+            res,
+            kept,
+        })
+    }
+
+    /// Writes `ops`, which write successor `new_id`, together with the supersession of
+    /// `old` that `plan` resolved, then runs the index hooks. A refusal at the link op
+    /// is worded by re-reading `old`; any other write error goes through `rewrite`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct part of the write"
+    )]
+    pub(super) async fn commit_supersede(
+        &self,
+        ctx: &RunContext,
+        old: &MemId,
+        plan: &PlannedSupersede,
+        new_id: &MemId,
+        ops: Vec<GraphWrite>,
+        reason: &str,
+        rewrite: impl FnOnce(EpistemicError) -> EpistemicError,
+    ) -> Result<Superseded> {
+        let PlannedSupersede {
+            new,
+            new_rows,
+            visibility,
+            res,
+            kept,
+            ..
+        } = plan;
+        let (new_rows, visibility, res) = (*new_rows, *visibility, *res);
+        // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
+        // intervals commit first.
+        let mut ops = ops;
+        let first_supersession = ops.len();
+        ops.extend(tql::supersession_ops(&ctx.actor, old, new_id, reason, res));
+        let now = match self.graph.write(&ops).await {
+            Ok(stamp) => self.committed_at(stamp),
+            Err(e) => {
+                return match RowCountMismatch::from_error(&e) {
+                    Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
+                        let why = self
+                            .refusal_reason(old, &ctx.actor, Some(res))
+                            .await
+                            .map_err(|re| unexplained_refusal(&e, "supersede", old, &re))?;
+                        Err(refusal(&e, "supersede", old, why))
+                    }
+                    _ => Err(rewrite(e)),
+                };
+            }
+        };
+        // Best-effort index hooks. Old keeps its vector while a row it keeps has not
+        // ended at the write stamp, until a reconcile after that row ends drops it; the
+        // new belief is indexed from the start of its earliest row that has not ended.
+        let keep_old = kept.iter().any(|&(_, vt)| not_ended(vt, now));
+        let index_from = match new_rows {
+            Some((vf, vt)) => not_ended(vt, now).then_some(vf),
+            None => self.inherited_index_start(ctx, new_id, now).await,
+        };
+        match (keep_old, index_from) {
+            (false, Some(vf)) => {
+                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
+                self.best_effort_replace(ConceptId(old.0.clone()), new_id, &new.text, meta)
+                    .await;
+            }
+            (false, None) => self.best_effort_remove(ConceptId(old.0.clone())).await,
+            (true, Some(vf)) => {
+                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
+                self.best_effort_index(new_id, &new.text, meta).await;
+            }
+            (true, None) => {}
+        }
+        Ok(Superseded {
+            id: new_id.clone(),
+            mode: res.applied_mode(),
+        })
+    }
+
     /// The `(valid-from, valid-to)` of each currently believed row of belief `id`,
     /// when `id` is visible to `actor`.
     async fn current_rows(&self, id: &MemId, actor: &ActorId) -> Result<Vec<Window>> {
@@ -839,6 +971,26 @@ impl MemWriter {
     }
 }
 
+/// The refusal of a plain supersede of `old`, which carries the domain edges
+/// `relations`.
+fn domain_edge_refusal(old: &MemId, relations: &BTreeSet<String>) -> EpistemicError {
+    EpistemicError::InvalidInput(format!(
+        "cannot supersede {}: it carries domain edge(s) {}, which supersede would drop; \
+         revise it through the operation of the extension that owns the edge, or retract it",
+        old.0,
+        backticked(relations)
+    ))
+}
+
+/// `relations` in backticks, comma-separated, in iteration order.
+pub(super) fn backticked<'a>(relations: impl IntoIterator<Item = &'a String>) -> String {
+    relations
+        .into_iter()
+        .map(|rel| format!("`{rel}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The error for a `verb` of belief `id` refused at its link op, worded by `why`.
 fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> EpistemicError {
     let msg = match err {
@@ -884,11 +1036,9 @@ fn unexplained_refusal(
     ))
 }
 
-/// Refuses an evidence list that names one id more than once.
-pub(super) fn validate_evidence(evidence: &[MemId]) -> Result<()> {
-    refused(validation::duplicate_refusal(
-        evidence, "derive", "evidence",
-    ))
+/// Refuses an evidence list that names one id more than once, worded for `verb`.
+pub(super) fn validate_evidence(evidence: &[MemId], verb: &str) -> Result<()> {
+    refused(validation::duplicate_refusal(evidence, verb, "evidence"))
 }
 
 /// Rejects a confidence that is not a number in `[0.0, 1.0]`, and a confidence of

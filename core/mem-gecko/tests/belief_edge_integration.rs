@@ -1349,7 +1349,7 @@ mod card_edges {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn superseding_a_team_cyber_claim_keeps_team() {
+async fn plain_supersede_of_an_edged_belief_is_refused() {
     let fx = Fixture::new().await;
     seed_probe(&fx).await;
     let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
@@ -1368,13 +1368,388 @@ async fn superseding_a_team_cyber_claim_keeps_team() {
         .await
         .expect("the claim commits");
 
-    let successor = MemWriter::without_index(Arc::new(fx.store()))
+    let err = MemWriter::without_index(Arc::new(fx.store()))
         .supersede(
+            &ctx,
+            claim.clone(),
+            draft("the revised claim"),
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("a plain supersede would drop the claim's edge");
+
+    let m = invalid_input(err);
+    assert!(m.contains("`probe-link`"), "{m}");
+    assert!(m.contains("retract"), "{m}");
+    assert_eq!(states_of(&fx, &claim).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "the revised claim").await, 0);
+    fx.drop_db().await;
+}
+
+/// A belief that plays in several instances of one relation, domain and mem alike,
+/// reads each relation label once.
+#[tokio::test(flavor = "multi_thread")]
+async fn relation_labels_read_once_per_label() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let mw = Arc::new(
+        MemWriter::without_index(Arc::new(fx.store()))
+            .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
+    );
+    let w = mw.edge_writer_for("probe-ext").expect("probe-ext binds");
+    let ctx = run_ctx();
+    let mut evidence = Vec::new();
+    for text in ["evidence one", "evidence two", "evidence three"] {
+        evidence.push(
+            mw.assert_belief(&ctx, draft(text), &[], DerivationMethod::HumanAssertion)
+                .await
+                .expect("evidence commits"),
+        );
+    }
+    let claim = w
+        .assert_belief_with_edges(
+            &ctx,
+            draft("a claim with many relations"),
+            &evidence,
+            DerivationMethod::LlmSynthesis,
+            &[
+                edge("probe-object", "t1", "yes"),
+                edge("probe-object", "t2", "no"),
+            ],
+        )
+        .await
+        .expect("the claim commits");
+
+    let labels = mw
+        .relation_labels_for_test(&claim, &ctx.actor)
+        .await
+        .expect("the labels read");
+    let mut unique = labels.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(labels.len(), unique.len(), "one row per label: {labels:?}");
+    assert!(labels.iter().any(|l| l == "probe-link"), "{labels:?}");
+    assert!(
+        labels.len() > 1,
+        "the claim's mem relations read too: {labels:?}"
+    );
+    fx.drop_db().await;
+}
+
+/// Regression check: a belief with no domain edge supersedes as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_supersede_of_an_edge_free_belief_is_unchanged() {
+    let fx = Fixture::new().await;
+    let ctx = run_ctx();
+    let mw = MemWriter::without_index(Arc::new(fx.store()));
+    let old = mw
+        .assert_belief(
+            &ctx,
+            draft("an edge-free belief"),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("the belief commits");
+
+    let new = mw
+        .supersede(
+            &ctx,
+            old.clone(),
+            draft("its successor"),
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("an edge-free belief may be superseded")
+        .id;
+
+    assert_eq!(states_of(&fx, &old).await, ["superseded"]);
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    fx.drop_db().await;
+}
+
+/// A belief that no longer holds gets the usual refusal, never the edge refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = edged_claim(&w, &ctx, "superseded claim").await;
+    w.supersede_belief_with_edges(
+        &ctx,
+        old.clone(),
+        draft("its edged successor"),
+        "re-checked",
+        SupersedeMode::Correction,
+        DerivationMethod::LlmSynthesis,
+        &[],
+        &[edge("probe-object", "t2", "no")],
+        &[],
+    )
+    .await
+    .expect("the primitive commits");
+
+    let err = MemWriter::without_index(Arc::new(fx.store()))
+        .supersede(
+            &ctx,
+            old.clone(),
+            draft("a late successor"),
+            "late",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("a superseded belief cannot be superseded again");
+
+    let EpistemicError::Storage(m) = &err else {
+        panic!("expected the usual Storage refusal, got {err:?}");
+    };
+    assert!(m.contains("superseded"), "{m}");
+    assert!(!m.contains("probe-link"), "{m}");
+    assert_eq!(beliefs_titled(&fx, "a late successor").await, 0);
+    fx.drop_db().await;
+}
+
+/// A belief the caller cannot see gets the not-visible refusal, which never reveals
+/// whether it carries an edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_edged_belief_gets_the_not_visible_refusal() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let owner = RunContext::new(
+        ActorId::new("agent-2"),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+    let hidden = w
+        .assert_belief_with_edges(
+            &owner,
+            BeliefDraft {
+                visibility: Some(Visibility::Private),
+                ..draft("a private claim")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the private claim commits");
+
+    let err = MemWriter::without_index(Arc::new(fx.store()))
+        .supersede(
+            &run_ctx(),
+            hidden.clone(),
+            draft("an outsider's successor"),
+            "outsider",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("another actor's private belief cannot be superseded");
+
+    let EpistemicError::Storage(m) = &err else {
+        panic!("expected the usual Storage refusal, got {err:?}");
+    };
+    assert!(m.contains("not a current belief visible"), "{m}");
+    assert!(!m.contains("probe-link"), "{m}");
+    assert_eq!(states_of(&fx, &hidden).await, ["asserted"]);
+    fx.drop_db().await;
+}
+
+// ── The supersede-with-edges primitive ────────────────────────────────────────
+
+/// A second probe extension's schema: one relation linking a belief to a concept.
+const OTHER_SCHEMA: &str = r#"define
+  relation other-link @doc("Second test belief edge."),
+      relates other-subject @doc("Subject."),
+      relates other-claim @doc("The belief.");
+  concept plays other-link:other-subject;
+  belief plays other-link:other-claim;
+"#;
+
+static OTHER_DECL: [BeliefEdgeDecl; 1] = [BeliefEdgeDecl {
+    relation: "other-link",
+    belief_role: "other-claim",
+    roles: &[RoleDecl {
+        role: "other-subject",
+        player: "concept",
+        key: "concept-id",
+    }],
+    owned_attrs: &[],
+}];
+
+/// [`registry`] with a second extension, `other-ext`, declaring `other-link`.
+fn registry_with_other(
+    schema: &'static str,
+    decls: &'static [BeliefEdgeDecl],
+) -> BeliefEdgeRegistry {
+    BeliefEdgeRegistry::build(
+        CORE_SCHEMA,
+        mem_gecko::MemGecko::new().schema(),
+        &[
+            ExtensionFragment {
+                name: "probe-ext",
+                schema,
+                decls,
+            },
+            ExtensionFragment {
+                name: "other-ext",
+                schema: OTHER_SCHEMA,
+                decls: &OTHER_DECL,
+            },
+        ],
+    )
+    .expect("registry builds")
+}
+
+/// An edge under [`DECL_MISSING`], whose role the applied schema never defines, so
+/// its live check fails.
+fn ghost_edge() -> BeliefEdge {
+    BeliefEdge {
+        relation: "probe-link".to_string(),
+        players: vec![("probe-missing".to_string(), GraphValue::from("s1"))],
+        attrs: vec![],
+    }
+}
+
+fn plain_writer(fx: &Fixture) -> MemWriter {
+    MemWriter::without_index(Arc::new(fx.store()))
+}
+
+/// The `belief-state` of each belief with concept id `id`.
+async fn states_of(fx: &Fixture, id: &MemId) -> Vec<String> {
+    fx.raw_fetch(&format!(
+        r#"match $b isa belief, has concept-id "{}", has belief-state $s;
+           fetch {{ "s": $s }};"#,
+        id.0
+    ))
+    .await
+    .iter()
+    .map(|d| d["s"].as_str().unwrap().to_string())
+    .collect()
+}
+
+/// The concept ids of the `probe-object` players of `id`'s probe-links.
+async fn probe_objects_of(fx: &Fixture, id: &MemId) -> Vec<String> {
+    let mut out: Vec<String> = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $b isa belief, has concept-id "{}";
+                 $l isa probe-link, links (probe-claim: $b, probe-object: $o);
+                 $o has concept-id $oid;
+               fetch {{ "o": $oid }};"#,
+            id.0
+        ))
+        .await
+        .iter()
+        .map(|d| d["o"].as_str().unwrap().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Asserts a belief titled `text` carrying one `probe-link` to `t1`.
+async fn edged_claim(
+    w: &Arc<dyn gecko_extension_api::BeliefEdgeWriter>,
+    ctx: &RunContext,
+    text: &str,
+) -> MemId {
+    w.assert_belief_with_edges(
+        ctx,
+        draft(text),
+        &[],
+        DerivationMethod::LlmSynthesis,
+        &[edge("probe-object", "t1", "yes")],
+    )
+    .await
+    .expect("the edged claim commits")
+}
+
+fn invalid_input(e: EpistemicError) -> String {
+    match e {
+        EpistemicError::InvalidInput(m) => m,
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_commits_successor_edge_and_lineage() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = edged_claim(&w, &ctx, "primitive old").await;
+
+    let new = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("primitive new"),
+            "re-checked",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[edge("probe-object", "t2", "no")],
+            &[],
+        )
+        .await
+        .expect("the primitive commits")
+        .id;
+
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    assert_eq!(probe_objects_of(&fx, &new).await, ["t2"]);
+    assert_eq!(states_of(&fx, &old).await, ["superseded"]);
+    let lineage = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $o isa belief, has concept-id "{}";
+                 $n isa belief, has concept-id "{}";
+                 $s isa supersession, links (superseded: $o, superseding: $n);
+               fetch {{ "r": $s.supersession-reason }};"#,
+            old.0, new.0
+        ))
+        .await;
+    assert_eq!(lineage.len(), 1, "{lineage:?}");
+    assert_eq!(lineage[0]["r"], "re-checked");
+
+    fx.drop_db().await;
+}
+
+/// The pin that a team claim's successor stays team when its draft names no
+/// visibility.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_successor_inherits_team_visibility() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let claim = w
+        .assert_belief_with_edges(
+            &ctx,
+            BeliefDraft {
+                visibility: Some(Visibility::Team),
+                ..draft("a team claim")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the claim commits");
+
+    let successor = w
+        .supersede_belief_with_edges(
             &ctx,
             claim,
             draft("the revised claim"),
             "revised",
             SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[edge("probe-object", "t1", "yes")],
+            &[],
         )
         .await
         .expect("a team claim may be superseded")
@@ -1390,5 +1765,467 @@ async fn superseding_a_team_cyber_claim_keeps_team() {
         .await;
     assert_eq!(vis.len(), 1, "{vis:?}");
     assert_eq!(vis[0]["v"], "team");
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_correction_keeps_held_since() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let since = chrono::Utc::now() - chrono::Duration::days(30);
+    let old = w
+        .assert_belief_with_edges(
+            &ctx,
+            BeliefDraft {
+                valid_from: Some(since),
+                ..draft("held a while")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the claim commits");
+
+    let new = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old,
+            draft("held a while, corrected"),
+            "typo",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[edge("probe-object", "t1", "yes")],
+            &[],
+        )
+        .await
+        .expect("the correction commits")
+        .id;
+
+    let rows = plain_writer(&fx)
+        .current_rows_for_test(&new, &ctx.actor)
+        .await
+        .expect("rows read");
+    let earliest = rows.iter().map(|&(vf, _)| vf).min().expect("a row");
+    assert_eq!(
+        earliest.timestamp_micros(),
+        since.timestamp_micros(),
+        "{rows:?}"
+    );
+    assert_eq!(rows.len(), 1, "the successor has only old's row: {rows:?}");
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_failing_edge_commits_nothing() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = edged_claim(&w, &ctx, "atomic old").await;
+
+    let err = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("atomic new"),
+            "bad target",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[edge("probe-object", "nope", "yes")],
+            &[],
+        )
+        .await
+        .expect_err("a missing target commits nothing");
+    let EpistemicError::Storage(msg) = &err else {
+        panic!("expected Storage, got {err:?}");
+    };
+    assert!(msg.contains("probe-link"), "{msg}");
+    assert!(msg.contains("probe-object probe-ref=nope"), "{msg}");
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "atomic new").await, 0);
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_refuses_an_unsupplied_edge() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = edged_claim(&w, &ctx, "covered old").await;
+
+    let err = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("covered new"),
+            "drops it silently",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("an edge neither supplied nor dropped is refused");
+    let msg = invalid_input(err);
+    assert!(msg.contains("`probe-link`"), "{msg}");
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "covered new").await, 0);
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_drops_a_named_edge_at_a_world_time() {
+    use gecko_extension_api::EpistemicReader;
+
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let start = chrono::Utc::now() - chrono::Duration::days(30);
+    let eff = chrono::Utc::now() - chrono::Duration::days(10);
+    let old = w
+        .assert_belief_with_edges(
+            &ctx,
+            BeliefDraft {
+                valid_from: Some(start),
+                ..draft("detects until eff")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the claim commits");
+
+    let s = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            BeliefDraft {
+                valid_from: Some(eff),
+                ..draft("no longer detects")
+            },
+            "stopped",
+            SupersedeMode::WorldChange,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[],
+            &["probe-link"],
+        )
+        .await
+        .expect("a named drop commits");
+    assert_eq!(s.mode, SupersedeMode::WorldChange);
+    assert!(probe_objects_of(&fx, &s.id).await.is_empty());
+    assert_eq!(
+        probe_objects_of(&fx, &old).await,
+        ["t1"],
+        "old keeps its edge"
+    );
+
+    let reader = plain_writer(&fx);
+    let before = reader
+        .believed_at(&ctx, eff - chrono::Duration::seconds(1))
+        .await
+        .expect("read before eff");
+    assert!(before.contains(&old), "{before:?}");
+    assert!(!before.contains(&s.id), "{before:?}");
+    let after = reader
+        .believed_at(&ctx, eff + chrono::Duration::seconds(1))
+        .await
+        .expect("read after eff");
+    assert!(!after.contains(&old), "{after:?}");
+    assert!(after.contains(&s.id), "{after:?}");
+    fx.drop_db().await;
+}
+
+/// Each bad `dropped` is refused before any graph read or live check: the edge is
+/// one whose live check fails, so a late check would refuse with that instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_refuses_bad_dropped_before_any_read() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry_with_other(GHOST_SCHEMA, &DECL_MISSING));
+    let ctx = run_ctx();
+    let old = plain_writer(&fx)
+        .assert_belief(
+            &ctx,
+            draft("dropped old"),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("old commits");
+
+    let cases: [(&str, &[&str], &str); 4] = [
+        (
+            "another extension's relation",
+            &["other-link"],
+            "registered to extension `other-ext`",
+        ),
+        (
+            "an undeclared relation",
+            &["no-such-rel"],
+            "no extension declares",
+        ),
+        (
+            "a duplicate",
+            &["probe-link", "probe-link"],
+            "more than once",
+        ),
+        ("a supplied relation", &["probe-link"], "also supplied"),
+    ];
+    for (name, dropped, want) in cases {
+        let err = w
+            .supersede_belief_with_edges(
+                &ctx,
+                old.clone(),
+                draft("dropped new"),
+                "bad dropped",
+                SupersedeMode::Correction,
+                DerivationMethod::LlmSynthesis,
+                &[],
+                &[ghost_edge()],
+                dropped,
+            )
+            .await
+            .expect_err(name);
+        let msg = invalid_input(err);
+        assert!(msg.contains(want), "{name}: {msg}");
+        assert!(!msg.contains("database schema"), "{name}: {msg}");
+    }
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "dropped new").await, 0);
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_refuses_duplicate_evidence_before_io() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(GHOST_SCHEMA, &DECL_MISSING));
+    let ctx = run_ctx();
+    let old = plain_writer(&fx)
+        .assert_belief(&ctx, draft("dup old"), &[], DerivationMethod::LlmSynthesis)
+        .await
+        .expect("old commits");
+    let e = MemId::new("mem/ep/dup");
+
+    let err = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("dup new"),
+            "dup",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[e.clone(), e],
+            &[ghost_edge()],
+            &[],
+        )
+        .await
+        .expect_err("duplicate evidence is refused");
+    let msg = invalid_input(err);
+    assert!(msg.contains("supersede"), "{msg}");
+    assert!(
+        msg.contains("mem/ep/dup") && msg.contains("more than once"),
+        "{msg}"
+    );
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "dup new").await, 0);
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_links_evidence_to_a_recall() {
+    use gecko_extension_api::{ContextBudget, Embedder, EpistemicReader, RecallQuery};
+    use gecko_semantic_index::{HnswIndex, StubEmbedder};
+
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let path = std::env::temp_dir().join(format!("gecko-primitive-{}.hnsw", Ulid::generate()));
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(64));
+    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), 64).unwrap());
+    let mw = Arc::new(
+        MemWriter::new(Arc::new(fx.store()), Some(embedder), Some(index))
+            .with_retrieval_provenance(true)
+            .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
+    );
+    let w = mw.edge_writer_for("probe-ext").expect("probe-ext binds");
+    let ctx = run_ctx();
+
+    let evidence = mw
+        .assert_belief(
+            &ctx,
+            draft("smb lateral movement observed"),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .expect("evidence commits");
+    let old = edged_claim(&w, &ctx, "host is suspicious").await;
+    let chunks = mw
+        .recall(
+            &ctx,
+            RecallQuery::now("lateral movement"),
+            ContextBudget { max_chunks: 10 },
+        )
+        .await
+        .expect("recall");
+    assert!(chunks.iter().any(|c| c.id == evidence), "{chunks:?}");
+
+    let new = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old,
+            draft("host is compromised via smb"),
+            "evidence",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            std::slice::from_ref(&evidence),
+            &[edge("probe-object", "t1", "yes")],
+            &[],
+        )
+        .await
+        .expect("the primitive commits")
+        .id;
+
+    let link = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $b isa belief, has concept-id "{}";
+                 $re isa retrieval-event;
+                 informs-synthesis (retrieval: $re, synthesized: $b);
+                 surfaced (surfacer: $re, item: $ev), has was-used $u;
+                 $ev has concept-id "{}";
+               fetch {{ "u": $u }};"#,
+            new.0, evidence.0
+        ))
+        .await;
+    assert_eq!(link.len(), 1, "{link:?}");
+    assert_eq!(link[0]["u"], true);
+    std::fs::remove_file(&path).ok();
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_refuses_a_downgrade() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = w
+        .assert_belief_with_edges(
+            &ctx,
+            draft("stated by a human"),
+            &[],
+            DerivationMethod::HumanAssertion,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the claim commits");
+
+    let err = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("an llm disagrees"),
+            "downgrade",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[edge("probe-object", "t1", "no")],
+            &[],
+        )
+        .await
+        .expect_err("invariant 7 refuses a downgrade");
+    assert!(
+        matches!(err, EpistemicError::EntrenchmentViolation(_)),
+        "{err:?}"
+    );
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "an llm disagrees").await, 0);
+    fx.drop_db().await;
+}
+
+/// A caller who cannot see `old` gets the usual not-visible refusal: the coverage
+/// check reads no edge for a hidden belief, so it never reveals one.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_on_a_hidden_belief_gets_the_not_visible_refusal() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let old = edged_claim(&w, &run_ctx(), "private to agent-1").await;
+    let other = RunContext::new(
+        ActorId::new("agent-2"),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+
+    let err = w
+        .supersede_belief_with_edges(
+            &other,
+            old.clone(),
+            draft("agent-2's take"),
+            "hidden",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .expect_err("a hidden belief cannot be superseded");
+    let EpistemicError::Storage(msg) = &err else {
+        panic!("expected Storage, got {err:?}");
+    };
+    assert!(msg.contains("not a current belief visible"), "{msg}");
+    assert!(!msg.contains("probe-link"), "{msg}");
+    assert_eq!(states_of(&fx, &old).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "agent-2's take").await, 0);
+    fx.drop_db().await;
+}
+
+/// A relation in `dropped` that `old` does not carry has no effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn primitive_dropping_a_relation_old_lacks_is_a_no_op() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = plain_writer(&fx)
+        .assert_belief(
+            &ctx,
+            draft("edge-free old"),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("old commits");
+
+    let new = w
+        .supersede_belief_with_edges(
+            &ctx,
+            old.clone(),
+            draft("edge-free new"),
+            "nothing to drop",
+            SupersedeMode::Correction,
+            DerivationMethod::LlmSynthesis,
+            &[],
+            &[],
+            &["probe-link"],
+        )
+        .await
+        .expect("dropping an absent relation commits")
+        .id;
+
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    assert_eq!(states_of(&fx, &old).await, ["superseded"]);
     fx.drop_db().await;
 }

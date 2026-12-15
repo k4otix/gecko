@@ -181,8 +181,8 @@ async fn detect_bridge_claims_disposes_and_reports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn precision_ignores_a_superseded_disposition() {
-    let test_db = TestDb::new("gecko_test_detect_superseded");
+async fn precision_counts_a_revised_disposition_once() {
+    let test_db = TestDb::new("gecko_test_detect_revised");
     seed_detection_graph(&test_db).await;
 
     let (graph, edges) = detect_handles(&test_db);
@@ -202,29 +202,16 @@ async fn precision_ignores_a_superseded_disposition() {
         }
     }
 
-    // Superseding the false-positive belief retires it; the successor carries
-    // no disposition edge.
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        test_db.router(),
-    )))));
-    writer
-        .supersede(
-            &ctx,
-            MemId::new(fp_belief),
-            BeliefDraft {
-                text: "the alert was reviewed again".into(),
-                visibility: None,
-                confidence: Some(0.5),
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            "corrected",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .map(|s| s.id)
-        .expect("supersede the false-positive disposition");
+    // Revising the false positive ends it; its successor is one more true positive,
+    // counted once.
+    let revised = call(
+        &cb,
+        "revise_disposition",
+        json!({ "belief_id": fp_belief, "verdict": "true-positive",
+                "reason": "the alert was reviewed again" }),
+    )
+    .expect("revise the false-positive disposition");
+    assert_eq!(revised["superseded"], fp_belief.as_str());
 
     let prec = call(
         &cb,
@@ -232,7 +219,7 @@ async fn precision_ignores_a_superseded_disposition() {
         json!({ "logic_id": LOGIC_ID, "window": 3600 }),
     )
     .expect("precision");
-    assert_eq!(prec["true_positives"], 1);
+    assert_eq!(prec["true_positives"], 2);
     assert_eq!(prec["false_positives"], 0);
     assert_eq!(prec["precision"], 1.0);
 }
@@ -244,21 +231,19 @@ async fn precision_with_no_asserted_dispositions_is_null() {
 
     let (graph, edges) = detect_handles(&test_db);
     let ctx = run_ctx(LOGIC_ID);
-    let cb = cyber_extension_callback(graph, edges, ctx.clone(), base());
+    let cb = cyber_extension_callback(graph, edges.clone(), ctx.clone(), base());
 
-    // One false-positive disposition exists, but its belief is superseded, so no
-    // asserted disposition remains: 0/0 is reported as a null precision.
+    // One false-positive disposition exists, but its belief is superseded by one
+    // that drops the disposition edge, so no asserted disposition remains: 0/0 is
+    // reported as a null precision.
     let disposed = call(
         &cb,
         "disposition",
         json!({ "logic_id": LOGIC_ID, "verdict": "false-positive" }),
     )
     .expect("disposition");
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        test_db.router(),
-    )))));
-    writer
-        .supersede(
+    edges
+        .supersede_belief_with_edges(
             &ctx,
             MemId::new(disposed["belief_id"].as_str().unwrap()),
             BeliefDraft {
@@ -271,10 +256,13 @@ async fn precision_with_no_asserted_dispositions_is_null() {
             },
             "corrected",
             SupersedeMode::WorldChange,
+            DerivationMethod::HumanAssertion,
+            &[],
+            &[],
+            &["alert-disposition"],
         )
         .await
-        .map(|s| s.id)
-        .expect("supersede the false-positive disposition");
+        .expect("supersede the false-positive disposition, dropping its edge");
 
     let prec = call(
         &cb,
@@ -639,12 +627,10 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
     assert_ne!(rig.blinded(), report(vec![]), "the claim starts blind");
     assert_eq!(undetected(&rig.cb), 0, "the claim covers T1059");
 
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        rig.test_db.router(),
-    )))));
+    let (_, edges) = detect_handles(&rig.test_db);
     let ctx = run_ctx(LOGIC_ID);
-    writer
-        .supersede(
+    edges
+        .supersede_belief_with_edges(
             &ctx,
             rig.claims[0].clone(),
             BeliefDraft {
@@ -657,6 +643,10 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
             },
             "mis-recorded",
             SupersedeMode::Correction,
+            DerivationMethod::HumanAssertion,
+            &[],
+            &[],
+            &["technique-detection"],
         )
         .await
         .expect("correct the claim");
@@ -2220,26 +2210,13 @@ async fn a_corrected_disposition_leaves_precision() {
             fp_belief = disposed["belief_id"].as_str().unwrap().to_string();
         }
     }
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        test_db.router(),
-    )))));
-    writer
-        .supersede(
-            &ctx,
-            MemId::new(fp_belief),
-            BeliefDraft {
-                text: "the alert was a true positive after all".into(),
-                visibility: None,
-                confidence: None,
-                entrenchment: None,
-                valid_from: None,
-                valid_to: None,
-            },
-            "mis-recorded",
-            SupersedeMode::Correction,
-        )
-        .await
-        .expect("correct the false-positive disposition");
+    call(
+        &cb,
+        "revise_disposition",
+        json!({ "belief_id": fp_belief, "verdict": "true-positive",
+                "reason": "mis-recorded" }),
+    )
+    .expect("correct the false-positive disposition");
 
     let prec = call(
         &cb,
@@ -2247,7 +2224,7 @@ async fn a_corrected_disposition_leaves_precision() {
         json!({ "logic_id": LOGIC_ID, "window": 3600 }),
     )
     .expect("precision");
-    assert_eq!(prec["true_positives"], 1);
+    assert_eq!(prec["true_positives"], 2);
     assert_eq!(prec["false_positives"], 0);
 }
 

@@ -787,6 +787,14 @@ mod cyber {
                 "cyber_disposition",
                 json!({ "logic_id": "detections/d", "verdict": "true-positive" }),
             ),
+            (
+                "cyber_promote_claim",
+                json!({ "belief_id": "mem/bel-x", "confidence": 0.5, "reason": "r" }),
+            ),
+            (
+                "cyber_revise_disposition",
+                json!({ "belief_id": "mem/bel-x", "verdict": "true-positive", "reason": "r" }),
+            ),
         ] {
             arguments["method"] = json!("human-assertion");
             let error = envelope(&call(&client, tool, arguments).await);

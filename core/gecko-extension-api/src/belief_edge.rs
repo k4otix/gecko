@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::epistemic::{BeliefDraft, DerivationMethod};
+use crate::epistemic::{BeliefDraft, DerivationMethod, SupersedeMode, Superseded};
 use crate::error::EpistemicError;
 use crate::graph::GraphValue;
 use crate::ids::MemId;
@@ -106,6 +106,27 @@ pub trait BeliefEdgeWriter: Send + Sync {
         method: DerivationMethod,
         edges: &[BeliefEdge],
     ) -> Result<MemId, EpistemicError>;
+
+    /// Supersedes `old` with a belief backed by `evidence` and written with `edges`, all
+    /// or nothing, recording the lineage and `reason`. Each relation in `dropped` ends with
+    /// `old` and is not carried to the successor. Refused when `old` carries a domain edge
+    /// whose relation is in neither `edges` nor `dropped`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the primitive's inputs are each a distinct part of the supersede"
+    )]
+    async fn supersede_belief_with_edges(
+        &self,
+        ctx: &RunContext,
+        old: MemId,
+        draft: BeliefDraft,
+        reason: &str,
+        mode: SupersedeMode,
+        method: DerivationMethod,
+        evidence: &[MemId],
+        edges: &[BeliefEdge],
+        dropped: &[&str],
+    ) -> Result<Superseded, EpistemicError>;
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use cyber_gecko::detect::{
     CoverageGaps, DetectError, DetectionBasis, DetectionDetail, DetectionVerdict, DispositionReply,
     DispositionRequest, GraphEdge, GraphNode, Matrix, MatrixRequest, NavigatorLayer,
     NeighborhoodBasis, NeighborhoodRequest, Precision, PrecisionRequest, PrecisionWindow,
+    PromoteClaimReply, PromoteClaimRequest, ReviseDispositionReply, ReviseDispositionRequest,
     RuleSummary, Sensors, SourceRecommendation, StixRow, Truncation,
 };
 use gecko_extension_api::{
@@ -76,6 +77,61 @@ pub struct DispositionOutcome {
     pub reply: DispositionReply,
 }
 
+/// The arguments of [`MemSession::promote_claim`].
+#[derive(Debug, Clone)]
+pub struct PromoteClaimOpts {
+    /// The current detection claim to revise.
+    pub belief_id: String,
+    pub method: DerivationMethod,
+    /// In `[0.0, 1.0]`, below 1.0 for a probabilistic method.
+    pub confidence: f64,
+    /// Ids of the beliefs or episodes the revised claim is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the revised claim; `None` keeps the replaced claim's visibility.
+    pub visibility: Option<Visibility>,
+    /// Why the claim is revised; required and non-blank.
+    pub reason: String,
+    pub source: ProvenanceSource,
+}
+
+/// A committed claim revision, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PromoteClaimOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: PromoteClaimReply,
+}
+
+/// The arguments of [`MemSession::revise_disposition`].
+#[derive(Debug, Clone)]
+pub struct ReviseDispositionOpts {
+    /// The current verdict to revise.
+    pub belief_id: String,
+    pub verdict: DetectionVerdict,
+    pub method: DerivationMethod,
+    /// Ids of the beliefs or episodes the revised verdict is derived from.
+    pub evidence: Vec<String>,
+    /// Who may see the revised verdict; `None` keeps the replaced verdict's visibility.
+    pub visibility: Option<Visibility>,
+    /// Why the verdict is revised; required and non-blank.
+    pub reason: String,
+    pub source: ProvenanceSource,
+}
+
+/// A committed verdict revision, stamped with the session's run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviseDispositionOutcome {
+    pub database: String,
+    pub actor: String,
+    pub run_id: String,
+    #[serde(flatten)]
+    pub reply: ReviseDispositionReply,
+}
+
 fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
     ids.into_iter().map(MemId::new).collect()
 }
@@ -138,6 +194,85 @@ impl MemSession {
         let reply = result.map_err(|e| db.detect_error(e, doing))?;
         let (database, actor, run_id) = self.stamp();
         Ok(DispositionOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+
+    /// Revises a current detection claim the session's actor may see, in one
+    /// correction supersede that carries the claim's own logic and technique onto a
+    /// successor at the given method, confidence and visibility. A claim whose
+    /// technique is no longer live is refused on `belief_id`.
+    pub async fn promote_claim(
+        &self,
+        opts: PromoteClaimOpts,
+    ) -> Result<PromoteClaimOutcome, RuntimeError> {
+        let doing = "promoting a claim";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        self.check_method(opts.method)?;
+        let req = PromoteClaimRequest::new(
+            opts.belief_id,
+            opts.method,
+            opts.confidence,
+            mem_ids(opts.evidence),
+            opts.visibility,
+            opts.reason,
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::promote_claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| {
+            // The caller named the claim, not its technique.
+            let e = match e {
+                DetectError::RetiredTechnique { message, .. } => DetectError::InvalidInput {
+                    field: "belief_id".into(),
+                    message,
+                },
+                other => other,
+            };
+            db.detect_error(e, doing)
+        })?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(PromoteClaimOutcome {
+            database,
+            actor,
+            run_id,
+            reply,
+        })
+    }
+
+    /// Revises a current verdict the session's actor may see, in one correction
+    /// supersede that records `verdict` on the verdict's own logic. The successor
+    /// keeps the original's validity, so it stays in the same precision window.
+    pub async fn revise_disposition(
+        &self,
+        opts: ReviseDispositionOpts,
+    ) -> Result<ReviseDispositionOutcome, RuntimeError> {
+        let doing = "revising a verdict";
+        let db = self.database();
+        require_cyber(&db.inner.extensions()?)?;
+        self.check_method(opts.method)?;
+        let req = ReviseDispositionRequest::new(
+            opts.belief_id,
+            opts.verdict,
+            opts.method,
+            mem_ids(opts.evidence),
+            opts.visibility,
+            opts.reason,
+        )
+        .map_err(|e| db.detect_error(e, doing))?;
+        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let ctx = self.context(opts.source);
+        let result = detect::revise_disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
+        self.report(&run_index);
+        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let (database, actor, run_id) = self.stamp();
+        Ok(ReviseDispositionOutcome {
             database,
             actor,
             run_id,

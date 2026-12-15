@@ -153,6 +153,48 @@ impl ClaimRequest {
     }
 }
 
+/// A revision of a current detection claim: the same logic and technique,
+/// re-asserted at the method's tier with a new confidence.
+#[derive(Debug, Clone)]
+pub struct PromoteClaimRequest {
+    pub(crate) belief_id: String,
+    pub(crate) method: DerivationMethod,
+    pub(crate) confidence: f64,
+    pub(crate) evidence: Vec<MemId>,
+    /// Who may see the revised claim; `None` keeps the replaced claim's visibility.
+    pub(crate) visibility: Option<Visibility>,
+    /// Why the claim is revised, recorded on the supersession.
+    pub(crate) reason: String,
+}
+
+impl PromoteClaimRequest {
+    /// A revision, refused on a blank `belief_id` or `reason`, a confidence `method`
+    /// cannot carry, or a blank or repeated evidence id.
+    pub fn new(
+        belief_id: String,
+        method: DerivationMethod,
+        confidence: f64,
+        evidence: Vec<MemId>,
+        visibility: Option<Visibility>,
+        reason: String,
+    ) -> Result<PromoteClaimRequest, DetectError> {
+        non_blank("belief_id", &belief_id)?;
+        non_blank("reason", &reason)?;
+        if let Some(message) = validation::confidence_refusal(Some(confidence), Some(method)) {
+            return Err(DetectError::invalid("confidence", message));
+        }
+        checked_evidence(&evidence, "promote_claim")?;
+        Ok(PromoteClaimRequest {
+            belief_id,
+            method,
+            confidence,
+            evidence,
+            visibility,
+            reason,
+        })
+    }
+}
+
 /// An analyst's verdict on a detection.
 #[derive(Debug, Clone)]
 pub struct DispositionRequest {
@@ -181,6 +223,45 @@ impl DispositionRequest {
             method,
             evidence,
             visibility,
+        })
+    }
+}
+
+/// A revision of a current verdict on a detection: the same logic, re-recorded with
+/// a new verdict at the method's tier.
+#[derive(Debug, Clone)]
+pub struct ReviseDispositionRequest {
+    pub(crate) belief_id: String,
+    pub(crate) verdict: DetectionVerdict,
+    pub(crate) method: DerivationMethod,
+    pub(crate) evidence: Vec<MemId>,
+    /// Who may see the revised verdict; `None` keeps the replaced verdict's visibility.
+    pub(crate) visibility: Option<Visibility>,
+    /// Why the verdict is revised, recorded on the supersession.
+    pub(crate) reason: String,
+}
+
+impl ReviseDispositionRequest {
+    /// A revision, refused on a blank `belief_id` or `reason`, or a blank or repeated
+    /// evidence id.
+    pub fn new(
+        belief_id: String,
+        verdict: DetectionVerdict,
+        method: DerivationMethod,
+        evidence: Vec<MemId>,
+        visibility: Option<Visibility>,
+        reason: String,
+    ) -> Result<ReviseDispositionRequest, DetectError> {
+        non_blank("belief_id", &belief_id)?;
+        non_blank("reason", &reason)?;
+        checked_evidence(&evidence, "revise_disposition")?;
+        Ok(ReviseDispositionRequest {
+            belief_id,
+            verdict,
+            method,
+            evidence,
+            visibility,
+            reason,
         })
     }
 }

@@ -1,9 +1,9 @@
-//! The cyber detection tools: four reads and two writes over the cyber-gecko
+//! The cyber detection tools: four reads and four writes over the cyber-gecko
 //! detect operations, listed when the config enables cyber.
 
 use gecko_runtime::{
     ClaimOpts, DetectionVerdict, DispositionOpts, MAX_WINDOW_SECONDS, PrecisionOpts,
-    PrecisionWindow, RuntimeError, Visibility,
+    PrecisionWindow, PromoteClaimOpts, ReviseDispositionOpts, RuntimeError, Visibility,
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::wrapper::Parameters;
@@ -12,7 +12,7 @@ use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{GeckoMcp, kebab_value, mcp_method, parse_input};
+use super::{GeckoMcp, kebab_value, mcp_method, mcp_visibility, parse_input};
 use crate::result::{
     CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
 };
@@ -85,6 +85,53 @@ fn visibility(raw: Option<String>) -> Result<Visibility, RuntimeError> {
         "private, team, shared",
     )?
     .unwrap_or(Visibility::Private))
+}
+
+/// The arguments of `cyber_promote_claim`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberPromoteClaimInput {
+    /// The current detection claim to replace.
+    pub(crate) belief_id: String,
+    /// How the revised claim was established: `llm-synthesis` or `external-tool`.
+    #[schemars(extend("enum" = ["llm-synthesis", "external-tool"]))]
+    pub(crate) method: String,
+    /// How sure, in [0, 1]; an `llm-synthesis` claim stays below 1.
+    pub(crate) confidence: f64,
+    /// Memory ids the revised claim is derived from, each named once.
+    #[serde(default)]
+    pub(crate) evidence: Option<Vec<String>>,
+    /// Who may see it: `private`, `team` or `shared`; the replaced claim's visibility
+    /// when absent.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
+    /// Why the claim is replaced; required and not blank.
+    pub(crate) reason: String,
+}
+
+/// The arguments of `cyber_revise_disposition`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CyberReviseDispositionInput {
+    /// The current verdict to replace.
+    pub(crate) belief_id: String,
+    /// The revised verdict.
+    #[schemars(extend("enum" = ["true-positive", "false-positive", "benign-true"]))]
+    pub(crate) verdict: String,
+    /// How the revised verdict was reached: `llm-synthesis` or `external-tool`.
+    #[schemars(extend("enum" = ["llm-synthesis", "external-tool"]))]
+    pub(crate) method: String,
+    /// Memory ids the revised verdict is derived from, each named once.
+    #[serde(default)]
+    pub(crate) evidence: Option<Vec<String>>,
+    /// Who may see it: `private`, `team` or `shared`; the replaced verdict's
+    /// visibility when absent.
+    #[serde(default)]
+    #[schemars(extend("enum" = ["private", "team", "shared", null]))]
+    pub(crate) visibility: Option<String>,
+    /// Why the verdict is replaced; required and not blank.
+    pub(crate) reason: String,
 }
 
 /// The arguments of `cyber_precision`.
@@ -295,6 +342,97 @@ impl GeckoMcp {
             },
         )
     }
+
+    /// Replaces a detection claim by a revised one in one write, keeping its
+    /// lineage; plain `supersede` refuses a claim.
+    #[tool(
+        input_schema = schema_for_type::<CyberPromoteClaimInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn cyber_promote_claim(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberPromoteClaimInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed =
+            mcp_method(Some(input.method)).and_then(|m| Ok((m, mcp_visibility(input.visibility)?)));
+        let (method, visibility) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let obs = CollectingObserver::new(NoteKind::Run);
+        let opts = PromoteClaimOpts {
+            belief_id: input.belief_id,
+            method,
+            confidence: input.confidence,
+            evidence: input.evidence.unwrap_or_default(),
+            visibility,
+            reason: input.reason,
+            source: super::tool("cyber_promote_claim"),
+        };
+        Ok(
+            match self
+                .session
+                .with_observer(obs.clone())
+                .promote_claim(opts)
+                .await
+            {
+                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
+                Err(e) => err_result(&e, obs.notes()),
+            },
+        )
+    }
+
+    /// Replaces a verdict by a revised one in one write, keeping its lineage and
+    /// precision window; plain `supersede` refuses a verdict.
+    #[tool(
+        input_schema = schema_for_type::<CyberReviseDispositionInput>(),
+        annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)
+    )]
+    async fn cyber_revise_disposition(
+        &self,
+        Parameters(args): Parameters<JsonObject>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let input = match parse_input::<CyberReviseDispositionInput>(args) {
+            Ok(input) => input,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let parsed = mcp_method(Some(input.method)).and_then(|m| {
+            Ok((
+                m,
+                verdict(input.verdict)?,
+                mcp_visibility(input.visibility)?,
+            ))
+        });
+        let (method, verdict, visibility) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(err_result(&e, vec![])),
+        };
+        let obs = CollectingObserver::new(NoteKind::Run);
+        let opts = ReviseDispositionOpts {
+            belief_id: input.belief_id,
+            verdict,
+            method,
+            evidence: input.evidence.unwrap_or_default(),
+            visibility,
+            reason: input.reason,
+            source: super::tool("cyber_revise_disposition"),
+        };
+        Ok(
+            match self
+                .session
+                .with_observer(obs.clone())
+                .revise_disposition(opts)
+                .await
+            {
+                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
+                Err(e) => err_result(&e, obs.notes()),
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +451,11 @@ mod tests {
         use crate::server::tests::{agent_methods, listed_methods};
         assert_eq!(listed_methods::<CyberClaimInput>(), agent_methods());
         assert_eq!(listed_methods::<CyberDispositionInput>(), agent_methods());
+        assert_eq!(listed_methods::<CyberPromoteClaimInput>(), agent_methods());
+        assert_eq!(
+            listed_methods::<CyberReviseDispositionInput>(),
+            agent_methods()
+        );
     }
     use crate::result::MAX_RESULT_BYTES;
 

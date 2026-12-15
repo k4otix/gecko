@@ -259,6 +259,17 @@ Notes and invariants:
   `belief_edges()` and written through the `BeliefEdgeWriter` the host binds to your
   extension (`assert_belief_with_edges`): the belief and its edges commit in one
   transaction or not at all. Only mem holds a `GraphStore`.
+- **Revising an edged belief.** Plain `supersede` refuses a belief that carries a domain
+  edge, found from the graph (any relation that is not one of mem's own), so an edge is
+  never dropped by accident whichever extensions are enabled. An extension revises its
+  own edged belief through `supersede_belief_with_edges(ctx, old, draft, reason, mode,
+  method, evidence, edges, dropped)`: it writes the successor, the `edges` and the
+  `supersession` lineage in one transaction. Every domain edge `old` carries must be
+  re-supplied in `edges` or named in `dropped`, and `dropped` may name only relations
+  the bound extension declares. A named relation ends with `old` and is not carried to
+  the successor; one `old` does not carry is accepted and does nothing. A relation named
+  twice in `dropped`, or in both `dropped` and `edges`, is refused. An edged belief is
+  revised or ended only through its own extension.
 - **Import-time writes.** An import-time post-sync step (e.g. cyber's
   `cyber_post_sync`) returns a `Vec<GraphWrite>`, which the engine runs inside the
   sync transaction. The sync is guarded: a sync whose writes (or whose importer's

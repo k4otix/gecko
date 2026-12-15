@@ -13,7 +13,8 @@ use gecko_runtime::{
     DetectionOutcome, DetectionVerdict, DetectionsOutcome, DispositionOpts, DispositionOutcome,
     KebabDerivationMethod, KebabVisibility, MatrixOpts, MatrixOutcome, NavigatorLayer,
     NeighborhoodOpts, NeighborhoodOutcome, PrecisionOpts, PrecisionOutcome, PrecisionWindow,
-    ProvenanceSource, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
+    PromoteClaimOpts, PromoteClaimOutcome, ProvenanceSource, ReviseDispositionOpts,
+    ReviseDispositionOutcome, SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts,
     StixCatalogOutcome, Visibility, kebab,
 };
 use schemars::JsonSchema;
@@ -55,9 +56,10 @@ const JUDGED_READ_ERRORS: [&str; 8] = [
 ];
 
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 11] = [
+const WRITE_ERRORS: [&str; 12] = [
     "INVALID_INPUT",
     "INVALID_JSON",
+    "ENTRENCHMENT_VIOLATION",
     "DATABASE_NOT_FOUND",
     "FEATURE_DISABLED",
     "CONFIG_ERROR",
@@ -247,6 +249,52 @@ pub struct DispositionBody {
     pub visibility: Option<Visibility>,
 }
 
+/// A claim to replace by a revised one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteClaimBody {
+    /// The current claim to replace.
+    pub belief_id: String,
+    /// How the revised claim was established.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// How sure the writer is, in `[0, 1]`.
+    pub confidence: f64,
+    /// The memory ids the revised claim is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Who may see the revised claim; the replaced claim's visibility when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
+    /// Why the claim is replaced; required and not blank.
+    pub reason: String,
+}
+
+/// A verdict to replace by a revised one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviseDispositionBody {
+    /// The current verdict to replace.
+    pub belief_id: String,
+    /// The revised verdict.
+    pub verdict: DetectionVerdict,
+    /// How the revised verdict was reached.
+    #[serde(with = "kebab")]
+    #[schemars(with = "KebabDerivationMethod")]
+    pub method: DerivationMethod,
+    /// The memory ids the revised verdict is derived from, each named once.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Who may see the revised verdict; the replaced verdict's visibility when absent.
+    #[serde(default, with = "kebab::option")]
+    #[schemars(with = "Option<KebabVisibility>")]
+    pub visibility: Option<Visibility>,
+    /// Why the verdict is replaced; required and not blank.
+    pub reason: String,
+}
+
 /// Adds the cyber routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
@@ -378,6 +426,26 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             errors: &WRITE_ERRORS,
         },
         disposition,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/claim/promote",
+        Op {
+            id: "cyberPromoteClaim",
+            summary: "Promote or revise a detection claim",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        promote_claim,
+    )
+    .post(
+        "/api/v0/db/{db}/cyber/disposition/revise",
+        Op {
+            id: "cyberReviseDisposition",
+            summary: "Revise a verdict on a detection's alert",
+            tag: TAG,
+            errors: &WRITE_ERRORS,
+        },
+        revise_disposition,
     )
 }
 
@@ -559,4 +627,44 @@ async fn disposition(
     };
     let session = db.0.mem_session();
     run_held(guard, async move { session.disposition(opts).await }).await
+}
+
+async fn promote_claim(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<PromoteClaimBody>,
+) -> ApiResult<PromoteClaimOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = PromoteClaimOpts {
+        belief_id: body.belief_id,
+        method: body.method,
+        confidence: body.confidence,
+        evidence: body.evidence,
+        visibility: body.visibility,
+        reason: body.reason,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.promote_claim(opts).await }).await
+}
+
+async fn revise_disposition(
+    _: CyberEnabled,
+    State(state): State<AppState>,
+    db: WriteDb,
+    ApiJson(body): ApiJson<ReviseDispositionBody>,
+) -> ApiResult<ReviseDispositionOutcome> {
+    let guard = hold(&state, &db)?;
+    let opts = ReviseDispositionOpts {
+        belief_id: body.belief_id,
+        verdict: body.verdict,
+        method: body.method,
+        evidence: body.evidence,
+        visibility: body.visibility,
+        reason: body.reason,
+        source: ProvenanceSource::Manual,
+    };
+    let session = db.0.mem_session();
+    run_held(guard, async move { session.revise_disposition(opts).await }).await
 }
