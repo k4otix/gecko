@@ -482,6 +482,74 @@ mod writes {
         assert_eq!(precision.report.precision, Some(1.0));
     }
 
+    /// A plain supersede of `old` in `s`.
+    async fn plain_supersede(s: &MemSession, old: &str) -> Result<(), RuntimeError> {
+        s.supersede(gecko_runtime::SupersedeOpts {
+            old: old.into(),
+            text: "a plain successor".into(),
+            reason: Some("revised".into()),
+            confidence: None,
+            valid_from: None,
+            valid_to: None,
+            mode: gecko_runtime::SupersedeMode::Correction,
+            tier: gecko_runtime::SupersedeTier::Inherit,
+            visibility: None,
+            source: tool("supersede"),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// The message of an `InvalidInput` error.
+    fn invalid_input_message(err: RuntimeError) -> String {
+        match err {
+            RuntimeError::InvalidInput { message, .. } => message,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_supersede_refuses_a_claim() {
+        let name = unique("gecko_cyber_sup_claim");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let s = db.mem_session();
+        let claim = s
+            .claim(claim_opts(
+                "detections/encoded_powershell",
+                "T1059.001",
+                vec![],
+            ))
+            .await
+            .expect("claim");
+
+        let err = plain_supersede(&s, &claim.reply.belief_id)
+            .await
+            .expect_err("a plain supersede would drop the claim's edge");
+        let m = invalid_input_message(err);
+        assert!(m.contains("`technique-detection`"), "{m}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_supersede_refuses_a_verdict() {
+        let name = unique("gecko_cyber_sup_verdict");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let s = db.mem_session();
+        let verdict = s
+            .disposition(disposition_opts("detections/encoded_powershell"))
+            .await
+            .expect("disposition");
+
+        let err = plain_supersede(&s, &verdict.reply.belief_id)
+            .await
+            .expect_err("a plain supersede would drop the verdict's edge");
+        let m = invalid_input_message(err);
+        assert!(m.contains("`alert-disposition`"), "{m}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_claim_on_a_missing_logic_is_not_found() {
         let name = unique("gecko_cyber_nologic");

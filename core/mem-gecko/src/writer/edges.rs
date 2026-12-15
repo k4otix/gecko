@@ -13,7 +13,7 @@ use gecko_extension_api::{
 };
 
 use super::beliefs::{
-    BeliefOps, name_missing_evidence, name_missing_provenance, validate_evidence,
+    BeliefOps, backticked, name_missing_evidence, name_missing_provenance, validate_evidence,
 };
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
@@ -176,14 +176,13 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .filter(|rel| {
                 !edges.iter().any(|e| &e.relation == rel) && !dropped.contains(&rel.as_str())
             })
-            .map(|rel| format!("`{rel}`"))
             .collect::<Vec<_>>();
         if !uncovered.is_empty() {
             return Err(EpistemicError::InvalidInput(format!(
                 "cannot supersede {}: it carries domain edge(s) {} that are neither supplied \
                  as edges nor named in dropped; supply each again or name it in dropped",
                 old.0,
-                uncovered.join(", ")
+                backticked(&uncovered)
             )));
         }
         self.live_check_each(&decls).await?;

@@ -469,6 +469,13 @@ impl EpistemicWriter for MemWriter {
         method: Option<DerivationMethod>,
     ) -> Result<Superseded> {
         let plan = self.plan_supersede(ctx, &old, new, mode, method).await?;
+        // A plain supersede would drop every domain edge `old` carries. A belief the
+        // caller cannot see, or one no longer current, reads no edge and gets its usual
+        // refusal at the link op.
+        let edged = self.domain_edge_relations(&old, &ctx.actor).await?;
+        if !edged.is_empty() {
+            return Err(domain_edge_refusal(&old, &edged));
+        }
         let new_id = mint("mem/bel");
         let ops = tql::insert_belief_ops(
             ctx,
@@ -947,6 +954,26 @@ impl MemWriter {
         }
         Ok(Refusal::ClockSkew)
     }
+}
+
+/// The refusal of a plain supersede of `old`, which carries the domain edges
+/// `relations`.
+fn domain_edge_refusal(old: &MemId, relations: &BTreeSet<String>) -> EpistemicError {
+    EpistemicError::InvalidInput(format!(
+        "cannot supersede {}: it carries domain edge(s) {}, which supersede would drop; \
+         revise it through the operation of the extension that owns the edge, or retract it",
+        old.0,
+        backticked(relations)
+    ))
+}
+
+/// `relations` in backticks, comma-separated, in iteration order.
+pub(super) fn backticked<'a>(relations: impl IntoIterator<Item = &'a String>) -> String {
+    relations
+        .into_iter()
+        .map(|rel| format!("`{rel}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The error for a `verb` of belief `id` refused at its link op, worded by `why`.

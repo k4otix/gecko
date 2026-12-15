@@ -1349,7 +1349,7 @@ mod card_edges {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn superseding_a_team_cyber_claim_keeps_team() {
+async fn plain_supersede_of_an_edged_belief_is_refused() {
     let fx = Fixture::new().await;
     seed_probe(&fx).await;
     let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
@@ -1368,28 +1368,139 @@ async fn superseding_a_team_cyber_claim_keeps_team() {
         .await
         .expect("the claim commits");
 
-    let successor = MemWriter::without_index(Arc::new(fx.store()))
+    let err = MemWriter::without_index(Arc::new(fx.store()))
         .supersede(
             &ctx,
-            claim,
+            claim.clone(),
             draft("the revised claim"),
             "revised",
             SupersedeMode::Correction,
         )
         .await
-        .expect("a team claim may be superseded")
+        .expect_err("a plain supersede would drop the claim's edge");
+
+    let m = invalid_input(err);
+    assert!(m.contains("`probe-link`"), "{m}");
+    assert!(m.contains("retract"), "{m}");
+    assert_eq!(states_of(&fx, &claim).await, ["asserted"]);
+    assert_eq!(beliefs_titled(&fx, "the revised claim").await, 0);
+    fx.drop_db().await;
+}
+
+/// Regression check: a belief with no domain edge supersedes as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_supersede_of_an_edge_free_belief_is_unchanged() {
+    let fx = Fixture::new().await;
+    let ctx = run_ctx();
+    let mw = MemWriter::without_index(Arc::new(fx.store()));
+    let old = mw
+        .assert_belief(
+            &ctx,
+            draft("an edge-free belief"),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("the belief commits");
+
+    let new = mw
+        .supersede(
+            &ctx,
+            old.clone(),
+            draft("its successor"),
+            "revised",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect("an edge-free belief may be superseded")
         .id;
 
-    let vis = fx
-        .raw_fetch(&format!(
-            r#"match $b isa belief, has concept-id "{}";
-                 $o isa ownership, links (owned: $b), has visibility $v;
-               fetch {{ "v": $v }};"#,
-            successor.0
-        ))
-        .await;
-    assert_eq!(vis.len(), 1, "{vis:?}");
-    assert_eq!(vis[0]["v"], "team");
+    assert_eq!(states_of(&fx, &old).await, ["superseded"]);
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    fx.drop_db().await;
+}
+
+/// A belief that no longer holds gets the usual refusal, never the edge refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = run_ctx();
+    let old = edged_claim(&w, &ctx, "superseded claim").await;
+    w.supersede_belief_with_edges(
+        &ctx,
+        old.clone(),
+        draft("its edged successor"),
+        "re-checked",
+        SupersedeMode::Correction,
+        DerivationMethod::LlmSynthesis,
+        &[],
+        &[edge("probe-object", "t2", "no")],
+        &[],
+    )
+    .await
+    .expect("the primitive commits");
+
+    let err = MemWriter::without_index(Arc::new(fx.store()))
+        .supersede(
+            &ctx,
+            old.clone(),
+            draft("a late successor"),
+            "late",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("a superseded belief cannot be superseded again");
+
+    let m = err.to_string();
+    assert!(m.contains("superseded"), "{m}");
+    assert!(!m.contains("probe-link"), "{m}");
+    assert_eq!(beliefs_titled(&fx, "a late successor").await, 0);
+    fx.drop_db().await;
+}
+
+/// A belief the caller cannot see gets the not-visible refusal, which never reveals
+/// whether it carries an edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_edged_belief_gets_the_not_visible_refusal() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let owner = RunContext::new(
+        ActorId::new("agent-2"),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+    let hidden = w
+        .assert_belief_with_edges(
+            &owner,
+            BeliefDraft {
+                visibility: Some(Visibility::Private),
+                ..draft("a private claim")
+            },
+            &[],
+            DerivationMethod::LlmSynthesis,
+            &[edge("probe-object", "t1", "yes")],
+        )
+        .await
+        .expect("the private claim commits");
+
+    let err = MemWriter::without_index(Arc::new(fx.store()))
+        .supersede(
+            &run_ctx(),
+            hidden.clone(),
+            draft("an outsider's successor"),
+            "outsider",
+            SupersedeMode::Correction,
+        )
+        .await
+        .expect_err("another actor's private belief cannot be superseded");
+
+    let m = err.to_string();
+    assert!(m.contains("not a current belief visible"), "{m}");
+    assert!(!m.contains("probe-link"), "{m}");
+    assert_eq!(states_of(&fx, &hidden).await, ["asserted"]);
     fx.drop_db().await;
 }
 
