@@ -65,9 +65,10 @@ pub(crate) fn supersede_old_read(
     ))
 }
 
-/// Reads the type label (`rt`) of every relation instance that asserted belief `id`
-/// plays a role in, when the belief is visible to `actor`. It names no relation or
-/// role type, so an abstract relation, or a role only a subtype plays, cannot fail it.
+/// Reads the distinct type labels (`rt`) of the relation instances that asserted
+/// belief `id` plays a role in, one row per label, when the belief is visible to
+/// `actor`. It names no relation or role type, so an abstract relation, or a role
+/// only a subtype plays, cannot fail it.
 pub(crate) fn domain_edge_relations_read(
     id: &MemId,
     actor: &ActorId,
@@ -79,6 +80,8 @@ pub(crate) fn domain_edge_relations_read(
         "match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $bid;
                {}
                $rel links ($brole: $b); $rel isa! $rt; let $rtl = label($rt);
+         select $rtl;
+         distinct;
          fetch {{ \"rt\": $rtl }};",
         visible_to_actor("$b", "b")
     ))

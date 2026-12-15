@@ -8,16 +8,16 @@
 //! [`GraphSnapshots`], a [`BeliefEdgeWriter`] bound to cyber-gecko's declared belief
 //! edges, and the host-minted [`RunContext`]. `coverage_gaps`, `blinded`,
 //! `recommend_sources` and `precision` each answer from one snapshot per call, so a
-//! sync landing mid-call is not half seen; `claim`, `promote_claim` and
-//! `disposition` read the store.
+//! sync landing mid-call is not half seen; `claim`, `promote_claim`, `disposition`
+//! and `revise_disposition` read the store.
 //! Every write is a belief committed atomically with its edges; the bridge holds no
 //! raw graph write path.
 //!
 //! The same functions are a typed API for a host that calls them directly: each
 //! takes a request checked before any I/O ([`ClaimRequest`], [`PromoteClaimRequest`],
-//! [`DispositionRequest`], [`PrecisionRequest`]) and returns a serde report or a
-//! [`DetectError`]. The bridge parses a playbook's JSON into those requests and
-//! returns the reports as JSON.
+//! [`DispositionRequest`], [`ReviseDispositionRequest`], [`PrecisionRequest`]) and
+//! returns a serde report or a [`DetectError`]. The bridge parses a playbook's JSON
+//! into those requests and returns the reports as JSON.
 //!
 //! - `claim` asserts a detection belief with a `technique-detection` edge to its
 //!   logic and technique. A claim on a retired technique is refused, naming the
@@ -28,6 +28,9 @@
 //!   the technique's live replacements; it is never moved onto another technique.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
+//! - `revise_disposition` revises a current verdict the caller may see: one
+//!   correction supersede re-records a verdict on the verdict's own logic, at the
+//!   request's verdict, method and visibility.
 //! - The reads count only the claims and verdicts the reading actor may see: those
 //!   with `team` or `shared` visibility, and the actor's own. A claim or verdict is
 //!   written `private` unless its request names a visibility.
@@ -543,15 +546,17 @@ pub async fn promote_claim(
                 .await?
                 .into_values()
                 .collect();
+            let why = if replacements.is_empty() {
+                format!("technique '{shown}' is no longer live")
+            } else {
+                retired_technique_message(
+                    &shown,
+                    &replacements,
+                    "claim a live replacement and retract this claim instead",
+                )
+            };
             return Err(DetectError::RetiredTechnique {
-                message: format!(
-                    "cannot promote claim '{belief_id}': {}",
-                    retired_technique_message(
-                        &shown,
-                        &replacements,
-                        "claim a live replacement and retract this claim instead"
-                    )
-                ),
+                message: format!("cannot promote claim '{belief_id}': {why}"),
                 technique_id: shown,
             });
         }
@@ -2989,7 +2994,10 @@ mod tests {
                 message,
             } => {
                 assert_eq!(technique_id, "c/t-old");
-                assert!(message.contains("no replacement"), "{message}");
+                assert_eq!(
+                    message,
+                    "cannot promote claim 'mem/belief/old': technique 'c/t-old' is no longer live"
+                );
             }
             other => panic!("expected RetiredTechnique, got {other:?}"),
         }

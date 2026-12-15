@@ -188,16 +188,31 @@ impl MemWriter {
         id: &MemId,
         actor: &ActorId,
     ) -> Result<BTreeSet<String>> {
+        Ok(self
+            .relation_labels_of(id, actor)
+            .await?
+            .into_iter()
+            .filter(|label| is_domain_relation(label))
+            .collect())
+    }
+
+    /// The relation type labels asserted belief `id` plays a role in, one per row the
+    /// graph returns, while the belief is visible to `actor`.
+    async fn relation_labels_of(&self, id: &MemId, actor: &ActorId) -> Result<Vec<String>> {
         let (q, v, r) = tql::domain_edge_relations_read(id, actor);
         let docs = self.graph.read(&q, &v, &r).await?;
-        let mut out = BTreeSet::new();
-        for d in &docs {
-            let label = required_str(d, "rt")?;
-            if is_domain_relation(&label) {
-                out.insert(label);
-            }
-        }
-        Ok(out)
+        docs.iter().map(|d| required_str(d, "rt")).collect()
+    }
+
+    /// The relation type labels asserted belief `id` plays a role in, one per row the
+    /// graph returns, for integration tests.
+    #[doc(hidden)]
+    pub async fn relation_labels_for_test(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+    ) -> Result<Vec<String>> {
+        self.relation_labels_of(id, actor).await
     }
 
     /// The ops that write belief `id` at `entrenchment` and `visibility`: the belief

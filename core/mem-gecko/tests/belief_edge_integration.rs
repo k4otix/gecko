@@ -1387,6 +1387,56 @@ async fn plain_supersede_of_an_edged_belief_is_refused() {
     fx.drop_db().await;
 }
 
+/// A belief that plays in several instances of one relation, domain and mem alike,
+/// reads each relation label once.
+#[tokio::test(flavor = "multi_thread")]
+async fn relation_labels_read_once_per_label() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let mw = Arc::new(
+        MemWriter::without_index(Arc::new(fx.store()))
+            .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
+    );
+    let w = mw.edge_writer_for("probe-ext").expect("probe-ext binds");
+    let ctx = run_ctx();
+    let mut evidence = Vec::new();
+    for text in ["evidence one", "evidence two", "evidence three"] {
+        evidence.push(
+            mw.assert_belief(&ctx, draft(text), &[], DerivationMethod::HumanAssertion)
+                .await
+                .expect("evidence commits"),
+        );
+    }
+    let claim = w
+        .assert_belief_with_edges(
+            &ctx,
+            draft("a claim with many relations"),
+            &evidence,
+            DerivationMethod::LlmSynthesis,
+            &[
+                edge("probe-object", "t1", "yes"),
+                edge("probe-object", "t2", "no"),
+            ],
+        )
+        .await
+        .expect("the claim commits");
+
+    let labels = mw
+        .relation_labels_for_test(&claim, &ctx.actor)
+        .await
+        .expect("the labels read");
+    let mut unique = labels.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(labels.len(), unique.len(), "one row per label: {labels:?}");
+    assert!(labels.iter().any(|l| l == "probe-link"), "{labels:?}");
+    assert!(
+        labels.len() > 1,
+        "the claim's mem relations read too: {labels:?}"
+    );
+    fx.drop_db().await;
+}
+
 /// Regression check: a belief with no domain edge supersedes as before.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_supersede_of_an_edge_free_belief_is_unchanged() {
