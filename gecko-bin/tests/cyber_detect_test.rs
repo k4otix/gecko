@@ -639,12 +639,10 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
     assert_ne!(rig.blinded(), report(vec![]), "the claim starts blind");
     assert_eq!(undetected(&rig.cb), 0, "the claim covers T1059");
 
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        rig.test_db.router(),
-    )))));
+    let (_, edges) = detect_handles(&rig.test_db);
     let ctx = run_ctx(LOGIC_ID);
-    writer
-        .supersede(
+    edges
+        .supersede_belief_with_edges(
             &ctx,
             rig.claims[0].clone(),
             BeliefDraft {
@@ -657,6 +655,10 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
             },
             "mis-recorded",
             SupersedeMode::Correction,
+            DerivationMethod::HumanAssertion,
+            &[],
+            &[],
+            &["technique-detection"],
         )
         .await
         .expect("correct the claim");

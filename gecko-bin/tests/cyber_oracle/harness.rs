@@ -624,30 +624,38 @@ impl Db {
                 .await
                 .map_err(|e| setup(i, c, "assert", e))?;
             if let Some((t, follow_up)) = w.follow_up {
-                let (mem, _) = self.claim_writer_at(t).await?;
+                let (mem, edges) = self.claim_writer_at(t).await?;
                 let ctx = ctx(actor, t);
                 let result = match follow_up {
                     FollowUp::Retract => mem
                         .retract(&ctx, id.clone(), Some("oracle"))
                         .await
                         .map(|_| ()),
-                    FollowUp::Correct => mem
-                        .supersede(
+                    FollowUp::Correct => edges
+                        .supersede_belief_with_edges(
                             &ctx,
                             id.clone(),
                             claim_draft(c, None, None),
                             "oracle",
                             SupersedeMode::Correction,
+                            DerivationMethod::HumanAssertion,
+                            &[],
+                            &[],
+                            &["technique-detection"],
                         )
                         .await
                         .map(|_| ()),
-                    FollowUp::WorldChange { eff } => mem
-                        .supersede(
+                    FollowUp::WorldChange { eff } => edges
+                        .supersede_belief_with_edges(
                             &ctx,
                             id.clone(),
                             claim_draft(c, Some(eff), None),
                             "oracle",
                             SupersedeMode::WorldChange,
+                            DerivationMethod::HumanAssertion,
+                            &[],
+                            &[],
+                            &["technique-detection"],
                         )
                         .await
                         .map(|_| ()),
