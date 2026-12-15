@@ -12,7 +12,7 @@ use rmcp::{ErrorData, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{GeckoMcp, kebab_value, mcp_method, parse_input};
+use super::{GeckoMcp, kebab_value, mcp_method, mcp_visibility, parse_input};
 use crate::result::{
     CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
 };
@@ -132,16 +132,6 @@ pub(crate) struct CyberReviseDispositionInput {
     pub(crate) visibility: Option<String>,
     /// Why the verdict is replaced; required and not blank.
     pub(crate) reason: String,
-}
-
-/// The `visibility` argument of a revision: absent keeps the replaced belief's.
-fn opt_visibility(raw: Option<String>) -> Result<Option<Visibility>, RuntimeError> {
-    kebab_value(
-        "visibility",
-        raw,
-        Visibility::from_str,
-        "private, team, shared",
-    )
 }
 
 /// The arguments of `cyber_precision`.
@@ -368,7 +358,7 @@ impl GeckoMcp {
             Err(e) => return Ok(err_result(&e, vec![])),
         };
         let parsed =
-            mcp_method(Some(input.method)).and_then(|m| Ok((m, opt_visibility(input.visibility)?)));
+            mcp_method(Some(input.method)).and_then(|m| Ok((m, mcp_visibility(input.visibility)?)));
         let (method, visibility) = match parsed {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
@@ -414,7 +404,7 @@ impl GeckoMcp {
             Ok((
                 m,
                 verdict(input.verdict)?,
-                opt_visibility(input.visibility)?,
+                mcp_visibility(input.visibility)?,
             ))
         });
         let (method, verdict, visibility) = match parsed {
