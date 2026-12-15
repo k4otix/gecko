@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use gecko_extension_api::{ClaimsBasis, DateTime, DerivationMethod, Entrenchment, Visibility};
+use gecko_extension_api::{
+    ClaimsBasis, DateTime, DerivationMethod, Entrenchment, SupersedeMode, Visibility,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{CatalogKey, DetectionVerdict, StixKind};
@@ -14,6 +16,21 @@ pub struct ClaimReply {
     pub belief_id: String,
     pub logic_id: String,
     pub technique_id: String,
+}
+
+/// A detection claim revised in one supersede: the successor belief and the claim
+/// it replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PromoteClaimReply {
+    /// The successor belief.
+    pub belief_id: String,
+    /// The replaced claim.
+    pub superseded: String,
+    pub logic_id: String,
+    /// The technique's live ATT&CK id.
+    pub technique_id: String,
+    pub mode: SupersedeMode,
 }
 
 /// A committed verdict on a detection.

@@ -39,9 +39,9 @@ pub use cyber_gecko::detect::{
 pub use cyber_gecko::detect::{
     BlindAnalytic, Blinded, BlindedDetection, ClaimRef, ClaimReply, CoverageGaps, DetectionVerdict,
     DispositionReply, LogSourceToAdd, MAX_WINDOW_SECONDS, MissingLogSource, Precision,
-    PrecisionWindow, RetiredTechnique, SensorRow, Sensors, SourceRecommendation, SourceStep,
-    StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique, UnfixableClaim,
-    UnfixableReason,
+    PrecisionWindow, PromoteClaimReply, RetiredTechnique, SensorRow, Sensors, SourceRecommendation,
+    SourceStep, StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique,
+    UnfixableClaim, UnfixableReason,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{

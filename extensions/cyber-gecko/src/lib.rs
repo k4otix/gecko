@@ -100,6 +100,11 @@ impl GeckoExtension for CyberGecko {
                 description: "Assert a detection claim".to_string(),
             },
             HostImportDef {
+                name: "promote_claim".to_string(),
+                description: "Revise a current detection claim at a new tier or confidence"
+                    .to_string(),
+            },
+            HostImportDef {
                 name: "disposition".to_string(),
                 description: "Observe an alert disposition".to_string(),
             },
