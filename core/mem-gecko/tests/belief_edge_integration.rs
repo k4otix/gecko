@@ -1503,7 +1503,9 @@ async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
         .await
         .expect_err("a superseded belief cannot be superseded again");
 
-    let m = err.to_string();
+    let EpistemicError::Storage(m) = &err else {
+        panic!("expected the usual Storage refusal, got {err:?}");
+    };
     assert!(m.contains("superseded"), "{m}");
     assert!(!m.contains("probe-link"), "{m}");
     assert_eq!(beliefs_titled(&fx, "a late successor").await, 0);
@@ -1547,7 +1549,9 @@ async fn a_hidden_edged_belief_gets_the_not_visible_refusal() {
         .await
         .expect_err("another actor's private belief cannot be superseded");
 
-    let m = err.to_string();
+    let EpistemicError::Storage(m) = &err else {
+        panic!("expected the usual Storage refusal, got {err:?}");
+    };
     assert!(m.contains("not a current belief visible"), "{m}");
     assert!(!m.contains("probe-link"), "{m}");
     assert_eq!(states_of(&fx, &hidden).await, ["asserted"]);

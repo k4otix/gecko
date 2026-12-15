@@ -845,8 +845,9 @@ When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` featu
 `cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
 that recall (with the semantic index on, as for `derive`). Over MCP the four writes accept
-only `llm-synthesis` (the default) and `external-tool`, so an agent's claim or verdict
-lands in the `llm` or `tool-derived` tier.
+only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands in the
+`llm` or `tool-derived` tier. `cyber_claim` and `cyber_disposition` default `method` to
+`llm-synthesis`; `cyber_promote_claim` and `cyber_revise_disposition` require it.
 
 - **`precision` counts every visible verdict that holds now, whatever its tier.** An
   agent's `llm`-tier `team` verdict moves a detection's precision exactly as an analyst's

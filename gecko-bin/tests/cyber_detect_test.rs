@@ -203,7 +203,7 @@ async fn precision_counts_a_revised_disposition_once() {
     }
 
     // Revising the false positive ends it; its successor is one more true positive,
-    // counted once, in the window the original verdict opened.
+    // counted once.
     let revised = call(
         &cb,
         "revise_disposition",
