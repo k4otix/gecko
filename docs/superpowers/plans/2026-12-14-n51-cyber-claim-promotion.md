@@ -15,7 +15,7 @@
 
 ## Global Constraints
 
-- Invariant 5: no mem-gecko file names a cyber relation, role or operation, tests included. Mem tests use the probe extension in `core/mem-gecko/tests/belief_edge_integration.rs`.
+- Invariant 5: no mem-gecko file names a cyber relation, role or operation, tests included. Mem tests use the probe extension in `core/mem-gecko/tests/belief_edge_integration.rs`. Its relation is `probe-link` (`:350-355`); `probe-object` is a role, and `edge()`'s first argument is that role's key.
 - The guard classifies edges from the graph. It never consults `MemWriter::belief_edges` (spec §1).
 - All TQL is parameterized through `Params`, and query text lives in `core/mem-gecko/src/tql.rs`.
 - Visibility is checked by actor id with `tql::visible_to_actor`, never by binding `$ag isa agent`.
@@ -52,8 +52,8 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 
 **Interfaces:**
 - Produces: `pub(crate) fn is_domain_relation(label: &str) -> bool`. It is true when `label` is neither one of mem's own relation labels (`relation_labels(MemGecko::new().schema())`) nor in `CUT_RELATIONS`.
-- Produces: `pub(crate) fn domain_edge_relations_read() -> &'static str`. Its params are `$bid` and `$aid`. It returns rows `{ "rt": <label> }` (spec §1 "The read"), filtered by `belief-state "asserted"` and `visible_to_actor("$b", "b")`.
-- Produces: `pub(crate) async fn domain_edge_relations(&self, id: &MemId, actor: &ActorId) -> Result<BTreeSet<String>>` on `MemWriter`. It returns the read's labels with `is_domain_relation` applied. Stream errors propagate.
+- Produces: `pub(crate) fn domain_edge_relations_read(id: &MemId, actor: &ActorId) -> Read`, built with `Params` like `supersede_old_read` (`tql.rs:49`), because `visible_to_actor` returns a `String` (`tql.rs:237`). It returns rows `{ "rt": <label> }` (spec §1 "The read"), filtered by `belief-state "asserted"` and `visible_to_actor("$b", "b")`.
+- Produces: `pub(crate) async fn domain_edge_relations(&self, id: &MemId, actor: &ActorId) -> Result<BTreeSet<String>>` on `MemWriter`. It returns the read's labels with `is_domain_relation` applied. Stream errors propagate. A row with no string `rt` is `EpistemicError::Storage`, never skipped.
 
 - [ ] **Step 1: Write the failing unit test** in `domain.rs`:
   `is_domain_relation_classifies_mem_cut_and_domain_labels`:
@@ -61,8 +61,9 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
   - `!is_domain_relation("derivation")`
   - `!is_domain_relation("belief-validity")`
   - `!is_domain_relation("evidence")` (a cut relation)
-  - `is_domain_relation("probe-object")`
+  - `is_domain_relation("probe-link")`
 - [ ] **Step 2: Run it and watch it fail.** Run `cargo test -p mem-gecko --lib --no-default-features is_domain_relation`. Expected: a compile error, because `domain` is missing.
+- [ ] **Step 2b: Route the unit-test fake's replies.** `RecordingGraphStore` answers every read with one `read_reply` (`core/mem-gecko/src/writer/tests.rs:118-127`). Its supersede tests feed `[{"e": …}]` (`:3361-3370`). The edge read added here would get rows with no `rt` and be refused as `Storage`. Give the fake a reply routed by query text: when the query is `domain_edge_relations_read`'s, answer `[]` unless a test sets an edge reply, as `ScriptedReadsGraph` does (`:1876-1909`). Run `cargo test -p mem-gecko --lib --no-default-features`. Expected: PASS, before and after Task 7's guard.
 - [ ] **Step 3: Implement.** Move the two sets into `domain.rs`, with their doc comments kept. Point `reads/edges.rs` at `is_domain_relation`. Add the tql read and the `MemWriter` method. The writer method is exercised by Task 2's coverage check and Task 7's guard.
 - [ ] **Step 4: Check it passes, and that the edge reads are unchanged.** Run the unit test, then `cargo nextest run -p mem-gecko --no-default-features -j 1 -E 'test(edges)'`. Expected: PASS.
 - [ ] **Step 5: Commit** `refactor(mem): one domain-relation set, and a belief's domain-edge read`.
@@ -73,7 +74,7 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 - Modify: `core/gecko-extension-api/src/belief_edge.rs:99`. Add the trait method with the exact spec §2 signature, ending in `dropped: &[&str]`.
 - Modify: `core/mem-gecko/src/writer/beliefs.rs`. Split `supersede_with`, and generalize `belief_ops`.
 - Modify: `core/mem-gecko/src/writer/edges.rs`. Add the `BoundEdgeWriter` impl and a `validate_dropped` fn.
-- Modify: `extensions/cyber-gecko/src/detect/mod.rs:2299`. The `NoEdges` fake returns `Err(EpistemicError::Unsupported…)`, matching its existing method's error.
+- Modify: `extensions/cyber-gecko/src/detect/mod.rs:2299`. The `NoEdges` fake's new method does `panic!("no write expected")`, as its existing method does.
 - Test: `core/mem-gecko/tests/belief_edge_integration.rs`
 
 **Interfaces:**
@@ -96,23 +97,25 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
   6. `belief_ops` with `plan.new_rows`, then the edge ops, then `commit_supersede`. Its `rewrite` chains `name_missing_evidence`, `name_missing_provenance` and `name_failing_edge` (`first_edge` = belief ops' length).
 
 - [ ] **Step 1: Write the failing tests** in `belief_edge_integration.rs`, with probe edges throughout:
-  - `primitive_commits_successor_edge_and_lineage`. The successor is asserted with one `probe-object` edge, the old belief is `superseded`, and a `supersession` links them with the reason.
+  - `primitive_commits_successor_edge_and_lineage`. The successor is asserted with one `probe-link` edge, the old belief is `superseded`, and a `supersession` links them with the reason.
   - `primitive_successor_inherits_team_visibility`. This takes over the pin from `superseding_a_team_cyber_claim_keeps_team`, which Task 7 turns into a refusal test: the old belief is `team`, the draft visibility is unset, and the successor is `team`.
   - `primitive_correction_keeps_held_since`. With Correction and no bounds, the successor's earliest `belief-validity` `valid-from` equals the old belief's.
-  - `primitive_failing_edge_commits_nothing`. The edge names a missing probe target: `InvalidInput` naming the relation. The old belief is still asserted, and there is no successor.
-  - `primitive_refuses_an_unsupplied_edge`. The old belief has `probe-object`, and the new `edges` is empty with `dropped` empty: `InvalidInput` naming `probe-object`.
-  - `primitive_drops_a_named_edge_at_a_world_time`. Use `WorldChange` with `valid_from = eff` and `dropped = ["probe-object"]`. The successor has no edge. `believed_at(eff - 1s)` holds the old belief, and `believed_at(eff + 1s)` does not.
+  - `primitive_failing_edge_commits_nothing`. The edge names a missing probe target: `EpistemicError::Storage` naming `probe-link`, as `name_failing_edge` gives (`edges.rs:163`; the analogue asserts it at `belief_edge_integration.rs:525`). The old belief is still asserted, and there is no successor.
+  - `primitive_refuses_an_unsupplied_edge`. The old belief has a `probe-link` edge, and the new `edges` is empty with `dropped` empty: `InvalidInput` naming `probe-link`.
+  - `primitive_drops_a_named_edge_at_a_world_time`. Use `WorldChange` with `valid_from = eff` and `dropped = ["probe-link"]`. The successor has no edge. `believed_at(eff - 1s)` holds the old belief, and `believed_at(eff + 1s)` does not. The old belief's `probe-link` instance still exists (`fx.raw_fetch`), so world-time reads before `eff` see it with its edge.
   - `primitive_refuses_bad_dropped_before_any_read`. Table-driven over four cases, each `InvalidInput`:
-    - a relation declared by another probe extension: the message contains "registered to extension";
+    - a relation declared by another extension: the message contains "registered to extension". `registry()` builds only `probe-ext`, so add a helper that registers a second probe extension declaring another relation;
     - `"no-such-rel"`: "no extension declares";
-    - `["probe-object","probe-object"]`;
+    - `["probe-link","probe-link"]`;
     - the same relation in both `edges` and `dropped`.
 
-    Prove "before any read" by using an `old` id that does not exist. The error is the validation error, not a not-found or link refusal.
-  - `primitive_refuses_duplicate_evidence_before_io`: with a nonexistent `old` again, `InvalidInput` mentioning `supersede`.
+    A nonexistent `old` does not prove ordering, because `read_old_belief` returns `None` without an error (`beliefs.rs:170-175`). Prove it twice:
+    - In `core/mem-gecko/src/writer/tests.rs`, a serviceless unit test against `RecordingGraphStore` asserts `reads == 0` (pattern at `:3384`).
+    - In the integration test, use the `GHOST_SCHEMA`/`DECL_MISSING` registry, as `a_claim_refuses_duplicate_evidence_before_live_check` does (`belief_edge_integration.rs:620`), so that a late check would fail `live_check` first.
+  - `primitive_refuses_duplicate_evidence_before_io`: `InvalidInput` mentioning `supersede`, proved the same two ways.
   - `primitive_links_evidence_to_a_recall`. Recall in the same `RunContext`, then supersede citing a recalled id. `informs-synthesis` links to the successor (mirror the existing `assert_belief_with_edges` recall test).
   - `primitive_refuses_a_downgrade`. The old belief is `user-stated`, and the method is `LlmSynthesis`: `EntrenchmentViolation`.
-  - `primitive_on_a_hidden_belief_gets_the_not_visible_refusal`. The error does not name `probe-object`.
+  - `primitive_on_a_hidden_belief_gets_the_not_visible_refusal`. It passes empty `edges` and `dropped`, so the coverage check runs. The error does not name `probe-link`.
 - [ ] **Step 2: Run them and watch them fail.** Expected: a compile error, because the method is missing.
 - [ ] **Step 3: Implement** the trait method, the split, `validate_dropped`, the impl and the `NoEdges` fake. The split must not change plain `supersede`.
 - [ ] **Step 4: Run** the mem-gecko and gecko-extension-api tests, then the suite. Expected: PASS.
@@ -129,7 +132,7 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 
 - [ ] **Step 1: Migrate.**
   - `FollowUp::Correct` and `FollowUp::WorldChange` call `edges.supersede_belief_with_edges(&ctx, id.clone(), <same draft>, "oracle", <same mode>, DerivationMethod::HumanAssertion, &[], &[], &["technique-detection"])`.
-  - The :647 test uses the same call, with its existing mode and draft. Keep its coverage-gap assertions unchanged.
+  - The :647 test uses the same call, with its existing mode and draft, and `DerivationMethod::HumanAssertion`. It must call cyber's bound writer from `detect_handles` (`cyber_detect_test.rs:92`), not the `MemWriter::without_index` it holds now. Keep its coverage-gap assertions unchanged.
 - [ ] **Step 2: Run** `cargo nextest run -p gecko-bin --no-default-features --features cyber -j 1 -E 'binary(cyber_oracle) | test(/<name of the :647 test>/)'`. Expected: PASS, with the oracle's reference model agreeing on every follow-up kind.
 - [ ] **Step 3: Commit** `test(cyber): the oracle ends claims through the edge-aware supersede`.
 
@@ -152,24 +155,28 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
   - evidence with `checked_evidence`.
 - Produces: `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))] pub struct PromoteClaimReply { pub belief_id: String, pub superseded: String, pub logic_id: String, pub technique_id: String, pub mode: SupersedeMode }`. `technique_id` is the live `attack-id`.
 - Produces: `pub async fn promote_claim(graph: &dyn GraphReader, edges: &dyn BeliefEdgeWriter, ctx: &RunContext, req: PromoteClaimRequest) -> Result<PromoteClaimReply, DetectError>`. It follows spec §3 steps 1–4:
-  - Zero edges is `NotFound { resource: "claim", id: belief_id }`.
+  - Zero edges is `NotFound { resource: "claim", id: belief_id, message }`, the message saying the belief is absent, not visible, or not a claim.
   - More than one is `Malformed`, naming `belief_id` and the count.
   - A technique that is not live is `RetiredTechnique`, with `live_replacements(graph, &[t_concept_id].into(), "attack-pattern")`.
   - Then call the primitive with Correction, `[the same edge]` and `dropped = &[]`.
-- Produces: `fn opt_visibility_inherit(args: &Value) -> Result<Option<Visibility>, DetectError>`. Absent or null gives `None`.
+- Produces: `fn opt_visibility_inherit(args: &Value) -> Result<Option<Visibility>, String>`, like `opt_visibility` (`detect/mod.rs:347`). Absent or null gives `None`.
 - Bridge argument names: `belief_id, method, confidence, evidence, visibility, reason`. `method` is required, as in `claim_request`. The scope is `cyber-gecko:promote_claim`.
 
 - [ ] **Step 1: Write the failing tests** with `ScriptedReader` and a recording `BeliefEdgeWriter` fake (extend `NoEdges`, or add `RecordingEdges` in `testing.rs`):
   - `promote_request_refuses_blank_reason_and_belief_id`
-  - `promote_claim_resupplies_the_edge_in_correction_mode`. It asserts the recorded call: mode `Correction`, one `technique-detection` edge with the same logic and technique concept keys, `dropped` empty, and the draft text in `claim`'s format.
+  - `promote_claim_resupplies_the_edge_in_correction_mode`. It asserts the recorded call:
+    - mode `Correction`;
+    - one `technique-detection` edge whose `detected-technique` player equals the scripted `attack-id` (not `$t`'s concept id), and whose `detecting-logic` player equals the logic's concept id;
+    - `dropped` empty;
+    - the draft text in `claim`'s format.
   - `promote_missing_claim_is_not_found`: the scripted read returns zero rows.
   - `promote_two_edges_is_malformed`: two rows.
   - `promote_refuses_a_revoked_technique_without_retargeting`. The scripted `$t` has `revoked`, has `retired-attack-id "T9999"` and has no `attack-id`. The result is `RetiredTechnique`, the message names `T9999` and the replacement, and the recorder saw no call.
   - `promote_absent_visibility_inherits`: the recorded draft has `visibility == None`.
   - The bridge: `decode_detect_call` refuses an unknown argument for `promote_claim`, and `host_imports()` lists `promote_claim`.
 - [ ] **Step 2: Run** `cargo test -p cyber-gecko --lib --no-default-features promote`. Expected: a compile error, then FAIL.
-- [ ] **Step 3: Implement.** Put the edge read's TQL beside `visible_claims` (`detect/mod.rs:734-760`), scoped by `visible_to_actor` and a current belief, keyed on the belief's `concept-id`.
-- [ ] **Step 4: Run** the cyber-gecko lib tests and the fuzz-target check (`cargo check --manifest-path fuzz/Cargo.toml` if the toolchain is present; otherwise note it as not run). Expected: PASS.
+- [ ] **Step 3: Implement.** Put the edge read's TQL beside `visible_claims` (`detect/mod.rs:734-760`), keyed on the belief's `concept-id` and scoped by `visible_to_actor`. "Current" is `has belief-state "asserted"`, **not** `visible_claims`' `holds-at($b, $now)` (`:731`), which would make an asserted claim with an ended window `NotFound`. The re-supplied edge's `detected-technique` player is keyed by `attack-id` (`lib.rs:35-37`), so pass the edge's `$t` `attack-id`. Pass `$d`'s `concept-id` for `detecting-logic`.
+- [ ] **Step 4: Run** the cyber-gecko lib tests. Expected: PASS. The fuzz target iterates `DETECT_FNS` (`fuzz/fuzz_targets/cyber_guest_args.rs:14`) and needs no change. Run `cargo check --manifest-path fuzz/Cargo.toml` if the toolchain is present; otherwise note it as not run.
 - [ ] **Step 5: Commit** `feat(cyber): promote a claim in one atomic supersede`.
 
 ### Task 5: `revise_disposition` (cyber-gecko)
@@ -181,7 +188,7 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 - Produces: `ReviseDispositionRequest::new(belief_id: String, verdict: DetectionVerdict, method: DerivationMethod, evidence: Vec<MemId>, visibility: Option<Visibility>, reason: String)`. `method` is required in the Rust type. The bridge defaults it to `HumanAssertion`, as `disposition_request` does.
 - Produces: `pub struct ReviseDispositionReply { pub belief_id: String, pub superseded: String, pub logic_id: String, pub verdict: DetectionVerdict, pub mode: SupersedeMode }`, with the same derives as `PromoteClaimReply`.
 - Produces: `pub async fn revise_disposition(graph, edges, ctx, req: ReviseDispositionRequest) -> Result<ReviseDispositionReply, DetectError>`. It follows spec §3:
-  - 0 edges is `NotFound { resource: "disposition" }`, and more than 1 is `Malformed`;
+  - 0 edges is `NotFound { resource: "disposition", id: belief_id, message }`, and more than 1 is `Malformed`;
   - call `ensure_concept` on the logic;
   - build a new edge with the new `detection-verdict`;
   - use Correction mode and an empty `dropped`.
@@ -221,17 +228,21 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
     - `coverage_gaps` does not list the technique;
     - the old claim is ended with `EndReason::Superseded`;
     - the reply's `superseded` equals the old id, and its `mode` is `Correction`.
-  - Migrate `a_superseded_claim_is_ended_as_superseded` (:1975) to `promote_claim`.
+  - Migrate `a_superseded_claim_is_ended_as_superseded` (:1975) to `promote_claim`. Its `claims.is_empty()` (`:2004`) becomes: `claims.len() == 1`, holding the new belief id, plus one ended claim, the old id, with `EndReason::Superseded`.
   - Migrate the `cyber_detect_test.rs` tests. Call the new operations through whatever API the file already uses (the detect functions or `MemSession`):
-    - :184 `precision_ignores_a_superseded_disposition` becomes `precision_counts_a_revised_disposition_once`. Revise the FP to TP with `revise_disposition`. `precision` counts exactly one verdict, the TP, in the **same** window as the original. That is Review Focus 4, so assert the `held-since` window.
-    - ~:240 `precision_with_no_asserted_dispositions_is_null` uses the primitive with `dropped = &["alert-disposition"]`, which keeps its "no asserted disposition" invariant (reviewer r3 note). Its `0/0 → null` assertion is unchanged.
-    - ~:2227 (FP→TP correction) uses `revise_disposition`, and its assertions are unchanged.
+    - :184 `precision_ignores_a_superseded_disposition` becomes `precision_counts_a_revised_disposition_once`. The test writes an FP and a TP (`:193`), and `precision` counts one row per disposition belief (`detect/mod.rs:1220-1227`). Revising the FP to TP therefore gives `true_positives == 2` and `false_positives == 0`. The revised verdict is counted once, in a window bounded by the original's `held-since` (Review Focus 4).
+    - ~:240 `precision_with_no_asserted_dispositions_is_null` uses the primitive through `detect_handles`' bound writer, with `DerivationMethod::HumanAssertion`, empty `edges` and `dropped = &["alert-disposition"]`. That keeps its "no asserted disposition" invariant (reviewer r3 note), and its `0/0 → null` assertion is unchanged.
+    - :2204 `a_corrected_disposition_leaves_precision` (FP→TP) uses `revise_disposition` through the callback `cb` it already builds. It also writes both verdicts (`:2212`), so its expectation becomes TP=2, FP=0.
   - `promoting_a_claim_on_a_revoked_technique_names_belief_id`:
     - claim T1059.001;
     - with a raw write (`SharedConnection`, as `close_valid_to` does), remove its `attack-id`, add `retired-attack-id "T1059.001"` and `revoked true`, and insert a live attack-pattern with `attack-id "T1059.001"`;
     - promoting gives `RuntimeError::InvalidInput { field: "belief_id", .. }`, and the claim still points at the old technique.
   - `promoting_a_hidden_claim_is_not_found`: another actor's private claim gives `RuntimeError::NotFound`.
   - `revising_a_verdict_keeps_its_precision_window`: through `MemSession`, the successor's `held-since` equals the original's.
+  - The playbook path and the S3 gate. Model these on the `rig_cyber` playbook (`gecko-bin/tests/belief_tier_reconciliation_test.rs:214-232`), or use this file's `sync_probes` helper:
+    - `playbook_promotes_a_claim_with_its_scope`: a probe granted `cyber-gecko:promote_claim` promotes a claim;
+    - `playbook_without_the_scope_is_denied`: a probe without the scope is refused before the callback runs;
+    - the same pair for `revise_disposition`.
 - [ ] **Step 2: Run** `cargo nextest run -p gecko-runtime --test cyber_test --no-default-features --features cyber -j 1`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** that file and `cargo nextest run -p gecko-bin --test cyber_detect_test --no-default-features --features cyber -j 1`. Expected: PASS.
@@ -249,20 +260,21 @@ Suite command: `cargo nextest run --workspace --exclude js-sandbox --no-default-
 - Produces: `fn domain_edge_refusal(old: &MemId, relations: &BTreeSet<String>) -> EpistemicError`, a module-private helper in `beliefs.rs`. It returns `InvalidInput`, with the spec §1 example text, relations in backticks and comma-separated.
 
 - [ ] **Step 1: Write the failing tests** in `belief_edge_integration.rs`. Use the existing helpers `writer_with`, `registry(PROBE_SCHEMA, &DECL_BY_REF)`, `run_ctx`, `draft`, `edge`, `seed_probe` and `beliefs_titled`.
-  - a. Rename `superseding_a_team_cyber_claim_keeps_team` to `plain_supersede_of_an_edged_belief_is_refused`. Assert `Err(EpistemicError::InvalidInput(m))` where `m` contains `` `probe-object` `` and `"retract"`. The old belief is still `asserted`, and no belief with the successor's title exists. Task 2 already carries the team-inheritance pin.
+  - a. Rename `superseding_a_team_cyber_claim_keeps_team` to `plain_supersede_of_an_edged_belief_is_refused`. Assert `Err(EpistemicError::InvalidInput(m))` where `m` contains `` `probe-link` `` and `"retract"`. The old belief is still `asserted`, and no belief with the successor's title exists. Task 2 already carries the team-inheritance pin.
   - b. `plain_supersede_of_an_edge_free_belief_is_unchanged`: it succeeds, as before. This is a regression check, so label it as one; it need not fail first.
-  - c. `an_already_superseded_edged_belief_gets_the_usual_refusal`. Supersede the edged belief through the primitive (Task 2). Then a plain supersede gives the existing "already superseded" refusal, and `m` does not contain `probe-object`.
-  - d. `a_hidden_edged_belief_gets_the_not_visible_refusal`. Another actor's `private` edged belief: the error does not contain `probe-object`.
+  - c. `an_already_superseded_edged_belief_gets_the_usual_refusal`. Supersede the edged belief through the primitive (Task 2). Then a plain supersede gives the existing "already superseded" refusal, and `m` does not contain `probe-link`.
+  - d. `a_hidden_edged_belief_gets_the_not_visible_refusal`. Another actor's `private` edged belief: the error does not contain `probe-link`.
   - e. In `gecko-runtime/tests/cyber_test.rs`, `session_supersede_refuses_a_claim`. Write a claim with `MemSession::claim`. `MemSession::supersede` on it gives `RuntimeError::InvalidInput`, with a message naming `technique-detection`. That session's writer has an empty registry, which is the fail-open case.
-- [ ] **Step 2: Run them and watch them fail.** Run `cargo nextest run -p mem-gecko --test belief_edge_integration --no-default-features -j 1` and the runtime test. Expected: a and e fail because the supersede succeeds.
-- [ ] **Step 3: Implement.** In `supersede_with`, after `successor_visibility` and before the world-change resolution:
+  - f. In the same file, `session_supersede_refuses_a_verdict`: the same, for a `MemSession::disposition` verdict, naming `alert-disposition`.
+- [ ] **Step 2: Run them and watch them fail.** Run `cargo nextest run -p mem-gecko --test belief_edge_integration --no-default-features -j 1` and the runtime test. Expected: a, e and f fail because the supersede succeeds.
+- [ ] **Step 3: Implement.** In `supersede_with`, between `plan_supersede` and `commit_supersede`:
 
   ```rust
   let edged = self.domain_edge_relations(&old, &ctx.actor).await?;
   if !edged.is_empty() { return Err(domain_edge_refusal(&old, &edged)); }
   ```
 
-  The guard goes between `plan_supersede` and `commit_supersede` in `supersede_with` only.
+  The guard goes in `supersede_with` only.
 - [ ] **Step 4: Run the suite.** Expected: PASS. Every known plain supersede of an edged belief moved in Tasks 3 and 6. Any other failure is unexpected. Stop, and report it with its output.
 - [ ] **Step 5: Commit** `feat(mem): supersede refuses a belief that carries a domain edge`.
 
