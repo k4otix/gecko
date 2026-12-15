@@ -1,6 +1,7 @@
 //! Belief and episode writes: the [`EpistemicWriter`] implementation and its
 //! invariant-7 guards.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use gecko_extension_api::{
 
 use super::index::{RaiseOnDrop, not_ended};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
+use crate::belief_edge::is_domain_relation;
 use crate::reads::{sub_strings, widest_visibility};
 use crate::tql;
 
@@ -177,6 +179,32 @@ impl MemWriter {
             entrenchment: Entrenchment::from_str(&str_field(d, "e")),
             visibility: widest_visibility(&sub_strings(d, "vis", "v"))?,
         }))
+    }
+
+    /// The domain-edge relation labels of asserted belief `id`, read from the graph's
+    /// relation instances while the belief is visible to `actor`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the supersede guard is its first production caller"
+        )
+    )]
+    pub(crate) async fn domain_edge_relations(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+    ) -> Result<BTreeSet<String>> {
+        let (q, v, r) = tql::domain_edge_relations_read(id, actor);
+        let docs = self.graph.read(&q, &v, &r).await?;
+        let mut out = BTreeSet::new();
+        for d in &docs {
+            let label = required_str(d, "rt")?;
+            if is_domain_relation(&label) {
+                out.insert(label);
+            }
+        }
+        Ok(out)
     }
 
     /// The ops that write belief `id`: the belief with its run and actor stamps, its

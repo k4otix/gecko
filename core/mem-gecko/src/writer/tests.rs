@@ -72,6 +72,8 @@ struct RecordingGraphStore {
     mismatch_at: Option<fn(&[GraphWrite]) -> usize>,
     /// The documents every `read` returns.
     read_reply: Vec<Value>,
+    /// The documents a domain-edge-relations read returns, instead of `read_reply`.
+    edge_reply: Vec<Value>,
     /// How many `read` calls were made.
     reads: Mutex<usize>,
     /// The `rows` of each `read_rows` call, one entry per call.
@@ -112,7 +114,7 @@ impl GraphStore for RecordingGraphStore {
 impl GraphReader for RecordingGraphStore {
     async fn read(
         &self,
-        _query: &str,
+        query: &str,
         _vars: &[String],
         _row: &[gecko_extension_api::GraphValue],
     ) -> Result<Vec<Value>> {
@@ -122,6 +124,9 @@ impl GraphReader for RecordingGraphStore {
         }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
+        }
+        if query.contains("\"rt\": $rtl") {
+            return Ok(self.edge_reply.clone());
         }
         Ok(self.read_reply.clone())
     }
@@ -4276,4 +4281,51 @@ async fn assert_with_team_visibility_writes_team() {
         .await
         .unwrap();
     assert_eq!(written_visibility(&store), "team");
+}
+
+mod domain_edge_relations {
+    use super::*;
+    use serde_json::json;
+
+    fn writer(edge_reply: Vec<Value>) -> MemWriter {
+        MemWriter::without_index(Arc::new(RecordingGraphStore {
+            edge_reply,
+            read_reply: vec![json!({ "e": "inferred" })],
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn keeps_only_domain_labels_once_each() {
+        let w = writer(vec![
+            json!({ "rt": "probe-link" }),
+            json!({ "rt": "supersession" }),
+            json!({ "rt": "evidence" }),
+            json!({ "rt": "probe-link" }),
+        ]);
+        let got = w
+            .domain_edge_relations(&MemId("mem/bel/a".into()), &ActorId("act".into()))
+            .await
+            .unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["probe-link"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_without_a_label_is_a_storage_error() {
+        let w = writer(vec![json!({ "other": 1 })]);
+        let err = w
+            .domain_edge_relations(&MemId("mem/bel/a".into()), &ActorId("act".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EpistemicError::Storage(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn no_edges_is_an_empty_set() {
+        let got = writer(vec![])
+            .domain_edge_relations(&MemId("mem/bel/a".into()), &ActorId("act".into()))
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+    }
 }

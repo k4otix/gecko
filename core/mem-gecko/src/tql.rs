@@ -65,6 +65,32 @@ pub(crate) fn supersede_old_read(
     ))
 }
 
+/// Reads the type label (`rt`) of every relation instance that asserted belief `id`
+/// plays a role in, when the belief is visible to `actor`. It names no relation or
+/// role type, so an abstract relation, or a role only a subtype plays, cannot fail it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the supersede guard is its first production caller"
+    )
+)]
+pub(crate) fn domain_edge_relations_read(
+    id: &MemId,
+    actor: &ActorId,
+) -> (String, Vec<String>, Vec<GraphValue>) {
+    let mut p = Params::new();
+    p.s("bid", id.0.clone());
+    p.s("aid", actor.0.clone());
+    p.read(&format!(
+        "match $b isa belief, has concept-id $bc, has belief-state \"asserted\"; $bc == $bid;
+               {}
+               $rel links ($brole: $b); $rel isa! $rt; let $rtl = label($rt);
+         fetch {{ \"rt\": $rtl }};",
+        visible_to_actor("$b", "b")
+    ))
+}
+
 /// A tiny typed-parameter accumulator: keeps the `given` declaration, the variable
 /// names, and the value row in lock-step so a builder cannot desync them.
 pub(crate) struct Params {
