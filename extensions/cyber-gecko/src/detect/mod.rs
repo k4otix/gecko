@@ -882,6 +882,24 @@ pub(crate) fn is_human_verified(e: Option<Entrenchment>) -> bool {
     matches!(e, Some(Entrenchment::UserStated | Entrenchment::Axiom))
 }
 
+/// The `entrenchment` of a fetched row: `None` when absent or null, and an unknown tier
+/// is malformed.
+pub(crate) fn entrenchment(row: &Value) -> Result<Option<Entrenchment>, DetectError> {
+    match opt_str(row, "entrenchment") {
+        None => Ok(None),
+        Some(e) => Entrenchment::from_str(&e)
+            .map(Some)
+            .ok_or_else(|| DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))),
+    }
+}
+
+/// The `verdict` of a fetched row; a missing or unknown verdict is malformed.
+pub(crate) fn parse_verdict(row: &Value) -> Result<DetectionVerdict, DetectError> {
+    let v = field(row, "verdict")?;
+    DetectionVerdict::from_str(&v)
+        .ok_or_else(|| DetectError::Malformed(format!("an unknown verdict `{v}`: {row}")))
+}
+
 /// The pattern that skips `$var` when it has `retired-at`, `revoked true` or
 /// `deprecated true`. `var` is a variable name from this module, never a value.
 fn live(var: &str) -> String {
@@ -1580,7 +1598,7 @@ pub async fn precision(
                        true == holds-at($bel, $now); \
                        let $t in held-since($bel, $now); $t >= $cut; \
                        {} \
-                 fetch {{ \"verdict\": $v }};",
+                 fetch {{ \"verdict\": $v, \"entrenchment\": $bel.entrenchment }};",
                 visible_to_actor("$bel", "v", "actor")
             ),
             &["l".into(), "cut".into(), "now".into(), "actor".into()],
@@ -1593,15 +1611,10 @@ pub async fn precision(
         )
         .await?;
 
-    let mut verdicts = Vec::with_capacity(rows.len());
-    for row in &rows {
-        match row.get("verdict").and_then(Value::as_str) {
-            Some("true-positive") => verdicts.push((DetectionVerdict::TruePositive, None)),
-            Some("false-positive") => verdicts.push((DetectionVerdict::FalsePositive, None)),
-            Some("benign-true") => verdicts.push((DetectionVerdict::BenignTrue, None)),
-            _ => {}
-        }
-    }
+    let verdicts = rows
+        .iter()
+        .map(|row| Ok((parse_verdict(row)?, entrenchment(row)?)))
+        .collect::<Result<Vec<_>, DetectError>>()?;
 
     Ok(Precision {
         logic_id,
@@ -2684,6 +2697,56 @@ mod tests {
         fn no_verdicts_give_empty_buckets() {
             assert_eq!(rule_precision([]), RulePrecision::default());
             assert!(rule_precision([]).by_entrenchment.is_empty());
+        }
+
+        async fn read_precision(rows: Vec<Value>) -> (Result<Precision, DetectError>, String) {
+            let graph = ScriptedReader::new(vec![rows]);
+            let req = PrecisionRequest::new("detections/a".into(), PrecisionWindow::DEFAULT)
+                .expect("request");
+            let out = precision(&graph, &ActorId::new("a"), chrono::Utc::now(), req).await;
+            let query = graph.calls()[0].0.clone();
+            (out, query)
+        }
+
+        #[tokio::test]
+        async fn precision_splits_verdicts_by_tier() {
+            let (out, _) = read_precision(vec![
+                json!({ "verdict": "true-positive", "entrenchment": "user-stated" }),
+                json!({ "verdict": "false-positive", "entrenchment": "llm" }),
+                json!({ "verdict": "benign-true", "entrenchment": "llm" }),
+                json!({ "verdict": "true-positive", "entrenchment": null }),
+            ])
+            .await;
+            let p = out.expect("precision").counts;
+            assert_eq!(p.totals, counts(2, 1, 1, Some(2.0 / 3.0)));
+            assert_eq!(p.human_verified, counts(1, 0, 0, Some(1.0)));
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(tiers, [Some(UserStated), Some(Llm), None]);
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_an_unknown_verdict() {
+            let (out, _) =
+                read_precision(vec![json!({ "verdict": "maybe", "entrenchment": "llm" })]).await;
+            assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_an_unknown_tier() {
+            let (out, _) = read_precision(vec![
+                json!({ "verdict": "true-positive", "entrenchment": "guru" }),
+            ])
+            .await;
+            assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn precision_fetches_the_verdict_belief_tier() {
+            let (_, query) = read_precision(vec![]).await;
+            assert!(
+                query.contains("\"entrenchment\": $bel.entrenchment"),
+                "{query}"
+            );
         }
 
         const TIERS: [Option<Entrenchment>; 6] = [

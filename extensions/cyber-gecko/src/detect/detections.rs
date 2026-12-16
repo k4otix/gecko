@@ -21,7 +21,8 @@ use super::{
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
     RuleClaimCell, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, field, is_human_verified, live, live_replacements, opt_str, rule_precision,
+    TechniqueTelemetry, entrenchment, field, is_human_verified, live, live_replacements, opt_str,
+    parse_verdict, rule_precision,
 };
 
 /// The most verdicts a rule's detail lists.
@@ -182,18 +183,19 @@ pub async fn detections(
                          links (dispositioned-logic: $d, disposition-belief: $b), \
                          has detection-verdict $v; {} {} \
                  fetch {{ \"logic_id\": $d.concept-id, \"belief_id\": $b.concept-id, \
-                         \"verdict\": $v }};",
+                         \"verdict\": $v, \"entrenchment\": $b.entrenchment }};",
                 point.held_in_window_clause("$b", "w"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
         .await?;
-    let mut verdicts: BTreeMap<String, BTreeMap<String, DetectionVerdict>> = BTreeMap::new();
+    let mut verdicts: BTreeMap<String, BTreeMap<String, (DetectionVerdict, Option<Entrenchment>)>> =
+        BTreeMap::new();
     for row in &in_window {
-        verdicts
-            .entry(field(row, "logic_id")?)
-            .or_default()
-            .insert(field(row, "belief_id")?, parse_verdict(row)?);
+        verdicts.entry(field(row, "logic_id")?).or_default().insert(
+            field(row, "belief_id")?,
+            (parse_verdict(row)?, entrenchment(row)?),
+        );
     }
     let attack = !graph.read(&attack_probe(), &[], &[]).await?.is_empty();
     let declared: Vec<String> = telemetry::declared_platforms(graph)
@@ -393,18 +395,20 @@ pub async fn detection(
                        $dl isa alert-disposition, \
                          links (dispositioned-logic: $d, disposition-belief: $b), \
                          has detection-verdict $v; {} {} \
-                 fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $hww_vf }};",
+                 fetch {{ \"belief_id\": $b.concept-id, \"verdict\": $v, \"at\": $hww_vf, \
+                         \"entrenchment\": $b.entrenchment }};",
                 point.held_in_window_clause("$b", "w"),
                 visible_to_actor("$b", "c", "actor")
             ),
         )
         .await?;
-    let mut held: BTreeMap<String, (DetectionVerdict, DateTime)> = BTreeMap::new();
+    let mut held: BTreeMap<String, (DetectionVerdict, Option<Entrenchment>, DateTime)> =
+        BTreeMap::new();
     for row in &step1 {
         let at = required_dt(row, "at")?;
-        let entry = (parse_verdict(row)?, at);
+        let entry = (parse_verdict(row)?, entrenchment(row)?, at);
         match held.entry(field(row, "belief_id")?) {
-            Entry::Occupied(kept) if kept.get().1 >= at => {}
+            Entry::Occupied(kept) if kept.get().2 >= at => {}
             Entry::Occupied(mut kept) => {
                 kept.insert(entry);
             }
@@ -413,9 +417,11 @@ pub async fn detection(
             }
         }
     }
-    let precision = rule_precision(held.values().map(|(v, _)| (*v, None)));
-    let mut listed: Vec<(String, DetectionVerdict, DateTime)> =
-        held.into_iter().map(|(id, (v, at))| (id, v, at)).collect();
+    let precision = rule_precision(held.values().map(|(v, e, _)| (*v, *e)));
+    let mut listed: Vec<(String, DetectionVerdict, DateTime)> = held
+        .into_iter()
+        .map(|(id, (v, _, at))| (id, v, at))
+        .collect();
     listed.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
     let dispositions_total = listed.len() as u64;
     listed.truncate(MAX_DISPOSITIONS);
@@ -554,7 +560,7 @@ fn summary(
     claims: &[&HoldingClaim],
     declared: &[String],
     evaluated: &BTreeMap<Pair, PairTelemetry>,
-    verdicts: Option<impl Iterator<Item = DetectionVerdict>>,
+    verdicts: Option<impl Iterator<Item = (DetectionVerdict, Option<Entrenchment>)>>,
 ) -> RuleSummary {
     let mut cells: Vec<&RuleClaimCell> = claims.iter().map(|c| &c.cell).collect();
     cells.sort_by(|a, b| {
@@ -594,9 +600,7 @@ fn summary(
         claim_count: u32::try_from(claims.len()).unwrap_or(u32::MAX),
         strongest: cells.first().map(|c| (*c).clone()),
         human_verified: cells.iter().any(|c| is_human_verified(c.entrenchment)),
-        precision: verdicts
-            .map(|v| rule_precision(v.map(|v| (v, None))))
-            .unwrap_or_default(),
+        precision: verdicts.map(rule_precision).unwrap_or_default(),
     }
 }
 
@@ -868,15 +872,6 @@ fn technique(row: &Value) -> Result<TechniqueRef, DetectError> {
     })
 }
 
-fn entrenchment(row: &Value) -> Result<Option<Entrenchment>, DetectError> {
-    match opt_str(row, "entrenchment") {
-        None => Ok(None),
-        Some(e) => Entrenchment::from_str(&e)
-            .map(Some)
-            .ok_or_else(|| DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))),
-    }
-}
-
 fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
     match row.get(name) {
         None | Some(Value::Null) => Ok(None),
@@ -884,12 +879,6 @@ fn opt_f64(row: &Value, name: &str) -> Result<Option<f64>, DetectError> {
             DetectError::Malformed(format!("a row has a non-numeric `{name}`: {row}"))
         }),
     }
-}
-
-fn parse_verdict(row: &Value) -> Result<DetectionVerdict, DetectError> {
-    let v = field(row, "verdict")?;
-    DetectionVerdict::from_str(&v)
-        .ok_or_else(|| DetectError::Malformed(format!("an unknown verdict `{v}`: {row}")))
 }
 
 /// The strings `inner` of the documents in the list `key` of `row`.
@@ -976,7 +965,9 @@ mod tests {
 
     use super::super::testing::ScriptedReader;
     use super::*;
-    use crate::detect::{EndReason, PlatformCheckStatus, RequirementMet, RuleStatus, SensorRef};
+    use crate::detect::{
+        EndReason, PlatformCheckStatus, RequirementMet, RuleStatus, SensorRef, VerdictCounts,
+    };
 
     fn present() -> BitemporalPoint {
         BitemporalPoint::Present {
@@ -1121,10 +1112,14 @@ mod tests {
             vec![],
             vec![json!({ "logic_id": "detections/a" })],
             vec![
-                json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive" }),
-                json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive" }),
-                json!({ "logic_id": "detections/a", "belief_id": "v2", "verdict": "false-positive" }),
-                json!({ "logic_id": "detections/a", "belief_id": "v3", "verdict": "benign-true" }),
+                json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive",
+                        "entrenchment": "user-stated" }),
+                json!({ "logic_id": "detections/a", "belief_id": "v1", "verdict": "true-positive",
+                        "entrenchment": "user-stated" }),
+                json!({ "logic_id": "detections/a", "belief_id": "v2", "verdict": "false-positive",
+                        "entrenchment": "llm" }),
+                json!({ "logic_id": "detections/a", "belief_id": "v3", "verdict": "benign-true",
+                        "entrenchment": "llm" }),
             ],
             probe(),
             vec![],
@@ -1139,6 +1134,96 @@ mod tests {
         );
         assert_eq!(p.precision, Some(0.5));
         assert_eq!(d.rules["detections/b"].precision.totals.precision, None);
+        let split = &d.rules["detections/a"].precision;
+        assert_eq!(
+            (
+                split.human_verified.true_positives,
+                split.human_verified.false_positives,
+                split.human_verified.benign_true
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            (
+                split.not_human_verified.true_positives,
+                split.not_human_verified.false_positives,
+                split.not_human_verified.benign_true
+            ),
+            (0, 1, 1)
+        );
+        let tiers: Vec<_> = split
+            .by_entrenchment
+            .iter()
+            .map(|t| t.entrenchment)
+            .collect();
+        assert_eq!(
+            tiers,
+            [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)]
+        );
+    }
+
+    /// The list's replies with one verdict row in the window and no claims.
+    fn list_script(verdict_row: Value) -> ScriptedReader {
+        ScriptedReader::new(vec![
+            vec![],
+            vec![],
+            vec![],
+            vec![json!({ "logic_id": "detections/a" })],
+            vec![verdict_row],
+            probe(),
+            vec![],
+        ])
+    }
+
+    #[tokio::test]
+    async fn the_list_refuses_an_unknown_tier() {
+        let graph = list_script(json!({ "logic_id": "detections/a", "belief_id": "v1",
+                                        "verdict": "true-positive", "entrenchment": "guru" }));
+        let out = detections(&graph, &alice(), &present(), PrecisionWindow::DEFAULT).await;
+        graph.discard_rest();
+        assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn the_detail_refuses_an_unknown_tier() {
+        let graph = verdict_script(vec![tiered("v1", "true-positive", 1, "guru")], vec![]);
+        let out = detection(
+            &graph,
+            &alice(),
+            &present(),
+            PrecisionWindow::DEFAULT,
+            "detections/a",
+        )
+        .await;
+        assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn the_reads_fetch_the_verdict_belief_tier() {
+        let fetch = "\"entrenchment\": $b.entrenchment";
+        let list = list_script(json!({ "logic_id": "detections/a", "belief_id": "v1",
+                                       "verdict": "true-positive", "entrenchment": "llm" }));
+        detections(&list, &alice(), &present(), PrecisionWindow::DEFAULT)
+            .await
+            .expect("detections");
+        let in_window = &list.calls()[4].0;
+        assert!(in_window.contains(fetch), "{in_window}");
+
+        let detail = verdict_script(
+            vec![tiered("v1", "true-positive", 1, "llm")],
+            vec![enrichment("v1")],
+        );
+        detection(
+            &detail,
+            &alice(),
+            &present(),
+            PrecisionWindow::DEFAULT,
+            "detections/a",
+        )
+        .await
+        .expect("detection");
+        let step1 = &detail.calls()[4].0;
+        assert!(step1.contains(fetch), "{step1}");
     }
 
     /// The detail replies with no claims: active, ended, probe, declared, then the
@@ -1151,6 +1236,10 @@ mod tests {
 
     fn verdict(id: &str, verdict: &str, m: u32) -> Value {
         json!({ "belief_id": id, "verdict": verdict, "at": ts(m) })
+    }
+
+    fn tiered(id: &str, verdict: &str, m: u32, tier: &str) -> Value {
+        json!({ "belief_id": id, "verdict": verdict, "at": ts(m), "entrenchment": tier })
     }
 
     fn enrichment(id: &str) -> Vec<Value> {
@@ -1169,7 +1258,8 @@ mod tests {
                     90..110 => "false-positive",
                     _ => "benign-true",
                 };
-                verdict(&format!("v{i:03}"), v, i)
+                let tier = if i < 10 { "user-stated" } else { "llm" };
+                tiered(&format!("v{i:03}"), v, i, tier)
             })
             .collect();
         let kept: Vec<String> = (20..120u32).rev().map(|i| format!("v{i:03}")).collect();
@@ -1192,6 +1282,31 @@ mod tests {
         assert_eq!(d.precision.totals.false_positives, 20);
         assert_eq!(d.precision.totals.benign_true, 10);
         assert_eq!(d.precision.totals.precision, Some(90.0 / 110.0));
+        assert_eq!(
+            d.precision.human_verified,
+            VerdictCounts {
+                true_positives: 10,
+                false_positives: 0,
+                benign_true: 0,
+                precision: Some(1.0),
+            }
+        );
+        assert!(
+            d.dispositions
+                .iter()
+                .all(|v| v.belief_id.as_str() >= "v010"),
+            "a human verdict is listed"
+        );
+        let tiers: Vec<_> = d
+            .precision
+            .by_entrenchment
+            .iter()
+            .map(|t| t.entrenchment)
+            .collect();
+        assert_eq!(
+            tiers,
+            [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)]
+        );
         assert_eq!(d.dispositions[0].run_id.as_deref(), Some("run-1"));
         let calls = graph.calls();
         let step2: Vec<String> = calls[calls.len() - 100..]
