@@ -156,7 +156,8 @@ only verdicts the actor can already see.
   count every tier, and the breakdown separates them.
 - `extensions/cyber-gecko/README.md`:
   - the `precision` reference section, with a new example JSON;
-  - walkthrough step 7's output, which `the_readme_walkthrough_runs` executes;
+  - walkthrough step 7's output, updated by hand: `the_readme_walkthrough_runs` runs the
+    README's commands but does not compare their printed JSON;
   - the `benign-true` prose at `README.md:464-465`: it is counted separately and kept out
     of the denominator, no longer "counted as neither".
 - `extensions/cyber-gecko/sample-bundle/playbooks/detection_precision.md:14`: the same
