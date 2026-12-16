@@ -53,6 +53,11 @@ pub struct VerdictCounts {
 /// The verdicts of one entrenchment tier.
 pub struct TierCounts {
     /// `None` for a verdict belief with no entrenchment.
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
     pub entrenchment: Option<Entrenchment>,
     #[serde(flatten)]
     pub counts: VerdictCounts,
@@ -77,6 +82,17 @@ The breakdown appears in both payloads:
   fields. `benign_true` is counted from the rows the read already fetches; today the
   `match` arm drops them.
 
+Both new types derive `Debug, Clone, Default` (`VerdictCounts` only), `PartialEq,
+Serialize, Deserialize` and `#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]`,
+as `RulePrecision` does. `Entrenchment`'s own derives are PascalCase (the semantic index's
+snapshot embeds them, `kebab.rs:1-6`), so `TierCounts.entrenchment` takes the
+`kebab::option` adapter and the `KebabEntrenchment` schema, exactly as `ClaimCell`
+(`report.rs:481-486`) and every other `entrenchment` field in these responses do. The wire
+form is `"user-stated"`, `"tool-derived"`, … or `null`, never `"UserStated"`.
+
+`RulePrecision` loses `Copy` once it holds a `Vec<TierCounts>`. Its by-value uses
+(`detections.rs:1148`, `contract_tests.rs:1016,1057`) clone or borrow.
+
 These invariants hold on every payload and are pinned by tests:
 
 - `human_verified` + `not_human_verified` = the totals, field by field.
@@ -92,10 +108,16 @@ schema permits it and the totals must stay explainable.
 
 ## Reads
 
-Each of the three verdict reads adds `"entrenchment": $b.entrenchment` to its `fetch`. The
-attribute is single-valued, so this adds no TypeDB round trips and no extra rows. Rows are
-parsed by the existing `entrenchment(row)` (`detections.rs:884`), which refuses an unknown
-tier as `Malformed`. In `detect::detection`, the tier is read in step 1 so precision still
+Each of the three verdict reads adds the verdict belief's `entrenchment` to its `fetch`:
+`"entrenchment": $b.entrenchment` in the two workbench reads, and
+`"entrenchment": $bel.entrenchment` in `detect::precision`, which binds the belief as
+`$bel`. The attribute is single-valued, so this adds no TypeDB round trips and no extra
+rows. Every read parses its rows with the shared helpers: `entrenchment(row)`
+(`detections.rs:884`) and `parse_verdict(row)` (`detections.rs:902`), both of which refuse
+an unknown value as `DetectError::Malformed`. These helpers become `pub(crate)` in
+`detect/mod.rs` (or move there). `detect::precision` uses them too, so its `_ => {}` arm
+(`detect/mod.rs:1603`), which silently drops an unknown or missing verdict, is replaced by
+the same refusal the workbench gives. In `detect::detection`, the tier is read in step 1 so precision still
 covers every verdict in the window, not only the 100 that `enrich` keeps.
 
 `detections.rs` keeps its per-belief dedupe (`verdicts` keyed by `belief_id`, and `held`
@@ -113,7 +135,14 @@ and the tier list. `precision` uses it, and so do both workbench reads.
 - **Runtime:** `PrecisionOutcome`, `DetectionsOutcome` and `DetectionOutcome` gain the
   fields through the flattened reports. No `*Opts` change.
 - **HTTP:** the three routes' response schemas change, so `just openapi` regenerates
-  `gecko-server/openapi.json`. Query types are unchanged.
+  `gecko-server/openapi.json`. Query types are unchanged. `VerdictCounts` and
+  `TierCounts` become named components. Three places change with them:
+  - `cyber_gecko::detect` exports both types, and `gecko-runtime/src/lib.rs`'s
+    `#[cfg(feature = "cyber")]` block re-exports them, because `gecko-server` depends only
+    on `gecko-runtime`.
+  - `contract_tests.rs` registers fixtures for both. The `TierCounts` fixtures cover a
+    named tier and `null`, as `every_response_schema_has_a_fixture` requires.
+  - The `RulePrecision` and `PrecisionOutcome` fixtures gain the new fields.
 - **MCP:** the `cyber_precision` result gains the fields, and the tool description says it
   separates human-verified verdicts. The 1 MiB cap is not a concern, because a tier list
   holds at most 6 rows.
@@ -127,8 +156,11 @@ only verdicts the actor can already see.
   count every tier, and the breakdown separates them.
 - `extensions/cyber-gecko/README.md`:
   - the `precision` reference section, with a new example JSON;
-  - walkthrough step 7's output, which `the_readme_walkthrough_runs` executes.
-- `extensions/cyber-gecko/sample-bundle/playbooks/detection_precision.md`: one sentence.
+  - walkthrough step 7's output, which `the_readme_walkthrough_runs` executes;
+  - the `benign-true` prose at `README.md:464-465`: it is counted separately and kept out
+    of the denominator, no longer "counted as neither".
+- `extensions/cyber-gecko/sample-bundle/playbooks/detection_precision.md:14`: the same
+  `benign-true` wording, and one sentence on the breakdown.
 - The ledger closes the row in this item's PR.
 
 ## Tests (each watched failing first)
@@ -138,12 +170,21 @@ only verdicts the actor can already see.
   - an untiered verdict lands in `not_human_verified` and the `null` row;
   - a tier with only benign-true appears in the list with `precision: null`;
   - no verdicts give empty buckets.
+- **`detect::precision` through `ScriptedReader`** (`detect/testing.rs`):
+  - rows with `benign-true` and an untiered verdict give the documented buckets;
+  - a row with an unknown verdict, or an unknown tier, is refused as `Malformed`.
+- **Wire shape:**
+  - a `report.rs` test pins `TierCounts` serializing `"user-stated"` and `null`;
+  - `precision_without_positives_is_null` (`report.rs:363-376`), which compares the
+    exact JSON, gains the new fields;
+  - `contract_tests::optional_kebab_enums_keep_their_wire_shape` gains
+    `TierCounts.entrenchment`.
 - **A proptest:** over random `(verdict, tier)` lists, both partition invariants hold and
   the totals equal today's counts.
 - **Runtime** (`gecko-runtime/tests/cyber_test.rs`, live TypeDB). Write one `user-stated`
-  TP and one `llm` FP on a rule, then check that `precision`, `cyber_detections` and
+  TP, one `llm` FP and one `llm` benign-true on a rule, then check that `precision`, `cyber_detections` and
   `cyber_detection` each report:
-  - totals of 0.5;
+  - totals of 0.5, with `benign_true` 1;
   - `human_verified` of 1.0;
   - `not_human_verified` of 0.0;
   - two tier rows, `user-stated` first.
