@@ -136,7 +136,7 @@ async fn blinded_and_recommend_sources_run_on_the_walkthrough() {
         })
         .await
         .expect("precision");
-    assert_eq!(precision.report.true_positives, 0);
+    assert_eq!(precision.report.counts.totals.true_positives, 0);
     assert_eq!(rt.index_reconciles(&name), None, "no read opened the index");
 }
 
@@ -170,9 +170,9 @@ async fn precision_of_an_unknown_logic_is_zero() {
         })
         .await
         .expect("precision");
-    assert_eq!(outcome.report.true_positives, 0);
-    assert_eq!(outcome.report.false_positives, 0);
-    assert_eq!(outcome.report.precision, None);
+    assert_eq!(outcome.report.counts.totals.true_positives, 0);
+    assert_eq!(outcome.report.counts.totals.false_positives, 0);
+    assert_eq!(outcome.report.counts.totals.precision, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -478,8 +478,8 @@ mod writes {
             })
             .await
             .expect("precision");
-        assert_eq!(precision.report.true_positives, 1);
-        assert_eq!(precision.report.precision, Some(1.0));
+        assert_eq!(precision.report.counts.totals.true_positives, 1);
+        assert_eq!(precision.report.counts.totals.precision, Some(1.0));
     }
 
     /// A plain supersede of `old` in `s`.
@@ -771,8 +771,16 @@ mod writes {
         };
         let theirs = precision(someone_else(&db)).await;
         assert_eq!(theirs.actor, "someone-else");
-        assert_eq!(theirs.report.true_positives, 1);
-        assert_eq!(precision(db.clone()).await.report.true_positives, 2);
+        assert_eq!(theirs.report.counts.totals.true_positives, 1);
+        assert_eq!(
+            precision(db.clone())
+                .await
+                .report
+                .counts
+                .totals
+                .true_positives,
+            2
+        );
     }
 }
 
@@ -841,6 +849,8 @@ async fn true_positives(db: &Database) -> u64 {
     .await
     .expect("precision")
     .report
+    .counts
+    .totals
     .true_positives
 }
 
@@ -1839,7 +1849,7 @@ mod detection_reads {
         assert_eq!(d.detail.status, RuleStatus::Unmapped);
         assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
         assert!(d.detail.dispositions.is_empty());
-        assert_eq!(d.detail.precision.precision, None);
+        assert_eq!(d.detail.precision.totals.precision, None);
         assert!(d.rule.row.title.is_some());
     }
 
@@ -1923,8 +1933,8 @@ mod detection_reads {
             .iter()
             .find(|r| r.row.concept_id == PLAYBOOK)
             .expect("the claimed playbook is listed");
-        assert_eq!(row.summary.precision.true_positives, 1);
-        assert_eq!(row.summary.precision.false_positives, 0);
+        assert_eq!(row.summary.precision.totals.true_positives, 1);
+        assert_eq!(row.summary.precision.totals.false_positives, 0);
         let d = detail(&db, PLAYBOOK, at(None, Some(known))).await;
         assert_eq!(d.detail.dispositions_total, 1);
         assert!(d.detail.dispositions[0].rests_on.is_empty());
@@ -1932,7 +1942,7 @@ mod detection_reads {
 
         let now = detail(&db, PLAYBOOK, DetectionOpts::default()).await;
         assert_eq!(now.detail.dispositions_total, 2);
-        assert_eq!(now.detail.precision.precision, Some(0.5));
+        assert_eq!(now.detail.precision.totals.precision, Some(0.5));
         let first = now
             .detail
             .dispositions
@@ -2366,10 +2376,10 @@ mod detection_reads {
             },
         )
         .await;
-        assert_eq!(then.detail.precision.precision, Some(1.0));
+        assert_eq!(then.detail.precision.totals.precision, Some(1.0));
         assert_eq!(then.detail.window_seconds, 3600);
         let now = detail(&db, POWERSHELL, DetectionOpts::default()).await;
-        assert_eq!(now.detail.precision.precision, Some(0.5));
+        assert_eq!(now.detail.precision.totals.precision, Some(0.5));
     }
 }
 

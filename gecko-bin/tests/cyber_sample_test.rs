@@ -299,8 +299,12 @@ async fn the_readme_walkthrough_runs() {
     assert_eq!(
         keys(&precision),
         [
+            "benign_true",
+            "by_entrenchment",
             "false_positives",
+            "human_verified",
             "logic_id",
+            "not_human_verified",
             "precision",
             "true_positives",
             "window_seconds"

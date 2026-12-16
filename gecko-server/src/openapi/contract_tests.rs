@@ -10,7 +10,8 @@ use gecko_runtime::{
     ActiveClaim, AnalyticReport, ConceptDoc, DetectionBasis, DetectionDetail, DetectionOutcome,
     DetectionRow, DetectionsOutcome, Disposition, EndReason, EndedClaim, PlatformCheckStatus,
     PlatformTelemetry, RequirementMet, RequirementReport, RuleClaimCell, RulePrecision, RuleStatus,
-    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry,
+    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry, TierCounts,
+    VerdictCounts,
 };
 use gecko_runtime::{
     AddedBelief, AddedCause, AnomalyListOutcome, AnomalyPage, AnomalyRow, AnomalyStatus,
@@ -1007,20 +1008,41 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         sensors: ReferenceBasis::Current,
     };
     add("DetectionBasis", v(basis));
+    let counts = |true_positives, false_positives, benign_true, precision| VerdictCounts {
+        true_positives,
+        false_positives,
+        benign_true,
+        precision,
+    };
+    add("VerdictCounts", v(counts(3, 1, 1, Some(0.75))));
+    add("VerdictCounts", v(counts(0, 0, 2, None)));
+    let human = TierCounts {
+        entrenchment: Some(Entrenchment::UserStated),
+        counts: counts(2, 0, 0, Some(1.0)),
+    };
+    let untiered = TierCounts {
+        entrenchment: None,
+        counts: counts(1, 1, 1, Some(0.5)),
+    };
+    add("TierCounts", v(human.clone()));
+    add("TierCounts", v(untiered.clone()));
     let precision = RulePrecision {
-        true_positives: 3,
-        false_positives: 1,
-        benign_true: 1,
-        precision: Some(0.75),
+        totals: counts(3, 1, 1, Some(0.75)),
+        human_verified: counts(2, 0, 0, Some(1.0)),
+        not_human_verified: counts(1, 1, 1, Some(0.5)),
+        by_entrenchment: vec![human, untiered],
     };
-    add("RulePrecision", v(precision));
+    add("RulePrecision", v(precision.clone()));
     let no_precision = RulePrecision {
-        true_positives: 0,
-        false_positives: 0,
-        benign_true: 2,
-        precision: None,
+        totals: counts(0, 0, 2, None),
+        human_verified: VerdictCounts::default(),
+        not_human_verified: counts(0, 0, 2, None),
+        by_entrenchment: vec![TierCounts {
+            entrenchment: Some(Entrenchment::Llm),
+            counts: counts(0, 0, 2, None),
+        }],
     };
-    add("RulePrecision", v(no_precision));
+    add("RulePrecision", v(no_precision.clone()));
     let cell = RuleClaimCell {
         belief_id: "mem/bel/1".into(),
         technique: "stix/attack-pattern/t1059-001".into(),
@@ -1054,7 +1076,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         claim_count: 1,
         strongest: Some(cell),
         human_verified: true,
-        precision,
+        precision: precision.clone(),
     };
     let bare_summary = RuleSummary {
         status: RuleStatus::Unmapped,
@@ -1062,7 +1084,7 @@ fn detections_fixtures(add: &mut impl FnMut(&'static str, Value)) {
         claim_count: 0,
         strongest: None,
         human_verified: false,
-        precision: no_precision,
+        precision: no_precision.clone(),
     };
     let rows = vec![
         DetectionRow {
@@ -2455,9 +2477,30 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             report: Precision {
                 logic_id: "detections/x".into(),
                 window_seconds: 86_400,
-                true_positives: 3,
-                false_positives: 1,
-                precision: Some(0.75),
+                counts: RulePrecision {
+                    totals: VerdictCounts {
+                        true_positives: 3,
+                        false_positives: 1,
+                        benign_true: 0,
+                        precision: Some(0.75),
+                    },
+                    human_verified: VerdictCounts {
+                        true_positives: 3,
+                        false_positives: 1,
+                        benign_true: 0,
+                        precision: Some(0.75),
+                    },
+                    not_human_verified: VerdictCounts::default(),
+                    by_entrenchment: vec![TierCounts {
+                        entrenchment: Some(Entrenchment::Axiom),
+                        counts: VerdictCounts {
+                            true_positives: 3,
+                            false_positives: 1,
+                            benign_true: 0,
+                            precision: Some(0.75),
+                        },
+                    }],
+                },
             },
         }),
     );
@@ -3350,6 +3393,12 @@ fn optional_kebab_enums_keep_their_wire_shape() {
         Value::Array(nullable),
         "{entrenchment}"
     );
+
+    let tier = &schemas["TierCounts"]["properties"]["entrenchment"];
+    assert_eq!(tier["type"], json!(["string", "null"]), "{tier}");
+    let mut tiers = kebab.as_array().unwrap().clone();
+    tiers.push(Value::Null);
+    assert_eq!(tier["enum"], Value::Array(tiers), "{tier}");
 
     let check = &schemas["CheckResult"];
     assert!(

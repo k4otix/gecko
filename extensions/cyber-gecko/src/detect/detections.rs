@@ -20,8 +20,8 @@ use super::{
     ActiveClaim, AnalyticReport, CellStatus, DetectError, DetectionBasis, DetectionDetail,
     DetectionVerdict, Detections, Disposition, EndReason, EndedClaim, Pair, PlatformCheckStatus,
     PlatformTelemetry, PrecisionWindow, ReferenceBasis, RequirementMet, RequirementReport,
-    RuleClaimCell, RulePrecision, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
-    TechniqueTelemetry, field, is_human_verified, live, live_replacements, opt_str,
+    RuleClaimCell, RuleStatus, RuleSummary, SensorRef, TechniqueBrief, TechniqueRef,
+    TechniqueTelemetry, field, is_human_verified, live, live_replacements, opt_str, rule_precision,
 };
 
 /// The most verdicts a rule's detail lists.
@@ -413,7 +413,7 @@ pub async fn detection(
             }
         }
     }
-    let precision = rule_precision(held.values().map(|(v, _)| *v));
+    let precision = rule_precision(held.values().map(|(v, _)| (*v, None)));
     let mut listed: Vec<(String, DetectionVerdict, DateTime)> =
         held.into_iter().map(|(id, (v, at))| (id, v, at)).collect();
     listed.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
@@ -594,7 +594,9 @@ fn summary(
         claim_count: u32::try_from(claims.len()).unwrap_or(u32::MAX),
         strongest: cells.first().map(|c| (*c).clone()),
         human_verified: cells.iter().any(|c| is_human_verified(c.entrenchment)),
-        precision: verdicts.map(rule_precision).unwrap_or_default(),
+        precision: verdicts
+            .map(|v| rule_precision(v.map(|v| (v, None))))
+            .unwrap_or_default(),
     }
 }
 
@@ -654,21 +656,6 @@ fn desc_none_last(a: Option<DateTime>, b: Option<DateTime>) -> Ordering {
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
-}
-
-/// The counts of `verdicts` and TP / (TP + FP), `None` with no positives.
-fn rule_precision(verdicts: impl Iterator<Item = DetectionVerdict>) -> RulePrecision {
-    let mut p = RulePrecision::default();
-    for v in verdicts {
-        match v {
-            DetectionVerdict::TruePositive => p.true_positives += 1,
-            DetectionVerdict::FalsePositive => p.false_positives += 1,
-            DetectionVerdict::BenignTrue => p.benign_true += 1,
-        }
-    }
-    let denom = p.true_positives + p.false_positives;
-    p.precision = (denom > 0).then(|| p.true_positives as f64 / denom as f64);
-    p
 }
 
 fn basis(point: &BitemporalPoint) -> DetectionBasis {
@@ -1084,7 +1071,7 @@ mod tests {
         assert_eq!(rule.status, RuleStatus::Unmapped);
         assert_eq!(rule.claim_count, 0);
         assert!(rule.strongest.is_none());
-        assert_eq!(rule.precision.precision, None);
+        assert_eq!(rule.precision.totals.precision, None);
         assert_eq!(d.window_seconds, 604_800);
     }
 
@@ -1145,13 +1132,13 @@ mod tests {
         let d = detections(&graph, &alice(), &present(), PrecisionWindow::DEFAULT)
             .await
             .expect("detections");
-        let p = d.rules["detections/a"].precision;
+        let p = d.rules["detections/a"].precision.totals;
         assert_eq!(
             (p.true_positives, p.false_positives, p.benign_true),
             (1, 1, 1)
         );
         assert_eq!(p.precision, Some(0.5));
-        assert_eq!(d.rules["detections/b"].precision.precision, None);
+        assert_eq!(d.rules["detections/b"].precision.totals.precision, None);
     }
 
     /// The detail replies with no claims: active, ended, probe, declared, then the
@@ -1201,10 +1188,10 @@ mod tests {
         assert_eq!(d.dispositions[99].belief_id, "v020");
         assert_eq!(d.dispositions_total, 120);
         assert!(d.dispositions_truncated);
-        assert_eq!(d.precision.true_positives, 90);
-        assert_eq!(d.precision.false_positives, 20);
-        assert_eq!(d.precision.benign_true, 10);
-        assert_eq!(d.precision.precision, Some(90.0 / 110.0));
+        assert_eq!(d.precision.totals.true_positives, 90);
+        assert_eq!(d.precision.totals.false_positives, 20);
+        assert_eq!(d.precision.totals.benign_true, 10);
+        assert_eq!(d.precision.totals.precision, Some(90.0 / 110.0));
         assert_eq!(d.dispositions[0].run_id.as_deref(), Some("run-1"));
         let calls = graph.calls();
         let step2: Vec<String> = calls[calls.len() - 100..]
@@ -1235,8 +1222,8 @@ mod tests {
         )
         .await
         .expect("detection");
-        assert_eq!(d.precision.precision, None);
-        assert_eq!(d.precision.benign_true, 2);
+        assert_eq!(d.precision.totals.precision, None);
+        assert_eq!(d.precision.totals.benign_true, 2);
         assert_eq!(d.status, RuleStatus::Unmapped);
         assert!(!d.dispositions_truncated);
     }
