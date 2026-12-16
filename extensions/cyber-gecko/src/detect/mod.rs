@@ -882,14 +882,17 @@ pub(crate) fn is_human_verified(e: Option<Entrenchment>) -> bool {
     matches!(e, Some(Entrenchment::UserStated | Entrenchment::Axiom))
 }
 
-/// The `entrenchment` of a fetched row: `None` when absent or null, and an unknown tier
-/// is malformed.
+/// The `entrenchment` of a fetched row: `None` when absent or null; a non-string value or
+/// an unknown tier is malformed.
 pub(crate) fn entrenchment(row: &Value) -> Result<Option<Entrenchment>, DetectError> {
-    match opt_str(row, "entrenchment") {
-        None => Ok(None),
-        Some(e) => Entrenchment::from_str(&e)
+    match row.get("entrenchment") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) => Entrenchment::from_str(e)
             .map(Some)
             .ok_or_else(|| DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))),
+        Some(other) => Err(DetectError::Malformed(format!(
+            "an entrenchment that is not a string `{other}`: {row}"
+        ))),
     }
 }
 
@@ -2738,6 +2741,20 @@ mod tests {
             ])
             .await;
             assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_a_tier_that_is_not_a_string() {
+            for tier in [json!(["user-stated"]), json!(3), json!({ "t": "llm" })] {
+                let (out, _) = read_precision(vec![
+                    json!({ "verdict": "true-positive", "entrenchment": tier }),
+                ])
+                .await;
+                assert!(
+                    matches!(out, Err(DetectError::Malformed(_))),
+                    "{tier}: {out:?}"
+                );
+            }
         }
 
         #[tokio::test]

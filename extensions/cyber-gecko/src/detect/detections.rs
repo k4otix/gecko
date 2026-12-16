@@ -1295,7 +1295,7 @@ mod tests {
             d.dispositions
                 .iter()
                 .all(|v| v.belief_id.as_str() >= "v010"),
-            "a human verdict is listed"
+            "no human verdict (v000–v009) is among the 100 listed"
         );
         let tiers: Vec<_> = d
             .precision

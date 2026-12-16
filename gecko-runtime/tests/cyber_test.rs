@@ -3272,12 +3272,31 @@ mod revisions {
             .await
             .expect("revise");
 
-        let p = precision_now(&db).await;
-        assert_eq!(p.totals, counts(1, 0, 0, Some(1.0)));
-        assert_eq!(p.human_verified.true_positives, 1);
-        assert_eq!(p.not_human_verified, VerdictCounts::default());
-        let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
-        assert_eq!(tiers, [Some(Entrenchment::UserStated)]);
+        let opts = DetectionOpts {
+            window: Some(day()),
+            ..Default::default()
+        };
+        let list = db.cyber_detections(opts.clone()).await.expect("detections");
+        let row = list
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("the rule is listed");
+        let detail = db
+            .cyber_detection(POWERSHELL, opts)
+            .await
+            .expect("detection");
+        for (surface, p) in [
+            ("precision", precision_now(&db).await),
+            ("detections", row.summary.precision.clone()),
+            ("detection", detail.detail.precision.clone()),
+        ] {
+            assert_eq!(p.totals, counts(1, 0, 0, Some(1.0)), "{surface}");
+            assert_eq!(p.human_verified.true_positives, 1, "{surface}");
+            assert_eq!(p.not_human_verified, VerdictCounts::default(), "{surface}");
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(tiers, [Some(Entrenchment::UserStated)], "{surface}");
+        }
     }
 
     // ── The playbook path and the S3 gate ──

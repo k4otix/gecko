@@ -394,6 +394,34 @@ async fn view_as_an_unknown_actor_sees_team_claims_only() {
         precision["human_verified"]["true_positives"], 0,
         "{precision}"
     );
+    let (status, list) = cyber(
+        Method::GET,
+        &db.0,
+        "detections?window=86400&view_as=nobody",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    for rule in list["rules"].as_array().expect("rules") {
+        assert_eq!(rule["precision"]["by_entrenchment"], json!([]), "{rule}");
+    }
+    let (status, detail) = cyber(
+        Method::GET,
+        &db.0,
+        "detection?id=detections/encoded_powershell&window=86400&view_as=nobody",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(
+        detail["precision"]["by_entrenchment"],
+        json!([]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["precision"]["human_verified"]["true_positives"], 0,
+        "{detail}"
+    );
 
     let (status, _) = cyber(Method::POST, &db.0, "claim", Some(claim_body(Some("team")))).await;
     assert_eq!(status, 200);
