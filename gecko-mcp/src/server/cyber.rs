@@ -229,7 +229,9 @@ impl GeckoMcp {
 
     /// A detection's true-positive precision from the verdicts holding now that
     /// were recorded within the trailing window; null when there are none. Counts only
-    /// the verdicts the configured actor may see: `team` or `shared`, or its own.
+    /// the verdicts the configured actor may see: `team` or `shared`, or its own. Splits
+    /// the counts into `human_verified` (user-stated or axiom), `not_human_verified` and
+    /// per-tier `by_entrenchment`.
     #[tool(
         input_schema = schema_for_type::<CyberPrecisionInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)

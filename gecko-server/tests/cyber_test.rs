@@ -122,6 +122,19 @@ async fn claim_then_disposition_round_trip() {
     assert_eq!(status, 200, "{verdict}");
     assert_eq!(verdict["verdict"], "true-positive");
 
+    let (status, human) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": logic,
+            "verdict": "false-positive",
+            "method": "human-assertion",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{human}");
+
     let (status, precision) = cyber(
         Method::GET,
         &db.0,
@@ -130,7 +143,41 @@ async fn claim_then_disposition_round_trip() {
     )
     .await;
     assert_eq!(status, 200, "{precision}");
-    assert_eq!(precision["precision"], json!(1.0), "{precision}");
+    assert_eq!(precision["precision"], json!(0.5), "{precision}");
+    assert_eq!(
+        precision["human_verified"]["false_positives"], 1,
+        "{precision}"
+    );
+    let tiers = |p: &Value| -> Vec<Value> {
+        p["by_entrenchment"]
+            .as_array()
+            .expect("by_entrenchment")
+            .iter()
+            .map(|t| t["entrenchment"].clone())
+            .collect()
+    };
+    let expected = vec![json!("user-stated"), json!("tool-derived")];
+    assert_eq!(tiers(&precision), expected, "{precision}");
+
+    let (status, list) = cyber(Method::GET, &db.0, "detections?window=86400", None).await;
+    assert_eq!(status, 200, "{list}");
+    let row = list["rules"]
+        .as_array()
+        .expect("rules")
+        .iter()
+        .find(|r| r["concept_id"] == logic)
+        .expect("the rule is listed")
+        .clone();
+    assert_eq!(tiers(&row["precision"]), expected, "{row}");
+    let (status, detail) = cyber(
+        Method::GET,
+        &db.0,
+        &format!("detection?id={logic}&window=86400"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(tiers(&detail["precision"]), expected, "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -311,7 +358,7 @@ async fn view_as_an_unknown_actor_sees_team_claims_only() {
         "disposition",
         Some(
             json!({ "logic_id": "detections/encoded_powershell", "verdict": "true-positive",
-                     "method": "external-tool" }),
+                     "method": "human-assertion" }),
         ),
     )
     .await;
@@ -341,6 +388,11 @@ async fn view_as_an_unknown_actor_sees_team_claims_only() {
     assert_eq!(
         precision["true_positives"], 0,
         "a private verdict: {precision}"
+    );
+    assert_eq!(precision["by_entrenchment"], json!([]), "{precision}");
+    assert_eq!(
+        precision["human_verified"]["true_positives"], 0,
+        "{precision}"
     );
 
     let (status, _) = cyber(Method::POST, &db.0, "claim", Some(claim_body(Some("team")))).await;

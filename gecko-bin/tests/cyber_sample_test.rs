@@ -297,6 +297,11 @@ async fn the_readme_walkthrough_runs() {
     assert_eq!(precision["true_positives"], 1);
     assert_eq!(precision["false_positives"], 0);
     assert_eq!(
+        precision["by_entrenchment"][0]["entrenchment"], "user-stated",
+        "the walkthrough's verdict is the analyst's: {precision}"
+    );
+    assert_eq!(precision["human_verified"]["true_positives"], 1);
+    assert_eq!(
         keys(&precision),
         [
             "benign_true",
