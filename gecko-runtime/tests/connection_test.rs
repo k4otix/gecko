@@ -613,3 +613,29 @@ async fn a_belief_read_after_the_server_is_lost_is_unreachable() {
     );
     assert!(!rt.is_connected(), "the lost driver is discarded");
 }
+
+/// A read naming a type the schema lacks is a schema mismatch naming the label,
+/// through the store and through a snapshot reader alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_type_is_a_schema_mismatch_in_every_reader() {
+    let conn = Arc::new(SharedConnection::new(server(LIVE)));
+    let db = unique("gecko_conn_unknown_type");
+    let _cleanup = Cleanup(db.clone());
+    let mut router = conn.router(&db);
+    router.apply_schema(CORE_SCHEMA).await.expect("core schema");
+    let read = "match $x isa no-such-type; fetch { \"x\": $x };";
+    let is_mismatch = |err: &EpistemicError| {
+        matches!(err, EpistemicError::SchemaMismatch { label: Some(l), message }
+            if l == "no-such-type" && message.contains("[INF2]"))
+    };
+
+    let store = RouterGraphStore::from_handle(router.graph_handle().await.expect("handle"));
+    let err = store.read(read, &[], &[]).await.expect_err("no such type");
+    assert!(is_mismatch(&err), "{err:?}");
+
+    let reader = TransactionReader::open(router.graph_handle().await.expect("handle"))
+        .await
+        .expect("a read transaction opens");
+    let err = reader.read(read, &[], &[]).await.expect_err("no such type");
+    assert!(is_mismatch(&err), "{err:?}");
+}

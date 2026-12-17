@@ -25,6 +25,7 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::db::router::{DbError, GraphHandle, TypeDbRouter, classify, query_failed};
+use crate::db::unknown_label::schema_mismatch;
 use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
@@ -119,7 +120,7 @@ impl RouterGraphStore {
         match err {
             GraphOpError::Driver(e) => match handle.connection_failure(&e) {
                 Some(failure) => self.epistemic_error(failure),
-                None => store_err(e),
+                None => schema_mismatch(&e).unwrap_or_else(|| store_err(e)),
             },
             GraphOpError::Refused(e) => e,
         }
@@ -385,7 +386,7 @@ impl TransactionReader {
             GraphOpError::Driver(e) => match self.handle.connection_failure(&e) {
                 Some(DbError::Unreachable(message)) => EpistemicError::Unreachable(message),
                 Some(other) => store_err(other),
-                None => store_err(e),
+                None => schema_mismatch(&e).unwrap_or_else(|| store_err(e)),
             },
             GraphOpError::Refused(e) => e,
         }
@@ -430,10 +431,13 @@ impl TxReader<'_> {
     /// reports it to its router.
     fn op_error(err: GraphOpError) -> EpistemicError {
         match err {
-            GraphOpError::Driver(e) => match classify(*e, DbError::Query) {
-                DbError::Unreachable(message) => EpistemicError::Unreachable(message),
-                other => store_err(other),
-            },
+            GraphOpError::Driver(e) => {
+                let mismatch = schema_mismatch(&e);
+                match classify(*e, DbError::Query) {
+                    DbError::Unreachable(message) => EpistemicError::Unreachable(message),
+                    other => mismatch.unwrap_or_else(|| store_err(other)),
+                }
+            }
             GraphOpError::Refused(e) => e,
         }
     }
