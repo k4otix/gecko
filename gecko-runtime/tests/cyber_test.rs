@@ -636,8 +636,8 @@ mod writes {
         );
     }
 
-    /// Regression test: every row of the N53 design's table, on one database
-    /// without the cyber schema. Operations reading the core concept first answer
+    /// Regression test: every cyber read and write against a database without the
+    /// cyber schema. Operations reading the core concept first answer
     /// 404 for a missing id; a STIX-only walk from a plain concept reads no cyber
     /// type and answers with the seed alone.
     #[tokio::test(flavor = "multi_thread")]
