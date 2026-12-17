@@ -183,7 +183,7 @@ async fn belief_write_upserts_and_supersede_swaps_the_vector() {
         valid_from: ctx.occurred_at,
     };
     let qv = index
-        .query(&[0.0; DIM], 10, &pre)
+        .query(&unit_probe(), 10, &pre)
         .unwrap()
         .into_iter()
         .map(|(c, _)| c.0)
@@ -1014,7 +1014,7 @@ async fn an_inherited_team_successor_is_indexed_as_team() {
         valid_from: ctx.occurred_at,
     };
     let seen = index
-        .query(&[0.0; DIM], 10, &other)
+        .query(&unit_probe(), 10, &other)
         .unwrap()
         .into_iter()
         .map(|(c, _)| c.0)
@@ -1030,4 +1030,12 @@ async fn an_inherited_team_successor_is_indexed_as_team() {
 
     std::fs::remove_file(&path).ok();
     fx.drop_db().await;
+}
+
+/// A unit query vector: the index ranks every live entry against it, and refuses a
+/// zero vector.
+fn unit_probe() -> [f32; DIM] {
+    let mut q = [0.0; DIM];
+    q[0] = 1.0;
+    q
 }

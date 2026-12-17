@@ -113,16 +113,15 @@ fn parse_snapshot_bytes(
     Ok(snap.entries)
 }
 
-/// The smallest squared norm of a non-zero vector the cosine distance computes
-/// soundly: below it the `f32` products underflow into subnormals, whose rounding
+/// The smallest squared norm the cosine distance computes soundly: below it the `f32` products underflow into subnormals, whose rounding
 /// pushes the cosine past 1 and trips the distance's sanity assertion.
 const MIN_SQUARED_NORM: f64 = 1e-30;
 
 /// Checks that `v` has `dim` components, each of whose square is finite in `f32`,
-/// and is either zero or of a squared norm of at least [`MIN_SQUARED_NORM`]. The
-/// cosine distance multiplies components in `f32` before widening, so a finite but
-/// huge component (`1e38`) would overflow to infinity and a tiny one lose its
-/// precision; either way the distance would panic.
+/// and a squared norm of at least [`MIN_SQUARED_NORM`]. The cosine distance
+/// multiplies components in `f32` before widening, so a finite but huge component
+/// (`1e38`) would overflow to infinity and a tiny one lose its precision; either way
+/// the distance would panic. A zero vector has no cosine direction at all.
 fn validate_vector(v: &[f32], dim: usize) -> Result<()> {
     if v.len() != dim {
         return Err(EpistemicError::Index(format!(
@@ -137,7 +136,12 @@ fn validate_vector(v: &[f32], dim: usize) -> Result<()> {
         )));
     }
     let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if n2 != 0.0 && n2 < MIN_SQUARED_NORM {
+    if n2 == 0.0 {
+        return Err(EpistemicError::Index(
+            "vector has zero norm; cosine distance is undefined".into(),
+        ));
+    }
+    if n2 < MIN_SQUARED_NORM {
         return Err(EpistemicError::Index(format!(
             "vector squared norm {n2:e} is too small for the cosine distance"
         )));
@@ -1234,17 +1238,26 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was saved");
     }
 
-    /// The stub embedder yields a zero vector for empty text; the distance treats
-    /// it soundly, so it is accepted.
+    /// A zero vector has no cosine direction, so the index refuses it on every
+    /// path, as TypeDB 3.16 refuses a zero-norm query vector (`COR33`).
     #[test]
-    fn a_zero_vector_is_accepted() {
+    fn a_zero_vector_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let idx = HnswIndex::open(dir.path().join("d.hnsw"), "m@4", 4).unwrap();
         let pre = meta("u", Visibility::Private);
-        idx.upsert(cid(0), &[0.0; 4], pre.clone()).unwrap();
-        idx.upsert(cid(1), &v_a(), pre.clone()).unwrap();
-        assert_eq!(idx.query(&[0.0; 4], 2, &pre).unwrap().len(), 2);
-        assert_eq!(idx.query(&v_a(), 2, &pre).unwrap().len(), 2);
+        assert!(matches!(
+            idx.upsert(cid(0), &[0.0; 4], pre.clone()),
+            Err(EpistemicError::Index(_))
+        ));
+        assert!(matches!(
+            idx.upsert_many(vec![(cid(1), vec![0.0; 4], pre.clone())]),
+            Err(EpistemicError::Index(_))
+        ));
+        assert!(matches!(
+            idx.query(&[0.0; 4], 2, &pre),
+            Err(EpistemicError::Index(_))
+        ));
+        assert_eq!(idx.ids(), Some(HashSet::new()));
     }
 
     #[test]
@@ -1297,16 +1310,16 @@ mod prop_tests {
 
     pub(super) const DIM: usize = 4;
 
-    /// A vector the index accepts: finite components (sometimes all zero).
+    /// A vector the index accepts: finite components and a non-zero norm.
     pub(super) fn valid_vector() -> impl Strategy<Value = Vec<f32>> {
-        prop_oneof![
-            8 => proptest::collection::vec(-4.0f32..4.0, DIM),
-            1 => Just(vec![0.0; DIM]),
-        ]
+        proptest::collection::vec(-4.0f32..4.0, DIM).prop_filter("a non-zero norm", |v| {
+            v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() >= 1e-30
+        })
     }
 
     /// A vector the index refuses: the wrong length, a non-finite component, a
-    /// component whose square overflows `f32`, or a squared norm below the floor.
+    /// component whose square overflows `f32`, a zero vector, or a squared norm
+    /// below the floor.
     pub(super) fn invalid_vector() -> impl Strategy<Value = Vec<f32>> {
         prop_oneof![
             Just(vec![1.0; DIM - 1]),
@@ -1315,6 +1328,7 @@ mod prop_tests {
             Just(vec![0.0, f32::INFINITY, 0.0, 0.0]),
             Just(vec![1e38, 0.0, 0.0, 0.0]),
             Just(vec![1e-20; DIM]),
+            Just(vec![0.0; DIM]),
         ]
     }
 
@@ -1364,10 +1378,10 @@ mod prop_tests {
     pub(super) type Model = HashMap<ConceptId, (Vec<f32>, FilterMeta)>;
 
     /// The stated rule for a vector the index takes: `DIM` components, each of a
-    /// finite square, and a squared norm of zero or at least 1e-30.
+    /// finite square, and a squared norm of at least 1e-30.
     fn valid(v: &[f32]) -> bool {
         let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-        v.len() == DIM && v.iter().all(|x| (x * x).is_finite()) && (n2 == 0.0 || n2 >= 1e-30)
+        v.len() == DIM && v.iter().all(|x| (x * x).is_finite()) && n2 >= 1e-30
     }
 
     /// Every live entry the index holds, with its stored vector and pre-filter.
