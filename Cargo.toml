@@ -41,8 +41,8 @@ toml = "1"
 
 # TypeDB — 3.12+ required for parameterized `given` queries (query_with_rows).
 # Pinned exactly to the release candidate that matches the TypeDB server (3.16.0-rc1 in
-# CI and `gecko up`): the driver's wire protocol must match the server's, and a driver of
-# another version refuses to connect. Bump the driver and the server together, deliberately.
+# CI and `gecko up`): a driver refuses a server whose protocol version differs from its
+# own. Bump the driver and the server together, deliberately.
 typedb-driver = "=3.16.0-rc0"
 
 # Markdown / text processing

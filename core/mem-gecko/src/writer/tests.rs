@@ -1569,6 +1569,15 @@ mod edges {
             msg.contains("probe-subject") && msg.contains("vector"),
             "{msg}"
         );
+        assert_eq!(
+            *store.reads.lock().unwrap(),
+            0,
+            "refused before any schema read"
+        );
+        assert!(
+            store.writes.lock().unwrap().is_empty(),
+            "nothing is written"
+        );
     }
 
     #[tokio::test]

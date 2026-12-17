@@ -105,10 +105,10 @@ proven through the real sandbox against live TypeDB.
 - **TypeDB runs a release candidate.** GECKO pins server `3.16.0-rc1` and driver
   `3.16.0-rc0` (`PINNED_TYPEDB`, `Cargo.toml`, CI and `docker-compose.yml`), accepted under
   D-ALPHA ahead of TypeDB 3.16's general release; the move to GA is a deliberate paired bump
-  (Dependabot ignores every `typedb-driver` update). A driver refuses a server of another
-  version, and `gecko doctor` reports a newer server of the same major as a warning. The
-  pinned version has its own data directory, so after a pin change `gecko up` starts with
-  no databases, and `gecko down` stops only the pinned version's server: stop the old one
+  (Dependabot ignores every `typedb-driver` update). A driver refuses a server whose
+  protocol version differs from its own, and `gecko doctor` reports a newer server of the
+  same major as a warning. The pinned version has its own data directory, so after a pin
+  change `gecko up` starts with no databases, and `gecko down` stops only the pinned version's server: stop the old one
   with the old binary first (README, "Upgrading the pinned TypeDB").
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time

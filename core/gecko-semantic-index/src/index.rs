@@ -113,8 +113,9 @@ fn parse_snapshot_bytes(
     Ok(snap.entries)
 }
 
-/// The smallest squared norm the cosine distance computes soundly: below it the `f32` products underflow into subnormals, whose rounding
-/// pushes the cosine past 1 and trips the distance's sanity assertion.
+/// The smallest squared norm the cosine distance computes soundly: below it the
+/// `f32` products underflow into subnormals, whose rounding pushes the cosine past 1
+/// and trips the distance's sanity assertion.
 const MIN_SQUARED_NORM: f64 = 1e-30;
 
 /// Checks that `v` has `dim` components, each of whose square is finite in `f32`,

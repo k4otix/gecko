@@ -242,8 +242,10 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   rows come back, so `linked_ids` (`mem-gecko/src/reads/linked.rs`) makes its ids distinct
   with `reduce … groupby`.
 - **Vector values** (3.16.0-rc1, observed 2026-12-17). An attribute takes
-  `value vector(N, "float32")`, optionally `@index(hnsw:cosine)`; a `given` stage binds one as
-  `$v: vector(N, "float32")`, and an insert writes it as `has emb == $v`. A fetch returns it as
-  an array of numbers. `cosine_similarity_search(emb, $q, threshold)` refuses a zero-norm
-  query vector with `COR33`
-  (`gecko-runtime/tests/vector_value_test.rs`).
+  `value vector(N, "float32")` and must declare an index: without `@index(hnsw:cosine)` the
+  schema commit is refused with `[SVL63]`. There is no vector literal (`has emb [0.0, …]` is a
+  `TQL03` syntax error), so a vector arrives only through a `given` stage, bound as
+  `$v: vector(N, "float32")` and written as `has emb == $v`. A fetch returns it as an array of
+  numbers, each `f32` component widened to a double (`0.1f32` reads back as
+  `0.10000000149011612`). `cosine_similarity_search(emb, $q, threshold)` refuses a zero-norm
+  query vector with `COR33` (`gecko-runtime/tests/vector_value_test.rs`).

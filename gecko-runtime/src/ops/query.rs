@@ -277,9 +277,9 @@ fn query_error(err: typedb_driver::Error) -> RuntimeError {
     }
 }
 
-/// A fetched document as JSON. A double leaf encodes through [`encode_value`], so
-/// a non-finite one is the same text a row gives; every other leaf keeps the
-/// driver's encoding.
+/// A fetched document as JSON. A double or vector leaf encodes through
+/// [`encode_value`], so a non-finite double or vector component is the same text a
+/// row gives; every other leaf keeps the driver's encoding.
 pub(crate) fn document_json(doc: ConceptDocument) -> Result<Json, RuntimeError> {
     let header = Arc::new(ConceptDocumentHeader {
         query_type: doc.get_query_type(),

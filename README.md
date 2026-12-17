@@ -120,7 +120,7 @@ gecko run playbooks/hello_js
 gecko query 'match $c isa concept, has concept-id $id; fetch {"id": $id};'
 ```
 
-**Upgrading the pinned TypeDB.** `gecko up` runs the server version the binary pins (`gecko doctor` shows it), with one data directory per version, and `gecko down` stops only the pinned version's server. Before switching to a `gecko` build that pins a new version, stop the running server with the old binary's `gecko down` (or stop the PID in `~/.cache/gecko/typedb/<old version>/typedb.pid`), then run the new `gecko up`. The new version starts with no databases: re-run `schema-init` and `sync`, since alpha databases are rebuilt rather than migrated.
+**Upgrading the pinned TypeDB.** `gecko up` runs the server version the binary pins (`gecko up --json` reports it as `pinned_version`), with one data directory per version, and `gecko down` stops only the pinned version's server. Before switching to a `gecko` build that pins a new version, stop the running server with the old binary's `gecko down` (or stop the PID in `~/.cache/gecko/typedb/<old version>/typedb.pid`), then run the new `gecko up`. The new version starts with no databases: re-run `schema-init` and `sync`, since alpha databases are rebuilt rather than migrated.
 
 `gecko` reaches TypeDB through `--address`, `--username` (default `admin`), `--tls` and `--ca-cert`; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins.
 
