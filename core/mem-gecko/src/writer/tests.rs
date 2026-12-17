@@ -1552,6 +1552,25 @@ mod edges {
         assert_eq!(*store.reads.lock().unwrap(), 0);
     }
 
+    /// A vector cannot be a TypeDB `@key`, so a vector player key is the caller's
+    /// input error, refused before any TypeQL is built.
+    #[tokio::test]
+    async fn a_vector_player_key_is_refused() {
+        let store = passing_store();
+        let h = writer_over(&store).edge_writer_for("probe-ext").unwrap();
+        let mut edge = probe_edge("c/a", "t/1", "yes");
+        edge.players[0].1 = GraphValue::Vector(vec![1.0, 0.0]);
+        let e = h
+            .assert_belief_with_edges(&ctx(), belief(), &[], DerivationMethod::TypeJoin, &[edge])
+            .await
+            .expect_err("a vector player key is refused");
+        let msg = invalid_input(e);
+        assert!(
+            msg.contains("probe-subject") && msg.contains("vector"),
+            "{msg}"
+        );
+    }
+
     #[tokio::test]
     async fn live_check_runs_once_and_failures_are_not_cached() {
         let checks = tql::belief_edge_schema_reads(&PROBE_DECLS[0]).len();

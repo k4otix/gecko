@@ -1340,13 +1340,14 @@ pub(crate) fn gated_candidates_query(
 // against `^[a-z][a-z0-9-]*$`. Values still travel as `given` params.
 
 /// The TypeQL value type that carries `v` in a `given` stage.
-fn graph_value_type(v: &GraphValue) -> &'static str {
+fn graph_value_type(v: &GraphValue) -> String {
     match v {
-        GraphValue::String(_) => "string",
-        GraphValue::Datetime(_) | GraphValue::WriteStamp => "datetime",
-        GraphValue::Double(_) => "double",
-        GraphValue::Long(_) => "integer",
-        GraphValue::Boolean(_) => "boolean",
+        GraphValue::String(_) => "string".into(),
+        GraphValue::Datetime(_) | GraphValue::WriteStamp => "datetime".into(),
+        GraphValue::Double(_) => "double".into(),
+        GraphValue::Long(_) => "integer".into(),
+        GraphValue::Boolean(_) => "boolean".into(),
+        GraphValue::Vector(v) => format!("vector({}, \"float32\")", v.len()),
     }
 }
 
@@ -1378,7 +1379,7 @@ pub(crate) fn belief_edge_op(
             role.role
         );
         let Some(value) = value else { continue };
-        p.add(&format!("p{i}"), graph_value_type(value), value.clone());
+        p.add(&format!("p{i}"), &graph_value_type(value), value.clone());
         match_lines.push_str(&format!(
             "           $x{i} isa {}, has {} $k{i}; $k{i} == $p{i};\n",
             role.player, role.key
