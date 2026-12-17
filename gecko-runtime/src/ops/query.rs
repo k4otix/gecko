@@ -592,7 +592,7 @@ mod tests {
             assert_eq!(encode_value(&value), expected, "{value}");
         }
 
-        // The 3.15 driver neither builds nor decodes a struct value, so a `Struct`
+        // The 3.16.0-rc0 driver neither builds nor decodes a struct value, so a `Struct`
         // cannot be constructed here; its fields encode through this helper, a
         // missing field as `null` and every present one through `encode_value`.
         let fields = HashMap::from([
@@ -737,7 +737,7 @@ mod tests {
 
     /// A struct keeps the driver's `{name: {field: value}}` shape, its non-finite
     /// doubles encode as in a row, and every other field keeps the driver's own
-    /// encoding of that value. The 3.15 driver cannot build a `Value::Struct`
+    /// encoding of that value. The 3.16.0-rc0 driver cannot build a `Value::Struct`
     /// (its fields are crate-private and decoding one is unimplemented), so the
     /// fields are given as the map a struct holds.
     #[test]

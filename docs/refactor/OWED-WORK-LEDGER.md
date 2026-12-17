@@ -87,7 +87,7 @@ The user's working process, in order. Each step waits for the one before.
   never through a pipe.
 - **The suite runs one test at a time:**
   `cargo nextest run --workspace --exclude js-sandbox --no-default-features --features cyber -j 1`.
-  TypeDB 3.15 runs on `127.0.0.1:1729`. Never touch the database named `gecko`, and never
+  TypeDB 3.16.0-rc1 runs on `127.0.0.1:1729`. Never touch the database named `gecko`, and never
   stop a TypeDB this session did not start.
 - **Stage named paths only. Never run `git add -A <dir>`:** the user keeps untracked work
   of their own under `docs/`.
@@ -285,7 +285,7 @@ Design: `docs/superpowers/specs/2026-11-30-belief-bitemporal-design.md` §9, lan
 | **D-BT4** | Graph datetimes stay UTC-normalized `datetime`, through one conversion path, documented and tested | BT |
 | **D-BT5** | `belief-state` is a lineage label only: `gate`, `believed-*` and the domain functions don't read it, and the writer keeps it in step with the intervals | BT |
 | **D-BT6** | Upgrade by backfill through the `AfterDefine` migration phase and its two checked forms; `mem/belief-valid-from-required` is deleted | BT |
-| **D-BT7** | `belief plays supersession:superseded @card(0..1)`. TypeDB 3.15 also conflicts overlapping writes on a checked cardinality at commit (`[STC2]`), so a supersede racing a supersede or a retract commits one | BT |
+| **D-BT7** | `belief plays supersession:superseded @card(0..1)`. TypeDB 3.16 (as 3.15) also conflicts overlapping writes on a checked cardinality at commit (`[STC2]`), so a supersede racing a supersede or a retract commits one | BT |
 | **D-BT8** | `contradiction owns created-at @card(0..1)`, always stamped from now on, with no backfill; `contest` doesn't change `belief-state` | BT |
 | **D-BT9** | Host write clock: one stamp per batch, taken under the writer gate from a per-database stamper, `max(clock.now(), last + 1µs)`, with an injected clock in tests. Every recorded time and every `created-at` comes from it. The skew guard sits in the link op that has `expecting(1)` and allows `==` | BT |
 | **D-BT10** | Defer the overlap helper for single-valued domain edges | Deferred, above |

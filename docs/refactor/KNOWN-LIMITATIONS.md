@@ -596,7 +596,7 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   after `occurred_at`, so a recall in the same run with `knownAt` equal to it misses them
   (`known_at_occurred_at_does_not_see_the_runs_own_writes`).
 - **One ending per belief.** `belief plays supersession:superseded @card(0..1)`, and
-  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.15 conflicts overlapping
+  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.16 conflicts overlapping
   writes to a checked cardinality at commit (`[STC2]`), so two processes racing a supersede,
   or a supersede and a retract, commit exactly one; the loser fails with an isolation
   conflict and nothing is written (`two_racing_supersedes_commit_one`,

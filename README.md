@@ -5,7 +5,7 @@
 # GECKO: Graph Execution of Contextual Knowledge Objects
 
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![TypeDB](https://img.shields.io/badge/TypeDB-3.15-blue.svg)](https://typedb.com/)
+[![TypeDB](https://img.shields.io/badge/TypeDB-3.16-blue.svg)](https://typedb.com/)
 [![WebAssembly](https://img.shields.io/badge/WebAssembly-Wasmtime-654FF0.svg)](https://wasmtime.dev/)
 [![Build Status](https://github.com/k4otix/gecko/actions/workflows/ci.yml/badge.svg)](https://github.com/k4otix/gecko/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -119,6 +119,8 @@ gecko run playbooks/hello_js
 # Inspect the graph
 gecko query 'match $c isa concept, has concept-id $id; fetch {"id": $id};'
 ```
+
+**Upgrading the pinned TypeDB.** `gecko up` runs the server version the binary pins (`gecko doctor` shows it), with one data directory per version, and `gecko down` stops only the pinned version's server. Before switching to a `gecko` build that pins a new version, stop the running server with the old binary's `gecko down` (or stop the PID in `~/.cache/gecko/typedb/<old version>/typedb.pid`), then run the new `gecko up`. The new version starts with no databases: re-run `schema-init` and `sync`, since alpha databases are rebuilt rather than migrated.
 
 `gecko` reaches TypeDB through `--address`, `--username` (default `admin`), `--tls` and `--ca-cert`; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins.
 
@@ -274,7 +276,7 @@ just build-guest    # rebuild + re-commit the WASM JS guest after editing core/j
 just check          # pre-push gate: fmt + clippy + fast tests
 ```
 
-CI (`ci.yml`) runs the candle-free, model-free suite against a TypeDB 3.15 service on every push; the real-model Tier-3 tests run on manual dispatch only (`model-integration.yml`). The checked-in WASM guest is never rebuilt in CI — rebuild it locally with `just build-guest` and commit the binary.
+CI (`ci.yml`) runs the candle-free, model-free suite against a TypeDB 3.16.0-rc1 service on every push; the real-model Tier-3 tests run on manual dispatch only (`model-integration.yml`). The checked-in WASM guest is never rebuilt in CI — rebuild it locally with `just build-guest` and commit the binary.
 
 ## Contributing
 

@@ -4,6 +4,10 @@ Observed on the live engine (TypeDB 3.12, re-checked on 3.15.0); recorded so the
 re-derived. Unless a note says otherwise, it holds on 3.15.0. Moved verbatim from the
 owed-work ledger on 2026-11-24.
 
+GECKO runs on TypeDB 3.16.0-rc1. A note whose named test passed against 3.16.0-rc1 says
+"Re-checked on 3.16.0-rc1"; the full suite passed there on 2026-12-17. Any other note keeps
+the version it was observed on.
+
 The probes in `gecko-bin/tests/schema_probe_bitemporal.rs`, including
 `shipped_two_axis_reads_over_10k_beliefs`, ran against the pre-bitemporal schema fixtures
 and were cut with them under D-ALPHA; they remain in git history up to commit `8bf1131`.
@@ -44,7 +48,9 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   `match … update` answers are row streams with one row per match (counts of 0, 1 and 2 were
   all observed). `GraphWrite.expect_rows` relies on this.
 - **The live check dropped its `@key`/`@unique` condition.** Matching on annotations returns
-  `[REP254]` (not implemented; still so on 3.15.0). An ambiguous key is still refused at commit by the expect-1
+  `[REP254]` (not implemented; still so on 3.16.0-rc1, probed 2026-12-17 with
+  `match $t owns $a @key;`, which is why `gecko-engine/src/db/required.rs` parses the
+  required set from the schema text). An ambiguous key is still refused at commit by the expect-1
   row count.
 - **Unknown labels error; unmet conditions return empty.** On 3.15.0 a query naming a type,
   relation, attribute or scoped role (`rel:role`) the schema lacks raises `INF2` ("Type label
@@ -154,7 +160,7 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   racing a cross-process belief write fails rather than orphaning the edge
   (`a_concept_delete_committed_before_a_racing_source_link`,
   `a_source_link_committed_before_a_racing_concept_delete`). Observed on 3.15.0,
-  2026-12-12.
+  2026-12-12. Re-checked on 3.16.0-rc1, 2026-12-17.
 - **A `{ belief }` function return is a set.** A belief with two overlapping currently
   believed `belief-validity` rows is returned once by `believed-at`, whether its body calls
   `holds-at` (a `check`) or inlines the window. Observed on 3.15.0, 2026-11-30.
@@ -211,19 +217,33 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   `"\n\nx = 1\n"` matches, one of `"   \n\t "`, `"\u{000C}"` or `"\u{00A0}"` does not. The
   playbook listing uses it as its `NON_BLANK` guard
   (`gecko-runtime/tests/playbooks_test.rs::non_blank_like_matches_what_trim_keeps`).
+  Re-checked on 3.16.0-rc1, 2026-12-17.
 - **`like` takes only a string literal; `contains` takes a bound value and ignores case**
   (3.15.0, observed 2026-12-17). `$i like $p` with `$p` bound fails with `[REP50] Expected a
   string literal as regex`, so a caller's text can reach `like` only by writing it into the
   query. `$i contains $q` accepts a `given`-bound `$q`, matches a substring, and ignores
   case, also outside ASCII (`é` matches `É`). The playbook list's `q` filter relies on it
   (`gecko-runtime/tests/playbooks_test.rs::q_ignores_case_over_id_title_and_description`).
+  Re-checked on 3.16.0-rc1, 2026-12-17.
 - **String comparison is code-point order** (3.15.0, observed 2026-12-17). A `>=`/`<` range
   from `z/\u{D7FF}` to `z/\u{E000}` keeps `z/\u{D7FF}a` and leaves out `z/\u{10000}`, which
   UTF-16 order would keep. The playbook list's `prefix` filter relies on it
-  (`prefix_range_follows_code_point_order`).
+  (`prefix_range_follows_code_point_order`). Re-checked on 3.16.0-rc1, 2026-12-17.
 - **An existence guard keeps a multi-valued match to one row** (3.15.0). With
   `not { not { $c has code-block $cb; $cb like …; }; }` and bundle names projected by a fetch
   list subquery, a concept with two code blocks and two bundles yields one document, both
-  with and without a `given` preamble (`guards_yield_one_row_per_concept`).
+  with and without a `given` preamble (`guards_yield_one_row_per_concept`). Re-checked on
+  3.16.0-rc1, 2026-12-17.
 - **`sort` works inside a function body** (3.15.0, observed 2026-12-07). `sort $x asc;
   return first $x;` picks deterministically; `held-since` and `held-since-as-of` use it.
+- **`select; distinct;` keeps one row per branch of a label disjunction** (3.16.0-rc1,
+  observed 2026-12-17). With `$r isa! $rt; let $rl = label($rt); { $rl == "r1"; } or
+  { $rl == "r2"; }; select $b; distinct;` over one `$b` linked by an `r1` and an `r2`, two
+  rows come back, so `linked_ids` (`mem-gecko/src/reads/linked.rs`) makes its ids distinct
+  with `reduce … groupby`.
+- **Vector values** (3.16.0-rc1, observed 2026-12-17). An attribute takes
+  `value vector(N, "float32")`, optionally `@index(hnsw:cosine)`; a `given` stage binds one as
+  `$v: vector(N, "float32")`, and an insert writes it as `has emb == $v`. A fetch returns it as
+  an array of numbers. `cosine_similarity_search(emb, $q, threshold)` refuses a zero-norm
+  query vector with `COR33`
+  (`gecko-runtime/tests/vector_value_test.rs`).

@@ -500,7 +500,7 @@ async fn race_delete_and_link(delete_first: bool) -> RaceOutcome {
     }
 }
 
-/// Regression (pins TypeDB 3.15): the delete commits; the link, which matched the
+/// Regression (pins TypeDB 3.15 and 3.16): the delete commits; the link, which matched the
 /// concept the delete removed, is refused with `[STC2]`, and nothing dangles.
 #[tokio::test]
 async fn a_concept_delete_committed_before_a_racing_source_link() {
@@ -514,7 +514,7 @@ async fn a_concept_delete_committed_before_a_racing_source_link() {
     assert_eq!((o.dangling, o.concept_survives), (0, false), "{o:?}");
 }
 
-/// Regression (pins TypeDB 3.15): the link commits; the delete, which removes the
+/// Regression (pins TypeDB 3.15 and 3.16): the link commits; the delete, which removes the
 /// concept the link now requires, is refused with `[STC2]`, so a sync racing a belief
 /// write fails rather than leaving the edge on a deleted concept.
 #[tokio::test]

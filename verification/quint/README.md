@@ -189,7 +189,7 @@ a memory item to C. `max_steps` 12.
 | `syncBegin`, `syncCommit` | `sync_in_one_transaction` (`core/gecko-engine/src/syncer/bundle.rs`): retire C when its snapshot shows a belief edge on it (`retire_concepts`), else delete it (`delete_concepts_gc`) |
 | `beliefBegin`, `beliefCommit` | a belief write matching C and inserting a `source-link` to it |
 
-`conflictDeleteFirst` and `conflictEdgeFirst` are TypeDB 3.15's answer for the
+`conflictDeleteFirst` and `conflictEdgeFirst` are TypeDB's answer (3.15, re-checked on 3.16.0-rc1) for the
 overlapping pair, both `true`, measured by
 `a_concept_delete_committed_before_a_racing_source_link` and
 `a_source_link_committed_before_a_racing_concept_delete`
