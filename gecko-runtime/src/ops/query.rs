@@ -311,11 +311,12 @@ fn node_json(node: Node, header: &Arc<ConceptDocumentHeader>) -> Result<Json, Ru
     }
 }
 
-/// A value in a fetched document as JSON: a double through [`encode_value`], a
-/// struct field by field, and any other value as the driver encodes it.
+/// A value in a fetched document as JSON: a double or a vector through
+/// [`encode_value`], a struct field by field, and any other value as the driver
+/// encodes it.
 fn value_json(value: Value, header: &Arc<ConceptDocumentHeader>) -> Result<Json, RuntimeError> {
     match value {
-        Value::Double(_) => Ok(encode_value(&value)),
+        Value::Double(_) | Value::Vector(_) => Ok(encode_value(&value)),
         Value::Struct(fields, name) => struct_json(&name, fields.fields(), header),
         other => driver_leaf_json(
             Node::Leaf(Some(Leaf::Concept(Concept::Value(other)))),
@@ -710,6 +711,27 @@ mod tests {
             .map(|d| (Value::Double(d), encode_value(&Value::Double(d))))
         {
             assert_eq!(document_json(document(value_leaf(value))).unwrap(), row);
+        }
+    }
+
+    /// A vector in a fetched document encodes as in a row: finite components as
+    /// numbers and non-finite ones as `"NaN"`, `"Infinity"` or `"-Infinity"`.
+    #[test]
+    fn document_json_encodes_vectors_like_rows() {
+        let non_finite = Value::Vector(vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        let finite = Value::Vector(vec![1.0, -0.25]);
+        assert_eq!(
+            encode_value(&non_finite),
+            json!([0.5, "NaN", "Infinity", "-Infinity"])
+        );
+        assert_eq!(encode_value(&finite), json!([1.0, -0.25]));
+        for v in [non_finite, finite] {
+            let row = encode_value(&v);
+            assert_eq!(document_json(document(value_leaf(v.clone()))).unwrap(), row);
+            assert_eq!(
+                document_json(document(attribute_leaf("emb", v))).unwrap(),
+                row
+            );
         }
     }
 
