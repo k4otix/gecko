@@ -233,7 +233,7 @@ whatever `okf_version` a bundle declares. Designs:
 - **Absence is not stored.** A concept with no current verification has no `trust-tier`
   (unverified), and one with no `status` has no `okf-status` (stable; any value other than
   draft, stable or deprecated is not stable, §5.4). Staleness is `stale-after <= now`,
-  computed by the reader; nothing acts on it, nor on `status`.
+  computed by the reader. The playbook reads and `run` report both; nothing gates on them.
 - **`superseded_by` is an edge only when it can be one** (§5.4, §6.4). A deprecated concept
   (`status` exactly `deprecated`) whose value resolves to another concept of the bundle gets a
   `concept-supersession` to it, and the key leaves `metadata-json`.
@@ -783,19 +783,28 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 ## Playbook discovery over MCP
 
 `playbooks` lists the concepts `run` accepts and `playbook` opens one with its body
-(design: [`2026-12-02-playbook-discovery-design.md`](../superpowers/specs/2026-12-02-playbook-discovery-design.md)).
+(designs: [`2026-12-02-playbook-discovery-design.md`](../superpowers/specs/2026-12-02-playbook-discovery-design.md),
+[`2026-12-17-n54-playbook-discovery-filters-design.md`](../superpowers/specs/2026-12-17-n54-playbook-discovery-filters-design.md)).
 
 - **A playbook's arguments are prose.** There is no machine-readable argument schema in
   OKF frontmatter: what a playbook reads from `gecko.args` is described in its markdown
   body and visible in its code, which `playbook` returns. An agent reads it; nothing
   checks `args` against it before `run`.
-- **The list filters by bundle only.** There is no prefix or text filter; a database with
-  many playbooks is paged (`limit` at most 200).
+- **The list filters by id, title and description, not by body.** `prefix` matches the
+  start of the concept id, case-sensitively; `q` matches a substring of the id, title or
+  description, ignoring case (TypeDB's `contains`). Both are at most 256 chars. Nothing
+  searches the body, tags or code, there is no relevance order (the list stays in
+  `concept_id` order), and a database with many playbooks is paged (`limit` at most 200).
 - **A listed playbook can still be refused.** One whose stored `timeout-ms` `run` refuses
   is listed with `timeout_error`, and `run` refuses it until its file is edited and its
   bundle re-synced (a re-sync skips an unchanged file).
-- **A deprecated or draft playbook is listed and runs.** `okf_status` says so; nothing
-  gates `run` on it.
+- **A deprecated, draft, superseded or stale playbook is listed and runs.** Each listed
+  playbook carries `okf_status`, `superseded_by` and `is_stale`, and `okf_status`/`stale`
+  filter on them. `run` reports a `lifecycle` block (and the CLI a `warning:` line) but
+  never refuses on it.
+- **An external-URL `superseded_by` is not shown.** Only a replacement that resolves to a
+  concept of the bundle becomes `superseded_by`; a URL stays in `metadata-json`, which the
+  playbook reads do not return.
 
 ## Cyber claim and verdict visibility
 
