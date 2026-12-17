@@ -9564,6 +9564,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -9887,6 +9897,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -10016,7 +10036,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10147,7 +10167,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10268,6 +10288,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10429,6 +10459,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -10580,6 +10620,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -10709,7 +10759,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -10840,7 +10890,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -11000,6 +11050,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11158,6 +11218,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11298,6 +11368,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11418,6 +11498,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -11528,6 +11618,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -11704,6 +11804,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -11905,6 +12015,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -12327,6 +12447,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -12454,7 +12584,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -12584,6 +12714,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -12807,6 +12947,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -12934,7 +13084,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13064,6 +13214,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13215,6 +13375,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -13344,7 +13514,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13497,6 +13667,16 @@
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -13635,7 +13815,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13766,7 +13946,7 @@
                 }
               }
             },
-            "description": "CONFLICT"
+            "description": "CONFLICT, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -13906,7 +14086,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -14046,7 +14226,7 @@
                 }
               }
             },
-            "description": "CONFLICT, ENTRENCHMENT_VIOLATION"
+            "description": "CONFLICT, ENTRENCHMENT_VIOLATION, SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -14187,6 +14367,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -14906,6 +15096,16 @@
             },
             "description": "DATABASE_NOT_FOUND"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -15034,6 +15234,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {
@@ -15367,6 +15577,16 @@
               }
             },
             "description": "DATABASE_NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SCHEMA_MISSING"
           },
           "413": {
             "content": {

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::db::ReadDb;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::openapi::{ApiRouter, Op};
-use crate::routes::READ_ERRORS;
+use crate::routes::GRAPH_READ_ERRORS;
 
 const TAG: &str = "memory";
 
@@ -64,7 +64,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             summary: "One page of the supersedes and retracts the actor can see, newest \
                       first by recorded time",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &GRAPH_READ_ERRORS,
         },
         timeline,
     )
@@ -75,7 +75,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             summary: "The beliefs the actor can see that were added and removed between \
                       two recorded times, and why",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &GRAPH_READ_ERRORS,
         },
         diff,
     )
@@ -86,7 +86,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             summary: "One page of the anomalies with at least two claims the actor can \
                       see, newest first, each active or resolved",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &GRAPH_READ_ERRORS,
         },
         anomaly_list,
     )

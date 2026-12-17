@@ -14,7 +14,7 @@ use crate::db::ReadDb;
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::openapi::{ApiRouter, DescribeInput, Op, Operation, ParamIn, Schemas};
-use crate::routes::{ID_READ_ERRORS, READ_ERRORS};
+use crate::routes::{GRAPH_READ_ERRORS, ID_READ_ERRORS};
 use crate::state::AppState;
 
 const TAG: &str = "runs";
@@ -80,7 +80,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             summary: "One page of the runs the actor can see, newest first, with what \
                       each wrote",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &GRAPH_READ_ERRORS,
         },
         run_list,
     )

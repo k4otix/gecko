@@ -51,7 +51,8 @@ const DROP_ERRORS: [&str; 6] =
 const STATUS_ERRORS: [&str; 6] =
     with_typedb_errors(["INVALID_INPUT", "DATABASE_NOT_FOUND", "QUERY_ERROR"]);
 
-const WATERMARK_ERRORS: [&str; 5] = with_typedb_errors(["INVALID_INPUT", "DATABASE_NOT_FOUND"]);
+const WATERMARK_ERRORS: [&str; 6] =
+    with_typedb_errors(["INVALID_INPUT", "DATABASE_NOT_FOUND", "SCHEMA_MISSING"]);
 
 /// What the server is and how it is configured, read without reaching TypeDB.
 #[derive(Serialize, JsonSchema)]

@@ -31,11 +31,12 @@ use crate::state::AppState;
 const TAG: &str = "cyber";
 
 /// Errors a cyber read can answer with.
-const READ_ERRORS: [&str; 7] = [
+const READ_ERRORS: [&str; 8] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
     "FEATURE_DISABLED",
     "CONFIG_ERROR",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
@@ -44,19 +45,20 @@ const READ_ERRORS: [&str; 7] = [
 /// Errors a blindness or matrix read can answer with: a cyber read's, plus
 /// `NOT_FOUND` while the database holds no sensor file or no ATT&CK detection
 /// strategies (blindness), or when a matrix overlay names no ATT&CK object.
-const JUDGED_READ_ERRORS: [&str; 8] = [
+const JUDGED_READ_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
     "NOT_FOUND",
     "FEATURE_DISABLED",
     "CONFIG_ERROR",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
 /// Errors a cyber write can answer with.
-const WRITE_ERRORS: [&str; 12] = [
+const WRITE_ERRORS: [&str; 13] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "ENTRENCHMENT_VIOLATION",
@@ -66,6 +68,7 @@ const WRITE_ERRORS: [&str; 12] = [
     "CONFLICT",
     "NOT_FOUND",
     "SCHEMA_ERROR",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",

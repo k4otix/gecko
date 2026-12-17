@@ -35,11 +35,23 @@ pub(crate) const READ_ERRORS: [&str; 5] = [
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
-/// Errors a read addressing one id can answer with.
-pub(crate) const ID_READ_ERRORS: [&str; 6] = [
+/// Errors a read through the graph reader can answer with: a read's, plus
+/// `SCHEMA_MISSING` when the database's schema lacks a type the read names.
+pub(crate) const GRAPH_READ_ERRORS: [&str; 6] = [
+    "INVALID_INPUT",
+    "DATABASE_NOT_FOUND",
+    "SCHEMA_MISSING",
+    "STORAGE_ERROR",
+    "TYPEDB_AUTH_FAILED",
+    "TYPEDB_CONNECTION_CONFIG",
+];
+
+/// Errors a graph read addressing one id can answer with.
+pub(crate) const ID_READ_ERRORS: [&str; 7] = [
     "INVALID_INPUT",
     "DATABASE_NOT_FOUND",
     "NOT_FOUND",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",

@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(error_status("INVALID_INPUT"), Some(400));
         assert_eq!(error_status("TYPEDB_UNREACHABLE"), Some(503));
         assert_eq!(error_status("CONFLICT"), Some(409));
+        assert_eq!(error_status("SCHEMA_MISSING"), Some(409));
         assert_eq!(error_status("UNAUTHORIZED"), Some(401));
         assert_eq!(error_status("INVALID_INPT"), None);
         assert_eq!(error_status("invalid_input"), None);

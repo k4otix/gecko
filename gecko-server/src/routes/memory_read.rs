@@ -19,7 +19,7 @@ use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery, ApiResult};
 use crate::locks::{HoldKind, Holder};
 use crate::openapi::{ApiRouter, Op};
-use crate::routes::{ID_READ_ERRORS, IdQuery, READ_ERRORS, required_id, run_held};
+use crate::routes::{GRAPH_READ_ERRORS, ID_READ_ERRORS, IdQuery, required_id, run_held};
 use crate::state::AppState;
 
 const TAG: &str = "memory";
@@ -91,7 +91,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
             id: "listBeliefs",
             summary: "One page of the beliefs the actor can see, newest first",
             tag: TAG,
-            errors: &READ_ERRORS,
+            errors: &GRAPH_READ_ERRORS,
         },
         belief_list,
     )
@@ -139,6 +139,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
                 "DATABASE_NOT_FOUND",
                 "CONFLICT",
                 "CONFIG_ERROR",
+                "SCHEMA_MISSING",
                 "STORAGE_ERROR",
                 "TYPEDB_AUTH_FAILED",
                 "TYPEDB_CONNECTION_CONFIG",

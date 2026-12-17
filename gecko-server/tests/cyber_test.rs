@@ -1007,3 +1007,28 @@ async fn plain_supersede_route_refuses_a_claim() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
 }
+
+/// Regression test: a cyber route on a database without the cyber schema answers
+/// `409 SCHEMA_MISSING`, naming the database and `schema-init`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyber_route_without_the_cyber_schema_is_409_schema_missing() {
+    let db = Throwaway(throwaway_name());
+    common::runtime()
+        .database(db.0.clone())
+        .schema_init(None)
+        .await
+        .expect("core schema");
+    let (status, body) = cyber(Method::GET, &db.0, "coverage-gaps", None).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "SCHEMA_MISSING", "{body}");
+    assert_eq!(
+        body["error"]["details"]["database"],
+        db.0.as_str(),
+        "{body}"
+    );
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("gecko schema-init --database {}", db.0)),
+        "{message}"
+    );
+}
