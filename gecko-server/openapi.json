@@ -3121,6 +3121,7 @@
           "TYPE_CHANGE_SHARED",
           "INVALID_TIMEOUT",
           "SCHEMA_ERROR",
+          "SCHEMA_MISSING",
           "TYPEDB_UNREACHABLE",
           "TYPEDB_AUTH_FAILED",
           "TYPEDB_CONNECTION_CONFIG",

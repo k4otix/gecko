@@ -192,7 +192,7 @@ async fn a_cyber_read_on_a_lost_server_is_unreachable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
+async fn a_cyber_read_without_the_cyber_schema_is_schema_missing() {
     let name = unique("gecko_cyber_noschema");
     let _cleanup = Cleanup(name.clone());
     runtime_at(LIVE, config(&[]))
@@ -206,7 +206,7 @@ async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
         .coverage_gaps()
         .await
         .expect_err("no cyber schema");
-    assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
+    assert_eq!(code(&err), ErrorCode::SchemaMissing, "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -648,7 +648,7 @@ mod writes {
             ))
             .await
             .expect_err("no cyber schema");
-        assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
+        assert_eq!(code(&err), ErrorCode::SchemaMissing, "{err:?}");
         match s
             .disposition(disposition_opts("detections/encoded_powershell"))
             .await
@@ -1438,7 +1438,7 @@ mod matrix_reads {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn matrix_without_the_cyber_schema_is_a_storage_error() {
+    async fn matrix_without_the_cyber_schema_is_schema_missing() {
         let name = unique("gecko_cyber_matrix_noschema");
         let _cleanup = Cleanup(name.clone());
         runtime_at(LIVE, config(&[]))
@@ -1452,7 +1452,7 @@ mod matrix_reads {
             .cyber_matrix(MatrixOpts::default())
             .await
             .expect_err("no cyber schema");
-        assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
+        assert_eq!(code(&err), ErrorCode::SchemaMissing, "{err:?}");
     }
 
     fn invalid_platform(err: RuntimeError) -> String {

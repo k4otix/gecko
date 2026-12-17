@@ -38,6 +38,7 @@ pub enum ErrorCode {
     TypeChangeShared,
     InvalidTimeout,
     SchemaError,
+    SchemaMissing,
     TypedbUnreachable,
     TypedbAuthFailed,
     TypedbConnectionConfig,
@@ -60,7 +61,8 @@ impl ErrorCode {
             | ErrorCode::BeliefTierWrite
             | ErrorCode::EntrenchmentViolation
             | ErrorCode::TypeChangeReferenced
-            | ErrorCode::TypeChangeShared => 409,
+            | ErrorCode::TypeChangeShared
+            | ErrorCode::SchemaMissing => 409,
             ErrorCode::NotExecutable => 422,
             ErrorCode::TypedbAuthFailed => 502,
             ErrorCode::TypedbUnreachable => 503,
@@ -197,6 +199,15 @@ pub enum RuntimeError {
         message: String,
         #[source]
         source: Option<BoxError>,
+    },
+
+    /// The database's schema lacks a type the operation needs, or defines it other
+    /// than declared. `label` names the type when known.
+    #[error("{message}")]
+    SchemaMissing {
+        database: String,
+        label: Option<String>,
+        message: String,
     },
 
     /// The TypeDB server could not be reached. `orchestrated_hint` is set only in
@@ -572,6 +583,15 @@ impl RuntimeError {
                 message: wrap(message),
                 source,
             },
+            E::SchemaMissing {
+                database,
+                label,
+                message,
+            } => E::SchemaMissing {
+                database,
+                label,
+                message: wrap(message),
+            },
             E::TypeDbUnreachable {
                 address,
                 orchestrated_hint,
@@ -707,6 +727,15 @@ impl RuntimeError {
                 Some(json!({ "concept_id": concept_id, "value": value, "max": max })),
             ),
             RuntimeError::Schema { .. } => (ErrorCode::SchemaError, None, None),
+            RuntimeError::SchemaMissing {
+                database, label, ..
+            } => {
+                let mut details = json!({ "database": database });
+                if let Some(label) = label {
+                    details["label"] = json!(label);
+                }
+                (ErrorCode::SchemaMissing, None, Some(details))
+            }
             RuntimeError::TypeDbUnreachable {
                 address,
                 orchestrated_hint,
@@ -1060,6 +1089,7 @@ mod tests {
             (EntrenchmentViolation, 409),
             (TypeChangeReferenced, 409),
             (TypeChangeShared, 409),
+            (SchemaMissing, 409),
             (NotExecutable, 422),
             (TypedbAuthFailed, 502),
             (TypedbUnreachable, 503),

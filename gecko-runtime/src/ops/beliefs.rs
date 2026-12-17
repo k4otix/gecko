@@ -128,7 +128,7 @@ impl Database {
     }
 
     pub(crate) fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
-        self.inner.graph_error(err, doing)
+        self.inner.graph_error(err, &self.name, doing)
     }
 
     /// The beliefs visible to this handle's actor that match `opts`, newest first.
