@@ -269,7 +269,8 @@ fn check_cache_dir(cfg: &GeckoConfig) -> CheckResult {
 }
 
 /// Compares a live server version against the pinned one.
-/// Equal ⇒ Ok; same major but strictly newer ⇒ Warn (compatible); else ⇒ Fail.
+/// Equal ⇒ Ok; same major but strictly newer ⇒ Warn (compatible); else ⇒ Fail. A
+/// version that does not parse is Fail unless it equals the pin exactly.
 fn version_status(server: &str, pinned: &str) -> Status {
     if server == pinned {
         return Status::Ok;
@@ -280,26 +281,44 @@ fn version_status(server: &str, pinned: &str) -> Status {
     }
 }
 
-/// Lenient `major.minor.patch` parse: numeric prefix of each dotted component,
-/// tolerating suffixes like `-rc1`. `None` only if the major component is absent.
-fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
-    let num = |part: Option<&str>| -> u32 {
-        part.unwrap_or("0")
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0)
+/// A version's pre-release stage. Every release candidate orders before its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pre {
+    Rc(u32),
+    Release,
+}
+
+/// Parses `major[.minor[.patch]][-rc<N>]`, a missing minor or patch as `0`. `None`
+/// for any other shape: a non-numeric component or a suffix other than `-rc<N>`.
+fn parse_semver(v: &str) -> Option<(u32, u32, u32, Pre)> {
+    let (numbers, suffix) = match v.trim().split_once('-') {
+        Some((numbers, suffix)) => (numbers, Some(suffix)),
+        None => (v.trim(), None),
     };
-    let mut it = v.trim().split('.');
-    let first = it.next()?;
-    let major: u32 = first
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()?;
-    Some((major, num(it.next()), num(it.next())))
+    let pre = match suffix {
+        None => Pre::Release,
+        Some(s) => {
+            let n = s.strip_prefix("rc")?;
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Pre::Rc(n.parse().ok()?)
+        }
+    };
+    let component = |part: &str| -> Option<u32> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let mut it = numbers.split('.');
+    let major = component(it.next()?)?;
+    let minor = it.next().map_or(Some(0), component)?;
+    let patch = it.next().map_or(Some(0), component)?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
 }
 
 /// `typedb`: FAIL if the endpoint is unreachable (orchestrated/compose mode), the
@@ -629,12 +648,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_semver_tolerates_suffixes_and_short_forms() {
-        assert_eq!(parse_semver("3.12.0"), Some((3, 12, 0)));
-        assert_eq!(parse_semver("3.12"), Some((3, 12, 0)));
-        assert_eq!(parse_semver("3"), Some((3, 0, 0)));
-        assert_eq!(parse_semver("3.12.0-rc1"), Some((3, 12, 0)));
-        assert_eq!(parse_semver("nope"), None);
+    fn parse_semver_reads_rc_suffixes_and_refuses_others() {
+        assert_eq!(parse_semver("3.12.0"), Some((3, 12, 0, Pre::Release)));
+        assert_eq!(parse_semver("3.12"), Some((3, 12, 0, Pre::Release)));
+        assert_eq!(parse_semver("3"), Some((3, 0, 0, Pre::Release)));
+        assert_eq!(parse_semver("3.16.0-rc1"), Some((3, 16, 0, Pre::Rc(1))));
+        assert_eq!(parse_semver("3.16.0-rc10"), Some((3, 16, 0, Pre::Rc(10))));
+        for v in [
+            "3.16.0-alpha1",
+            "3.16.0-rc",
+            "3.16.0-rcX",
+            "3.16.0-dev",
+            "3.16.0rc1",
+            "nope",
+        ] {
+            assert_eq!(parse_semver(v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn version_status_orders_release_candidates() {
+        assert_eq!(version_status("3.16.0-rc1", "3.16.0-rc1"), Status::Ok);
+        assert_eq!(version_status("3.16.0", "3.16.0-rc1"), Status::Warn);
+        assert_eq!(version_status("3.16.0-rc2", "3.16.0-rc1"), Status::Warn);
+        assert_eq!(version_status("3.16.0-rc10", "3.16.0-rc2"), Status::Warn);
+        assert_eq!(version_status("3.16.0-rc1", "3.16.0"), Status::Fail);
+        assert_eq!(version_status("3.15.0", "3.16.0-rc1"), Status::Fail);
+        assert_eq!(version_status("3.16.0-alpha1", "3.16.0-rc1"), Status::Fail);
     }
 
     #[test]
