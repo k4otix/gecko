@@ -2660,7 +2660,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
     let up = |outcome, pid, guidance: Option<&str>| UpReport {
         mode: TypedbMode::Orchestrated,
         address: "127.0.0.1:1729".into(),
-        pinned_version: "3.15.0".into(),
+        pinned_version: "3.16.0-rc1".into(),
         outcome,
         pid,
         guidance: guidance.map(str::to_string),
@@ -2918,11 +2918,11 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
     let file = || "model.safetensors".to_string();
     let events = [
         RuntimeEventView::BringingUpTypeDb {
-            version: "3.15.0".into(),
+            version: "3.16.0-rc1".into(),
             address: "127.0.0.1:1729".into(),
         },
         RuntimeEventView::DownloadingTypeDb {
-            version: "3.15.0".into(),
+            version: "3.16.0-rc1".into(),
             archive: "typedb.tar.gz".into(),
             url: "https://example.invalid/typedb.tar.gz".into(),
         },

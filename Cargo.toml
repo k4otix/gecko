@@ -40,10 +40,10 @@ serde_yaml = "0.9"
 toml = "1"
 
 # TypeDB — 3.12+ required for parameterized `given` queries (query_with_rows).
-# Pinned to the 3.15 line: the driver's wire protocol must match the TypeDB server
-# (3.15 in CI and `gecko up`), and a newer minor driver refuses to connect to an older one.
-# Bump the driver and the server together, deliberately.
-typedb-driver = "~3.15"
+# Pinned exactly to the release candidate that matches the TypeDB server (3.16.0-rc1 in
+# CI and `gecko up`): the driver's wire protocol must match the server's, and a driver of
+# another version refuses to connect. Bump the driver and the server together, deliberately.
+typedb-driver = "=3.16.0-rc0"
 
 # Markdown / text processing
 pulldown-cmark = "0.13"

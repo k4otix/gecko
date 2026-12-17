@@ -14,9 +14,9 @@
 
 services:
   typedb:
-    # PINNED — never `:latest`. Matches orchestrated mode's PINNED_TYPEDB (3.15.0),
+    # PINNED — never `:latest`. Matches orchestrated mode's PINNED_TYPEDB (3.16.0-rc1),
     # so both paths run the same server version.
-    image: typedb/typedb:3.15.0
+    image: typedb/typedb:3.16.0-rc1
     container_name: gecko-typedb
     ports:
       - "1729:1729"

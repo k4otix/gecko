@@ -123,17 +123,13 @@ impl ConceptValue {
 /// Encodes a TypeDB value as JSON without losing precision: booleans and integers
 /// natively, a finite double as a number and a non-finite one as `"NaN"`,
 /// `"Infinity"` or `"-Infinity"`, decimals and temporal values as their exact text,
-/// and a struct as an object of its fields.
+/// a struct as an object of its fields, and a vector as an array of its components
+/// under the double rule.
 pub(crate) fn encode_value(value: &Value) -> Json {
     match value {
         Value::Boolean(b) => Json::Bool(*b),
         Value::Integer(i) => Json::from(*i),
-        Value::Double(d) => match serde_json::Number::from_f64(*d) {
-            Some(n) => Json::Number(n),
-            None if d.is_nan() => Json::from("NaN"),
-            None if *d > 0.0 => Json::from("Infinity"),
-            None => Json::from("-Infinity"),
-        },
+        Value::Double(d) => encode_double(*d),
         Value::String(s) => Json::from(s.as_str()),
         // The driver writes a fractional decimal with TypeQL's `dec` suffix.
         Value::Decimal(d) => {
@@ -144,6 +140,17 @@ pub(crate) fn encode_value(value: &Value) -> Json {
             Json::from(value.to_string())
         }
         Value::Struct(s, _) => encode_struct_fields(s.fields()),
+        Value::Vector(v) => Json::Array(v.iter().map(|&c| encode_double(f64::from(c))).collect()),
+    }
+}
+
+/// A double as a JSON number when finite, else `"NaN"`, `"Infinity"` or `"-Infinity"`.
+fn encode_double(d: f64) -> Json {
+    match serde_json::Number::from_f64(d) {
+        Some(n) => Json::Number(n),
+        None if d.is_nan() => Json::from("NaN"),
+        None if d > 0.0 => Json::from("Infinity"),
+        None => Json::from("-Infinity"),
     }
 }
 
@@ -574,6 +581,11 @@ mod tests {
                 json!("2026-11-29T13:30:05.000000250+01:00"),
             ),
             (Value::Duration(Duration::new(14, 3, 0)), json!("P1Y2M3D")),
+            (Value::Vector(vec![1.0, -0.25]), json!([1.0, -0.25])),
+            (
+                Value::Vector(vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+                json!([0.5, "NaN", "Infinity", "-Infinity"]),
+            ),
         ];
         for (value, expected) in cases {
             assert_eq!(encode_value(&value), expected, "{value}");

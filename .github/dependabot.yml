@@ -11,10 +11,11 @@ updates:
         update-types: [minor, patch]
     ignore:
       # The driver's wire protocol must match the TypeDB server version (CI service
-      # and `gecko up`); a minor driver bump alone refuses to connect. Bumped
-      # together with the server, deliberately.
+      # and `gecko up`); a driver bump alone refuses to connect. While the driver is
+      # pinned to a release candidate, even a patch update (rc to GA) is unpaired, so
+      # every driver bump is made together with the server, deliberately.
       - dependency-name: typedb-driver
-        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+        update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
 
   # GitHub Actions. Keeps the SHA-pinned actions current (Dependabot updates the
   # pin and its version comment together).
