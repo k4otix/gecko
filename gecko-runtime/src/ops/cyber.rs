@@ -812,10 +812,11 @@ impl Database {
     }
 
     /// The runtime error for a detect read's failure while `doing`: a failed graph
-    /// read is a storage failure (or a lost server), never the caller's input.
+    /// read is a lost server, a missing schema or a storage failure, never the
+    /// caller's input.
     pub(crate) fn detect_read_error(&self, err: DetectError, doing: &str) -> RuntimeError {
         match err {
-            DetectError::Epistemic(e) => self.inner.graph_error(e, doing),
+            DetectError::Epistemic(e) => self.inner.graph_error(e, &self.name, doing),
             other => self.detect_error(other, doing),
         }
     }
@@ -858,7 +859,7 @@ pub(crate) fn detect_error(
             message: format!("{doing}: {message}"),
             source: None,
         },
-        DetectError::Epistemic(e) => inner.epistemic_error(e, Some(doing)),
+        DetectError::Epistemic(e) => inner.epistemic_error(e, database, Some(doing)),
     }
 }
 

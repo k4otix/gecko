@@ -6,6 +6,7 @@ pub mod required;
 pub mod router;
 pub mod schema_apply;
 pub mod surface;
+mod unknown_label;
 pub mod write_stamp;
 
 /// The core schema text the engine applies before any extension fragment.

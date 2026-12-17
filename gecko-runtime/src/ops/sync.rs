@@ -355,6 +355,7 @@ impl Database {
         sensors::check_attack(&graph).await.map_err(|e| {
             sensor_check_error(
                 inner,
+                database,
                 e,
                 "database",
                 &format!("database {database} rejected"),
@@ -366,6 +367,7 @@ impl Database {
             .map_err(|e| {
                 sensor_check_error(
                     inner,
+                    database,
                     e,
                     "bundle_name",
                     "the bundle name was rejected",
@@ -382,6 +384,7 @@ impl Database {
             .map_err(|e| {
                 sensor_check_error(
                     inner,
+                    database,
                     e,
                     "file",
                     "sensor file rejected",
@@ -406,7 +409,7 @@ impl Database {
 
         let notices = sensors::notices(&graph, &parsed)
             .await
-            .map_err(|e| notices_error(inner, e))?;
+            .map_err(|e| notices_error(inner, database, e))?;
         for notice in &notices {
             self.observer.event(RuntimeEvent::SensorNotice {
                 message: notice.clone(),
@@ -435,32 +438,36 @@ pub(crate) fn require_cyber(extensions: &Extensions) -> Result<(), RuntimeError>
     ))
 }
 
-/// Classifies a failed read of the post-sync notices: a graph read that lost the
-/// server is unreachable, and any other failure is a storage failure.
+/// Classifies a failed read of `database`'s post-sync notices: a graph read that
+/// lost the server is unreachable, one whose schema does not match is a missing
+/// schema, and any other failure is a storage failure.
 #[cfg(feature = "cyber")]
 fn notices_error(
     inner: &crate::RuntimeInner,
+    database: &str,
     err: cyber_gecko::sensors::SensorError,
 ) -> RuntimeError {
     use cyber_gecko::sensors::SensorError;
     use gecko_extension_api::EpistemicError;
     const READING: &str = "reading the post-sync notices";
     match err {
-        SensorError::GraphRead(e @ EpistemicError::Unreachable(_)) => {
-            inner.epistemic_error(e, Some(READING))
-        }
+        SensorError::GraphRead(
+            e @ (EpistemicError::Unreachable(_) | EpistemicError::SchemaMismatch { .. }),
+        ) => inner.epistemic_error(e, database, Some(READING)),
         other => RuntimeError::storage(READING, other),
     }
 }
 
-/// Classifies a failed sensor check: a rejection is the user's input to change,
-/// `field` naming it and `rejected` leading the message; a graph read that lost the
-/// server is unreachable; and any other failed or unreadable graph read is a
-/// storage failure. `reading` names the database and the check, and the check's
-/// error is kept as the source.
+/// Classifies a failed sensor check of `database`: a rejection is the user's input
+/// to change, `field` naming it and `rejected` leading the message; a graph read
+/// that lost the server is unreachable; one whose schema does not match is a
+/// missing schema; and any other failed or unreadable graph read is a storage
+/// failure. `reading` names the database and the check, and the check's error is
+/// kept as the source.
 #[cfg(feature = "cyber")]
 fn sensor_check_error(
     inner: &crate::RuntimeInner,
+    database: &str,
     err: cyber_gecko::sensors::SensorError,
     field: &str,
     rejected: &str,
@@ -473,9 +480,9 @@ fn sensor_check_error(
             field: field.to_string(),
             message: format!("{rejected}: {reason}"),
         },
-        SensorError::GraphRead(e @ EpistemicError::Unreachable(_)) => {
-            inner.epistemic_error(e, Some(reading))
-        }
+        SensorError::GraphRead(
+            e @ (EpistemicError::Unreachable(_) | EpistemicError::SchemaMismatch { .. }),
+        ) => inner.epistemic_error(e, database, Some(reading)),
         other => RuntimeError::storage(reading, other),
     }
 }
@@ -876,6 +883,7 @@ mod tests {
             let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
             let err = sensor_check_error(
                 &inner,
+                "d",
                 SensorError::GraphRead(EpistemicError::Unreachable("refused".into())),
                 "file",
                 "sensor file rejected",
@@ -904,6 +912,7 @@ mod tests {
             let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
             let lost = notices_error(
                 &inner,
+                "d",
                 SensorError::GraphRead(EpistemicError::Unreachable("refused".into())),
             );
             match &lost {
@@ -919,9 +928,41 @@ mod tests {
             }
             let failed = notices_error(
                 &inner,
+                "d",
                 SensorError::GraphRead(EpistemicError::Storage("x".into())),
             );
             assert!(matches!(failed, RuntimeError::Storage { .. }), "{failed:?}");
+        }
+
+        #[test]
+        fn a_schema_mismatch_in_a_sensor_read_is_schema_missing() {
+            use cyber_gecko::sensors::SensorError;
+            use gecko_extension_api::EpistemicError;
+            let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
+            let mismatch = || {
+                SensorError::GraphRead(EpistemicError::SchemaMismatch {
+                    label: Some("monitored-environment".into()),
+                    message: "[INF2] Type label 'monitored-environment' not found.".into(),
+                })
+            };
+            let checked = sensor_check_error(
+                &inner,
+                "d",
+                mismatch(),
+                "file",
+                "sensor file rejected",
+                "reading database d to check the sensor file contents",
+            );
+            let notices = notices_error(&inner, "d", mismatch());
+            for err in [checked, notices] {
+                let env = err.to_envelope();
+                assert_eq!(env.code, crate::ErrorCode::SchemaMissing, "{err:?}");
+                assert!(
+                    env.message.contains("schema-init --database d"),
+                    "{}",
+                    env.message
+                );
+            }
         }
 
         #[test]
@@ -930,6 +971,7 @@ mod tests {
             let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
             let err = sensor_check_error(
                 &inner,
+                "d",
                 SensorError::Rejected("no ATT&CK".into()),
                 "database",
                 "database d rejected",
@@ -951,6 +993,7 @@ mod tests {
             let inner = crate::tests::runtime_at("127.0.0.1:1", cyber_config()).inner;
             let err = sensor_check_error(
                 &inner,
+                "d",
                 SensorError::GraphRead(EpistemicError::Storage("connection refused".into())),
                 "file",
                 "sensor file rejected",

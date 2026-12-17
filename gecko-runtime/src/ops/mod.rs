@@ -304,13 +304,13 @@ pub(crate) async fn build_epistemic_writer(
         writer
             .index_watermark()
             .await
-            .map_err(|e| inner.graph_error(e, "reading the index watermark"))
+            .map_err(|e| inner.graph_error(e, database, "reading the index watermark"))
     };
     open.reconcile_if_stale(watermark, || async {
         let reconciled = writer
             .reconcile_index()
             .await
-            .map_err(|e| inner.graph_error(e, "reconciling the semantic index"))?;
+            .map_err(|e| inner.graph_error(e, database, "reconciling the semantic index"))?;
         // A reconcile that changed nothing (the usual one after this runtime's own
         // writes moved the watermark) is logged at debug, so a long-lived server's
         // log is not one line per write.

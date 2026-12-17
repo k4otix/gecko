@@ -108,8 +108,12 @@ proven through the real sandbox against live TypeDB.
   `gecko schema-init --database <db>` (or a sync, which applies the schema first) and
   repopulate it. `gecko drop` refuses the reserved `gecko` database; delete that one with a
   TypeDB client such as TypeDB Console.
-  Every read and sync assumes the database holds the current core and mem schemas,
-  so a stale database fails with TypeDB's own error naming the unknown or changed label.
+  Every read and sync assumes the database holds the current core and mem schemas. A
+  graph read or memory write that names a type the database lacks answers `409
+  SCHEMA_MISSING`, naming the database, the label and `gecko schema-init --database <db>`;
+  the runtime's own `DbError` paths (playbook reads, the bundle and concept lists, the
+  schema read, sync and `schema-init`) still fail with TypeDB's own error naming the
+  unknown or changed label.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
@@ -872,10 +876,20 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   write that tier, so over MCP it is run with `"method": "llm-synthesis"` or
   `"external-tool"`; without one the run fails with an entrenchment violation and records
   nothing. `claim_detection` and `withdraw_claim` are held to the same policy.
-- **Cyber enabled on a database without the cyber schema.** `cyber_claim` fails with
-  `STORAGE_ERROR` (its existence check reads a type the database lacks),
-  `cyber_disposition` with `INVALID_INPUT` naming the `alert-disposition` edge, and the
-  reads with `STORAGE_ERROR`. Run `gecko schema-init` with cyber enabled.
+- **Cyber enabled on a database without the cyber schema.** Every cyber read and write
+  answers `409 SCHEMA_MISSING`, whose message names the database and `gecko schema-init
+  --database <db>` (run it with cyber enabled) and whose `details` carry the database and,
+  when known, the missing label. Two answers come first: `cyber_disposition`,
+  `cyber_detection` and `cyber_neighborhood` read the core concept before any cyber type,
+  so a nonexistent id answers `404 NOT_FOUND`; and `cyber_neighborhood` on a plain concept
+  with `edges` that leave out `technique-detection` (e.g. `?edges=uses`) reads no cyber type
+  and answers `200` with the seed alone, since a plain concept plays no STIX edge
+  (`every_cyber_op_without_the_cyber_schema_answers_by_the_table`). A failed check is not
+  remembered: after `schema-init` the same call succeeds
+  (`schema_init_clears_schema_missing`). A sensor sync is the exception: its ATT&CK check
+  reads any schema mismatch as "no ATT&CK detection strategies; sync the ATT&CK bundle
+  first", which is the remedy for a database without the cyber schema, but misleads for one
+  that holds ATT&CK under a stale cyber schema, where the remedy is to drop and re-sync.
 - **A typo elsewhere in `[extensions] enabled`** does not stop the server listing the
   cyber tools; the first cyber call reports it as `CONFIG_ERROR` on
   `extensions.enabled`, as `run` does.
@@ -1141,7 +1155,7 @@ settings parses `gecko.toml`, or its own file, itself.
   (there is no `attributed-to` hop). The overlay marks cells and filters none.
 - **No sensor file is not an error.** `/cyber/sensors` answers `200` with empty lists, and
   the matrix answers `200` with every claimed technique `unassessed` and a note. Without
-  the cyber schema both are `500 STORAGE_ERROR`; run `schema-init`.
+  the cyber schema both are `409 SCHEMA_MISSING`; run `schema-init`.
 - **`?platform=` narrows the technique list, not only the status.** Only techniques whose
   ATT&CK platforms include it are cells, as Navigator's platform filter does. A platform
   ATT&CK knows but no sensor file declares is accepted, with claimed cells `unassessed`

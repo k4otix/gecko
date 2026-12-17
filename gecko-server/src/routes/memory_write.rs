@@ -25,12 +25,13 @@ use crate::state::AppState;
 const TAG: &str = "memory";
 
 /// Errors a write through the semantic index can answer with.
-const INDEXED_WRITE_ERRORS: [&str; 8] = [
+const INDEXED_WRITE_ERRORS: [&str; 9] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
     "CONFIG_ERROR",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
@@ -38,24 +39,26 @@ const INDEXED_WRITE_ERRORS: [&str; 8] = [
 
 /// Errors a write through the semantic index that checks a belief's entrenchment
 /// tier can answer with.
-const TIERED_WRITE_ERRORS: [&str; 9] = [
+const TIERED_WRITE_ERRORS: [&str; 10] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
     "ENTRENCHMENT_VIOLATION",
     "CONFIG_ERROR",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",
 ];
 
 /// Errors a write that never touches the semantic index can answer with.
-const GRAPH_WRITE_ERRORS: [&str; 7] = [
+const GRAPH_WRITE_ERRORS: [&str; 8] = [
     "INVALID_INPUT",
     "INVALID_JSON",
     "DATABASE_NOT_FOUND",
     "CONFLICT",
+    "SCHEMA_MISSING",
     "STORAGE_ERROR",
     "TYPEDB_AUTH_FAILED",
     "TYPEDB_CONNECTION_CONFIG",

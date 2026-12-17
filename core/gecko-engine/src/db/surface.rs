@@ -17,6 +17,7 @@ use typedb_driver::Transaction;
 use typedb_driver::answer::ConceptRow;
 
 use crate::db::router::{DbError, query_failed};
+use crate::db::unknown_label::is_unknown_label;
 use crate::db::validate_schema_label;
 
 /// The belief-tier types of a schema: the root types' subtype closures and the
@@ -108,16 +109,6 @@ impl BeliefTierFingerprint {
             })
             .collect()
     }
-}
-
-/// Whether a driver error is TypeDB's unknown-type-label error.
-fn is_unknown_label(e: &typedb_driver::Error) -> bool {
-    let code = e.code();
-    if code == "INF2" || code == "INF3" {
-        return true;
-    }
-    let text = e.to_string();
-    text.contains("[INF2]") || text.contains("[INF3]")
 }
 
 /// Maps an error from the closure read: an unknown `root` is a schema error,

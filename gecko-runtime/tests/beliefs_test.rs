@@ -271,3 +271,37 @@ async fn a_cyber_claim_card_shows_the_technique_by_its_attack_id() {
     );
     assert!(!logic.fields.contains_key("body"));
 }
+
+/// Regression test: a graph read on a database that holds no GECKO schema answers
+/// `SCHEMA_MISSING`, naming the database and `schema-init`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graph_read_on_an_empty_database_is_schema_missing() {
+    let name = unique("gecko_beliefs_empty");
+    let _cleanup = Cleanup(name.clone());
+    let conn = Arc::new(SharedConnection::new(DbConfig {
+        address: LIVE.to_string(),
+        database: String::new(),
+        username: "admin".to_string(),
+        password: "password".to_string(),
+        tls: TlsMode::Disabled,
+    }));
+    conn.router(&name)
+        .ensure_database()
+        .await
+        .expect("an empty database");
+
+    let err = runtime()
+        .database(&name)
+        .belief_list(Default::default())
+        .await
+        .expect_err("no schema");
+    let env: ErrorEnvelope = err.to_envelope();
+    assert_eq!(env.code, gecko_runtime::ErrorCode::SchemaMissing, "{err:?}");
+    assert_eq!(env.details.as_ref().unwrap()["database"], name.as_str());
+    assert!(
+        env.message
+            .contains(&format!("gecko schema-init --database {name}")),
+        "{}",
+        env.message
+    );
+}

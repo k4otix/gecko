@@ -259,17 +259,22 @@ impl RuntimeInner {
         self.with_mode(RuntimeError::from_db(err, &self.address, context))
     }
 
-    /// Classifies an epistemic error from an operation on the caller's input,
-    /// `context` naming the failing operation: a lost graph server is
+    /// Classifies an epistemic error from an operation on the caller's input in
+    /// `database`, `context` naming the failing operation: a lost graph server is
     /// [`RuntimeError::TypeDbUnreachable`] with the run mode's hint, a refused
     /// input is [`RuntimeError::InvalidInput`] on the field `input` (the epistemic
-    /// layer names no field), and anything else is a storage error.
+    /// layer names no field), a schema mismatch is [`RuntimeError::SchemaMissing`],
+    /// and anything else is a storage error.
     pub(crate) fn epistemic_error(
         &self,
         err: gecko_extension_api::EpistemicError,
+        database: &str,
         context: Option<&str>,
     ) -> RuntimeError {
         match err {
+            gecko_extension_api::EpistemicError::SchemaMismatch { label, message } => {
+                schema_missing(database, label, &message, context)
+            }
             gecko_extension_api::EpistemicError::Unreachable(message) => {
                 self.db_error(DbError::Unreachable(message), context)
             }
@@ -297,16 +302,21 @@ impl RuntimeInner {
         }
     }
 
-    /// Classifies an epistemic error from a graph read the runtime makes for itself,
-    /// such as the index watermark or a reconciliation, `context` naming it: a lost
-    /// graph server is [`RuntimeError::TypeDbUnreachable`], and anything else,
-    /// a refused query included, is a storage error, never the caller's input.
+    /// Classifies an epistemic error from a graph read the runtime makes in
+    /// `database`, such as the index watermark or a reconciliation, `context`
+    /// naming it: a lost graph server is [`RuntimeError::TypeDbUnreachable`], a
+    /// schema mismatch is [`RuntimeError::SchemaMissing`], and anything else, a
+    /// refused query included, is a storage error, never the caller's input.
     pub(crate) fn graph_error(
         &self,
         err: gecko_extension_api::EpistemicError,
+        database: &str,
         context: &str,
     ) -> RuntimeError {
         match err {
+            gecko_extension_api::EpistemicError::SchemaMismatch { label, message } => {
+                schema_missing(database, label, &message, Some(context))
+            }
             gecko_extension_api::EpistemicError::Unreachable(message) => {
                 self.db_error(DbError::Unreachable(message), Some(context))
             }
@@ -618,6 +628,28 @@ impl fmt::Debug for ConnectionOpts {
             .field("password", &"[REDACTED]")
             .field("tls", &self.tls)
             .finish()
+    }
+}
+
+/// The error for `database`'s schema not matching what `context` needed, naming
+/// the mismatch the graph reported and the remedy.
+fn schema_missing(
+    database: &str,
+    label: Option<String>,
+    mismatch: &str,
+    context: Option<&str>,
+) -> RuntimeError {
+    let message = format!(
+        "the schema of database `{database}` does not match this operation ({mismatch}); \
+         run `gecko schema-init --database {database}` with the operation's extensions enabled"
+    );
+    RuntimeError::SchemaMissing {
+        database: database.to_string(),
+        label,
+        message: match context {
+            Some(context) => format!("{context}: {message}"),
+            None => message,
+        },
     }
 }
 
@@ -980,6 +1012,7 @@ pub(crate) mod tests {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::Unreachable("refused".into()),
+            "d",
             Some("reconciling the semantic index"),
         );
         let RuntimeError::TypeDbUnreachable {
@@ -1014,6 +1047,7 @@ pub(crate) mod tests {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::Storage("x".into()),
+            "d",
             None,
         );
         assert!(matches!(err, RuntimeError::Storage { .. }), "{err:?}");
@@ -1054,6 +1088,7 @@ pub(crate) mod tests {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::InvalidInput("bad".into()),
+            "d",
             None,
         );
         assert_eq!(err.to_envelope().code, ErrorCode::InvalidInput, "{err:?}");
@@ -1063,6 +1098,7 @@ pub(crate) mod tests {
         );
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::InvalidInput("bad".into()),
+            "d",
             Some("recalling"),
         );
         assert!(
@@ -1077,6 +1113,7 @@ pub(crate) mod tests {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::EntrenchmentViolation("too weak".into()),
+            "d",
             Some("superseding"),
         );
         assert_eq!(
@@ -1087,6 +1124,45 @@ pub(crate) mod tests {
         assert_eq!(err.to_string(), "superseding: too weak");
     }
 
+    /// A schema mismatch is `SCHEMA_MISSING` on the caller's path and the runtime's
+    /// own reads alike, naming the database, the label and the remedy.
+    #[test]
+    fn a_schema_mismatch_is_schema_missing_on_both_paths() {
+        use gecko_extension_api::EpistemicError;
+        let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
+        let mismatch = |label: Option<&str>| EpistemicError::SchemaMismatch {
+            label: label.map(str::to_string),
+            message: "[INF2] Type label 'attack-pattern' not found.".into(),
+        };
+        for err in [
+            rt.inner
+                .epistemic_error(mismatch(Some("attack-pattern")), "d", Some("reading x")),
+            rt.inner
+                .graph_error(mismatch(Some("attack-pattern")), "d", "reading x"),
+        ] {
+            let env = err.to_envelope();
+            assert_eq!(env.code, ErrorCode::SchemaMissing, "{err:?}");
+            assert_eq!(env.code.http_status(), 409);
+            assert!(env.message.starts_with("reading x: "), "{}", env.message);
+            assert!(
+                env.message.contains("gecko schema-init --database d"),
+                "{}",
+                env.message
+            );
+            assert!(env.message.contains("[INF2]"), "{}", env.message);
+            assert_eq!(
+                env.details,
+                Some(serde_json::json!({"database": "d", "label": "attack-pattern"}))
+            );
+        }
+        let env = rt
+            .inner
+            .epistemic_error(mismatch(None), "d", None)
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::SchemaMissing);
+        assert_eq!(env.details, Some(serde_json::json!({"database": "d"})));
+    }
+
     /// A graph read the runtime makes for itself is never the caller's input: an
     /// `InvalidInput` from it is a storage error with its context.
     #[test]
@@ -1094,6 +1170,7 @@ pub(crate) mod tests {
         let rt = runtime_at("127.0.0.1:1", GeckoConfig::default());
         let err = rt.inner.graph_error(
             gecko_extension_api::EpistemicError::InvalidInput("not a fetch".into()),
+            "d",
             "reading the index watermark",
         );
         assert_eq!(err.to_envelope().code, ErrorCode::StorageError, "{err:?}");
@@ -1103,6 +1180,7 @@ pub(crate) mod tests {
         );
         let lost = rt.inner.graph_error(
             gecko_extension_api::EpistemicError::Unreachable("gone".into()),
+            "d",
             "reading the index watermark",
         );
         assert_eq!(lost.to_envelope().code, ErrorCode::TypedbUnreachable);

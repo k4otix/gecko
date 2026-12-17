@@ -25,6 +25,7 @@ use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::db::router::{DbError, GraphHandle, TypeDbRouter, classify, query_failed};
+use crate::db::unknown_label::schema_mismatch;
 use crate::db::write_stamp::{graph_datetime, resolve_write_stamp, unresolved_stamp};
 
 /// A [`GraphStore`] backed by a TypeDB connection.
@@ -119,7 +120,7 @@ impl RouterGraphStore {
         match err {
             GraphOpError::Driver(e) => match handle.connection_failure(&e) {
                 Some(failure) => self.epistemic_error(failure),
-                None => store_err(e),
+                None => schema_mismatch(&e).unwrap_or_else(|| store_err(e)),
             },
             GraphOpError::Refused(e) => e,
         }
@@ -385,7 +386,7 @@ impl TransactionReader {
             GraphOpError::Driver(e) => match self.handle.connection_failure(&e) {
                 Some(DbError::Unreachable(message)) => EpistemicError::Unreachable(message),
                 Some(other) => store_err(other),
-                None => store_err(e),
+                None => schema_mismatch(&e).unwrap_or_else(|| store_err(e)),
             },
             GraphOpError::Refused(e) => e,
         }
@@ -430,10 +431,13 @@ impl TxReader<'_> {
     /// reports it to its router.
     fn op_error(err: GraphOpError) -> EpistemicError {
         match err {
-            GraphOpError::Driver(e) => match classify(*e, DbError::Query) {
-                DbError::Unreachable(message) => EpistemicError::Unreachable(message),
-                other => store_err(other),
-            },
+            GraphOpError::Driver(e) => {
+                let mismatch = schema_mismatch(&e);
+                match classify(*e, DbError::Query) {
+                    DbError::Unreachable(message) => EpistemicError::Unreachable(message),
+                    other => mismatch.unwrap_or_else(|| store_err(other)),
+                }
+            }
             GraphOpError::Refused(e) => e,
         }
     }
@@ -526,6 +530,23 @@ async fn collect_documents(answer: QueryAnswer) -> Result<Vec<serde_json::Value>
 mod tests {
     use super::*;
     use crate::db::router::DbConfig;
+
+    /// A borrowed transaction's reader maps an unknown label to a schema mismatch
+    /// and a refused connection to a lost server.
+    #[test]
+    fn a_borrowed_transaction_reader_classifies_unknown_labels_and_lost_servers() {
+        let unknown = typedb_driver::Error::Other("[INF2] Type label 'x' not found.".into());
+        let err = TxReader::op_error(GraphOpError::Driver(Box::new(unknown)));
+        assert!(
+            matches!(&err, EpistemicError::SchemaMismatch { label: Some(l), .. } if l == "x"),
+            "{err:?}"
+        );
+        let refused = typedb_driver::Error::Connection(
+            typedb_driver::error::ConnectionError::ConnectionRefusedNetworking,
+        );
+        let err = TxReader::op_error(GraphOpError::Driver(Box::new(refused)));
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    }
 
     #[test]
     fn a_placeholder_reaching_the_driver_unresolved_is_refused() {

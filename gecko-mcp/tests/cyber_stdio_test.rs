@@ -419,3 +419,31 @@ async fn cyber_revise_disposition_round_trip_over_stdio() {
     assert_ne!(revised["belief_id"], verdict["belief_id"], "{revised}");
     client.cancel().await.expect("client closes");
 }
+
+/// Regression test: a cyber tool on a database without the cyber schema fails with
+/// `SCHEMA_MISSING`, naming the database and `schema-init`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cyber_tool_without_the_cyber_schema_is_schema_missing() {
+    let rig = Rig::with(Settings {
+        extensions: r#"["cyber"]"#.to_string(),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_cyber_noschema");
+    common::setup(&rig, &db).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let result = call(&client, "cyber_coverage_gaps", json!({})).await;
+    assert_eq!(common::error_code(&result), "SCHEMA_MISSING");
+    let body = common::error_body(&result);
+    assert_eq!(
+        body["error"]["details"]["database"],
+        db.name.as_str(),
+        "{body}"
+    );
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("gecko schema-init --database {}", db.name)),
+        "{message}"
+    );
+    client.cancel().await.expect("client closes");
+}

@@ -176,7 +176,7 @@ impl MemSession {
         let chunks = reader
             .recall(&ctx, query, ContextBudget { max_chunks })
             .await
-            .map_err(|e| db.inner.epistemic_error(e, Some("recalling")))?;
+            .map_err(|e| db.inner.epistemic_error(e, &db.name, Some("recalling")))?;
         Ok(RecallOutcome {
             database: db.name.clone(),
             actor: db.actor.as_str().to_string(),

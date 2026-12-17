@@ -192,24 +192,6 @@ async fn a_cyber_read_on_a_lost_server_is_unreachable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cyber_read_without_the_cyber_schema_is_a_storage_error() {
-    let name = unique("gecko_cyber_noschema");
-    let _cleanup = Cleanup(name.clone());
-    runtime_at(LIVE, config(&[]))
-        .database(&name)
-        .schema_init(None)
-        .await
-        .expect("core schema");
-
-    let err = cyber_runtime()
-        .database(&name)
-        .coverage_gaps()
-        .await
-        .expect_err("no cyber schema");
-    assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn cyber_sensors_lists_the_walkthrough_sensors() {
     let name = unique("gecko_cyber_sensors");
     let _cleanup = Cleanup(name.clone());
@@ -629,36 +611,186 @@ mod writes {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn writes_without_the_cyber_schema_fail_by_kind() {
-        let name = unique("gecko_cyber_noschema_w");
-        let _cleanup = Cleanup(name.clone());
-        let core = runtime_at(LIVE, config(&[])).database(&name);
+    /// A cyber runtime over a database holding the core and mem schemas and the
+    /// sample detections, but not the cyber schema.
+    async fn core_only(name: &str) -> Database {
+        let core = runtime_at(LIVE, config(&[])).database(name);
         core.schema_init(None).await.expect("core schema");
         core.sync_okf(&repo("extensions/cyber-gecko/sample-bundle"))
             .await
             .expect("sync the sample detections");
-        let s = cyber_runtime().database(&name).mem_session();
+        cyber_runtime().database(name)
+    }
 
-        let err = s
-            .claim(claim_opts(
-                "detections/encoded_powershell",
-                "T1059.001",
-                vec![],
-            ))
+    /// The error a database without the cyber schema answers: `SCHEMA_MISSING`,
+    /// naming the database and the remedy.
+    fn assert_schema_missing(what: &str, err: &RuntimeError, name: &str) {
+        let env = err.to_envelope();
+        assert_eq!(env.code, ErrorCode::SchemaMissing, "{what}: {err:?}");
+        assert_eq!(env.details.as_ref().unwrap()["database"], name, "{what}");
+        assert!(
+            env.message
+                .contains(&format!("gecko schema-init --database {name}")),
+            "{what}: {}",
+            env.message
+        );
+    }
+
+    /// Regression test: every cyber read and write against a database without the
+    /// cyber schema. Operations reading the core concept first answer
+    /// 404 for a missing id; a STIX-only walk from a plain concept reads no cyber
+    /// type and answers with the seed alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_cyber_op_without_the_cyber_schema_answers_by_the_table() {
+        use gecko_runtime::{
+            DetectionOpts, MatrixOpts, NeighborhoodOpts, PromoteClaimOpts, ReviseDispositionOpts,
+            StixCatalogOpts,
+        };
+        let name = unique("gecko_cyber_noschema");
+        let _cleanup = Cleanup(name.clone());
+        let db = core_only(&name).await;
+        let s = db.mem_session();
+        const LOGIC: &str = "detections/encoded_powershell";
+        const MISSING: &str = "detections/missing";
+        let window = || PrecisionWindow::new(86_400).unwrap();
+        let detection = || DetectionOpts {
+            window: None,
+            as_of: None,
+            known_at: None,
+        };
+
+        let missing = |what: &str, r: Result<(), RuntimeError>| {
+            assert_schema_missing(what, &r.expect_err(what), &name)
+        };
+        missing(
+            "claim",
+            s.claim(claim_opts(LOGIC, "T1059.001", vec![]))
+                .await
+                .map(drop),
+        );
+        missing(
+            "promote_claim",
+            s.promote_claim(PromoteClaimOpts {
+                belief_id: "mem/bel/x".into(),
+                method: DerivationMethod::LlmSynthesis,
+                confidence: 0.8,
+                evidence: vec![],
+                visibility: None,
+                reason: "r".into(),
+                source: tool("cyber_promote_claim"),
+            })
             .await
-            .expect_err("no cyber schema");
-        assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
-        match s
+            .map(drop),
+        );
+        missing(
+            "revise_disposition",
+            s.revise_disposition(ReviseDispositionOpts {
+                belief_id: "mem/bel/x".into(),
+                verdict: DetectionVerdict::TruePositive,
+                method: DerivationMethod::ExternalTool,
+                evidence: vec![],
+                visibility: None,
+                reason: "r".into(),
+                source: tool("cyber_revise_disposition"),
+            })
+            .await
+            .map(drop),
+        );
+        missing(
+            "disposition",
+            s.disposition(disposition_opts(LOGIC)).await.map(drop),
+        );
+        missing(
+            "cyber_stix",
+            db.cyber_stix(StixCatalogOpts::default()).await.map(drop),
+        );
+        missing("coverage_gaps", db.coverage_gaps().await.map(drop));
+        missing("blinded", db.blinded().await.map(drop));
+        missing("recommend_sources", db.recommend_sources().await.map(drop));
+        missing(
+            "precision",
+            db.precision(PrecisionOpts {
+                logic_id: LOGIC.into(),
+                window: window(),
+            })
+            .await
+            .map(drop),
+        );
+        missing("cyber_sensors", db.cyber_sensors().await.map(drop));
+        missing(
+            "cyber_matrix",
+            db.cyber_matrix(MatrixOpts::default()).await.map(drop),
+        );
+        missing(
+            "cyber_navigator",
+            db.cyber_navigator(MatrixOpts::default()).await.map(drop),
+        );
+        missing(
+            "cyber_detections",
+            db.cyber_detections(detection()).await.map(drop),
+        );
+        missing(
+            "cyber_detection",
+            db.cyber_detection(LOGIC, detection()).await.map(drop),
+        );
+        missing(
+            "cyber_neighborhood",
+            db.cyber_neighborhood(LOGIC, NeighborhoodOpts::default())
+                .await
+                .map(drop),
+        );
+
+        let not_found = |what: &str, r: Result<(), RuntimeError>| {
+            let err = r.expect_err(what);
+            assert_eq!(code(&err), ErrorCode::NotFound, "{what}: {err:?}");
+        };
+        not_found(
+            "disposition",
+            s.disposition(disposition_opts(MISSING)).await.map(drop),
+        );
+        not_found(
+            "cyber_detection",
+            db.cyber_detection(MISSING, detection()).await.map(drop),
+        );
+        not_found(
+            "cyber_neighborhood",
+            db.cyber_neighborhood(MISSING, NeighborhoodOpts::default())
+                .await
+                .map(drop),
+        );
+
+        let walk = db
+            .cyber_neighborhood(
+                LOGIC,
+                NeighborhoodOpts {
+                    edges: Some("uses".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a STIX-only walk from a plain concept reads no cyber type");
+        assert_eq!(walk.nodes.len(), 1, "{walk:?}");
+        assert!(walk.edges.is_empty(), "{walk:?}");
+    }
+
+    /// Regression test: once `schema-init` applies the cyber schema, the write
+    /// that answered `SCHEMA_MISSING` succeeds, since a failed live check is not
+    /// remembered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn schema_init_clears_schema_missing() {
+        let name = unique("gecko_cyber_noschema_init");
+        let _cleanup = Cleanup(name.clone());
+        let db = core_only(&name).await;
+        let s = db.mem_session();
+        let err = s
             .disposition(disposition_opts("detections/encoded_powershell"))
             .await
-            .expect_err("no cyber schema")
-        {
-            RuntimeError::InvalidInput { message, .. } => {
-                assert!(message.contains("alert-disposition"), "{message}");
-            }
-            other => panic!("expected InvalidInput, got {other:?}"),
-        }
+            .expect_err("no cyber schema");
+        assert_schema_missing("disposition", &err, &name);
+        db.schema_init(None).await.expect("schema with cyber");
+        s.disposition(disposition_opts("detections/encoded_powershell"))
+            .await
+            .expect("the verdict is recorded once the schema is there");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1435,24 +1567,6 @@ mod matrix_reads {
         assert_eq!(status(&m, "T1059.001"), CellStatus::Unassessed);
         assert!(m.matrix.declared_platforms.is_empty());
         assert_eq!(m.matrix.notes.len(), 1, "{:?}", m.matrix.notes);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn matrix_without_the_cyber_schema_is_a_storage_error() {
-        let name = unique("gecko_cyber_matrix_noschema");
-        let _cleanup = Cleanup(name.clone());
-        runtime_at(LIVE, config(&[]))
-            .database(&name)
-            .schema_init(None)
-            .await
-            .expect("core schema");
-
-        let err = cyber_runtime()
-            .database(&name)
-            .cyber_matrix(MatrixOpts::default())
-            .await
-            .expect_err("no cyber schema");
-        assert_eq!(code(&err), ErrorCode::StorageError, "{err:?}");
     }
 
     fn invalid_platform(err: RuntimeError) -> String {

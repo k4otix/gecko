@@ -39,4 +39,20 @@ pub enum EpistemicError {
     /// An id or enum string could not be parsed against the schema contract.
     #[error("parse error: {0}")]
     Parse(String),
+
+    /// The graph's schema lacks a type the operation needs, or defines it other than
+    /// declared. `label` names the type when known; `message` says what failed.
+    #[error("the database schema does not match {}: {message}", the_type(label.as_deref()))]
+    SchemaMismatch {
+        label: Option<String>,
+        message: String,
+    },
+}
+
+/// "the type `<label>`", or "a type the operation needs" when no label is known.
+fn the_type(label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("the type `{label}`"),
+        None => "a type the operation needs".to_string(),
+    }
 }

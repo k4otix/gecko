@@ -82,6 +82,8 @@ struct RecordingGraphStore {
     fail_read: bool,
     /// When set, every `read` fails as a lost server.
     unreachable_read: bool,
+    /// When set, every `read` fails as a schema mismatch.
+    mismatch_read: bool,
 }
 impl RecordingGraphStore {
     fn failing() -> Self {
@@ -122,6 +124,12 @@ impl GraphReader for RecordingGraphStore {
         if self.unreachable_read {
             return Err(EpistemicError::Unreachable("connection reset".into()));
         }
+        if self.mismatch_read {
+            return Err(EpistemicError::SchemaMismatch {
+                label: Some("probe-link".into()),
+                message: "[INF2] Type label 'probe-link' not found.".into(),
+            });
+        }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
         }
@@ -142,6 +150,12 @@ impl GraphReader for RecordingGraphStore {
         self.read_rows_calls.lock().unwrap().push(rows.to_vec());
         if self.unreachable_read {
             return Err(EpistemicError::Unreachable("connection reset".into()));
+        }
+        if self.mismatch_read {
+            return Err(EpistemicError::SchemaMismatch {
+                label: Some("probe-link".into()),
+                message: "[INF2] Type label 'probe-link' not found.".into(),
+            });
         }
         if self.fail_read {
             return Err(EpistemicError::Storage("read failed".into()));
@@ -1487,6 +1501,57 @@ mod edges {
         assert_eq!(op.expect_rows, Some(1));
     }
 
+    /// A failed schema read keeps its own class: a mismatch stays a mismatch and a
+    /// storage failure stays a storage failure, never the caller's input.
+    #[tokio::test]
+    async fn live_check_passes_a_read_error_through_with_its_class() {
+        let write = |store: RecordingGraphStore| async move {
+            let store = Arc::new(store);
+            let h = writer_over(&store).edge_writer_for("probe-ext").unwrap();
+            h.assert_belief_with_edges(
+                &ctx(),
+                belief(),
+                &[],
+                DerivationMethod::TypeJoin,
+                &[probe_edge("c/a", "t/1", "yes")],
+            )
+            .await
+            .expect_err("a failed live check refuses the write")
+        };
+        let e = write(RecordingGraphStore {
+            mismatch_read: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            matches!(&e, EpistemicError::SchemaMismatch { label: Some(l), message }
+                if l == "probe-link" && message.contains("[INF2]")),
+            "{e:?}"
+        );
+        let e = write(RecordingGraphStore {
+            fail_read: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(matches!(&e, EpistemicError::Storage(_)), "{e:?}");
+    }
+
+    /// An edge the registry refuses is the caller's input, refused before any
+    /// schema read.
+    #[tokio::test]
+    async fn a_caller_edge_error_stays_invalid_input() {
+        let store = passing_store();
+        let h = writer_over(&store).edge_writer_for("probe-ext").unwrap();
+        let mut edge = probe_edge("c/a", "t/1", "yes");
+        edge.players.push(("probe-nobody".into(), s("x")));
+        let e = h
+            .assert_belief_with_edges(&ctx(), belief(), &[], DerivationMethod::TypeJoin, &[edge])
+            .await
+            .expect_err("an unknown role is refused");
+        assert!(invalid_input(e).contains("probe-nobody"));
+        assert_eq!(*store.reads.lock().unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn live_check_runs_once_and_failures_are_not_cached() {
         let checks = tql::belief_edge_schema_reads(&PROBE_DECLS[0]).len();
@@ -1521,7 +1586,11 @@ mod edges {
                 )
                 .await
                 .expect_err("a failed live check refuses the write");
-            assert!(invalid_input(e).contains("probe-link"));
+            assert!(
+                matches!(&e, EpistemicError::SchemaMismatch { label: None, message }
+                    if message.starts_with("belief edge `probe-link` needs `probe-link` relates")),
+                "{e:?}"
+            );
             assert!(store.writes.lock().unwrap().is_empty());
             assert!(
                 *store.reads.lock().unwrap() > before,

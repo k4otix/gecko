@@ -338,11 +338,12 @@ impl MemSession {
         let db = self.database();
         db.write_policy()
             .check_method(method)
-            .map_err(|e| db.inner.epistemic_error(e, None))
+            .map_err(|e| db.inner.epistemic_error(e, &db.name, None))
     }
 
     fn epistemic(&self, e: EpistemicError, doing: &str) -> RuntimeError {
-        self.database().inner.epistemic_error(e, Some(doing))
+        let db = self.database();
+        db.inner.epistemic_error(e, &db.name, Some(doing))
     }
 
     /// Records an episode.
