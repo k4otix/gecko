@@ -18,6 +18,18 @@ const TAG: &str = "playbooks";
 pub struct PlaybookListQuery {
     /// Only the playbooks this bundle contains.
     pub bundle: Option<String>,
+    /// Only the playbooks whose concept id starts with this, case-sensitively; at
+    /// most 256 chars. Must not be blank.
+    pub prefix: Option<String>,
+    /// Only the playbooks whose concept id, title or description contains this,
+    /// ignoring case; at most 256 chars. Must not be blank.
+    pub q: Option<String>,
+    /// Only the playbooks with this OKF status, exactly; `stable` also matches a
+    /// playbook with none, since absence means stable. Must not be blank.
+    pub okf_status: Option<String>,
+    /// `true`: only the playbooks whose `stale_after` is at or before now; `false`:
+    /// only those with no `stale_after` or one after now.
+    pub stale: Option<bool>,
     /// The page size; the runtime's default when absent.
     pub limit: Option<NonZeroUsize>,
     /// The `next_cursor` of the previous page.
@@ -69,9 +81,12 @@ async fn list(
 ) -> ApiResult<PlaybookListOutcome> {
     let opts = PlaybookListOpts {
         bundle: q.bundle,
+        prefix: q.prefix,
+        q: q.q,
+        okf_status: q.okf_status,
+        stale: q.stale,
         limit: q.limit,
         cursor: q.cursor,
-        ..PlaybookListOpts::default()
     };
     Ok(ApiJson(db.playbook_list(opts).await?))
 }

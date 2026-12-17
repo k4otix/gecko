@@ -50,6 +50,45 @@ async fn query(cfg: ServerConfig, name: &str, body: Value) -> (u16, Value) {
     .await
 }
 
+/// Each playbook filter narrows the list over HTTP, and a bad one is refused.
+#[tokio::test]
+async fn playbook_filters_narrow_over_http() {
+    let (name, _guard) = synced().await;
+    let ids = |body: &Value| -> Vec<String> {
+        body["playbooks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}"))
+            .iter()
+            .map(|p| p["concept_id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    let both = ["playbooks/hello_js", "playbooks/mem_recall_demo"];
+    for (tail, want) in [
+        ("playbooks?prefix=playbooks/hello", &both[..1]),
+        ("playbooks?q=RECALL", &both[1..]),
+        ("playbooks?okf_status=deprecated", &[][..]),
+        ("playbooks?stale=true", &[][..]),
+        ("playbooks?okf_status=stable", &both[..]),
+    ] {
+        let (status, body) = get(&name, tail).await;
+        assert_eq!(status, 200, "{tail}: {body}");
+        assert_eq!(ids(&body), want, "{tail}");
+    }
+    let over = "x".repeat(257);
+    for tail in [
+        "playbooks?prefix=".to_string(),
+        "playbooks?q=".to_string(),
+        "playbooks?okf_status=".to_string(),
+        "playbooks?stale=maybe".to_string(),
+        format!("playbooks?prefix={over}"),
+        format!("playbooks?q={over}"),
+    ] {
+        let (status, body) = get(&name, &tail).await;
+        assert_eq!(status, 400, "{tail}: {body}");
+        assert_eq!(body["error"]["code"], "INVALID_INPUT", "{tail}");
+    }
+}
+
 #[tokio::test]
 async fn lists_and_reads_a_playbook() {
     let (name, _guard) = synced().await;

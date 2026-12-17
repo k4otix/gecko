@@ -29,16 +29,17 @@ use gecko_runtime::{
     DownReport, DownStatus, DropOutcome, Entrenchment, ErrorCode, ErrorEnvelope, ExecutionFailure,
     ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd, MissingLogSource,
     ModelFetchOutcome, ModelFetchStatus, NodeKind, Origin, OriginLink, PlaybookDetail,
-    PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
-    PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome, ProvenanceView,
-    QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking, RememberOutcome,
-    RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView, RetrievalView,
-    ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError, RuntimeEventView,
-    SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome, SourceRecommendation,
-    SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome, SubTechniqueCount,
-    SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView, SyncOkfOutcome, SyncResult,
-    SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory, UndetectedTechnique,
-    UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification, Visibility, Watermark,
+    PlaybookLifecycle, PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision,
+    PrecisionOutcome, PromoteClaimOutcome, PromoteClaimReply, ProvNode, ProvenanceOutcome,
+    ProvenanceView, QueryOutcome, QueryPayload, RecallChunk, RecallOutcome, RecallRanking,
+    RememberOutcome, RestsOnOutcome, RetiredTechnique, RetractOutcome, RetractionView,
+    RetrievalView, ReviseDispositionOutcome, ReviseDispositionReply, RunOutcome, RuntimeError,
+    RuntimeEventView, SchemaInitOutcome, SchemaOutcome, SensorRow, Sensors, SensorsOutcome,
+    SourceRecommendation, SourceRecommendationOutcome, SourceStep, StaleComponent, StatusOutcome,
+    SubTechniqueCount, SupersedeMode, SupersedeOutcome, SupersessionLink, SurfacedView,
+    SyncOkfOutcome, SyncResult, SyncSensorsOutcome, SyncStixOutcome, TacticCoverage, TypeCategory,
+    UndetectedTechnique, UnfixableClaim, UnfixableReason, UpReport, UpStatus, Verification,
+    Visibility, Watermark,
 };
 use gecko_runtime::{
     CellStatus, ClaimCell, ClaimsBasis, Matrix, MatrixBasis, MatrixCell, MatrixOutcome, MatrixRow,
@@ -2594,6 +2595,35 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             }),
         );
     }
+    let lifecycles = [
+        PlaybookLifecycle {
+            okf_status: Some("deprecated".into()),
+            superseded_by: strings(&["playbooks/new"]),
+            stale_after: Some(at("2026-12-01T00:00:00Z")),
+            is_stale: true,
+        },
+        PlaybookLifecycle {
+            okf_status: None,
+            superseded_by: Vec::new(),
+            stale_after: None,
+            is_stale: true,
+        },
+    ];
+    for lifecycle in lifecycles {
+        add("PlaybookLifecycle", v(&lifecycle));
+        add(
+            "RunOutcome",
+            v(RunOutcome {
+                database: db(),
+                run_id: run(),
+                actor: actor(),
+                concept_id: "playbooks/old".into(),
+                extensions: Vec::new(),
+                execution: executions().remove(0),
+                lifecycle: Some(lifecycle),
+            }),
+        );
+    }
 
     out.extend(job_fixtures());
     out
@@ -3268,6 +3298,7 @@ fn required_fields_match_the_wire() {
     for name in [
         "ExecutionOutcome",
         "RunOutcome",
+        "PlaybookLifecycle",
         "BeliefRow",
         "PlaybookSummary",
         "BundleInfo",

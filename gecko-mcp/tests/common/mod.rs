@@ -195,6 +195,15 @@ pub async fn setup(rig: &Rig, db: &TestDb) {
     handle.sync_okf(&rig.okf_dir).await.expect("sync");
 }
 
+/// Syncs the bundle at `bundle` into `db`, in process, as [`setup`] does.
+pub async fn sync_bundle(db: &TestDb, bundle: &std::path::Path) {
+    let rt = GeckoRuntime::new(GeckoConfig::default(), live_conn());
+    rt.database(db.name.clone())
+        .sync_okf(bundle)
+        .await
+        .expect("sync");
+}
+
 /// The `gecko-mcp` binary with the rig's config and cache, `db`, `args` and `env`.
 /// The parent's `GECKO_TYPEDB_PASSWORD` is never inherited, and the child logs only
 /// warnings.
