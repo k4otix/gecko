@@ -245,16 +245,15 @@ pub enum UnfixableReason {
     NoAnalytic,
 }
 
-/// A detection's true-positive precision over a trailing window.
+/// A detection's true-positive precision over a trailing window, with its verdicts split
+/// by entrenchment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Precision {
     pub logic_id: String,
     pub window_seconds: u64,
-    pub true_positives: u64,
-    pub false_positives: u64,
-    /// `None` when the window holds no true or false positive.
-    pub precision: Option<f64>,
+    #[serde(flatten)]
+    pub counts: RulePrecision,
 }
 
 #[cfg(test)]
@@ -364,14 +363,44 @@ mod tests {
         let p = Precision {
             logic_id: "detections/d".into(),
             window_seconds: 60,
-            true_positives: 0,
-            false_positives: 0,
-            precision: None,
+            counts: RulePrecision::default(),
         };
+        let none = json!({ "true_positives": 0, "false_positives": 0, "benign_true": 0,
+                           "precision": null });
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
             json!({ "logic_id": "detections/d", "window_seconds": 60, "true_positives": 0,
-                    "false_positives": 0, "precision": null })
+                    "false_positives": 0, "benign_true": 0, "precision": null,
+                    "human_verified": none, "not_human_verified": none,
+                    "by_entrenchment": [] })
+        );
+    }
+
+    #[test]
+    fn a_tier_row_writes_its_entrenchment_in_kebab_case() {
+        let named = TierCounts {
+            entrenchment: Some(Entrenchment::UserStated),
+            counts: VerdictCounts {
+                true_positives: 1,
+                ..Default::default()
+            },
+        };
+        let value = serde_json::to_value(&named).unwrap();
+        assert_eq!(
+            value,
+            json!({ "entrenchment": "user-stated", "true_positives": 1, "false_positives": 0,
+                    "benign_true": 0, "precision": null })
+        );
+        assert_eq!(serde_json::from_value::<TierCounts>(value).unwrap(), named);
+        let untiered = TierCounts {
+            entrenchment: None,
+            counts: VerdictCounts::default(),
+        };
+        let value = serde_json::to_value(&untiered).unwrap();
+        assert_eq!(value["entrenchment"], Value::Null);
+        assert_eq!(
+            serde_json::from_value::<TierCounts>(value).unwrap(),
+            untiered
         );
     }
 
@@ -633,16 +662,46 @@ pub struct DetectionBasis {
     pub sensors: ReferenceBasis,
 }
 
-/// A rule's verdict counts over the window and its precision, TP / (TP + FP);
-/// `benign_true` is counted but excluded from the denominator.
+/// Verdict counts and their precision, TP / (TP + FP); `benign_true` is counted but
+/// excluded from the denominator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RulePrecision {
+pub struct VerdictCounts {
     pub true_positives: u64,
     pub false_positives: u64,
     pub benign_true: u64,
-    /// `None` when the window holds no true or false positive.
+    /// `None` when there is no true or false positive.
     pub precision: Option<f64>,
+}
+
+/// The verdicts whose belief holds one entrenchment tier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TierCounts {
+    /// `None` for a verdict belief with no entrenchment.
+    #[serde(default, with = "gecko_extension_api::kebab::option")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "Option<gecko_extension_api::kebab::KebabEntrenchment>")
+    )]
+    pub entrenchment: Option<Entrenchment>,
+    #[serde(flatten)]
+    pub counts: VerdictCounts,
+}
+
+/// A rule's verdict counts over the window: the totals, split once into human-verified
+/// (`user-stated` or `axiom`) and every other verdict, and again by entrenchment tier.
+/// Each split sums to the totals.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RulePrecision {
+    #[serde(flatten)]
+    pub totals: VerdictCounts,
+    pub human_verified: VerdictCounts,
+    /// Every verdict not human-verified, untiered ones included.
+    pub not_human_verified: VerdictCounts,
+    /// The tiers holding a verdict, strongest first, untiered (`null`) last.
+    pub by_entrenchment: Vec<TierCounts>,
 }
 
 /// A claim holding at the point, as a rule's list row shows its strongest.

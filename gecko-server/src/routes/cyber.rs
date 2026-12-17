@@ -331,7 +331,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/db/{db}/cyber/precision",
         Op {
             id: "cyberPrecision",
-            summary: "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader",
+            summary: "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader, split by entrenchment tier",
             tag: TAG,
             errors: &READ_ERRORS,
         },

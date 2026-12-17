@@ -882,6 +882,27 @@ pub(crate) fn is_human_verified(e: Option<Entrenchment>) -> bool {
     matches!(e, Some(Entrenchment::UserStated | Entrenchment::Axiom))
 }
 
+/// The `entrenchment` of a fetched row: `None` when absent or null; a non-string value or
+/// an unknown tier is malformed.
+pub(crate) fn entrenchment(row: &Value) -> Result<Option<Entrenchment>, DetectError> {
+    match row.get("entrenchment") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) => Entrenchment::from_str(e)
+            .map(Some)
+            .ok_or_else(|| DetectError::Malformed(format!("an unknown entrenchment `{e}`: {row}"))),
+        Some(other) => Err(DetectError::Malformed(format!(
+            "an entrenchment that is not a string `{other}`: {row}"
+        ))),
+    }
+}
+
+/// The `verdict` of a fetched row; a missing or unknown verdict is malformed.
+pub(crate) fn parse_verdict(row: &Value) -> Result<DetectionVerdict, DetectError> {
+    let v = field(row, "verdict")?;
+    DetectionVerdict::from_str(&v)
+        .ok_or_else(|| DetectError::Malformed(format!("an unknown verdict `{v}`: {row}")))
+}
+
 /// The pattern that skips `$var` when it has `retired-at`, `revoked true` or
 /// `deprecated true`. `var` is a variable name from this module, never a value.
 fn live(var: &str) -> String {
@@ -1580,7 +1601,7 @@ pub async fn precision(
                        true == holds-at($bel, $now); \
                        let $t in held-since($bel, $now); $t >= $cut; \
                        {} \
-                 fetch {{ \"verdict\": $v }};",
+                 fetch {{ \"verdict\": $v, \"entrenchment\": $bel.entrenchment }};",
                 visible_to_actor("$bel", "v", "actor")
             ),
             &["l".into(), "cut".into(), "now".into(), "actor".into()],
@@ -1593,30 +1614,77 @@ pub async fn precision(
         )
         .await?;
 
-    let mut true_positives = 0u64;
-    let mut false_positives = 0u64;
-    for row in &rows {
-        match row.get("verdict").and_then(Value::as_str) {
-            Some("true-positive") => true_positives += 1,
-            Some("false-positive") => false_positives += 1,
-            // benign-true is neither a true nor a false positive; excluded.
-            _ => {}
-        }
-    }
+    let verdicts = rows
+        .iter()
+        .map(|row| Ok((parse_verdict(row)?, entrenchment(row)?)))
+        .collect::<Result<Vec<_>, DetectError>>()?;
 
     Ok(Precision {
         logic_id,
         window_seconds: window,
-        true_positives,
-        false_positives,
-        precision: precision_ratio(true_positives, false_positives),
+        counts: rule_precision(verdicts),
     })
 }
 
+/// The counts of `verdicts`, each paired with its belief's entrenchment: the totals,
+/// the human-verified and other subtotals, and one row per tier present, strongest
+/// first, untiered last.
+pub(crate) fn rule_precision(
+    verdicts: impl IntoIterator<Item = (DetectionVerdict, Option<Entrenchment>)>,
+) -> RulePrecision {
+    // Indexed by strength (`llm` = 0 … `axiom` = 4); slot 5 holds untiered verdicts.
+    let mut tiers = [VerdictCounts::default(); 6];
+    let mut p = RulePrecision::default();
+    for (verdict, tier) in verdicts {
+        let slot = tier.map_or(5, |e| usize::from(e.strength()));
+        let subtotal = if is_human_verified(tier) {
+            &mut p.human_verified
+        } else {
+            &mut p.not_human_verified
+        };
+        for c in [&mut p.totals, subtotal, &mut tiers[slot]] {
+            match verdict {
+                DetectionVerdict::TruePositive => c.true_positives += 1,
+                DetectionVerdict::FalsePositive => c.false_positives += 1,
+                DetectionVerdict::BenignTrue => c.benign_true += 1,
+            }
+        }
+    }
+    for c in [
+        &mut p.totals,
+        &mut p.human_verified,
+        &mut p.not_human_verified,
+    ] {
+        c.precision = precision_ratio(c);
+    }
+    let order = [
+        Some(Entrenchment::Axiom),
+        Some(Entrenchment::UserStated),
+        Some(Entrenchment::ToolDerived),
+        Some(Entrenchment::Inferred),
+        Some(Entrenchment::Llm),
+        None,
+    ];
+    p.by_entrenchment = order
+        .into_iter()
+        .filter_map(|entrenchment| {
+            let mut counts = tiers[entrenchment.map_or(5, |e| usize::from(e.strength()))];
+            (counts.true_positives + counts.false_positives + counts.benign_true > 0).then(|| {
+                counts.precision = precision_ratio(&counts);
+                TierCounts {
+                    entrenchment,
+                    counts,
+                }
+            })
+        })
+        .collect();
+    p
+}
+
 /// Precision = TP / (TP + FP); `None` when there are no positives to score.
-fn precision_ratio(true_positives: u64, false_positives: u64) -> Option<f64> {
-    let denom = true_positives + false_positives;
-    (denom > 0).then(|| true_positives as f64 / denom as f64)
+fn precision_ratio(c: &VerdictCounts) -> Option<f64> {
+    let denom = c.true_positives + c.false_positives;
+    (denom > 0).then(|| c.true_positives as f64 / denom as f64)
 }
 
 // ── argument + graph helpers ────────────────────────────────────────────────
@@ -2562,12 +2630,203 @@ mod tests {
         );
     }
 
-    #[test]
-    fn precision_ratio_scores_positives() {
-        assert_eq!(precision_ratio(3, 1), Some(0.75));
-        assert_eq!(precision_ratio(0, 0), None);
-        assert_eq!(precision_ratio(2, 0), Some(1.0));
-        assert_eq!(precision_ratio(0, 4), Some(0.0));
+    mod rule_precision_tests {
+        use super::*;
+        use DetectionVerdict::{BenignTrue as B, FalsePositive as F, TruePositive as T};
+        use Entrenchment::{Axiom, Llm, ToolDerived, UserStated};
+        use proptest::prelude::*;
+
+        fn counts(tp: u64, fp: u64, bt: u64, p: Option<f64>) -> VerdictCounts {
+            VerdictCounts {
+                true_positives: tp,
+                false_positives: fp,
+                benign_true: bt,
+                precision: p,
+            }
+        }
+
+        #[test]
+        fn rule_precision_scores_positives() {
+            assert_eq!(
+                rule_precision([(T, None), (T, None), (T, None), (F, None)])
+                    .totals
+                    .precision,
+                Some(0.75)
+            );
+            assert_eq!(rule_precision([]).totals.precision, None);
+            assert_eq!(
+                rule_precision([(T, None), (T, None)]).totals.precision,
+                Some(1.0)
+            );
+            assert_eq!(rule_precision([(F, None)]).totals.precision, Some(0.0));
+        }
+
+        #[test]
+        fn rule_precision_splits_human_from_other_tiers() {
+            let p = rule_precision([
+                (T, Some(UserStated)),
+                (T, Some(Axiom)),
+                (F, Some(Llm)),
+                (B, Some(Llm)),
+                (T, Some(ToolDerived)),
+                (F, None),
+            ]);
+            assert_eq!(p.totals, counts(3, 2, 1, Some(0.6)));
+            assert_eq!(p.human_verified, counts(2, 0, 0, Some(1.0)));
+            assert_eq!(p.not_human_verified, counts(1, 2, 1, Some(1.0 / 3.0)));
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(
+                tiers,
+                [
+                    Some(Axiom),
+                    Some(UserStated),
+                    Some(ToolDerived),
+                    Some(Llm),
+                    None
+                ]
+            );
+            assert_eq!(p.by_entrenchment[3].counts, counts(0, 1, 1, Some(0.0)));
+            assert_eq!(p.by_entrenchment[4].counts, counts(0, 1, 0, Some(0.0)));
+        }
+
+        #[test]
+        fn a_tier_with_only_benign_verdicts_has_a_null_precision_row() {
+            let p = rule_precision([(B, Some(Llm)), (T, Some(UserStated))]);
+            assert_eq!(p.by_entrenchment[1].entrenchment, Some(Llm));
+            assert_eq!(p.by_entrenchment[1].counts, counts(0, 0, 1, None));
+        }
+
+        #[test]
+        fn no_verdicts_give_empty_buckets() {
+            assert_eq!(rule_precision([]), RulePrecision::default());
+            assert!(rule_precision([]).by_entrenchment.is_empty());
+        }
+
+        async fn read_precision(rows: Vec<Value>) -> (Result<Precision, DetectError>, String) {
+            let graph = ScriptedReader::new(vec![rows]);
+            let req = PrecisionRequest::new("detections/a".into(), PrecisionWindow::DEFAULT)
+                .expect("request");
+            let out = precision(&graph, &ActorId::new("a"), chrono::Utc::now(), req).await;
+            let query = graph.calls()[0].0.clone();
+            (out, query)
+        }
+
+        #[tokio::test]
+        async fn precision_splits_verdicts_by_tier() {
+            let (out, _) = read_precision(vec![
+                json!({ "verdict": "true-positive", "entrenchment": "user-stated" }),
+                json!({ "verdict": "false-positive", "entrenchment": "llm" }),
+                json!({ "verdict": "benign-true", "entrenchment": "llm" }),
+                json!({ "verdict": "true-positive", "entrenchment": null }),
+            ])
+            .await;
+            let p = out.expect("precision").counts;
+            assert_eq!(p.totals, counts(2, 1, 1, Some(2.0 / 3.0)));
+            assert_eq!(p.human_verified, counts(1, 0, 0, Some(1.0)));
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(tiers, [Some(UserStated), Some(Llm), None]);
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_an_unknown_verdict() {
+            let (out, _) =
+                read_precision(vec![json!({ "verdict": "maybe", "entrenchment": "llm" })]).await;
+            assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_an_unknown_tier() {
+            let (out, _) = read_precision(vec![
+                json!({ "verdict": "true-positive", "entrenchment": "guru" }),
+            ])
+            .await;
+            assert!(matches!(out, Err(DetectError::Malformed(_))), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn precision_refuses_a_tier_that_is_not_a_string() {
+            for tier in [json!(["user-stated"]), json!(3), json!({ "t": "llm" })] {
+                let (out, _) = read_precision(vec![
+                    json!({ "verdict": "true-positive", "entrenchment": tier }),
+                ])
+                .await;
+                assert!(
+                    matches!(out, Err(DetectError::Malformed(_))),
+                    "{tier}: {out:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn precision_fetches_the_verdict_belief_tier() {
+            let (_, query) = read_precision(vec![]).await;
+            assert!(
+                query.contains("\"entrenchment\": $bel.entrenchment"),
+                "{query}"
+            );
+        }
+
+        const TIERS: [Option<Entrenchment>; 6] = [
+            Some(Axiom),
+            Some(UserStated),
+            Some(ToolDerived),
+            Some(Entrenchment::Inferred),
+            Some(Llm),
+            None,
+        ];
+
+        fn pairs() -> impl Strategy<Value = Vec<(DetectionVerdict, Option<Entrenchment>)>> {
+            proptest::collection::vec(
+                (0..3usize, 0..6usize).prop_map(|(v, t)| (DetectionVerdict::ALL[v], TIERS[t])),
+                0..40,
+            )
+        }
+
+        fn ratio(c: &VerdictCounts) -> Option<f64> {
+            let denom = c.true_positives + c.false_positives;
+            (denom > 0).then(|| c.true_positives as f64 / denom as f64)
+        }
+
+        fn sum<'a>(it: impl Iterator<Item = &'a VerdictCounts>) -> (u64, u64, u64) {
+            it.fold((0, 0, 0), |(t, f, b), c| {
+                (
+                    t + c.true_positives,
+                    f + c.false_positives,
+                    b + c.benign_true,
+                )
+            })
+        }
+
+        fn triple(c: &VerdictCounts) -> (u64, u64, u64) {
+            (c.true_positives, c.false_positives, c.benign_true)
+        }
+
+        proptest! {
+            #![proptest_config(crate::prop::prop_config(256))]
+
+            #[test]
+            fn rule_precision_partitions_its_totals(input in pairs()) {
+                let p = rule_precision(input.clone());
+                let count = |v| input.iter().filter(|(x, _)| *x == v).count() as u64;
+                prop_assert_eq!(triple(&p.totals), (count(T), count(F), count(B)));
+                prop_assert_eq!(
+                    sum([&p.human_verified, &p.not_human_verified].into_iter()),
+                    triple(&p.totals)
+                );
+                prop_assert_eq!(sum(p.by_entrenchment.iter().map(|r| &r.counts)), triple(&p.totals));
+                for row in &p.by_entrenchment {
+                    prop_assert_ne!(triple(&row.counts), (0, 0, 0));
+                    prop_assert_eq!(row.counts.precision, ratio(&row.counts));
+                }
+                let rank = |e: Option<Entrenchment>| e.map_or(-1, |e| i16::from(e.strength()));
+                for w in p.by_entrenchment.windows(2) {
+                    prop_assert!(rank(w[0].entrenchment) > rank(w[1].entrenchment));
+                }
+                for c in [&p.totals, &p.human_verified, &p.not_human_verified] {
+                    prop_assert_eq!(c.precision, ratio(c));
+                }
+            }
+        }
     }
 
     #[test]

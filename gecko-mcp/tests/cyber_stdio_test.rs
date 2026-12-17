@@ -149,6 +149,19 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
             .any(|a| a["log_source"] == "WinEventLog:Security"),
         "{recommended}"
     );
+    rig.runtime()
+        .database(db.name.clone())
+        .mem_session()
+        .disposition(gecko_runtime::DispositionOpts {
+            logic_id: "detections/encoded_powershell".into(),
+            verdict: gecko_runtime::DetectionVerdict::FalsePositive,
+            method: gecko_runtime::DerivationMethod::HumanAssertion,
+            evidence: vec![],
+            visibility: gecko_runtime::Visibility::Team,
+            source: gecko_runtime::ProvenanceSource::Manual,
+        })
+        .await
+        .expect("an analyst's verdict");
     let precision = success(
         &call(
             &client,
@@ -157,7 +170,21 @@ async fn an_agent_runs_the_detection_loop_over_stdio() {
         )
         .await,
     );
-    assert_eq!(precision["precision"], json!(1.0), "{precision}");
+    assert_eq!(precision["precision"], json!(0.5), "{precision}");
+    assert_eq!(
+        precision["human_verified"]["false_positives"], 1,
+        "{precision}"
+    );
+    assert_eq!(
+        precision["by_entrenchment"],
+        json!([
+            {"entrenchment": "user-stated", "true_positives": 0, "false_positives": 1,
+             "benign_true": 0, "precision": 0.0},
+            {"entrenchment": "llm", "true_positives": 1, "false_positives": 0,
+             "benign_true": 0, "precision": 1.0},
+        ]),
+        "{precision}"
+    );
     client.cancel().await.expect("client closes");
 
     let tql = format!(

@@ -182,7 +182,7 @@ gecko run playbooks/detection_precision --database attack --args '{"logic_id":"d
 ```
 
 ```json
-{"false_positives":0,"logic_id":"detections/encoded_powershell","precision":1.0,"true_positives":1,"window_seconds":86400}
+{"benign_true":0,"by_entrenchment":[{"benign_true":0,"entrenchment":"user-stated","false_positives":0,"precision":1.0,"true_positives":1}],"false_positives":0,"human_verified":{"benign_true":0,"false_positives":0,"precision":1.0,"true_positives":1},"logic_id":"detections/encoded_powershell","not_human_verified":{"benign_true":0,"false_positives":0,"precision":null,"true_positives":0},"precision":1.0,"true_positives":1,"window_seconds":86400}
 ```
 
 **8. Withdraw the scheduled-task claim**, using the `belief_id` its claim returned in step 4 (the
@@ -457,12 +457,29 @@ detection over a trailing window.
 Any other argument is refused, naming it.
 
 ```json
-{ "false_positives": 0, "logic_id": "detections/encoded_powershell", "precision": 1.0,
-  "true_positives": 1, "window_seconds": 86400 }
+{ "logic_id": "detections/encoded_powershell", "window_seconds": 86400,
+  "true_positives": 1, "false_positives": 1, "benign_true": 1, "precision": 0.5,
+  "human_verified":
+    { "true_positives": 1, "false_positives": 0, "benign_true": 0, "precision": 1.0 },
+  "not_human_verified":
+    { "true_positives": 0, "false_positives": 1, "benign_true": 1, "precision": 0.0 },
+  "by_entrenchment": [
+    { "entrenchment": "user-stated", "true_positives": 1, "false_positives": 0,
+      "benign_true": 0, "precision": 1.0 },
+    { "entrenchment": "llm", "true_positives": 0, "false_positives": 1,
+      "benign_true": 1, "precision": 0.0 } ] }
 ```
 
-`precision` is true positives over true plus false positives. `benign-true` verdicts count as
-neither, and `precision` is `null` when both counts are 0.
+`precision` is true positives over true plus false positives, and `null` when both counts
+are 0. `benign-true` verdicts are counted in `benign_true` but kept out of the denominator.
+
+The counts are split twice, and each split sums to the totals:
+
+- `human_verified` counts the verdicts whose belief is `user-stated` or `axiom`, an
+  analyst's own; `not_human_verified` counts every other verdict, including one with no
+  entrenchment.
+- `by_entrenchment` has one row per tier holding a verdict, strongest first, with untiered
+  verdicts (`"entrenchment": null`) last. Each row has the same four counts.
 
 It errors when `logic_id` is missing or not a string, and when `window` is missing or not a
 whole number from 1 to 3155760000. It does not check that `logic_id` names a detection in the

@@ -33,7 +33,8 @@ pub use cyber_gecko::detect::{
     ActiveClaim, AnalyticReport, DEFAULT_WINDOW_SECONDS, DetectionBasis, DetectionDetail,
     Disposition, EndReason, EndedClaim, MAX_DISPOSITIONS, MAX_ENDED_CLAIMS, PlatformCheckStatus,
     PlatformTelemetry, RequirementMet, RequirementReport, RuleClaimCell, RulePrecision, RuleStatus,
-    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry,
+    RuleSummary, SensorRef, TechniqueBrief, TechniqueRef, TechniqueTelemetry, TierCounts,
+    VerdictCounts,
 };
 #[cfg(feature = "cyber")]
 pub use cyber_gecko::detect::{

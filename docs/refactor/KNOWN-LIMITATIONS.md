@@ -849,11 +849,15 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
 `llm` or `tool-derived` tier. `cyber_claim` and `cyber_disposition` default `method` to
 `llm-synthesis`; `cyber_promote_claim` and `cyber_revise_disposition` require it.
 
-- **`precision` counts every visible verdict that holds now, whatever its tier.** An
-  agent's `llm`-tier `team` verdict moves a detection's precision exactly as an analyst's
-  `user-stated` one does. Telling them apart (a per-tier breakdown, or a minimum
-  entrenchment) would read each verdict belief's own `entrenchment`, and is left to the
-  UI work that separates human from agent verdicts.
+- **`precision`'s totals count every visible verdict that holds now, whatever its tier.**
+  An agent's `llm`-tier `team` verdict moves the totals exactly as an analyst's
+  `user-stated` one does. Every precision payload (`cyber_precision`, the playbook import,
+  and the Detection Rules list and detail) also splits the counts. `human_verified` counts
+  `user-stated` and `axiom` verdicts, and `not_human_verified` every other one.
+  `by_entrenchment` has one row per tier. No read filters by tier.
+- **A rule's detail lists at most 100 verdicts, newest first.** More than 100 agent
+  verdicts in the window can push the human ones off the `dispositions` list, though never
+  out of the precision counts.
 - **The detect reads follow the visibility rule** in
   [Cyber claim and verdict visibility](#cyber-claim-and-verdict-visibility).
 - **The three large reports take no filter.** Over the 1 MiB result limit,

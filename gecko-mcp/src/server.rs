@@ -643,7 +643,8 @@ impl GeckoMcp {
                 " `cyber_coverage_gaps` lists the live ATT&CK techniques no detection claim \
                  covers; `cyber_blinded` lists the claims the synced sensors leave blind; \
                  `cyber_recommend_sources` orders the log sources that would unblind them; \
-                 `cyber_precision` scores a detection by its verdicts over a window.",
+                 `cyber_precision` scores a detection by its verdicts over a window, split \
+                 into human-verified, other and per-entrenchment-tier counts.",
             );
         }
         if self.offered.contains(&CYBER_WRITE_TOOLS[0]) {

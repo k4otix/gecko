@@ -136,7 +136,7 @@ async fn blinded_and_recommend_sources_run_on_the_walkthrough() {
         })
         .await
         .expect("precision");
-    assert_eq!(precision.report.true_positives, 0);
+    assert_eq!(precision.report.counts.totals.true_positives, 0);
     assert_eq!(rt.index_reconciles(&name), None, "no read opened the index");
 }
 
@@ -170,9 +170,9 @@ async fn precision_of_an_unknown_logic_is_zero() {
         })
         .await
         .expect("precision");
-    assert_eq!(outcome.report.true_positives, 0);
-    assert_eq!(outcome.report.false_positives, 0);
-    assert_eq!(outcome.report.precision, None);
+    assert_eq!(outcome.report.counts.totals.true_positives, 0);
+    assert_eq!(outcome.report.counts.totals.false_positives, 0);
+    assert_eq!(outcome.report.counts.totals.precision, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -478,8 +478,8 @@ mod writes {
             })
             .await
             .expect("precision");
-        assert_eq!(precision.report.true_positives, 1);
-        assert_eq!(precision.report.precision, Some(1.0));
+        assert_eq!(precision.report.counts.totals.true_positives, 1);
+        assert_eq!(precision.report.counts.totals.precision, Some(1.0));
     }
 
     /// A plain supersede of `old` in `s`.
@@ -771,8 +771,16 @@ mod writes {
         };
         let theirs = precision(someone_else(&db)).await;
         assert_eq!(theirs.actor, "someone-else");
-        assert_eq!(theirs.report.true_positives, 1);
-        assert_eq!(precision(db.clone()).await.report.true_positives, 2);
+        assert_eq!(theirs.report.counts.totals.true_positives, 1);
+        assert_eq!(
+            precision(db.clone())
+                .await
+                .report
+                .counts
+                .totals
+                .true_positives,
+            2
+        );
     }
 }
 
@@ -841,6 +849,8 @@ async fn true_positives(db: &Database) -> u64 {
     .await
     .expect("precision")
     .report
+    .counts
+    .totals
     .true_positives
 }
 
@@ -1839,7 +1849,7 @@ mod detection_reads {
         assert_eq!(d.detail.status, RuleStatus::Unmapped);
         assert!(d.detail.claims.is_empty() && d.detail.ended_claims.is_empty());
         assert!(d.detail.dispositions.is_empty());
-        assert_eq!(d.detail.precision.precision, None);
+        assert_eq!(d.detail.precision.totals.precision, None);
         assert!(d.rule.row.title.is_some());
     }
 
@@ -1923,8 +1933,8 @@ mod detection_reads {
             .iter()
             .find(|r| r.row.concept_id == PLAYBOOK)
             .expect("the claimed playbook is listed");
-        assert_eq!(row.summary.precision.true_positives, 1);
-        assert_eq!(row.summary.precision.false_positives, 0);
+        assert_eq!(row.summary.precision.totals.true_positives, 1);
+        assert_eq!(row.summary.precision.totals.false_positives, 0);
         let d = detail(&db, PLAYBOOK, at(None, Some(known))).await;
         assert_eq!(d.detail.dispositions_total, 1);
         assert!(d.detail.dispositions[0].rests_on.is_empty());
@@ -1932,7 +1942,7 @@ mod detection_reads {
 
         let now = detail(&db, PLAYBOOK, DetectionOpts::default()).await;
         assert_eq!(now.detail.dispositions_total, 2);
-        assert_eq!(now.detail.precision.precision, Some(0.5));
+        assert_eq!(now.detail.precision.totals.precision, Some(0.5));
         let first = now
             .detail
             .dispositions
@@ -2366,10 +2376,10 @@ mod detection_reads {
             },
         )
         .await;
-        assert_eq!(then.detail.precision.precision, Some(1.0));
+        assert_eq!(then.detail.precision.totals.precision, Some(1.0));
         assert_eq!(then.detail.window_seconds, 3600);
         let now = detail(&db, POWERSHELL, DetectionOpts::default()).await;
-        assert_eq!(now.detail.precision.precision, Some(0.5));
+        assert_eq!(now.detail.precision.totals.precision, Some(0.5));
     }
 }
 
@@ -2880,8 +2890,8 @@ mod revisions {
     use chrono::Utc;
     use gecko_runtime::{
         ClaimOpts, DerivationMethod, DetectionOpts, DetectionVerdict, DispositionOpts, EndReason,
-        Entrenchment, PromoteClaimOpts, ProvenanceSource, QueryOpts, QueryPayload,
-        ReviseDispositionOpts, SupersedeMode, Visibility,
+        Entrenchment, PrecisionWindow, PromoteClaimOpts, ProvenanceSource, QueryOpts, QueryPayload,
+        ReviseDispositionOpts, SupersedeMode, VerdictCounts, Visibility,
     };
     use serde_json::json;
 
@@ -3129,6 +3139,164 @@ mod revisions {
         assert_eq!(out.reply.logic_id, POWERSHELL);
         assert_eq!(out.reply.mode, SupersedeMode::Correction);
         assert_eq!(held_since(&db, &out.reply.belief_id).await, since);
+    }
+
+    // ── Precision split by entrenchment ──
+
+    async fn verdict_by(
+        db: &Database,
+        verdict: DetectionVerdict,
+        method: DerivationMethod,
+    ) -> String {
+        db.mem_session()
+            .disposition(DispositionOpts {
+                logic_id: POWERSHELL.into(),
+                verdict,
+                method,
+                evidence: vec![],
+                visibility: Visibility::Private,
+                source: source(),
+            })
+            .await
+            .expect("disposition")
+            .reply
+            .belief_id
+    }
+
+    fn counts(tp: u64, fp: u64, bt: u64, precision: Option<f64>) -> VerdictCounts {
+        VerdictCounts {
+            true_positives: tp,
+            false_positives: fp,
+            benign_true: bt,
+            precision,
+        }
+    }
+
+    fn day() -> PrecisionWindow {
+        PrecisionWindow::new(86_400).unwrap()
+    }
+
+    async fn precision_now(db: &Database) -> gecko_runtime::RulePrecision {
+        db.precision(gecko_runtime::PrecisionOpts {
+            logic_id: POWERSHELL.into(),
+            window: day(),
+        })
+        .await
+        .expect("precision")
+        .report
+        .counts
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn precision_separates_human_from_agent_verdicts() {
+        let name = unique("gecko_cyber_precision_tiers");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        verdict_by(
+            &db,
+            DetectionVerdict::TruePositive,
+            DerivationMethod::HumanAssertion,
+        )
+        .await;
+        verdict_by(
+            &db,
+            DetectionVerdict::FalsePositive,
+            DerivationMethod::LlmSynthesis,
+        )
+        .await;
+        verdict_by(
+            &db,
+            DetectionVerdict::BenignTrue,
+            DerivationMethod::LlmSynthesis,
+        )
+        .await;
+
+        let opts = DetectionOpts {
+            window: Some(day()),
+            ..Default::default()
+        };
+        let list = db.cyber_detections(opts.clone()).await.expect("detections");
+        let row = list
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("the rule is listed");
+        let detail = db
+            .cyber_detection(POWERSHELL, opts)
+            .await
+            .expect("detection");
+        for (surface, p) in [
+            ("precision", precision_now(&db).await),
+            ("detections", row.summary.precision.clone()),
+            ("detection", detail.detail.precision.clone()),
+        ] {
+            assert_eq!(p.totals, counts(1, 1, 1, Some(0.5)), "{surface}");
+            assert_eq!(p.human_verified, counts(1, 0, 0, Some(1.0)), "{surface}");
+            assert_eq!(
+                p.not_human_verified,
+                counts(0, 1, 1, Some(0.0)),
+                "{surface}"
+            );
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(
+                tiers,
+                [Some(Entrenchment::UserStated), Some(Entrenchment::Llm)],
+                "{surface}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_human_revision_moves_an_agent_verdict_to_human_verified() {
+        let name = unique("gecko_cyber_precision_revise");
+        let _cleanup = Cleanup(name.clone());
+        let db = cyber_runtime().database(&name);
+        let _tmp = seed(&db, true).await;
+        let old = verdict_by(
+            &db,
+            DetectionVerdict::FalsePositive,
+            DerivationMethod::LlmSynthesis,
+        )
+        .await;
+        db.mem_session()
+            .revise_disposition(ReviseDispositionOpts {
+                belief_id: old,
+                verdict: DetectionVerdict::TruePositive,
+                method: DerivationMethod::HumanAssertion,
+                evidence: vec![],
+                visibility: None,
+                reason: "analyst review".into(),
+                source: source(),
+            })
+            .await
+            .expect("revise");
+
+        let opts = DetectionOpts {
+            window: Some(day()),
+            ..Default::default()
+        };
+        let list = db.cyber_detections(opts.clone()).await.expect("detections");
+        let row = list
+            .rules
+            .iter()
+            .find(|r| r.row.concept_id == POWERSHELL)
+            .expect("the rule is listed");
+        let detail = db
+            .cyber_detection(POWERSHELL, opts)
+            .await
+            .expect("detection");
+        for (surface, p) in [
+            ("precision", precision_now(&db).await),
+            ("detections", row.summary.precision.clone()),
+            ("detection", detail.detail.precision.clone()),
+        ] {
+            assert_eq!(p.totals, counts(1, 0, 0, Some(1.0)), "{surface}");
+            assert_eq!(p.human_verified.true_positives, 1, "{surface}");
+            assert_eq!(p.not_human_verified, VerdictCounts::default(), "{surface}");
+            let tiers: Vec<_> = p.by_entrenchment.iter().map(|t| t.entrenchment).collect();
+            assert_eq!(tiers, [Some(Entrenchment::UserStated)], "{surface}");
+        }
     }
 
     // ── The playbook path and the S3 gate ──

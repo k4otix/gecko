@@ -5172,6 +5172,18 @@
             "description": "The actor the read ran as.",
             "type": "string"
           },
+          "benign_true": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "by_entrenchment": {
+            "description": "The tiers holding a verdict, strongest first, untiered (`null`) last.",
+            "items": {
+              "$ref": "#/components/schemas/TierCounts"
+            },
+            "type": "array"
+          },
           "database": {
             "type": "string"
           },
@@ -5180,11 +5192,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "human_verified": {
+            "$ref": "#/components/schemas/VerdictCounts"
+          },
           "logic_id": {
             "type": "string"
           },
+          "not_human_verified": {
+            "$ref": "#/components/schemas/VerdictCounts",
+            "description": "Every verdict not human-verified, untiered ones included."
+          },
           "precision": {
-            "description": "`None` when the window holds no true or false positive.",
+            "description": "`None` when there is no true or false positive.",
             "format": "double",
             "type": [
               "number",
@@ -5209,7 +5228,11 @@
           "window_seconds",
           "true_positives",
           "false_positives",
-          "precision"
+          "benign_true",
+          "precision",
+          "human_verified",
+          "not_human_verified",
+          "by_entrenchment"
         ],
         "type": "object"
       },
@@ -6244,20 +6267,34 @@
         "type": "object"
       },
       "RulePrecision": {
-        "description": "A rule's verdict counts over the window and its precision, TP / (TP + FP);\n`benign_true` is counted but excluded from the denominator.",
+        "description": "A rule's verdict counts over the window: the totals, split once into human-verified\n(`user-stated` or `axiom`) and every other verdict, and again by entrenchment tier.\nEach split sums to the totals.",
         "properties": {
           "benign_true": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
+          "by_entrenchment": {
+            "description": "The tiers holding a verdict, strongest first, untiered (`null`) last.",
+            "items": {
+              "$ref": "#/components/schemas/TierCounts"
+            },
+            "type": "array"
+          },
           "false_positives": {
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
+          "human_verified": {
+            "$ref": "#/components/schemas/VerdictCounts"
+          },
+          "not_human_verified": {
+            "$ref": "#/components/schemas/VerdictCounts",
+            "description": "Every verdict not human-verified, untiered ones included."
+          },
           "precision": {
-            "description": "`None` when the window holds no true or false positive.",
+            "description": "`None` when there is no true or false positive.",
             "format": "double",
             "type": [
               "number",
@@ -6274,7 +6311,10 @@
           "true_positives",
           "false_positives",
           "benign_true",
-          "precision"
+          "precision",
+          "human_verified",
+          "not_human_verified",
+          "by_entrenchment"
         ],
         "type": "object"
       },
@@ -8556,6 +8596,58 @@
         ],
         "type": "object"
       },
+      "TierCounts": {
+        "description": "The verdicts whose belief holds one entrenchment tier.",
+        "properties": {
+          "benign_true": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entrenchment": {
+            "default": null,
+            "description": "`None` for a verdict belief with no entrenchment.",
+            "enum": [
+              "axiom",
+              "user-stated",
+              "tool-derived",
+              "inferred",
+              "llm",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "false_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "precision": {
+            "description": "`None` when there is no true or false positive.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "true_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entrenchment",
+          "true_positives",
+          "false_positives",
+          "benign_true",
+          "precision"
+        ],
+        "type": "object"
+      },
       "TimelineEvent": {
         "description": "One event on the timeline.",
         "oneOf": [
@@ -8881,6 +8973,41 @@
             "type": "string"
           }
         ]
+      },
+      "VerdictCounts": {
+        "description": "Verdict counts and their precision, TP / (TP + FP); `benign_true` is counted but\nexcluded from the denominator.",
+        "properties": {
+          "benign_true": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "false_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "precision": {
+            "description": "`None` when there is no true or false positive.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "true_positives": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "true_positives",
+          "false_positives",
+          "benign_true",
+          "precision"
+        ],
+        "type": "object"
       },
       "Verification": {
         "description": "One OKF verified event: who confirmed the concept, and when.",
@@ -11211,7 +11338,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader",
+        "summary": "A detection's true-positive precision over a trailing window, from the verdicts visible to the reader, split by entrenchment tier",
         "tags": [
           "cyber"
         ]
