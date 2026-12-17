@@ -39,8 +39,8 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
 ## Review Focus
 
 1. **A fetch over a vector attribute with a non-finite component.** It must return
-   `"NaN"`/`"Infinity"` strings exactly as the row path does, not invalid JSON or a
-   driver panic. Pinned in Task 2's unit test.
+   `"NaN"`/`"Infinity"` strings exactly as the row path does. Without Task 2, the driver's
+   encoding silently turns each one into `null`. Pinned in Task 2's unit test.
 2. **An older `gecko` binary against the new data dir.** `gecko up` after a pin change
    finds :1729 held by the old version. README's upgrade note (Task 6) states the order.
    No code test, because the design accepts the doc-only fix.
@@ -64,12 +64,19 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   `cargo run -p gecko-bin --no-default-features -- up`. Expected: it downloads
   `3.16.0-rc1`, verifies the SHA-256 and reports ready on :1729. This session starts that
   server, so this session may stop it.
+  - The spike ran rc1 only in Docker, so the native launch flags at `orchestrator.rs:15-24`
+    are untested on rc1. If launch fails, compare them with the rc1 server binary's
+    `--help`, and fix the flags as part of Task 1, recording a `Ruling:`.
+- [ ] **Step 3:** Run `cargo run -p gecko-bin --no-default-features -- doctor`, and record
+  the server version string it reports in the progress file. Expected: `3.16.0-rc1`. If it
+  differs, stop: the pin and Task 3's parse must agree with what the server reports.
 
 ### Task 1: Bump every pin together
 
 **Files:**
-- Modify: `Cargo.toml:46`, `Cargo.lock`, `fuzz/Cargo.lock`
-- Modify: `gecko-runtime/src/orchestrator.rs:15` (comment), `:34`, `:249-260`, `:1404`
+- Modify: `Cargo.toml:43-46` (the pin and its "3.15 line" comment), `Cargo.lock`,
+  `fuzz/Cargo.lock`
+- Modify: `gecko-runtime/src/orchestrator.rs:15` (comment), `:34`, `:249-260`, `:1400-1404`
 - Modify: `gecko-runtime/src/ops/query.rs:127-148` (`encode_value`, forced by the new enum
   variant)
 - Modify: `gecko-bin/tests/orchestrator_test.rs:133`,
@@ -82,10 +89,12 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
 - Produces: `PINNED_TYPEDB == "3.16.0-rc1"`, and the arm
   `Value::Vector(v) => Json::Array(...)` in `encode_value`.
 
-- [ ] **Step 1:** Set `typedb-driver = "=3.16.0-rc0"` in `Cargo.toml`. Run
-  `cargo update -p typedb-driver` and
+- [ ] **Step 1:** Set `typedb-driver = "=3.16.0-rc0"` in `Cargo.toml`, and rewrite the
+  comment above it to say the driver is pinned exactly to the RC that matches the server
+  (`3.16.0-rc1` in CI and `gecko up`). Run `cargo update -p typedb-driver` and
   `(cd fuzz && cargo update -p typedb-driver)`. Expected: both lockfiles show
-  `3.16.0-rc0`.
+  `typedb-driver` **and** `typedb-protocol` at `3.16.0-rc0` (the latter currently sits at
+  `fuzz/Cargo.lock:2998`).
 - [ ] **Step 2:** `cargo build --no-default-features`. Expected: it fails on the
   non-exhaustive `match` in `encode_value` (`Value::Vector`). Any other error is new
   information: record it in the SDD progress file before fixing it.
@@ -94,12 +103,20 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   `Value::Double`, widened with `f64::from`. Factor the double rule into
   `fn encode_double(d: f64) -> Json` so both arms share it. Update the doc comment to name
   vectors.
+  - Before writing the arm, add two cases to the table in
+    `concept_value_encodes_all_value_variants_including_non_finite_double_and_struct`
+    (`query.rs:545`): `Value::Vector(vec![1.0, -0.25])` → `json!([1.0, -0.25])`, and
+    `Value::Vector(vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY])` →
+    `json!([0.5, "NaN", "Infinity", "-Infinity"])`.
+  - With a placeholder arm (`Value::Vector(_) => Json::Null`), run the test and watch it
+    FAIL. Then write the real arm and watch it pass.
 - [ ] **Step 4:** Set `PINNED_TYPEDB = "3.16.0-rc1"`. Replace the four `pinned_sha256`
   arms with the rc1 digests from Global Constraints, as the only arms: the 3.15 ones are
   dropped. Rewrite the `:15` comment to say the launch invocation is verified against the
   3.16.0-rc1 server. Task 0 step 2 verifies it.
-- [ ] **Step 5:** The pin-guard assert at `orchestrator.rs:1404` becomes
-  `assert_eq!(PINNED_TYPEDB, "3.16.0-rc1")` and keeps its literal.
+- [ ] **Step 5:** The pin-guard test `pinned_version_is_3_15_0` (`orchestrator.rs:1400`)
+  is renamed `pinned_version_is_3_16_0_rc1`, and its assert becomes
+  `assert_eq!(PINNED_TYPEDB, "3.16.0-rc1")`, keeping the literal.
   `orchestrator_test.rs:133` uses `.join(PINNED_TYPEDB)`, importing it from
   `gecko_runtime::orchestrator`. The `lifecycle.rs` and `contract_tests.rs` fixtures use
   `"3.16.0-rc1"`, or `PINNED_TYPEDB` where the crate can see it.
@@ -108,7 +125,7 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   `.github/dependabot.yml` to
   `update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]`,
   with the comment noting that an RC pin makes even a patch bump unpaired.
-- [ ] **Step 7:** Run Task 0 step 2 (`gecko up`). Then run the suite (Global
+- [ ] **Step 7:** Run Task 0 steps 2-3 (`gecko up`, then `doctor`'s version string). Then run the suite (Global
   Constraints). Expected: all pass. Any failure is a 3.16 behaviour change: record it
   under `Ruling:` and fix it, or stop and ask if it changes semantics.
 - [ ] **Step 8:** `just lint`, then commit:
@@ -133,8 +150,9 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   - a finite `vec![1.0, -0.25]` is `json!([1.0, -0.25])` on both paths.
 - [ ] **Step 2:** Run
   `cargo nextest run -p gecko-runtime --no-default-features document_json_encodes_vectors_like_rows`.
-  Expected: FAIL. The fetch path gives the driver's bare `Double` array, not the string
-  forms.
+  Expected: FAIL on the non-finite assertions. The fetch path gives the driver's
+  `[0.5, null, null, null]`. The `encode_value` and finite assertions already pass after
+  Task 1: they guard the paths' agreement.
 - [ ] **Step 3:** In `value_json`, route `Value::Vector(_)` with `Value::Double(_)` to
   `Ok(encode_value(&value))`. Update its doc comment.
 - [ ] **Step 4:** Re-run. Expected: PASS.
@@ -156,7 +174,8 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   - `parse_semver("3.12.0") == Some((3, 12, 0, Pre::Release))`;
   - `"3.12"` → `Some((3, 12, 0, Pre::Release))`, and `"3"` → `Some((3, 0, 0, Pre::Release))`;
   - `"3.16.0-rc1"` → `Some((3, 16, 0, Pre::Rc(1)))`, and `"3.16.0-rc10"` → `Some((3, 16, 0, Pre::Rc(10)))`;
-  - `"3.16.0-alpha1"`, `"3.16.0-rc"`, `"3.16.0-rcX"`, `"3.16.0-dev"` and `"nope"` → `None`.
+  - `"3.16.0-alpha1"`, `"3.16.0-rc"`, `"3.16.0-rcX"`, `"3.16.0-dev"`, `"3.16.0rc1"`
+    (no dash) and `"nope"` → `None`.
 
   Add `version_status_orders_release_candidates`:
   - `version_status("3.16.0-rc1", "3.16.0-rc1") == Ok`;
@@ -170,13 +189,11 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   Expected: compile FAIL (`Pre` undefined).
 - [ ] **Step 3:** Implement it. Split off an optional `-` suffix first. With no suffix it
   is `Release`. A suffix `rc<digits>` with at least one digit, and nothing after the
-  digits, is `Rc(n)`. Anything else returns `None`. The dotted numeric part keeps its
-  current lenient parse (a missing minor or patch is `0`). `version_status` keeps its
+  digits, is `Rc(n)`. Anything else returns `None`. Each dotted component must be all
+  digits, so `0rc1` is `None`. A missing minor or patch is still `0`. `version_status` keeps its
   body: tuple comparison now includes `Pre`.
-- [ ] **Step 4:** Start the rc1 server (Task 0), and record in the progress file the
-  string `router.server_version()` returns (for example, through `gecko doctor`).
-  Expected: `3.16.0-rc1`, so `doctor`'s typedb check is `OK`. If the string differs,
-  stop: the pin and this parse must agree.
+- [ ] **Step 4:** Check that the version string recorded in Task 0 step 3 parses as
+  `Some((3, 16, 0, Pre::Rc(1)))`, and that `gecko doctor`'s typedb check is now `OK`.
 - [ ] **Step 5:** Re-run step 2. Expected: PASS.
 - [ ] **Step 6:** Commit `gecko-runtime/src/doctor.rs` with message
   `fix(t316a): doctor orders release candidates before their release`.
@@ -193,7 +210,8 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
 
 **Interfaces:**
 - Produces: `GraphValue::Vector(Vec<f32>)`, documented as "a `vector(N, "float32")`
-  value, bound in reads and writes alike". Its serde form is the derived one.
+  value, bound in reads and writes alike". Its serde form is the derived one. The enum's
+  doc comment (`graph.rs:25`, "Mirrors the driver's scalar value kinds") drops "scalar".
 - Produces: `fn graph_value_type(v: &GraphValue) -> String`, where a vector is
   `vector(<len>, "float32")`.
 
@@ -210,6 +228,8 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
     - Write `GraphWrite { query: "given $n: string, $v: vector(4, \"float32\"); insert $t isa thing, has name == $n, has emb == $v;", vars: ["n","v"], rows: [[String("a"), Vector(vec![0.5, -0.25, 1.0, 0.125])]], expect_rows: Some(1) }`.
     - `store.read("match $t isa thing, has emb $e; fetch { \"e\": $e };", &[], &[])` returns one document whose `e` is `[0.5, -0.25, 1.0, 0.125]`.
   - `a_zero_query_vector_is_refused_by_the_server`:
+    - First insert the row from the previous test, so the index is not empty. The spike
+      saw `COR33` only on a populated index.
     - `store.read` of `given $q: vector(4, "float32"); match let $e, $s in cosine_similarity_search(emb, $q, 0.0); fetch { "s": $s };` with `$q = [0.0; 4]` is an `Err`.
     - Its message contains `COR33`. If 3.16 reports another code, record it in the
       progress file and assert that code.
@@ -222,25 +242,32 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
 - [ ] **Step 3:** Run the unit test (`cargo nextest run -p mem-gecko --no-default-features a_vector_player_key_is_refused`)
   and the Tier-2 file (`cargo nextest run -p gecko-runtime --no-default-features --test vector_value_test -j 1`).
   Expected: both fail to compile (`GraphValue::Vector` undefined).
-- [ ] **Step 4:** Implement:
+- [ ] **Step 4:** Implement the plumbing, without the refusal:
   - the `GraphValue::Vector` variant;
   - `entry`: `GraphValue::Vector(v) => Value::Vector(v.clone())`;
   - `graph_value_type` returning `String`, and its caller taking `&str` from it;
-  - `shown`: `GraphValue::Vector(v) => format!("a vector({})", v.len())`;
-  - `validate_edge`: inside the role loop, refuse a `GraphValue::Vector` player value with
-    `invalid(format!("role `{role}` key cannot be a vector"))`.
-- [ ] **Step 5:** Re-run step 3. Expected: PASS. Then
+  - `shown`: `GraphValue::Vector(v) => format!("a vector({})", v.len())`.
+- [ ] **Step 5:** Re-run step 3. Expected:
+  - The three Tier-2 tests PASS. They are characterization tests: once the variant
+    exists they cannot fail first. Label them so in their doc comments.
+  - `a_vector_player_key_is_refused` FAILS behaviourally: the error is not
+    `InvalidInput` naming the role.
+- [ ] **Step 6:** In `validate_edge`, inside the role loop, refuse a `GraphValue::Vector`
+  player value with `invalid(format!("role `{role}` key cannot be a vector"))`. Re-run.
+  Expected: PASS. Then
   `cargo build --workspace --exclude js-sandbox --no-default-features --features cyber`.
   Expected: no other exhaustive match on `GraphValue` breaks. If one does, add its arm the
   same way and list the file in the commit.
-- [ ] **Step 6:** Commit the five files and the new test with message
+- [ ] **Step 7:** Commit the five files and the new test with message
   `feat(t316a): GraphValue::Vector through the graph seam`.
 
 ### Task 5: `validate_vector` refuses a zero-norm vector
 
 **Files:**
-- Modify: `core/gecko-semantic-index/src/index.rs:105-145` (`validate_vector`), `:1240`
-  (`a_zero_vector_is_accepted`), `:1301-1320` (`valid_vector`, `invalid_vector`, `valid()`)
+- Modify: `core/gecko-semantic-index/src/index.rs:105-145` (`validate_vector`), `:1236-1240`
+  (`a_zero_vector_is_accepted` and its doc comment, which wrongly says the stub embedder
+  yields a zero vector), `:1301-1320` (`valid_vector`, `invalid_vector`), `:1366-1371`
+  (`valid()` and its doc comment)
 - Modify: `core/mem-gecko/tests/semantic_index_integration.rs:186,1017`
 
 - [ ] **Step 1: Write the failing test.** Rename `a_zero_vector_is_accepted` to
@@ -255,13 +282,14 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   `"vector has zero norm; cosine distance is undefined"` (replacing the `n2 != 0.0 &&`
   carve-out). Update its doc comment.
 - [ ] **Step 4:** Re-run. Expected: PASS.
-- [ ] **Step 5:** At `semantic_index_integration.rs:186` and `:1017`, replace the
-  `[0.0; DIM]` probe with a unit vector (`let mut q = [0.0; DIM]; q[0] = 1.0;`). Each test
-  keeps its assertion. Run
+- [ ] **Step 5:** Run
   `cargo nextest run -p mem-gecko --no-default-features --test semantic_index_integration -j 1`.
-  Expected: PASS. The two tests fail before the probe change, which shows that the probe
-  change is what makes them pass.
-- [ ] **Step 6:** Commit both files with message
+  Expected: the two tests that probe with `[0.0; DIM]` (`:186`, `:1017`) FAIL on the
+  refused query.
+- [ ] **Step 6:** Replace each probe with a unit vector
+  (`let mut q = [0.0; DIM]; q[0] = 1.0;`). Each test keeps its assertion, since
+  `HnswIndex::query` has no similarity cutoff. Re-run. Expected: PASS.
+- [ ] **Step 7:** Commit both files with message
   `fix(t316a): validate_vector refuses a zero-norm vector`.
 
 ### Task 6: Re-checked 3.15 claims and docs
@@ -273,10 +301,15 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
   `verification/quint/sync_vs_beliefs.qnt:5`,
   `core/gecko-engine/src/db/required.rs:3`, `core/mem-gecko/src/reads/linked.rs:104`,
   `core/mem-gecko/tests/writer_reader_integration/concurrency.rs:503,517`,
-  `gecko-bin/tests/cyber_stix_sync_test.rs:1663`, `gecko-runtime/src/ops/query.rs:582,706`,
-  `docs/refactor/OWED-WORK-LEDGER.md` (standing rule "TypeDB 3.15 runs on …")
-- Leave: `KNOWN-LIMITATIONS.md:999` (a 3.15 timing, kept as provenance), `SPEC-W5.md`,
-  `LEDGER-HISTORY.md`, `openwiki/`, landed specs and plans
+  `gecko-bin/tests/cyber_stix_sync_test.rs:1663`, the two `query.rs` comments beginning
+  "The 3.15 driver" (find them by content: Tasks 1-2 shift their lines),
+  `docs/refactor/OWED-WORK-LEDGER.md` (standing rule "TypeDB 3.15 runs on …"; the D-BT7
+  row's "TypeDB 3.15 also conflicts" claim, under the step 1/2 rule)
+- Leave:
+  - `KNOWN-LIMITATIONS.md:999` and the ledger's BT-diff timing row: 3.15 timings, kept as
+    provenance;
+  - the ledger's N26-pre and Next-up history prose;
+  - `SPEC-W5.md`, `LEDGER-HISTORY.md`, `openwiki/`, and landed specs and plans.
 
 - [ ] **Step 1: Behaviour pinned by a test.** After Task 1's green suite on rc1, the
   following claims hold on 3.16, and their text names `3.16.0-rc1`:
@@ -295,9 +328,10 @@ refuses a zero-norm vector. `doctor` learns to order `-rcN` pre-releases.
 
   If either claim no longer holds, stop and report: a changed claim may change the code
   around it, which is outside T316a.
-- [ ] **Step 3: Driver claims.** Read `typedb-driver-3.16.0-rc0/src/concept/value.rs` and
-  `answer/concept_document.rs`, and check whether `Struct` fields are still crate-private
-  and struct decoding still unimplemented. Rewrite `query.rs:582,706` to say what rc0 does.
+- [ ] **Step 3: Driver claims.** Fable checked these already. `Struct.fields` is still
+  `pub(crate)` in rc0 (`concept/value.rs:703-705`), and `ValueStructNotImplemented` is
+  still raised (`connection/network/proto/concept.rs:50`). The two comments only change
+  "The 3.15 driver" to "The 3.16.0-rc0 driver".
 - [ ] **Step 4: `TYPEDB-NOTES.md`.**
   - The header (lines 3-4) says that notes are re-checked on `3.16.0-rc1` where a test or
     probe pins them, and that a note dated "Observed on 3.15.0" with no pinning test keeps
