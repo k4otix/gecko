@@ -51,12 +51,10 @@ impl BoundEdgeWriter {
         for check in tql::belief_edge_schema_reads(decl) {
             let (q, v, r) = &check.read;
             if self.writer.graph.read(q, v, r).await?.is_empty() {
+                // The condition names the types involved; no one label is missing.
                 return Err(EpistemicError::SchemaMismatch {
-                    label: Some(rel.to_owned()),
-                    message: format!(
-                        "belief edge `{rel}` does not match the database schema: {}",
-                        check.condition
-                    ),
+                    label: None,
+                    message: format!("belief edge `{rel}` needs {}", check.condition),
                 });
             }
         }

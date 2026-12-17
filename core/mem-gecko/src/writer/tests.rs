@@ -1587,8 +1587,8 @@ mod edges {
                 .await
                 .expect_err("a failed live check refuses the write");
             assert!(
-                matches!(&e, EpistemicError::SchemaMismatch { label: Some(l), message }
-                    if l == "probe-link" && message.contains("does not match the database schema")),
+                matches!(&e, EpistemicError::SchemaMismatch { label: None, message }
+                    if message.starts_with("belief edge `probe-link` needs `probe-link` relates")),
                 "{e:?}"
             );
             assert!(store.writes.lock().unwrap().is_empty());

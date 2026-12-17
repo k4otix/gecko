@@ -10,12 +10,17 @@ const CODES: [&str; 2] = ["INF2", "INF3"];
 /// Whether a driver error is TypeDB's unknown-label error, by its code, or by the
 /// bracketed code in its text when the driver carries none.
 pub(crate) fn is_unknown_label(e: &typedb_driver::Error) -> bool {
-    let code = e.code();
-    if CODES.contains(&code.as_str()) {
-        return true;
+    is_unknown_label_parts(&e.code(), &e.to_string())
+}
+
+/// [`is_unknown_label`] over an error's `code` and `text`: the code decides when
+/// there is one, and the text is read only when there is none.
+fn is_unknown_label_parts(code: &str, text: &str) -> bool {
+    if code.is_empty() {
+        CODES.iter().any(|c| text.contains(&format!("[{c}]")))
+    } else {
+        CODES.contains(&code)
     }
-    let text = e.to_string();
-    CODES.iter().any(|c| text.contains(&format!("[{c}]")))
 }
 
 /// The line of `text` that carries the unknown-label code, trimmed.
@@ -74,6 +79,23 @@ mod tests {
         assert_eq!(unknown_label_of("[INF2] something else entirely"), None);
         assert_eq!(unknown_label_of("Type label 'x' not found."), None);
         assert_eq!(unknown_label_of(""), None);
+    }
+
+    /// The driver's own code decides when it carries one; the text is read only for
+    /// an error with no code.
+    #[test]
+    fn a_coded_error_is_classified_by_its_code_alone() {
+        assert!(is_unknown_label_parts("INF2", ""));
+        assert!(is_unknown_label_parts("INF3", "anything"));
+        assert!(!is_unknown_label_parts(
+            "QEX8",
+            "[INF2] Type label 'x' not found."
+        ));
+        assert!(is_unknown_label_parts(
+            "",
+            "[INF3] Role label not found 'x'."
+        ));
+        assert!(!is_unknown_label_parts("", "[QEX8] Error analysing query."));
     }
 
     #[test]

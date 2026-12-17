@@ -531,6 +531,23 @@ mod tests {
     use super::*;
     use crate::db::router::DbConfig;
 
+    /// A borrowed transaction's reader maps an unknown label to a schema mismatch
+    /// and a refused connection to a lost server.
+    #[test]
+    fn a_borrowed_transaction_reader_classifies_unknown_labels_and_lost_servers() {
+        let unknown = typedb_driver::Error::Other("[INF2] Type label 'x' not found.".into());
+        let err = TxReader::op_error(GraphOpError::Driver(Box::new(unknown)));
+        assert!(
+            matches!(&err, EpistemicError::SchemaMismatch { label: Some(l), .. } if l == "x"),
+            "{err:?}"
+        );
+        let refused = typedb_driver::Error::Connection(
+            typedb_driver::error::ConnectionError::ConnectionRefusedNetworking,
+        );
+        let err = TxReader::op_error(GraphOpError::Driver(Box::new(refused)));
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    }
+
     #[test]
     fn a_placeholder_reaching_the_driver_unresolved_is_refused() {
         let err = entry(&GraphValue::WriteStamp).expect_err("refused");

@@ -617,7 +617,7 @@ async fn a_belief_read_after_the_server_is_lost_is_unreachable() {
 /// A read naming a type the schema lacks is a schema mismatch naming the label,
 /// through the store and through a snapshot reader alike.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_type_is_a_schema_mismatch_in_every_reader() {
+async fn an_unknown_type_is_a_schema_mismatch_in_the_store_and_a_snapshot() {
     let conn = Arc::new(SharedConnection::new(server(LIVE)));
     let db = unique("gecko_conn_unknown_type");
     let _cleanup = Cleanup(db.clone());

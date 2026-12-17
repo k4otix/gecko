@@ -111,8 +111,9 @@ proven through the real sandbox against live TypeDB.
   Every read and sync assumes the database holds the current core and mem schemas. A
   graph read or memory write that names a type the database lacks answers `409
   SCHEMA_MISSING`, naming the database, the label and `gecko schema-init --database <db>`;
-  the runtime's own `DbError` paths (playbook and concept reads, sync, `schema-init`) still
-  fail with TypeDB's own error naming the unknown or changed label.
+  the runtime's own `DbError` paths (playbook reads, the bundle and concept lists, the
+  schema read, sync and `schema-init`) still fail with TypeDB's own error naming the
+  unknown or changed label.
 - **The rebuild hint is best-effort.** When the embedded schemas fail to apply over a
   database that already held GECKO's core types, and TypeDB refuses a schema statement
   or the schema commit, `schema-init` and `sync` add "database `<db>` may hold an earlier
@@ -885,7 +886,10 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
   and answers `200` with the seed alone, since a plain concept plays no STIX edge
   (`every_cyber_op_without_the_cyber_schema_answers_by_the_table`). A failed check is not
   remembered: after `schema-init` the same call succeeds
-  (`schema_init_clears_schema_missing`).
+  (`schema_init_clears_schema_missing`). A sensor sync is the exception: its ATT&CK check
+  reads any schema mismatch as "no ATT&CK detection strategies; sync the ATT&CK bundle
+  first", which is the remedy for a database without the cyber schema, but misleads for one
+  that holds ATT&CK under a stale cyber schema, where the remedy is to drop and re-sync.
 - **A typo elsewhere in `[extensions] enabled`** does not stop the server listing the
   cyber tools; the first cyber call reports it as `CONFIG_ERROR` on
   `extensions.enabled`, as `run` does.
