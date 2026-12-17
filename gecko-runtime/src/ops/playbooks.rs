@@ -3,6 +3,8 @@
 
 use std::num::NonZeroUsize;
 
+use chrono::{DateTime, Utc};
+
 use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::sandbox::wasm_executor::MAX_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,10 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 
 use crate::Database;
 use crate::error::RuntimeError;
-use crate::ops::knowledge::optional_str;
+use crate::ops::knowledge::{datetime, optional_str};
+use crate::ops::list_guards::{
+    okf_status_guard, prefix_end, prefix_guard, stale_guard, text_guard,
+};
 use crate::ops::query::{document_json, drain_limited};
 use crate::ops::run::stored_timeout;
 use crate::ops::{at_most, non_blank};
@@ -24,6 +29,8 @@ const PLAYBOOK: &str = "playbook";
 pub const DEFAULT_PLAYBOOK_PAGE: usize = 50;
 /// The most playbooks one page lists.
 pub const MAX_PLAYBOOK_PAGE: usize = 200;
+/// The longest `prefix` or `q` a playbook list takes, in chars.
+pub const MAX_PLAYBOOK_FILTER_LEN: usize = 256;
 
 /// A TypeQL `like` pattern matching a `code-block` with at least one character
 /// that `str::trim` keeps: what makes a stored program runnable.
@@ -131,6 +138,15 @@ pub(crate) fn first_program(projected: Option<&Json>) -> Option<String> {
 pub struct PlaybookListOpts {
     /// Only the playbooks this bundle contains.
     pub bundle: Option<String>,
+    /// Only the playbooks whose concept id starts with this, case-sensitively.
+    pub prefix: Option<String>,
+    /// Only the playbooks whose concept id, title or description contains this,
+    /// ignoring case.
+    pub q: Option<String>,
+    /// Only the playbooks with this `okf-status`; `stable` also matches one with none.
+    pub okf_status: Option<String>,
+    /// `true`: only those with a `stale-after` at or before now; `false`: only the others.
+    pub stale: Option<bool>,
     /// The page size; [`DEFAULT_PLAYBOOK_PAGE`] when absent, at most
     /// [`MAX_PLAYBOOK_PAGE`].
     pub limit: Option<NonZeroUsize>,
@@ -150,6 +166,13 @@ pub struct PlaybookSummary {
     /// Its OKF lifecycle status as written; absent means stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub okf_status: Option<String>,
+    /// The concepts that replace it, sorted.
+    pub superseded_by: Vec<String>,
+    /// The instant from which its content is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<DateTime<Utc>>,
+    /// Whether `stale_after` is at or before the request's now.
+    pub is_stale: bool,
     /// The bundles containing it, sorted; none for a concept written outside a sync.
     pub bundles: Vec<String>,
     /// The host-capability scopes it grants, sorted.
@@ -216,6 +239,10 @@ fn summary_fetch(extra: &str) -> String {
   "bundles": [ match $sk isa containment, links (container: $sb, member: $c);
                $sb has bundle-name $sbn; fetch {{ "n": $sbn }}; ],
   "status": $c.okf-status,
+  "stale_after": $c.stale-after,
+  "superseded_by": [ match $so isa concept-supersession,
+                       links (superseded-concept: $c, replacing-concept: $sr);
+                       $sr has concept-id $srid; fetch {{ "id": $srid }}; ],
   "timeout": [ $c.timeout-ms ]{extra}
 }};"#
     )
@@ -246,8 +273,10 @@ pub(crate) fn sorted_list(
     Ok(out)
 }
 
-/// A playbook document of [`summary_fetch`] as a [`PlaybookSummary`].
-pub(crate) fn summary(doc: &Json) -> Result<PlaybookSummary, RuntimeError> {
+/// A playbook document of [`summary_fetch`] as a [`PlaybookSummary`], `is_stale`
+/// judged against `now`.
+pub(crate) fn summary(doc: &Json, now: DateTime<Utc>) -> Result<PlaybookSummary, RuntimeError> {
+    let stale_after = datetime(doc, "stale_after")?;
     let concept_id = doc
         .get("id")
         .and_then(Json::as_str)
@@ -260,6 +289,11 @@ pub(crate) fn summary(doc: &Json) -> Result<PlaybookSummary, RuntimeError> {
         title: optional_str(doc, "title", PLAYBOOK)?,
         description: optional_str(doc, "description", PLAYBOOK)?,
         okf_status: optional_str(doc, "status", PLAYBOOK)?,
+        superseded_by: sorted_list(doc, "superseded_by", PLAYBOOK, |v| {
+            v.get("id").and_then(Json::as_str)
+        })?,
+        is_stale: stale_after.is_some_and(|at| at <= now),
+        stale_after,
         bundles: sorted_list(doc, "bundles", PLAYBOOK, |b| {
             b.get("n").and_then(Json::as_str)
         })?,
@@ -328,11 +362,21 @@ impl Database {
         &self,
         opts: PlaybookListOpts,
     ) -> Result<PlaybookListOutcome, RuntimeError> {
-        if let Some(cursor) = &opts.cursor {
-            non_blank("cursor", cursor)?;
+        for (field, value) in [
+            ("cursor", &opts.cursor),
+            ("bundle", &opts.bundle),
+            ("prefix", &opts.prefix),
+            ("q", &opts.q),
+            ("okf_status", &opts.okf_status),
+        ] {
+            if let Some(value) = value {
+                non_blank(field, value)?;
+            }
         }
-        if let Some(bundle) = &opts.bundle {
-            non_blank("bundle", bundle)?;
+        for (field, value) in [("prefix", &opts.prefix), ("q", &opts.q)] {
+            if let Some(value) = value {
+                at_most(field, value.chars().count(), MAX_PLAYBOOK_FILTER_LEN)?;
+            }
         }
         let limit = opts.limit.map_or(DEFAULT_PLAYBOOK_PAGE, NonZeroUsize::get);
         at_most("limit", limit, MAX_PLAYBOOK_PAGE)?;
@@ -346,6 +390,27 @@ impl Database {
         if let Some(bundle) = opts.bundle {
             bindings.push(("bundle", Value::String(bundle)));
             guards.push_str(bundle_guard());
+        }
+        if let Some(prefix) = opts.prefix {
+            let end = prefix_end(&prefix);
+            guards.push_str(prefix_guard(end.is_some()));
+            bindings.push(("prefix", Value::String(prefix)));
+            if let Some(end) = end {
+                bindings.push(("prefix_end", Value::String(end)));
+            }
+        }
+        if let Some(q) = opts.q {
+            bindings.push(("q", Value::String(q)));
+            guards.push_str(text_guard());
+        }
+        if let Some(status) = opts.okf_status {
+            guards.push_str(okf_status_guard(&status));
+            bindings.push(("status", Value::String(status)));
+        }
+        let now = Utc::now();
+        if let Some(stale) = opts.stale {
+            bindings.push(("now", Value::Datetime(now.naive_utc())));
+            guards.push_str(&stale_guard(stale));
         }
         guards.push_str("not { $c has retired-at $r; };\n");
         guards.push_str(&executable_guard());
@@ -372,7 +437,7 @@ impl Database {
             Some(limit),
             |e| self.playbook_read_error(&open.db, e),
             |doc| {
-                playbooks.push(summary(&document_json(doc)?)?);
+                playbooks.push(summary(&document_json(doc)?, now)?);
                 Ok(())
             },
         )
@@ -441,7 +506,7 @@ impl Database {
         }
         Ok(PlaybookDetail {
             database: self.name.clone(),
-            playbook: summary(&doc)?,
+            playbook: summary(&doc, Utc::now())?,
             body: optional_str(&doc, "body", PLAYBOOK)?,
         })
     }
@@ -524,6 +589,9 @@ mod tests {
             title: None,
             description: None,
             okf_status: None,
+            superseded_by: vec![],
+            stale_after: None,
+            is_stale: false,
             bundles: vec![],
             scopes: vec![],
             timeout: PlaybookTimeout::Default,
@@ -536,6 +604,9 @@ mod tests {
             title: Some("T".into()),
             description: Some("D".into()),
             okf_status: Some("deprecated".into()),
+            superseded_by: vec!["playbooks/n".into()],
+            stale_after: Some(chrono::DateTime::UNIX_EPOCH),
+            is_stale: true,
             bundles: vec!["alpha".into()],
             scopes: vec!["mem:recall".into()],
             timeout: PlaybookTimeout::Valid(500),
@@ -553,10 +624,14 @@ mod tests {
                 "playbooks": [
                     {
                         "concept_id": "playbooks/a", "title": "T", "description": "D",
-                        "okf_status": "deprecated", "bundles": ["alpha"],
-                        "scopes": ["mem:recall"], "timeout_ms": 500
+                        "okf_status": "deprecated", "superseded_by": ["playbooks/n"],
+                        "stale_after": "1970-01-01T00:00:00Z", "is_stale": true,
+                        "bundles": ["alpha"], "scopes": ["mem:recall"], "timeout_ms": 500
                     },
-                    { "concept_id": "playbooks/b", "bundles": [], "scopes": [] }
+                    {
+                        "concept_id": "playbooks/b", "superseded_by": [], "is_stale": false,
+                        "bundles": [], "scopes": []
+                    }
                 ],
                 "has_more": true,
                 "next_cursor": "x"
@@ -580,15 +655,25 @@ mod tests {
             "title": null,
             "bundles": [{ "n": "beta" }, { "n": "alpha" }, { "n": "beta" }],
             "scopes": ["z:z", "a:a", "z:z"],
+            "superseded_by": [{ "id": "pb/z" }, { "id": "pb/a" }, { "id": "pb/z" }],
+            "stale_after": "2000-01-01T00:00:00.000000000",
             "timeout": [250]
         });
-        let s = summary(&doc).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let s = summary(&doc, now).unwrap();
+        assert_eq!(s.superseded_by, ["pb/a", "pb/z"]);
+        assert_eq!(s.stale_after, Some(now));
+        assert!(s.is_stale, "stale at exactly stale_after");
+        let before = summary(&doc, now - chrono::Duration::seconds(1)).unwrap();
+        assert!(!before.is_stale);
         assert_eq!(s.bundles, ["alpha", "beta"]);
         assert_eq!(s.scopes, ["a:a", "z:z"]);
         assert_eq!(s.title, None);
         assert_eq!(s.timeout, PlaybookTimeout::Valid(250));
         assert!(matches!(
-            summary(&json!({ "bundles": [], "scopes": [] })),
+            summary(&json!({ "bundles": [], "scopes": [] }), now),
             Err(RuntimeError::Internal { .. })
         ));
     }
@@ -605,7 +690,32 @@ mod tests {
             bundle: bundle.map(str::to_string),
             limit: NonZeroUsize::new(limit),
             cursor: cursor.map(str::to_string),
+            ..PlaybookListOpts::default()
         };
+        let with = |f: fn(&mut PlaybookListOpts, String), v: String| {
+            let mut o = opts(None, 5, None);
+            f(&mut o, v);
+            o
+        };
+        let set_prefix: fn(&mut PlaybookListOpts, String) = |o, v| o.prefix = Some(v);
+        let set_q: fn(&mut PlaybookListOpts, String) = |o, v| o.q = Some(v);
+        let set_status: fn(&mut PlaybookListOpts, String) = |o, v| o.okf_status = Some(v);
+        let over = "x".repeat(MAX_PLAYBOOK_FILTER_LEN + 1);
+        for (name, set) in [("prefix", set_prefix), ("q", set_q)] {
+            assert_eq!(field(db.playbook_list(with(set, " ".into())).await), name);
+            assert_eq!(field(db.playbook_list(with(set, over.clone())).await), name);
+        }
+        assert_eq!(
+            field(db.playbook_list(with(set_status, String::new())).await),
+            "okf_status"
+        );
+        let at_cap = "é".repeat(MAX_PLAYBOOK_FILTER_LEN);
+        let err = db.playbook_list(with(set_q, at_cap)).await.unwrap_err();
+        assert_eq!(
+            err.to_envelope().code,
+            crate::ErrorCode::TypedbUnreachable,
+            "a filter at the cap, counted in chars, reaches I/O: {err:?}"
+        );
         assert_eq!(
             field(db.playbook_list(opts(None, 5, Some(" "))).await),
             "cursor"
@@ -642,13 +752,17 @@ mod tests {
         assert_shape(
             &detail(Some("# A")),
             json!({
-                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
+                "is_stale": false, "bundles": [], "scopes": [],
                 "body": "# A"
             }),
         );
         assert_shape(
             &detail(None),
-            json!({ "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [] }),
+            json!({
+                "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
+                "is_stale": false, "bundles": [], "scopes": []
+            }),
         );
         let timed = |timeout| PlaybookDetail {
             playbook: PlaybookSummary {
@@ -660,14 +774,16 @@ mod tests {
         assert_shape(
             &timed(PlaybookTimeout::Valid(500)),
             json!({
-                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
+                "is_stale": false, "bundles": [], "scopes": [],
                 "timeout_ms": 500
             }),
         );
         assert_shape(
             &timed(PlaybookTimeout::Invalid("bad".into())),
             json!({
-                "database": "db", "concept_id": "playbooks/a", "bundles": [], "scopes": [],
+                "database": "db", "concept_id": "playbooks/a", "superseded_by": [],
+                "is_stale": false, "bundles": [], "scopes": [],
                 "timeout_error": "bad"
             }),
         );

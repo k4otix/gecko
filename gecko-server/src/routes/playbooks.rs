@@ -71,6 +71,7 @@ async fn list(
         bundle: q.bundle,
         limit: q.limit,
         cursor: q.cursor,
+        ..PlaybookListOpts::default()
     };
     Ok(ApiJson(db.playbook_list(opts).await?))
 }

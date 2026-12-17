@@ -716,6 +716,7 @@ impl GeckoMcp {
             bundle: input.bundle,
             limit: input.limit,
             cursor: input.cursor,
+            ..PlaybookListOpts::default()
         };
         Ok(match self.db.playbook_list(opts).await {
             Ok(outcome) => playbooks_result(outcome),

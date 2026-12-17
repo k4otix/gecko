@@ -211,6 +211,16 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   `"\n\nx = 1\n"` matches, one of `"   \n\t "`, `"\u{000C}"` or `"\u{00A0}"` does not. The
   playbook listing uses it as its `NON_BLANK` guard
   (`gecko-runtime/tests/playbooks_test.rs::non_blank_like_matches_what_trim_keeps`).
+- **`like` takes only a string literal; `contains` takes a bound value and ignores case**
+  (3.15.0, observed 2026-12-17). `$i like $p` with `$p` bound fails with `[REP50] Expected a
+  string literal as regex`, so a caller's text can reach `like` only by writing it into the
+  query. `$i contains $q` accepts a `given`-bound `$q`, matches a substring, and ignores
+  case, also outside ASCII (`é` matches `É`). The playbook list's `q` filter relies on it
+  (`gecko-runtime/tests/playbooks_test.rs::q_ignores_case_over_id_title_and_description`).
+- **String comparison is code-point order** (3.15.0, observed 2026-12-17). A `>=`/`<` range
+  from `z/\u{D7FF}` to `z/\u{E000}` keeps `z/\u{D7FF}a` and leaves out `z/\u{10000}`, which
+  UTF-16 order would keep. The playbook list's `prefix` filter relies on it
+  (`prefix_range_follows_code_point_order`).
 - **An existence guard keeps a multi-valued match to one row** (3.15.0). With
   `not { not { $c has code-block $cb; $cb like …; }; }` and bundle names projected by a fetch
   list subquery, a concept with two code blocks and two bundles yields one document, both

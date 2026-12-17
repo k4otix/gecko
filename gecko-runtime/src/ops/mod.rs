@@ -26,6 +26,7 @@ pub(crate) mod cursor;
 pub mod cyber;
 pub(crate) mod knowledge;
 pub mod lifecycle;
+pub(crate) mod list_guards;
 pub mod memory;
 pub mod playbooks;
 pub mod query;
