@@ -1660,8 +1660,8 @@ fn check_recommendation(blinded: &serde_json::Value, recommend: &serde_json::Val
     );
 }
 
-/// End-to-end check that repeated SROs land as one typed relation. TypeDB 3.15
-/// already collapses identical rows of one `given` batch, so this test passes with
+/// End-to-end check that repeated SROs land as one typed relation. TypeDB (observed
+/// on 3.15) already collapses identical rows of one `given` batch, so this test passes with
 /// or without host-side deduplication; `stix::tests::repeated_sros_become_one_row`
 /// is the test that discriminates.
 #[tokio::test]

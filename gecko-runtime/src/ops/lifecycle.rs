@@ -967,7 +967,7 @@ pub(crate) mod tests {
             &UpReport {
                 mode: TypedbMode::Orchestrated,
                 address: "localhost:1729".into(),
-                pinned_version: "3.15.0".into(),
+                pinned_version: "3.16.0-rc1".into(),
                 outcome: UpStatus::Started,
                 pid: Some(12345),
                 guidance: None,
@@ -975,7 +975,7 @@ pub(crate) mod tests {
             json!({
                 "mode": "orchestrated",
                 "address": "localhost:1729",
-                "pinned_version": "3.15.0",
+                "pinned_version": "3.16.0-rc1",
                 "outcome": "started",
                 "pid": 12345,
             }),
@@ -984,7 +984,7 @@ pub(crate) mod tests {
             &UpReport {
                 mode: TypedbMode::External,
                 address: "db:1729".into(),
-                pinned_version: "3.15.0".into(),
+                pinned_version: "3.16.0-rc1".into(),
                 outcome: UpStatus::ExternalManaged,
                 pid: None,
                 guidance: Some("start it".into()),
@@ -992,7 +992,7 @@ pub(crate) mod tests {
             json!({
                 "mode": "external",
                 "address": "db:1729",
-                "pinned_version": "3.15.0",
+                "pinned_version": "3.16.0-rc1",
                 "outcome": "external_managed",
                 "guidance": "start it",
             }),

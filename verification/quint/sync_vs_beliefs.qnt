@@ -2,7 +2,7 @@
 // links a memory item to C. The sync decides from its snapshot: retire C when a belief
 // edge on it is visible (`retire_concepts`), else delete it (`delete_concepts_gc`),
 // both in `sync_in_one_transaction` (core/gecko-engine/src/syncer/bundle.rs). The
-// belief write matches C and inserts the edge. TypeDB 3.15's commit rule for the
+// belief write matches C and inserts the edge. TypeDB's commit rule (3.15 and 3.16.0-rc1) for the
 // overlapping pair is the two constants, measured by
 // `a_concept_delete_committed_before_a_racing_source_link` and
 // `a_source_link_committed_before_a_racing_concept_delete`.

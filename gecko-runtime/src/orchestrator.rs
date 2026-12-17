@@ -12,7 +12,7 @@
 //! deliberately, never float to `latest`. Every downloaded byte and the server's
 //! data dir live under the cache root, OUTSIDE the build tree.
 //!
-//! The launch invocation (verified against the 3.15.0 server's CLI and a real
+//! The launch invocation (verified against the 3.16.0-rc1 server's CLI and a real
 //! spawn):
 //! ```text
 //! typedb_server_bin \
@@ -31,7 +31,7 @@
 
 /// The hard-pinned TypeDB version GECKO orchestrates. A discriminator (like
 /// `model_id`), NOT a moving target: bump deliberately, never float to latest.
-pub const PINNED_TYPEDB: &str = "3.15.0";
+pub const PINNED_TYPEDB: &str = "3.16.0-rc1";
 
 #[cfg(feature = "orchestrate")]
 pub use host::{DownOutcome, UpOutcome, down, up};
@@ -246,17 +246,17 @@ mod host {
     /// them is never downloaded.
     fn pinned_sha256(version: &str, platform: &str) -> Option<&'static str> {
         match (version, platform) {
-            ("3.15.0", "mac-arm64") => {
-                Some("1ac70cb489ea090bb982e434c47fcfa43260fd9d907a23d0cb2609e9c67aa70e")
+            ("3.16.0-rc1", "mac-arm64") => {
+                Some("10cb3ccb0d4b6e5b47ac60f3c28b7d487294ae94dd0057fae61c51b1a195db28")
             }
-            ("3.15.0", "mac-x86_64") => {
-                Some("b580a0790e7bec56856e1c02b5a5610c2dadc62afd044a2d8150d7568f2a1b3c")
+            ("3.16.0-rc1", "mac-x86_64") => {
+                Some("ae664d4533491415e38962145b04bd8abc4113a00618b004cad6f10b7c3158f1")
             }
-            ("3.15.0", "linux-arm64") => {
-                Some("eb62aa8fa031c3d1f17d43efa5a80998bab6540fc2605893ca64a9fc7a897978")
+            ("3.16.0-rc1", "linux-arm64") => {
+                Some("d94d38d350c04cc214cfba7ef2c051a55ac95d754f07e1f887c99b1905c7856d")
             }
-            ("3.15.0", "linux-x86_64") => {
-                Some("20db1527ddd71a730745a5356ab31f4b20d09b1dfc80f204234116cdc31fb8b2")
+            ("3.16.0-rc1", "linux-x86_64") => {
+                Some("b72a334e9bf4114318038cd8bbb706ace9488fd47600fbe36f212be084f5d87f")
             }
             _ => None,
         }
@@ -1398,10 +1398,10 @@ mod host {
         }
 
         #[test]
-        fn pinned_version_is_3_15_0() {
+        fn pinned_version_is_3_16_0_rc1() {
             // The pin is a hard discriminator — this test guards against an
             // accidental float.
-            assert_eq!(PINNED_TYPEDB, "3.15.0");
+            assert_eq!(PINNED_TYPEDB, "3.16.0-rc1");
         }
 
         #[test]

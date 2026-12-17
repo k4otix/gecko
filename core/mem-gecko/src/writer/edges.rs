@@ -263,6 +263,7 @@ fn shown(v: &GraphValue) -> String {
         GraphValue::Double(d) => d.to_string(),
         GraphValue::Long(i) => i.to_string(),
         GraphValue::Boolean(b) => b.to_string(),
+        GraphValue::Vector(v) => format!("a vector({})", v.len()),
         GraphValue::WriteStamp => "the write stamp".to_string(),
     }
 }
@@ -324,9 +325,12 @@ fn validate_edge<'r>(
     };
 
     let mut roles = HashSet::new();
-    for (role, _) in &edge.players {
+    for (role, value) in &edge.players {
         if !decl.roles.iter().any(|r| r.role == role) {
             return Err(invalid(format!("unknown role `{role}`")));
+        }
+        if matches!(value, GraphValue::Vector(_)) {
+            return Err(invalid(format!("role `{role}` key cannot be a vector")));
         }
         if !roles.insert(role.as_str()) {
             return Err(invalid(format!("role `{role}` is supplied more than once")));

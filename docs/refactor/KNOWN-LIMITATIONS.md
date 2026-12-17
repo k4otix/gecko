@@ -102,6 +102,14 @@ proven through the real sandbox against live TypeDB.
   TypeDB refuses the commit and nothing changes; the error names the stored callers
   (TypeDB's own message names only the changed function), and the remedy is to drop and
   re-initialize the database. A compatible change, such as a parameter widened to a supertype, applies.
+- **TypeDB runs a release candidate.** GECKO pins server `3.16.0-rc1` and driver
+  `3.16.0-rc0` (`PINNED_TYPEDB`, `Cargo.toml`, CI and `docker-compose.yml`), accepted under
+  D-ALPHA ahead of TypeDB 3.16's general release; the move to GA is a deliberate paired bump
+  (Dependabot ignores every `typedb-driver` update). A driver refuses a server whose
+  protocol version differs from its own, and `gecko doctor` reports a newer server of the
+  same major as a warning. The pinned version has its own data directory, so after a pin
+  change `gecko up` starts with no databases, and `gecko down` stops only the pinned version's server: stop the old one
+  with the old binary first (README, "Upgrading the pinned TypeDB").
 - **No schema migrations during alpha (D-ALPHA).** Nothing in the schema or database
   layout is locked yet. GECKO carries no migration framework and no read-time
   compatibility shims: when a schema changes, drop the database (`gecko drop <db>`), run
@@ -596,7 +604,7 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   after `occurred_at`, so a recall in the same run with `knownAt` equal to it misses them
   (`known_at_occurred_at_does_not_see_the_runs_own_writes`).
 - **One ending per belief.** `belief plays supersession:superseded @card(0..1)`, and
-  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.15 conflicts overlapping
+  `belief plays retraction:retracted @card(0..1)`. TypeDB 3.16 conflicts overlapping
   writes to a checked cardinality at commit (`[STC2]`), so two processes racing a supersede,
   or a supersede and a retract, commit exactly one; the loser fails with an isolation
   conflict and nothing is written (`two_racing_supersedes_commit_one`,

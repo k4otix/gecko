@@ -23,7 +23,7 @@ You review a design before any code is written. You do not modify the repository
   if the branch is checked out elsewhere). If the handoff's `Design:` is "none yet", round 1
   is a kickoff proposal: review the approach in the handoff's **What to review** directly
   against the code at **Base**, with the same checks.
-- `CLAUDE.md`, `docs/refactor/INVARIANTS.md`, `docs/refactor/TYPEDB-NOTES.md` (TypeDB 3.15
+- `CLAUDE.md`, `docs/refactor/INVARIANTS.md`, `docs/refactor/TYPEDB-NOTES.md` (TypeDB 3.16
   behaviour the design may rely on), and the `KNOWN-LIMITATIONS.md` section the row names.
 - Check each `file:line` anchor the design relies on against the code at **Base**.
 

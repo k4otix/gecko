@@ -1,6 +1,6 @@
 //! Reads the attributes each entity type must own from TypeDB's canonical schema text.
 //!
-//! TypeDB 3.15 cannot query annotations, so the required set is parsed from the
+//! TypeDB 3.16 cannot query annotations, so the required set is parsed from the
 //! text the server returns for `database schema`.
 
 use std::collections::{BTreeSet, HashMap};

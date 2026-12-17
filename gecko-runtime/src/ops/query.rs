@@ -123,17 +123,13 @@ impl ConceptValue {
 /// Encodes a TypeDB value as JSON without losing precision: booleans and integers
 /// natively, a finite double as a number and a non-finite one as `"NaN"`,
 /// `"Infinity"` or `"-Infinity"`, decimals and temporal values as their exact text,
-/// and a struct as an object of its fields.
+/// a struct as an object of its fields, and a vector as an array of its components
+/// under the double rule.
 pub(crate) fn encode_value(value: &Value) -> Json {
     match value {
         Value::Boolean(b) => Json::Bool(*b),
         Value::Integer(i) => Json::from(*i),
-        Value::Double(d) => match serde_json::Number::from_f64(*d) {
-            Some(n) => Json::Number(n),
-            None if d.is_nan() => Json::from("NaN"),
-            None if *d > 0.0 => Json::from("Infinity"),
-            None => Json::from("-Infinity"),
-        },
+        Value::Double(d) => encode_double(*d),
         Value::String(s) => Json::from(s.as_str()),
         // The driver writes a fractional decimal with TypeQL's `dec` suffix.
         Value::Decimal(d) => {
@@ -144,6 +140,17 @@ pub(crate) fn encode_value(value: &Value) -> Json {
             Json::from(value.to_string())
         }
         Value::Struct(s, _) => encode_struct_fields(s.fields()),
+        Value::Vector(v) => Json::Array(v.iter().map(|&c| encode_double(f64::from(c))).collect()),
+    }
+}
+
+/// A double as a JSON number when finite, else `"NaN"`, `"Infinity"` or `"-Infinity"`.
+fn encode_double(d: f64) -> Json {
+    match serde_json::Number::from_f64(d) {
+        Some(n) => Json::Number(n),
+        None if d.is_nan() => Json::from("NaN"),
+        None if d > 0.0 => Json::from("Infinity"),
+        None => Json::from("-Infinity"),
     }
 }
 
@@ -270,9 +277,9 @@ fn query_error(err: typedb_driver::Error) -> RuntimeError {
     }
 }
 
-/// A fetched document as JSON. A double leaf encodes through [`encode_value`], so
-/// a non-finite one is the same text a row gives; every other leaf keeps the
-/// driver's encoding.
+/// A fetched document as JSON. A double or vector leaf encodes through
+/// [`encode_value`], so a non-finite double or vector component is the same text a
+/// row gives; every other leaf keeps the driver's encoding.
 pub(crate) fn document_json(doc: ConceptDocument) -> Result<Json, RuntimeError> {
     let header = Arc::new(ConceptDocumentHeader {
         query_type: doc.get_query_type(),
@@ -304,11 +311,12 @@ fn node_json(node: Node, header: &Arc<ConceptDocumentHeader>) -> Result<Json, Ru
     }
 }
 
-/// A value in a fetched document as JSON: a double through [`encode_value`], a
-/// struct field by field, and any other value as the driver encodes it.
+/// A value in a fetched document as JSON: a double or a vector through
+/// [`encode_value`], a struct field by field, and any other value as the driver
+/// encodes it.
 fn value_json(value: Value, header: &Arc<ConceptDocumentHeader>) -> Result<Json, RuntimeError> {
     match value {
-        Value::Double(_) => Ok(encode_value(&value)),
+        Value::Double(_) | Value::Vector(_) => Ok(encode_value(&value)),
         Value::Struct(fields, name) => struct_json(&name, fields.fields(), header),
         other => driver_leaf_json(
             Node::Leaf(Some(Leaf::Concept(Concept::Value(other)))),
@@ -574,12 +582,17 @@ mod tests {
                 json!("2026-11-29T13:30:05.000000250+01:00"),
             ),
             (Value::Duration(Duration::new(14, 3, 0)), json!("P1Y2M3D")),
+            (Value::Vector(vec![1.0, -0.25]), json!([1.0, -0.25])),
+            (
+                Value::Vector(vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+                json!([0.5, "NaN", "Infinity", "-Infinity"]),
+            ),
         ];
         for (value, expected) in cases {
             assert_eq!(encode_value(&value), expected, "{value}");
         }
 
-        // The 3.15 driver neither builds nor decodes a struct value, so a `Struct`
+        // The 3.16.0-rc0 driver neither builds nor decodes a struct value, so a `Struct`
         // cannot be constructed here; its fields encode through this helper, a
         // missing field as `null` and every present one through `encode_value`.
         let fields = HashMap::from([
@@ -701,9 +714,30 @@ mod tests {
         }
     }
 
+    /// A vector in a fetched document encodes as in a row: finite components as
+    /// numbers and non-finite ones as `"NaN"`, `"Infinity"` or `"-Infinity"`.
+    #[test]
+    fn document_json_encodes_vectors_like_rows() {
+        let non_finite = Value::Vector(vec![0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        let finite = Value::Vector(vec![1.0, -0.25]);
+        assert_eq!(
+            encode_value(&non_finite),
+            json!([0.5, "NaN", "Infinity", "-Infinity"])
+        );
+        assert_eq!(encode_value(&finite), json!([1.0, -0.25]));
+        for v in [non_finite, finite] {
+            let row = encode_value(&v);
+            assert_eq!(document_json(document(value_leaf(v.clone()))).unwrap(), row);
+            assert_eq!(
+                document_json(document(attribute_leaf("emb", v))).unwrap(),
+                row
+            );
+        }
+    }
+
     /// A struct keeps the driver's `{name: {field: value}}` shape, its non-finite
     /// doubles encode as in a row, and every other field keeps the driver's own
-    /// encoding of that value. The 3.15 driver cannot build a `Value::Struct`
+    /// encoding of that value. The 3.16.0-rc0 driver cannot build a `Value::Struct`
     /// (its fields are crate-private and decoding one is unimplemented), so the
     /// fields are given as the map a struct holds.
     #[test]

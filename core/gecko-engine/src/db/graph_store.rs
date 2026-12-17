@@ -147,6 +147,7 @@ fn entry(v: &GraphValue) -> Result<GivenRowEntry, EpistemicError> {
         GraphValue::Double(d) => Value::Double(*d),
         GraphValue::Long(i) => Value::Integer(*i),
         GraphValue::Boolean(b) => Value::Boolean(*b),
+        GraphValue::Vector(v) => Value::Vector(v.clone()),
         GraphValue::WriteStamp => return Err(unresolved_stamp()),
     }))
 }

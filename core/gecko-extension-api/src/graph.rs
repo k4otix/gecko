@@ -22,7 +22,7 @@ use crate::ids::DateTime;
 
 /// A neutral, typed value bound to a parameterized-query variable.
 ///
-/// Mirrors the driver's scalar value kinds **without leaking driver types** — the
+/// Mirrors the driver's value kinds **without leaking driver types** — the
 /// engine impl maps each variant onto the concrete driver `Value` at the boundary.
 /// Passing values out-of-band (never string-interpolated) is what keeps the seam
 /// injection-safe, exactly like the syncer's `given`-stage writes.
@@ -38,6 +38,8 @@ pub enum GraphValue {
     Long(i64),
     /// A boolean value.
     Boolean(bool),
+    /// A `vector(N, "float32")` value, bound in reads and writes alike.
+    Vector(Vec<f32>),
     /// A placeholder for the instant the store stamps the batch with. The store
     /// resolves every occurrence in one write to one datetime under its writer gate;
     /// a store with no stamper refuses it.

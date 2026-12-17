@@ -101,7 +101,7 @@ pub async fn linked_beliefs(
 
 /// The ids of the visible beliefs linked to `concept_id` by a relation in
 /// `relations`, distinct, newest first, at most `cap + 1`. The ids are made distinct
-/// by `reduce … groupby`, which yields one row per belief; TypeDB 3.15's
+/// by `reduce … groupby`, which yields one row per belief; TypeDB 3.16's
 /// `select; distinct;` would keep one row per branch of the relation-label
 /// disjunction.
 async fn linked_ids(
