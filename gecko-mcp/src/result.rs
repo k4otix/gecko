@@ -1533,6 +1533,7 @@ mod tests {
             concept_id: "playbooks/p".into(),
             extensions: vec![],
             execution,
+            lifecycle: None,
         }
     }
 
@@ -2530,6 +2531,7 @@ mod prop_tests {
                     concept_id: "playbooks/p".into(),
                     extensions: vec![],
                     execution: execution.with_logs(vec!["line".into()], false),
+                    lifecycle: None,
                 };
                 let r = run_result(outcome, vec![]);
                 prop_assert_eq!(r.is_error, Some(!success));

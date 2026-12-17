@@ -2590,6 +2590,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
                 concept_id: "playbooks/hello".into(),
                 extensions: strings(&["cyber"]),
                 execution,
+                lifecycle: None,
             }),
         );
     }
@@ -2720,6 +2721,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         concept_id: "playbooks/hello".into(),
         extensions: strings(&["cyber"]),
         execution: executions().remove(0),
+        lifecycle: None,
     };
     let results = [
         JobResult::TypedbUp(ups[0].clone()),

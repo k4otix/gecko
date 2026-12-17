@@ -343,9 +343,45 @@ pub fn query_item(item: &QueryStreamItem) {
 }
 
 pub fn run(outcome: &RunOutcome) {
+    if let Some(warning) = run_warning(outcome) {
+        eprintln!("{warning}");
+    }
     for line in run_summary(outcome) {
         println!("{line}");
     }
+}
+
+/// The `warning:` line naming what the playbook's lifecycle reports: a status that
+/// is not stable, the concepts that replace it, and when it went stale, each only
+/// when it applies. Every value comes from a bundle, so each is made terminal-safe.
+fn run_warning(outcome: &RunOutcome) -> Option<String> {
+    let lifecycle = outcome.lifecycle.as_ref()?;
+    let mut clauses = Vec::new();
+    if let Some(status) = lifecycle.okf_status.as_deref().filter(|s| *s != "stable") {
+        clauses.push(format!("is {}", terminal_safe(status)));
+    }
+    if !lifecycle.superseded_by.is_empty() {
+        let by: Vec<String> = lifecycle
+            .superseded_by
+            .iter()
+            .map(|id| terminal_safe(id).into_owned())
+            .collect();
+        clauses.push(format!("replaced by {}", by.join(", ")));
+    }
+    if let Some(at) = lifecycle.stale_after.filter(|_| lifecycle.is_stale) {
+        clauses.push(format!(
+            "is stale since {}",
+            at.format("%Y-%m-%dT%H:%M:%SZ")
+        ));
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warning: {} {}",
+        terminal_safe(&outcome.concept_id),
+        clauses.join("; ")
+    ))
 }
 
 /// The lines that report a run. The playbook's output and error are untrusted, so
@@ -409,6 +445,7 @@ fn write_typedb_json(value: &Json, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gecko_runtime::PlaybookLifecycle;
     use serde_json::json;
 
     #[test]
@@ -447,7 +484,72 @@ mod tests {
             concept_id: "playbooks/p".into(),
             extensions: vec![],
             execution,
+            lifecycle: None,
         }
+    }
+
+    fn with_lifecycle(concept_id: &str, lifecycle: PlaybookLifecycle) -> RunOutcome {
+        RunOutcome {
+            concept_id: concept_id.into(),
+            lifecycle: Some(lifecycle),
+            ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
+        }
+    }
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc()
+    }
+
+    #[test]
+    fn run_warning_names_only_what_triggered() {
+        let deprecated = with_lifecycle(
+            "playbooks/old",
+            PlaybookLifecycle {
+                okf_status: Some("deprecated".into()),
+                superseded_by: vec!["playbooks/new".into()],
+                stale_after: Some(at("2999-01-01T00:00:00Z")),
+                is_stale: false,
+            },
+        );
+        assert_eq!(
+            run_warning(&deprecated).as_deref(),
+            Some("warning: playbooks/old is deprecated; replaced by playbooks/new")
+        );
+        let stale = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: Some("stable".into()),
+                superseded_by: vec![],
+                stale_after: Some(at("2000-01-01T00:00:00Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&stale).as_deref(),
+            Some("warning: playbooks/x is stale since 2000-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            run_warning(&outcome(gecko_runtime::ExecutionOutcome::succeeded(
+                json!(null),
+                1
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn run_warning_is_terminal_safe() {
+        let forged = with_lifecycle(
+            "p\u{1b}]0;x",
+            PlaybookLifecycle {
+                okf_status: Some("dep\u{1b}[31m".into()),
+                superseded_by: vec!["a\nb".into()],
+                stale_after: None,
+                is_stale: false,
+            },
+        );
+        let line = run_warning(&forged).expect("a warning");
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line:?}");
     }
 
     #[test]

@@ -13,8 +13,8 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::run_graph_writes;
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
-    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookListOpts,
-    PlaybookListOutcome, PlaybookTimeout, QueryOpts, QueryPayload, RuntimeError,
+    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookLifecycle,
+    PlaybookListOpts, PlaybookListOutcome, PlaybookTimeout, QueryOpts, QueryPayload, RuntimeError,
 };
 use serde_json::Value as Json;
 use typedb_driver::concept::Value;
@@ -969,4 +969,41 @@ async fn summaries_carry_lifecycle() {
     assert!(row("playbooks/new").superseded_by.is_empty());
     let detail = db.playbook("playbooks/old").await.expect("detail");
     assert_eq!(detail.playbook, old);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_reports_its_lifecycle_and_still_runs() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_run_life").await;
+    let old = db
+        .run_playbook("playbooks/old", None)
+        .await
+        .expect("run old");
+    assert!(old.execution.success(), "{old:?}");
+    assert_eq!(
+        old.lifecycle,
+        Some(PlaybookLifecycle {
+            okf_status: Some("deprecated".into()),
+            superseded_by: vec!["playbooks/new".into()],
+            stale_after: Some(
+                chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+                    .unwrap()
+                    .to_utc()
+            ),
+            is_stale: true,
+        })
+    );
+    let new = db
+        .run_playbook("playbooks/new", None)
+        .await
+        .expect("run new");
+    assert_eq!(new.lifecycle, None);
+    let broken = db
+        .run_playbook("playbooks/broken", None)
+        .await
+        .expect("run broken");
+    assert!(!broken.execution.success(), "{broken:?}");
+    assert_eq!(
+        broken.lifecycle.and_then(|l| l.okf_status).as_deref(),
+        Some("draft")
+    );
 }

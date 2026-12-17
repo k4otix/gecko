@@ -181,6 +181,43 @@ pub struct PlaybookSummary {
     pub timeout: PlaybookTimeout,
 }
 
+/// A playbook's OKF lifecycle as a run reports it: present when its status is not
+/// stable, a concept replaces it, or it is stale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PlaybookLifecycle {
+    /// Its OKF lifecycle status as written; absent means stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub okf_status: Option<String>,
+    /// The concepts that replace it, sorted.
+    pub superseded_by: Vec<String>,
+    /// The instant from which its content is stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after: Option<DateTime<Utc>>,
+    /// Whether `stale_after` is at or before the run's start.
+    pub is_stale: bool,
+}
+
+impl PlaybookLifecycle {
+    /// The lifecycle worth reporting, or `None` for a stable, current playbook that
+    /// nothing replaces.
+    pub fn of(
+        okf_status: Option<String>,
+        superseded_by: Vec<String>,
+        stale_after: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        let is_stale = stale_after.is_some_and(|at| at <= now);
+        let not_stable = okf_status.as_deref().is_some_and(|s| s != "stable");
+        (not_stable || !superseded_by.is_empty() || is_stale).then_some(PlaybookLifecycle {
+            okf_status,
+            superseded_by,
+            stale_after,
+            is_stale,
+        })
+    }
+}
+
 /// One page of the playbook list, in `concept_id` order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -645,6 +682,56 @@ mod tests {
                 next_cursor: None,
             },
             json!({ "database": "db", "playbooks": [], "has_more": false, "next_cursor": null }),
+        );
+    }
+
+    #[test]
+    fn lifecycle_of_keys_on_each_condition() {
+        let now = chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(1);
+        let of = |status: Option<&str>, by: &[&str], at: Option<DateTime<Utc>>| {
+            PlaybookLifecycle::of(
+                status.map(str::to_string),
+                by.iter().map(|s| s.to_string()).collect(),
+                at,
+                now,
+            )
+        };
+        assert_eq!(of(None, &[], None), None);
+        assert_eq!(of(Some("stable"), &[], None), None);
+        assert_eq!(of(None, &[], Some(now + chrono::Duration::days(1))), None);
+        for status in ["draft", "deprecated", "experimental"] {
+            assert_eq!(
+                of(Some(status), &[], None),
+                Some(PlaybookLifecycle {
+                    okf_status: Some(status.into()),
+                    superseded_by: vec![],
+                    stale_after: None,
+                    is_stale: false,
+                })
+            );
+        }
+        assert!(of(Some("stable"), &["pb/x"], None).is_some());
+        assert_eq!(
+            of(None, &[], Some(now)),
+            Some(PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: Some(now),
+                is_stale: true,
+            })
+        );
+    }
+
+    #[test]
+    fn lifecycle_omits_absent_status_and_stale_after() {
+        assert_shape(
+            &PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: None,
+                is_stale: true,
+            },
+            json!({ "superseded_by": [], "is_stale": true }),
         );
     }
 

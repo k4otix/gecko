@@ -367,6 +367,52 @@ fn human_rows(out: &Output) -> usize {
         .count()
 }
 
+/// A run of a deprecated, superseded, stale playbook carries `lifecycle` in its
+/// `--json` outcome and warns on stderr in human mode; a stable one carries none.
+#[test]
+fn cli_json_run_carries_lifecycle() {
+    let db = TestDb::new("gecko_test_cli_lifecycle");
+    let rig = Rig::new("[]");
+    let name = db.name.as_str();
+    let bundle = rig.tmp.path().join("life");
+    std::fs::create_dir_all(bundle.join("playbooks")).unwrap();
+    std::fs::write(bundle.join("bundle.json"), "{\"name\": \"life\"}").unwrap();
+    let playbook = |extra: &str| {
+        format!(
+            "---\ntype: playbook\ntitle: t\nengine: quickjs\n{extra}---\n\n# t\n\n\
+             ```javascript\n1\n```\n"
+        )
+    };
+    std::fs::write(
+        bundle.join("playbooks/old.md"),
+        playbook("status: deprecated\nsuperseded_by: new.md\nstale_after: 2000-01-01T00:00:00Z\n"),
+    )
+    .unwrap();
+    std::fs::write(bundle.join("playbooks/new.md"), playbook("")).unwrap();
+    let _: SchemaInitOutcome = rig.ok(name, &["schema-init"]);
+    let _: SyncOkfOutcome = rig.ok(name, &["sync", bundle.to_str().unwrap()]);
+
+    let old: Value = rig.ok(name, &["run", "playbooks/old"]);
+    assert_eq!(old["lifecycle"]["okf_status"], "deprecated", "{old}");
+    assert_eq!(
+        old["lifecycle"]["superseded_by"],
+        serde_json::json!(["playbooks/new"])
+    );
+    assert_eq!(old["lifecycle"]["is_stale"], true);
+    let parsed: RunOutcome = serde_json::from_value(old).unwrap();
+    assert!(parsed.lifecycle.is_some());
+    let new: Value = rig.ok(name, &["run", "playbooks/new"]);
+    assert!(new.get("lifecycle").is_none(), "{new}");
+
+    let human = rig.gecko(&rig.config, &["--database", name, "run", "playbooks/old"]);
+    assert!(human.status.success(), "{human:?}");
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        stderr.contains("warning: playbooks/old is deprecated; replaced by playbooks/new"),
+        "{stderr}"
+    );
+}
+
 /// Regression test: every `--json` command of a database's lifecycle prints one
 /// JSON document of its outcome shape, a playbook that fails prints its full
 /// outcome and exits 1, the run's actor is the configured one and is recorded on
