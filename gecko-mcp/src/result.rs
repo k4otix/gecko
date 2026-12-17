@@ -960,6 +960,9 @@ mod tests {
                     title: None,
                     description,
                     okf_status: None,
+                    superseded_by: vec![],
+                    stale_after: None,
+                    is_stale: false,
                     bundles: vec![],
                     scopes: vec![],
                     timeout: PlaybookTimeout::Default,
@@ -1148,6 +1151,9 @@ mod tests {
                         title: None,
                         description: Some("d".repeat(description_len)),
                         okf_status: None,
+                        superseded_by: vec![],
+                        stale_after: None,
+                        is_stale: false,
                         bundles: vec![],
                         scopes: vec![],
                         timeout: PlaybookTimeout::Default,
@@ -1527,6 +1533,7 @@ mod tests {
             concept_id: "playbooks/p".into(),
             extensions: vec![],
             execution,
+            lifecycle: None,
         }
     }
 
@@ -2382,6 +2389,9 @@ mod prop_tests {
                     title: None,
                     description: Some(unit.repeat(rep)),
                     okf_status: None,
+                    superseded_by: vec![],
+                    stale_after: None,
+                    is_stale: false,
                     bundles: vec![],
                     scopes: vec![],
                     timeout: PlaybookTimeout::Default,
@@ -2448,6 +2458,9 @@ mod prop_tests {
                         title: None,
                         description: None,
                         okf_status: None,
+                        superseded_by: vec![],
+                        stale_after: None,
+                        is_stale: false,
                         bundles: vec![],
                         scopes: vec![],
                         timeout: PlaybookTimeout::Default,
@@ -2518,6 +2531,7 @@ mod prop_tests {
                     concept_id: "playbooks/p".into(),
                     extensions: vec![],
                     execution: execution.with_logs(vec!["line".into()], false),
+                    lifecycle: None,
                 };
                 let r = run_result(outcome, vec![]);
                 prop_assert_eq!(r.is_error, Some(!success));

@@ -5058,12 +5058,28 @@
           "description": {
             "type": "string"
           },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
           "okf_status": {
             "description": "Its OKF lifecycle status as written; absent means stable.",
             "type": "string"
           },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded_by": {
+            "description": "The concepts that replace it, sorted.",
             "items": {
               "type": "string"
             },
@@ -5084,8 +5100,40 @@
         "required": [
           "database",
           "concept_id",
+          "superseded_by",
+          "is_stale",
           "bundles",
           "scopes"
+        ],
+        "type": "object"
+      },
+      "PlaybookLifecycle": {
+        "description": "A playbook's OKF lifecycle as a run reports it: present when its status is not\nstable, a concept replaces it, or it is stale.",
+        "properties": {
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the run's start.",
+            "type": "boolean"
+          },
+          "okf_status": {
+            "description": "Its OKF lifecycle status as written; absent means stable.",
+            "type": "string"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded_by": {
+            "description": "The concepts that replace it, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "superseded_by",
+          "is_stale"
         ],
         "type": "object"
       },
@@ -5136,12 +5184,28 @@
           "description": {
             "type": "string"
           },
+          "is_stale": {
+            "description": "Whether `stale_after` is at or before the request's now.",
+            "type": "boolean"
+          },
           "okf_status": {
             "description": "Its OKF lifecycle status as written; absent means stable.",
             "type": "string"
           },
           "scopes": {
             "description": "The host-capability scopes it grants, sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "stale_after": {
+            "description": "The instant from which its content is stale.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "superseded_by": {
+            "description": "The concepts that replace it, sorted.",
             "items": {
               "type": "string"
             },
@@ -5161,6 +5225,8 @@
         },
         "required": [
           "concept_id",
+          "superseded_by",
+          "is_stale",
           "bundles",
           "scopes"
         ],
@@ -6726,6 +6792,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "lifecycle": {
+            "$ref": "#/components/schemas/PlaybookLifecycle",
+            "description": "The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.\nThe run is never refused for it."
           },
           "run_id": {
             "description": "The host-minted id of this run, stamped on every belief it wrote.",
@@ -14604,6 +14674,42 @@
               "format": "uint",
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only the playbooks with this OKF status, exactly; `stable` also matches a\nplaybook with none, since absence means stable. Must not be blank.",
+            "in": "query",
+            "name": "okf_status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the playbooks whose concept id starts with this, case-sensitively; at\nmost 256 chars. Must not be blank.",
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the playbooks whose concept id, title or description contains this,\nignoring case; at most 256 chars. Must not be blank.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`true`: only the playbooks whose `stale_after` is at or before now; `false`:\nonly those with no `stale_after` or one after now.",
+            "in": "query",
+            "name": "stale",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

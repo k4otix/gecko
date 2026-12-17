@@ -13,8 +13,8 @@ use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_engine::db::run_graph_writes;
 use gecko_extension_api::{GraphValue, GraphWrite};
 use gecko_runtime::{
-    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookListOpts,
-    PlaybookListOutcome, PlaybookTimeout, QueryOpts, QueryPayload, RuntimeError,
+    ConnectionOpts, Database, GeckoConfig, GeckoRuntime, NON_BLANK, PlaybookLifecycle,
+    PlaybookListOpts, PlaybookListOutcome, PlaybookTimeout, QueryOpts, QueryPayload, RuntimeError,
 };
 use serde_json::Value as Json;
 use typedb_driver::concept::Value;
@@ -380,6 +380,7 @@ fn page(bundle: Option<&str>, limit: usize, cursor: Option<&str>) -> PlaybookLis
         bundle: bundle.map(str::to_string),
         limit: NonZeroUsize::new(limit),
         cursor: cursor.map(str::to_string),
+        ..PlaybookListOpts::default()
     }
 }
 
@@ -752,4 +753,257 @@ async fn run_playbook_is_unchanged_for_a_normal_run() {
     let (db, _cleanup) = cancel_bundle(tmp.path()).await;
     let run = db.run_playbook("playbooks/echo", None).await.expect("run");
     assert!(run.execution.success(), "{run:?}");
+}
+
+/// One titled playbook file: its file stem, title, extra frontmatter lines, and its
+/// program.
+type TitledFile<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+/// Writes an OKF bundle named `name` under `dir` with `playbooks` in `playbooks/`,
+/// each with its own title, and returns its root.
+fn write_titled_bundle(dir: &Path, name: &str, playbooks: &[TitledFile]) -> PathBuf {
+    let okf = dir.join(name);
+    std::fs::create_dir_all(okf.join("playbooks")).unwrap();
+    std::fs::write(
+        okf.join("bundle.json"),
+        serde_json::json!({ "name": name }).to_string(),
+    )
+    .unwrap();
+    for (file, title, extra, code) in playbooks {
+        std::fs::write(
+            okf.join("playbooks").join(format!("{file}.md")),
+            format!(
+                "---\ntype: playbook\ntitle: \"{title}\"\nengine: quickjs\n{extra}---\n\n\
+                 # {file}\n\n```javascript\n{code}\n```\n"
+            ),
+        )
+        .unwrap();
+    }
+    okf
+}
+
+/// The bundle `life`: playbooks across OKF lifecycle states and search texts.
+async fn lifecycle_rig(prefix: &str) -> (tempfile::TempDir, String, Cleanup, Database) {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = unique(prefix);
+    let cleanup = Cleanup(name.clone());
+    let db = runtime().database(&name);
+    let life = write_titled_bundle(
+        tmp.path(),
+        "life",
+        &[
+            (
+                "old",
+                "Alert TRIAGE",
+                "status: deprecated\nsuperseded_by: new.md\n\
+                 stale_after: 2000-01-01T00:00:00Z\ndescription: triage alerts\n",
+                "1",
+            ),
+            ("new", "new", "", "2"),
+            (
+                "draft_one",
+                "draft one",
+                "status: draft\nstale_after: 2999-01-01T00:00:00Z\n",
+                "3",
+            ),
+            ("a.b", "a.b(", "", "4"),
+            ("été", "Été", "", "5"),
+            ("triple", "triple", "description: triple\n", "6"),
+            (
+                "broken",
+                "broken",
+                "status: draft\n",
+                "throw new Error(\"x\");",
+            ),
+        ],
+    );
+    db.sync_okf(&life).await.expect("sync life");
+    (tmp, name, cleanup, db)
+}
+
+fn filtered(f: impl FnOnce(&mut PlaybookListOpts)) -> PlaybookListOpts {
+    let mut opts = PlaybookListOpts::default();
+    f(&mut opts);
+    opts
+}
+
+async fn list_ids(db: &Database, opts: PlaybookListOpts) -> Vec<String> {
+    listed_ids(&db.playbook_list(opts).await.expect("list"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prefix_filters_case_sensitively() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_prefix").await;
+    let by = |p: &str| filtered(|o| o.prefix = Some(p.to_string()));
+    assert_eq!(list_ids(&db, by("playbooks/a")).await, ["playbooks/a.b"]);
+    assert!(list_ids(&db, by("PLAYBOOKS/")).await.is_empty());
+    assert_eq!(list_ids(&db, by("playbooks/é")).await, ["playbooks/été"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prefix_range_follows_code_point_order() {
+    let (_tmp, name, _cleanup, db) = rig_db("pb_prefix_order").await;
+    insert_concept(&name, "z/\u{D7FF}a", &["1"]).await;
+    insert_concept(&name, "z/\u{10000}", &["2"]).await;
+    let opts = filtered(|o| o.prefix = Some("z/\u{D7FF}".to_string()));
+    assert_eq!(list_ids(&db, opts).await, ["z/\u{D7FF}a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn q_ignores_case_over_id_title_and_description() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_q_case").await;
+    let by = |q: &str| filtered(|o| o.q = Some(q.to_string()));
+    assert_eq!(list_ids(&db, by("triage")).await, ["playbooks/old"]);
+    assert_eq!(list_ids(&db, by("ALERTS")).await, ["playbooks/old"]);
+    assert_eq!(list_ids(&db, by("ÉTÉ")).await, ["playbooks/été"]);
+    assert_eq!(
+        list_ids(&db, by("DRAFT_one")).await,
+        ["playbooks/draft_one"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn q_matches_metacharacters_literally() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_q_meta").await;
+    let by = |q: &str| filtered(|o| o.q = Some(q.to_string()));
+    assert_eq!(list_ids(&db, by("a.b(")).await, ["playbooks/a.b"]);
+    assert!(list_ids(&db, by("a\\")).await.is_empty());
+    assert!(list_ids(&db, by("\"")).await.is_empty());
+    assert!(list_ids(&db, by(".*")).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_q_match_on_three_fields_is_listed_once_across_pages() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_q_once").await;
+    let page = db
+        .playbook_list(filtered(|o| {
+            o.q = Some("triple".to_string());
+            o.limit = NonZeroUsize::new(1);
+        }))
+        .await
+        .expect("list");
+    assert_eq!(listed_ids(&page), ["playbooks/triple"]);
+    assert!(!page.has_more, "a duplicated row would set has_more");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_combine_with_bundle_and_paging() {
+    let (tmp, _name, _cleanup, db) = lifecycle_rig("pb_combine").await;
+    let other = write_bundle(
+        tmp.path(),
+        "other",
+        &[("old2", "status: deprecated\n", "7")],
+    );
+    db.sync_okf(&other).await.expect("sync other");
+    let deprecated = |o: &mut PlaybookListOpts| o.okf_status = Some("deprecated".to_string());
+    let in_life = filtered(|o| {
+        deprecated(o);
+        o.bundle = Some("life".to_string());
+    });
+    assert_eq!(list_ids(&db, in_life).await, ["playbooks/old"]);
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = db
+            .playbook_list(filtered(|o| {
+                deprecated(o);
+                o.limit = NonZeroUsize::new(1);
+                o.cursor = cursor.clone();
+            }))
+            .await
+            .expect("page");
+        seen.extend(listed_ids(&page));
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(seen, ["playbooks/old", "playbooks/old2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn okf_status_and_stale_filter_as_the_concept_list_does() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_status").await;
+    let status = |s: &str| filtered(|o| o.okf_status = Some(s.to_string()));
+    assert_eq!(
+        list_ids(&db, status("stable")).await,
+        [
+            "playbooks/a.b",
+            "playbooks/new",
+            "playbooks/triple",
+            "playbooks/été"
+        ]
+    );
+    assert_eq!(list_ids(&db, status("deprecated")).await, ["playbooks/old"]);
+    let stale = |s: bool| filtered(|o| o.stale = Some(s));
+    assert_eq!(list_ids(&db, stale(true)).await, ["playbooks/old"]);
+    let all = list_ids(&db, PlaybookListOpts::default()).await;
+    let fresh: Vec<String> = all.into_iter().filter(|id| id != "playbooks/old").collect();
+    assert_eq!(list_ids(&db, stale(false)).await, fresh);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn summaries_carry_lifecycle() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_summary_life").await;
+    let listed = db
+        .playbook_list(PlaybookListOpts::default())
+        .await
+        .expect("list");
+    let row = |id: &str| {
+        listed
+            .playbooks
+            .iter()
+            .find(|p| p.concept_id == id)
+            .unwrap_or_else(|| panic!("{id} listed"))
+            .clone()
+    };
+    let epoch_2000 = chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+        .unwrap()
+        .to_utc();
+    let old = row("playbooks/old");
+    assert_eq!(old.superseded_by, ["playbooks/new"]);
+    assert_eq!(old.stale_after, Some(epoch_2000));
+    assert!(old.is_stale);
+    let draft = row("playbooks/draft_one");
+    assert!(draft.stale_after.is_some() && !draft.is_stale);
+    assert!(row("playbooks/new").superseded_by.is_empty());
+    let detail = db.playbook("playbooks/old").await.expect("detail");
+    assert_eq!(detail.playbook, old);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_reports_its_lifecycle_and_still_runs() {
+    let (_tmp, _name, _cleanup, db) = lifecycle_rig("pb_run_life").await;
+    let old = db
+        .run_playbook("playbooks/old", None)
+        .await
+        .expect("run old");
+    assert!(old.execution.success(), "{old:?}");
+    assert_eq!(
+        old.lifecycle,
+        Some(PlaybookLifecycle {
+            okf_status: Some("deprecated".into()),
+            superseded_by: vec!["playbooks/new".into()],
+            stale_after: Some(
+                chrono::DateTime::parse_from_rfc3339("2000-01-01T00:00:00Z")
+                    .unwrap()
+                    .to_utc()
+            ),
+            is_stale: true,
+        })
+    );
+    let new = db
+        .run_playbook("playbooks/new", None)
+        .await
+        .expect("run new");
+    assert_eq!(new.lifecycle, None);
+    let broken = db
+        .run_playbook("playbooks/broken", None)
+        .await
+        .expect("run broken");
+    assert!(!broken.execution.success(), "{broken:?}");
+    assert_eq!(
+        broken.lifecycle.and_then(|l| l.okf_status).as_deref(),
+        Some("draft")
+    );
 }

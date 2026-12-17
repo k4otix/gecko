@@ -343,9 +343,56 @@ pub fn query_item(item: &QueryStreamItem) {
 }
 
 pub fn run(outcome: &RunOutcome) {
+    write_run_warning(&mut std::io::stderr().lock(), outcome);
     for line in run_summary(outcome) {
         println!("{line}");
     }
+}
+
+/// Writes the run's lifecycle warning, when it has one. A failed write (a closed
+/// stderr) drops it; the run's outcome still prints.
+fn write_run_warning(out: &mut impl std::io::Write, outcome: &RunOutcome) {
+    if let Some(warning) = run_warning(outcome) {
+        let _ = writeln!(out, "{warning}");
+    }
+}
+
+/// The `warning:` line naming what the playbook's lifecycle reports: a status that
+/// is not stable, the concepts that replace it, and when it went stale, each only
+/// when it applies. Every value comes from a bundle, so each is made terminal-safe.
+fn run_warning(outcome: &RunOutcome) -> Option<String> {
+    let lifecycle = outcome.lifecycle.as_ref()?;
+    let mut clauses = Vec::new();
+    if let Some(status) = lifecycle.okf_status.as_deref().filter(|s| *s != "stable") {
+        clauses.push(format!("is {}", terminal_safe(status)));
+    }
+    if !lifecycle.superseded_by.is_empty() {
+        let by: Vec<String> = lifecycle
+            .superseded_by
+            .iter()
+            .map(|id| terminal_safe(id).into_owned())
+            .collect();
+        clauses.push(format!("replaced by {}", by.join(", ")));
+    }
+    if lifecycle.is_stale {
+        // A sync stores an unreadable `stale_after` as the Unix epoch, so that instant
+        // names the unreadable value rather than a date the bundle wrote.
+        clauses.push(match lifecycle.stale_after {
+            Some(at) if at.timestamp() == 0 && at.timestamp_subsec_nanos() == 0 => {
+                "is stale (its stale_after could not be read)".to_string()
+            }
+            Some(at) => format!("is stale since {}", at.format("%Y-%m-%dT%H:%M:%SZ")),
+            None => "is stale".to_string(),
+        });
+    }
+    if clauses.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "warning: {} {}",
+        terminal_safe(&outcome.concept_id),
+        clauses.join("; ")
+    ))
 }
 
 /// The lines that report a run. The playbook's output and error are untrusted, so
@@ -409,6 +456,7 @@ fn write_typedb_json(value: &Json, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gecko_runtime::PlaybookLifecycle;
     use serde_json::json;
 
     #[test]
@@ -447,7 +495,136 @@ mod tests {
             concept_id: "playbooks/p".into(),
             extensions: vec![],
             execution,
+            lifecycle: None,
         }
+    }
+
+    fn with_lifecycle(concept_id: &str, lifecycle: PlaybookLifecycle) -> RunOutcome {
+        RunOutcome {
+            concept_id: concept_id.into(),
+            lifecycle: Some(lifecycle),
+            ..outcome(gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1))
+        }
+    }
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc()
+    }
+
+    #[test]
+    fn run_warning_names_only_what_triggered() {
+        let deprecated = with_lifecycle(
+            "playbooks/old",
+            PlaybookLifecycle {
+                okf_status: Some("deprecated".into()),
+                superseded_by: vec!["playbooks/new".into()],
+                stale_after: Some(at("2999-01-01T00:00:00Z")),
+                is_stale: false,
+            },
+        );
+        assert_eq!(
+            run_warning(&deprecated).as_deref(),
+            Some("warning: playbooks/old is deprecated; replaced by playbooks/new")
+        );
+        let stale = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: Some("stable".into()),
+                superseded_by: vec![],
+                stale_after: Some(at("2000-01-01T00:00:00Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&stale).as_deref(),
+            Some("warning: playbooks/x is stale since 2000-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            run_warning(&outcome(gecko_runtime::ExecutionOutcome::succeeded(
+                json!(null),
+                1
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn run_warning_names_an_unreadable_stale_after_as_such() {
+        let unreadable = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: Some(at("1970-01-01T00:00:00Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&unreadable).as_deref(),
+            Some("warning: playbooks/x is stale (its stale_after could not be read)")
+        );
+    }
+
+    #[test]
+    fn run_warning_tells_the_sentinel_from_an_instant_in_its_second() {
+        let half = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: Some(at("1970-01-01T00:00:00.500Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&half).as_deref(),
+            Some("warning: playbooks/x is stale since 1970-01-01T00:00:00Z")
+        );
+        let undated = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: None,
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&undated).as_deref(),
+            Some("warning: playbooks/x is stale")
+        );
+    }
+
+    #[test]
+    fn a_run_warning_to_a_closed_stderr_is_dropped_without_a_panic() {
+        let stale = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: Some("deprecated".into()),
+                superseded_by: vec![],
+                stale_after: None,
+                is_stale: false,
+            },
+        );
+        write_run_warning(&mut Closed, &stale);
+        let mut open = Vec::new();
+        write_run_warning(&mut open, &stale);
+        assert_eq!(open, b"warning: playbooks/x is deprecated\n");
+    }
+
+    #[test]
+    fn run_warning_is_terminal_safe() {
+        let forged = with_lifecycle(
+            "p\u{1b}]0;x",
+            PlaybookLifecycle {
+                okf_status: Some("dep\u{1b}[31m".into()),
+                superseded_by: vec!["a\nb".into()],
+                stale_after: None,
+                is_stale: false,
+            },
+        );
+        let line = run_warning(&forged).expect("a warning");
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line:?}");
     }
 
     #[test]

@@ -126,6 +126,22 @@ pub(crate) struct PlaybooksInput {
     /// Only the playbooks this bundle contains, by the name `status` lists.
     #[serde(default)]
     pub(crate) bundle: Option<String>,
+    /// Only the playbooks whose concept id starts with this, case-sensitively
+    /// (e.g. `playbooks/cyber/`); at most 256 chars.
+    #[serde(default)]
+    pub(crate) prefix: Option<String>,
+    /// Only the playbooks whose concept id, title or description contains this,
+    /// ignoring case; at most 256 chars.
+    #[serde(default)]
+    pub(crate) q: Option<String>,
+    /// Only the playbooks with this OKF status, exactly (`draft`, `stable`,
+    /// `deprecated`); `stable` also matches one with none.
+    #[serde(default)]
+    pub(crate) okf_status: Option<String>,
+    /// `true`: only the stale playbooks (`stale_after` at or before now); `false`:
+    /// only the others.
+    #[serde(default)]
+    pub(crate) stale: Option<bool>,
     /// The page size; 50 by default, at most 200.
     #[serde(default)]
     #[schemars(range(min = 1, max = MAX_PLAYBOOK_PAGE))]
@@ -697,9 +713,13 @@ impl GeckoMcp {
         })
     }
 
-    /// Lists the playbooks `run` accepts, by concept id, a page at a time: each
-    /// with its title, description, bundles, granted scopes and timeout. A
-    /// `timeout_error` means `run` refuses it until its file is fixed.
+    /// Lists the playbooks `run` accepts, by concept id, a page at a time,
+    /// filtered by bundle, id prefix, text (`q`), OKF status or staleness: each
+    /// with its title, description, bundles, granted scopes, timeout and
+    /// lifecycle (`okf_status`, `superseded_by`, `stale_after`, `is_stale`). A
+    /// `timeout_error` means `run` refuses it until its file is fixed; a
+    /// deprecated or superseded one still runs, and `superseded_by` names the
+    /// concepts that replace it, which are not necessarily runnable.
     #[tool(
         input_schema = schema_for_type::<PlaybooksInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -714,6 +734,10 @@ impl GeckoMcp {
         };
         let opts = PlaybookListOpts {
             bundle: input.bundle,
+            prefix: input.prefix,
+            q: input.q,
+            okf_status: input.okf_status,
+            stale: input.stale,
             limit: input.limit,
             cursor: input.cursor,
         };
@@ -744,9 +768,10 @@ impl GeckoMcp {
     }
 
     /// Runs a playbook concept in the sandbox and returns its run id, output and
-    /// logs. A run may write beliefs to the graph, held to the agent entrenchment
-    /// policy: a write claiming `human-assertion`, or above the `tool-derived` tier,
-    /// fails that call in the playbook.
+    /// logs, and a `lifecycle` block when the playbook is not stable, is replaced
+    /// or is stale. A run may write beliefs to the graph, held to the agent
+    /// entrenchment policy: a write claiming `human-assertion`, or above the
+    /// `tool-derived` tier, fails that call in the playbook.
     #[tool(
         input_schema = schema_for_type::<RunInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
@@ -1245,8 +1270,8 @@ mod tests {
 
     #[test]
     fn playbooks_input_refuses_unknown_fields() {
-        let err = parse_input::<PlaybooksInput>(object(serde_json::json!({ "prefix": "p" })))
-            .unwrap_err();
+        let err =
+            parse_input::<PlaybooksInput>(object(serde_json::json!({ "regex": "p" }))).unwrap_err();
         assert!(
             matches!(err, RuntimeError::InvalidInput { ref field, .. } if field == "arguments"),
             "{err:?}"

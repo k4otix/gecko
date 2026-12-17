@@ -13,6 +13,7 @@ use typedb_driver::concept::Value;
 use super::{datetime, optional_str, required};
 use crate::Database;
 use crate::error::RuntimeError;
+use crate::ops::list_guards::{okf_status_guard, stale_guard};
 use crate::ops::playbooks::{
     NON_BLANK, bundle_guard, executable_guard, given_row, no_program_guard, sorted_list,
 };
@@ -158,22 +159,12 @@ fn list_filter(opts: ConceptListOpts, now: DateTime<Utc>) -> ListFilter {
         });
     }
     if let Some(status) = opts.okf_status {
-        let absent_matches = status == "stable";
+        guards.push_str(okf_status_guard(&status));
         bind("status", status);
-        guards.push_str(if absent_matches {
-            "not { $c has okf-status $st; $st != $status; };\n"
-        } else {
-            "not { not { $c has okf-status $st; $st == $status; }; };\n"
-        });
     }
     if let Some(stale) = opts.stale {
         bindings.push(("now", Value::Datetime(now.naive_utc())));
-        let past = "$c has stale-after $sa; $sa <= $now;";
-        guards.push_str(&if stale {
-            format!("not {{ not {{ {past} }}; }};\n")
-        } else {
-            format!("not {{ {past} }};\n")
-        });
+        guards.push_str(&stale_guard(stale));
     }
     match opts.has_program {
         Some(true) => guards.push_str(&executable_guard()),

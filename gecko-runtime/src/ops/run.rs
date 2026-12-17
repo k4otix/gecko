@@ -17,7 +17,8 @@ use typedb_driver::given::{GivenRowEntry, GivenRows};
 use crate::error::RuntimeError;
 use crate::observer::{Observer, RuntimeEvent};
 use crate::ops::build_host_bridge;
-use crate::ops::playbooks::{check_retired, first_program};
+use crate::ops::knowledge::{datetime, optional_str};
+use crate::ops::playbooks::{PlaybookLifecycle, check_retired, first_program, sorted_list};
 use crate::{Database, RuntimeInner};
 use gecko_engine::sandbox::{LogSink, RunCancel};
 
@@ -197,6 +198,10 @@ pub struct RunOutcome {
     /// The activated extensions, in registration order.
     pub extensions: Vec<String>,
     pub execution: ExecutionOutcome,
+    /// The playbook's OKF lifecycle, when it is not stable, is replaced, or is stale.
+    /// The run is never refused for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<PlaybookLifecycle>,
 }
 
 /// Parses `run --args`: a JSON object of at most [`MAX_RUN_ARGS_LEN`] bytes, both as
@@ -333,6 +338,7 @@ struct FetchedPlaybook {
     engine_type: String,
     scopes: Vec<String>,
     timeout_ms: Option<u64>,
+    lifecycle: Option<PlaybookLifecycle>,
 }
 
 /// Fetches a concept's program, engine, granted scopes and timeout. Refuses a
@@ -363,7 +369,12 @@ async fn fetch_playbook(
             "code": [ $c.code-block ],
             "scopes": [ $c.scope ],
             "retired": [ $c.retired-at ],
-            "timeout": [ $c.timeout-ms ]
+            "timeout": [ $c.timeout-ms ],
+            "status": $c.okf-status,
+            "stale_after": $c.stale-after,
+            "superseded_by": [ match $so isa concept-supersession,
+                                 links (superseded-concept: $c, replacing-concept: $sr);
+                                 $sr has concept-id $srid; fetch { "id": $srid }; ]
         };
     "#;
     let mut given = GivenRows::new(vec!["id".to_string()], 1);
@@ -431,12 +442,21 @@ async fn fetch_playbook(
         .unwrap_or_default();
 
     let timeout_ms = stored_timeout(concept_id, json.get("timeout"))?;
+    let lifecycle = PlaybookLifecycle::of(
+        optional_str(&json, "status", "playbook")?,
+        sorted_list(&json, "superseded_by", "playbook", |v| {
+            v.get("id").and_then(Json::as_str)
+        })?,
+        datetime(&json, "stale_after")?,
+        chrono::Utc::now(),
+    );
 
     Ok(FetchedPlaybook {
         code_block,
         engine_type,
         scopes,
         timeout_ms,
+        lifecycle,
     })
 }
 
@@ -643,6 +663,7 @@ impl Database {
             concept_id: concept_id.to_string(),
             extensions: extension_names,
             execution,
+            lifecycle: playbook.lifecycle,
         })))
     }
 }
@@ -840,6 +861,7 @@ mod tests {
             concept_id: "playbooks/p".into(),
             extensions: vec!["mem-gecko".into()],
             execution,
+            lifecycle: None,
         }
     }
 

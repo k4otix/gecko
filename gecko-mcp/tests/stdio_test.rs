@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 mod common;
 use common::{
     Rig, Settings, TestDb, bytes, call, command, error_body, error_code, setup, spawn_mcp,
-    spawn_mcp_with, success, toml_str,
+    spawn_mcp_with, success, sync_bundle, toml_str,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -94,6 +94,73 @@ async fn playbooks_then_playbook_then_run_over_stdio() {
 
     let run = success(&call(&client, "run", json!({"concept_id": ids[1]})).await);
     assert_eq!(run["execution"]["success"], true, "{run}");
+    client.cancel().await.expect("client closes");
+}
+
+/// `playbooks` forwards each filter and refuses a bad one; `run` of a deprecated,
+/// superseded playbook reports its `lifecycle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn playbooks_filters_and_run_lifecycle_over_stdio() {
+    let rig = Rig::new();
+    let db = TestDb::new("mcp_stdio_playbook_filters");
+    setup(&rig, &db).await;
+    let extra = tempfile::TempDir::new().expect("temp dir");
+    let life = extra.path().join("life");
+    std::fs::create_dir_all(life.join("playbooks")).expect("life dir");
+    std::fs::write(life.join("bundle.json"), r#"{"name": "life"}"#).expect("bundle.json");
+    let playbook = |extra: &str| {
+        format!(
+            "---\ntype: playbook\ntitle: t\nengine: quickjs\n{extra}---\n\n# t\n\n\
+             ```javascript\n1\n```\n"
+        )
+    };
+    std::fs::write(
+        life.join("playbooks/old.md"),
+        playbook("status: deprecated\nsuperseded_by: new.md\n"),
+    )
+    .expect("old.md");
+    std::fs::write(life.join("playbooks/new.md"), playbook("")).expect("new.md");
+    sync_bundle(&db, &life).await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+
+    let ids = |list: &serde_json::Value| -> Vec<String> {
+        list["playbooks"]
+            .as_array()
+            .expect("playbooks")
+            .iter()
+            .map(|p| p["concept_id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    let prefix = success(&call(&client, "playbooks", json!({"prefix": "playbooks/o"})).await);
+    assert_eq!(ids(&prefix), ["playbooks/old"], "{prefix}");
+    let q = success(&call(&client, "playbooks", json!({"q": "FIRST"})).await);
+    assert!(ids(&q).contains(&"playbooks/first".to_string()), "{q}");
+    assert!(!ids(&q).contains(&"playbooks/second".to_string()), "{q}");
+    let deprecated =
+        success(&call(&client, "playbooks", json!({"okf_status": "deprecated"})).await);
+    assert_eq!(ids(&deprecated), ["playbooks/old"], "{deprecated}");
+    assert_eq!(
+        deprecated["playbooks"][0]["superseded_by"],
+        json!(["playbooks/new"])
+    );
+    let stale = success(&call(&client, "playbooks", json!({"stale": true})).await);
+    assert!(ids(&stale).is_empty(), "{stale}");
+    let over = "x".repeat(257);
+    for bad in [
+        json!({"prefix": ""}),
+        json!({"q": ""}),
+        json!({"okf_status": ""}),
+        json!({"stale": "maybe"}),
+        json!({"prefix": over}),
+        json!({"q": over}),
+    ] {
+        let refused = call(&client, "playbooks", bad.clone()).await;
+        assert_eq!(error_code(&refused), "INVALID_INPUT", "{bad}");
+    }
+
+    let run = success(&call(&client, "run", json!({"concept_id": "playbooks/old"})).await);
+    assert_eq!(run["execution"]["success"], true, "{run}");
+    assert_eq!(run["lifecycle"]["okf_status"], "deprecated", "{run}");
     client.cancel().await.expect("client closes");
 }
 
