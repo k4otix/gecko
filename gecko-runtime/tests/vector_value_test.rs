@@ -104,8 +104,8 @@ async fn a_vector_written_through_given_reads_back_exactly() {
     assert_eq!(docs, vec![json!({ "e": [0.5, -0.25, 1.0, 0.125] })]);
 }
 
-/// Characterization: the server refuses a zero-norm query vector (`COR33`), even
-/// over a populated index.
+/// Characterization: the server refuses a zero-norm query vector (`COR33`) over a
+/// populated index, which is where the spike observed it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_zero_query_vector_is_refused_by_the_server() {
     let name = unique("vec_zero");
