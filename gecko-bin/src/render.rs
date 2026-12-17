@@ -343,11 +343,17 @@ pub fn query_item(item: &QueryStreamItem) {
 }
 
 pub fn run(outcome: &RunOutcome) {
-    if let Some(warning) = run_warning(outcome) {
-        eprintln!("{warning}");
-    }
+    write_run_warning(&mut std::io::stderr().lock(), outcome);
     for line in run_summary(outcome) {
         println!("{line}");
+    }
+}
+
+/// Writes the run's lifecycle warning, when it has one. A failed write (a closed
+/// stderr) drops it; the run's outcome still prints.
+fn write_run_warning(out: &mut impl std::io::Write, outcome: &RunOutcome) {
+    if let Some(warning) = run_warning(outcome) {
+        let _ = writeln!(out, "{warning}");
     }
 }
 
@@ -368,13 +374,15 @@ fn run_warning(outcome: &RunOutcome) -> Option<String> {
             .collect();
         clauses.push(format!("replaced by {}", by.join(", ")));
     }
-    if let Some(at) = lifecycle.stale_after.filter(|_| lifecycle.is_stale) {
+    if lifecycle.is_stale {
         // A sync stores an unreadable `stale_after` as the Unix epoch, so that instant
         // names the unreadable value rather than a date the bundle wrote.
-        clauses.push(if at.timestamp() == 0 {
-            "is stale (its stale_after could not be read)".to_string()
-        } else {
-            format!("is stale since {}", at.format("%Y-%m-%dT%H:%M:%SZ"))
+        clauses.push(match lifecycle.stale_after {
+            Some(at) if at.timestamp() == 0 && at.timestamp_subsec_nanos() == 0 => {
+                "is stale (its stale_after could not be read)".to_string()
+            }
+            Some(at) => format!("is stale since {}", at.format("%Y-%m-%dT%H:%M:%SZ")),
+            None => "is stale".to_string(),
         });
     }
     if clauses.is_empty() {
@@ -555,6 +563,53 @@ mod tests {
             run_warning(&unreadable).as_deref(),
             Some("warning: playbooks/x is stale (its stale_after could not be read)")
         );
+    }
+
+    #[test]
+    fn run_warning_tells_the_sentinel_from_an_instant_in_its_second() {
+        let half = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: Some(at("1970-01-01T00:00:00.500Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&half).as_deref(),
+            Some("warning: playbooks/x is stale since 1970-01-01T00:00:00Z")
+        );
+        let undated = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: None,
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&undated).as_deref(),
+            Some("warning: playbooks/x is stale")
+        );
+    }
+
+    #[test]
+    fn a_run_warning_to_a_closed_stderr_is_dropped_without_a_panic() {
+        let stale = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: Some("deprecated".into()),
+                superseded_by: vec![],
+                stale_after: None,
+                is_stale: false,
+            },
+        );
+        write_run_warning(&mut Closed, &stale);
+        let mut open = Vec::new();
+        write_run_warning(&mut open, &stale);
+        assert_eq!(open, b"warning: playbooks/x is deprecated\n");
     }
 
     #[test]
