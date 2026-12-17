@@ -672,10 +672,14 @@ async fn live_schema_mismatch_is_refused_before_writing() {
         .await
         .expect_err("a declaration absent from the database is refused");
     match err {
-        EpistemicError::InvalidInput(m) => {
-            assert!(m.contains("probe-missing"), "message names the role: {m}")
+        EpistemicError::SchemaMismatch { label, message } => {
+            let named = label
+                .as_deref()
+                .is_some_and(|l| l.contains("probe-missing"))
+                || message.contains("probe-missing");
+            assert!(named, "the mismatch names the role: {label:?} {message}")
         }
-        other => panic!("expected InvalidInput, got {other:?}"),
+        other => panic!("expected SchemaMismatch, got {other:?}"),
     }
     assert_eq!(beliefs_titled(&fx, "probe ghost").await, 0);
 

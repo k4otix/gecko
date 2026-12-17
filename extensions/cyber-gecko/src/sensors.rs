@@ -424,7 +424,7 @@ pub async fn check_attack(graph: &Arc<dyn GraphReader>) -> Result<(), SensorErro
     )
     .await
     .map_err(|e| match e {
-        SensorError::GraphRead(ref cause) if cause.to_string().contains("[INF2]") => {
+        SensorError::GraphRead(EpistemicError::SchemaMismatch { .. }) => {
             SensorError::Rejected(NO_ATTACK.to_string())
         }
         other => other,
@@ -858,11 +858,24 @@ sensors:
         rows: Vec<Json>,
         error: &'static str,
         calls: std::sync::atomic::AtomicUsize,
+        /// When set, a failed read is a schema mismatch naming this label.
+        mismatch: Option<&'static str>,
     }
 
     impl FakeReader {
         fn failing(error: &'static str) -> Arc<dyn GraphReader> {
             Self::after(0, Vec::new(), error)
+        }
+
+        /// A reader whose every read is a schema mismatch naming `label`.
+        fn mismatched(label: &'static str) -> Arc<dyn GraphReader> {
+            Arc::new(FakeReader {
+                ok_reads: 0,
+                rows: Vec::new(),
+                error: "unused",
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                mismatch: Some(label),
+            })
         }
 
         fn after(ok_reads: usize, rows: Vec<Json>, error: &'static str) -> Arc<dyn GraphReader> {
@@ -871,6 +884,7 @@ sensors:
                 rows,
                 error,
                 calls: std::sync::atomic::AtomicUsize::new(0),
+                mismatch: None,
             })
         }
     }
@@ -886,6 +900,11 @@ sensors:
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call < self.ok_reads {
                 Ok(self.rows.clone())
+            } else if let Some(label) = self.mismatch {
+                Err(EpistemicError::SchemaMismatch {
+                    label: Some(label.to_string()),
+                    message: format!("[INF2] Type label '{label}' not found."),
+                })
             } else {
                 Err(EpistemicError::Storage(self.error.to_string()))
             }
@@ -951,13 +970,21 @@ sensors:
 
     #[tokio::test]
     async fn a_missing_schema_label_is_a_rejection() {
-        let graph = FakeReader::failing("[INF2] unknown type strategy-detects");
+        let graph = FakeReader::mismatched("strategy-detects");
         let err = check_attack(&graph).await.unwrap_err();
         assert!(
             matches!(&err, SensorError::Rejected(m) if m == NO_ATTACK),
             "{err}"
         );
         assert_eq!(err.to_string(), NO_ATTACK);
+    }
+
+    /// Only the typed schema mismatch is a rejection: a storage failure whose text
+    /// happens to carry an unknown-label code stays a graph read error.
+    #[tokio::test]
+    async fn an_unknown_label_in_storage_text_stays_a_graph_read() {
+        let graph = FakeReader::failing("[INF2] unknown type strategy-detects");
+        assert_graph_read(check_attack(&graph).await.unwrap_err(), "[INF2]");
     }
 
     #[tokio::test]

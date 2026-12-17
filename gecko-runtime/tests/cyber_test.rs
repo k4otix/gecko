@@ -649,16 +649,12 @@ mod writes {
             .await
             .expect_err("no cyber schema");
         assert_eq!(code(&err), ErrorCode::SchemaMissing, "{err:?}");
-        match s
+        let err = s
             .disposition(disposition_opts("detections/encoded_powershell"))
             .await
-            .expect_err("no cyber schema")
-        {
-            RuntimeError::InvalidInput { message, .. } => {
-                assert!(message.contains("alert-disposition"), "{message}");
-            }
-            other => panic!("expected InvalidInput, got {other:?}"),
-        }
+            .expect_err("no cyber schema");
+        assert_eq!(code(&err), ErrorCode::SchemaMissing, "{err:?}");
+        assert!(err.to_string().contains("alert-disposition"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

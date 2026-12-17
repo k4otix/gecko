@@ -46,13 +46,15 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
 - **The live check dropped its `@key`/`@unique` condition.** Matching on annotations returns
   `[REP254]` (not implemented; still so on 3.15.0). An ambiguous key is still refused at commit by the expect-1
   row count.
-- **Unknown labels error; unmet conditions return empty.** On 3.15.0 a type query naming a
-  label the schema lacks raises `INF2`/`INF3`, and a known type that fails the condition
-  (`$t label belief; $t plays x:y;` with no such `plays`) returns no rows. 3.12 also raised
-  `FCP1` for some unsatisfiable patterns. The live check passes only on a returned row and
-  reads any error as a failed condition (`InvalidInput`), so it refuses in both cases; a DB
-  outage during the check is therefore labelled `InvalidInput`, with the storage cause kept
-  in the message.
+- **Unknown labels error; unmet conditions return empty.** On 3.15.0 a query naming a type,
+  relation, attribute or scoped role (`rel:role`) the schema lacks raises `INF2` ("Type label
+  'x' not found."), and an unknown role in `relates` raises `INF3` ("Role label not found
+  'x'."). A known type that fails the condition (`$t label belief; $t plays x:y;` with no
+  such `plays`) returns no rows. 3.12 also raised `FCP1` for some unsatisfiable patterns. The
+  graph readers turn `INF2`/`INF3` into `EpistemicError::SchemaMismatch` (the runtime's
+  `SCHEMA_MISSING`, 409). The live check passes only on a returned row: no rows is a
+  `SchemaMismatch` naming the relation, and a failed read keeps its own class, so a DB outage
+  during the check is `Unreachable` or `Storage`, never the caller's input.
 - **The memory-item backstop uses a negation.** It is written as
   `$m label memory-item; not { $s sub $m; $s sub P; };` and passes when it returns one
   document. On 3.12 the pass-on-empty form raised `FCP1`; on 3.15.0 it returns no rows.

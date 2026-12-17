@@ -34,7 +34,8 @@ impl BoundEdgeWriter {
     }
 
     /// Confirms `decl` against the database schema, unless an earlier call already
-    /// did. Only a pass is remembered.
+    /// did. Only a pass is remembered. A schema without the declared relation, role,
+    /// player or key is a schema mismatch; any other failed read keeps its class.
     async fn live_check(&self, decl: &BeliefEdgeDecl) -> Result<()> {
         let rel = decl.relation;
         let checked = |w: &MemWriter| {
@@ -49,17 +50,15 @@ impl BoundEdgeWriter {
         }
         for check in tql::belief_edge_schema_reads(decl) {
             let (q, v, r) = &check.read;
-            let failure = match self.writer.graph.read(q, v, r).await {
-                Ok(docs) if !docs.is_empty() => continue,
-                Ok(_) => "no matching schema".to_owned(),
-                // A lost server says nothing about the schema.
-                Err(e @ EpistemicError::Unreachable(_)) => return Err(e),
-                Err(e) => e.to_string(),
-            };
-            return Err(EpistemicError::InvalidInput(format!(
-                "belief edge `{rel}` does not match the database schema: {} ({failure})",
-                check.condition
-            )));
+            if self.writer.graph.read(q, v, r).await?.is_empty() {
+                return Err(EpistemicError::SchemaMismatch {
+                    label: Some(rel.to_owned()),
+                    message: format!(
+                        "belief edge `{rel}` does not match the database schema: {}",
+                        check.condition
+                    ),
+                });
+            }
         }
         self.writer
             .checked_relations
