@@ -112,6 +112,13 @@ pub struct PlaybookLifecycle {
 }
 ```
 
+- **Wire shape.** `RunOutcome.lifecycle`, `PlaybookLifecycle.okf_status` and
+  `PlaybookLifecycle.stale_after` are `#[serde(default, skip_serializing_if =
+  "Option::is_none")]`; `superseded_by` and `is_stale` are always serialized, as on
+  `PlaybookSummary`. `PlaybookLifecycle` derives `schemars::JsonSchema` under the `schema`
+  feature, is re-exported from `gecko-runtime/src/lib.rs`, and joins the
+  `required_fields_match_the_wire` coverage in `gecko-server/src/openapi/contract_tests.rs`
+  with a `RunOutcome` both with and without the block.
 - It is `Some` when the status is present and not `stable` (`draft`, `deprecated`, or any
   other value, which OKF reads as not stable), when `superseded_by` is non-empty, or when
   `is_stale`. A stable, current playbook's outcome is unchanged on the wire.
@@ -122,7 +129,11 @@ pub struct PlaybookLifecycle {
 - Because it lives on `RunOutcome`, the CLI `--json` output, the HTTP
   `JobResult::PlaybookRun` and the MCP `run` result (which flattens the outcome) all carry it
   with no per-surface code. The CLI's human output prints one `warning:` line to stderr
-  naming the status, the replacements and the stale instant. The MCP `run` and `playbooks`
+  whose clauses each appear only when they triggered: the status when present and not
+  `stable`, the replacements when non-empty, and the stale instant only when `is_stale`.
+  The status and every replacement id come from the bundle, so each passes through
+  `terminal_safe` (`gecko-bin/src/render.rs`). Unit tests in `render.rs` pin the clause
+  gating and the escaping. The MCP `run` and `playbooks`
   tool descriptions mention the new fields. No new `RuntimeEvent`.
 
 ### 4. Surfaces and tests
@@ -140,6 +151,12 @@ pub struct PlaybookLifecycle {
   - summaries carry `superseded_by`, `stale_after`, `is_stale`;
   - a run of a deprecated, superseded, stale playbook carries `lifecycle`, and a stable
     one carries none, on the runtime and through the CLI `--json`.
+- **Surface forwarding:** `gecko-server/tests/read_routes_test.rs` lists through
+  `GET /api/v0/db/{db}/playbooks` with each of the four filters and checks the page
+  narrows, and refuses `prefix=`, `q=`, `okf_status=`, `stale=maybe` and an overlong
+  `prefix`/`q` with `INVALID_INPUT`. `gecko-mcp` (`tests/stdio_test.rs` or the server's
+  tests) does the same for the `playbooks` tool, and asserts `lifecycle` on a `run` of a
+  deprecated playbook. A field left unwired on either surface fails these tests.
 - **Unit tests:** validation refuses blank and overlong values before I/O; `prefix_end`
   covers ASCII, the surrogate gap and `char::MAX`; the shared guards produce the
   concept list's text.
