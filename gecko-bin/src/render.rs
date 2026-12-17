@@ -369,10 +369,13 @@ fn run_warning(outcome: &RunOutcome) -> Option<String> {
         clauses.push(format!("replaced by {}", by.join(", ")));
     }
     if let Some(at) = lifecycle.stale_after.filter(|_| lifecycle.is_stale) {
-        clauses.push(format!(
-            "is stale since {}",
-            at.format("%Y-%m-%dT%H:%M:%SZ")
-        ));
+        // A sync stores an unreadable `stale_after` as the Unix epoch, so that instant
+        // names the unreadable value rather than a date the bundle wrote.
+        clauses.push(if at.timestamp() == 0 {
+            "is stale (its stale_after could not be read)".to_string()
+        } else {
+            format!("is stale since {}", at.format("%Y-%m-%dT%H:%M:%SZ"))
+        });
     }
     if clauses.is_empty() {
         return None;
@@ -534,6 +537,23 @@ mod tests {
                 1
             ))),
             None
+        );
+    }
+
+    #[test]
+    fn run_warning_names_an_unreadable_stale_after_as_such() {
+        let unreadable = with_lifecycle(
+            "playbooks/x",
+            PlaybookLifecycle {
+                okf_status: None,
+                superseded_by: vec![],
+                stale_after: Some(at("1970-01-01T00:00:00Z")),
+                is_stale: true,
+            },
+        );
+        assert_eq!(
+            run_warning(&unreadable).as_deref(),
+            Some("warning: playbooks/x is stale (its stale_after could not be read)")
         );
     }
 

@@ -800,8 +800,11 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   bundle re-synced (a re-sync skips an unchanged file).
 - **A deprecated, draft, superseded or stale playbook is listed and runs.** Each listed
   playbook carries `okf_status`, `superseded_by` and `is_stale`, and `okf_status`/`stale`
-  filter on them. `run` reports a `lifecycle` block (and the CLI a `warning:` line) but
-  never refuses on it.
+  filter on them. `run` reports a `lifecycle` block (and the CLI a `warning:` line, printed
+  once the run ends) but never refuses on it. A `superseded_by` concept may itself be
+  retired or have no program. `okf_status` is compared as written: `Stable` is not
+  `stable`, as on the concept list. An unreadable `stale_after` is stored as
+  `1970-01-01T00:00:00Z`, which the CLI warning names as unreadable.
 - **An external-URL `superseded_by` is not shown.** Only a replacement that resolves to a
   concept of the bundle becomes `superseded_by`; a URL stays in `metadata-json`, which the
   playbook reads do not return.

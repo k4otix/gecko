@@ -718,8 +718,8 @@ impl GeckoMcp {
     /// with its title, description, bundles, granted scopes, timeout and
     /// lifecycle (`okf_status`, `superseded_by`, `stale_after`, `is_stale`). A
     /// `timeout_error` means `run` refuses it until its file is fixed; a
-    /// deprecated or superseded one still runs, and `superseded_by` names what
-    /// replaces it.
+    /// deprecated or superseded one still runs, and `superseded_by` names the
+    /// concepts that replace it, which are not necessarily runnable.
     #[tool(
         input_schema = schema_for_type::<PlaybooksInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
