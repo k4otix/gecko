@@ -256,8 +256,9 @@ the test module.
     `precheck_assert` (over-ceiling tier) and a supersede refused by `plan_supersede` leave
     the count at 0.
   - `an_already_ended_belief_is_not_embedded`: `valid_to` in the past gives no attribute.
-  - `retract_drops_the_pair`: after `retract`, every belief in its radius holds neither
-    attribute.
+  - `retract_drops_the_pair`: retract does not cascade (N4). Only the retracted belief
+    loses its pair; a belief resting on it, reported in `blast_radius`, stays asserted
+    and keeps its pair.
   - `an_immediate_supersede_moves_the_embedding`: old has no pair and new has it, for
     `Correction` and `DowngradedCorrection`.
   - `a_future_world_change_keeps_the_old_embedding`: old holds `[t0, open)` and the world
@@ -274,7 +275,7 @@ Expected: FAIL.
   - `supersession_ops` appends `drop_embedding_op(old)` for
     `Correction`/`DowngradedCorrection` and `drop_embedding_if_ended_op(old)` for
     `WorldChange`.
-  - Retract appends `drop_embedding_op` for every belief its batch flips to retracted.
+  - Retract appends `drop_embedding_op` for the one belief it retracts.
   - The post-commit index hooks still run in this task. Delete the three abandon tests
     (`writer/tests.rs:2551`, `:2574`, `:2600`): they assume the write commits before an embed
     that can be abandoned, which no longer holds.
@@ -579,7 +580,7 @@ test (`-j 1`). Expected: PASS. Run `just openapi`; expect no diff in shape.
 
 **Files:**
 - `docs/refactor/KNOWN-LIMITATIONS.md`, `CLAUDE.md`, `gecko-server/CLAUDE.md:7`
-- `docs/refactor/TYPEDB-NOTES.md`, `docs/refactor/INVARIANTS.md:94-97`
+- `docs/refactor/TYPEDB-NOTES.md` (`INVARIANTS.md` is ratified and is **not** edited: see Step 3)
 - `docs/refactor/OWED-WORK-LEDGER.md`, `docs/INSTALL.md`
 - `README.md`, `extensions/README.md` (if either names the index or `SemanticIndex`)
 - `fuzz/README.md:21,36,79`, `verification/quint/README.md`
@@ -607,6 +608,13 @@ test (`-j 1`). Expected: PASS. Run `just openapi`; expect no diff in shape.
   - Move T316b to Landed, with its test names and the `just test-counts` output (quote the
     exact invocation, e.g. `just test-counts -p mem-gecko -p gecko-runtime -p gecko-bin -p gecko-server -p gecko-extension-api -p gecko-semantic-index -p gecko-engine`).
   - Retire Deferred N40 and N44.
+  - Under "Superseded and stale passages in ratified text", add an entry, as BT did for
+    invariant 6 and OP-4. It says that `INVARIANTS.md` §1 Invariant 8's index wording (the
+    `(embedding, concept_id, coarse filter metadata)` store, index failure marking dirty,
+    the `verify against` paths) is stale after T316b. The embedding is now a derived
+    `belief-embedding`/`embedding-model` pair in the graph, which `MemWriter` writes in the
+    belief's transaction and `gecko index rebuild` restores. The invariant's intent holds:
+    the embedding is derived data, never a source of truth, and present-state only.
   - Update the header's "next" line to N55.
 - [ ] **Step 4: Gates.** Run `just pre-review`, `just pre-review-it` and
 `just pre-review-extra` (`cargo audit` and `cargo deny` after the dependency removals).
