@@ -129,7 +129,18 @@ lifecycle warnings (Stage 5).
 `claims_basis`/`reference_basis` wording), mark N55 done when merged, and add Stage 4 rows
 (the `gecko-studio` slice broken into scaffold + shell/onboarding, matrix, remediation,
 detection workbench + write modals, Evidence & Impact drawer, Run Page/jobs, and the
-walkthrough acceptance). Stage only those hunks; the user's `BT-*` rows stay unstaged.
+walkthrough acceptance). The commit carries the user's uncommitted ledger edits too (the
+`claims_basis`/`reference_basis` wording in the N55 row and the `BT-end`, `BT-entity-audit`
+and `BT-record-history` deferred rows).
+
+**Graph Explorer (wireframe §5.5, Screen 1B) moves to Stage 5** (my call, open to correction).
+`the_readme_walkthrough_runs`, Stage 4's acceptance test, never needs it; its curated lenses
+(actor → technique → rule → log source → sensor → verdict) join reads that no single route
+serves today (`/cyber/stix/neighborhood` stops at claims and documents, with no sensor,
+verdict or retrieval nodes), so scoping it is its own design question; and the umbrella §6
+already places the STIX ego-graph in Stage 5. The wireframe keeps §5.5 under a "Stage 5"
+heading, its `/db/:db/cyber/graph` route is marked Stage 5 in the URL contract, and the shell's
+`[G]` nav entry and the matrix's `[View in Graph ->]` button are marked Stage 5.
 
 ## Left to the builder
 
