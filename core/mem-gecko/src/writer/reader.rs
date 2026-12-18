@@ -9,12 +9,13 @@ use async_trait::async_trait;
 use gecko_extension_api::{
     ActorId, BeliefState, BitemporalPoint, Chunk, ConceptId, ContextBudget, DateTime, Embedder,
     EpistemicError, EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery,
-    RowCountMismatch, RunContext, SemanticIndex, Visibility,
+    RowCountMismatch, RunContext, SemanticIndex, Visibility, validate_vector,
 };
 use serde_json::Value;
 
 use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, required_str, str_field};
-use crate::tql;
+use crate::tql::{self, BELIEF_EMBEDDING_DIM};
+use crate::vector_recall;
 
 /// Belief half-life for the recency-decay layer (one week). The decay layer applies
 /// this single substrate-wide half-life to every item; per-item half-lives are not
@@ -262,21 +263,76 @@ impl MemWriter {
             };
             best.insert(id, (chunk, rank));
         }
-        let mut scored: Vec<(Chunk, f64)> = best.into_values().collect();
-        scored.sort_by(|(a, ar), (b, br)| {
-            br.total_cmp(ar)
-                .then_with(|| b.score.total_cmp(&a.score))
-                .then_with(|| a.id.0.cmp(&b.id.0))
-        });
-        let returned: Vec<Chunk> = scored
-            .into_iter()
-            .take(budget.max_chunks)
-            .map(|(c, _)| c)
-            .collect();
+        let returned = ranked(best.into_values().collect(), budget.max_chunks);
 
         // Record the retrieval as episodic provenance (authoritative, stamped) —
         // DISTINCT from the best-effort index upsert. Gated by config; off ⇒ no
         // retrieval-events, no flags (no-drag preserved).
+        if self.record_retrieval_provenance && !returned.is_empty() {
+            self.record_retrieval(ctx, &returned).await?;
+        }
+        Ok(returned)
+    }
+
+    /// Present-state recall from TypeDB's vector search, as the writer's
+    /// [`VectorRecall`](crate::VectorRecall) says. Every query matches only beliefs
+    /// embedded by this embedder's model and gates them, all in one read transaction;
+    /// the winning query's beliefs are ordered by rank, then similarity, both
+    /// descending, then id ascending, and truncated to budget. Only the returned
+    /// chunks are recorded.
+    async fn recall_vector(
+        &self,
+        ctx: &RunContext,
+        emb: &Arc<dyn Embedder>,
+        q: &RecallQuery,
+        budget: ContextBudget,
+    ) -> Result<Vec<Chunk>> {
+        let now = ctx.occurred_at;
+        let k = budget.max_chunks;
+        // Embedding the query is CPU work (and may fetch the model when auto-fetch is
+        // on): it runs on the blocking pool.
+        let (emb, text) = (Arc::clone(emb), q.text.clone());
+        let (qv, model) = tokio::task::spawn_blocking(move || {
+            let qv = emb.embed_query(&text)?;
+            validate_vector(&qv, BELIEF_EMBEDDING_DIM)?;
+            Ok::<_, EpistemicError>((qv, emb.model_id().to_owned()))
+        })
+        .await
+        .map_err(|e| EpistemicError::Index(format!("recall's query embedding failed: {e}")))??;
+
+        let (queries, vars, row) =
+            vector_recall::queries(self.vector_recall, k, &qv, &model, &ctx.actor, now);
+        let docs = self
+            .graph
+            .read_until(&queries, &vars, &row, k, "id")
+            .await?;
+        // A belief matching several rows keeps its highest rank.
+        let mut best: HashMap<String, (Chunk, f64)> = HashMap::new();
+        for d in &docs {
+            let id = required_str(d, "id")?;
+            let Some(sim) = f64_field(d, "sim")
+                .map(|s| s as f32)
+                .and_then(finite_similarity)
+            else {
+                return Err(EpistemicError::Storage(format!(
+                    "recall's vector search returned `{id}` with no finite similarity"
+                )));
+            };
+            let rank = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
+            if best
+                .get(&id)
+                .is_some_and(|(_, r)| r.total_cmp(&rank).is_ge())
+            {
+                continue;
+            }
+            let chunk = Chunk {
+                id: MemId(id.clone()),
+                text: str_field(d, "title"),
+                score: sim,
+            };
+            best.insert(id, (chunk, rank));
+        }
+        let returned = ranked(best.into_values().collect(), k);
         if self.record_retrieval_provenance && !returned.is_empty() {
             self.record_retrieval(ctx, &returned).await?;
         }
@@ -323,8 +379,10 @@ impl EpistemicReader for MemWriter {
         if let Some(read) = as_of_read {
             return self.recall_as_of(read, budget).await;
         }
-        // Present-state: index-seeded when configured, else non-vector fallback.
+        // Present-state: TypeDB's vector search with an embedder alone, index-seeded
+        // with an embedder and an index, else the non-vector fallback.
         match (&self.embedder, &self.index) {
+            (Some(emb), None) => self.recall_vector(ctx, emb, &q, budget).await,
             (Some(emb), Some(idx)) => self.recall_indexed(ctx, emb, idx, &q, budget).await,
             _ => self.recall_fallback(ctx, budget).await,
         }
@@ -396,6 +454,17 @@ impl EpistemicReader for MemWriter {
         let docs = self.graph.read(&q, &v, &r).await?;
         Ok(dedup_mapped(&docs, MemId))
     }
+}
+
+/// `scored` ordered by rank, then similarity, both descending, then id ascending, and
+/// truncated to `k`.
+fn ranked(mut scored: Vec<(Chunk, f64)>, k: usize) -> Vec<Chunk> {
+    scored.sort_by(|(a, ar), (b, br)| {
+        br.total_cmp(ar)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.id.0.cmp(&b.id.0))
+    });
+    scored.into_iter().take(k).map(|(c, _)| c).collect()
 }
 
 /// The ACT-R-style continuous recency multiplier `0.5^(age_hours / half_life)`.

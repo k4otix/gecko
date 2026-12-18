@@ -13,9 +13,11 @@
 //! Reads invoke the persisted substrate functions (`is-superseded`, `believed-at`,
 //! `derivation-chain`, `gate`, `retrieval-score`, …) from read transactions and
 //! layer the recency/ACT-R decay that TypeQL cannot express **here, in the Rust
-//! Reader**. [`recall`](gecko_extension_api::EpistemicReader::recall) is index-seeded: the ANN only
-//! *generates candidates*; every candidate is fetched authoritatively and **gated**
-//! so a superseded/out-of-scope id can never leak (invariant 8, the crux).
+//! Reader**. Present-state [`recall`](gecko_extension_api::EpistemicReader::recall)
+//! asks TypeDB's vector search, which gates inside the query, when the writer has an
+//! embedder alone; with an index as well it is index-seeded: the ANN only *generates
+//! candidates*, and every candidate is fetched authoritatively and **gated** so a
+//! superseded/out-of-scope id can never leak (invariant 8, the crux).
 //!
 //! The implementation is split by concern: `index` (startup reconciliation, index
 //! hooks), `reader` (persisted-function reads and recall), `beliefs` (the writer
@@ -44,6 +46,7 @@ use gecko_extension_api::{
 use serde_json::Value;
 
 use crate::belief_edge::BeliefEdgeRegistry;
+use crate::vector_recall::VectorRecall;
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 
@@ -55,8 +58,10 @@ fn mint(prefix: &str) -> MemId {
 /// mem-gecko's epistemic writer + reader.
 ///
 /// Holds the [`GraphStore`] (the sole production coupling to a graph backend) plus
-/// an optional [`Embedder`] + [`SemanticIndex`]: when either is `None` the
-/// embed/upsert path is skipped and `recall` uses the non-vector fallback.
+/// an optional [`Embedder`] + [`SemanticIndex`]. Without an embedder belief writes
+/// carry no embedding and `recall` uses the non-vector fallback; an embedder alone
+/// serves `recall` from TypeDB's vector search; an embedder and an index seed it from
+/// the index.
 pub struct MemWriter {
     graph: Arc<dyn GraphStore>,
     embedder: Option<Arc<dyn Embedder>>,
@@ -80,6 +85,8 @@ pub struct MemWriter {
     clock: Arc<dyn WriteClock>,
     /// The belief writes this writer's caller may make.
     write_policy: WritePolicy,
+    /// How present-state recall asks TypeDB's vector search.
+    vector_recall: VectorRecall,
 }
 
 impl MemWriter {
@@ -100,6 +107,7 @@ impl MemWriter {
             index_changed: Arc::new(IndexChanged::default()),
             clock: Arc::new(SystemClock),
             write_policy: WritePolicy::Unrestricted,
+            vector_recall: VectorRecall::default(),
         }
     }
 
@@ -147,6 +155,13 @@ impl MemWriter {
     /// it, before wrapping the writer in an `Arc`.
     pub fn with_retrieval_provenance(mut self, on: bool) -> Self {
         self.record_retrieval_provenance = on;
+        self
+    }
+
+    /// This writer serving present-state recall from TypeDB's vector search as `r`
+    /// says (default: the ladder at [`STUB_FLOOR`](crate::STUB_FLOOR)).
+    pub fn with_vector_recall(mut self, r: VectorRecall) -> Self {
+        self.vector_recall = r;
         self
     }
 

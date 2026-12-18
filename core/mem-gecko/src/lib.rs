@@ -12,9 +12,11 @@ pub mod belief_edge;
 pub(crate) mod prop;
 pub mod reads;
 mod tql;
+mod vector_recall;
 pub mod writer;
 
 pub use belief_edge::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
+pub use vector_recall::{CANDLE_FLOOR, RecallMode, STUB_FLOOR, VectorRecall};
 pub use writer::{
     IndexChanged, IndexDrift, IndexReconciliation, IndexWatermark, MemWriter, RetractReport,
 };

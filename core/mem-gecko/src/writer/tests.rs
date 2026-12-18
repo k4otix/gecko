@@ -512,6 +512,54 @@ async fn indexed_recall_records_only_returned_chunks() {
     assert_eq!(matched[0].1, vec![MemId::new("mem/bel/b")]);
 }
 
+/// A writer recalling through TypeDB's vector search over `store`.
+fn vector_writer(store: Arc<RecordingGraphStore>) -> MemWriter {
+    MemWriter::new(
+        store,
+        Some(Arc::new(gecko_semantic_index::StubEmbedder::new(1024))),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn vector_recall_refuses_a_row_without_a_finite_similarity() {
+    for row in [
+        serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 }),
+        serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0, "sim": null }),
+    ] {
+        let store = Arc::new(RecordingGraphStore {
+            read_reply: vec![row.clone()],
+            ..Default::default()
+        });
+        let err = vector_writer(store)
+            .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, EpistemicError::Storage(m) if m.contains("no finite similarity")),
+            "{row}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vector_recall_keeps_each_beliefs_best_rank() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 1.0, "sim": 0.1 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 2.0, "sim": 0.9 }),
+        ],
+        ..Default::default()
+    });
+    let got = vector_writer(store)
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
+    assert_eq!(got[0].score, 0.9);
+}
+
 #[tokio::test]
 async fn fallback_recall_breaks_rank_ties_by_id() {
     let store = Arc::new(RecordingGraphStore {
