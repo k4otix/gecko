@@ -1998,7 +1998,7 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         crate::tql::SupersedeResolution::WorldChange { eff },
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
-    assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
+    assert_eq!(expectations, vec![Some(1), Some(1), None, None, None]);
     let link = &ops[crate::tql::SUPERSESSION_LINK_OP];
     assert!(link.query.contains("insert supersession"), "{}", link.query);
     assert!(
@@ -2042,6 +2042,11 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
     assert_eq!(
         ops[3],
         crate::tql::close_validity_from_op(&MemId::new("mem/bel/old"), eff)
+    );
+    assert_eq!(
+        ops[4],
+        crate::tql::drop_embedding_if_ended_op(&MemId::new("mem/bel/old")),
+        "the embedding pair's delete follows the truncate and close"
     );
 }
 
@@ -2204,7 +2209,7 @@ fn retraction_ops_expectations() {
     let built = crate::tql::retraction_ops(&ctx, &id, Some("wrong host"));
     let ops = &built.ops;
     let stamps = crate::tql::run_stamp_ops(&ctx);
-    let mut want = vec![None, None, Some(1), Some(1), None];
+    let mut want = vec![None, None, Some(1), Some(1), None, None];
     want.extend(stamps.iter().map(|o| o.expect_rows));
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
     assert_eq!(expectations, want);
@@ -2217,6 +2222,7 @@ fn retraction_ops_expectations() {
         "the link carries the skew guard"
     );
     assert!(ops.contains(&crate::tql::close_open_validity_op(&id)));
+    assert!(ops.contains(&crate::tql::drop_embedding_op(&id)));
     assert_eq!(
         ops[ops.len() - stamps.len()..],
         stamps[..],
@@ -2548,86 +2554,6 @@ async fn a_slow_retract_leaves_other_tasks_running() {
 }
 
 #[tokio::test]
-async fn a_dropped_write_still_raises_drift_when_its_update_fails() {
-    let (w, drift) = writer_over(
-        SlowEmbedder {
-            delay: ms(200),
-            fail: true,
-        },
-        Arc::new(OkIndex::default()),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the failed update raised no drift"
-    );
-}
-
-#[tokio::test]
-async fn a_dropped_write_is_still_indexed() {
-    let idx = Arc::new(OkIndex::default());
-    let (w, drift) = writer_over(
-        SlowEmbedder {
-            delay: ms(200),
-            fail: false,
-        },
-        idx.clone(),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    // The update landed after that reconciliation, so it flags the index again.
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the late update raised no drift"
-    );
-}
-
-#[tokio::test]
-async fn a_dropped_supersede_still_indexes_the_new_belief() {
-    // Dropped inside the slow remove: a supersede that removed and indexed in two
-    // separate steps would never index the new belief.
-    let idx = Arc::new(SlowRemoveIndex {
-        delay: ms(200),
-        ..Default::default()
-    });
-    let (w, drift) = writer_over(OkEmbedder, idx.clone());
-    let c = ctx();
-    tokio::select! {
-        _ = w.supersede(
-            &c,
-            MemId::new("mem/bel/OLD"),
-            belief(),
-            "newer",
-            SupersedeMode::WorldChange,
-        ) => {
-            panic!("finished")
-        }
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the late update raised no drift"
-    );
-}
-
-#[tokio::test]
 async fn a_dropped_retract_still_removes_the_vector() {
     let idx = Arc::new(SlowRemoveIndex {
         delay: ms(200),
@@ -2640,26 +2566,6 @@ async fn a_dropped_retract_still_removes_the_vector() {
         _ = tokio::time::sleep(ms(50)) => {}
     }
     assert!(eventually(|| idx.removes.load(Ordering::SeqCst) == 1).await);
-}
-
-#[tokio::test]
-async fn a_hook_that_panics_after_its_caller_left_raises_drift() {
-    let (w, drift) = writer_over(
-        PanickingEmbedder { delay: ms(200) },
-        Arc::new(OkIndex::default()),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the panicking update raised no drift"
-    );
 }
 
 #[tokio::test]

@@ -131,6 +131,12 @@ impl Params {
         self.add(name, "integer", GraphValue::Long(v));
     }
 
+    /// A `float32` vector param of `v.len()` components.
+    pub(crate) fn vector(&mut self, name: &str, v: Vec<f32>) {
+        let ty = format!("vector({}, \"float32\")", v.len());
+        self.add(name, &ty, GraphValue::Vector(v));
+    }
+
     fn given(&self) -> String {
         if self.decls.is_empty() {
             String::new()
@@ -546,11 +552,12 @@ impl SupersedeResolution {
 /// belief-state to "superseded". A world change at `eff` then truncates old's
 /// currently believed row that contains `eff` there and closes its rows from `eff`
 /// on; a correction copies old's currently believed rows onto new when `inherit` is
-/// set, then closes them all. The link matches only a currently asserted `old`
-/// visible to `actor` whose open rows were all recorded at or before the write stamp;
-/// a requested world change also needs `holds-at(old, eff)` and old's open rows to
-/// match the resolution: some open row starts before `eff` for a world change, none
-/// does for a downgraded one. Any other `old` matches no row and rolls the whole
+/// set, then closes them all. A correction then deletes old's embedding pair, and a
+/// world change deletes it only when none of old's rows still runs at the stamp. The
+/// link matches only a currently asserted `old` visible to `actor` whose open rows
+/// were all recorded at or before the write stamp; a requested world change also
+/// needs `holds-at(old, eff)` and old's open rows to match the resolution: some open
+/// row starts before `eff` for a world change, none does for a downgraded one. Any other `old` matches no row and rolls the whole
 /// batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
@@ -615,23 +622,77 @@ pub(crate) fn supersession_ops(
         SupersedeResolution::WorldChange { eff } => {
             ops.push(truncate_validity_op(old, eff));
             ops.push(close_validity_from_op(old, eff));
+            ops.push(drop_embedding_if_ended_op(old));
         }
         SupersedeResolution::DowngradedCorrection { .. } => {
             ops.push(close_open_validity_op(old));
+            ops.push(drop_embedding_op(old));
         }
         SupersedeResolution::Correction { inherit } => {
             if inherit {
                 ops.extend(inherit_validity_ops(old, new_id));
             }
             ops.push(close_open_validity_op(old));
+            ops.push(drop_embedding_op(old));
         }
     }
     ops
 }
 
+/// The width of a stored `belief-embedding`.
+pub(crate) const BELIEF_EMBEDDING_DIM: usize = 1024;
+
+/// Gives belief `id`, when it holds neither, its `belief-embedding` `v` and the
+/// `embedding-model` that produced it. No row expectation: a belief that already holds
+/// the pair is left as it is, and the op is never read as another op's refusal.
+pub(crate) fn embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.vector("e", v);
+    p.s("model", model);
+    vec![p.write(
+        "match
+           $b isa belief, has concept-id $bc; $bc == $id;
+           not { $b has belief-embedding $x; };
+           not { $b has embedding-model $y; };
+         insert $b has belief-embedding == $e, has embedding-model == $model;",
+    )]
+}
+
+/// The match and delete of belief `id`'s embedding pair, with `guard` between them.
+fn drop_embedding_query(guard: &str) -> String {
+    format!(
+        "match
+           $o isa belief, has concept-id $oc; $oc == $id;
+           $o has belief-embedding $e, has embedding-model $m;{guard}
+         delete has $e of $o; has $m of $o;"
+    )
+}
+
+/// Deletes belief `id`'s `belief-embedding` and `embedding-model` when it holds them.
+pub(crate) fn drop_embedding_op(id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.write(&drop_embedding_query(""))
+}
+
+/// Deletes belief `id`'s embedding pair when, at the batch's write stamp, no
+/// currently believed row of it is still running: every open-recorded row has a
+/// `valid-to` at or before the stamp. It follows the ops that truncate and close the
+/// belief's rows in the same batch.
+pub(crate) fn drop_embedding_if_ended_op(id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.stamp("now");
+    p.write(&drop_embedding_query(
+        "
+           not { $v isa belief-validity, links (subject: $o); not { $v has recorded-to $rt; }; not { $v has valid-to $vt; $vt <= $now; }; };",
+    ))
+}
+
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
-/// write stamp, flips its belief-state to "retracted" and closes every currently
-/// believed row of it at the stamp.
+/// write stamp, flips its belief-state to "retracted", closes every currently
+/// believed row of it at the stamp and deletes its embedding pair.
 ///
 /// The link matches only a currently asserted `id` visible to the actor and
 /// whose open rows were all recorded at or before the write stamp, so retracting a
@@ -682,6 +743,7 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
             link_op,
             flip_op,
             close_open_validity_op(id),
+            drop_embedding_op(id),
         ],
         2,
     )

@@ -17,6 +17,7 @@ mod support;
 mod believed_at;
 mod concurrency;
 mod derivation_provenance;
+mod embedding_write;
 mod entrenchment;
 mod fixture_functions;
 mod gate_visibility;

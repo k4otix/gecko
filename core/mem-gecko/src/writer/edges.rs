@@ -119,6 +119,11 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
                 .zip(edges)
                 .map(|(decl, edge)| tql::belief_edge_op(decl, &id, edge)),
         );
+        ops.extend(
+            self.writer
+                .belief_embedding_ops(&id, &draft.text, draft.valid_to)
+                .await,
+        );
         // AUTHORITATIVE: the belief and every edge commit together or not at all.
         let stamp = self.writer.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);

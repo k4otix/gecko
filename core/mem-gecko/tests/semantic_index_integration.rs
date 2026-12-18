@@ -719,8 +719,9 @@ async fn a_warm_start_with_matching_ids_embeds_nothing() {
             .unwrap();
         assert_eq!(
             first.load(Ordering::SeqCst),
-            1,
-            "only the belief is embedded: episodes are never indexed"
+            2,
+            "only the belief is embedded, once for its write and once for the index: \
+             episodes are never embedded"
         );
     }
     let documents = Arc::new(AtomicUsize::new(0));

@@ -444,7 +444,7 @@ impl EpistemicWriter for MemWriter {
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
-            ops,
+            mut ops,
             derivation,
             provenance,
         } = self.belief_ops(
@@ -457,6 +457,7 @@ impl EpistemicWriter for MemWriter {
             checked.visibility,
             Some((checked.valid_from, b.valid_to)),
         );
+        ops.extend(self.belief_embedding_ops(&id, &b.text, b.valid_to).await);
         let stamp = self.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             name_missing_provenance(e, &provenance, &id)
@@ -799,6 +800,12 @@ impl MemWriter {
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
         // intervals commit first.
         let mut ops = ops;
+        // The successor's embedding precedes the supersession ops, so a refusal at
+        // the link op is still found at its own index.
+        ops.extend(
+            self.belief_embedding_ops(new_id, &new.text, new_rows.and_then(|(_, vt)| vt))
+                .await,
+        );
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(&ctx.actor, old, new_id, reason, res));
         let now = match self.graph.write(&ops).await {

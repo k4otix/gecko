@@ -3,10 +3,12 @@
 //!
 //! This is the load-bearing substrate-reasoning piece. Writes are **real TypeDB
 //! writes** through the neutral [`GraphStore`] seam (mem owns its TQL; the engine
-//! owns the driver). The graph write is authoritative and commits *first*;
-//! embedding + index upsert (and remove-on-supersede) is **best-effort after
-//! commit** — an embed/upsert/remove failure warns and **never** rolls back or fails
-//! the graph write; startup reconciliation repairs it (invariant 8).
+//! owns the driver). A belief write carries the belief's `belief-embedding` and
+//! `embedding-model`, computed before its transaction opens; a belief that cannot be
+//! embedded commits without them, with a warning. The in-process index upsert (and
+//! remove-on-supersede) is **best-effort after commit** — an upsert/remove failure
+//! warns and **never** rolls back or fails the graph write; startup reconciliation
+//! repairs it (invariant 8).
 //!
 //! Reads invoke the persisted substrate functions (`is-superseded`, `believed-at`,
 //! `derivation-chain`, `gate`, `retrieval-score`, …) from read transactions and
@@ -17,11 +19,13 @@
 //!
 //! The implementation is split by concern: `index` (startup reconciliation, index
 //! hooks), `reader` (persisted-function reads and recall), `beliefs` (the writer
-//! trait) and `edges` (the per-extension belief-edge writer).
+//! trait), `edges` (the per-extension belief-edge writer) and `embed` (the embedding
+//! a belief write carries).
 //! Query text lives in the crate's `tql` module.
 
 mod beliefs;
 mod edges;
+mod embed;
 mod index;
 mod reader;
 #[cfg(test)]
