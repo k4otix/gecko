@@ -154,6 +154,16 @@ impl Params {
     pub(crate) fn read(self, body: &str) -> (String, Vec<String>, Vec<GraphValue>) {
         (format!("{}{}", self.given(), body), self.names, self.row)
     }
+
+    /// Finish as a read whose query-local functions, `preamble`, precede the `given`
+    /// stage.
+    fn read_with(self, preamble: &str, body: &str) -> Read {
+        (
+            format!("{preamble}{}{body}", self.given()),
+            self.names,
+            self.row,
+        )
+    }
 }
 
 /// Binds a list of concept-ids as typed string params and appends one `match` line
@@ -642,21 +652,68 @@ pub(crate) fn supersession_ops(
 /// The width of a stored `belief-embedding`.
 pub(crate) const BELIEF_EMBEDDING_DIM: usize = 1024;
 
-/// Gives belief `id`, when it holds neither, its `belief-embedding` `v` and the
-/// `embedding-model` that produced it. No row expectation: a belief that already holds
-/// the pair is left as it is, and the op is never read as another op's refusal.
-pub(crate) fn embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+/// The params `$id`, `$e` and `$model` of an embedding write.
+fn embedding_params(id: &MemId, v: Vec<f32>, model: &str) -> Params {
     let mut p = Params::new();
     p.s("id", id.0.clone());
     p.vector("e", v);
     p.s("model", model);
-    vec![p.write(
+    p
+}
+
+/// The insert of belief `id`'s pair when it holds neither, with `guard` after the
+/// match of the belief.
+fn attach_embedding_query(guard: &str) -> String {
+    format!(
         "match
-           $b isa belief, has concept-id $bc; $bc == $id;
-           not { $b has belief-embedding $x; };
-           not { $b has embedding-model $y; };
-         insert $b has belief-embedding == $e, has embedding-model == $model;",
-    )]
+           $b isa belief, has concept-id $bc; $bc == $id;{guard}
+           not {{ $b has belief-embedding $x; }};
+           not {{ $b has embedding-model $y; }};
+         insert $b has belief-embedding == $e, has embedding-model == $model;"
+    )
+}
+
+/// Gives belief `id`, when it holds neither, its `belief-embedding` `v` and the
+/// `embedding-model` that produced it. No row expectation: a belief that already holds
+/// the pair is left as it is, and the op is never read as another op's refusal.
+pub(crate) fn embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+    vec![embedding_params(id, v, model).write(&attach_embedding_query(""))]
+}
+
+/// A currently believed `belief-validity` row of `var` not ended at `$now`: no
+/// `recorded-to`, and no `valid-to` at or before `$now`.
+fn current_row(var: &str) -> String {
+    format!(
+        "$lv isa belief-validity, links (subject: {var}); not {{ $lv has recorded-to $lrt; }}; not {{ $lv has valid-to $lvt; $lvt <= $now; }};"
+    )
+}
+
+/// Matches only when belief `var` is live at `$now`: it has a currently believed
+/// row not ended at `$now`, whatever its belief-state. It binds no variable, so a
+/// belief with several such rows matches once.
+fn live(var: &str) -> String {
+    format!("not {{ not {{ {} }}; }};", current_row(var))
+}
+
+/// Gives live belief `id` the embedding `v` from `model`: replaces the pair it holds,
+/// or attaches one when it holds neither. A belief that is not live at the batch's
+/// write stamp, whatever it held when the embedding was read, is left as it is. No row
+/// expectation.
+pub(crate) fn replace_embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+    let guard = format!("\n           {}", live("$b"));
+    let mut replace = embedding_params(id, v.clone(), model);
+    replace.stamp("now");
+    let mut attach = embedding_params(id, v, model);
+    attach.stamp("now");
+    vec![
+        replace.write(&format!(
+            "match
+           $b isa belief, has concept-id $bc; $bc == $id;{guard}
+           $b has embedding-model $held;
+         update $b has belief-embedding == $e, has embedding-model == $model;"
+        )),
+        attach.write(&attach_embedding_query(&guard)),
+    ]
 }
 
 /// The match and delete of belief `id`'s embedding pair, with `guard` between them.
@@ -900,6 +957,84 @@ pub(crate) fn knowledge_watermark_read() -> &'static str {
              \"anomalies\": wm-anomalies(), \"rests_on\": wm-rests-on(), \"bundles\": wm-bundles(),
              \"last_sync\": wm-last-sync() };"
     )
+}
+
+// ── Embedding status and rebuild reads ──────────────────────────────────────
+
+/// The three needs-rebuild counts at `now` against `model`, in one read that always
+/// returns one document: live beliefs with no embedding (`missing`), live beliefs
+/// whose embedding another model produced (`mismatched`), and beliefs no longer live
+/// that still hold one (`stale`).
+pub(crate) fn embedding_status_read(now: DateTime, model: &str) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("model", model);
+    p.read_with(
+        &format!(
+            "with fun es-missing($now: datetime) -> integer:
+       match $b isa belief; {live}
+         not {{ $b has belief-embedding $x; }};
+       return count($b);
+     with fun es-mismatched($now: datetime, $model: string) -> integer:
+       match $b isa belief, has embedding-model $m; $m != $model; {live}
+       return count($b);
+     with fun es-stale($now: datetime) -> integer:
+       match $b isa belief, has belief-embedding $x; not {{ {current} }};
+       return count($b);
+     ",
+            live = live("$b"),
+            current = current_row("$b"),
+        ),
+        "match let $one = 1;
+     fetch { \"missing\": es-missing($now), \"mismatched\": es-mismatched($now, $model),
+             \"stale\": es-stale($now) };",
+    )
+}
+
+/// The next `limit` live beliefs at `now` after concept-id `after`, in concept-id
+/// order, with the text they embed (`id`, `text`): every one when `all`, otherwise
+/// those holding no embedding or one another model than `model` produced.
+pub(crate) fn embedding_candidates_read(
+    now: DateTime,
+    model: &str,
+    after: &str,
+    limit: usize,
+    all: bool,
+) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("after", after);
+    let needs = if all {
+        String::new()
+    } else {
+        p.s("model", model);
+        "\n       { not { $b has belief-embedding $x; }; } or { $b has embedding-model $m; $m != $model; };"
+            .to_string()
+    };
+    p.read(&format!(
+        "match
+       $b isa belief, has concept-id $id, has title $t; $id > $after;
+       {live}{needs}
+     sort $id asc; limit {limit};
+     fetch {{ \"id\": $id, \"text\": $t }};",
+        live = live("$b"),
+    ))
+}
+
+/// The next `limit` beliefs after concept-id `after`, in concept-id order, that hold
+/// an embedding though they are no longer live at `now` (`id`).
+pub(crate) fn stale_embeddings_read(now: DateTime, after: &str, limit: usize) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("after", after);
+    p.read(&format!(
+        "match
+       $b isa belief, has concept-id $id, has belief-embedding $x; $id > $after;
+       not {{ {current} }};
+     sort $id asc; limit {limit};
+     fetch {{ \"id\": $id }};",
+        current = current_row("$b"),
+    ))
 }
 
 // ── Retrieval-provenance write path ───────────────────────────────────────────

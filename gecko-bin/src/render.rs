@@ -2,8 +2,8 @@
 
 use gecko_runtime::{
     BundleKind, DatabasesOutcome, DownReport, DownStatus, InitOutcome, ModelFetchOutcome,
-    ModelFetchStatus, Observer, QueryStreamItem, RunOutcome, RuntimeError, RuntimeEvent,
-    SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
+    ModelFetchStatus, Observer, QueryStreamItem, RebuildOutcome, RunOutcome, RuntimeError,
+    RuntimeEvent, SchemaInitOutcome, StatusOutcome, SyncResult, UpReport, UpStatus,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use serde_json::Value as Json;
@@ -295,6 +295,24 @@ pub fn model_fetch(outcome: &ModelFetchOutcome) {
             outcome.files.len(),
             outcome.dest.display()
         ),
+    }
+}
+
+pub fn index_rebuild(outcome: &RebuildOutcome) {
+    let s = &outcome.status;
+    println!(
+        "Embeddings in '{}': {} missing, {} from another model, {} stale",
+        outcome.database, s.missing, s.mismatched, s.stale
+    );
+    match &outcome.rebuilt {
+        Some(r) => println!(
+            "{} Rebuilt: {} re-embedded, {} pruned, {} failed",
+            if r.failures == 0 { "✓" } else { "⚠" },
+            r.reembedded,
+            r.pruned,
+            r.failures
+        ),
+        None => println!("Dry run: nothing written."),
     }
 }
 

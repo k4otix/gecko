@@ -19,7 +19,8 @@ use tracing_subscriber::EnvFilter;
 use gecko_runtime::config::GeckoConfig;
 use gecko_runtime::doctor::{self, DoctorCheck, DoctorOpts, DoctorReport, Status};
 use gecko_runtime::{
-    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RuntimeError, TlsMode,
+    ConnectionOpts, GeckoRuntime, NoopObserver, Observer, QueryOpts, RebuildOpts, RuntimeError,
+    TlsMode,
 };
 
 use render::CliObserver;
@@ -180,6 +181,12 @@ enum Commands {
         command: ModelCommands,
     },
 
+    /// Manage the belief embeddings semantic recall searches.
+    Index {
+        #[command(subcommand)]
+        command: IndexCommands,
+    },
+
     /// Report every precondition (config, cache, TypeDB, model, index, embedder)
     /// as ✓/⚠/✗ with a remediation for anything not-OK. Exits non-zero iff a hard
     /// precondition (a `✗`) fails — warnings do not fail it. Runs even with a
@@ -235,6 +242,22 @@ enum ModelCommands {
         /// `cache_dir/models/<model_id>/` and `[semantic_index] model_path`).
         #[arg(long)]
         path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum IndexCommands {
+    /// Re-embed the live beliefs of one database (`--database`, default "gecko")
+    /// whose embedding is missing or from another model than the configured one,
+    /// and delete the embeddings of beliefs no longer live.
+    Rebuild {
+        /// Re-embed every live belief, whatever model produced its embedding.
+        #[arg(long)]
+        force: bool,
+
+        /// Print the counts a rebuild would act on and write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -537,6 +560,22 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 render::json(&outcome)?;
             } else {
                 render::model_fetch(&outcome);
+            }
+        }
+        Commands::Index {
+            command: IndexCommands::Rebuild { force, dry_run },
+        } => {
+            let outcome = rt
+                .database(resolve_db(&cli.database, None))
+                .rebuild_embeddings(RebuildOpts {
+                    force: *force,
+                    dry_run: *dry_run,
+                })
+                .await?;
+            if json {
+                render::json(&outcome)?;
+            } else {
+                render::index_rebuild(&outcome);
             }
         }
         Commands::Init | Commands::Doctor { .. } => {

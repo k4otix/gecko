@@ -33,6 +33,7 @@ mod reads_provenance;
 mod reads_runs;
 mod reads_snapshot;
 mod reads_timeline;
+mod rebuild;
 mod recall;
 mod rests_on;
 mod retract;

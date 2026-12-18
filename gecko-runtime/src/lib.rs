@@ -82,6 +82,7 @@ pub use mem_gecko::reads::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEpisode, RunFacts,
     RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow, RunSupersession, RunView, Section,
 };
+pub use mem_gecko::{EmbeddingRebuild, EmbeddingStatus};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -100,6 +101,7 @@ pub use ops::cyber::{
     PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
     SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome,
 };
+pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
     ConceptLink, ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE,

@@ -1,12 +1,16 @@
-//! Run-stamped provenance, derivation chains that bypass the retrieval ledger, and transitive blast radius.
+//! Run-stamped provenance, derivation chains that bypass the retrieval ledger, the retrieval axis a recall then a derive record, and transitive blast radius.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use gecko_engine::db::RouterGraphStore;
 use gecko_extension_api::{
-    DerivationMethod, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, MemId,
+    ContextBudget, DerivationMethod, EpisodeDraft, EpistemicError, EpistemicReader,
+    EpistemicWriter, MemId, RecallQuery,
 };
+use mem_gecko::MemWriter;
 
-use super::support::{Fixture, belief, belief_ids, ctx_at, dt};
+use super::support::{Fixture, belief, belief_ids, ctx_at, dt, stub_embedder};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Writer level: provenance is host-mediated + run-stamped.
@@ -364,6 +368,140 @@ async fn derive_refuses_duplicate_evidence() {
         belief_ids(&fx, r#"match $b isa belief, has title "twice";"#)
             .await
             .is_empty()
+    );
+    fx.drop_db().await;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The retrieval axis: a recall then a derive in one run auto-links; with
+// provenance off, nothing is minted.
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test]
+async fn retrieval_provenance_links_synthesized_belief() {
+    let fx = Fixture::new().await;
+    let w = fx
+        .writer(Some(stub_embedder()))
+        .with_retrieval_provenance(true);
+    let ctx = ctx_at("agent-1", dt("2026-01-02T00:00:00Z"));
+
+    // A prior belief that the semantic recall will surface as a gated candidate.
+    let evidence = w
+        .assert_belief(
+            &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
+            belief("smb lateral movement observed", 0.9),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+
+    // Recall surfaces it, stamping a retrieval-event and a scratch entry.
+    let chunks = w
+        .recall(
+            &ctx,
+            RecallQuery::now("lateral movement"),
+            ContextBudget { max_chunks: 10 },
+        )
+        .await
+        .unwrap();
+    assert!(
+        chunks.iter().any(|c| c.id == evidence),
+        "recall surfaced the prior belief"
+    );
+    let events = fx
+        .raw_fetch(r#"match $re isa retrieval-event, has retrieval-method $m; fetch { "m": $m };"#)
+        .await;
+    assert_eq!(events.len(), 1, "exactly one semantic retrieval-event");
+    assert_eq!(events[0]["m"], "semantic");
+
+    // A belief synthesized from the recalled evidence.
+    let synth = w
+        .assert_belief(
+            &ctx,
+            belief("host is compromised via smb", 0.7),
+            std::slice::from_ref(&evidence),
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .unwrap();
+    let prov = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}", has retrieval-provenance $p; fetch {{ "p": $p }};"#,
+            synth.0
+        ))
+        .await;
+    assert_eq!(
+        prov.len(),
+        1,
+        "the synthesized belief has the retrieval axis"
+    );
+    assert_eq!(prov[0]["p"], "semantic");
+
+    // An informs-synthesis edge back to the retrieval-event, its surfaced edge used.
+    let link = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $b isa belief, has concept-id "{}";
+                 $re isa retrieval-event;
+                 informs-synthesis (retrieval: $re, synthesized: $b);
+                 surfaced (surfacer: $re, item: $ev), has was-used $u;
+                 $ev has concept-id "{}";
+               fetch {{ "u": $u }};"#,
+            synth.0, evidence.0
+        ))
+        .await;
+    assert_eq!(link.len(), 1, "informs-synthesis ties belief and retrieval");
+    assert_eq!(link[0]["u"], true, "the used surfaced edge is was-used");
+
+    // The retrieval ledger is walked by its own function, never derivation-chain.
+    let chain = w.derivation_chain(synth.clone()).await.unwrap();
+    assert!(
+        chain.contains(&evidence),
+        "derivation-chain walks the evidence"
+    );
+    assert_eq!(w.retrieval_provenance_of(&synth).await.unwrap().len(), 1);
+    fx.drop_db().await;
+}
+
+#[tokio::test]
+async fn plain_sync_produces_zero_retrieval_events() {
+    let fx = Fixture::new().await;
+    // No embedder, and retrieval provenance off.
+    let w = MemWriter::without_embedder(Arc::new(RouterGraphStore::new(fx.shared.clone())));
+    let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
+    w.observe(
+        &ctx,
+        EpisodeDraft {
+            text: "ingested a record".into(),
+            event_time: dt("2026-01-01T00:00:00Z"),
+            ingest_time: dt("2026-01-01T00:00:00Z"),
+        },
+    )
+    .await
+    .unwrap();
+    let b = w
+        .assert_belief(
+            &ctx,
+            belief("a synced belief", 0.8),
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .unwrap();
+
+    let events = fx
+        .raw_fetch(r#"match $re isa retrieval-event; fetch { "id": $re.concept-id };"#)
+        .await;
+    assert!(events.is_empty(), "a plain sync mints no retrieval-event");
+    let flags = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}", has retrieval-provenance $p; fetch {{ "p": $p }};"#,
+            b.0
+        ))
+        .await;
+    assert!(
+        flags.is_empty(),
+        "the belief carries no retrieval-provenance"
     );
     fx.drop_db().await;
 }

@@ -18,13 +18,15 @@
 //!
 //! The implementation is split by concern: `reader` (persisted-function reads and
 //! recall), `beliefs` (the writer trait), `edges` (the per-extension belief-edge
-//! writer) and `embed` (the embedding a belief write carries).
+//! writer), `embed` (the embedding a belief write carries) and `rebuild` (the
+//! needs-rebuild count and the rebuild).
 //! Query text lives in the crate's `tql` module.
 
 mod beliefs;
 mod edges;
 mod embed;
 mod reader;
+mod rebuild;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +34,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub use beliefs::RetractReport;
+pub use rebuild::{EmbeddingRebuild, EmbeddingStatus};
 
 use gecko_extension_api::{
     BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SystemClock,
@@ -195,12 +198,12 @@ pub(crate) fn parse_dt(s: &str) -> Option<DateTime> {
     None
 }
 
-/// The count `key` of the watermark document; a missing or non-count value is a
-/// storage error, never zero.
+/// The count `key` of a counts document (a watermark, the embedding status); a
+/// missing or non-count value is a storage error, never zero.
 pub(crate) fn count_field(d: &Value, key: &str) -> Result<u64> {
     d.get(key)
         .and_then(Value::as_u64)
-        .ok_or_else(|| EpistemicError::Storage(format!("a watermark lacks a count `{key}`: {d}")))
+        .ok_or_else(|| EpistemicError::Storage(format!("a document lacks a count `{key}`: {d}")))
 }
 
 /// The latest datetime `key` of the watermark document: `null` when no row has

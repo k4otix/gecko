@@ -17,7 +17,7 @@ pub mod writer;
 
 pub use belief_edge::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
 pub use vector_recall::{CANDLE_FLOOR, RecallMode, STUB_FLOOR, VectorRecall};
-pub use writer::{MemWriter, RetractReport};
+pub use writer::{EmbeddingRebuild, EmbeddingStatus, MemWriter, RetractReport};
 
 /// The mem-gecko substrate schema, split into two source fragments (invariant 3):
 /// the type ontology (`mem_types.tql`) and the persisted reasoning functions

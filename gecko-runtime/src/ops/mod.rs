@@ -23,6 +23,7 @@ pub mod beliefs;
 pub(crate) mod cursor;
 #[cfg(feature = "cyber")]
 pub mod cyber;
+pub mod embeddings;
 pub(crate) mod knowledge;
 pub mod lifecycle;
 pub(crate) mod list_guards;
