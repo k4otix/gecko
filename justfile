@@ -135,3 +135,7 @@ fuzz-all secs="600":
 # the Quint models: witnesses, seeded simulation of every invariant, bounded verify where marked (Node; Java for verify)
 verify-models:
     scripts/verify-models.sh
+
+# the TypeScript types gecko-studio generates from openapi.json: openapi-typescript + tsc --strict, request optionality checked (Node)
+openapi-ts:
+    scripts/openapi-ts.sh

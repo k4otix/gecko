@@ -30,6 +30,7 @@ just test-counts -p gecko-server
 
 # Opt-in verification, never in per-push CI (dispatch workflow: .github/workflows/verification.yml):
 just verify-models      # Quint models in verification/quint/ (Node; Java for `quint verify`)
+just openapi-ts         # the TypeScript types gecko-studio generates from openapi.json: openapi-typescript + tsc --strict (Node)
 just fuzz <target>      # cargo-fuzz targets in fuzz/ (nightly + cargo-fuzz; fuzz/ is outside the workspace)
 
 # A single test (nextest substring filter, or plain cargo):
