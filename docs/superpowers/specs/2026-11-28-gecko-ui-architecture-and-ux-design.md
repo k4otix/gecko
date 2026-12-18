@@ -1,6 +1,6 @@
 # GECKO UI, Runtime, and API — Architecture & UX Direction
 
-**Status:** Reconciled 2026-12-18 against `gecko-server/openapi.json` @65896db (N55). Umbrella direction, revised after a Claude Fable review and code verification (2026-11-28).  
+**Status:** Reconciled 2026-12-18 against `gecko-server/openapi.json` @65896db (N55). Umbrella direction, checked against the code.  
 **Date:** 2026-11-28  
 **Governance:** This is an umbrella architectural and UX direction document, **not** a single ledger item. Stages 1–3 (`gecko-runtime` + CLI `--json`, `gecko-mcp`, the read models and `gecko-server` `v0`) have landed as N11–N30. Stage 4 (`gecko-studio`, the Cyber Walkthrough slice) is next, split into ledger rows N57–N63 after the pre-Studio contract check N56. Each row gets its own focused design doc. The design decisions that reconciled this document are in `2026-12-18-n55-studio-spec-reconciliation-design.md`.
 
@@ -106,7 +106,7 @@ During development the SPA runs on Vite (`http://localhost:5173`) and reaches `g
 - **`changeOrigin: true`,** so the proxied `Host` is `127.0.0.1:<port>`; without it the server answers `403 FORBIDDEN_HOST`.
 - **Same-origin calls.** Through the proxy the SPA's calls are same-origin, so the browser sends no CORS preflight; `Origin: http://localhost:5173` passes the Origin check, and a foreign page's request carries its own `Origin` and is refused `403 FORBIDDEN_ORIGIN` before the injected token matters.
 - **SSE passthrough.** Job event streams (`/api/v0/jobs/{id}/events`) are proxied with no timeout and no buffering; the client reconnects with `Last-Event-ID`.
-- **Loopback only.** The Vite dev server stays bound to loopback (`server.host: "localhost"`; never `--host` or `0.0.0.0`). Bound wider it would be a LAN relay to `gecko-server`: a non-browser caller sends no `Origin`, and the proxy supplies a valid `Host` and the token.
+- **Loopback only, host check on.** The Vite dev server stays bound to loopback (`server.host: "localhost"`; never `--host` or `0.0.0.0`) and keeps its own `Host` check (never `server.allowedHosts: true`), since a GET carries no `Origin` and a DNS-rebinding page could otherwise read through the proxy with the injected token. Bound wider it would be a LAN relay to `gecko-server`: a non-browser caller sends no `Origin`, and the proxy supplies a valid `Host` and the token.
 - **Production token delivery** (a Tauri sidecar, or an SPA served by `gecko-server`) is deferred to Stage 6.
 
 ---
@@ -194,7 +194,7 @@ Each line is `METHOD path?query-parameters` → response type; a body type is na
   - `POST /api/v0/db/{db}/memory/retract?id` → body `RetractBody` (`reason`, `max_entrenchment`), returning the current beliefs resting on it;
   - `POST /api/v0/db/{db}/memory/anomalies` → body `AnomalyBody` (`claims`);
   - `POST /api/v0/db/{db}/memory/rests-on` → body `RestsOnBody` (`resting`, `assumptions`).
-- `visibility` (`private` | `team` | `shared`; `private` when absent) is on `ClaimBody`, `PromoteClaimBody`, `DispositionBody`, `ReviseDispositionBody`, `BeliefBody` and `SupersedeBody` only. `RetractBody`, `RestsOnBody`, `EpisodeBody` and `AnomalyBody` have no such field, and every body refuses unknown fields. A supersede, promote or revise with no `visibility` inherits the replaced belief's; narrowing it is refused.
+- `visibility` (`private` | `team` | `shared`; `private` when absent) is on `ClaimBody`, `PromoteClaimBody`, `DispositionBody`, `ReviseDispositionBody`, `BeliefBody` and `SupersedeBody` only. `RetractBody`, `RestsOnBody`, `EpisodeBody` and `AnomalyBody` have no such field, and every body refuses unknown fields. A supersede, promote or revise with no `visibility` inherits the replaced belief's; giving a `team` or `shared` belief a `private` successor is refused (retract withdraws it instead).
 
 **Runs**
 - `GET /api/v0/db/{db}/runs?actor&concept_id&kind&limit&cursor&view_as` → `RunRow`s, newest first, with counts of what each wrote.
@@ -332,7 +332,7 @@ Plugin color appears strictly on the Gecko mark, 2–3px active rail/tab indicat
 | --- | --- | --- | --- |
 | **Prereq: O7 & O3** | `gecko` | OKF v0.3 reads and `sources` / keyed footnotes. | Landed. |
 | **Stage 1: `gecko-runtime` + CLI `--json`** | `gecko` | Assembler orchestration in `gecko-runtime` with the structured error envelope and `[identity] actor`; `--json` on CLI commands. | Landed (N11). |
-| **Stage 2: Read Models + `gecko-mcp`** | `gecko` | Read-model queries, playbook log capture, and a thin stdio `gecko-mcp`. The cross-process index lock this stage once planned is unnecessary since T316b (TypeDB native vectors). | Landed (closed with N23; N24–N25 followed). |
+| **Stage 2: Read Models + `gecko-mcp`** | `gecko` | Read-model queries, playbook log capture, and a thin stdio `gecko-mcp`. Embeddings live in TypeDB (§1 decision 3), so no cross-process index lock exists. | Landed (closed with N23; N24–N25 followed). |
 | **Stage 3: `gecko-server` (`v0`)** | `gecko` | Thin `axum` server over `gecko-runtime`: bearer token, `Host`/`Origin` checks, allowed roots, read-tx TypeQL, typed routes, `202` jobs with SSE and cancel, committed `openapi.json` (`v0`) + drift test. | Landed (N26a–N30; Studio-readiness follow-ups N48–N54). |
 | **Pre-Stage 4: contract check (N56)** | `gecko` | `openapi-typescript` smoke-check, `allowed_roots` on `/health`, README fixes. | `openapi-typescript` generates cleanly; `just pre-review` green. |
 | **Stage 4a: scaffold, shell & onboarding (N57)** | `gecko-studio` | Vite/React/TS SPA; generated client; dev proxy (§3); the `202`/`fetch()` SSE job client with `Last-Event-ID` resume and cancel; shell (DB picker, URL state, job tray, watermark banner, History Snapshot bar, theme/density); Screen 0 onboarding. | A fresh checkout reaches a synced database from Screen 0 with every step as a streamed job. |
@@ -340,7 +340,7 @@ Plugin color appears strictly on the Gecko mark, 2–3px active rail/tab indicat
 | **Stage 4c: Missing Logs (N59)** | `gecko-studio` | `blinded`, `recommend-sources` and `sensors`, client-side platform filter, cumulative chart, Live only. | The sample's blind rules and recommended steps render with correct counts. |
 | **Stage 4d: Detection workbench & write modals (N60)** | `gecko-studio` | Detection list + workbench via `/cyber/detection`; Map Rule, Revise Mapping, Log Alert Verdict (+ `rests-on`), Revise Verdict, Remove Mapping with blast-radius preview; inline error-envelope handling. | Every write round-trips against the sample; field errors render inline. |
 | **Stage 4e: Evidence & Impact drawer (N61)** | `gecko-studio` | Belief card, provenance DAG, AI search context firewall, blast radius; Live only. | Opens from every belief-backed value in 4b–4d. |
-| **Stage 4f: Activity Log & Run Page (N62)** | `gecko-studio` | `/runs` list and `/runs/{run_id}` page; job panels attached while the job is held. | Every 4d write and a playbook run link to a correct Run Page. |
-| **Stage 4g: Walkthrough acceptance (N63)** | `gecko-studio` | Scripted end-to-end run of the walkthrough through the UI. | The UI reproduces `the_readme_walkthrough_runs`. |
+| **Stage 4f: Activity Log & Run Page (N62)** | `gecko-studio` | `/runs` list and `/runs/{run_id}` page; job panels attached while the job is held (found by Studio's session map, else a scan of held `playbook_run` jobs); a minimal playbook launcher (id + `args` JSON → `POST /playbooks/run`). | Every 4d write and a playbook run link to a correct Run Page. |
+| **Stage 4g: Walkthrough acceptance (N63)** | `gecko-studio` | Scripted end-to-end run of the walkthrough through the UI: syncs via Screen 0, the seven playbook runs via the 4f launcher, inspection via 4b–4e. | The UI reproduces `the_readme_walkthrough_runs`. |
 | **Stage 5: Knowledge Workspace, Memory Debugger, Graph Explorer & STIX Ego-Graph** | `gecko-studio` (+ `gecko` reads for Graph Explorer) | Full OKF reader, Playbook Runner, Memory Debugger (History Snapshot + diff + anomalies + `"View as"`), Graph Explorer (scoping the sensor/verdict/retrieval reads it needs), STIX Sigma.js ego-graph. | All workflows polished and URL-linkable. |
 | **Stage 6 (Deferred): Tauri v2 Sidecar, token delivery & SaaS** | `gecko-studio` / `gecko` | Package `gecko-studio/desktop` spawning `gecko-server` as a sidecar with native file pickers and production token delivery; revisit multi-user auth and upload-based ingest only when a real SaaS user exists. | Native desktop bundle works without touching `gecko`'s `Cargo.lock`. |

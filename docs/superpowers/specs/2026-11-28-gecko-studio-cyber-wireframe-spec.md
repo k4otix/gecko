@@ -30,7 +30,7 @@ To keep the product feeling like a daily operational SOC/detection-engineering w
 | Primary Practitioner Surface | Underlying GECKO Primitive (in Tooltips / `Graph Details`) |
 | --- | --- |
 | **Human-Verified (`● 80%`)** | A claim whose entrenchment is `user-stated` or `axiom` — the API's `human_verified` (`MatrixCell.human_verified`, precision's `human_verified`, `GraphEdge.human_verified`); the percentage is its `confidence` |
-| **AI-Proposed (`◇ AI 72%`)** | A claim that is not human-verified and whose `method` is `llm-synthesis`; `Graph Details` shows `method` and `entrenchment` |
+| **AI-Proposed (`◇ AI 72%`)** | A claim whose entrenchment is `llm` (the tier `llm-synthesis` writes); the matrix and rule list carry only `entrenchment` and `confidence` per claim, so the workbench's `Graph Details` is where `method` is shown |
 | **Mapped ATT&CK Coverage** / **Detection Rules** | `technique-detection` belief edge + `concept` |
 | **Alert Verdicts** / **Rule Precision** | `alert-disposition` belief edge + precision over a window (`human_verified`, `not_human_verified`, `by_entrenchment`) |
 | **Missing Logs** | `blinded` + `recommend-sources` + `sensors` |
@@ -73,7 +73,7 @@ Global query params (`known_at`, `as_of`, `view_as`) persist across navigation w
 |  i  Graph updated externally (CLI or MCP agent wrote to attack-prod).           [Refresh View]  x |
 +---------------------------------------------------------------------------------------------------+
 | (Optional Banner B — History Snapshot · Read-Only Mode)                                           |
-|  ◷  AS KNOWN AT: 2026-11-28 14:15:00Z  [< Prev] [3/4: AI proposed 2 rules v] [Next >] [Split axes ▸]|
+|  ◷  AS KNOWN AT: 2026-11-28 14:15:00Z  [< Prev] [Mapping removed · enc_ps v] [Next >] [Split axes ▸]|
 |     Read-only snapshot · claims & verdicts as known then · ATT&CK, docs & sensors live [Back to Live]|
 +------+--------------------------------------------------------------------------------------------+
 |      |  DETECTION OPS                                                                             |
@@ -97,13 +97,13 @@ Global query params (`known_at`, `as_of`, `view_as`) persist across navigation w
 
 ### Shell Behavioral Rules
 - **Operator & `"View as"` Debugger Popover:** Displays the server-configured actor (`/health.actor`: default `"system"`, or `"human:<name>"`) as read-only for writes. Clicking opens a clearly labeled read-only **`View as`** visibility filter (the `view_as` query parameter) for testing `private` vs. `team`/`shared` visibility; it never enables write impersonation.
-- **TypeDB Status Pill (`[● TypeDB 3.16]`):** Emerald dot when healthy; amber on warnings (e.g., stub embedder, from `/doctor`); crimson if unreachable. Clicking opens Setup & Health. **Start TypeDB** / **Stop TypeDB** (`orchestrated` mode only; guidance in `compose`/`external`) start `POST /api/v0/typedb/up` / `POST /api/v0/typedb/down` jobs, which appear in the job tray; the pill re-reads `/doctor` when the job ends.
+- **TypeDB Status Pill (`[● TypeDB 3.16]`):** Emerald dot when healthy; amber on warnings (e.g., stub embedder, from `/doctor`); crimson if unreachable. Clicking opens Setup & Health. **Start TypeDB** / **Stop TypeDB** start `POST /api/v0/typedb/up` / `POST /api/v0/typedb/down` jobs, which appear in the job tray; the pill re-reads `/doctor` when the job ends. `/health` has no run-mode field, so both buttons are always offered: in `compose` or `external` mode the job succeeds with `UpReport.mode` and `guidance` saying what the operator does instead, and the tray shows that guidance.
 - **Job Tray (`[⟳ Jobs n]`):** Lists active and recently finished jobs from `GET /api/v0/jobs`, each streamed from `GET /api/v0/jobs/{id}/events` (`fetch()` SSE, resuming with `Last-Event-ID`) with its progress events, final status and a **Cancel** button (`POST /api/v0/jobs/{id}/cancel`). Cancel ends a queued job at once and stops a running playbook run at its next checkpoint; a running sync or TypeDB job answers `409 NOT_CANCELLABLE`, and the button is disabled with that explanation. A finished job stays listed until the server evicts it.
 - **Theme Toggle (`◐`):** `System` (default) / `Field Notes (Light)` / `Instrument Night (Dark)`. Never auto-flips on navigation.
 - **Density:** Automatically `Compact` on Matrix, Missing Logs table, and Rule sidebar; `Comfortable` on Setup & Health, Rule documentation prose, and Activity Log.
 - **External Watermark Banner:** Polls `GET /api/v0/db/{db}/watermark` on window focus + gentle interval (e.g., 15s). Never auto-refreshes mid-edit; lets the user click **Refresh View** cleanly.
 - **History Snapshot Bar (Banner B):** Lists the events of `GET /api/v0/db/{db}/memory/timeline` (supersedes and retracts, newest first by recorded time).
-  - Choosing an event sets the URL's recorded-time parameter (`known_at`) to the event's `created_at`; `[`/`]` step between events.
+  - Choosing an event sets the URL's recorded-time parameter (`known_at`) to the event's `created_at`; `[`/`]` step between events. Recorded time is inclusive, so a step shows the state just after its event. The timeline holds only supersedes and retracts (a new claim is not a step) and is paged by `cursor`, so the bar shows the event, never an "n of total" count.
   - **Split axes ▸** reveals a world-time input that adds `as_of` (parent spec §5).
   - The bar's caption states the basis split (claims & verdicts as known then; ATT&CK, documents & sensors live).
   - Every write trigger (`Map Rule`, `Revise Mapping`, `Log Alert Verdict`, `Revise Verdict`, `Remove Mapping`, `Sync`, `Run Playbook`, `Start/Stop TypeDB`) is disabled with tooltip `"Unavailable in History Snapshot read-only mode"`.
@@ -125,7 +125,7 @@ Shown automatically when TypeDB is unreachable or the server has zero initialize
 |  +---------------------------------------------------------------------------------------------+  |
 |  | ✓  Config          gecko.toml loaded (extensions: ["cyber"], actor: human:eddie)            |  |
 |  | ✗  TypeDB          Orchestrated TypeDB 3.16 not running at 127.0.0.1:1729  [Start TypeDB]   |  |
-|  |                    ⟳ Downloading TypeDB 3.16 … (job running)                     [Cancel]   |  |
+|  |                    ⟳ Downloading TypeDB 3.16 … (job running · not cancellable)               |  |
 |  | ⚠  Semantic Search Stub embedder active (stage bge-large-en-v1.5 for semantic recall)       |  |
 |  | ✓  Local Security  Bearer token active · allowed root: /Users/eddie/Documents/repos/gecko   |  |
 |  +---------------------------------------------------------------------------------------------+  |
@@ -217,7 +217,7 @@ Every cell encodes **Operational Coverage** (`status`) AND **Verification Source
 | **Unassessed** | 4px Dashed Slate left bar + dashed 1px border | `?` glyph · `T1xxx` · source badge · Title · `no analytic` |
 | **Undetected Gap** | Neutral surface, hairline border, muted ink | `·` glyph · `T1190` · Title (quiet so covered/blind cells pop) |
 
-A claim that is neither human-verified nor `llm-synthesis` (e.g., `tool-derived` from `external-tool`) shows a neutral `◆ 70%` badge with its method in the tooltip.
+A claim that is neither human-verified nor AI-proposed (entrenchment `tool-derived`, `inferred`, or none) shows a neutral `◆ 70%` badge with its tier in the tooltip. Cells carry `ClaimCell` (`belief_id`, `logic_id`, `entrenchment`, `confidence`), not `method`.
 
 ### Key Matrix Interactions
 - **Clicking any Technique Cell:** Opens a **Slide-Over Technique Panel** (470px wide, keeping the matrix visible):
@@ -407,9 +407,9 @@ Compact density. Directly surfaces `GET /api/v0/db/{db}/cyber/blinded`, `GET /ap
 A 780px slide-over drawer (expandable to full width) reachable from **any** coverage mapping, alert verdict, graph node, or activity record. Uses **Mem-Gecko Archival Slate-Indigo** (`#6674D9` / `#8896F7`) for its top accent stripe while keeping the canvas neutral.
 
 Its reads are present-state only, so in a History Snapshot it shows the **Live only** badge and the belief as it stands now:
-- the record from `GET /api/v0/db/{db}/memory/belief?id` (`BeliefCard`: `state`, `holds_now`, `entrenchment`, `confidence`, `visibility`, `owners`, `intervals`, `supersedes`/`superseded_by`, `retraction`, `rests_on`, `contradictions`, `retrieval_provenance`, `domain_edges`);
-- the source column from `GET /api/v0/db/{db}/memory/provenance?id&max_depth&max_nodes` (`derivations`, `origins`, `retrievals` with `candidate_count`, `surfaced[]` `similarity`/`was_used`; `truncated` shows *"graph cut at the limit"*);
-- the impact column from `GET /api/v0/db/{db}/memory/blast-radius?id` (visible-and-current dependents only).
+- the record from `GET /api/v0/db/{db}/memory/belief?id&view_as` (`BeliefCard`: `state`, `holds_now`, `entrenchment`, `confidence`, `visibility`, `owners`, `intervals`, `supersedes`/`superseded_by`, `retraction`, `rests_on`, `contradictions`, `retrieval_provenance`, `domain_edges`);
+- the source column from `GET /api/v0/db/{db}/memory/provenance?id&max_depth&max_nodes&view_as` (`derivations`, `origins`, `retrievals` with `candidate_count`, `surfaced[]` `similarity`/`was_used`; `truncated` shows *"graph cut at the limit"*);
+- the impact column from `GET /api/v0/db/{db}/memory/blast-radius?id&view_as` (visible-and-current dependents only).
 
 ```text
 +---------------------------------------------------------------------------------------------------+
@@ -451,7 +451,7 @@ All write forms consume the shared structured error envelope (`{ error: { code, 
 - Field-level errors (`field != null`) render **inline beneath the offending input** with Crimson border + error code/message.
 - Request-level errors (`field == null`, e.g., a retired technique naming its live replacement, an `ENTRENCHMENT_VIOLATION`, a `CONFLICT` naming the lock holder) render in a structured alert box at the top of the modal.
 - Every request body refuses unknown fields (`400 INVALID_JSON`), so each modal sends exactly the fields listed below.
-- **Visibility:** Map Rule, Revise Mapping, Log Alert Verdict and Revise Verdict each have a `visibility` select (`private` | `team` | `shared`). A new write defaults to `private`; a revise defaults to the replaced belief's visibility and cannot narrow it. Remove Mapping and the rests-on link have none, since their bodies have no such field.
+- **Visibility:** Map Rule, Revise Mapping, Log Alert Verdict and Revise Verdict each have a `visibility` select (`private` | `team` | `shared`). A new write defaults to `private`; a revise defaults to the replaced belief's visibility and cannot make a `team` or `shared` belief `private` (retract withdraws it instead). Remove Mapping and the rests-on link have none, since their bodies have no such field.
 - Footer on every modal: `operator=<configured actor> · Manual` · `[Cancel]` `[Save]`. Disabled in a History Snapshot.
 
 ### A. Map Detection Rule Modal (`POST /api/v0/db/{db}/cyber/claim`, `ClaimBody`)
@@ -469,14 +469,14 @@ Opened from a mapping's **Revise Mapping**. Replaces a holding claim by a revise
 - **Alert Outcome (`verdict`):** `True Positive` (`true-positive`) | `False Positive` (`false-positive`) | `Benign True` (`benign-true`, annotated *"excluded from precision"*).
 - **Verification Source (`method`, required):** same selector as Map Rule.
 - **Evidence (`evidence`, optional)** and **Visibility (`visibility`).**
-- **Link to Active Rule Mappings (optional):** Checkboxes pre-checked to the rule's holding mappings, explained simply: *"Tracks impact if this rule mapping is later removed."* The verdict body has no field for this. After the verdict commits (`200`, returning its `belief_id`), the modal sends a second request, `POST /api/v0/db/{db}/memory/rests-on` with `{ resting: <verdict belief_id>, assumptions: [<checked mapping belief_ids>] }`. If that request fails, the verdict stays saved and the modal shows *"Verdict saved; link to rule mappings not made"* with **Retry link**.
+- **Link to Active Rule Mappings (optional):** Checkboxes pre-checked to the rule's holding mappings, explained simply: *"Tracks impact if this rule mapping is later removed."* The verdict body has no field for this. After the verdict commits (`200`, returning its `belief_id`), when at least one mapping is checked, the modal sends a second request, `POST /api/v0/db/{db}/memory/rests-on` with `{ resting: <verdict belief_id>, assumptions: [<checked mapping belief_ids>] }`. If that request fails, the verdict stays saved and the modal shows *"Verdict saved; link to rule mappings not made"* with **Retry link**. The link is sent only when at least one mapping is checked: `rests-on` refuses an empty `assumptions` list, so a rule with no holding mapping, or a user who unchecks all, saves the verdict alone.
 
 ### D. Revise Verdict Modal (`POST /api/v0/db/{db}/cyber/disposition/revise`, `ReviseDispositionBody`)
 Opened from a verdict's **Revise**: `belief_id` (fixed), `verdict`, `method`, **`reason` (required, not blank)**, `evidence`, `visibility`.
 
 ### E. Remove Rule Mapping — Impact Preview Confirmation Modal (`POST /api/v0/db/{db}/memory/retract?id=...`, `RetractBody`)
 
-Immediately calls `GET /api/v0/db/{db}/memory/blast-radius?id=...` (visible-and-current only) before enabling confirmation. The retract body is `{ reason, max_entrenchment }`: `reason` from the form; `max_entrenchment` set to the tier shown in the preview, so a mapping that became more entrenched since the preview is refused (`ENTRENCHMENT_VIOLATION`) with nothing written. The response lists the dependents that were current at the retract (`blast_radius`); a `blast_radius_error` is shown as a note beside a successful removal.
+Immediately calls `GET /api/v0/db/{db}/memory/blast-radius?id=...` (visible-and-current only) before enabling confirmation. The retract body is `{ reason, max_entrenchment }`: `reason` from the form; `max_entrenchment` set to the tier the preview's target shows (`BlastTarget.entrenchment`; omitted when that is null), so a mapping that became more entrenched since the preview is refused (`ENTRENCHMENT_VIOLATION`) with nothing written. The response lists the dependents that were current at the retract (`blast_radius`); a `blast_radius_error` is shown as a note beside a successful removal.
 
 ```text
 +---------------------------------------------------------------------------------+
@@ -508,15 +508,17 @@ Immediately calls `GET /api/v0/db/{db}/memory/blast-radius?id=...` (visible-and-
 
 Comfortable density. Every manual UI write (`ProvenanceSource::Manual`), playbook execution (`ExecutableDoc`), and MCP agent session gets a linkable page.
 
-- **Activity Log** lists `GET /api/v0/db/{db}/runs?actor&concept_id&kind&limit&cursor` (`RunRow`: `run_id`, `started_at`, `actor`, `kind`, `concept_id`, `tools`, `counts`), newest first.
+- **Activity Log** lists `GET /api/v0/db/{db}/runs?actor&concept_id&kind&limit&cursor&view_as` (`RunRow`: `run_id`, `started_at`, `actor`, `kind`, `concept_id`, `tools`, `counts`), newest first.
 - **The Run Page** reads `GET /api/v0/db/{db}/runs/{run_id}` and shows only what the server stores durably (`RunView`):
-  - Header: `run_id`, provenance pill from `kind` (`Manual Action`, `Playbook: playbooks/...`, or `MCP session` with its `tools`), `actor`, `started_at`, and for a playbook run its concept (`title`, `status`, `retired_at`).
-  - **Records Created or Changed:** the run's visible `beliefs`, `episodes`, `retrievals`, `superseded`, `retracted`, `rests_on` and `contradictions`, each with a one-click **Trace Evidence & Impact** trigger.
-  - **[◷ As known when this run started]** opens a History Snapshot with `known_at` set to the run's `started_at`. The run's own writes are recorded after that instant, so the snapshot shows the state just before them, and the button's tooltip says so.
-- **Job panels (ephemeral).** When the run came from a job the server still holds (`GET /api/v0/jobs/{id}`), the page adds **Output & Captured Logs**: `execution.success`, `duration_ms`, `output`, `logs` (with a *"logs truncated"* note when `logs_truncated`), `failure`, and `lifecycle` warnings. Once the job is evicted, the page says *"Job record expired; logs are not kept."*
+  - Header: `run_id`, provenance pill from `kind`, an open, nullable set (`manual` → `Manual Action`, `executable-doc` → `Playbook: playbooks/...`, `tool` → `MCP session` with its `tools`, `sync` → `Sync`, any other value or none → a generic `Run` pill), `actor`, `started_at`, and for a playbook run its concept (`title`, `status`, `retired_at`).
+  - **Records Created or Changed:** the run's visible `beliefs`, `episodes`, `retrievals`, `superseded`, `retracted`, `rests_on` and `contradictions`, each with a one-click **Trace Evidence & Impact** trigger. Each section is capped and carries `has_more`; the page says so when it is set.
+  - **[◷ As known when this run started]** opens a History Snapshot with `known_at` set to the run's `started_at`. The run's own writes are recorded after that instant, so the snapshot shows the state just before them, and the button's tooltip says so. When `started_at` is null (a run id that is not a ULID), the button is disabled.
+- **Job panels (ephemeral).** Job records carry no `run_id` in the job list; a run id appears only in a succeeded `playbook_run` job's `result.value.run_id`. Studio finds a run's job from its own session map (job id → run id, recorded when it launched the job), else by listing `GET /api/v0/jobs?database=<db>` and reading each held `playbook_run` job's record for that `run_id`. When found, the page adds **Output & Captured Logs**: `execution.success`, `duration_ms`, `output`, `logs` (with a *"logs truncated"* note when `logs_truncated`), `failure`, and `lifecycle` warnings. When Studio launched the run as a job and the server no longer holds it, the page says *"Job record expired; logs are not kept."* Otherwise — manual writes, CLI and MCP runs, or a job launched by another client and since evicted — it says *"No job record held for this run."*
 - **Not stored by the server:**
   - **Args:** shown only for a run Studio launched in this session, from its own memory, labelled "as submitted".
   - **Sandbox Permissions:** the playbook's *current* `scopes` from `GET /api/v0/db/{db}/playbook?id=...`, labelled "current" — the scopes a past run held are not recorded.
+
+**Playbook Launcher (Stage 4f).** The Activity Log has a minimal **Run Playbook** action: a playbook id picker over `GET /api/v0/db/{db}/playbooks`, an `args` JSON editor, and `POST /api/v0/db/{db}/playbooks/run?id=...` with `{ args }`. The run streams in the job tray, and the finished job opens its Run Page with the job panels attached. It is what the walkthrough's seven `gecko run playbooks/...` steps use in the Stage 4 UI; the full runner below is Stage 5.
 
 **Playbook Runner (Stage 5).** The Knowledge workspace's runner searches playbooks with the list filters (`prefix`, `q`, `okf_status`, `stale`), starts a run as a job (`POST /api/v0/db/{db}/playbooks/run?id=...` with `{ args }`), streams `playbook_log` events live, offers Cancel, and shows the run's `lifecycle` warnings (deprecated, replaced or stale), which never block the run. The finished job links to the Run Page.
 
