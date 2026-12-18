@@ -2877,7 +2877,21 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
                 finished_at: finished,
             },
         ),
+        record(
+            JobKind::PlaybookRun,
+            Some(db()),
+            JobState::Succeeded {
+                created_at: created,
+                started_at: started,
+                finished_at: finished,
+                result: results[6].clone(),
+            },
+        ),
     ];
+    assert!(
+        records.last().is_some_and(|r| r.summary().run_id.is_some()),
+        "the last job record is a succeeded playbook run"
+    );
     for r in &records {
         add("JobRecord", v(r));
     }

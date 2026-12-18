@@ -3967,6 +3967,10 @@
           "kind": {
             "$ref": "#/components/schemas/JobKind"
           },
+          "run_id": {
+            "description": "The run a succeeded playbook run minted; absent for every other job.",
+            "type": "string"
+          },
           "started_at": {
             "description": "When the job started; absent while it is queued or when it failed before\nstarting.",
             "format": "date-time",

@@ -122,6 +122,13 @@ impl JobRecord {
             created_at: self.state.created_at(),
             started_at: self.state.started_at(),
             finished_at: self.state.finished_at(),
+            run_id: match &self.state {
+                JobState::Succeeded {
+                    result: JobResult::PlaybookRun(run),
+                    ..
+                } => Some(run.run_id.clone()),
+                _ => None,
+            },
         }
     }
 }
@@ -144,6 +151,9 @@ pub struct JobSummary {
     /// When the job finished; absent while it is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The run a succeeded playbook run minted; absent for every other job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// A job's lifecycle stage and the timestamps and outcome it has reached.
@@ -335,6 +345,91 @@ mod tests {
         assert_eq!(v["database"], "db");
         assert_eq!(v["status"], "running");
         assert!(v["started_at"].is_string());
+    }
+
+    fn playbook_run(state: JobState) -> JobRecord {
+        JobRecord {
+            id: JobId::new(),
+            kind: JobKind::PlaybookRun,
+            database: Some("db".into()),
+            state,
+        }
+    }
+
+    fn ran(run_id: &str) -> JobResult {
+        JobResult::PlaybookRun(RunOutcome {
+            database: "db".into(),
+            run_id: run_id.into(),
+            actor: "alice".into(),
+            concept_id: "playbooks/hello".into(),
+            extensions: vec![],
+            execution: gecko_runtime::ExecutionOutcome::succeeded(json!(null), 1),
+            lifecycle: None,
+        })
+    }
+
+    #[test]
+    fn a_succeeded_playbook_run_summary_carries_its_run_id() {
+        let record = playbook_run(JobState::Succeeded {
+            created_at: t(0),
+            started_at: t(1),
+            finished_at: t(2),
+            result: ran("run-1"),
+        });
+        let summary = record.summary();
+        assert_eq!(summary.run_id.as_deref(), Some("run-1"));
+        assert_eq!(serde_json::to_value(&summary).unwrap()["run_id"], "run-1");
+    }
+
+    #[test]
+    fn other_summaries_omit_run_id() {
+        let error = ErrorEnvelope {
+            code: ErrorCode::InvalidInput,
+            field: None,
+            message: "m".into(),
+            details: None,
+        };
+        let records = [
+            playbook_run(JobState::Queued { created_at: t(0) }),
+            playbook_run(JobState::Running {
+                created_at: t(0),
+                started_at: t(1),
+            }),
+            playbook_run(JobState::Failed {
+                created_at: t(0),
+                started_at: Some(t(1)),
+                finished_at: t(2),
+                error,
+            }),
+            playbook_run(JobState::Cancelled {
+                created_at: t(0),
+                started_at: Some(t(1)),
+                finished_at: t(2),
+            }),
+            JobRecord {
+                id: JobId::new(),
+                kind: JobKind::ModelFetch,
+                database: None,
+                state: JobState::Succeeded {
+                    created_at: t(0),
+                    started_at: t(1),
+                    finished_at: t(2),
+                    result: JobResult::ModelFetch(ModelFetchOutcome {
+                        model_id: "m".into(),
+                        dest: "/models/m".into(),
+                        source: "https://example.invalid".into(),
+                        outcome: gecko_runtime::ModelFetchStatus::CacheHit,
+                        files: vec![],
+                    }),
+                },
+            },
+        ];
+        for record in records {
+            let summary = record.summary();
+            assert_eq!(summary.run_id, None, "{record:?}");
+            let v = serde_json::to_value(&summary).unwrap();
+            assert!(v.get("run_id").is_none(), "{v}");
+        }
     }
 
     #[test]
