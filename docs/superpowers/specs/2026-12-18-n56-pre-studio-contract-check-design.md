@@ -59,20 +59,31 @@ belief's value). So the generated client would force Studio to send `evidence: [
 2. **`Health.allowed_roots: Vec<String>`**, from `state.roots` (the merged, canonicalized
    `[server] allowed_roots` + `--allow-root` set), not `state.cfg.allowed_roots`. Empty means
    every sync route is `403 FEATURE_DISABLED`; Screen 0 reads it as "sync disabled". Tests pin
-   empty by default and the merged roots when set.
+   empty by default and the merged roots when set, and the wire-conformance samples in
+   `gecko-server/src/openapi/contract_tests.rs` cover both an empty and a non-empty
+   `allowed_roots`.
 3. **`JobSummary.run_id: Option<String>`** with `skip_serializing_if = "Option::is_none"`
    (matching `database`/`started_at`/`finished_at`, so the client sees `run_id?: string`). Set in
    `JobRecord::summary` from a succeeded `playbook_run` job's `RunOutcome.run_id`; absent for
-   every other kind and state. Tests pin both.
+   every other kind and state. Tests pin both, and the `JobSummary` wire-conformance samples
+   include a succeeded `playbook_run` record, so `run_id` is validated serialized as well as
+   absent.
 4. **Regenerate `openapi.json` once** (`just openapi`) for 1–3.
 5. **`just openapi-ts`**: an opt-in recipe (Node, like `verify-models`; never in per-push CI)
    that runs a pinned `openapi-typescript` against `gecko-server/openapi.json` into a temp dir
    and `tsc --strict --noEmit` on the output, leaving the repo clean. It also fails if any
-   optional request property is generated as required.
+   optional request property is generated as required, checked against the generated `.d.ts`
+   itself: a script writes a companion `.ts` into the temp dir that asserts, for every optional
+   property `K` of every request-body schema `S` in `openapi.json`, that
+   `Record<never, never> extends Pick<components["schemas"][S], K>`, and `tsc` checks it with
+   the generated types. A check over `openapi.json` alone would only repeat item 1's contract
+   test and miss a generator change.
 6. **README.md.** `Repository Structure` gains `gecko-runtime`, `gecko-mcp`, `gecko-server`
    and drops the stray `A5.7` tag; `Jobs` describes the cancel route
    (`POST /api/v0/jobs/{id}/cancel`, `cancelled` state, `409 NOT_CANCELLABLE`) in place of
-   "There is no cancel route"; job summaries mention `run_id`; the `[server]` section mentions
+   "There is no cancel route", and the SSE paragraph names `result`, `error` or `cancelled` as
+   the terminal frames (a client that stops only on `result`/`error` reconnects forever to a
+   cancelled job); job summaries mention `run_id`; the `[server]` section mentions
    `/health`'s `allowed_roots`. No 3.15 or HNSW wording remains (checked).
 7. **Ledger.** The N56 row moves to the done table with its evidence.
 
@@ -80,8 +91,8 @@ belief's value). So the generated client would force Studio to send `evidence: [
 
 - Non-UTF-8 roots: `allowed_roots` renders each path with `to_string_lossy` (my call; roots are
   display-only to clients, and the server's own access checks use the `PathBuf`s).
-- How `just openapi-ts` detects "optional request property generated as required" — a small
-  script over the generated `.d.ts` or over `openapi.json` itself, whichever is simpler.
+- The language of the `just openapi-ts` companion-file script (Node, since the recipe already
+  needs it, or Python).
 
 Done when `openapi-typescript` generates cleanly with default settings and no manual patches,
 `/health` carries `allowed_roots` and `JobSummary` carries `run_id` (each pinned by a test, with
