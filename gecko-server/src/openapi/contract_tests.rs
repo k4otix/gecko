@@ -153,7 +153,7 @@ fn validator(components: &serde_json::Map<String, Value>, name: &str) -> jsonsch
 fn errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
     validator
         .iter_errors(value)
-        .map(|e| format!("{} at {}", e, e.instance_path))
+        .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect()
 }
 
