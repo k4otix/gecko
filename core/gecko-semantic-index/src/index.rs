@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use gecko_extension_api::{ConceptId, EpistemicError, FilterMeta, SemanticIndex, Visibility};
+use gecko_extension_api::{
+    ConceptId, EpistemicError, FilterMeta, SemanticIndex, Visibility, validate_vector,
+};
 use hnsw_rs::prelude::{DistCosine, Hnsw, Neighbour};
 use serde::{Deserialize, Serialize};
 
@@ -111,43 +113,6 @@ fn parse_snapshot_bytes(
             .map_err(|err| NoWarmStart::Unusable(format!("entry {}: {err}", e.concept_id.0)))?;
     }
     Ok(snap.entries)
-}
-
-/// The smallest squared norm the cosine distance computes soundly: below it the
-/// `f32` products underflow into subnormals, whose rounding pushes the cosine past 1
-/// and trips the distance's sanity assertion.
-const MIN_SQUARED_NORM: f64 = 1e-30;
-
-/// Checks that `v` has `dim` components, each of whose square is finite in `f32`,
-/// and a squared norm of at least [`MIN_SQUARED_NORM`]. The cosine distance
-/// multiplies components in `f32` before widening, so a finite but huge component
-/// (`1e38`) would overflow to infinity and a tiny one lose its precision; either way
-/// the distance would panic. A zero vector has no cosine direction at all.
-fn validate_vector(v: &[f32], dim: usize) -> Result<()> {
-    if v.len() != dim {
-        return Err(EpistemicError::Index(format!(
-            "dimension mismatch: index dim {dim}, vector dim {}",
-            v.len()
-        )));
-    }
-    if let Some(i) = v.iter().position(|x| !(x * x).is_finite()) {
-        return Err(EpistemicError::Index(format!(
-            "vector component {i} is {}, outside the finite range the cosine distance needs",
-            v[i]
-        )));
-    }
-    let n2: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if n2 == 0.0 {
-        return Err(EpistemicError::Index(
-            "vector has zero norm; cosine distance is undefined".into(),
-        ));
-    }
-    if n2 < MIN_SQUARED_NORM {
-        return Err(EpistemicError::Index(format!(
-            "vector squared norm {n2:e} is too small for the cosine distance"
-        )));
-    }
-    Ok(())
 }
 
 /// One live vector + its denormalized pre-filter.

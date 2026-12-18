@@ -229,6 +229,10 @@ impl Embedder for CandleEmbedder {
     fn embed_document(&self, text: &str) -> Result<Vec<f32>, EpistemicError> {
         self.embed_pooled(text)
     }
+
+    fn is_ready(&self) -> bool {
+        self.is_loaded().unwrap_or(false) || fetch::is_cached(&self.model_dir)
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +268,20 @@ mod tests {
             !e.is_loaded().unwrap(),
             "querying identity must not load the model"
         );
+    }
+
+    #[test]
+    fn candle_is_ready_only_when_loaded_or_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = CandleEmbedder::new("bge-large-en-v1.5@abc", dir.path(), true, None);
+        assert!(
+            !e.is_ready(),
+            "an empty dir is not ready, even with auto_fetch"
+        );
+        for f in fetch::REQUIRED_FILES {
+            std::fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        assert!(e.is_ready(), "a staged dir is ready");
     }
 
     #[test]

@@ -690,8 +690,8 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     let ref_store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
         rig_ref.router(),
     ))));
-    let embedder = Arc::new(StubEmbedder::new(384));
-    let index = HnswIndex::open(rig.tmp.path().join("ref.hnsw"), embedder.model_id(), 384)
+    let embedder = Arc::new(StubEmbedder::new(1024));
+    let index = HnswIndex::open(rig.tmp.path().join("ref.hnsw"), embedder.model_id(), 1024)
         .expect("open ref index");
     let registry = BeliefEdgeRegistry::from_extensions(
         CORE_SCHEMA,

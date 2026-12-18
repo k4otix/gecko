@@ -591,7 +591,7 @@ impl RunResources {
 async fn build_embedder(cfg: &GeckoConfig) -> Result<BuiltEmbedder, RuntimeError> {
     let sic = &cfg.semantic_index;
     if sic.embedder == "stub" {
-        Ok((Arc::new(StubEmbedder::new(384)), "stub"))
+        Ok((Arc::new(StubEmbedder::new(1024)), "stub"))
     } else if sic.embedder == "candle" {
         #[cfg(feature = "real-embedder")]
         {

@@ -65,7 +65,9 @@ pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};
 pub use provenance::{ProvenanceSource, RunContext, RunScratch, SharedScratch};
 pub use scope::{Scope, is_scope_part};
-pub use semantic::{BeliefState, Embedder, Entrenchment, FilterMeta, SemanticIndex, Visibility};
+pub use semantic::{
+    BeliefState, Embedder, Entrenchment, FilterMeta, SemanticIndex, Visibility, validate_vector,
+};
 pub use write_policy::WritePolicy;
 
 /// Host-imported function definition exposed to sandboxed scripts.
