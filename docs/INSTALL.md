@@ -57,7 +57,7 @@ child when you're done.
 ### Opt in to semantic retrieval
 
 Recall over the synced graph falls back to a non-vector path until you
-explicitly enable the embedding-backed index:
+explicitly enable semantic recall:
 
 ```bash
 # One-time download of the embedding model (~1.3GB). Explicit and opt-in —
@@ -72,6 +72,10 @@ Then set, in `gecko.toml`:
 enabled  = true
 embedder = "candle"   # the bge-large-en-v1.5 model
 ```
+
+Beliefs written before the model is staged, or under another embedder, carry no
+usable embedding and are not recalled. `gecko doctor` warns with a count, and
+`gecko index rebuild` (`--dry-run` to preview) embeds them.
 
 Both the model and the TypeDB server live under the GECKO cache root
 (`~/.cache/gecko` by default; override with `GECKO_CACHE_DIR` or

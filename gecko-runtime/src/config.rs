@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn semantic_index_defaults_to_disabled_and_drag_free() {
-        // No [semantic_index] table ⇒ accelerator off (bare checkout stays drag-free).
+        // No [semantic_index] table ⇒ native recall off (bare checkout stays drag-free).
         let cfg = GeckoConfig::default();
         assert!(!cfg.semantic_index.enabled);
         assert_eq!(cfg.semantic_index.embedder, "stub");

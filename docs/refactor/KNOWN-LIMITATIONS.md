@@ -10,11 +10,11 @@ surface (`recall`/`remember`/`derive`/`supersede`/`contest`/`retract`/`restsOn`)
 exec-doc JS in a live `gecko run`, and A5.7 retrieval-provenance correlation is
 proven through the real sandbox against live TypeDB.
 
-- `EpistemicReader::recall` (present-state, index-seeded, and as-of-T paths) and the
+- `EpistemicReader::recall` (present-state, vector-seeded, and as-of-T paths) and the
   A5.7 retrieval-provenance write path (`retrieval-event` stamping +
   `informs-synthesis` correlation on a later `assert_belief`) are implemented in
   `core/mem-gecko` and covered by that crate's tests (`writer_reader_integration`,
-  `semantic_index_integration`).
+  `vector_recall_integration`).
 - The host reader bridge (`core/gecko-engine/src/sandbox/mem_host.rs`):
   `dispatch_mem_recall` binds the host `RunContext`, parses the payload into a
   `RecallQuery`/`ContextBudget`, calls the injected `EpistemicReader`, and serializes
@@ -320,51 +320,63 @@ whatever `okf_version` a bundle declares. Designs:
   database each keep their own. A list or mapping value is warned about and not recorded, and a
   blank one is absent. `bundle.json` still names the bundle, and the name keys it.
 
-## Semantic index files
+## Native semantic recall
 
-The index is one file per database, `<dir>/<database>.hnsw`, where `dir` is
-`[semantic_index] dir` or `cache_dir/index/`. The file is keyed by the database name
-only, so names that differ only in case share a file on a case-insensitive filesystem,
-as do same-named databases on two TypeDB servers. Results stay correct, because every
-startup reconciles the index with the graph, but each alternation re-embeds the
-difference. A `gecko.toml` that still sets `[semantic_index] path` is refused by
-`gecko run` with a pointer to `dir`.
-Giving such names distinct files is deferred as N40.
+Present-state recall with `[semantic_index] enabled` runs in TypeDB's vector search. A
+belief's embedding is a `belief-embedding` and `embedding-model` pair on the belief,
+written in the belief's own transaction, so a healthy write is searchable in every
+process the moment it commits. There is no index file, lock or watermark. The pair is
+derived data that `gecko index rebuild` restores (invariant 8). A `gecko.toml` that
+still sets `[semantic_index] dir`, `backend` or `path` fails every command, `databases`,
+`drop` and `status` included, with guidance to remove the key. A leftover
+`cache_dir/index/` directory is inert and can be deleted by hand.
 
-One handle, across all processes, saves a database's index file at a time: the one
-holding the exclusive lock on `<dir>/<database>.hnsw.lock`, taken when the handle opens.
-A run whose runtime cannot take it, because another process (or another runtime in the
-same process) holds it or because the lock file cannot be created or locked, still
-commits to TypeDB and keeps its index changes in memory; when the run changed the index,
-it says so (`IndexNotSaved`, a `note:` on stderr in the CLI). A runtime kept across runs
-takes the lock at a later run once it is free, rereading the file and reconciling with
-the graph. The holder sees beliefs other processes wrote at its next recall or run, when
-the database's watermark has moved (below). Lock files stay on disk, even after
-`drop_database`: deleting one another process holds would let a third lock a fresh file
-at the same path, making two writers. A drop while another process holds the lock
-leaves the index file in place and warns. Databases that share an index file (names
-that differ only in case on a case-insensitive filesystem, or same-named databases on
-two servers) share its lock too, so the second opens detached instead of overwriting the
-first's saves.
+- **The floor is per embedder.** Recall returns only beliefs at or above
+  `recall_floor`, which defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's
+  similarities for a matching short query sit near 0.3, so a higher stub floor drops real
+  matches. A recall with fewer than `k` beliefs above the floor returns fewer than `k`.
+- **The ladder costs reads on stock rc1.** The default `recall_mode = "ladder"` asks the
+  search at thresholds 0.80 down to the floor in steps of 0.05, in one read transaction,
+  and stops at the first rung with `k` distinct gated beliefs. An off-topic `candle`
+  query walks every rung down to the floor, and each rung gates what it finds. `topk`
+  asks once with `sort`/`limit` over the floor, which is exact but gates every match above
+  the floor; it stays opt-in until TypeDB ships a banded top-k.
+- **After an embedder or revision change recall returns fewer or no results** until
+  `gecko index rebuild`. Recall skips a belief whose `embedding-model` differs from the
+  configured one, and a pinned-revision bump changes the model id. `doctor` warns
+  with the count per database, and `gecko index rebuild --dry-run` prints it. `doctor`
+  warns, never fails, when a database's status cannot be read.
+- **A belief written while the model is not staged has no embedding** until a rebuild:
+  the write commits without the pair and logs a warning. A write never downloads the
+  model, and `auto_fetch` applies only to recall, `gecko model fetch` and rebuild.
+- **The first write in a process pays the one-time load of a staged model** from disk,
+  on the blocking pool and before the write transaction opens.
+- **An embedder failure never fails a write.** The belief commits without the pair and
+  logs a warning, and a rebuild fills it in. Recall never falls back to recency or
+  salience for the missing ones.
+- **A refusal decided inside the transaction still pays for one embed.** Prechecks
+  refuse before embedding, but a supersede's visibility or currency check and a missing
+  piece of evidence are decided in the transaction, after the vector is computed.
+- **An embedding is kept until it is pruned.** A retract and an immediate supersede
+  delete the old belief's pair in their own transaction. A world change effective in the
+  future keeps the old belief's pair until it takes effect, and a belief whose window
+  ends keeps its pair; `gate` keeps both out of every recall, and `gecko index rebuild`
+  prunes them.
+- **Rebuild is one database at a time.** `gecko index rebuild` resolves one database
+  like other single-database commands (`gecko` unless `--database` names another), in
+  batches, each in its own transaction, so a failure part-way keeps the finished batches
+  and a rerun does only what is left. It refuses when `[semantic_index]` is disabled, and
+  fails before writing when the configured model is not usable. Its counts are attempted.
+  There is no server or MCP route for it.
+- **Existing databases gain the pair by re-applying the schema.** A database written
+  before native recall has no `belief-embedding`: run `gecko schema-init`, then
+  `gecko index rebuild`.
+- **`doctor` reads every database that has the belief schema,** `gecko` included,
+  read-only, and writes nothing.
 
-`gecko-mcp` takes that lock on first index use, not at startup, and holds it for the
-session. While it runs, CLI runs on that database leave their index changes unsaved
-(they say so); the server's next `recall` or `run` reconciles their beliefs in
-(`an_mcp_recall_sees_a_cli_run_without_a_restart`). One server serves one database, and
-it sends no live MCP notifications. A present-state `recall` with `[semantic_index]`
-enabled and an embedder that cannot be used (unknown, `candle` not compiled in, the model
-not fetched) fails with its typed error rather than falling back to results not matched
-to its text; a temporal `recall` (`as_of`/`known_at`) never opens the index and still
-works. With the index enabled, a present-state `recall` on a database that does not
-exist opens and locks `<db>.hnsw` before its first graph read fails, leaving a lock file
-and a cached handle (released by `GeckoRuntime::evict_index`); `gecko-server` checks a
-database name and its existence before it opens a runtime handle, so an unknown name in a
-route is `404` and opens no index. A `DELETE` of a database that lands between a write's
-existence check and its hold makes that write fail with `500 STORAGE_ERROR` rather than
-`404` (rare with one user). Nothing caps the number of open index handles: each
-database a host touches keeps its handle (and its `<db>.hnsw.lock`) until
-`GeckoRuntime::evict_index`. `sync`
-checks the bundle directory before the parse and again after it, before anything is
+## Sync's bundle-directory check
+
+`sync` checks the bundle directory before the parse and again after it, before anything is
 written: it must still be a directory and not a symlink, still canonical and under its
 root, and (on Unix) the same directory by device and inode as when the path was
 accepted. A swap that lands during the parse and is undone before the second check is
@@ -374,34 +386,6 @@ file synced through `gecko-server`) is opened on Unix by walking down from its r
 without following any symlink, so no swap redirects it; on other platforms it is checked
 and then opened by path. `bundle.json` is not read when it is a symlink or larger than
 1 MiB; the bundle then takes its directory's name, with a warning.
-
-A process that keeps a `GeckoRuntime` across runs (the CLI does not) opens each
-database's index once and reconciles it on the first use. Before every later use (a
-run, or `Database::recall`) it reads the database's watermark, one read of the counts of
-`belief-validity` rows and closed rows with their latest stamps
-(`tql::index_watermark_read`), and reconciles again when the watermark has moved since the last clean reconciliation,
-or after an update to the index failed: a reconciliation that could not embed or store
-an item (for example before the model is fetched), or a run's post-commit index update.
-Until that next use, recall misses the affected beliefs. Two costs are accepted. A write
-the holder's own run makes moves the watermark too, so its next use reconciles once,
-finding matching ids and embedding nothing. And time passing moves no watermark: a
-belief whose window ends stays in the index as a stale extra until the next
-reconciliation, which the authoritative `gate` keeps out of every recall.
-
-A belief is indexed while it has a currently believed row that has not ended
-(`index_membership_follows_current_intervals_not_state`). Time passing only removes
-members. A world change effective in the future indexes the new belief and keeps the old
-vector, so the old belief stays a stale extra, taking an over-fetch slot in each recall,
-until the next reconciliation after `eff`
-(`a_future_effective_world_change_keeps_the_old_vector_until_reconcile`); a belief whose
-window ends is dropped at the next reconciliation (`reconcile_drops_a_belief_whose_window_ended`).
-A correction reads the rows it inherits from the old belief and indexes the new belief
-from the earliest one that has not ended, and not at all when every inherited row has
-ended (`a_correction_inheriting_an_open_row_is_indexed_from_its_start`,
-`a_correction_inheriting_only_ended_rows_is_not_indexed`).
-Recall never returns a stale extra, because the authoritative `gate` filters it. In a
-long-lived host that reconciliation is the next use after the watermark moves or an
-index update fails.
 
 ## The sandbox guest's compile cache
 
@@ -443,16 +427,8 @@ them. No run holds an async worker for long:
   writes each line to stderr: a reader that stops reading (a pager behind `2>&1 |`) for
   longer than the pipe buffer stalls the guest, and a stall past `timeout-ms` fails the
   run as a timeout, keeping what it committed. `gecko-server` and MCP never block there.
-- Every embed, index update, index query and index read runs on the blocking pool. An
-  index update a write starts still finishes when the caller's future is dropped, and
-  raises the index's drift flag: another write to the same id may land before it,
-  leaving a vector the graph no longer backs, so the next reconciliation checks.
-  Recall's authoritative gate never returns such a vector meanwhile. A reconciliation on
-  a handle that is promoted between its superseded check and its take of the shared
-  drift flag lowers that flag until its recheck raises it again. A run on the promoted
-  handle inside that window skips the reconciliation the late update called for, and the
-  run after it reconciles (`verification/quint/README.md`, `supersedeRacingTakeTest`;
-  N44).
+- Every embed runs on the blocking pool, before the write transaction opens, so a
+  caller's future dropped mid-embed commits nothing.
 
 Nothing caps the number of concurrent runs or the CPU the sandbox uses in total. A
 spinning guest keeps its share of the workers until its `timeout-ms`: with 50 spinning
@@ -469,11 +445,6 @@ is still a storage error.
 The first embeds after startup wait, on blocking-pool threads, while the model loads,
 or downloads when `auto_fetch` is on. If that download fails while runs are waiting,
 each waiting run retries it in turn.
-
-`GeckoRuntime::evict_index` is synchronous and may wait for an index save already under
-way. `drop_database` waits for it on the blocking pool; if it cannot, it warns at once,
-and when the delete succeeded the index file is kept and the outcome carries the
-warning.
 
 ## Bitemporal recall
 
@@ -522,7 +493,7 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   when no earlier current row remains
   (`a_same_instant_world_change_is_applied_as_a_correction`,
   `supersede_reports_correction_for_a_same_instant_world_change`); when an earlier row
-  stays current, it is a world change and the old belief keeps its index vector while
+  stays current, it is a world change and the old belief keeps its embedding while
   that row holds
   (`a_world_change_at_a_later_rows_start_is_a_world_change_that_keeps_earlier_rows`). An empty or inverted
   draft window, and a `validTo` alone at or before the default start, are refused
@@ -538,12 +509,13 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   concurrent change, not as a missing or invisible belief
   (`stale_pre_read_is_refused_as_concurrent_change`); a retract and a requested correction
   make no such pre-read.
-- **Indexed recall reads one snapshot.** Every ANN candidate is gated in one read, so no
-  candidate sees a different supersede state from another; ties order by similarity then id,
+- **Native recall reads one snapshot.** The search, the gate and the retrieval score run in
+  one read transaction, so no candidate sees a different supersede state from another;
+  ties order by similarity then id,
   only the returned chunks get a `retrieval-event`, and a zero-chunk budget reads and
-  writes nothing (`indexed_recall_gates_in_one_read`,
-  `indexed_recall_orders_ties_by_similarity_then_id`,
-  `indexed_recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
+  writes nothing (`ladder_recall_is_the_gated_ranked_pool`,
+  `recall_orders_by_rank_then_similarity_then_id`,
+  `recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
 - **Entity resolution reads the world at now.** `MemWriter::canonical_entity` follows
   `canonical-entity-at` at the current time, so a resolution whose world change is not yet
   effective still holds
@@ -714,10 +686,10 @@ are held to the agent policy below.
   explicit end; it ends when the server process exits. One `GeckoMcp` value is one
   session and its clones share it, so a host serving several clients builds one per
   client.
-- **Linking needs the semantic index.** A `derive` citing a belief this session recalled
+- **Linking needs semantic recall.** A `derive` citing a belief this session recalled
   is linked to that recall (`informs-synthesis`, `surfaced was-used`) only when the
   recall ranked by similarity with retrieval recording on, which needs
-  `[semantic_index] enabled`. Without the index, evidence is still recorded, but no
+  `[semantic_index] enabled`. Without it, evidence is still recorded, but no
   retrieval is.
 - **The scratch keeps the 64 most recent retrievals.** A derive links to every retrieval
   still held that surfaced one of its evidence ids, and not to older ones.
@@ -750,7 +722,7 @@ are held to the agent policy below.
 - **Closing stdin ends the session.** If the client closes stdin while a `run` is in
   flight, `gecko-mcp` waits up to five seconds for its reply and then shuts down without
   waiting for the run to finish: writes the run already committed stay in TypeDB, and the
-  index catches up at the next reconcile.
+  beliefs they wrote carry their embeddings.
 
 ## Belief read views
 
@@ -868,7 +840,7 @@ When `[extensions] enabled` lists `"cyber"` (and the build has the `cyber` featu
 `cyber_precision`, and with `[mcp] allow_writes` also `cyber_claim`,
 `cyber_promote_claim`, `cyber_disposition` and `cyber_revise_disposition`. They run cyber-gecko's detect operations directly, on the server's
 `MemSession` for the writes, so a claim or verdict citing evidence the session recalled is linked to
-that recall (with the semantic index on, as for `derive`). Over MCP the four writes accept
+that recall (with semantic recall on, as for `derive`). Over MCP the four writes accept
 only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands in the
 `llm` or `tool-derived` tier. `cyber_claim` and `cyber_disposition` default `method` to
 `llm-synthesis`; `cyber_promote_claim` and `cyber_revise_disposition` require it.

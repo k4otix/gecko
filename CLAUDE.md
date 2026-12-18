@@ -36,7 +36,7 @@ just fuzz <target>      # cargo-fuzz targets in fuzz/ (nightly + cargo-fuzz; fuz
 cargo test -p gecko-bin --test mem_recall_e2e_test recall_then_derive --no-default-features -- --test-threads=1
 ```
 
-**No live-TypeDB test lives in `src/`:** `just test` runs `--lib --bins` and must stay serviceless. When an integration test under `tests/` needs to observe crate-private state, expose a `#[doc(hidden)] pub` accessor (e.g. `GeckoRuntime::index_reconciles`).
+**No live-TypeDB test lives in `src/`:** `just test` runs `--lib --bins` and must stay serviceless. When an integration test under `tests/` needs to observe crate-private state, expose a `#[doc(hidden)] pub` accessor.
 
 **Integration tests need a live TypeDB on `localhost:1729`** (admin/password). They create uniquely-named throwaway databases and self-delete. **Never touch the database named `gecko`**, and don't disrupt a TypeDB you didn't start — run integration tests with `--test-threads=1` to avoid contention.
 
@@ -64,7 +64,7 @@ JavaScript playbooks run in a **Boa** JS engine compiled to `wasm32-wasip1`, che
 
 **HTTP server** (`gecko-server`): a localhost axum service over `gecko-runtime`; its routes, locks and jobs are in `gecko-server/CLAUDE.md`. Any route, request-type or response-type change (a `gecko-runtime` type a route serializes included) needs `just openapi` and the regenerated `gecko-server/openapi.json` committed with it.
 
-**Semantic index** (`core/gecko-semantic-index`): an in-process HNSW accelerator for recall. It is a **pure, rebuildable bolt-on (invariant 8) — never a source of truth**; recall works without it (non-vector fallback). Embedder is the deterministic stub by default; the candle-backed `bge-large-en-v1.5` compiles only under the `real-embedder` feature.
+**Semantic recall** (`core/mem-gecko`, embedders in `core/gecko-semantic-index`): present-state recall runs in TypeDB 3.16's native vector search over a `belief-embedding` / `embedding-model` pair on each belief (`vector(1024, "float32") @index(hnsw:cosine)`). The pair is **derived, rebuildable data (invariant 8) — never a source of truth**: `MemWriter` writes it in the belief's own transaction, and `gecko index rebuild` is the recovery path. Recall works without it (non-vector fallback when `[semantic_index]` is off). Embedder is the deterministic stub by default; the candle-backed `bge-large-en-v1.5` compiles only under the `real-embedder` feature.
 
 ## Feature flags and the model-as-runtime-asset rule
 
@@ -87,7 +87,7 @@ Hold new code to these — they encode recurring pitfalls specific to this codeb
 
 **The guest is untrusted.** At the `host_call_extension` boundary, cap every guest-supplied length against a constant *before* allocating a host buffer (see `MAX_IMPORT_NAME_LEN`/`MAX_ARGS_JSON_LEN` in `wasm_executor.rs`). Scope-deny (S3) is checked before anything else, so an ungranted call never leaks whether its payload was even well-formed.
 
-**The semantic index is a rebuildable bolt-on (invariant 8).** Bulk load/rebuild paths must call `SemanticIndex::upsert_many` (one persist for the batch) — never `upsert` in a loop, which re-serializes the whole snapshot per item (O(n²)). Index mutations are best-effort and post-commit under `<db>.hnsw.lock`; a failure logs a warning, never fails the authoritative graph write, and raises `IndexDrift`. Reads (`recall`, `run_playbook`) reconcile lazily when the belief-tier watermark moves or `IndexDrift` is raised; direct writes skip pre-write reconciliation (`Reconcile::Skip`).
+**Embeddings are derived data (invariant 8).** Embed on `tokio::task::spawn_blocking` *before* the write transaction opens, never while holding it or the single-writer gate, and only after every refusal that can be decided without the transaction. An embedder failure, a model that is not `Embedder::is_ready`, or a vector `validate_vector` refuses logs a warning and the belief commits without the pair; it never fails or rolls back the write, and a write never downloads the model (`is_ready` is checked inside the blocking task, since it touches the filesystem). Recall skips a belief whose `embedding-model` is not the configured one. Bulk repair goes through `MemWriter`'s rebuild in batches (one transaction per batch, idempotent `not { … }` guards), never a per-belief loop and never outside `MemWriter` (invariant 2).
 
 **Don't block the async runtime.** CPU-heavy embedding, `ureq` downloads, and `std::thread::sleep`/`std::fs` reached from an `async fn` must go through `tokio::task::spawn_blocking` (or the `tokio::*` async equivalent). The real embedder and `gecko up`/`down` orchestration are the usual offenders.
 

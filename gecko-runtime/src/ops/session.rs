@@ -10,7 +10,6 @@ use gecko_extension_api::{
 };
 
 use crate::Database;
-use crate::observer::Observer;
 
 /// The most retrievals a session keeps for linking later derivations; the oldest is
 /// dropped past it.
@@ -58,14 +57,6 @@ impl MemSession {
         &self.db
     }
 
-    /// The same session reporting to `observer`; the run and the actor are kept.
-    pub fn with_observer(&self, observer: Arc<dyn Observer>) -> MemSession {
-        MemSession {
-            db: self.db.with_observer(observer),
-            shared: Arc::clone(&self.shared),
-        }
-    }
-
     /// The context for one call from `source`: the session's run and scratch, its
     /// actor, and this call's own time.
     pub(crate) fn context(&self, source: ProvenanceSource) -> RunContext {
@@ -87,7 +78,6 @@ mod tests {
 
     use super::*;
     use crate::GeckoConfig;
-    use crate::observer::NoopObserver;
     use crate::tests::runtime_at;
 
     fn session() -> MemSession {
@@ -134,17 +124,6 @@ mod tests {
             run.scratch.lock().unwrap().len(),
             MEM_SESSION_SCRATCH_CAP.get() + 1
         );
-    }
-
-    #[test]
-    fn with_observer_keeps_the_run() {
-        let s = session();
-        let other = s.with_observer(Arc::new(NoopObserver));
-        assert_eq!(other.run_id(), s.run_id());
-        assert!(Arc::ptr_eq(
-            &other.context(ProvenanceSource::Manual).scratch,
-            &s.context(ProvenanceSource::Manual).scratch
-        ));
     }
 
     #[test]

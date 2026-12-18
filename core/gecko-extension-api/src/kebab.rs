@@ -1,7 +1,6 @@
 //! A `serde(with)` adapter writing a schema-mirroring enum as its kebab-case string.
 //!
-//! The enums keep their own derives (the semantic index's snapshot embeds them);
-//! wire DTOs opt into the kebab-case form field by field with
+//! The enums keep their own derives; wire DTOs opt into the kebab-case form field by field with
 //! `#[serde(with = "gecko_extension_api::kebab")]`, or `kebab::option` for an
 //! `Option` field (which also needs `#[serde(default)]`).
 //!

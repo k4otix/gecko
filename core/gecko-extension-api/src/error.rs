@@ -21,7 +21,8 @@ pub enum EpistemicError {
     #[error("embedding error: {0}")]
     Embedding(String),
 
-    /// A vector was refused as an embedding to store or search with.
+    /// A vector was refused as an embedding to store or search with, or the
+    /// query-embedding task failed.
     #[error("index error: {0}")]
     Index(String),
 

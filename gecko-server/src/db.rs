@@ -1,6 +1,7 @@
 //! Extractors for the `{db}` path parameter. Each validates the name, and all but
-//! [`TargetDb`] check the database exists, before any handle is opened. Only [`ReadDb`] documents `view_as`, so the
-//! route registry refuses it on every other route.
+//! [`TargetDb`] check the database exists, before any handle is opened. Only
+//! [`ReadDb`] documents `view_as`, so the route registry refuses it on every other
+//! route.
 
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
