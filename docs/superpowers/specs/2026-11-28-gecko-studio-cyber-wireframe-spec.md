@@ -221,7 +221,7 @@ A claim that is neither human-verified nor AI-proposed (entrenchment `tool-deriv
 
 ### Key Matrix Interactions
 - **Clicking any Technique Cell:** Opens a **Slide-Over Technique Panel** (470px wide, keeping the matrix visible):
-  - Technique header (`T1059.001 — PowerShell`), platforms and STIX description, read from `GET /api/v0/db/{db}/concept?id=<cell.concept_id>` (a `MatrixCell` carries only `name`, `attack_id` and per-platform status, and `platforms` is empty when undetected).
+  - Technique header (`T1059.001 — PowerShell`), typed platforms and STIX description, read from `GET /api/v0/db/{db}/cyber/stix?type=attack-pattern&q=<cell.attack_id>` and taking the `StixRow` whose `attack_id` equals the cell's (`q` matches substrings, so `T1059` also lists `T1059.001`). A `MatrixCell` carries only `name`, `attack_id` and per-platform status (`platforms` is empty when undetected), and `ConceptDetail` has `description` but no typed `platforms`.
   - **Mapped Detection Rules:** Rule title, `Human-Verified` / `AI-Proposed` pill, **Trace Evidence & Impact**, **Open Rule ->**, **Revise Mapping**, and **Remove Mapping**.
   - **Required Telemetry (ATT&CK Analytics):** For a **claimed** technique, the platform analytics (`ANxxxx`) and sensor checkmarks come from a mapped rule's workbench read, `GET /api/v0/db/{db}/cyber/detection?id=<logic_id>` (`telemetry`, which covers that rule's claimed techniques). For an **Undetected Gap** no `v0` route serves them, so the panel says *"Required telemetry is shown once a rule maps this technique"*; showing it for gaps needs a technique-keyed telemetry read (Stage 5).
 - **Threat Overlay (`APT29`, `Scattered Spider`, `Volt Typhoon`, `Wizard Spider`, `Cobalt Strike`):**
