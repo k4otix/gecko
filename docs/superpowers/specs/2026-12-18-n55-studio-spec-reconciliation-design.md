@@ -83,6 +83,16 @@ setup that weakens the server's Origin/bearer defenses.
 - Token source: `GECKO_SERVER_TOKEN` set by the dev launcher, or
   `gecko-server --config $GECKO_CONFIG --print-token` (`--config` is required; `--print-token`
   refuses port 0).
+- The Vite dev server stays bound to loopback (`server.host: "localhost"`; never `--host` or
+  `0.0.0.0`). Bound wider, it is a LAN relay to `gecko-server`: a non-browser caller sends no
+  `Origin`, and the proxy supplies a valid `Host` and the bearer token. `[server]
+  allowed_origins` names the exact origin the browser opens (`http://localhost:5173`, or
+  `http://127.0.0.1:5173` when opened by IP).
+- Through the proxy the SPA's calls are same-origin, so the browser sends no CORS preflight;
+  `Origin: http://localhost:5173` passes `require_origin`, and a foreign page's request
+  carries its own `Origin` and is refused `403 FORBIDDEN_ORIGIN` before the injected token
+  matters. The SSE stream (`fetch()`, not `EventSource`) gets the same injected header and can
+  send `Last-Event-ID` on reconnect.
 
 ### D4 — Run Page vs. Job Record vs. client-only
 
@@ -106,7 +116,11 @@ native vector search (embeddings derived data, invariant 8; `gecko index rebuild
 `gecko-mcp`, `gecko-server`) plus the D3 dev handshake; §4 endpoint families rewritten from
 `openapi.json` (drop `/ext/{ext}/{func}`; Navigator is `/cyber/matrix/navigator`; top-level
 `POST /sync/okf`; `202` jobs + `/jobs`, `/jobs/{id}`, `/jobs/{id}/events`, `/jobs/{id}/cancel`;
-`/model/fetch`; `/runs`; `/playbooks`, `/playbook`; `/cyber/claim/promote`,
+`/model/fetch`, `/typedb/up` and `/typedb/down` are `202` jobs too; `GET /databases` returns
+`{ databases: string[] }` only — readiness is per database (`/db/{db}/status` for bundles;
+`/db/{db}/watermark` for change detection, which, like the cyber and memory reads, answers
+`409 SCHEMA_MISSING` for a database with no schema), so drop the list's "readiness +
+watermark" claim; `/runs`; `/playbooks`, `/playbook`; `/cyber/claim/promote`,
 `/cyber/disposition/revise`, `/cyber/coverage-gaps`, `/cyber/precision`; `/db/{db}/status`;
 `visibility` on writes; `max_entrenchment` on retract; error codes incl. `SCHEMA_MISSING` 409,
 `NOT_CANCELLABLE`, `FEATURE_DISABLED`); §5 Global As-Of per D1; §6 sequencing with Stages 1–3
@@ -116,24 +130,38 @@ marked landed and Stage 4 split as in the ledger.
 entrenchment `user-stated`/`axiom`, as `MatrixCell.human_verified` and precision's
 `human_verified` compute it; method stays in `Graph Details`); §2 URL contract (`known_at` and
 `as_of` replace the single `as_of`); §3 shell (TypeDB 3.16 pill; snapshot bar per D1; job
-tray for `202` jobs with cancel); §4 Screen 0 per D2 and jobs (stepper polls/streams each
-sync job; `SCHEMA_MISSING` → offer schema-init); §5 matrix fields as `MatrixOutcome` names
+tray for `202` jobs with cancel; the status pill's Start/Stop TypeDB are jobs); §4 Screen 0
+per D2 and jobs (`[Start TypeDB]` streams the `typedb/up` job — `downloading_type_db`,
+`bringing_up_type_db` — and re-runs `/doctor` when it ends; the stepper streams each sync
+job; `SCHEMA_MISSING` → offer schema-init); §5 matrix fields as `MatrixOutcome` names
 them, Navigator export route, basis label; §6 Screen 2 adds **Revise Mapping** (`promote`) and
 **Revise Verdict** (`revise`), precision `human_verified` / `not_human_verified` /
-`by_entrenchment` breakdown, `visibility` select; §7 Screen 3 "Live only"; §8 drawer "Live
+`by_entrenchment` breakdown, `visibility` select; §7 Screen 3 "Live only", and its platform filter is client-side (`/cyber/blinded` and
+`/cyber/recommend-sources` take no `platform` parameter; filter over each detection's blind
+platforms, `steps[].platform` and the sensor rows); §8 drawer "Live
 only" and `BeliefCard` fields; §9 modals add `visibility`, revise forms, retract
-`max_entrenchment`; §10 Run Page per D4, plus a Playbook Runner note on N54 filters and
+`max_entrenchment`, and the Log Alert Verdict modal is rewritten to `DispositionBody`: it
+requires a `method` selector and has no `assumes` field (the body refuses unknown fields), so
+linking a verdict to the rule's active claims is a second request, `POST /memory/rests-on`
+`{ resting: <verdict belief_id>, assumptions: [<claim ids>] }`, sent after the verdict
+commits; if it fails, the verdict stays committed and the modal says the link was not made
+and offers to retry it (as `record_verdict_with_a_missing_assumption_keeps_the_verdict` in
+`gecko-bin/tests/cyber_sample_test.rs` pins for the sandbox path); §10 Run Page per D4, plus a Playbook Runner note on N54 filters and
 lifecycle warnings (Stage 5).
 
 **Ledger:** fix the N55 row (no `known_at` on `/memory/timeline`; fold in the user's
 `claims_basis`/`reference_basis` wording), mark N55 done when merged, and add Stage 4 rows
 (the `gecko-studio` slice broken into scaffold + shell/onboarding, matrix, remediation,
 detection workbench + write modals, Evidence & Impact drawer, Run Page/jobs, and the
-walkthrough acceptance). The commit carries the user's uncommitted ledger edits too (the
+walkthrough acceptance). The first row owns the generated client, the `202`/`fetch()` SSE job
+client and the shell's job tray (with cancel), since Screen 0 already needs them for
+`typedb/up` and the syncs; the Run Page row covers the Activity Log (`/runs`,
+`/runs/{run_id}`) and attaches a job's ephemeral panels while the job is still held. The commit carries the user's uncommitted ledger edits too (the
 `claims_basis`/`reference_basis` wording in the N55 row and the `BT-end`, `BT-entity-audit`
 and `BT-record-history` deferred rows).
 
-**Graph Explorer (wireframe §5.5, Screen 1B) moves to Stage 5** (my call, open to correction).
+**Graph Explorer (wireframe §5.5, Screen 1B) moves to Stage 5** (implementer call; confirmed by
+the user after review-spec-r1).
 `the_readme_walkthrough_runs`, Stage 4's acceptance test, never needs it; its curated lenses
 (actor → technique → rule → log source → sensor → verdict) join reads that no single route
 serves today (`/cyber/stix/neighborhood` stops at claims and documents, with no sensor,
@@ -144,6 +172,4 @@ heading, its `/db/:db/cyber/graph` route is marked Stage 5 in the URL contract, 
 
 ## Left to the builder
 
-Wording and layout of the ASCII wireframes; exact Stage 4 row boundaries and sizes; whether
-the graph-explorer lens list changes (it reads `/cyber/stix/neighborhood` and the matrix,
-both unchanged in shape by this item).
+Wording and layout of the ASCII wireframes, and the sizes of the Stage 4 rows.
