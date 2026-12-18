@@ -435,18 +435,17 @@ mod tests {
             home: Some("/home/u".to_string()),
             ..PathEnv::default()
         };
-        for (cfg, field) in [(indexed(Some("models/bge")), "semantic_index.model_path")] {
-            match validate_absolute_paths(&cfg, &env).unwrap_err() {
-                RuntimeError::Config {
-                    field: Some(got),
-                    message,
-                    ..
-                } => {
-                    assert_eq!(got, field);
-                    assert!(message.contains(field), "{message}");
-                }
-                other => panic!("expected a Config error, got {other:?}"),
+        let field = "semantic_index.model_path";
+        match validate_absolute_paths(&indexed(Some("models/bge")), &env).unwrap_err() {
+            RuntimeError::Config {
+                field: Some(got),
+                message,
+                ..
+            } => {
+                assert_eq!(got, field);
+                assert!(message.contains(field), "{message}");
             }
+            other => panic!("expected a Config error, got {other:?}"),
         }
     }
 

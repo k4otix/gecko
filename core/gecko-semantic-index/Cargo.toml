@@ -31,7 +31,6 @@ integration-model = ["real-embedder"]
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 
 # Model acquisition (`fetch` module) — compiled ALWAYS (it downloads bytes; it does
 # NOT need candle). Kept light: a blocking HTTP client + hashing.
