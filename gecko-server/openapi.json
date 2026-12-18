@@ -3456,6 +3456,13 @@
             "description": "Whether the admin TypeQL route is served.",
             "type": "boolean"
           },
+          "allowed_roots": {
+            "description": "The directories sync routes may read from, canonicalized; empty when every\nsync route is refused.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "cyber_compiled": {
             "description": "Whether this build includes the cyber extension.",
             "type": "boolean"
@@ -3487,7 +3494,8 @@
           "semantic_index_enabled",
           "embedder",
           "actor",
-          "allow_query"
+          "allow_query",
+          "allowed_roots"
         ],
         "type": "object"
       },

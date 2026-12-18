@@ -1909,18 +1909,21 @@ fn fixtures() -> Vec<(&'static str, Value)> {
     );
 
     // System.
-    add(
-        "Health",
-        v(Health {
-            version: "0.1.0".into(),
-            extensions: strings(&["cyber"]),
-            cyber_compiled: true,
-            semantic_index_enabled: true,
-            embedder: "stub".into(),
-            actor: actor(),
-            allow_query: false,
-        }),
-    );
+    for allowed_roots in [vec![], strings(&["/srv/okf", "/srv/stix"])] {
+        add(
+            "Health",
+            v(Health {
+                version: "0.1.0".into(),
+                extensions: strings(&["cyber"]),
+                cyber_compiled: true,
+                semantic_index_enabled: true,
+                embedder: "stub".into(),
+                actor: actor(),
+                allow_query: false,
+                allowed_roots,
+            }),
+        );
+    }
     for status in [Status::Ok, Status::Warn, Status::Fail] {
         add("Status", v(status));
     }

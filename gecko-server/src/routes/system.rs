@@ -72,6 +72,9 @@ pub struct Health {
     pub actor: String,
     /// Whether the admin TypeQL route is served.
     pub allow_query: bool,
+    /// The directories sync routes may read from, canonicalized; empty when every
+    /// sync route is refused.
+    pub allowed_roots: Vec<String>,
 }
 
 /// Adds the system and database routes to `r`.
@@ -158,6 +161,12 @@ async fn health(State(state): State<AppState>) -> ApiResult<Health> {
         embedder: cfg.semantic_index.embedder.clone(),
         actor: cfg.identity.actor.to_string(),
         allow_query: state.cfg.allow_query,
+        allowed_roots: state
+            .roots
+            .roots()
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect(),
     }))
 }
 
@@ -208,6 +217,7 @@ mod tests {
     use axum::http::{Method, Request, header};
     use gecko_runtime::config::ExtSel;
     use gecko_runtime::doctor::{DoctorCheck, DoctorOpts};
+    use gecko_runtime::policy::AllowedRoots;
     use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
     use http_body_util::BodyExt;
     use serde_json::Value;
@@ -297,6 +307,38 @@ mod tests {
         assert_eq!(a.body["embedder"], "stub");
         assert_eq!(a.body["actor"], "system");
         assert_eq!(a.body["allow_query"], false);
+        assert_eq!(a.body["allowed_roots"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn health_lists_the_merged_canonical_roots() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let roots = AllowedRoots::new("server.allowed_roots", &[first.path().to_path_buf()])
+            .unwrap()
+            .merge(
+                AllowedRoots::new(
+                    "--allow-root",
+                    &[second.path().to_path_buf(), first.path().to_path_buf()],
+                )
+                .unwrap(),
+            );
+        let a = send(
+            state().with_roots(roots),
+            authed(Method::GET, "/api/v0/health"),
+        )
+        .await;
+        assert_eq!(a.status, 200, "{}", a.body);
+        let canonical = |p: &std::path::Path| {
+            std::fs::canonicalize(p)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            a.body["allowed_roots"],
+            serde_json::json!([canonical(first.path()), canonical(second.path())])
+        );
     }
 
     #[tokio::test]
