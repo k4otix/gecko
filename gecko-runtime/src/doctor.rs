@@ -506,20 +506,129 @@ fn check_model(cfg: &GeckoConfig) -> CheckResult {
     }
 }
 
-/// `index`: whether semantic recall is enabled, and with which embedder. Never
-/// FAILs.
-fn check_index(cfg: &GeckoConfig) -> CheckResult {
+/// The model id the configured embedder stamps on a belief, read without loading
+/// the embedder. `None` for an embedder name this build does not know.
+fn configured_model_id(cfg: &GeckoConfig) -> Option<String> {
+    use gecko_extension_api::Embedder;
+    let sic = &cfg.semantic_index;
+    match sic.embedder.as_str() {
+        "stub" => Some(
+            gecko_semantic_index::StubEmbedder::new(1024)
+                .model_id()
+                .to_string(),
+        ),
+        "candle" => Some(sic.model_id.clone()),
+        _ => None,
+    }
+}
+
+/// The `schema` attribute labels whose absence from a database marks a schema that
+/// predates native recall.
+const NATIVE_RECALL_LABELS: [&str; 2] = ["belief-embedding", "embedding-model"];
+
+/// What one database's embeddings need.
+enum IndexNeed {
+    /// Nothing, or the database carries no belief schema.
+    Nothing,
+    /// A rebuild of the counted beliefs.
+    Rebuild(mem_gecko::EmbeddingStatus),
+    /// The mem schema applied before native recall: re-apply it first.
+    SchemaReapply,
+}
+
+/// What `database` needs, read-only. `Err` is a read that failed for another reason.
+async fn index_need(
+    conn: &Arc<gecko_engine::db::router::SharedConnection>,
+    database: &str,
+    model: &str,
+) -> Result<IndexNeed, String> {
+    use gecko_extension_api::EpistemicError;
+    let handle = conn
+        .router(database)
+        .graph_handle()
+        .await
+        .map_err(|e| e.to_string())?;
+    let store = gecko_engine::db::RouterGraphStore::from_handle(handle);
+    let writer = mem_gecko::MemWriter::without_embedder(Arc::new(store));
+    match writer.embedding_status(model).await {
+        Ok(status) if status.needs_rebuild() => Ok(IndexNeed::Rebuild(status)),
+        Ok(_) => Ok(IndexNeed::Nothing),
+        Err(EpistemicError::SchemaMismatch {
+            label: Some(label), ..
+        }) if NATIVE_RECALL_LABELS.contains(&label.as_str()) => Ok(IndexNeed::SchemaReapply),
+        Err(EpistemicError::SchemaMismatch { .. }) => Ok(IndexNeed::Nothing),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `index`: whether semantic recall is enabled, and which databases hold beliefs
+/// that need `gecko index rebuild` (or a schema re-apply first). Reads every
+/// database, `gecko` included, and writes nothing. Never FAILs: an unreachable
+/// server is skipped, since the `typedb` check already reports it.
+async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
     let sic = &cfg.semantic_index;
     if !sic.enabled {
         return CheckResult::ok("index", "semantic_index disabled — nothing is embedded");
     }
-    CheckResult::ok(
-        "index",
-        format!(
-            "semantic_index enabled with embedder \"{}\" — embeddings live in TypeDB",
-            sic.embedder
-        ),
-    )
+    let enabled = format!(
+        "semantic_index enabled with embedder \"{}\" — embeddings live in TypeDB",
+        sic.embedder
+    );
+    let Some(model) = configured_model_id(cfg) else {
+        return CheckResult::ok(
+            "index",
+            format!("{enabled}; embedding counts skipped (unknown embedder)"),
+        );
+    };
+    let address = conn
+        .address
+        .clone()
+        .unwrap_or_else(|| cfg.typedb.endpoint.clone());
+    let shared = Arc::new(gecko_engine::db::router::SharedConnection::new(DbConfig {
+        address,
+        database: String::new(),
+        username: conn.username.clone(),
+        password: conn.password.clone(),
+        tls: conn.tls.clone(),
+    }));
+    let databases = match shared.router("").list_databases().await {
+        Ok(databases) => databases,
+        Err(e) => {
+            return CheckResult::ok(
+                "index",
+                format!("{enabled}; embedding counts skipped (TypeDB not readable: {e})"),
+            );
+        }
+    };
+    let mut lines = Vec::new();
+    let mut unread = Vec::new();
+    for database in &databases {
+        match index_need(&shared, database, &model).await {
+            Ok(IndexNeed::Nothing) => {}
+            Ok(IndexNeed::Rebuild(s)) => lines.push(format!(
+                "{database}: missing {}, other model {}, stale {} — run gecko index rebuild --database {database}",
+                s.missing, s.mismatched, s.stale
+            )),
+            Ok(IndexNeed::SchemaReapply) => lines.push(format!(
+                "{database}: schema predates native recall — run gecko schema-init, then gecko index rebuild --database {database}"
+            )),
+            Err(e) => unread.push(format!("{database} ({e})")),
+        }
+    }
+    let unread_note = if unread.is_empty() {
+        String::new()
+    } else {
+        format!("; could not read: {}", unread.join(", "))
+    };
+    if lines.is_empty() {
+        CheckResult::ok("index", format!("{enabled}{unread_note}"))
+    } else {
+        CheckResult::warn(
+            "index",
+            format!("{enabled}; {}{unread_note}", lines.join("; ")),
+            Some("gecko index rebuild --database <database>"),
+        )
+    }
 }
 
 /// `embedder`: WARN on a stub build (fine for dev), Ok when the real embedder is
@@ -609,8 +718,7 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
         checks.push(off_thread("model", move || check_model(&loaded.cfg)).await);
     }
     if want("index") {
-        let loaded = Arc::clone(&loaded);
-        checks.push(off_thread("index", move || check_index(&loaded.cfg)).await);
+        checks.push(check_index(cfg, &opts.conn).await);
     }
     if want("embedder") {
         checks.push(check_embedder());
@@ -789,9 +897,21 @@ mod tests {
         assert_eq!(r.status, Status::Warn);
     }
 
-    #[test]
-    fn check_index_reports_whether_recall_is_enabled_and_its_embedder() {
-        let r = check_index(&GeckoConfig::default());
+    fn dead_conn() -> ConnectionOpts {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        ConnectionOpts {
+            address: Some(format!("127.0.0.1:{port}")),
+            username: "admin".into(),
+            password: throwaway_secret(),
+            tls: TlsMode::Disabled,
+        }
+    }
+
+    #[tokio::test]
+    async fn check_index_reports_whether_recall_is_enabled_and_its_embedder() {
+        let r = check_index(&GeckoConfig::default(), &dead_conn()).await;
         assert_eq!(r.status, Status::Ok);
         assert!(r.detail.contains("disabled"), "{}", r.detail);
 
@@ -802,10 +922,11 @@ mod tests {
             },
             ..Default::default()
         };
-        let r = check_index(&cfg);
+        let r = check_index(&cfg, &dead_conn()).await;
         assert_eq!(r.status, Status::Ok);
         assert!(r.detail.contains("enabled"), "{}", r.detail);
         assert!(r.detail.contains("\"stub\""), "{}", r.detail);
+        assert!(r.detail.contains("skipped"), "{}", r.detail);
     }
 
     /// A `gecko.toml` setting a removed `[semantic_index]` key is refused with
