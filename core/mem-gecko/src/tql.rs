@@ -735,16 +735,17 @@ pub(crate) fn drop_embedding_op(id: &MemId) -> GraphWrite {
 
 /// Deletes belief `id`'s embedding pair when, at the batch's write stamp, no
 /// currently believed row of it is still running: every open-recorded row has a
-/// `valid-to` at or before the stamp. It follows the ops that truncate and close the
-/// belief's rows in the same batch.
+/// `valid-to` at or before the stamp. A supersession runs it after the ops that
+/// truncate and close the belief's rows in the same batch; the rebuild's prune runs it
+/// so a belief that is live at the stamp keeps its pair.
 pub(crate) fn drop_embedding_if_ended_op(id: &MemId) -> GraphWrite {
     let mut p = Params::new();
     p.s("id", id.0.clone());
     p.stamp("now");
-    p.write(&drop_embedding_query(
-        "
-           not { $v isa belief-validity, links (subject: $o); not { $v has recorded-to $rt; }; not { $v has valid-to $vt; $vt <= $now; }; };",
-    ))
+    p.write(&drop_embedding_query(&format!(
+        "\n           not {{ {} }};",
+        current_row("$o")
+    )))
 }
 
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the

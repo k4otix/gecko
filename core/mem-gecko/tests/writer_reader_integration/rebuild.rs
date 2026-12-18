@@ -4,6 +4,7 @@
 //! at now, whatever the belief-state.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -464,5 +465,135 @@ async fn rebuild_without_an_embedder_is_refused() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert!(embedded_ids(&fx).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// The stub embedder, failing on the documents `fails` accepts, counting its calls.
+struct FailingEmbedder {
+    inner: StubEmbedder,
+    fails: fn(&str) -> bool,
+    calls: AtomicUsize,
+}
+
+impl FailingEmbedder {
+    fn new(fails: fn(&str) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: StubEmbedder::new(DIM),
+            fails,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Embedder for FailingEmbedder {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn embed_query(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.inner.embed_query(t)
+    }
+    fn embed_document(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if (self.fails)(t) {
+            return Err(EpistemicError::Embedding("the model is unusable".into()));
+        }
+        self.inner.embed_document(t)
+    }
+}
+
+/// An embedder that fails on the run's first embedding fails the rebuild with its
+/// error before any write: an unusable model is one error, not a failure per belief.
+#[tokio::test]
+async fn an_unusable_model_fails_the_rebuild_before_any_write() {
+    let fx = Fixture::new().await;
+    let bare = fx.writer(None);
+    for text in ["one", "two", "three"] {
+        assert_at(&bare, "agent-1", JAN1, text).await;
+    }
+    let embedder = FailingEmbedder::new(|_| true);
+    let w = fx.writer(Some(embedder.clone()));
+    match w.rebuild_embeddings(false).await {
+        Err(EpistemicError::Embedding(msg)) => assert!(msg.contains("unusable"), "{msg}"),
+        other => panic!("expected the embedder's error, got {other:?}"),
+    }
+    assert_eq!(
+        embedder.calls.load(Ordering::SeqCst),
+        1,
+        "only the probe ran"
+    );
+    assert!(embedded_ids(&fx).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// Once the first embedding succeeds, a belief the embedder fails on is counted and
+/// left as it was, and the rest are rebuilt.
+#[tokio::test]
+async fn a_belief_the_embedder_fails_on_after_the_probe_is_counted() {
+    let fx = Fixture::new().await;
+    let bare = fx.writer(None);
+    let alpha = assert_at(&bare, "agent-1", JAN1, "alpha").await;
+    let poison = assert_at(&bare, "agent-1", JAN1, "poison").await;
+    let gamma = assert_at(&bare, "agent-1", JAN1, "gamma").await;
+    let w = fx.writer(Some(FailingEmbedder::new(|t| t == "poison")));
+    assert_eq!(w.rebuild_embeddings(false).await.unwrap(), rebuilt(2, 0, 1));
+    assert_eq!(model_of(&fx, &alpha).await, Some(stub_model()));
+    assert_eq!(model_of(&fx, &poison).await, None);
+    assert_eq!(model_of(&fx, &gamma).await, Some(stub_model()));
+    fx.drop_db().await;
+}
+
+/// A store whose second batch write fails.
+struct FailSecondWrite {
+    inner: RouterGraphStore,
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl GraphReader for FailSecondWrite {
+    async fn read(
+        &self,
+        query: &str,
+        vars: &[String],
+        row: &[GraphValue],
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        self.inner.read(query, vars, row).await
+    }
+}
+
+#[async_trait]
+impl GraphStore for FailSecondWrite {
+    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<DateTime>, EpistemicError> {
+        if self.writes.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(EpistemicError::Storage("the write failed".into()));
+        }
+        self.inner.write(ops).await
+    }
+}
+
+/// An error after a batch committed says what the committed batches did.
+#[tokio::test]
+async fn an_error_after_a_committed_batch_reports_it() {
+    let fx = Fixture::new().await;
+    let bare = fx.writer(None);
+    for i in 0..70 {
+        assert_at(&bare, "agent-1", JAN1, &format!("fact number {i}")).await;
+    }
+    let store = Arc::new(FailSecondWrite {
+        inner: RouterGraphStore::new(fx.shared.clone()),
+        writes: AtomicUsize::new(0),
+    });
+    let w = MemWriter::new(store, Some(stub()));
+    match w.rebuild_embeddings(false).await {
+        Err(EpistemicError::Storage(msg)) => {
+            assert!(msg.starts_with("the write failed"), "{msg}");
+            assert!(msg.contains("64 re-embedded and 0 pruned"), "{msg}");
+            assert!(msg.contains("again is safe"), "{msg}");
+        }
+        other => panic!("expected a storage error, got {other:?}"),
+    }
+    assert_eq!(embedded_ids(&fx).await.len(), 64);
     fx.drop_db().await;
 }

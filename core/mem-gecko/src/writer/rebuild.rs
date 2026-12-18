@@ -75,9 +75,15 @@ impl MemWriter {
     /// or one another model produced (every live belief when `force`), then deletes
     /// the embedding of every belief no longer live. Each batch is read, embedded on
     /// the blocking pool and written in one transaction whose guards skip a belief
-    /// that stopped being live after its read. A belief the embedder cannot embed is
-    /// counted in `failures` and left as it was. The embedder may download its model
-    /// when its configuration allows.
+    /// that changed liveness after its read. The embedder may download its model when
+    /// its configuration allows.
+    ///
+    /// The run's first embedding is a probe: when the embedder fails on it, the
+    /// rebuild returns that error having written nothing, so an unusable model is one
+    /// error. After it, a belief the embedder cannot embed, or whose vector
+    /// `validate_vector` refuses, is counted in `failures` and left as it was. An
+    /// error after a batch has committed says what the committed batches did; the
+    /// rebuild is idempotent, so running it again finishes the work.
     pub async fn rebuild_embeddings(&self, force: bool) -> Result<EmbeddingRebuild> {
         let embedder = self.embedder.clone().ok_or_else(|| {
             EpistemicError::InvalidInput(
@@ -85,10 +91,24 @@ impl MemWriter {
                     .into(),
             )
         })?;
-        let model = embedder.model_id().to_owned();
         let mut done = EmbeddingRebuild::default();
+        match self.rebuild_into(embedder, force, &mut done).await {
+            Ok(()) => Ok(done),
+            Err(e) if done.reembedded + done.pruned > 0 => Err(after_commits(e, &done)),
+            Err(e) => Err(e),
+        }
+    }
 
+    /// The rebuild's batches, each committed batch counted into `done`.
+    async fn rebuild_into(
+        &self,
+        embedder: Arc<dyn Embedder>,
+        force: bool,
+        done: &mut EmbeddingRebuild,
+    ) -> Result<()> {
+        let model = embedder.model_id().to_owned();
         let mut after = String::new();
+        let mut probe = true;
         loop {
             let (q, v, r) =
                 tql::embedding_candidates_read(self.clock.now(), &model, &after, BATCH, force);
@@ -97,7 +117,8 @@ impl MemWriter {
             after = last.id.0.clone();
             let full = batch.len() == BATCH;
 
-            let (embedded, failures) = embed_batch(Arc::clone(&embedder), batch).await;
+            let (embedded, failures) = embed_batch(Arc::clone(&embedder), batch, probe).await?;
+            probe = false;
             done.failures += failures;
             if !embedded.is_empty() {
                 let count = embedded.len() as u64;
@@ -123,14 +144,33 @@ impl MemWriter {
                 .collect::<Result<Vec<_>>>()?;
             let Some(last) = ids.last() else { break };
             after = last.0.clone();
-            let ops: Vec<GraphWrite> = ids.iter().map(tql::drop_embedding_op).collect();
+            let ops: Vec<GraphWrite> = ids.iter().map(tql::drop_embedding_if_ended_op).collect();
             self.graph.write(&ops).await?;
             done.pruned += ids.len() as u64;
             if ids.len() < BATCH {
                 break;
             }
         }
-        Ok(done)
+        Ok(())
+    }
+}
+
+/// `e`, its message saying what the batches committed before it did.
+fn after_commits(e: EpistemicError, done: &EmbeddingRebuild) -> EpistemicError {
+    let note = |m: String| {
+        format!(
+            "{m} (earlier rebuild batches committed {} re-embedded and {} pruned; running \
+             the rebuild again is safe)",
+            done.reembedded, done.pruned
+        )
+    };
+    match e {
+        EpistemicError::Storage(m) => EpistemicError::Storage(note(m)),
+        EpistemicError::Unreachable(m) => EpistemicError::Unreachable(note(m)),
+        EpistemicError::Embedding(m) => EpistemicError::Embedding(note(m)),
+        EpistemicError::Index(m) => EpistemicError::Index(note(m)),
+        EpistemicError::InvalidInput(m) => EpistemicError::InvalidInput(note(m)),
+        other => other,
     }
 }
 
@@ -150,33 +190,41 @@ fn candidates(docs: &[Value]) -> Result<Vec<Candidate>> {
 }
 
 /// Embeds `batch` on the blocking pool: the embeddings `validate_vector` accepts, and
-/// the count of beliefs that got none, each logged. A panicked task fails the whole
+/// the count of beliefs that got none, each logged. When `probe`, an embedder error
+/// on the batch's first belief is returned instead. A panicked task fails the whole
 /// batch.
 async fn embed_batch(
     embedder: Arc<dyn Embedder>,
     batch: Vec<Candidate>,
-) -> (Vec<(MemId, Vec<f32>)>, u64) {
+    probe: bool,
+) -> Result<(Vec<(MemId, Vec<f32>)>, u64)> {
     let size = batch.len() as u64;
     let joined = tokio::task::spawn_blocking(move || {
         let mut embedded = Vec::with_capacity(batch.len());
         let mut failures = 0;
-        for c in batch {
-            let v = embedder
-                .embed_document(&c.text)
-                .and_then(|v| validate_vector(&v, BELIEF_EMBEDDING_DIM).map(|()| v));
-            match v {
-                Ok(v) => embedded.push((c.id, v)),
+        for (i, c) in batch.into_iter().enumerate() {
+            let v = match embedder.embed_document(&c.text) {
+                Ok(v) => v,
+                Err(e) if probe && i == 0 => return Err(e),
                 Err(e) => {
                     warn!(belief = %c.id.0, error = %e, "rebuild could not embed a belief");
+                    failures += 1;
+                    continue;
+                }
+            };
+            match validate_vector(&v, BELIEF_EMBEDDING_DIM) {
+                Ok(()) => embedded.push((c.id, v)),
+                Err(e) => {
+                    warn!(belief = %c.id.0, error = %e, "rebuild refused a belief's vector");
                     failures += 1;
                 }
             }
         }
-        (embedded, failures)
+        Ok((embedded, failures))
     })
     .await;
     joined.unwrap_or_else(|e| {
         warn!(error = %e, "a rebuild embedding task failed");
-        (Vec::new(), size)
+        Ok((Vec::new(), size))
     })
 }

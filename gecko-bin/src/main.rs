@@ -249,7 +249,8 @@ enum ModelCommands {
 enum IndexCommands {
     /// Re-embed the live beliefs of one database (`--database`, default "gecko")
     /// whose embedding is missing or from another model than the configured one,
-    /// and delete the embeddings of beliefs no longer live.
+    /// and delete the embeddings of beliefs no longer live. Exits non-zero when any
+    /// belief could not be embedded.
     Rebuild {
         /// Re-embed every live belief, whatever model produced its embedding.
         #[arg(long)]
@@ -576,6 +577,9 @@ async fn runtime_command(cli: &Cli, cfg: GeckoConfig) -> Result<ExitCode, Runtim
                 render::json(&outcome)?;
             } else {
                 render::index_rebuild(&outcome);
+            }
+            if outcome.rebuilt.is_some_and(|r| r.failures > 0) {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Init | Commands::Doctor { .. } => {
