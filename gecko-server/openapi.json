@@ -400,8 +400,7 @@
             ]
           },
           "evidence": {
-            "default": [],
-            "description": "The memory ids it is derived from, each named once.",
+            "description": "The memory ids it is derived from, each named once; empty when absent.",
             "items": {
               "type": "string"
             },
@@ -441,7 +440,6 @@
             ]
           },
           "visibility": {
-            "default": null,
             "description": "Who may see it; private when absent.",
             "enum": [
               "private",
@@ -1213,8 +1211,7 @@
             "type": "number"
           },
           "evidence": {
-            "default": [],
-            "description": "The memory ids the claim is derived from, each named once.",
+            "description": "The memory ids the claim is derived from, each named once; empty when absent.",
             "items": {
               "type": "string"
             },
@@ -1242,7 +1239,6 @@
             "type": "string"
           },
           "visibility": {
-            "default": null,
             "description": "Who may see the claim; `private` when absent.",
             "enum": [
               "private",
@@ -2705,8 +2701,7 @@
         "description": "A verdict on a detection's alert.",
         "properties": {
           "evidence": {
-            "default": [],
-            "description": "The memory ids the verdict is derived from, each named once.",
+            "description": "The memory ids the verdict is derived from, each named once; empty when absent.",
             "items": {
               "type": "string"
             },
@@ -2734,7 +2729,6 @@
             "description": "The verdict."
           },
           "visibility": {
-            "default": null,
             "description": "Who may see the verdict; `private` when absent.",
             "enum": [
               "private",
@@ -3462,6 +3456,13 @@
             "description": "Whether the admin TypeQL route is served.",
             "type": "boolean"
           },
+          "allowed_roots": {
+            "description": "The directories sync routes may read from, canonicalized; empty when every\nsync route is refused.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "cyber_compiled": {
             "description": "Whether this build includes the cyber extension.",
             "type": "boolean"
@@ -3493,7 +3494,8 @@
           "semantic_index_enabled",
           "embedder",
           "actor",
-          "allow_query"
+          "allow_query",
+          "allowed_roots"
         ],
         "type": "object"
       },
@@ -3964,6 +3966,10 @@
           },
           "kind": {
             "$ref": "#/components/schemas/JobKind"
+          },
+          "run_id": {
+            "description": "The run a succeeded playbook run minted; absent for every other job.",
+            "type": "string"
           },
           "started_at": {
             "description": "When the job started; absent while it is queued or when it failed before\nstarting.",
@@ -5304,8 +5310,7 @@
             "type": "number"
           },
           "evidence": {
-            "default": [],
-            "description": "The memory ids the revised claim is derived from, each named once.",
+            "description": "The memory ids the revised claim is derived from, each named once; empty when absent.",
             "items": {
               "type": "string"
             },
@@ -5329,7 +5334,6 @@
             "type": "string"
           },
           "visibility": {
-            "default": null,
             "description": "Who may see the revised claim; the replaced claim's visibility when absent.",
             "enum": [
               "private",
@@ -6046,7 +6050,6 @@
         "description": "The retraction of the belief named by `?id=`.",
         "properties": {
           "max_entrenchment": {
-            "default": null,
             "description": "The most entrenched tier to retract; a belief above it is refused with\nnothing written. No cap when absent.",
             "enum": [
               "axiom",
@@ -6186,8 +6189,7 @@
             "type": "string"
           },
           "evidence": {
-            "default": [],
-            "description": "The memory ids the revised verdict is derived from, each named once.",
+            "description": "The memory ids the revised verdict is derived from, each named once; empty when absent.",
             "items": {
               "type": "string"
             },
@@ -6215,7 +6217,6 @@
             "description": "The revised verdict."
           },
           "visibility": {
-            "default": null,
             "description": "Who may see the revised verdict; the replaced verdict's visibility when absent.",
             "enum": [
               "private",
@@ -8090,7 +8091,6 @@
             ]
           },
           "entrenchment": {
-            "default": null,
             "description": "The new belief's tier, never below the old one's; the old one's when absent.",
             "enum": [
               "axiom",
@@ -8137,7 +8137,6 @@
             ]
           },
           "visibility": {
-            "default": null,
             "description": "Who may see the new belief; the old one's when absent. A team or shared\nbelief cannot be replaced by a private one: retract it instead.",
             "enum": [
               "private",

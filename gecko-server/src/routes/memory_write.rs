@@ -80,7 +80,7 @@ pub struct EpisodeBody {
 pub struct BeliefBody {
     /// The belief.
     pub text: String,
-    /// The memory ids it is derived from, each named once.
+    /// The memory ids it is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// How it was derived; it sets the belief's entrenchment tier.

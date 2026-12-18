@@ -202,8 +202,15 @@ impl Schemas {
                 (name, schema)
             })
             .collect();
-        let requests: BTreeMap<String, Value> =
-            self.de.take_definitions(true).into_iter().collect();
+        let requests: BTreeMap<String, Value> = self
+            .de
+            .take_definitions(true)
+            .into_iter()
+            .map(|(name, mut schema)| {
+                without_optional_defaults(&mut schema);
+                (name, schema)
+            })
+            .collect();
         refuse_renamed(&components);
         refuse_renamed(&requests);
         for (name, schema) in requests {
@@ -253,6 +260,41 @@ fn absent_not_null(schema: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(absent_not_null),
+        _ => {}
+    }
+}
+
+/// Strips `default` from every optional property of every object in a request
+/// `schema`, nested ones included: a property's optionality is its absence from
+/// `required`, and its description states what an absent value means.
+fn without_optional_defaults(schema: &mut Value) {
+    match schema {
+        Value::Object(obj) => {
+            let required: BTreeSet<String> = obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(Value::Object(properties)) = obj.get_mut("properties") {
+                for (name, property) in properties.iter_mut() {
+                    if !required.contains(name)
+                        && let Some(property) = property.as_object_mut()
+                    {
+                        property.remove("default");
+                    }
+                }
+            }
+            for value in obj.values_mut() {
+                without_optional_defaults(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_optional_defaults),
         _ => {}
     }
 }
