@@ -143,8 +143,11 @@ unit tests of the embedder may keep small widths.
   lazy model load. A dropped caller or timed-out playbook mid-embed commits nothing.
 - **No download on the write path.** `Embedder` gains `is_ready(&self) -> bool` (default
   `true`). `CandleEmbedder` returns `true` when the model is already loaded or staged
-  locally (`fetch::is_cached(&self.model_dir)`). The belief write path checks `is_ready`
-  before `embed_document` and, when it is `false`, skips embedding with a warning. A
+  locally (`fetch::is_cached(&self.model_dir)`, checked after the cheap loaded check).
+  `is_cached` touches the filesystem, so the write path calls `is_ready` inside the same
+  `spawn_blocking` task, immediately before `embed_document`, and never from async
+  code. When it is `false`, the task skips embedding and returns no vector, with a
+  warning. A
   staged model is still loaded from disk (an mmap) on the first write in a process, and
   that one-time cost is accepted. `auto_fetch = true` applies only to recall,
   `gecko model fetch` and rebuild, never to a belief write.
@@ -164,7 +167,10 @@ unit tests of the embedder may keep small widths.
 
 ### Recall (`core/mem-gecko`)
 
-- Port `typedb_recall.rs`, `Params::vector` and `GraphReader::read_until` from `c1431a2`.
+- Port `typedb_recall.rs`, `Params::vector` and `GraphReader::read_until` from `c1431a2`,
+  with one change to `read_until`: in `c1431a2` it stops when `docs.len() >= min_rows`
+  (raw rows), but one belief can yield several rows. The ported version stops on the
+  count of distinct `"id"` values instead, so a rung stops only with ≥ k distinct beliefs.
   The query starts with `cosine_similarity_search`, binds `$b` by `has belief-embedding $e`,
   then adds `has embedding-model == $model` (a `given` string param), `gate`,
   `retrieval-score`, and fetches id, title, act, last-access and similarity.
@@ -189,7 +195,10 @@ unit tests of the embedder may keep small widths.
   query at ~0.28–0.40, while bge-large needs a floor so that off-topic queries stop
   walking the ladder.
 - `dir`, `backend` and the legacy `path` are refused with guidance at config
-  validation. `index_dir()` goes away, so the `path` refusal moves there.
+  validation. `index_dir()` goes away, so the `path` refusal moves there. `doctor`'s
+  `load_config_lenient` (`doctor.rs`) deserializes with `toml::from_str` and skips
+  `GeckoConfig::parse`. It must run the same validation, so that `check_config` reports
+  an obsolete `gecko.toml` instead of passing it.
 - `backend = "hnsw"` leaves the repo's `gecko.toml`, `default_gecko_toml()` and every doc
   snippet `documented_config_snippets_are_accepted` checks.
 - `path_sources` (`config/paths.rs`): `[semantic_index]` needs a cache root only for
@@ -197,8 +206,11 @@ unit tests of the embedder may keep small widths.
 
 ### Rebuild (invariant 8)
 
-- `Database::rebuild_embeddings(force: bool)` in `gecko-runtime` and the CLI
-  `gecko index rebuild [--database <db>] [--force]`.
+- `MemWriter` owns the rebuild and the needs-rebuild count, and `mem-gecko/src/tql.rs`
+  owns their TQL. This is invariant 2: only the writer writes the belief tier, and
+  `belief_tier_reconciliation_test.rs` holds it. `Database::rebuild_embeddings` in
+  `gecko-runtime`, the CLI `gecko index rebuild [--database <db>] [--force] [--dry-run]`
+  and `doctor` only delegate to it. None of them issues belief-tier TQL.
 - It re-embeds every live, present-state belief whose embedding is missing or whose
   `embedding-model` differs from the configured model (with `--force`, every live
   belief), and deletes the pair from beliefs that are no longer live (retracted,
@@ -221,8 +233,10 @@ unit tests of the embedder may keep small widths.
 
 `check_index` no longer checks the index directory. When TypeDB is reachable, it runs the
 same read-only count as `--dry-run` over every database that carries the belief schema.
-It skips databases without the schema, never writes, and never modifies the reserved
-`gecko` database. It returns `Warn`, never `Fail`, when live beliefs need a rebuild,
+It skips databases without the schema and never writes. It reads the reserved `gecko`
+database too (read-only), because that is the default database real users write to.
+Integration tests never assert on what a live server's pre-existing databases report,
+`gecko` included. They assert only on their own throwaway database's line. It returns `Warn`, never `Fail`, when live beliefs need a rebuild,
 naming the database and `gecko index rebuild`. It returns `Ok` when nothing needs a
 rebuild or the index is disabled. When TypeDB is unreachable, the check reports
 "skipped" (the connectivity check already fails). `DoctorOpts` and `GET /api/v0/doctor`
