@@ -273,6 +273,7 @@ async fn a_deleted_vector_leaves_the_search() {
     let store = store(&name).await;
     insert(&store).await;
     assert_eq!(searched(&store, STORED, 0.99).await, vec!["a".to_string()]);
+    assert_eq!(bare_hits(&store, STORED, -1.0).await, 1);
 
     store
         .write(&[GraphWrite {
@@ -353,6 +354,11 @@ async fn defining_a_vector_attribute_on_a_populated_type_succeeds() {
     )
     .await;
     assert_eq!(searched(&store, STORED, 0.99).await, vec!["a".to_string()]);
+    assert_eq!(
+        searched(&store, STORED, -1.0).await,
+        vec!["a".to_string()],
+        "the entities that own no vector are absent from the results"
+    );
 }
 
 /// Characterization: applying the same vector `define` a second time commits and
