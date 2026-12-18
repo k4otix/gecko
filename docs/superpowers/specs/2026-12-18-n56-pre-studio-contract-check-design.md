@@ -80,10 +80,12 @@ belief's value). So the generated client would force Studio to send `evidence: [
    test and miss a generator change.
 6. **README.md.** `Repository Structure` gains `gecko-runtime`, `gecko-mcp`, `gecko-server`
    and drops the stray `A5.7` tag; `Jobs` describes the cancel route
-   (`POST /api/v0/jobs/{id}/cancel`, `cancelled` state, `409 NOT_CANCELLABLE`) in place of
-   "There is no cancel route", and the SSE paragraph names `result`, `error` or `cancelled` as
+   (`POST /api/v0/jobs/{id}/cancel`: a queued job ends `cancelled`, a running playbook run stops
+   at its next checkpoint, any other running job is `409 NOT_CANCELLABLE`, a finished job is
+   returned unchanged) in place of "There is no cancel route", and the SSE paragraph names `result`, `error` or `cancelled` as
    the terminal frames (a client that stops only on `result`/`error` reconnects forever to a
-   cancelled job); job summaries mention `run_id`; the `[server]` section mentions
+   cancelled job) and says a `Last-Event-ID` equal to a finished job's last frame answers
+   `204` rather than replaying it; job summaries mention `run_id`; the `[server]` section mentions
    `/health`'s `allowed_roots`. No 3.15 or HNSW wording remains (checked).
 7. **Ledger.** The N56 row moves to the done table with its evidence.
 

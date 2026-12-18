@@ -43,7 +43,7 @@
 **Interfaces:**
 - Produces: `fn without_optional_defaults(schema: &mut Value)` (private to `document.rs`); test helper `fn request_body_schemas(doc: &Value) -> BTreeSet<String>` in `contract_tests.rs` (names of every component a `requestBody` `$ref`s).
 
-- [ ] **Step 1: Write the failing tests** in `contract_tests.rs`:
+- [ ] **Step 1: Write the failing tests** in `contract_tests.rs` (the module is `#[cfg(all(test, feature = "cyber"))]`, so these run only with `--features cyber`):
 
 ```rust
 #[test]
@@ -93,7 +93,7 @@ git commit -m "feat(server): optional request properties carry no default in ope
 ### Task 2: `Health.allowed_roots`
 
 **Files:**
-- Modify: `gecko-server/src/routes/system.rs:59-75` (`Health`), `:151-162` (`health`), tests module
+- Modify: `gecko-server/src/routes/system.rs:57-74` (`Health`), `:151-162` (`health`), tests module (add `use gecko_runtime::policy::AllowedRoots;`)
 - Modify: `gecko-server/src/openapi/contract_tests.rs:1912-1923` (`Health` samples)
 - Regenerate: `gecko-server/openapi.json`
 
@@ -112,10 +112,11 @@ async fn health_lists_no_allowed_roots_by_default() {
 
 #[tokio::test]
 async fn health_lists_the_merged_canonical_roots() {
-    // two tempfile::tempdir()s a and b; roots = AllowedRoots::new("server.allowed_roots", &[a])
-    //   .merge(AllowedRoots::new("--allow-root", &[b, a]))
-    // send(state().with_roots(roots), …) and assert
-    // a.body["allowed_roots"] == json!([canonicalize(a), canonicalize(b)]) as strings
+    // two tempfile::tempdir()s `first` and `second` (not `a`: `let a = send(..)` is the answer);
+    // roots = AllowedRoots::new("server.allowed_roots", &[first]).unwrap()
+    //   .merge(AllowedRoots::new("--allow-root", &[second, first]).unwrap())
+    // let a = send(state().with_roots(roots), …); assert
+    // a.body["allowed_roots"] == json!([canonicalize(first), canonicalize(second)]) as strings
 }
 ```
 
@@ -179,9 +180,9 @@ Build the `RunOutcome` and other `JobResult` values with the smallest literal th
   `/// The run a succeeded playbook run minted; absent for every other job.`
   and in `summary()` set it with `match &self.state { JobState::Succeeded { result: JobResult::PlaybookRun(run), .. } => Some(run.run_id.clone()), _ => None }`.
 
-- [ ] **Step 4: Update conformance samples** — in `contract_tests.rs`'s job records, add a `record(JobKind::PlaybookRun, Some(db()), JobState::Succeeded { …, result: JobResult::PlaybookRun(run.clone()) })` to `records` so the existing `add("JobSummary", v(r.summary()))` loop validates a summary with `run_id` serialized (clone `run` before it moves into `results`).
+- [ ] **Step 4: Update conformance samples** — in `contract_tests.rs`'s job records, **append** (as the last element; the `JobFrame` fixtures at ~3002-3011 index `records[1]`, `[2]`, `[3]`, `[5]` by position) a `record(JobKind::PlaybookRun, Some(db()), JobState::Succeeded { …, result: results[6].clone() })` (`results[6]` is `JobResult::PlaybookRun(run)`), so the existing `add("JobSummary", v(r.summary()))` loop validates a summary with `run_id` serialized. `records` must be built after `results` for this; move it if needed.
 
-- [ ] **Step 5: Regenerate and run** — `just openapi`; `cargo test -p gecko-server --no-default-features --features cyber --lib` → PASS. `rg -n '"run_id"' gecko-server/openapi.json` shows `JobSummary.run_id` not in its `required`.
+- [ ] **Step 5: Regenerate and run** — `just openapi`; `cargo test -p gecko-server --no-default-features --features cyber --lib` → PASS. `grep -n '"run_id"' gecko-server/openapi.json` shows `JobSummary.run_id` not in its `required`.
 
 - [ ] **Step 6: Commit**
 
@@ -211,7 +212,7 @@ export const BeliefBody_evidence: Optional<components["schemas"]["BeliefBody"], 
 
 It exits non-zero if it found no request bodies (a broken walk must not pass vacuously) and prints the count of assertions written.
 
-- [ ] **Step 2: Write `scripts/openapi-ts.sh`** — `set -euo pipefail`; `spec=$(realpath "${1:-gecko-server/openapi.json}")`; `dir=$(mktemp -d)`, `trap 'rm -rf "$dir"' EXIT`; run `npx --yes openapi-typescript@7.13.0 "$spec" -o "$dir/schema.d.ts" </dev/null`, `node scripts/openapi-ts-optional.mjs "$spec" "$dir/optional.ts"`, then `npx --yes -p typescript@5.9.3 tsc --strict --noEmit "$dir/schema.d.ts" "$dir/optional.ts"`; echo `openapi-ts: ok (<n> optional request properties)`. Justfile recipe with a one-line comment in the style of `verify-models`:
+- [ ] **Step 2: Write `scripts/openapi-ts.sh`** — `set -euo pipefail`; resolve the argument first, then the repo: `root=$(cd "$(dirname "$0")/.." && pwd)`; `spec=$(realpath "${1:-$root/gecko-server/openapi.json}")`; reference the helper as `"$root/scripts/openapi-ts-optional.mjs"` so the recipe works from any cwd; `dir=$(mktemp -d)`, `trap 'rm -rf "$dir"' EXIT`; run `npx --yes openapi-typescript@7.13.0 "$spec" -o "$dir/schema.d.ts" </dev/null`, `node scripts/openapi-ts-optional.mjs "$spec" "$dir/optional.ts"`, then `npx --yes -p typescript@5.9.3 tsc --strict --noEmit "$dir/schema.d.ts" "$dir/optional.ts"`; echo `openapi-ts: ok (<n> optional request properties)`. Justfile recipe with a one-line comment in the style of `verify-models`:
 
 ```
 # the TypeScript client gecko-studio generates: openapi-typescript + tsc --strict, request optionality checked (Node)
@@ -219,7 +220,7 @@ openapi-ts:
     scripts/openapi-ts.sh
 ```
 
-- [ ] **Step 3: Prove it catches the quirk** — `git show 86aabc5:gecko-server/openapi.json > "$SCRATCH/base-openapi.json" && scripts/openapi-ts.sh "$SCRATCH/base-openapi.json"` → exits non-zero with `tsc` errors naming `BeliefBody_evidence`, `BeliefBody_visibility`, … (13).
+- [ ] **Step 3: Prove it catches the quirk** — `git show 86aabc5:gecko-server/openapi.json > "$SCRATCH/base-openapi.json" && scripts/openapi-ts.sh "$SCRATCH/base-openapi.json"` → exits non-zero with exactly 13 `error TS2322: Type 'true' is not assignable to type 'false'` lines in `optional.ts` (tsc reports positions, not names; each line of `optional.ts` is one assertion, so the line numbers map back to the 13 properties).
 
 - [ ] **Step 4: Run against Head** — `just openapi-ts` → `openapi-ts: ok (…)`; `git status --short` is clean apart from the new files.
 
@@ -241,9 +242,9 @@ git commit -m "build: just openapi-ts checks the generated TypeScript client"
 
 - [ ] **Step 1: README Repository Structure** — drop "the A5.7" from the `core/mem-gecko/` line (→ "and the retrieval-provenance write path"); add, after `gecko-bin/`, bullets for `gecko-runtime/` (the operations every front end shares: sync, run, memory reads/writes, TypeDB orchestration), `gecko-mcp/` (the MCP server over `gecko-runtime`, stdio) and `gecko-server/` (the localhost HTTP API over `gecko-runtime`; contract in `gecko-server/openapi.json`). Check each one-liner against the crate's `lib.rs`/`Cargo.toml` description.
 
-- [ ] **Step 2: README `[server]` and Jobs** — after "`--allow-root <dir>` (repeatable) adds to `allowed_roots`…" add that `GET /api/v0/health` lists the effective canonical `allowed_roots` (empty: sync disabled). In Jobs: job summaries also carry `run_id` for a succeeded playbook run; replace "There is no cancel route." with `POST /api/v0/jobs/{id}/cancel` cancels a queued or running job (it ends `cancelled`; `409 NOT_CANCELLABLE` once it has finished) — confirm wording against `gecko-server/src/routes/jobs.rs:144-215`; in the SSE paragraph name the terminal frames as `result`, `error` or `cancelled`, in both "one terminal … frame" and "stop reconnecting once a … frame arrives".
+- [ ] **Step 2: README `[server]` and Jobs** — after "`--allow-root <dir>` (repeatable) adds to `allowed_roots`…" add that `GET /api/v0/health` lists the effective canonical `allowed_roots` (empty: sync disabled). In Jobs: job summaries also carry `run_id` for a succeeded playbook run; replace "There is no cancel route." with: `POST /api/v0/jobs/{id}/cancel` ends a queued job as `cancelled` (`200`) and stops a running playbook run at its next sandbox checkpoint (`202`; it ends `cancelled` unless its work returned first, then it keeps `succeeded` or `failed`); any other running job answers `409 NOT_CANCELLABLE`, and a finished job's record is returned unchanged (`200`) — per `gecko-server/src/routes/jobs.rs:140-182,208-215` and `gecko-server/CLAUDE.md`. In the SSE paragraph name the terminal frames as `result`, `error` or `cancelled`, in both "one terminal … frame" and "stop reconnecting once a … frame arrives", and replace "a finished job always replays its terminal frame, even when `Last-Event-ID` is that frame's own id" with: a finished job replays its terminal frame, except that `Last-Event-ID` equal to its last frame's id answers `204` (`jobs.rs:96-104`).
 
-- [ ] **Step 3: Check** — `rg -n "no cancel route|A5\.7|3\.15|HNSW sidecar" README.md` prints nothing.
+- [ ] **Step 3: Check** — `grep -nE "no cancel route|A5\.7|3\.15|HNSW sidecar|even when .Last-Event-ID" README.md` prints nothing.
 
 - [ ] **Step 4: Ledger** — move N56 to `Landed since the review` (Item | What landed | Evidence), naming the design and plan, the 13 stripped defaults, `allowed_roots`, `run_id`, `just openapi-ts`, README; evidence: test names from Tasks 1–3, `just openapi-ts` ok on Head and failing on Base's `openapi.json`, `just pre-review` green, and `just test-counts -p gecko-server` output. Update the line-8 status and the ~149 prose so N56 reads landed and N57 is next.
 
