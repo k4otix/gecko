@@ -31,7 +31,7 @@ None of this is meant to discourage you — it's just honesty so nobody's time i
   ```bash
   just test-it        # Tier 2 — real TypeDB, stub embedder
   ```
-- Follow the conventions in [`CLAUDE.md`](CLAUDE.md) — notably: keep comments greenfield (describe current behavior, not history), parameterize all TypeQL, and treat the semantic index as a rebuildable accelerator, never a source of truth.
+- Follow the conventions in [`CLAUDE.md`](CLAUDE.md) — notably: keep comments greenfield (describe current behavior, not history), parameterize all TypeQL, and treat embeddings as derived, rebuildable data in the graph, never a source of truth.
 - If you change the WASM JS guest (`core/js-sandbox/src/main.rs`), rebuild and commit the guest binary:
   ```bash
   just build-guest

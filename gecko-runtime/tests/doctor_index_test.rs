@@ -198,3 +198,65 @@ async fn doctor_index_skips_a_database_without_the_belief_schema() {
     assert_eq!(entry(&check, &name), None, "{}", check.detail);
     assert!(!check.detail.contains(&name), "{}", check.detail);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_index_only_notes_embeddings_a_rebuild_would_prune() {
+    let name = unique("gecko_doctor_stale");
+    let _cleanup = Cleanup(name.clone());
+    let rt = GeckoRuntime::new(config(), conn());
+    let db = rt.database(&name);
+    db.schema_init(None).await.expect("schema");
+
+    let embedder: Arc<dyn gecko_extension_api::Embedder> =
+        Arc::new(gecko_semantic_index::StubEmbedder::new(1024));
+    let writer = mem_gecko::MemWriter::new(
+        Arc::new(RouterGraphStore::from_handle(
+            shared().router(&name).graph_handle().await.expect("handle"),
+        )),
+        Some(embedder),
+    )
+    .with_clock(Arc::new(gecko_extension_api::FixedClock(
+        "2020-06-01T00:00:00Z".parse().expect("timestamp"),
+    )));
+    let ctx = RunContext::new(
+        ActorId::new("agent:doctor"),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+    let at = |s: &str| Some(s.parse().expect("timestamp"));
+    writer
+        .assert_belief(
+            &ctx,
+            BeliefDraft {
+                text: "a window that closed after the write".into(),
+                visibility: None,
+                confidence: Some(0.8),
+                entrenchment: None,
+                valid_from: at("2020-01-01T00:00:00Z"),
+                valid_to: at("2021-01-01T00:00:00Z"),
+            },
+            &[],
+            DerivationMethod::HumanAssertion,
+        )
+        .await
+        .expect("belief live when written");
+
+    let check = index_check().await;
+    let line = entry(&check, &name).unwrap_or_else(|| {
+        panic!(
+            "the prunable count is noted: {} {:?}",
+            check.detail, check.status
+        )
+    });
+    assert!(line.contains("1 prunable embeddings"), "{line}");
+    assert!(!line.contains("missing"), "{line}");
+    assert!(
+        line.contains(&format!("gecko index rebuild --database {name}")),
+        "{line}"
+    );
+    db.rebuild_embeddings(RebuildOpts::default())
+        .await
+        .expect("rebuild");
+    let check = index_check().await;
+    assert_eq!(entry(&check, &name), None, "{}", check.detail);
+}

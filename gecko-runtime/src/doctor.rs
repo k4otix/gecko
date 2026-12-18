@@ -180,9 +180,15 @@ fn load_config_lenient(path: &Path) -> LoadedConfig {
                 let refused = toml::from_str::<toml::Table>(&text)
                     .ok()
                     .and_then(|raw| config::refuse_removed_index_keys(&raw).err());
-                match refused {
-                    Some(e) => loaded(cfg, ConfigState::Refused(e.to_string())),
-                    None => loaded(cfg, ConfigState::Present),
+                let recall = cfg
+                    .semantic_index
+                    .enabled
+                    .then(|| cfg.semantic_index.vector_recall().err())
+                    .flatten();
+                match (refused, recall) {
+                    (Some(e), _) => loaded(cfg, ConfigState::Refused(e.to_string())),
+                    (None, Some(e)) => loaded(cfg, ConfigState::Refused(e.to_string())),
+                    (None, None) => loaded(cfg, ConfigState::Present),
                 }
             }
             Err(e) => loaded(
@@ -227,7 +233,7 @@ fn check_config(loaded: &LoadedConfig) -> CheckResult {
         ConfigState::Refused(why) => CheckResult::fail(
             "config",
             format!("{p} is refused: {why}"),
-            Some("remove the reported key from gecko.toml"),
+            Some("correct or remove the reported key in gecko.toml"),
         ),
     }
 }
@@ -532,6 +538,9 @@ enum IndexNeed {
     Nothing,
     /// A rebuild of the counted beliefs.
     Rebuild(mem_gecko::EmbeddingStatus),
+    /// Only embeddings of beliefs no longer live: ordinary use leaves them, and a
+    /// rebuild prunes them.
+    Prunable(u64),
     /// The mem schema applied before native recall: re-apply it first.
     SchemaReapply,
 }
@@ -551,7 +560,8 @@ async fn index_need(
     let store = gecko_engine::db::RouterGraphStore::from_handle(handle);
     let writer = mem_gecko::MemWriter::without_embedder(Arc::new(store));
     match writer.embedding_status(model).await {
-        Ok(status) if status.needs_rebuild() => Ok(IndexNeed::Rebuild(status)),
+        Ok(status) if status.missing + status.mismatched > 0 => Ok(IndexNeed::Rebuild(status)),
+        Ok(status) if status.stale > 0 => Ok(IndexNeed::Prunable(status.stale)),
         Ok(_) => Ok(IndexNeed::Nothing),
         Err(EpistemicError::SchemaMismatch {
             label: Some(label), ..
@@ -609,13 +619,18 @@ async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
 }
 
 /// The `index` result for each database's outcome: Warn when any needs a rebuild or
-/// a schema re-apply, or could not be read; Ok otherwise.
+/// a schema re-apply, or could not be read; Ok otherwise, noting any embeddings a
+/// rebuild would prune.
 fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)>) -> CheckResult {
     let mut lines = Vec::new();
     let mut unread = Vec::new();
+    let mut prunable = Vec::new();
     for (database, need) in outcomes {
         match need {
             Ok(IndexNeed::Nothing) => {}
+            Ok(IndexNeed::Prunable(n)) => prunable.push(format!(
+                "{database}: {n} prunable embeddings — gecko index rebuild --database {database} prunes them"
+            )),
             Ok(IndexNeed::Rebuild(s)) => lines.push(format!(
                 "{database}: missing {}, other model {}, stale {} — run gecko index rebuild --database {database}",
                 s.missing, s.mismatched, s.stale
@@ -630,8 +645,12 @@ fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)
         lines.push(format!("could not read: {}", unread.join(", ")));
     }
     if lines.is_empty() {
-        return CheckResult::ok("index", enabled.to_string());
+        if prunable.is_empty() {
+            return CheckResult::ok("index", enabled.to_string());
+        }
+        return CheckResult::ok("index", format!("{enabled}; {}", prunable.join("; ")));
     }
+    lines.extend(prunable);
     let fix = lines
         .iter()
         .any(|l| l.contains("gecko index rebuild"))
@@ -938,6 +957,73 @@ mod tests {
             r.detail
         );
         assert_eq!(r.fix, None);
+    }
+
+    #[test]
+    fn index_result_stale_only_is_ok_and_names_the_prunable_count() {
+        let r = index_result(
+            "semantic_index enabled",
+            vec![("a".into(), Ok(IndexNeed::Prunable(3)))],
+        );
+        assert_eq!(r.status, Status::Ok, "{}", r.detail);
+        assert!(
+            r.detail.contains("a: 3 prunable embeddings"),
+            "{}",
+            r.detail
+        );
+        assert!(
+            r.detail.contains("gecko index rebuild --database a"),
+            "{}",
+            r.detail
+        );
+    }
+
+    #[test]
+    fn index_result_names_both_a_rebuild_and_an_unreadable_database() {
+        let status = mem_gecko::EmbeddingStatus {
+            missing: 2,
+            mismatched: 0,
+            stale: 0,
+        };
+        let r = index_result(
+            "semantic_index enabled",
+            vec![
+                ("a".into(), Ok(IndexNeed::Rebuild(status))),
+                ("broken".into(), Err("denied".into())),
+            ],
+        );
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(r.detail.contains("a: missing 2"), "{}", r.detail);
+        assert!(
+            r.detail.contains("could not read: broken (denied)"),
+            "{}",
+            r.detail
+        );
+        assert_eq!(
+            r.fix.as_deref(),
+            Some("gecko index rebuild --database <database>")
+        );
+    }
+
+    #[test]
+    fn a_bad_recall_setting_fails_the_config_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[semantic_index]\nenabled = true\nrecall_mode = \"nearest\"\n",
+        )
+        .unwrap();
+        let r = check_config(&load_config_lenient(&path));
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(r.detail.contains("recall_mode"), "{}", r.detail);
+        std::fs::write(
+            &path,
+            "[semantic_index]\nenabled = false\nrecall_mode = \"nearest\"\n",
+        )
+        .unwrap();
+        let r = check_config(&load_config_lenient(&path));
+        assert_eq!(r.status, Status::Ok, "{}", r.detail);
     }
 
     #[tokio::test]

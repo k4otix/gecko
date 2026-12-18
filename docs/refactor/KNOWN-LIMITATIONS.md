@@ -344,7 +344,8 @@ still sets `[semantic_index] dir`, `backend` or `path` fails every command, `dat
 - **After an embedder or revision change recall returns fewer or no results** until
   `gecko index rebuild`. Recall skips a belief whose `embedding-model` differs from the
   configured one, and a pinned-revision bump changes the model id. `doctor` warns
-  with the count per database, and `gecko index rebuild --dry-run` prints it. `doctor`
+  with the missing and other-model counts per database (prunable embeddings of beliefs
+  no longer live are noted, not warned), and `gecko index rebuild --dry-run` prints it. `doctor`
   warns, never fails, when a database's status cannot be read.
 - **A belief written while the model is not staged has no embedding** until a rebuild:
   the write commits without the pair and logs a warning. A write never downloads the
@@ -370,7 +371,12 @@ still sets `[semantic_index] dir`, `backend` or `path` fails every command, `dat
   There is no server or MCP route for it.
 - **Existing databases gain the pair by re-applying the schema.** A database written
   before native recall has no `belief-embedding`: run `gecko schema-init`, then
-  `gecko index rebuild`.
+  `gecko index rebuild`. The re-apply is required even with `[semantic_index] enabled =
+  false`: retract and supersede always delete the (possibly absent) pair and reference
+  `belief-embedding`, so an un-reapplied database answers them with `SCHEMA_MISSING`.
+- **The stub ladder is long.** With the stub embedder (floor `-1.0`) the ladder walks
+  every rung down to `-1.0`, 37 gated queries, whenever fewer than `k` beliefs are
+  visible. That is dev and test only; `candle` has 6 rungs.
 - **`doctor` reads every database that has the belief schema,** `gecko` included,
   read-only, and writes nothing.
 

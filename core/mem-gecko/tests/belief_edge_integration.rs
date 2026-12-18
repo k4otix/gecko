@@ -2048,6 +2048,35 @@ async fn primitive_refuses_duplicate_evidence_before_io() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_belief_written_with_edges_carries_the_embedding_pair() {
+    use gecko_extension_api::Embedder;
+    use gecko_semantic_index::StubEmbedder;
+
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(1024));
+    let model = embedder.model_id().to_string();
+    let mw = Arc::new(
+        MemWriter::new(Arc::new(fx.store()), Some(embedder))
+            .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
+    );
+    let w = mw.edge_writer_for("probe-ext").expect("probe-ext binds");
+    let id = edged_claim(&w, &run_ctx(), "embedded with its edges").await;
+
+    let rows = fx
+        .raw_fetch(&format!(
+            r#"match $b isa belief, has concept-id "{}";
+               fetch {{ "e": $b.belief-embedding, "m": $b.embedding-model }};"#,
+            id.0
+        ))
+        .await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["m"], model);
+    assert_eq!(rows[0]["e"].as_array().map(Vec::len), Some(1024));
+    fx.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn primitive_links_evidence_to_a_recall() {
     use gecko_extension_api::{ContextBudget, Embedder, EpistemicReader, RecallQuery};
     use gecko_semantic_index::StubEmbedder;

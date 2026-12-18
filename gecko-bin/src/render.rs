@@ -302,7 +302,10 @@ pub fn index_rebuild(outcome: &RebuildOutcome) {
     let s = &outcome.status;
     println!(
         "Embeddings in '{}': {} missing, {} from another model, {} stale",
-        outcome.database, s.missing, s.mismatched, s.stale
+        terminal_safe(&outcome.database),
+        s.missing,
+        s.mismatched,
+        s.stale
     );
     match &outcome.rebuilt {
         Some(r) => println!(
