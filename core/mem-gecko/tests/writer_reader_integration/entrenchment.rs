@@ -6,7 +6,7 @@ use crate::support::{Fixture, belief_ent, ctx_at, dt};
 
 async fn stored_tier(requested: Entrenchment) -> Option<Entrenchment> {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let id = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),

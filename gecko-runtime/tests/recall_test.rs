@@ -50,13 +50,11 @@ impl Drop for Cleanup {
     }
 }
 
-/// A runtime whose semantic index, when `embedder` is given, is enabled with it
-/// and keeps its files in `dir`.
-fn runtime(dir: &Path, embedder: Option<&str>) -> GeckoRuntime {
+/// A runtime whose semantic recall, when `embedder` is given, is enabled with it.
+fn runtime(embedder: Option<&str>) -> GeckoRuntime {
     let semantic_index = match embedder {
         Some(embedder) => SemanticIndexConfig {
             enabled: true,
-            dir: Some(dir.display().to_string()),
             embedder: embedder.to_string(),
             ..SemanticIndexConfig::default()
         },
@@ -119,10 +117,10 @@ fn texts(outcome: &gecko_runtime::RecallOutcome) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_present_recall_finds_a_belief() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_present");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime(idx.path(), Some("stub")).database(&name);
+    let db = runtime(Some("stub")).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&db, "the sky is blue").await;
 
@@ -136,17 +134,16 @@ async fn a_present_recall_finds_a_belief() {
 /// `[extensions] enabled` does not break it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_present_recall_ignores_a_bad_extension_selection() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_badext");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime(idx.path(), Some("stub")).database(&name);
+    let db = runtime(Some("stub")).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&db, "the sky is blue").await;
 
     let mut cfg = GeckoConfig {
         semantic_index: SemanticIndexConfig {
             enabled: true,
-            dir: Some(idx.path().display().to_string()),
             embedder: "stub".to_string(),
             ..SemanticIndexConfig::default()
         },
@@ -167,14 +164,14 @@ async fn a_present_recall_ignores_a_bad_extension_selection() {
     assert_eq!(texts(&outcome), vec!["the sky is blue".to_string()]);
 }
 
-/// Without the semantic index a present-state recall returns recent, salient
+/// Without semantic recall a present-state recall returns recent, salient
 /// beliefs whatever its text, and says so.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_recall_without_the_index_says_it_ranked_by_salience() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+async fn a_recall_without_semantic_recall_says_it_ranked_by_salience() {
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_salience");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime(idx.path(), None).database(&name);
+    let db = runtime(None).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&db, "the sky is blue").await;
 
@@ -186,10 +183,10 @@ async fn a_recall_without_the_index_says_it_ranked_by_salience() {
 /// A recall with only `known_at` is temporal: what was believed then about then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_at_recall_is_temporal() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_known");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime(idx.path(), None).database(&name);
+    let db = runtime(None).database(&name);
     db.sync_okf(&bundle(tmp.path())).await.expect("sync");
     let before = chrono::Utc::now();
     derive(&db, "the sky is blue").await;
@@ -207,22 +204,18 @@ async fn a_known_at_recall_is_temporal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_temporal_recall_opens_no_index() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+async fn a_temporal_recall_builds_no_embedder() {
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_temporal");
     let _cleanup = Cleanup(name.clone());
-    runtime(idx.path(), None)
+    runtime(None)
         .database(&name)
         .sync_okf(&bundle(tmp.path()))
         .await
         .expect("sync");
-    derive(
-        &runtime(idx.path(), None).database(&name),
-        "the sea is wide",
-    )
-    .await;
+    derive(&runtime(None).database(&name), "the sea is wide").await;
 
-    let db = runtime(idx.path(), Some("no-such")).database(&name);
+    let db = runtime(Some("no-such")).database(&name);
     let outcome = db
         .recall(RecallOpts {
             text: Some(String::new()),
@@ -233,31 +226,28 @@ async fn a_temporal_recall_opens_no_index() {
         .expect("a temporal recall never builds the embedder");
     assert_eq!(outcome.ranking, RecallRanking::Time);
     assert_eq!(texts(&outcome), vec!["the sea is wide".to_string()]);
-    assert!(!idx.path().join(format!("{name}.hnsw")).exists());
-    assert!(!idx.path().join(format!("{name}.hnsw.lock")).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unusable_embedder_fails_a_present_recall() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_noemb");
     let _cleanup = Cleanup(name.clone());
-    runtime(idx.path(), None)
+    runtime(None)
         .database(&name)
         .sync_okf(&bundle(tmp.path()))
         .await
         .expect("sync");
-    let db = runtime(idx.path(), Some("no-such")).database(&name);
+    let db = runtime(Some("no-such")).database(&name);
     let err = db.recall(present("sky")).await.unwrap_err();
     assert_eq!(err.to_envelope().code, ErrorCode::ConfigError, "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_database_fails_as_query_does() {
-    let idx = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_missing");
     let _cleanup = Cleanup(name.clone());
-    let db = runtime(idx.path(), None).database(&name);
+    let db = runtime(None).database(&name);
     let recalled = db.recall(present("sky")).await.unwrap_err();
     let queried = db
         .query("match $x isa entity;", gecko_runtime::QueryOpts::default())
@@ -270,20 +260,19 @@ async fn a_missing_database_fails_as_query_does() {
     );
 }
 
-/// The gap the watermark closes: a runtime that holds the index sees a belief
-/// another runtime committed, with no restart and no eviction.
+/// A runtime's recall sees a belief another runtime committed, with no restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recall_sees_a_write_from_another_runtime() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_other");
     let _cleanup = Cleanup(name.clone());
-    let holder = runtime(idx.path(), Some("stub")).database(&name);
+    let holder = runtime(Some("stub")).database(&name);
     holder.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&holder, "the sky is blue").await;
     let first = holder.recall(present("grass")).await.expect("recall");
     assert_eq!(texts(&first), vec!["the sky is blue".to_string()]);
 
-    let other = runtime(idx.path(), Some("stub")).database(&name);
+    let other = runtime(Some("stub")).database(&name);
     derive(&other, "the grass is green").await;
 
     let again = holder.recall(present("grass")).await.expect("recall");
@@ -300,18 +289,17 @@ async fn a_recall_sees_a_write_from_another_runtime() {
 #[cfg(feature = "real-embedder")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unfetched_model_fails_a_present_recall() {
-    let (tmp, idx) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
     let empty_models = tempfile::tempdir().unwrap();
     let name = unique("gecko_recall_nomodel");
     let _cleanup = Cleanup(name.clone());
-    let setup = runtime(idx.path(), None).database(&name);
+    let setup = runtime(None).database(&name);
     setup.sync_okf(&bundle(tmp.path())).await.expect("sync");
     derive(&setup, "the sky is blue").await;
 
     let cfg = GeckoConfig {
         semantic_index: SemanticIndexConfig {
             enabled: true,
-            dir: Some(idx.path().display().to_string()),
             embedder: "candle".to_string(),
             auto_fetch: false,
             model_path: Some(empty_models.path().display().to_string()),

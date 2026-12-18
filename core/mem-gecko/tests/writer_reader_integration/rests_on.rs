@@ -21,7 +21,7 @@ async fn all_rests_on(fx: &Fixture) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn rests_on_stamps_the_declarer_the_run_and_the_time() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "the assumption").await;
     let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "the dependent").await;
 
@@ -51,7 +51,7 @@ async fn rests_on_stamps_the_declarer_the_run_and_the_time() {
 #[tokio::test]
 async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let private = w
         .assert_belief(
@@ -111,7 +111,7 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
 #[tokio::test]
 async fn rests_on_a_team_belief_of_another_agent_is_allowed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let team = w
         .assert_belief(
@@ -147,7 +147,7 @@ async fn rests_on_a_team_belief_of_another_agent_is_allowed() {
 #[tokio::test]
 async fn rests_on_refuses_a_repeated_assumption() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "a").await;
     let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "b").await;
     let err = w
@@ -170,7 +170,7 @@ async fn rests_on_refuses_a_repeated_assumption() {
 #[tokio::test]
 async fn rests_on_refuses_a_self_dependency() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "a").await;
     let err = w
         .rests_on(
@@ -192,7 +192,7 @@ async fn rests_on_refuses_a_self_dependency() {
 #[tokio::test]
 async fn rests_on_gates_the_resting_item_and_every_assumption_in_one_call() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let private = w
         .assert_belief(
@@ -222,7 +222,7 @@ async fn rests_on_gates_the_resting_item_and_every_assumption_in_one_call() {
 #[tokio::test]
 async fn rests_on_accepts_the_callers_own_episode_and_refuses_another_agents() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let episode = |actor: &str| EpisodeDraft {
         text: format!("{actor} saw something"),
@@ -259,7 +259,7 @@ async fn rests_on_accepts_the_callers_own_episode_and_refuses_another_agents() {
 #[tokio::test]
 async fn rests_on_accepts_a_superseded_assumption() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first view").await;
     w.supersede(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
@@ -286,7 +286,7 @@ async fn rests_on_accepts_a_superseded_assumption() {
 #[tokio::test]
 async fn rests_on_twice_lists_the_dependent_once_in_the_blast_radius() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let root = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "root").await;
     let dep = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "dependent").await;
     for day in ["2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"] {
@@ -314,7 +314,7 @@ async fn rests_on_twice_lists_the_dependent_once_in_the_blast_radius() {
 #[tokio::test]
 async fn rests_on_another_agents_episode_is_refused_like_a_missing_one() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let theirs = w
         .observe(

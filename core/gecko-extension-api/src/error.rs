@@ -1,12 +1,12 @@
-//! The crate error type for the async epistemic traits and the (sync) semantic
-//! index/embedder traits.
+//! The crate error type for the async epistemic traits and the (sync) embedder
+//! trait.
 //!
 //! A concrete crate error (`EpistemicError`) is used over `Box<dyn Error>` so
 //! callers can match on the failure mode.
 
 use thiserror::Error;
 
-/// Errors surfaced by the epistemic write/read path and the semantic index.
+/// Errors surfaced by the epistemic write/read path and the embedder.
 #[derive(Debug, Error)]
 pub enum EpistemicError {
     /// The authoritative graph write failed.
@@ -21,7 +21,8 @@ pub enum EpistemicError {
     #[error("embedding error: {0}")]
     Embedding(String),
 
-    /// The semantic index rejected an upsert/remove/query.
+    /// A vector was refused as an embedding to store or search with, or the
+    /// query-embedding task failed.
     #[error("index error: {0}")]
     Index(String),
 

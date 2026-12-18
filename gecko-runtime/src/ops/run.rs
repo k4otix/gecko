@@ -304,14 +304,6 @@ fn execution_outcome(result: ExecutionResult) -> ExecutionOutcome {
     outcome.with_logs(result.logs, result.logs_truncated)
 }
 
-/// Sends a settled run's closing event: the note that its index changes were not
-/// saved. Its log lines reached the observer while it ran, so they come first.
-fn close_run(observer: &dyn Observer, database: &str, run_index: Option<&crate::ops::RunIndex>) {
-    if let Some(run_index) = run_index {
-        run_index.report(observer, database);
-    }
-}
-
 /// A run's [`LogSink`] that hands each line to its observer as
 /// [`RuntimeEvent::PlaybookLog`], and the cut as
 /// [`RuntimeEvent::PlaybookLogsTruncated`].
@@ -603,8 +595,7 @@ impl Database {
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
-        // Bound for the whole run, so its drop settles the index on every exit.
-        let (ext_cb, run_index) = build_host_bridge(
+        let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,
             Arc::clone(&store),
@@ -615,7 +606,6 @@ impl Database {
         .await
         .map_err(|e| self.inner.with_mode(e))?;
         if cancel.is_requested() {
-            close_run(&*self.observer, &self.name, run_index.as_ref());
             return Ok(PlaybookRunExit::Cancelled);
         }
 
@@ -651,7 +641,6 @@ impl Database {
             .inner
             .settle_run(&store, executed, concept_id, &run_ctx.run_id.to_string())
             .map(|result| execution_outcome(result.execution));
-        close_run(&*self.observer, &self.name, run_index.as_ref());
         let execution = settled?;
         if cancel.stopped() {
             return Ok(PlaybookRunExit::Cancelled);
@@ -947,36 +936,6 @@ mod tests {
             serde_json::from_str(r#"{"success":true,"output":1,"duration_ms":1}"#).unwrap();
         assert!(back.logs.is_empty());
         assert!(!back.logs_truncated);
-    }
-
-    /// A run index whose run changed a handle that never saves.
-    fn unsaved_change() -> crate::ops::RunIndex {
-        use crate::ops::resources::{DetachReason, OpenIndex, OpenMode};
-        let changed = Arc::new(mem_gecko::IndexChanged::default());
-        changed.mark();
-        crate::ops::RunIndex {
-            open: Arc::new(OpenIndex::new(
-                "unused.hnsw".into(),
-                gecko_semantic_index::HnswIndex::open_detached("unused.hnsw", "m", 4).unwrap(),
-                OpenMode::Detached(DetachReason::Contended),
-                Arc::new(mem_gecko::IndexDrift::default()),
-            )),
-            changed,
-        }
-    }
-
-    #[test]
-    fn a_run_that_ends_in_an_error_still_sends_its_index_note() {
-        let recording = RecordingObserver::default();
-        close_run(&recording, "d", Some(&unsaved_change()));
-        assert!(
-            matches!(
-                recording.events().as_slice(),
-                [RuntimeEvent::IndexNotSaved { database, .. }] if database == "d"
-            ),
-            "{:?}",
-            recording.events()
-        );
     }
 
     #[test]

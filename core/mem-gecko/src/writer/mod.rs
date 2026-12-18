@@ -3,27 +3,30 @@
 //!
 //! This is the load-bearing substrate-reasoning piece. Writes are **real TypeDB
 //! writes** through the neutral [`GraphStore`] seam (mem owns its TQL; the engine
-//! owns the driver). The graph write is authoritative and commits *first*;
-//! embedding + index upsert (and remove-on-supersede) is **best-effort after
-//! commit** — an embed/upsert/remove failure warns and **never** rolls back or fails
-//! the graph write; startup reconciliation repairs it (invariant 8).
+//! owns the driver). A belief write carries the belief's `belief-embedding` and
+//! `embedding-model`, computed before its transaction opens; a belief that cannot be
+//! embedded commits without them, with a warning. A supersede or retract that ends a
+//! belief's currently believed rows drops its pair in the same transaction.
 //!
 //! Reads invoke the persisted substrate functions (`is-superseded`, `believed-at`,
 //! `derivation-chain`, `gate`, `retrieval-score`, …) from read transactions and
 //! layer the recency/ACT-R decay that TypeQL cannot express **here, in the Rust
-//! Reader**. [`recall`](gecko_extension_api::EpistemicReader::recall) is index-seeded: the ANN only
-//! *generates candidates*; every candidate is fetched authoritatively and **gated**
-//! so a superseded/out-of-scope id can never leak (invariant 8, the crux).
+//! Reader**. Present-state [`recall`](gecko_extension_api::EpistemicReader::recall)
+//! asks TypeDB's vector search, which gates inside the query, so a
+//! superseded/out-of-scope belief can never leak (invariant 8), when the writer has
+//! an embedder; without one it uses the non-vector fallback.
 //!
-//! The implementation is split by concern: `index` (startup reconciliation, index
-//! hooks), `reader` (persisted-function reads and recall), `beliefs` (the writer
-//! trait) and `edges` (the per-extension belief-edge writer).
+//! The implementation is split by concern: `reader` (persisted-function reads and
+//! recall), `beliefs` (the writer trait), `edges` (the per-extension belief-edge
+//! writer), `embed` (the embedding a belief write carries) and `rebuild` (the
+//! needs-rebuild count and the rebuild).
 //! Query text lives in the crate's `tql` module.
 
 mod beliefs;
 mod edges;
-mod index;
+mod embed;
 mod reader;
+mod rebuild;
 #[cfg(test)]
 mod tests;
 
@@ -31,15 +34,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub use beliefs::RetractReport;
-pub use index::{IndexChanged, IndexDrift, IndexReconciliation, IndexWatermark};
+pub use rebuild::{EmbeddingRebuild, EmbeddingStatus};
 
 use gecko_extension_api::{
-    BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SemanticIndex,
-    SystemClock, WriteClock, WritePolicy,
+    BeliefEdgeWriter, DateTime, Embedder, EpistemicError, GraphStore, MemId, SystemClock,
+    WriteClock, WritePolicy,
 };
 use serde_json::Value;
 
 use crate::belief_edge::BeliefEdgeRegistry;
+use crate::vector_recall::VectorRecall;
 
 type Result<T> = std::result::Result<T, EpistemicError>;
 
@@ -51,12 +55,12 @@ fn mint(prefix: &str) -> MemId {
 /// mem-gecko's epistemic writer + reader.
 ///
 /// Holds the [`GraphStore`] (the sole production coupling to a graph backend) plus
-/// an optional [`Embedder`] + [`SemanticIndex`]: when either is `None` the
-/// embed/upsert path is skipped and `recall` uses the non-vector fallback.
+/// an optional [`Embedder`]. Without one belief writes carry no embedding and
+/// `recall` uses the non-vector fallback; with one `recall` is served from TypeDB's
+/// vector search.
 pub struct MemWriter {
     graph: Arc<dyn GraphStore>,
     embedder: Option<Arc<dyn Embedder>>,
-    index: Option<Arc<dyn SemanticIndex>>,
     /// When on, `recall` stamps a `retrieval-event` + `surfaced` edges and
     /// `assert_belief` links the synthesized belief back to the retrieval(s) whose
     /// gated candidates overlap its evidence. Off ⇒ beliefs simply lack the
@@ -67,82 +71,54 @@ pub struct MemWriter {
     /// Relations whose declaration has passed the live-schema check against the
     /// database.
     checked_relations: Mutex<HashSet<String>>,
-    /// Raised when an index update this writer attempted failed.
-    index_drift: Arc<IndexDrift>,
-    /// Set by every post-commit index update this writer starts.
-    index_changed: Arc<IndexChanged>,
-    /// What "now" reads for index reconciliation and for a batch the store returned
-    /// no stamp for; recorded times in the graph come from the store's stamper.
+    /// What "now" reads for whether a drafted window has already ended; recorded
+    /// times in the graph come from the store's stamper.
     clock: Arc<dyn WriteClock>,
     /// The belief writes this writer's caller may make.
     write_policy: WritePolicy,
+    /// How present-state recall asks TypeDB's vector search.
+    vector_recall: VectorRecall,
 }
 
 impl MemWriter {
-    /// Constructs a writer over the given graph seam and optional index stack.
-    pub fn new(
-        graph: Arc<dyn GraphStore>,
-        embedder: Option<Arc<dyn Embedder>>,
-        index: Option<Arc<dyn SemanticIndex>>,
-    ) -> Self {
+    /// Constructs a writer over the given graph seam and optional embedder.
+    pub fn new(graph: Arc<dyn GraphStore>, embedder: Option<Arc<dyn Embedder>>) -> Self {
         Self {
             graph,
             embedder,
-            index,
             record_retrieval_provenance: false,
             belief_edges: BeliefEdgeRegistry::default(),
             checked_relations: Mutex::new(HashSet::new()),
-            index_drift: Arc::new(IndexDrift::default()),
-            index_changed: Arc::new(IndexChanged::default()),
             clock: Arc::new(SystemClock),
             write_policy: WritePolicy::Unrestricted,
+            vector_recall: VectorRecall::default(),
         }
     }
 
-    /// This writer with `clock` as its "now" for index reconciliation and for a batch
-    /// the store returned no stamp for, for tests.
+    /// This writer with `clock` as its "now", for tests.
     pub fn with_clock(mut self, clock: Arc<dyn WriteClock>) -> Self {
         self.clock = clock;
         self
     }
 
-    /// Shares `drift` with this writer, which raises it whenever an index update
-    /// it attempts fails. A host that keeps the index open across runs passes the
-    /// flag it reconciles by; without one the writer keeps its own.
-    pub fn with_index_drift(mut self, drift: Arc<IndexDrift>) -> Self {
-        self.index_drift = drift;
-        self
-    }
-
-    /// Shares `changed` with this writer, so its host can read whether the run
-    /// changed the index.
-    pub fn with_index_changed(mut self, changed: Arc<IndexChanged>) -> Self {
-        self.index_changed = changed;
-        self
-    }
-
-    /// Whether this writer (or another sharing its [`IndexChanged`]) started a
-    /// post-commit index update.
-    pub fn index_changed(&self) -> bool {
-        self.index_changed.is_marked()
-    }
-
-    /// Whether an index update this writer (or another sharing its
-    /// [`IndexDrift`]) attempted has failed since the flag was last lowered.
-    pub fn index_drifted(&self) -> bool {
-        self.index_drift.is_raised()
-    }
-
-    /// A writer over `graph` with no index configured (index disabled).
-    pub fn without_index(graph: Arc<dyn GraphStore>) -> Self {
-        Self::new(graph, None, None)
+    /// A writer over `graph` with no embedder: belief writes carry no embedding and
+    /// recall uses the non-vector fallback.
+    pub fn without_embedder(graph: Arc<dyn GraphStore>) -> Self {
+        Self::new(graph, None)
     }
 
     /// Enables/disables the retrieval-provenance write path (default off).
-    /// Builder-style so `gecko-bin` can flip it on when the index + config request
-    /// it, before wrapping the writer in an `Arc`.
+    /// Builder-style so the host can flip it on when the config requests it, before
+    /// wrapping the writer in an `Arc`.
     pub fn with_retrieval_provenance(mut self, on: bool) -> Self {
         self.record_retrieval_provenance = on;
+        self
+    }
+
+    /// This writer serving present-state recall from TypeDB's vector search as `r`
+    /// says (default: the ladder at [`STUB_FLOOR`](crate::STUB_FLOOR)).
+    pub fn with_vector_recall(mut self, r: VectorRecall) -> Self {
+        self.vector_recall = r;
         self
     }
 
@@ -222,12 +198,12 @@ pub(crate) fn parse_dt(s: &str) -> Option<DateTime> {
     None
 }
 
-/// The count `key` of the watermark document; a missing or non-count value is a
-/// storage error, never zero.
+/// The count `key` of a counts document (a watermark, the embedding status); a
+/// missing or non-count value is a storage error, never zero.
 pub(crate) fn count_field(d: &Value, key: &str) -> Result<u64> {
     d.get(key)
         .and_then(Value::as_u64)
-        .ok_or_else(|| EpistemicError::Storage(format!("a watermark lacks a count `{key}`: {d}")))
+        .ok_or_else(|| EpistemicError::Storage(format!("a document lacks a count `{key}`: {d}")))
 }
 
 /// The latest datetime `key` of the watermark document: `null` when no row has

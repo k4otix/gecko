@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 // ── Epistemic substrate contract ──────────────────────────────────────────────
 //
-// `RunContext`/`EpistemicWriter`/`EpistemicReader`/`SemanticIndex`/`Embedder` live
+// `RunContext`/`EpistemicWriter`/`EpistemicReader`/`Embedder` live
 // alongside `GeckoExtension`/`HostImportDef` in this same crate. mem-gecko
 // implements them; `gecko-engine` re-exports them for the sandbox host bridge.
 pub mod belief_edge;
@@ -59,13 +59,13 @@ pub use epistemic::{
 pub use error::EpistemicError;
 pub use graph::{
     GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite, RowCountMismatch, SyncHook,
-    is_schema_label, validate_read_rows,
+    distinct_string_values, is_schema_label, validate_read_rows,
 };
 pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};
 pub use provenance::{ProvenanceSource, RunContext, RunScratch, SharedScratch};
 pub use scope::{Scope, is_scope_part};
-pub use semantic::{BeliefState, Embedder, Entrenchment, FilterMeta, SemanticIndex, Visibility};
+pub use semantic::{BeliefState, Embedder, Entrenchment, Visibility, validate_vector};
 pub use write_policy::WritePolicy;
 
 /// Host-imported function definition exposed to sandboxed scripts.

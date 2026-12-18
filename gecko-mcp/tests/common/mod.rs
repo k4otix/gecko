@@ -2,7 +2,7 @@
 //! a config and an OKF bundle, a database that deletes itself, and a client onto the
 //! `gecko-mcp` binary.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,9 +54,8 @@ pub struct Settings {
     pub extensions: String,
     /// `[identity] actor`, when set.
     pub actor: Option<String>,
-    /// The `[semantic_index] dir` value as written, or `None` for the rig's absolute
-    /// index directory.
-    pub index_dir: Option<String>,
+    /// Lines appended to the `[semantic_index]` table, as TOML.
+    pub semantic_index: Option<String>,
     /// The body of an `[mcp]` table, when there is one.
     pub mcp: Option<String>,
 }
@@ -66,13 +65,13 @@ impl Default for Settings {
         Settings {
             extensions: "[]".to_string(),
             actor: None,
-            index_dir: None,
+            semantic_index: None,
             mcp: None,
         }
     }
 }
 
-/// A temp working directory: a config, a cache, the index directory and an OKF
+/// A temp working directory: a config, a cache and an OKF
 /// bundle with two derive playbooks (`playbooks/first`, `playbooks/second`), one that
 /// derives as a human assertion (`playbooks/human`) and one that throws
 /// (`playbooks/fails`).
@@ -81,7 +80,6 @@ pub struct Rig {
     pub config: PathBuf,
     pub config_text: String,
     pub cache: PathBuf,
-    pub index_dir: PathBuf,
     pub okf_dir: PathBuf,
 }
 
@@ -93,15 +91,15 @@ impl Rig {
     pub fn with(settings: Settings) -> Rig {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let root = tmp.path().to_path_buf();
-        let index_dir = root.join("idx");
-        let dir = settings
-            .index_dir
-            .unwrap_or_else(|| toml_str(index_dir.to_str().expect("utf-8 temp path")));
         let mut text = format!(
             "[typedb]\nendpoint = \"{LIVE}\"\nmode = \"external\"\n\n\
              [extensions]\nenabled = {}\n\n\
-             [semantic_index]\nenabled = true\ndir = {dir}\nembedder = \"stub\"\nbackend = \"hnsw\"\n",
-            settings.extensions
+             [semantic_index]\nenabled = true\nembedder = \"stub\"\n{}",
+            settings.extensions,
+            settings
+                .semantic_index
+                .map(|extra| format!("{extra}\n"))
+                .unwrap_or_default()
         );
         if let Some(actor) = settings.actor {
             text.push_str(&format!("\n[identity]\nactor = {}\n", toml_str(&actor)));
@@ -136,13 +134,8 @@ impl Rig {
             config,
             config_text: text,
             cache,
-            index_dir,
             okf_dir,
         }
-    }
-
-    pub fn index_file(&self, db: &str) -> PathBuf {
-        self.index_dir.join(format!("{db}.hnsw"))
     }
 
     /// An in-process runtime over the rig's own config.
@@ -187,7 +180,7 @@ impl Drop for TestDb {
 }
 
 /// Initializes `db`'s schema and syncs the rig's bundle into it, in process, with no
-/// extension and no semantic index, so the setup takes no index lock.
+/// extension and no semantic recall.
 pub async fn setup(rig: &Rig, db: &TestDb) {
     let rt = GeckoRuntime::new(GeckoConfig::default(), live_conn());
     let handle = rt.database(db.name.clone());
@@ -284,9 +277,4 @@ pub fn success(result: &CallToolResult) -> Value {
         .structured_content
         .clone()
         .unwrap_or_else(|| panic!("no structured content: {result:?}"))
-}
-
-/// The bytes of `path`, read fresh.
-pub fn bytes(path: &Path) -> Vec<u8> {
-    std::fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
 }

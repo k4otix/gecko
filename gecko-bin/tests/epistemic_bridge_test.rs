@@ -57,11 +57,11 @@ impl Fixture {
         }
     }
 
-    /// mem's writer over the shared router, no semantic index wired.
+    /// mem's writer over the shared router, with no embedder.
     fn writer(&self) -> Arc<dyn EpistemicWriter> {
-        Arc::new(MemWriter::without_index(Arc::new(RouterGraphStore::new(
-            self.shared.clone(),
-        ))))
+        Arc::new(MemWriter::without_embedder(Arc::new(
+            RouterGraphStore::new(self.shared.clone()),
+        )))
     }
 
     /// The `run-id` stamped on the episode `concept_id`'s `source-link` origin.

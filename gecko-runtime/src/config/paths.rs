@@ -6,9 +6,9 @@
 //! the binary holds only a PATH, resolved at runtime here from `model_id`. All
 //! runtime assets live under the cache root, OUTSIDE the repo/build tree.
 //!
-//! This module owns the cache-root / model-dir / index-file precedence resolvers;
-//! the parent [`config`](super) module re-exports the public ones
-//! ([`cache_dir`], [`model_path`], [`index_dir`], [`index_file`]).
+//! This module owns the cache-root / model-dir precedence resolvers; the parent
+//! [`config`](super) module re-exports the public ones ([`cache_dir`],
+//! [`model_path`]).
 
 use std::path::{Path, PathBuf};
 
@@ -16,11 +16,7 @@ use gecko_semantic_index::fetch;
 
 use crate::error::RuntimeError;
 
-use super::{GeckoConfig, SemanticIndexConfig};
-
-/// The subdirectory of the cache root that holds one index file per database when
-/// no `[semantic_index] dir` is set.
-const DERIVED_INDEX_SUBDIR: &str = "index";
+use super::GeckoConfig;
 
 /// Treats an empty string as unset: `Some("")` collapses to `None`, so a blank
 /// config/env value falls through to the next precedence step.
@@ -100,7 +96,7 @@ impl PathEnv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathSource {
     /// The deciding source: `GECKO_CACHE_DIR`, `cache_dir`, `XDG_CACHE_HOME`,
-    /// `HOME`, `semantic_index.dir` or `semantic_index.model_path`.
+    /// `HOME` or `semantic_index.model_path`.
     pub source: &'static str,
     /// The source's value as configured; for `XDG_CACHE_HOME` and `HOME` the raw
     /// variable, not the directory derived from it.
@@ -108,48 +104,34 @@ pub struct PathSource {
 }
 
 /// Lists the sources that decide the paths the runtime will use for `cfg` under
-/// `env`, by the same precedence as the resolvers above. A disabled index uses no
-/// paths. The cache root is listed (as its single winning source) only when a path
-/// falls back to it. Does not validate `[semantic_index] path`; `index_dir` refuses
-/// that key. Does no I/O.
+/// `env`, by the same precedence as the resolvers above. Only the candle embedder
+/// reads a path, its model's: `[semantic_index] model_path` when set, else the
+/// cache root (listed as its single winning source). A disabled index, and any
+/// other embedder, use no paths. Does no I/O.
 pub fn path_sources(cfg: &GeckoConfig, env: &PathEnv) -> Result<Vec<PathSource>, RuntimeError> {
     let sic = &cfg.semantic_index;
-    if !sic.enabled {
-        return Ok(Vec::new());
-    }
     // Only the candle embedder reads a model, the one `build_embedder` builds for
     // `"candle"`; any other value is refused there before a path is used.
-    let real_embedder = sic.embedder == "candle";
-    let dir = non_empty(sic.dir.as_deref());
-    let model_path = non_empty(sic.model_path.as_deref()).filter(|_| real_embedder);
-    let mut out = Vec::new();
-    if let Some(d) = dir {
-        out.push(PathSource {
-            source: "semantic_index.dir",
-            path: PathBuf::from(d),
-        });
+    if !sic.enabled || sic.embedder != "candle" {
+        return Ok(Vec::new());
     }
-    if let Some(m) = model_path {
-        out.push(PathSource {
+    if let Some(m) = non_empty(sic.model_path.as_deref()) {
+        return Ok(vec![PathSource {
             source: "semantic_index.model_path",
             path: PathBuf::from(m),
-        });
+        }]);
     }
-    let needs_cache_root = dir.is_none() || (real_embedder && model_path.is_none());
-    if needs_cache_root {
-        let (source, value) = winning_cache_source(
-            env.gecko_cache_dir.as_deref(),
-            cfg.cache_dir.as_deref(),
-            env.xdg_cache_home.as_deref(),
-            env.home.as_deref(),
-        )
-        .ok_or_else(unresolved_cache_dir)?;
-        out.push(PathSource {
-            source,
-            path: PathBuf::from(value),
-        });
-    }
-    Ok(out)
+    let (source, value) = winning_cache_source(
+        env.gecko_cache_dir.as_deref(),
+        cfg.cache_dir.as_deref(),
+        env.xdg_cache_home.as_deref(),
+        env.home.as_deref(),
+    )
+    .ok_or_else(unresolved_cache_dir)?;
+    Ok(vec![PathSource {
+        source,
+        path: PathBuf::from(value),
+    }])
 }
 
 /// Creates the cache root `root` and its missing parents, without group or other
@@ -169,8 +151,8 @@ pub fn ensure_cache_root(root: &Path) -> std::io::Result<()> {
 /// Resolves the GECKO cache root and ensures it exists and is writable.
 ///
 /// Precedence: `GECKO_CACHE_DIR` env > `gecko.toml` `cache_dir` >
-/// `XDG_CACHE_HOME/gecko` > `~/.cache/gecko`. All runtime assets (models, index,
-/// and a downloaded TypeDB) live under the returned directory.
+/// `XDG_CACHE_HOME/gecko` > `~/.cache/gecko`. All runtime assets (models, the
+/// guest compile cache and a downloaded TypeDB) live under the returned directory.
 pub fn cache_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     let dir = cache_root(cfg)?;
     ensure_cache_root(&dir)
@@ -264,93 +246,6 @@ pub(crate) fn model_dir_for(cfg: &GeckoConfig, model_id: &str) -> Result<PathBuf
 /// this path is always OUTSIDE the build tree. Creates nothing.
 pub fn model_path(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
     model_dir_for(cfg, &cfg.semantic_index.model_id)
-}
-
-/// Derives the index directory under a resolved cache root: an explicit
-/// `[semantic_index] dir`, or `cache_root/index`. Pure (no I/O).
-fn derive_index_dir(cache_root: &Path, sic: &SemanticIndexConfig) -> PathBuf {
-    match non_empty(sic.dir.as_deref()) {
-        Some(explicit) => PathBuf::from(explicit),
-        None => cache_root.join(DERIVED_INDEX_SUBDIR),
-    }
-}
-
-/// Resolves the directory that holds one index file per database, creating
-/// nothing. Refuses a config that still sets `[semantic_index] path`, and a `dir`
-/// that exists but is not a directory.
-pub fn index_dir(cfg: &GeckoConfig) -> Result<PathBuf, RuntimeError> {
-    let sic = &cfg.semantic_index;
-    if sic.path.is_some() {
-        return Err(RuntimeError::config_message(
-            Some("semantic_index.path"),
-            "`[semantic_index] path` is no longer read: the index is one file per database. \
-             Set `[semantic_index] dir` to a directory instead, or remove `path` to use the \
-             cache directory.",
-        ));
-    }
-    let dir = match non_empty(sic.dir.as_deref()) {
-        Some(explicit) => PathBuf::from(explicit),
-        None => derive_index_dir(&cache_root(cfg)?, sic),
-    };
-    if dir.exists() && !dir.is_dir() {
-        return Err(RuntimeError::config_message(
-            Some("semantic_index.dir"),
-            format!(
-                "`[semantic_index] dir` is {}, which is not a directory; point `dir` at a directory",
-                dir.display()
-            ),
-        ));
-    }
-    Ok(dir)
-}
-
-/// Resolves `database`'s index file, `<index dir>/<encoded name>.hnsw`, creating
-/// nothing.
-pub fn index_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeError> {
-    Ok(index_dir(cfg)?.join(format!("{}.hnsw", encode_database_name(database)?)))
-}
-
-/// Resolves `database`'s index lock file, `<index file>.lock`, creating nothing.
-pub fn index_lock_file(cfg: &GeckoConfig, database: &str) -> Result<PathBuf, RuntimeError> {
-    Ok(gecko_semantic_index::index_lock_path(&index_file(
-        cfg, database,
-    )?))
-}
-
-/// The longest encoded stem kept whole; longer ones are cut and suffixed with a hash
-/// so the filename stays under the common 255-byte limit.
-const MAX_INDEX_STEM: usize = 200;
-
-/// Encodes a database name as a filename stem: `[A-Za-z0-9_-]` are kept and every
-/// other UTF-8 byte becomes `%XX`, so distinct names never share a file and no name
-/// escapes the index directory. A stem over [`MAX_INDEX_STEM`] bytes keeps its first
-/// part and ends in `~` plus a SHA-256 prefix of the full name (`~` never appears in
-/// an uncut stem). An empty name is refused.
-fn encode_database_name(name: &str) -> Result<String, RuntimeError> {
-    if name.is_empty() {
-        return Err(RuntimeError::InvalidInput {
-            field: "database".to_string(),
-            message: "cannot name an index file for an empty database name".to_string(),
-        });
-    }
-    let mut out = String::with_capacity(name.len());
-    for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    if out.len() > MAX_INDEX_STEM {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(name.as_bytes());
-        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-        // The stem is ASCII, so any byte offset is a char boundary.
-        out.truncate(MAX_INDEX_STEM - 1 - hex.len());
-        out.push('~');
-        out.push_str(&hex);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -495,133 +390,8 @@ mod tests {
         );
     }
 
-    fn with_dir(dir: &str) -> GeckoConfig {
-        GeckoConfig {
-            semantic_index: SemanticIndexConfig {
-                enabled: true,
-                dir: Some(dir.to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn index_file_defaults_to_cache_index_dir() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let prev = std::env::var("GECKO_CACHE_DIR").ok();
-        // SAFETY: serialized by ENV_LOCK; restored below.
-        unsafe { std::env::set_var("GECKO_CACHE_DIR", tmp.path()) };
-        let cfg = GeckoConfig {
-            semantic_index: SemanticIndexConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let resolved = index_file(&cfg, "alpha");
-        match prev {
-            Some(v) => unsafe { std::env::set_var("GECKO_CACHE_DIR", v) },
-            None => unsafe { std::env::remove_var("GECKO_CACHE_DIR") },
-        }
-        assert_eq!(
-            resolved.unwrap(),
-            tmp.path().join("index").join("alpha.hnsw")
-        );
-        assert!(
-            !tmp.path().join("index").exists(),
-            "resolving creates nothing"
-        );
-    }
-
-    #[test]
-    fn the_lock_file_sits_beside_the_index_file() {
-        assert_eq!(
-            index_lock_file(&with_dir("/x/idx"), "alpha").unwrap(),
-            PathBuf::from("/x/idx/alpha.hnsw.lock")
-        );
-    }
-
-    #[test]
-    fn explicit_dir_is_used() {
-        assert_eq!(
-            index_file(&with_dir("/x/idx"), "alpha").unwrap(),
-            PathBuf::from("/x/idx/alpha.hnsw")
-        );
-    }
-
-    #[test]
-    fn encoded_names_stay_in_dir_and_are_injective() {
-        let cfg = with_dir("/x/idx");
-        let dir = index_dir(&cfg).unwrap();
-        let names = ["a/b", "..", "données", "a%2Fb", "A-b_9"];
-        let files: Vec<PathBuf> = names.iter().map(|n| index_file(&cfg, n).unwrap()).collect();
-        for f in &files {
-            assert_eq!(
-                f.parent(),
-                Some(dir.as_path()),
-                "{f:?} stays in the index dir"
-            );
-        }
-        let distinct: std::collections::HashSet<&PathBuf> = files.iter().collect();
-        assert_eq!(distinct.len(), names.len(), "no two names share a file");
-        assert_eq!(encode_database_name("A-b_9").unwrap(), "A-b_9");
-        assert_eq!(encode_database_name("a/b").unwrap(), "a%2Fb");
-        assert_eq!(encode_database_name("a%2Fb").unwrap(), "a%252Fb");
-        assert_eq!(encode_database_name("é").unwrap(), "%C3%A9");
-    }
-
-    #[test]
-    fn long_names_fit_a_filename_and_stay_distinct() {
-        let cfg = with_dir("/x/idx");
-        let a = "é".repeat(120) + "a";
-        let b = "é".repeat(120) + "b";
-        let (fa, fb) = (index_file(&cfg, &a).unwrap(), index_file(&cfg, &b).unwrap());
-        for f in [&fa, &fb] {
-            let name = f.file_name().unwrap().len();
-            assert!(name <= 255, "{name}-byte filename: {f:?}");
-        }
-        assert_ne!(fa, fb, "names that differ past the cut still differ");
-        assert_eq!(
-            encode_database_name("short").unwrap(),
-            "short",
-            "short names are unchanged"
-        );
-    }
-
-    #[test]
-    fn empty_database_name_is_refused() {
-        assert!(index_file(&with_dir("/x/idx"), "").is_err());
-    }
-
-    #[test]
-    fn a_stale_path_key_is_refused_naming_dir() {
-        let cfg = GeckoConfig {
-            semantic_index: SemanticIndexConfig {
-                enabled: true,
-                path: Some(toml::Value::String("gecko.hnsw".into())),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let err = format!("{:#}", index_dir(&cfg).unwrap_err());
-        assert!(err.contains("[semantic_index] path"), "{err}");
-        assert!(err.contains("[semantic_index] dir"), "{err}");
-    }
-
-    #[test]
-    fn a_dir_that_is_a_file_is_refused() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let err = format!(
-            "{:#}",
-            index_dir(&with_dir(tmp.path().to_str().unwrap())).unwrap_err()
-        );
-        assert!(err.contains("not a directory"), "{err}");
-    }
-
-    /// Load-bearing rule #1, encoded structurally: no runtime asset (model or
-    /// index) can ever resolve inside the repo or `target/`.
+    /// Load-bearing rule #1, encoded structurally: the model can never resolve
+    /// inside the repo or `target/`.
     #[test]
     fn runtime_assets_never_resolve_inside_repo_or_target() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -635,17 +405,14 @@ mod tests {
         );
         let sic = SemanticIndexConfig::default();
         let model = derive_model_path(&cache_root, &sic.model_id).unwrap();
-        let index = derive_index_dir(&cache_root, &sic);
-        for p in [&model, &index] {
-            assert!(
-                !p.starts_with(repo_root),
-                "{p:?} must not be under the repo"
-            );
-            assert!(
-                !p.components().any(|c| c.as_os_str() == "target"),
-                "{p:?} must not be under target/"
-            );
-        }
+        assert!(
+            !model.starts_with(repo_root),
+            "{model:?} must not be under the repo"
+        );
+        assert!(
+            !model.components().any(|c| c.as_os_str() == "target"),
+            "{model:?} must not be under target/"
+        );
     }
 
     fn src(source: &'static str, path: &str) -> PathSource {
@@ -655,12 +422,11 @@ mod tests {
         }
     }
 
-    fn index_cfg(embedder: &str, dir: Option<&str>) -> GeckoConfig {
+    fn index_cfg(embedder: &str) -> GeckoConfig {
         GeckoConfig {
             semantic_index: SemanticIndexConfig {
                 enabled: true,
                 embedder: embedder.to_string(),
-                dir: dir.map(str::to_string),
                 ..Default::default()
             },
             ..Default::default()
@@ -681,7 +447,7 @@ mod tests {
 
     #[test]
     fn the_winning_cache_source_is_the_one_reported() {
-        let mut cfg = index_cfg("stub", None);
+        let mut cfg = index_cfg("candle");
         cfg.cache_dir = Some("/abs".to_string());
         let env = PathEnv {
             gecko_cache_dir: Some("rel/cache".to_string()),
@@ -696,7 +462,7 @@ mod tests {
     #[test]
     fn the_guest_cache_follows_the_cache_root_and_does_no_io() {
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = index_cfg("stub", None);
+        let mut cfg = index_cfg("candle");
         let missing = root.path().join("from-config");
         cfg.cache_dir = Some(missing.display().to_string());
         let home = PathEnv {
@@ -728,7 +494,7 @@ mod tests {
 
     #[test]
     fn an_empty_value_falls_through() {
-        let mut cfg = index_cfg("stub", None);
+        let mut cfg = index_cfg("candle");
         cfg.cache_dir = Some(String::new());
         let env = PathEnv {
             gecko_cache_dir: Some(String::new()),
@@ -742,30 +508,29 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_dir_with_the_stub_needs_no_cache_root() {
-        let cfg = index_cfg("stub", Some("/idx"));
+    fn a_stub_index_needs_no_cache_root() {
         assert_eq!(
-            path_sources(&cfg, &PathEnv::default()).unwrap(),
-            vec![src("semantic_index.dir", "/idx")]
+            path_sources(&index_cfg("stub"), &PathEnv::default()).unwrap(),
+            vec![],
+            "no cache root is needed, so an unresolvable one is no error"
         );
     }
 
     #[test]
     fn a_real_embedder_without_model_path_needs_the_cache_root() {
-        let cfg = index_cfg("candle", Some("/idx"));
         let env = PathEnv {
             home: Some("/h".to_string()),
             ..Default::default()
         };
         assert_eq!(
-            path_sources(&cfg, &env).unwrap(),
-            vec![src("semantic_index.dir", "/idx"), src("HOME", "/h")]
+            path_sources(&index_cfg("candle"), &env).unwrap(),
+            vec![src("HOME", "/h")]
         );
     }
 
     #[test]
     fn a_needed_cache_root_that_cannot_resolve_is_a_config_error() {
-        let err = path_sources(&index_cfg("stub", None), &PathEnv::default()).unwrap_err();
+        let err = path_sources(&index_cfg("candle"), &PathEnv::default()).unwrap_err();
         assert!(
             matches!(&err, RuntimeError::Config { field: Some(f), .. } if f == "cache_dir"),
             "{err:?}"
@@ -774,42 +539,32 @@ mod tests {
 
     #[test]
     fn model_path_is_reported_only_for_a_real_embedder() {
-        let mut stub = index_cfg("stub", Some("/idx"));
+        let mut stub = index_cfg("stub");
         stub.semantic_index.model_path = Some("m".to_string());
-        assert_eq!(
-            path_sources(&stub, &PathEnv::default()).unwrap(),
-            vec![src("semantic_index.dir", "/idx")]
-        );
-        let mut real = index_cfg("candle", Some("/idx"));
+        assert_eq!(path_sources(&stub, &PathEnv::default()).unwrap(), vec![]);
+        let mut real = index_cfg("candle");
         real.semantic_index.model_path = Some("m".to_string());
         assert_eq!(
             path_sources(&real, &PathEnv::default()).unwrap(),
-            vec![
-                src("semantic_index.dir", "/idx"),
-                src("semantic_index.model_path", "m")
-            ]
+            vec![src("semantic_index.model_path", "m")]
         );
     }
 
     #[test]
     fn only_the_candle_embedder_needs_a_model_path_or_the_cache_root() {
-        let mut other = index_cfg("other", Some("/idx"));
+        let mut other = index_cfg("other");
         other.semantic_index.model_path = Some("m".to_string());
+        assert_eq!(path_sources(&other, &PathEnv::default()).unwrap(), vec![]);
         assert_eq!(
-            path_sources(&other, &PathEnv::default()).unwrap(),
-            vec![src("semantic_index.dir", "/idx")]
-        );
-        let without_model_path = index_cfg("other", Some("/idx"));
-        assert_eq!(
-            path_sources(&without_model_path, &PathEnv::default()).unwrap(),
-            vec![src("semantic_index.dir", "/idx")],
+            path_sources(&index_cfg("other"), &PathEnv::default()).unwrap(),
+            vec![],
             "no cache root is needed, so an unresolvable one is no error"
         );
     }
 
     #[test]
     fn the_config_cache_dir_beats_xdg_cache_home() {
-        let mut cfg = index_cfg("stub", None);
+        let mut cfg = index_cfg("candle");
         cfg.cache_dir = Some("/c".to_string());
         let env = PathEnv {
             xdg_cache_home: Some("/x".to_string()),
@@ -829,115 +584,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            path_sources(&index_cfg("stub", None), &env).unwrap(),
+            path_sources(&index_cfg("candle"), &env).unwrap(),
             vec![src("HOME", "/h")]
         );
-    }
-}
-
-#[cfg(test)]
-mod prop_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    /// Names over bytes that encode as themselves and bytes that are escaped,
-    /// non-ASCII included.
-    fn name(len: std::ops::RangeInclusive<usize>) -> impl Strategy<Value = String> {
-        proptest::collection::vec(
-            proptest::sample::select(vec![
-                'a', 'B', '0', '_', '-', '~', '.', ' ', '/', '%', 'é', '2', 'F', '7', 'E', '5',
-            ]),
-            len,
-        )
-        .prop_map(|cs| cs.into_iter().collect())
-    }
-
-    /// A short name, or a long one on either side of the stem's length limit.
-    fn any_name() -> impl Strategy<Value = String> {
-        prop_oneof![name(1..=40), name(60..=200)]
-    }
-
-    fn stem(name: &str) -> String {
-        encode_database_name(name).unwrap()
-    }
-
-    proptest! {
-        #![proptest_config(crate::prop::prop_config(256))]
-
-        #[test]
-        fn stems_are_injective(a in any_name(), b in any_name()) {
-            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
-        }
-
-        /// A name and a near neighbour (one char changed, inserted or removed, or the
-        /// name's own stem, which spells the escapes) never share a stem.
-        #[test]
-        fn near_names_get_distinct_stems(
-            a in any_name(),
-            at in any::<prop::sample::Index>(),
-            c in proptest::sample::select(vec!['%', '2', 'F', '7', 'E', '~', '/', 'a']),
-            edit in 0u8..4,
-        ) {
-            let mut chars: Vec<char> = a.chars().collect();
-            let i = at.index(chars.len());
-            let b: String = match edit {
-                0 => { chars[i] = c; chars.into_iter().collect() }
-                1 => { chars.insert(i, c); chars.into_iter().collect() }
-                2 if chars.len() > 1 => { chars.remove(i); chars.into_iter().collect() }
-                _ => stem(&a),
-            };
-            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
-        }
-
-        #[test]
-        fn names_sharing_a_long_prefix_get_distinct_stems(
-            prefix in name(180..=200),
-            a in name(1..=20),
-            b in name(1..=20),
-        ) {
-            let (a, b) = (format!("{prefix}{a}"), format!("{prefix}{b}"));
-            prop_assert_eq!(stem(&a) == stem(&b), a == b, "{:?} {:?}", a, b);
-        }
-
-        #[test]
-        fn stems_are_safe_file_names(n in any_name()) {
-            let s = stem(&n);
-            prop_assert!(!s.is_empty() && s.len() <= MAX_INDEX_STEM, "{}", s);
-            prop_assert!(s.is_ascii());
-            prop_assert!(!s.contains(['/', '\\', '\0']));
-            prop_assert!(s != "." && s != "..");
-        }
-
-        /// Two names that differ only in letter case must not share an index file on
-        /// a case-insensitive filesystem.
-        #[test]
-        #[ignore = "tracked in N40: encode_database_name keeps ASCII case, so `Ops` and `ops` share an index file on a case-insensitive filesystem"]
-        fn stems_differ_ignoring_case(
-            n in name(1..=40).prop_filter("has a letter", |n| n.contains(['a', 'B'])),
-            flips in proptest::collection::vec(any::<bool>(), 40),
-        ) {
-            let flipped: String = n
-                .chars()
-                .zip(flips.iter().chain(std::iter::repeat(&true)))
-                .map(|(c, &f)| if f && c.is_ascii_alphabetic() {
-                    if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }
-                } else { c })
-                .collect();
-            prop_assume!(flipped != n);
-            prop_assert!(!stem(&n).eq_ignore_ascii_case(&stem(&flipped)), "{:?} {:?}", n, flipped);
-        }
-    }
-
-    #[test]
-    fn the_empty_name_is_refused() {
-        assert!(encode_database_name("").is_err());
-    }
-
-    #[test]
-    fn a_short_name_with_a_tilde_never_matches_a_truncated_long_name() {
-        assert_eq!(stem("a~b"), "a%7Eb");
-        let long = "a".repeat(300);
-        assert!(stem(&long).contains('~'));
-        assert_ne!(stem(&long), stem(&stem(&long)));
     }
 }

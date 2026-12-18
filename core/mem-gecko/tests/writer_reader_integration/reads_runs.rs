@@ -1,8 +1,6 @@
 //! Run pages and the run list: what a run wrote, each section filtered by
 //! visibility, and a run the reader cannot see answering as a missing one.
 
-use std::sync::Arc;
-
 use gecko_engine::db::TransactionReader;
 use gecko_extension_api::{
     ActorId, ConceptId, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
@@ -12,7 +10,7 @@ use mem_gecko::MemWriter;
 use mem_gecko::reads::{self, ConceptStatus, ReadScope, RunView};
 
 use super::support::{
-    Fixture, StubEmbedder, StubIndex, belief_unscoped, belief_vis, ctx_at, dt, make_private,
+    Fixture, belief_unscoped, belief_vis, ctx_at, dt, make_private, stub_embedder, stub_embedder_as,
 };
 
 pub(crate) const NOW: &str = "2026-06-01T00:00:00Z";
@@ -72,17 +70,20 @@ fn desc(mut v: Vec<String>) -> Vec<String> {
 #[tokio::test]
 async fn a_run_page_shows_its_beliefs_episodes_and_contradictions() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = ctx_at("agent-1", dt(AT));
     let ep = observe_in(&w, &run, "seen").await;
-    let b1 = assert_in(&w, &run, "one", Visibility::Team).await;
+    let b1 = assert_in(
+        &fx.writer(Some(stub_embedder())),
+        &run,
+        "one",
+        Visibility::Team,
+    )
+    .await;
     let b2 = assert_in(&w, &run, "two", Visibility::Team).await;
     let anomaly = w.contest(&run, &[b1.clone(), b2.clone()]).await.unwrap();
     let recaller = fx
-        .writer(
-            Some(Arc::new(StubEmbedder)),
-            Some(StubIndex::with(vec![(ConceptId(b1.0.clone()), 0.9)])),
-        )
+        .writer(Some(stub_embedder()))
         .with_retrieval_provenance(true);
     recaller
         .recall(
@@ -128,7 +129,7 @@ async fn a_run_page_shows_its_beliefs_episodes_and_contradictions() {
 #[tokio::test]
 async fn a_fresh_actor_sees_a_run_through_a_team_belief() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = ctx_at("agent-1", dt(AT));
     let team = assert_in(&w, &run, "shared fact", Visibility::Team).await;
     observe_in(&w, &run, "private note").await;
@@ -146,7 +147,7 @@ async fn a_fresh_actor_sees_a_run_through_a_team_belief() {
 #[tokio::test]
 async fn a_contradiction_needs_two_visible_claims() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let seed = ctx_at("agent-1", dt(AT));
     let private = assert_in(&w, &seed, "mine", Visibility::Private).await;
     let t1 = assert_in(&w, &seed, "t1", Visibility::Team).await;
@@ -177,7 +178,7 @@ async fn a_contradiction_needs_two_visible_claims() {
 #[tokio::test]
 async fn a_run_with_only_hidden_items_is_none() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = ctx_at("agent-1", dt(AT));
     assert_in(&w, &run, "secret", Visibility::Private).await;
     observe_in(&w, &run, "secret episode").await;
@@ -205,7 +206,7 @@ async fn concept_status_is_live_retired_or_missing() {
                 $r isa concept, has concept-id \"kb/retired\", has retired-at 2026-01-01T00:00:00;",
     )
     .await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run_on = |concept: &str| {
         RunContext::new(
             ActorId::new("agent-1"),
@@ -236,7 +237,7 @@ async fn concept_status_is_live_retired_or_missing() {
 #[tokio::test]
 async fn a_section_caps_at_100_with_has_more() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = ctx_at("agent-1", dt(AT));
     for i in 0..101 {
         assert_in(&w, &run, &format!("b{i}"), Visibility::Team).await;
@@ -249,17 +250,11 @@ async fn a_section_caps_at_100_with_has_more() {
     fx.drop_db().await;
 }
 
-/// A recaller whose index surfaces `ids`, recording its retrievals.
-fn recaller(fx: &Fixture, ids: &[&MemId]) -> MemWriter {
-    let candidates = ids
-        .iter()
-        .map(|id| (ConceptId(id.0.clone()), 0.9))
-        .collect();
-    fx.writer(
-        Some(Arc::new(StubEmbedder)),
-        Some(StubIndex::with(candidates)),
-    )
-    .with_retrieval_provenance(true)
+/// A recaller under the stub model `model`, recording its retrievals: it surfaces
+/// the beliefs written under that model.
+fn recaller(fx: &Fixture, model: &'static str) -> MemWriter {
+    fx.writer(Some(stub_embedder_as(model)))
+        .with_retrieval_provenance(true)
 }
 
 async fn recall_in(w: &MemWriter, ctx: &RunContext) {
@@ -271,13 +266,13 @@ async fn recall_in(w: &MemWriter, ctx: &RunContext) {
 #[tokio::test]
 async fn retrievals_follow_n22_trimming() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(Some(stub_embedder_as("seed@1")));
     let seed = ctx_at("agent-1", dt(AT));
     let team = assert_in(&w, &seed, "team fact", Visibility::Team).await;
     let private = assert_in(&w, &seed, "private fact", Visibility::Private).await;
 
     let run = ctx_at("agent-1", dt(AT));
-    let r = recaller(&fx, &[&team, &private]);
+    let r = recaller(&fx, "seed@1");
     recall_in(&r, &run).await;
     let derived = r
         .assert_belief(
@@ -329,10 +324,15 @@ async fn retrievals_follow_n22_trimming() {
 #[tokio::test]
 async fn retrievals_sharing_an_event_time_come_newest_first() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
     let seed = ctx_at("agent-1", dt(AT));
-    let first = assert_in(&w, &seed, "first", Visibility::Team).await;
-    let second = assert_in(&w, &seed, "second", Visibility::Team).await;
+    let first = assert_in(&recaller(&fx, "first@1"), &seed, "first", Visibility::Team).await;
+    let second = assert_in(
+        &recaller(&fx, "second@1"),
+        &seed,
+        "second",
+        Visibility::Team,
+    )
+    .await;
     let run = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -340,9 +340,9 @@ async fn retrievals_sharing_an_event_time_come_newest_first() {
         },
         dt(AT),
     );
-    recall_in(&recaller(&fx, &[&first]), &run).await;
+    recall_in(&recaller(&fx, "first@1"), &run).await;
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-    recall_in(&recaller(&fx, &[&second]), &run).await;
+    recall_in(&recaller(&fx, "second@1"), &run).await;
     let page = page_as(&fx, "agent-1", &run).await.unwrap();
     let surfaced: Vec<String> = page
         .retrievals
@@ -361,7 +361,7 @@ async fn retrievals_sharing_an_event_time_come_newest_first() {
 #[tokio::test]
 async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let seed = ctx_at("agent-1", dt(AT));
     let old = assert_in(&w, &seed, "old", Visibility::Team).await;
     let old2 = assert_in(&w, &seed, "old2", Visibility::Team).await;
@@ -407,7 +407,7 @@ async fn a_supersession_by_a_private_belief_is_hidden_from_others() {
 #[tokio::test]
 async fn a_retraction_only_run_shows_its_retraction() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
     w.retract(&run, b.clone(), Some("wrong")).await.unwrap();
@@ -424,7 +424,7 @@ async fn a_retraction_only_run_shows_its_retraction() {
 #[tokio::test]
 async fn a_retraction_of_a_hidden_belief_is_not_shown() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     let run = ctx_at("agent-2", dt("2026-02-02T00:00:00Z"));
     w.retract(&run, b.clone(), None).await.unwrap();
@@ -452,7 +452,7 @@ async fn a_retraction_of_a_hidden_belief_is_not_shown() {
 #[tokio::test]
 async fn a_rests_on_with_only_hidden_assumptions_is_not_shown() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let seed = ctx_at("agent-1", dt(AT));
     let private_ep = observe_in(&w, &seed, "private").await;
     let team = assert_in(&w, &seed, "team", Visibility::Team).await;
@@ -516,7 +516,7 @@ async fn walk(fx: &Fixture, actor: &str, mut q: reads::RunQuery) -> Vec<String> 
 #[tokio::test]
 async fn runs_list_newest_first_with_counts() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let mut runs = Vec::new();
     for n in 1..=3 {
         let run = ctx_at("agent-1", dt(AT));
@@ -546,7 +546,7 @@ async fn runs_list_newest_first_with_counts() {
 #[tokio::test]
 async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let mut by_actor: std::collections::HashMap<&str, Vec<String>> = Default::default();
     let mut tools = Vec::new();
     for i in 0..7 {
@@ -617,7 +617,7 @@ async fn filtered_paging_is_complete_and_skips_unrecorded_runs() {
 #[tokio::test]
 async fn a_non_ulid_run_id_lists_first_with_no_started_at() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_in(&w, &ctx_at("agent-1", dt(AT)), "x", Visibility::Team).await;
     fx.raw_write(&format!(
         "match $b isa belief, has concept-id \"{}\";
@@ -636,7 +636,7 @@ async fn a_non_ulid_run_id_lists_first_with_no_started_at() {
 #[tokio::test]
 async fn hidden_runs_are_not_listed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = ctx_at("agent-1", dt(AT));
     assert_in(&w, &run, "secret", Visibility::Private).await;
     assert!(list_as(&fx, "agent-2", &query(25)).await.runs.is_empty());
@@ -650,7 +650,7 @@ async fn hidden_runs_are_not_listed() {
 #[tokio::test]
 async fn paging_scans_past_a_batch_of_hidden_runs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let shown = ctx_at("agent-1", dt(AT));
     assert_in(&w, &shown, "team", Visibility::Team).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -667,7 +667,7 @@ async fn paging_scans_past_a_batch_of_hidden_runs() {
 #[tokio::test]
 async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let shown = ctx_at("agent-1", dt(AT));
     assert_in(&w, &shown, "team", Visibility::Team).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -711,7 +711,7 @@ async fn a_scan_stops_after_its_batches_with_a_cursor_past_them() {
 #[tokio::test]
 async fn a_superseded_item_that_is_not_a_belief_is_not_listed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let seed = ctx_at("agent-1", dt(AT));
     let episode = observe_in(&w, &seed, "an episode").await;
     let run = ctx_at("agent-1", dt(AT));
@@ -740,7 +740,7 @@ async fn a_superseded_item_that_is_not_a_belief_is_not_listed() {
 /// only a private belief. Their ids, newest first, each with whether it is visible to
 /// another reader.
 async fn seed_runs(fx: &Fixture, pattern: &str) -> Vec<(String, bool)> {
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let mut out = Vec::new();
     for (i, c) in pattern.chars().enumerate() {
         let run = ctx_at("agent-1", dt(AT));
@@ -827,7 +827,7 @@ async fn a_bound_stop_between_visible_runs_loses_none() {
 #[tokio::test]
 async fn a_run_seen_only_through_a_retraction_or_rests_on_is_listed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let seed = ctx_at("agent-1", dt(AT));
     let team = assert_in(&w, &seed, "team", Visibility::Team).await;
     let team2 = assert_in(&w, &seed, "team2", Visibility::Team).await;

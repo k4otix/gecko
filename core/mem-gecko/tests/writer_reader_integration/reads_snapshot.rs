@@ -15,7 +15,7 @@ async fn reader(fx: &Fixture) -> TransactionReader {
 #[tokio::test]
 async fn a_transaction_reader_sees_one_snapshot() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     w.assert_belief(
         &ctx,

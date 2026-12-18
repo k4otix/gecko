@@ -13,9 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{GeckoMcp, kebab_value, mcp_method, mcp_visibility, parse_input};
-use crate::result::{
-    CollectingObserver, NoteKind, err_result, listed_result, noted_ok_result, ok_result,
-};
+use crate::result::{err_result, listed_result, ok_result};
 
 /// The lists `cyber_coverage_gaps` cuts to the result limit, main list first.
 const COVERAGE_LISTS: [&str; 2] = ["undetected_techniques", "by_tactic"];
@@ -284,7 +282,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = ClaimOpts {
             logic_id: input.logic_id,
             technique_id: input.technique_id,
@@ -294,12 +291,10 @@ impl GeckoMcp {
             visibility,
             source: super::tool("cyber_claim"),
         };
-        Ok(
-            match self.session.with_observer(obs.clone()).claim(opts).await {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.claim(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Records a verdict on a detection's alert, as a belief in this session's run;
@@ -323,7 +318,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = DispositionOpts {
             logic_id: input.logic_id,
             verdict,
@@ -332,17 +326,10 @@ impl GeckoMcp {
             visibility,
             source: super::tool("cyber_disposition"),
         };
-        Ok(
-            match self
-                .session
-                .with_observer(obs.clone())
-                .disposition(opts)
-                .await
-            {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.disposition(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Replaces a detection claim by a revised one in one write, keeping its
@@ -365,7 +352,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = PromoteClaimOpts {
             belief_id: input.belief_id,
             method,
@@ -375,17 +361,10 @@ impl GeckoMcp {
             reason: input.reason,
             source: super::tool("cyber_promote_claim"),
         };
-        Ok(
-            match self
-                .session
-                .with_observer(obs.clone())
-                .promote_claim(opts)
-                .await
-            {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.promote_claim(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Replaces a verdict by a revised one in one write, keeping its lineage and
@@ -413,7 +392,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = ReviseDispositionOpts {
             belief_id: input.belief_id,
             verdict,
@@ -423,17 +401,10 @@ impl GeckoMcp {
             reason: input.reason,
             source: super::tool("cyber_revise_disposition"),
         };
-        Ok(
-            match self
-                .session
-                .with_observer(obs.clone())
-                .revise_disposition(opts)
-                .await
-            {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.revise_disposition(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 }
 

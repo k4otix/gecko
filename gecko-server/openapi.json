@@ -2917,23 +2917,10 @@
         "properties": {
           "database": {
             "type": "string"
-          },
-          "index_removed": {
-            "description": "Whether the database's index file was found and removed.",
-            "type": "boolean"
-          },
-          "warnings": {
-            "description": "Index cleanup that failed. The index is rebuildable, so the drop stands.",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           }
         },
         "required": [
-          "database",
-          "index_removed",
-          "warnings"
+          "database"
         ],
         "type": "object"
       },
@@ -5648,7 +5635,7 @@
             "type": "string"
           },
           "score": {
-            "description": "The index similarity of a present-state recall; 0 otherwise.",
+            "description": "The cosine similarity of a present-state recall's vector search; 0 otherwise.",
             "format": "float",
             "type": "number"
           },
@@ -5687,7 +5674,7 @@
             "description": "How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,\nand only [`RecallRanking::Similarity`] reads the text."
           },
           "run_id": {
-            "description": "The run id the recall was stamped with. A `doc-run` with this id exists only\nwhen the recall recorded its retrieval: an index-seeded recall with\nrecording on and at least one hit.",
+            "description": "The run id the recall was stamped with. A `doc-run` with this id exists only\nwhen the recall recorded its retrieval: a similarity recall with recording\non and at least one hit.",
             "type": "string"
           }
         },
@@ -5705,12 +5692,12 @@
         "oneOf": [
           {
             "const": "similarity",
-            "description": "By similarity to the recall's text, through the semantic index.",
+            "description": "By rank among the beliefs most similar to the recall's text, through\nTypeDB's vector search.",
             "type": "string"
           },
           {
             "const": "salience",
-            "description": "By recency and salience, without reading the text: the semantic index is\ndisabled.",
+            "description": "By recency and salience, without reading the text: semantic recall is\ndisabled.",
             "type": "string"
           },
           {
@@ -7502,61 +7489,6 @@
             "type": "object"
           },
           {
-            "description": "See [`RuntimeEvent::IndexRemoved`].",
-            "properties": {
-              "name": {
-                "const": "index_removed",
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "path"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "See [`RuntimeEvent::IndexWarning`].",
-            "properties": {
-              "message": {
-                "type": "string"
-              },
-              "name": {
-                "const": "index_warning",
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "message"
-            ],
-            "type": "object"
-          },
-          {
-            "description": "See [`RuntimeEvent::IndexNotSaved`].",
-            "properties": {
-              "database": {
-                "type": "string"
-              },
-              "name": {
-                "const": "index_not_saved",
-                "type": "string"
-              },
-              "reason": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "name",
-              "database",
-              "reason"
-            ],
-            "type": "object"
-          },
-          {
             "description": "See [`RuntimeEvent::ExecutingPlaybook`].",
             "properties": {
               "concept_id": {
@@ -9324,7 +9256,7 @@
             "description": "TYPEDB_UNREACHABLE"
           }
         },
-        "summary": "Delete the database and its index file; deleting an absent one is a no-op",
+        "summary": "Delete the database; deleting an absent one is a no-op",
         "tags": [
           "system"
         ]

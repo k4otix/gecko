@@ -18,7 +18,6 @@ crash, leak or OOM.
 | `okf_parse_concept` | one file to `gecko_engine::okf::parser::parse_concept_source` as `b/page.md`; a concept's body to `extract_links` and `footnote_labels` | no panic |
 | `okf_resolve_path` | one value to `okf::linker::resolve_path` from `b`, `a/b` and `a/b/c` | no panic; no result starts with `/`; a non-empty result has no `""`, `.` or `..` segment; no result holds a NUL |
 | `stix_to_okf` | one STIX bundle (lossy UTF-8) to `cyber_gecko::stix::to_okf` | no panic |
-| `hnsw_snapshot` | snapshot bytes to `HnswIndex::replay_snapshot_bytes(_, "fuzz-model", 4, 1 MiB)` | no panic |
 | `mem_guest_args` | byte 0 picks a `MemHostFn`; the rest to `wasm_executor::decode_guest_args`, then `mem_host::bind_mem_call` with a fixed `RunContext`, then that function's `parse_*` | the stamp is the context's and no reserved provenance key survives it; an accepted payload is an object holding only `allowed_keys(func)` and no host-stamped time key; a refusal has a message |
 | `cyber_guest_args` | byte 0 picks one of `detect::DETECT_FNS`; the rest to `decode_guest_args`, then `detect::decode_detect_args` | accepted args are an object holding only `detect_arg_names(func)`; a refusal has a message |
 | `sensor_file` | UTF-8 bytes to `cyber_gecko::sensors::parse`, then `to_okf(_, "sensors")` | every sensor name is valid; `1 + sensors` concepts, with distinct ids |
@@ -33,8 +32,6 @@ source's directory segments unchecked, trusting `file_to_concept_id`.
 - `okf_resolve_path`: the values of `resolve_path_fixed_cases` plus one absolute path.
 - `stix_to_okf`: bundles in the shape of the `stix` module's `detection_bundle` test
   helper, and one with an indicator and an SCO.
-- `hnsw_snapshot`: 0-, 1- and 5-entry snapshots for `("fuzz-model", 4)`, written once by
-  `HnswIndex::open` with `upsert`/`remove`.
 - `mem_guest_args`: one payload per `mem.*` function, in the shapes of `mem_host.rs`'s
   tests, plus one carrying reserved and host-stamped keys. Byte 0 is the raw
   `MemHostFn::all()` index (`\x00`–`\x06`).
@@ -76,7 +73,6 @@ no crash, leak or OOM.
 | `okf_parse_concept` | 3,730,504 | 6,207 | 11,286 | 8,283 | 698 MB |
 | `okf_resolve_path` | 5,710,828 | 9,502 | 231 | 263 | 613 MB |
 | `stix_to_okf` | 11,148,209 | 18,549 | 2,309 | 2,127 | 712 MB |
-| `hnsw_snapshot` | 16,435,272 | 27,346 | 3,738 | 2,887 | 413 MB |
 | `mem_guest_args` | 6,291,774 | 10,468 | 2,382 | 1,581 | 873 MB |
 | `cyber_guest_args` | 6,081,943 | 10,119 | 1,696 | 1,643 | 910 MB |
 | `sensor_file` | 12,302,456 | 20,469 | 4,290 | 4,172 | 702 MB |

@@ -12,12 +12,12 @@ pub mod belief_edge;
 pub(crate) mod prop;
 pub mod reads;
 mod tql;
+mod vector_recall;
 pub mod writer;
 
 pub use belief_edge::{BeliefEdgeRegistry, ExtensionFragment, RegistryError};
-pub use writer::{
-    IndexChanged, IndexDrift, IndexReconciliation, IndexWatermark, MemWriter, RetractReport,
-};
+pub use vector_recall::{CANDLE_FLOOR, RecallMode, STUB_FLOOR, VectorRecall};
+pub use writer::{EmbeddingRebuild, EmbeddingStatus, MemWriter, RetractReport};
 
 /// The mem-gecko substrate schema, split into two source fragments (invariant 3):
 /// the type ontology (`mem_types.tql`) and the persisted reasoning functions
@@ -203,9 +203,11 @@ mod tests {
             1,
             "only belief-validity owns valid-to"
         );
-        // Invariant 8: NO vector/embedding storage in the schema.
-        assert!(!schema.contains("embedding"));
-        assert!(!schema.contains("vector"));
+        // A belief's embedding is one optional vector attribute and the id of the
+        // model that produced it.
+        assert!(schema.contains("owns belief-embedding @card(0..1)"));
+        assert!(schema.contains("owns embedding-model @card(0..1)"));
+        assert!(schema.contains("value vector(1024, \"float32\") @index(hnsw:cosine)"));
     }
 
     #[test]

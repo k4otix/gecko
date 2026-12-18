@@ -25,7 +25,7 @@ use crate::error::RuntimeError;
 pub struct GeckoConfig {
     #[serde(default)]
     pub extensions: ExtSel,
-    /// The `[semantic_index]` table. Absent ⇒ accelerator disabled
+    /// The `[semantic_index]` table. Absent ⇒ semantic recall disabled
     /// (a bare checkout stays fully functional and drag-free).
     #[serde(default)]
     pub semantic_index: SemanticIndexConfig,
@@ -36,8 +36,8 @@ pub struct GeckoConfig {
     #[serde(default)]
     pub identity: IdentityConfig,
     /// Optional override for the GECKO cache root — where all RUNTIME assets
-    /// (the ~1.3GB model, the HNSW index, a downloaded TypeDB, and the compiled
-    /// sandbox guest) live.
+    /// (the ~1.3GB model, a downloaded TypeDB, and the compiled sandbox guest)
+    /// live.
     /// This is a runtime asset location OUTSIDE the build tree; see
     /// [`cache_dir`] for the full precedence. Absent ⇒ `XDG_CACHE_HOME/gecko`
     /// (fallback `~/.cache/gecko`), overridable by the `GECKO_CACHE_DIR` env.
@@ -120,34 +120,34 @@ impl TryFrom<String> for ActorName {
     }
 }
 
-/// The `[semantic_index]` table: the in-process HNSW retrieval accelerator.
+/// The `[semantic_index]` table: semantic recall through TypeDB's native vector
+/// search.
 ///
-/// The accelerator is a **pure, rebuildable bolt-on** (invariant 8). When
-/// `enabled = false` the writer runs with no index at all — recall falls back to
-/// the non-vector path and no drag is added.
+/// Each belief carries its embedding in the graph, written in the belief's own
+/// transaction; the vectors are derived state, rebuildable from the beliefs'
+/// text (invariant 8). When `enabled = false` the writer embeds nothing and recall
+/// falls back to the non-vector path, adding no drag.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SemanticIndexConfig {
-    /// Whether the semantic index is active. Default `false` (substrate-only).
+    /// Whether semantic recall is active. Default `false` (substrate-only).
     #[serde(default)]
     pub enabled: bool,
-    /// The directory holding one `<database>.hnsw` index file per database. `None`
-    /// (the default) means `cache_dir/index/`; [`index_dir`] resolves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dir: Option<String>,
-    /// A `path` key from an older config. It is kept only so [`index_dir`] can refuse
-    /// it with guidance instead of serde ignoring it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<toml::Value>,
     /// Which embedder to build: `"stub"` (the deterministic hash embedder) or
     /// `"candle"` (bge-large-en-v1.5, compiled only with the `real-embedder` feature).
     #[serde(default = "default_embedder")]
     pub embedder: String,
-    /// Which index backend. Only `"hnsw"` today; `"typedb-native"` is the future
-    /// drop-in.
-    #[serde(default = "default_backend")]
-    pub backend: String,
+    /// How present-state recall asks the vector search: `"ladder"` (the default), a
+    /// threshold ladder down to the floor in one read transaction, or `"topk"`, one
+    /// sorted and limited query over the floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_mode: Option<String>,
+    /// The lowest similarity recall returns, in `-1.0..=1.0`. Unset, it is
+    /// [`mem_gecko::CANDLE_FLOOR`] for `"candle"` and [`mem_gecko::STUB_FLOOR`] for
+    /// `"stub"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_floor: Option<f64>,
     /// Whether to record retrieval provenance. When unset, defaults to
-    /// `enabled` (on when the index is on).
+    /// `enabled` (on when semantic recall is on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_retrieval_provenance: Option<bool>,
     /// The SINGLE SOURCE OF TRUTH for the embedding model, of the form
@@ -175,9 +175,6 @@ pub struct SemanticIndexConfig {
 fn default_embedder() -> String {
     "stub".to_string()
 }
-fn default_backend() -> String {
-    "hnsw".to_string()
-}
 // The Tier-3-validated, pinned model revision is the SINGLE SOURCE OF TRUTH in
 // `gecko_semantic_index::fetch::PINNED_MODEL_REVISION` (imported above), where it
 // also keys the enforced download checksums. It is kept in lockstep with
@@ -196,10 +193,9 @@ impl Default for SemanticIndexConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            dir: None,
-            path: None,
             embedder: default_embedder(),
-            backend: default_backend(),
+            recall_mode: None,
+            recall_floor: None,
             record_retrieval_provenance: None,
             model_id: default_model_id(),
             auto_fetch: false,
@@ -256,10 +252,68 @@ impl Default for TypedbConfig {
 
 impl SemanticIndexConfig {
     /// Resolves whether retrieval-provenance recording is on: the explicit setting
-    /// if given, else defaults to `enabled` (default on when the index is on).
+    /// if given, else defaults to `enabled` (on when semantic recall is on).
     pub fn record_provenance(&self) -> bool {
         self.record_retrieval_provenance.unwrap_or(self.enabled)
     }
+
+    /// How present-state recall asks TypeDB's vector search: `recall_mode`
+    /// (default ladder) over `recall_floor` (default by embedder). An unknown mode,
+    /// or a floor outside `-1.0..=1.0`, is a config error naming its key.
+    pub fn vector_recall(&self) -> Result<mem_gecko::VectorRecall, RuntimeError> {
+        let mode = match self.recall_mode.as_deref() {
+            None => mem_gecko::RecallMode::Ladder,
+            Some(name) => mem_gecko::RecallMode::parse(name).ok_or_else(|| {
+                RuntimeError::config_message(
+                    Some("semantic_index.recall_mode"),
+                    format!(
+                        "unknown semantic_index.recall_mode '{name}': expected 'ladder' or 'topk'"
+                    ),
+                )
+            })?,
+        };
+        let floor = self.recall_floor.unwrap_or(if self.embedder == "candle" {
+            mem_gecko::CANDLE_FLOOR
+        } else {
+            mem_gecko::STUB_FLOOR
+        });
+        mem_gecko::VectorRecall::new(mode, floor).ok_or_else(|| {
+            RuntimeError::config_message(
+                Some("semantic_index.recall_floor"),
+                format!("semantic_index.recall_floor {floor} is outside -1.0..=1.0"),
+            )
+        })
+    }
+}
+
+/// Refuses the obsolete `[semantic_index]` keys of the in-process index, each with
+/// guidance: `dir` and `path` (belief embeddings live in TypeDB, and the old
+/// `cache_dir/index/` directory may be deleted) and `backend` (TypeDB's native vector
+/// search is the only backend).
+pub(crate) fn refuse_removed_index_keys(raw: &toml::Table) -> Result<(), RuntimeError> {
+    let Some(sic) = raw.get("semantic_index").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for key in ["dir", "path"] {
+        if sic.contains_key(key) {
+            return Err(RuntimeError::config_message(
+                Some(&format!("semantic_index.{key}")),
+                format!(
+                    "`[semantic_index] {key}` is obsolete: belief embeddings live in TypeDB, \
+                     so remove the key; the old index directory (cache_dir/index/) may be \
+                     deleted"
+                ),
+            ));
+        }
+    }
+    if sic.contains_key("backend") {
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.backend"),
+            "`[semantic_index] backend` is obsolete: TypeDB's native vector search is the \
+             only backend, so remove the key",
+        ));
+    }
+    Ok(())
 }
 
 /// The `[extensions]` table: the operator's runtime selection.
@@ -296,10 +350,17 @@ impl GeckoConfig {
 
     /// Parses the text of the `gecko.toml` at `path`. A failure names
     /// `identity.actor` when that key is present and is not a valid actor name,
-    /// even if another key is also at fault; any other failure names no field.
+    /// even if another key is also at fault; a config that parses but sets a
+    /// removed `[semantic_index]` key is refused naming it
+    /// ([`refuse_removed_index_keys`]); any other failure names no field.
     pub fn parse(text: &str, path: &Path) -> Result<Self, RuntimeError> {
         let parse_err = match toml::from_str::<GeckoConfig>(text) {
-            Ok(cfg) => return Ok(cfg),
+            Ok(cfg) => {
+                if let Ok(raw) = toml::from_str::<toml::Table>(text) {
+                    refuse_removed_index_keys(&raw)?;
+                }
+                return Ok(cfg);
+            }
             Err(e) => e,
         };
         let context = format!("Failed to parse {}", path.display());
@@ -330,17 +391,14 @@ impl GeckoConfig {
 
 // ── Runtime asset layout ────────────────────────────────────────────────────
 //
-// The cache-root / model-dir / index-path precedence resolvers live in the
+// The cache-root / model-dir precedence resolvers live in the
 // `paths` submodule (keeping this file focused on the config schema itself). Load-
 // bearing rule #1 — the model is a RUNTIME asset resolved to a PATH, never a build
 // dependency — is enforced there and covered by that module's own tests.
 mod paths;
 #[doc(hidden)]
 pub use paths::ensure_cache_root;
-pub use paths::{
-    PathEnv, PathSource, cache_dir, cache_root, index_dir, index_file, index_lock_file, model_path,
-    path_sources,
-};
+pub use paths::{PathEnv, PathSource, cache_dir, cache_root, model_path, path_sources};
 pub(crate) use paths::{guest_cache_dir, model_dir_for, validate_model_id};
 
 /// The documented default `gecko.toml` written by `gecko init`. Reflects the
@@ -358,21 +416,20 @@ pub fn default_gecko_toml() -> &'static str {
 enabled = []
 
 # The GECKO cache root — where all RUNTIME assets live (the ~1.3GB embedding
-# model, the HNSW index, a downloaded TypeDB, and the compiled sandbox guest).
+# model, a downloaded TypeDB, and the compiled sandbox guest).
 # Kept OUTSIDE the repo.
 # Precedence: GECKO_CACHE_DIR env > this key > XDG_CACHE_HOME/gecko > ~/.cache/gecko.
 # cache_dir = "/path/to/cache"
 
-# In-process semantic retrieval accelerator. A PURE, rebuildable bolt-on
-# (invariant 8) — never a source of truth, deletable when TypeDB ships native
-# vector search. When `enabled = false` (or this table is absent) the substrate
-# runs with no index: recall falls back to the non-vector path, drag-free.
+# Semantic recall through TypeDB's native vector search. Each belief carries its
+# embedding in the graph, rebuildable from its text (invariant 8). When
+# `enabled = false` (or this table is absent) nothing is embedded: recall falls
+# back to the non-vector path, drag-free.
 [semantic_index]
 enabled  = false
-# The index directory; one <database>.hnsw file per database. Omitted (the default) uses cache_dir/index/.
-# dir      = "/explicit/index/dir"
-embedder = "stub"          # deterministic hash stub; future: "bge-large-en-v1.5", "api:<provider>"
-backend  = "hnsw"          # future drop-in: "typedb-native"
+embedder = "stub"          # deterministic hash stub; "candle" is bge-large-en-v1.5
+# recall_mode = "ladder"   # "ladder" (default) or "topk"
+# recall_floor = 0.55      # the lowest similarity returned; default 0.55 for candle, -1.0 for stub
 # The SINGLE SOURCE OF TRUTH for the model. The model directory is DERIVED as
 # cache_dir/models/<model_id>/ (content-addressed) — never hand-configured.
 model_id = "BAAI/bge-large-en-v1.5@d4aa6901d3a41ba39fb536a557fa166f842b0e09"
@@ -1050,15 +1107,12 @@ mod tests {
 
     #[test]
     fn semantic_index_defaults_to_disabled_and_drag_free() {
-        // No [semantic_index] table ⇒ accelerator off (bare checkout stays drag-free).
+        // No [semantic_index] table ⇒ native recall off (bare checkout stays drag-free).
         let cfg = GeckoConfig::default();
         assert!(!cfg.semantic_index.enabled);
-        assert!(
-            cfg.semantic_index.dir.is_none(),
-            "absent dir derives under the cache root"
-        );
         assert_eq!(cfg.semantic_index.embedder, "stub");
-        assert_eq!(cfg.semantic_index.backend, "hnsw");
+        assert!(cfg.semantic_index.recall_mode.is_none());
+        assert!(cfg.semantic_index.recall_floor.is_none());
         // record-provenance defaults to `enabled` (off here).
         assert!(!cfg.semantic_index.record_provenance());
     }
@@ -1066,42 +1120,73 @@ mod tests {
     #[test]
     fn parses_semantic_index_table() {
         let cfg: GeckoConfig = toml::from_str(
-            "[semantic_index]\nenabled = true\ndir = \"idx\"\nembedder = \"stub\"\nbackend = \"hnsw\"\n",
+            "[semantic_index]\nenabled = true\nembedder = \"stub\"\nrecall_mode = \"topk\"\nrecall_floor = 0.3\n",
         )
         .unwrap();
         assert!(cfg.semantic_index.enabled);
-        assert_eq!(cfg.semantic_index.dir.as_deref(), Some("idx"));
+        assert_eq!(cfg.semantic_index.recall_mode.as_deref(), Some("topk"));
+        assert_eq!(cfg.semantic_index.recall_floor, Some(0.3));
         // Unset record flag defaults to `enabled` (true here).
         assert!(cfg.semantic_index.record_provenance());
     }
 
     #[test]
-    fn a_config_with_path_still_parses() {
-        // Only the index resolver refuses `path`, so unrelated commands keep working.
-        let cfg: GeckoConfig =
-            toml::from_str("[semantic_index]\nenabled = true\npath = \"gecko.hnsw\"\n").unwrap();
-        assert!(cfg.semantic_index.path.is_some());
+    fn vector_recall_defaults_the_floor_by_embedder() {
+        let sic = |embedder: &str| SemanticIndexConfig {
+            enabled: true,
+            embedder: embedder.into(),
+            ..Default::default()
+        };
+        let stub = sic("stub").vector_recall().unwrap();
+        assert_eq!(stub.mode, mem_gecko::RecallMode::Ladder);
+        assert_eq!(stub.floor, mem_gecko::STUB_FLOOR);
+        let candle = sic("candle").vector_recall().unwrap();
+        assert_eq!(candle.mode, mem_gecko::RecallMode::Ladder);
+        assert_eq!(candle.floor, mem_gecko::CANDLE_FLOOR);
+
+        let set = SemanticIndexConfig {
+            recall_mode: Some("topk".into()),
+            recall_floor: Some(0.3),
+            ..sic("candle")
+        }
+        .vector_recall()
+        .unwrap();
+        assert_eq!(set.mode, mem_gecko::RecallMode::TopK);
+        assert_eq!(set.floor, 0.3);
     }
 
     #[test]
-    fn default_gecko_toml_dir_line_is_accepted_when_uncommented() {
-        let text = default_gecko_toml();
-        let line = text
-            .lines()
-            .find(|l| l.trim_start().starts_with("# dir "))
-            .expect("the template shows a commented dir line");
-        let enabled_line = text
-            .lines()
-            .skip_while(|l| l.trim() != "[semantic_index]")
-            .find(|l| l.trim_start().starts_with("enabled") && l.contains("false"))
-            .expect("the template's [semantic_index] shows enabled = false");
-        let enabled = text
-            .replace(line, line.trim_start().trim_start_matches("# "))
-            .replace(enabled_line, "enabled = true");
-        let cfg: GeckoConfig = toml::from_str(&enabled).unwrap();
-        assert!(cfg.semantic_index.enabled);
-        assert!(cfg.semantic_index.dir.is_some());
-        index_dir(&cfg).expect("the template's dir resolves");
+    fn a_bad_recall_mode_or_floor_is_refused() {
+        let field_of = |sic: SemanticIndexConfig| match sic.vector_recall() {
+            Err(RuntimeError::Config { field, .. }) => field,
+            other => panic!("expected a config error, got {other:?}"),
+        };
+        assert_eq!(
+            field_of(SemanticIndexConfig {
+                recall_mode: Some("fastest".into()),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("semantic_index.recall_mode")
+        );
+        for floor in [1.5, -1.01, f64::NAN] {
+            assert_eq!(
+                field_of(SemanticIndexConfig {
+                    recall_floor: Some(floor),
+                    ..Default::default()
+                })
+                .as_deref(),
+                Some("semantic_index.recall_floor"),
+                "{floor}"
+            );
+        }
+        for floor in [-1.0, 0.0, 1.0] {
+            let sic = SemanticIndexConfig {
+                recall_floor: Some(floor),
+                ..Default::default()
+            };
+            assert_eq!(sic.vector_recall().unwrap().floor, floor);
+        }
     }
 
     #[test]
@@ -1155,7 +1240,6 @@ mod tests {
             "[semantic_index]\n",
             "enabled = true\n",
             "embedder = \"stub\"\n",
-            "backend = \"hnsw\"\n",
             "model_id = \"BAAI/bge-large-en-v1.5@d4aa6901d3a41ba39fb536a557fa166f842b0e09\"\n",
             "model_source = \"https://mirror.example/models\"\n",
         );
@@ -1270,12 +1354,8 @@ mod tests {
             };
             for block in blocks {
                 snippets += 1;
-                let cfg: GeckoConfig = toml::from_str(block)
-                    .unwrap_or_else(|e| panic!("{file}: a snippet does not parse: {e}\n{block}"));
-                assert!(
-                    cfg.semantic_index.path.is_none(),
-                    "{file}: `[semantic_index] path` is refused; snippets use `dir`\n{block}"
-                );
+                let cfg = GeckoConfig::parse(block, Path::new(file))
+                    .unwrap_or_else(|e| panic!("{file}: a snippet is refused: {e}\n{block}"));
                 let embedder = cfg.semantic_index.embedder.as_str();
                 assert!(
                     ["stub", "candle"].contains(&embedder),

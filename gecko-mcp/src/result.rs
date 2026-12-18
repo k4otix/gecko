@@ -22,8 +22,6 @@ pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// Which operation's notes a [`CollectingObserver`] keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteKind {
-    /// Notes from a run or a memory write: an index change kept in memory only.
-    Run,
     /// Notes from a sync: bundle warnings.
     Sync,
 }
@@ -52,9 +50,6 @@ impl CollectingObserver {
 impl Observer for CollectingObserver {
     fn event(&self, event: RuntimeEvent) {
         let note = match (self.kind, event) {
-            (NoteKind::Run, RuntimeEvent::IndexNotSaved { database, reason }) => {
-                format!("index changes for '{database}' were kept in memory only: {reason}")
-            }
             (NoteKind::Sync, RuntimeEvent::BundleWarning { message }) => message,
             _ => return,
         };
@@ -64,7 +59,8 @@ impl Observer for CollectingObserver {
             .push(note);
     }
 
-    /// True: the runtime sends `IndexNotSaved` only to an observer that wants events.
+    /// True: the runtime sends a sync's `BundleWarning` only to an observer that
+    /// wants events.
     fn wants_events(&self) -> bool {
         true
     }
@@ -79,25 +75,8 @@ pub(crate) struct McpRunResult {
     notes: Vec<String>,
 }
 
-/// An outcome flattened with the notes its call produced.
-#[derive(Serialize)]
-struct Noted<'a, T: Serialize> {
-    #[serde(flatten)]
-    outcome: &'a T,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<String>,
-}
-
-/// A successful result carrying `value` with `notes`, which are left out when empty.
-pub(crate) fn noted_ok_result<T: Serialize>(value: &T, notes: Vec<String>) -> CallToolResult {
-    ok_result(&Noted {
-        outcome: value,
-        notes,
-    })
-}
-
 /// A retract outcome as an MCP result: the cut to the result limit, when one was
-/// needed, and the call's notes.
+/// needed, and notes saying what was cut or could not be read.
 #[derive(Serialize)]
 struct McpRetractResult {
     #[serde(flatten)]
@@ -123,7 +102,8 @@ fn radius_cut(dropped: usize) -> String {
 /// note, and a radius whose result would exceed [`MAX_RESULT_BYTES`] keeps the
 /// leading ids that fit, with `blast_radius_truncated`, `blast_radius_total` and a
 /// note. Only an id the caller sent over the limit can still make it an error.
-pub(crate) fn retract_result(outcome: RetractOutcome, mut notes: Vec<String>) -> CallToolResult {
+pub(crate) fn retract_result(outcome: RetractOutcome) -> CallToolResult {
+    let mut notes = Vec::new();
     if outcome.blast_radius.is_none() {
         notes.push("the retraction committed; its blast radius could not be read".to_string());
     }
@@ -752,7 +732,7 @@ pub(crate) fn sync_result(mut outcome: SyncOkfOutcome) -> CallToolResult {
 /// JSON text exceeds [`MAX_RESULT_BYTES`] leaves out a non-null `execution.output`,
 /// and a failed run still over it has its failure message cut to the head that
 /// fits; each says so in a note.
-pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToolResult {
+pub(crate) fn run_result(mut outcome: RunOutcome) -> CallToolResult {
     let (logs, truncated) = cap_logs(
         std::mem::take(&mut outcome.execution.logs),
         outcome.execution.logs_truncated,
@@ -760,7 +740,10 @@ pub(crate) fn run_result(mut outcome: RunOutcome, notes: Vec<String>) -> CallToo
     outcome.execution.logs = logs;
     outcome.execution.logs_truncated = truncated;
     let success = outcome.execution.success();
-    let mut result = McpRunResult { outcome, notes };
+    let mut result = McpRunResult {
+        outcome,
+        notes: Vec::new(),
+    };
     let mut json = match serialize(&result, "serializing the run result") {
         Ok(json) => json,
         Err(e) => return err_result(&e, vec![]),
@@ -1326,7 +1309,7 @@ mod tests {
     #[test]
     fn an_oversized_blast_radius_is_truncated_not_an_error() {
         let ids = lines(200_000, |i| format!("mem/bel/{i:026}"));
-        let result = retract_result(retracted(Some(ids), None), vec![]);
+        let result = retract_result(retracted(Some(ids), None));
         assert_eq!(result.is_error, Some(false), "{result:?}");
         let body = result.structured_content.clone().expect("structured");
         assert!(body.to_string().len() <= MAX_RESULT_BYTES);
@@ -1450,15 +1433,14 @@ mod tests {
 
     #[test]
     fn an_unread_blast_radius_is_success_with_a_note() {
-        let result = retract_result(retracted(None, Some("reading failed")), vec!["n".into()]);
+        let result = retract_result(retracted(None, Some("reading failed")));
         assert_eq!(result.is_error, Some(false), "{result:?}");
         let body = result.structured_content.clone().expect("structured");
         assert!(body["blast_radius"].is_null());
         assert_eq!(body["blast_radius_error"], json!("reading failed"));
         let notes = body["notes"].as_array().unwrap();
-        assert_eq!(notes[0], json!("n"));
         assert!(
-            notes[1]
+            notes[0]
                 .as_str()
                 .unwrap()
                 .contains("the retraction committed; its blast radius could not be read")
@@ -1468,7 +1450,7 @@ mod tests {
     #[test]
     fn an_oversized_radius_error_is_cut_not_an_error() {
         let huge = "x".repeat(2 * MAX_RESULT_BYTES);
-        let result = retract_result(retracted(None, Some(&huge)), vec![]);
+        let result = retract_result(retracted(None, Some(&huge)));
         assert_eq!(result.is_error, Some(false), "the retraction committed");
         let body = result.structured_content.clone().expect("structured");
         assert!(body.to_string().len() <= MAX_RESULT_BYTES);
@@ -1491,7 +1473,7 @@ mod tests {
         let huge_id = "i".repeat(2 * MAX_RESULT_BYTES);
         let mut outcome = retracted(Some(vec![]), None);
         outcome.id = huge_id;
-        let result = retract_result(outcome, vec![]);
+        let result = retract_result(outcome);
         let text = format!("{result:?}");
         assert!(!text.contains("blast-radius ids were left out"));
         assert!(!text.contains("blast_radius_truncated"));
@@ -1499,21 +1481,10 @@ mod tests {
 
     #[test]
     fn a_small_blast_radius_is_returned_whole_without_notes() {
-        let result = retract_result(retracted(Some(vec!["mem/bel/y".into()]), None), vec![]);
+        let result = retract_result(retracted(Some(vec!["mem/bel/y".into()]), None));
         let body = result.structured_content.clone().expect("structured");
         assert_eq!(body["blast_radius"], json!(["mem/bel/y"]));
         assert!(body.get("notes").is_none() && body.get("blast_radius_truncated").is_none());
-    }
-
-    #[test]
-    fn noted_ok_result_flattens_and_skips_empty_notes() {
-        let plain = noted_ok_result(&json!({"id": "x"}), vec![]);
-        assert_eq!(plain.structured_content, Some(json!({"id": "x"})));
-        let noted = noted_ok_result(&json!({"id": "x"}), vec!["kept".into()]);
-        assert_eq!(
-            noted.structured_content,
-            Some(json!({"id": "x", "notes": ["kept"]}))
-        );
     }
 
     fn lines(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
@@ -1608,7 +1579,7 @@ mod tests {
             5,
         )
         .with_logs(vec!["line".into()], false);
-        let result = run_result(outcome(execution), vec![]);
+        let result = run_result(outcome(execution));
         assert_eq!(result.is_error, Some(true));
         assert!(result.structured_content.is_none());
         let body = text(&result);
@@ -1620,18 +1591,18 @@ mod tests {
     #[test]
     fn a_successful_run_is_structured() {
         let execution = ExecutionOutcome::succeeded(json!({"ok": 1}), 3);
-        let result = run_result(outcome(execution), vec!["index changes …".into()]);
+        let result = run_result(outcome(execution));
         assert_eq!(result.is_error, Some(false));
         let body = text(&result);
         assert_eq!(result.structured_content.as_ref(), Some(&body));
-        assert_eq!(body["notes"], json!(["index changes …"]));
+        assert!(body.get("notes").is_none(), "{body}");
     }
 
     #[test]
     fn run_result_caps_the_logs() {
         let execution = ExecutionOutcome::succeeded(json!(null), 1)
             .with_logs(lines(250, |i| format!("l{i}")), false);
-        let result = run_result(outcome(execution), vec![]);
+        let result = run_result(outcome(execution));
         assert_eq!(result.is_error, Some(false));
         let body = text(&result);
         assert_eq!(body["execution"]["logs"].as_array().unwrap().len(), 200);
@@ -1652,14 +1623,11 @@ mod tests {
         let output = json!({ "blob": "x".repeat(MAX_RESULT_BYTES + 10) });
         let size = serde_json::to_string(&McpRunResult {
             outcome: outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
-            notes: vec!["kept".into()],
+            notes: Vec::new(),
         })
         .unwrap()
         .len();
-        let result = run_result(
-            outcome(ExecutionOutcome::succeeded(output, 3)),
-            vec!["kept".into()],
-        );
+        let result = run_result(outcome(ExecutionOutcome::succeeded(output, 3)));
         assert_eq!(result.is_error, Some(false));
         assert!(text_len(&result) <= MAX_RESULT_BYTES);
         let body = text(&result);
@@ -1667,8 +1635,7 @@ mod tests {
         assert_eq!(body["execution"]["output"], Value::Null);
         assert_eq!(body["run_id"], "r1");
         let notes = body["notes"].as_array().expect("notes");
-        assert_eq!(notes[0], "kept");
-        let note = notes[1].as_str().expect("a note");
+        let note = notes[0].as_str().expect("a note");
         assert!(note.contains(&size.to_string()), "{note}");
         assert!(note.contains(&MAX_RESULT_BYTES.to_string()), "{note}");
         assert!(note.contains("committed"), "{note}");
@@ -1686,7 +1653,7 @@ mod tests {
             7,
         )
         .with_logs(vec!["line".into()], false);
-        let result = run_result(outcome(execution), vec![]);
+        let result = run_result(outcome(execution));
         assert_eq!(result.is_error, Some(true));
         assert!(result.structured_content.is_none());
         assert!(text_len(&result) <= MAX_RESULT_BYTES);
@@ -1714,10 +1681,7 @@ mod tests {
     #[test]
     fn a_run_within_the_budget_keeps_its_output() {
         let output = json!("x".repeat(MAX_RESULT_BYTES / 2));
-        let result = run_result(
-            outcome(ExecutionOutcome::succeeded(output.clone(), 3)),
-            vec![],
-        );
+        let result = run_result(outcome(ExecutionOutcome::succeeded(output.clone(), 3)));
         let body = text(&result);
         assert_eq!(body["execution"]["output"], output);
         assert!(body.get("notes").is_none(), "{body}");
@@ -1810,27 +1774,15 @@ mod tests {
                 RuntimeEvent::ExecutingPlaybook {
                     concept_id: "c".into(),
                 },
-                RuntimeEvent::IndexNotSaved {
-                    database: "d".into(),
-                    reason: "r".into(),
-                },
                 RuntimeEvent::BundleWarning {
                     message: "w".into(),
                 },
             ]
         };
-        let run = CollectingObserver::new(NoteKind::Run);
         let sync = CollectingObserver::new(NoteKind::Sync);
-        for event in events() {
-            run.event(event);
-        }
         for event in events() {
             sync.event(event);
         }
-        assert_eq!(
-            run.notes(),
-            vec!["index changes for 'd' were kept in memory only: r"]
-        );
         assert_eq!(sync.notes(), vec!["w"]);
     }
 
@@ -1848,7 +1800,7 @@ mod tests {
     #[test]
     fn an_oversized_failure_message_with_null_output_gets_one_note() {
         let message = "m".repeat(2_000_000);
-        let result = run_result(outcome(failed(message.clone(), Value::Null)), vec![]);
+        let result = run_result(outcome(failed(message.clone(), Value::Null)));
         assert_eq!(result.is_error, Some(true));
         assert!(text_len(&result) <= MAX_RESULT_BYTES);
         let body = text(&result);
@@ -1864,7 +1816,7 @@ mod tests {
     #[test]
     fn a_failure_message_dense_in_escapes_keeps_a_head() {
         let message = format!("{}tail", "\u{1}".repeat(400_000));
-        let result = run_result(outcome(failed(message.clone(), Value::Null)), vec![]);
+        let result = run_result(outcome(failed(message.clone(), Value::Null)));
         assert_eq!(result.is_error, Some(true));
         assert!(text_len(&result) <= MAX_RESULT_BYTES);
         let body = text(&result);
@@ -2250,7 +2202,7 @@ mod prop_tests {
                     blast_radius: read.then(|| ids.clone()),
                     blast_radius_error: error.clone(),
                 };
-                let r = retract_result(outcome, vec![]);
+                let r = retract_result(outcome);
                 let v = fitted(&r)?;
                 let notes = notes(&v);
                 if !read {
@@ -2301,7 +2253,7 @@ mod prop_tests {
                     blast_radius: None,
                     blast_radius_error: Some(error.clone()),
                 };
-                let r = retract_result(outcome, vec![]);
+                let r = retract_result(outcome);
                 let v = fitted(&r)?;
                 let (_, len) = body(&r);
                 let notes = notes(&v);
@@ -2533,7 +2485,7 @@ mod prop_tests {
                     execution: execution.with_logs(vec!["line".into()], false),
                     lifecycle: None,
                 };
-                let r = run_result(outcome, vec![]);
+                let r = run_result(outcome);
                 prop_assert_eq!(r.is_error, Some(!success));
                 let (v, len) = body(&r);
                 prop_assert!(len <= MAX_RESULT_BYTES, "{} bytes", len);

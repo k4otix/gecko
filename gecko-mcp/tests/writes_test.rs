@@ -1,15 +1,12 @@
 //! The memory write tools over an in-process transport, against live TypeDB
 //! (`localhost:1729`): each tool's success shape in one session run, the
-//! entrenchment refusals an agent meets, and an index note on a write. Each test
+//! entrenchment refusals an agent meets, and the read tools. Each test
 //! uses a throwaway database; the real `gecko` database is never reached.
 
 use std::num::NonZeroUsize;
-use std::path::Path;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_mcp::{GeckoMcp, ToolPolicy};
-use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{
     ConnectionOpts, DerivationMethod, DeriveOpts, GeckoConfig, GeckoRuntime, ProvenanceSource,
     TlsMode,
@@ -38,32 +35,19 @@ impl Drop for TestDb {
     fn drop(&mut self) {
         let name = self.0.clone();
         let _ = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async {
-                let _ = runtime_at(None).drop_database(&name).await;
+            let tokio_rt = tokio::runtime::Runtime::new().expect("runtime");
+            tokio_rt.block_on(async {
+                let _ = runtime().drop_database(&name).await;
             });
         })
         .join();
     }
 }
 
-/// A runtime whose semantic index, when `dir` is given, is enabled with the stub
-/// embedder and keeps its files there.
-fn runtime_at(dir: Option<&Path>) -> GeckoRuntime {
-    let semantic_index = match dir {
-        Some(dir) => SemanticIndexConfig {
-            enabled: true,
-            dir: Some(dir.display().to_string()),
-            embedder: "stub".to_string(),
-            ..SemanticIndexConfig::default()
-        },
-        None => SemanticIndexConfig::default(),
-    };
+/// A runtime on the live server with the default config.
+fn runtime() -> GeckoRuntime {
     GeckoRuntime::new(
-        GeckoConfig {
-            semantic_index,
-            ..GeckoConfig::default()
-        },
+        GeckoConfig::default(),
         ConnectionOpts {
             address: Some(LIVE.to_string()),
             username: "admin".into(),
@@ -150,7 +134,7 @@ fn keys(value: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_write_tool_round_trips() {
     let db = TestDb::new("mcp_writes_round");
-    let rt = runtime_at(None);
+    let rt = runtime();
     let client = serve(&rt, &db).await;
 
     let ep = success(&call(&client, "remember", json!({"text": "saw a beacon"})).await);
@@ -235,7 +219,7 @@ async fn each_write_tool_round_trips() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_default_method_cannot_replace_a_tool_derived_belief() {
     let db = TestDb::new("mcp_writes_tool");
-    let rt = runtime_at(None);
+    let rt = runtime();
     let client = serve(&rt, &db).await;
     let tool = success(
         &call(
@@ -257,7 +241,7 @@ async fn the_default_method_cannot_replace_a_tool_derived_belief() {
 #[tokio::test(flavor = "multi_thread")]
 async fn supersede_of_a_user_stated_belief_is_refused() {
     let db = TestDb::new("mcp_writes_sup");
-    let rt = runtime_at(None);
+    let rt = runtime();
     let client = serve(&rt, &db).await;
     let held = human_belief(&rt, &db).await;
     for method in ["llm-synthesis", "external-tool"] {
@@ -274,7 +258,7 @@ async fn supersede_of_a_user_stated_belief_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn retract_of_a_user_stated_belief_is_refused() {
     let db = TestDb::new("mcp_writes_ret");
-    let rt = runtime_at(None);
+    let rt = runtime();
     let client = serve(&rt, &db).await;
     let held = human_belief(&rt, &db).await;
     let result = call(&client, "retract", json!({"id": held})).await;
@@ -282,38 +266,8 @@ async fn retract_of_a_user_stated_belief_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unsaved_derive_carries_its_note() {
-    let db = TestDb::new("mcp_writes_note");
-    let idx = tempfile::tempdir().unwrap();
-    let holder = runtime_at(Some(idx.path()));
-    let handle = holder.database(db.0.clone());
-    handle.schema_init(None).await.expect("schema");
-    // The holder's write opens and locks `<db>.hnsw`.
-    handle
-        .mem_session()
-        .remember(gecko_runtime::RememberOpts {
-            text: "first".into(),
-            event_time: None,
-            source: ProvenanceSource::Manual,
-        })
-        .await
-        .expect("remember");
-
-    let other = Arc::new(runtime_at(Some(idx.path())));
-    let client = connect(GeckoMcp::new(other.database(db.0.clone()), writes())).await;
-    let result = success(&call(&client, "derive", json!({"text": "second"})).await);
-    let notes = result["notes"].as_array().expect("notes");
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.as_str().unwrap().contains("kept in memory only")),
-        "{result}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_read_tools_answer() {
-    let rt = runtime_at(None);
+    let rt = runtime();
     let db = TestDb::new("mcp_reads_inproc");
     let client = serve(&rt, &db).await;
     let derived = success(
@@ -351,7 +305,7 @@ async fn the_read_tools_answer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn derive_and_supersede_take_visibility() {
     let db = TestDb::new("mcp_writes_vis");
-    let rt = runtime_at(None);
+    let rt = runtime();
     let client = serve(&rt, &db).await;
     let tools = client.list_all_tools().await.expect("tools/list");
     for name in ["derive", "supersede"] {

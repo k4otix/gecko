@@ -154,10 +154,9 @@ impl MemSession {
             opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let (store, edges) = self.cyber_writer(doing).await?;
         let ctx = self.context(opts.source);
         let result = detect::claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| db.detect_error(e, doing))?;
         let (database, actor, run_id) = self.stamp();
         Ok(ClaimOutcome {
@@ -187,10 +186,9 @@ impl MemSession {
             opts.visibility,
         )
         .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let (store, edges) = self.cyber_writer(doing).await?;
         let ctx = self.context(opts.source);
         let result = detect::disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| db.detect_error(e, doing))?;
         let (database, actor, run_id) = self.stamp();
         Ok(DispositionOutcome {
@@ -222,10 +220,9 @@ impl MemSession {
             opts.reason,
         )
         .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let (store, edges) = self.cyber_writer(doing).await?;
         let ctx = self.context(opts.source);
         let result = detect::promote_claim(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| {
             // The caller named the claim, not its technique.
             let e = match e {
@@ -266,10 +263,9 @@ impl MemSession {
             opts.reason,
         )
         .map_err(|e| db.detect_error(e, doing))?;
-        let (store, edges, run_index) = self.cyber_writer(doing).await?;
+        let (store, edges) = self.cyber_writer(doing).await?;
         let ctx = self.context(opts.source);
         let result = detect::revise_disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| db.detect_error(e, doing))?;
         let (database, actor, run_id) = self.stamp();
         Ok(ReviseDispositionOutcome {

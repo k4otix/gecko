@@ -1,7 +1,5 @@
 //! The retrieval-score, select-for-context and canonical-entity functions, the prediction lifecycle, and retrieval links on derive.
 
-use std::sync::Arc;
-
 use gecko_extension_api::{
     ActorId, ConceptId, ContextBudget, DerivationMethod, EpistemicReader, EpistemicWriter, MemId,
     RecallQuery, RunContext,
@@ -9,7 +7,7 @@ use gecko_extension_api::{
 use mem_gecko::MemWriter;
 
 use super::provenance::SEED_AGENT;
-use super::support::{Fixture, StubEmbedder, StubIndex, belief, ctx_at, dt, storage_msg};
+use super::support::{Fixture, belief, ctx_at, dt, storage_msg, stub_embedder};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Fixture tests: retrieval-score (decayed), select-for-context, canonical-entity,
@@ -18,7 +16,7 @@ use super::support::{Fixture, StubEmbedder, StubIndex, belief, ctx_at, dt, stora
 #[tokio::test]
 async fn retrieval_score_and_select_for_context() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let b = w
         .assert_belief(
@@ -56,7 +54,7 @@ async fn retrieval_score_and_select_for_context() {
 #[tokio::test]
 async fn canonical_entity_reads_the_resolution_closure() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
 
     // Seed a provable cross-source resolution.
     fx.raw_seed(
@@ -94,7 +92,7 @@ async fn canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect
 
     let fx = Fixture::new().await;
     // The writer's own clock is the system clock, which `canonical_entity` reads.
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
 
     fx.raw_seed(
         r#"insert
@@ -140,7 +138,7 @@ async fn canonical_entity_keeps_a_resolution_until_its_world_change_takes_effect
 async fn prediction_lifecycle() {
     use gecko_extension_api::Outcome;
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let b = w
@@ -190,7 +188,7 @@ async fn resolving_episodes(fx: &Fixture) -> usize {
 async fn resolve_prediction_without_a_recorded_prediction_is_refused_and_commits_nothing() {
     use gecko_extension_api::Outcome;
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -224,7 +222,7 @@ async fn resolve_prediction_without_a_recorded_prediction_is_refused_and_commits
 async fn resolving_a_prediction_twice_is_refused() {
     use gecko_extension_api::Outcome;
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -271,10 +269,10 @@ async fn resolving_a_prediction_twice_is_refused() {
     fx.drop_db().await;
 }
 
-/// A writer recording retrieval provenance whose recalls surface `evidence`.
-fn recalling_writer(fx: &Fixture, evidence: &MemId) -> MemWriter {
-    let index = StubIndex::with(vec![(ConceptId(evidence.0.clone()), 0.9)]);
-    fx.writer(Some(Arc::new(StubEmbedder)), Some(index))
+/// A writer recording retrieval provenance whose recalls surface every embedded
+/// belief.
+fn recalling_writer(fx: &Fixture) -> MemWriter {
+    fx.writer(Some(stub_embedder()))
         .with_retrieval_provenance(true)
 }
 
@@ -295,7 +293,7 @@ async fn a_derive_that_used_two_retrievals_links_both() {
     let fx = Fixture::new().await;
     let ctx = ctx_at("agent-1", dt("2026-01-02T00:00:00Z"));
     let evidence = fx
-        .writer(None, None)
+        .writer(Some(stub_embedder()))
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
             belief("shared evidence", 0.9),
@@ -304,7 +302,7 @@ async fn a_derive_that_used_two_retrievals_links_both() {
         )
         .await
         .unwrap();
-    let w = recalling_writer(&fx, &evidence);
+    let w = recalling_writer(&fx);
     recall_once(&w, &ctx).await;
     recall_once(&w, &ctx).await;
 

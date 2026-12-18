@@ -15,6 +15,5 @@ pub use gecko_extension_api::GeckoExtension;
 pub use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, BeliefState, Chunk, ConceptId, ContextBudget, DateTime,
     DerivationMethod, Embedder, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter,
-    FilterMeta, MemId, Outcome, ProvenanceSource, RecallQuery, RunContext, RunId, SemanticIndex,
-    Visibility,
+    MemId, Outcome, ProvenanceSource, RecallQuery, RunContext, RunId, Visibility,
 };

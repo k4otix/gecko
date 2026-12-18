@@ -20,7 +20,6 @@ target/
 **/*.onnx
 **/*.gguf
 **/*.bin
-**/*.hnsw
 .cache/
 
 # SDD scratch ledger (git-ignored) + local scratch

@@ -158,11 +158,16 @@ enum ConfigState {
     Unparseable(String),
     /// File present but could not be read as text (carries the reason).
     Unreadable(String),
+    /// File parsed but sets a key the config refuses (carries the reason). The
+    /// parsed config still drives the other checks.
+    Refused(String),
 }
 
 /// Loads `gecko.toml` leniently — never errors. A missing, unreadable or
 /// unparseable file yields the default config so the *other* checks can still
-/// run; the reason is carried in [`ConfigState`] for `check_config` to surface.
+/// run; the reason is carried in [`ConfigState`] for `check_config` to surface. A
+/// file that parses but sets a key [`GeckoConfig::parse`] refuses keeps its parsed
+/// config and is [`ConfigState::Refused`].
 fn load_config_lenient(path: &Path) -> LoadedConfig {
     let loaded = |cfg, status| LoadedConfig {
         path: path.to_path_buf(),
@@ -171,7 +176,21 @@ fn load_config_lenient(path: &Path) -> LoadedConfig {
     };
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<GeckoConfig>(&text) {
-            Ok(cfg) => loaded(cfg, ConfigState::Present),
+            Ok(cfg) => {
+                let refused = toml::from_str::<toml::Table>(&text)
+                    .ok()
+                    .and_then(|raw| config::refuse_removed_index_keys(&raw).err());
+                let recall = cfg
+                    .semantic_index
+                    .enabled
+                    .then(|| cfg.semantic_index.vector_recall().err())
+                    .flatten();
+                match (refused, recall) {
+                    (Some(e), _) => loaded(cfg, ConfigState::Refused(e.to_string())),
+                    (None, Some(e)) => loaded(cfg, ConfigState::Refused(e.to_string())),
+                    (None, None) => loaded(cfg, ConfigState::Present),
+                }
+            }
             Err(e) => loaded(
                 GeckoConfig::default(),
                 ConfigState::Unparseable(e.to_string()),
@@ -210,6 +229,11 @@ fn check_config(loaded: &LoadedConfig) -> CheckResult {
             "config",
             format!("{p} could not be read: {why}"),
             Some("make the config path a readable UTF-8 file (check its type and permissions)"),
+        ),
+        ConfigState::Refused(why) => CheckResult::fail(
+            "config",
+            format!("{p} is refused: {why}"),
+            Some("correct or remove the reported key in gecko.toml"),
         ),
     }
 }
@@ -488,31 +512,151 @@ fn check_model(cfg: &GeckoConfig) -> CheckResult {
     }
 }
 
-/// `index`: never FAILs (each database's index is reconciled with the graph on its
-/// next run). Checks the index directory without creating it: Ok when present, WARN
-/// when absent, and WARN with the fix when the config would make the next run fail.
-fn check_index(cfg: &GeckoConfig) -> CheckResult {
-    if !cfg.semantic_index.enabled {
-        return CheckResult::ok("index", "semantic_index disabled — no index expected");
+/// The model id the configured embedder stamps on a belief, read without loading
+/// the embedder. `None` for an embedder name this build does not know.
+fn configured_model_id(cfg: &GeckoConfig) -> Option<String> {
+    use gecko_extension_api::Embedder;
+    let sic = &cfg.semantic_index;
+    match sic.embedder.as_str() {
+        "stub" => Some(
+            gecko_semantic_index::StubEmbedder::new(1024)
+                .model_id()
+                .to_string(),
+        ),
+        "candle" => Some(sic.model_id.clone()),
+        _ => None,
     }
-    match config::index_dir(cfg) {
-        Ok(dir) if dir.is_dir() => {
-            CheckResult::ok("index", format!("index directory at {}", dir.display()))
+}
+
+/// The `schema` attribute labels whose absence from a database marks a schema that
+/// predates native recall.
+const NATIVE_RECALL_LABELS: [&str; 2] = ["belief-embedding", "embedding-model"];
+
+/// What one database's embeddings need.
+enum IndexNeed {
+    /// Nothing, or the database carries no belief schema.
+    Nothing,
+    /// A rebuild of the counted beliefs.
+    Rebuild(mem_gecko::EmbeddingStatus),
+    /// Only embeddings of beliefs no longer live: ordinary use leaves them, and a
+    /// rebuild prunes them.
+    Prunable(u64),
+    /// The mem schema applied before native recall: re-apply it first.
+    SchemaReapply,
+}
+
+/// What `database` needs, read-only. `Err` is a read that failed for another reason.
+async fn index_need(
+    conn: &Arc<gecko_engine::db::router::SharedConnection>,
+    database: &str,
+    model: &str,
+) -> Result<IndexNeed, String> {
+    use gecko_extension_api::EpistemicError;
+    let handle = conn
+        .router(database)
+        .graph_handle()
+        .await
+        .map_err(|e| e.to_string())?;
+    let store = gecko_engine::db::RouterGraphStore::from_handle(handle);
+    let writer = mem_gecko::MemWriter::without_embedder(Arc::new(store));
+    match writer.embedding_status(model).await {
+        Ok(status) if status.missing + status.mismatched > 0 => Ok(IndexNeed::Rebuild(status)),
+        Ok(status) if status.stale > 0 => Ok(IndexNeed::Prunable(status.stale)),
+        Ok(_) => Ok(IndexNeed::Nothing),
+        Err(EpistemicError::SchemaMismatch {
+            label: Some(label), ..
+        }) if NATIVE_RECALL_LABELS.contains(&label.as_str()) => Ok(IndexNeed::SchemaReapply),
+        Err(EpistemicError::SchemaMismatch { .. }) => Ok(IndexNeed::Nothing),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// `index`: whether semantic recall is enabled, and which databases hold beliefs
+/// that need `gecko index rebuild` (or a schema re-apply first). Reads every
+/// database, `gecko` included, and writes nothing. Never FAILs: an unreachable
+/// server is skipped, since the `typedb` check already reports it.
+async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
+    let sic = &cfg.semantic_index;
+    if !sic.enabled {
+        return CheckResult::ok("index", "semantic_index disabled — nothing is embedded");
+    }
+    let enabled = format!(
+        "semantic_index enabled with embedder \"{}\" — embeddings live in TypeDB",
+        sic.embedder
+    );
+    let Some(model) = configured_model_id(cfg) else {
+        return CheckResult::warn(
+            "index",
+            format!("{enabled}; unknown embedder — embedding counts skipped"),
+            Some("set [semantic_index] embedder to \"stub\" or \"candle\""),
+        );
+    };
+    let address = conn
+        .address
+        .clone()
+        .unwrap_or_else(|| cfg.typedb.endpoint.clone());
+    let shared = Arc::new(gecko_engine::db::router::SharedConnection::new(DbConfig {
+        address,
+        database: String::new(),
+        username: conn.username.clone(),
+        password: conn.password.clone(),
+        tls: conn.tls.clone(),
+    }));
+    let databases = match shared.router("").list_databases().await {
+        Ok(databases) => databases,
+        Err(e) => {
+            return CheckResult::ok(
+                "index",
+                format!("{enabled}; embedding counts skipped (TypeDB not readable: {e})"),
+            );
         }
-        Ok(dir) => CheckResult::warn(
-            "index",
-            format!(
-                "index directory absent at {} — created and filled from the graph on the next run",
-                dir.display()
-            ),
-            None,
-        ),
-        Err(e) => CheckResult::warn(
-            "index",
-            format!("{e:#} — the next run will fail until this is fixed"),
-            Some("set [semantic_index] dir to a directory (and remove any [semantic_index] path)"),
-        ),
+    };
+    let mut outcomes = Vec::with_capacity(databases.len());
+    for database in databases {
+        let need = index_need(&shared, &database, &model).await;
+        outcomes.push((database, need));
     }
+    index_result(&enabled, outcomes)
+}
+
+/// The `index` result for each database's outcome: Warn when any needs a rebuild or
+/// a schema re-apply, or could not be read; Ok otherwise, noting any embeddings a
+/// rebuild would prune.
+fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)>) -> CheckResult {
+    let mut lines = Vec::new();
+    let mut unread = Vec::new();
+    let mut prunable = Vec::new();
+    for (database, need) in outcomes {
+        match need {
+            Ok(IndexNeed::Nothing) => {}
+            Ok(IndexNeed::Prunable(n)) => prunable.push(format!(
+                "{database}: {n} prunable embeddings — gecko index rebuild --database {database} prunes them"
+            )),
+            Ok(IndexNeed::Rebuild(s)) => lines.push(format!(
+                "{database}: missing {}, other model {}, stale {} — run gecko index rebuild --database {database}",
+                s.missing, s.mismatched, s.stale
+            )),
+            Ok(IndexNeed::SchemaReapply) => lines.push(format!(
+                "{database}: schema predates native recall — run gecko schema-init, then gecko index rebuild --database {database}"
+            )),
+            Err(e) => unread.push(format!("{database} ({e})")),
+        }
+    }
+    if !unread.is_empty() {
+        lines.push(format!("could not read: {}", unread.join(", ")));
+    }
+    if lines.is_empty() {
+        if prunable.is_empty() {
+            return CheckResult::ok("index", enabled.to_string());
+        }
+        return CheckResult::ok("index", format!("{enabled}; {}", prunable.join("; ")));
+    }
+    lines.extend(prunable);
+    let fix = lines
+        .iter()
+        .any(|l| l.contains("gecko index rebuild"))
+        .then_some("gecko index rebuild --database <database>");
+    CheckResult::warn("index", format!("{enabled}; {}", lines.join("; ")), fix)
 }
 
 /// `embedder`: WARN on a stub build (fine for dev), Ok when the real embedder is
@@ -602,8 +746,7 @@ pub async fn run(opts: &DoctorOpts) -> DoctorReport {
         checks.push(off_thread("model", move || check_model(&loaded.cfg)).await);
     }
     if want("index") {
-        let loaded = Arc::clone(&loaded);
-        checks.push(off_thread("index", move || check_index(&loaded.cfg)).await);
+        checks.push(check_index(cfg, &opts.conn).await);
     }
     if want("embedder") {
         checks.push(check_embedder());
@@ -782,44 +925,188 @@ mod tests {
         assert_eq!(r.status, Status::Warn);
     }
 
-    #[test]
-    fn check_index_reports_dir_state_without_side_effects() {
-        let cfg = GeckoConfig::default();
-        assert_eq!(check_index(&cfg).status, Status::Ok);
+    fn dead_conn() -> ConnectionOpts {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        ConnectionOpts {
+            address: Some(format!("127.0.0.1:{port}")),
+            username: "admin".into(),
+            password: throwaway_secret(),
+            tls: TlsMode::Disabled,
+        }
+    }
 
-        let tmp = tempfile::tempdir().unwrap();
-        let with = |dir: Option<String>, path: Option<toml::Value>| GeckoConfig {
+    #[test]
+    fn index_result_warns_on_a_database_it_could_not_read() {
+        let enabled = "semantic_index enabled";
+        let clean = |n: &str| (n.to_string(), Ok(IndexNeed::Nothing));
+        let r = index_result(enabled, vec![clean("a"), clean("b")]);
+        assert_eq!(r.status, Status::Ok);
+        let r = index_result(
+            enabled,
+            vec![
+                clean("a"),
+                ("broken".into(), Err("denied".into())),
+                clean("b"),
+            ],
+        );
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(
+            r.detail.contains("could not read: broken (denied)"),
+            "{}",
+            r.detail
+        );
+        assert_eq!(r.fix, None);
+    }
+
+    #[test]
+    fn index_result_stale_only_is_ok_and_names_the_prunable_count() {
+        let r = index_result(
+            "semantic_index enabled",
+            vec![("a".into(), Ok(IndexNeed::Prunable(3)))],
+        );
+        assert_eq!(r.status, Status::Ok, "{}", r.detail);
+        assert!(
+            r.detail.contains("a: 3 prunable embeddings"),
+            "{}",
+            r.detail
+        );
+        assert!(
+            r.detail.contains("gecko index rebuild --database a"),
+            "{}",
+            r.detail
+        );
+    }
+
+    #[test]
+    fn index_result_names_both_a_rebuild_and_an_unreadable_database() {
+        let status = mem_gecko::EmbeddingStatus {
+            missing: 2,
+            mismatched: 0,
+            stale: 0,
+        };
+        let r = index_result(
+            "semantic_index enabled",
+            vec![
+                ("a".into(), Ok(IndexNeed::Rebuild(status))),
+                ("broken".into(), Err("denied".into())),
+            ],
+        );
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(r.detail.contains("a: missing 2"), "{}", r.detail);
+        assert!(
+            r.detail.contains("could not read: broken (denied)"),
+            "{}",
+            r.detail
+        );
+        assert_eq!(
+            r.fix.as_deref(),
+            Some("gecko index rebuild --database <database>")
+        );
+    }
+
+    #[test]
+    fn a_bad_recall_setting_fails_the_config_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gecko.toml");
+        std::fs::write(
+            &path,
+            "[semantic_index]\nenabled = true\nrecall_mode = \"nearest\"\n",
+        )
+        .unwrap();
+        let r = check_config(&load_config_lenient(&path));
+        assert_eq!(r.status, Status::Fail, "{}", r.detail);
+        assert!(r.detail.contains("recall_mode"), "{}", r.detail);
+        std::fs::write(
+            &path,
+            "[semantic_index]\nenabled = false\nrecall_mode = \"nearest\"\n",
+        )
+        .unwrap();
+        let r = check_config(&load_config_lenient(&path));
+        assert_eq!(r.status, Status::Ok, "{}", r.detail);
+    }
+
+    #[tokio::test]
+    async fn check_index_reports_whether_recall_is_enabled_and_its_embedder() {
+        let r = check_index(&GeckoConfig::default(), &dead_conn()).await;
+        assert_eq!(r.status, Status::Ok);
+        assert!(r.detail.contains("disabled"), "{}", r.detail);
+
+        let cfg = GeckoConfig {
             semantic_index: SemanticIndexConfig {
                 enabled: true,
-                dir,
-                path,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let absent = tmp.path().join("idx");
-        let r = check_index(&with(Some(absent.to_string_lossy().into_owned()), None));
-        assert_eq!(r.status, Status::Warn);
-        assert!(!absent.exists(), "doctor creates nothing");
+        let r = check_index(&cfg, &dead_conn()).await;
+        assert_eq!(r.status, Status::Ok);
+        assert!(r.detail.contains("enabled"), "{}", r.detail);
+        assert!(r.detail.contains("\"stub\""), "{}", r.detail);
+        assert!(r.detail.contains("skipped"), "{}", r.detail);
+    }
 
-        let present = tmp.path().to_string_lossy().into_owned();
-        assert_eq!(check_index(&with(Some(present), None)).status, Status::Ok);
-
-        let r = check_index(&with(None, Some(toml::Value::String("x.hnsw".into()))));
-        assert_eq!(r.status, Status::Warn);
-        assert!(r.detail.contains("[semantic_index] dir"), "{}", r.detail);
-        assert!(
-            r.fix
-                .as_deref()
-                .is_some_and(|f| f.contains("[semantic_index] dir")),
-            "the warning carries a fix: {:?}",
-            r.fix
+    /// An embedder name this build does not know warns with the fix, since recall,
+    /// runs and rebuilds all refuse that config.
+    #[tokio::test]
+    async fn check_index_warns_on_an_unknown_embedder() {
+        let cfg = GeckoConfig {
+            semantic_index: SemanticIndexConfig {
+                enabled: true,
+                embedder: "bge".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = check_index(&cfg, &dead_conn()).await;
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(r.detail.contains("unknown embedder"), "{}", r.detail);
+        assert_eq!(
+            r.fix.as_deref(),
+            Some("set [semantic_index] embedder to \"stub\" or \"candle\"")
         );
+    }
 
-        let file = tmp.path().join("f");
-        std::fs::write(&file, b"x").unwrap();
-        let r = check_index(&with(Some(file.to_string_lossy().into_owned()), None));
-        assert_eq!(r.status, Status::Warn);
+    /// A `gecko.toml` setting a removed `[semantic_index]` key is refused with
+    /// guidance by [`GeckoConfig::parse`], and fails doctor's `check_config` with
+    /// the same guidance while its parsed config still drives the other checks.
+    #[test]
+    fn removed_index_keys_are_refused_with_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (key, value, guidance) in [
+            ("dir", "\"idx\"", "cache_dir/index/"),
+            ("path", "\"gecko.idx\"", "cache_dir/index/"),
+            ("backend", "\"typedb-native\"", "native vector search"),
+        ] {
+            let file = tmp.path().join(format!("{key}.toml"));
+            std::fs::write(
+                &file,
+                format!("[semantic_index]\nenabled = true\nembedder = \"stub\"\n{key} = {value}\n"),
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let err = GeckoConfig::parse(&text, &file).expect_err(key);
+            assert!(
+                matches!(&err, crate::RuntimeError::Config { field: Some(f), .. }
+                    if *f == format!("semantic_index.{key}")),
+                "{key}: {err:?}"
+            );
+            assert!(err.to_string().contains(guidance), "{key}: {err}");
+
+            let loaded = load_config_lenient(&file);
+            let r = check_config(&loaded);
+            assert_eq!(r.status, Status::Fail, "{key}: {r:?}");
+            assert!(
+                r.detail.contains(&format!("[semantic_index] {key}")),
+                "{r:?}"
+            );
+            assert!(r.detail.contains(guidance), "{key}: {r:?}");
+            assert!(
+                loaded.cfg.semantic_index.enabled,
+                "{key}: the parsed config is kept"
+            );
+        }
     }
 
     #[test]

@@ -316,8 +316,7 @@ impl Rig {
             format!(
                 "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
                  [extensions]\nenabled = {extensions}\n\n\
-                 [semantic_index]\nenabled = true\nembedder = \"stub\"\ndir = {:?}\n",
-                tmp.path().join("idx")
+                 [semantic_index]\nenabled = true\nembedder = \"stub\"\n"
             ),
         )
         .unwrap();

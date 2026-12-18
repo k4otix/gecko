@@ -122,7 +122,7 @@ async fn rust_clause_and_schema_function_agree() {
         .expect("mem substrate schema applies");
     let shared = Arc::new(Mutex::new(router));
     let store = RouterGraphStore::new(shared.clone());
-    let w = MemWriter::new(Arc::new(RouterGraphStore::new(shared.clone())), None, None);
+    let w = MemWriter::new(Arc::new(RouterGraphStore::new(shared.clone())), None);
 
     let mut items = Vec::new();
     for (label, vis) in [

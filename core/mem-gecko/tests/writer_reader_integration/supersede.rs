@@ -20,7 +20,7 @@ use super::support::{
 #[tokio::test]
 async fn supersede_rejects_lower_entrenchment_and_leaves_graph_unchanged() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     // A user-stated belief (HumanAssertion ⇒ entrenchment "user-stated").
@@ -74,7 +74,7 @@ async fn supersede_rejects_lower_entrenchment_and_leaves_graph_unchanged() {
 #[tokio::test]
 async fn supersede_of_a_missing_belief_errors_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let err = w
@@ -110,7 +110,7 @@ async fn supersede_of_a_missing_belief_errors_and_commits_nothing() {
 #[tokio::test]
 async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let a = w
         .assert_belief(
@@ -163,7 +163,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
 #[tokio::test]
 async fn superseding_a_retracted_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let a = w
         .assert_belief(
@@ -214,7 +214,7 @@ async fn superseding_a_retracted_belief_is_refused() {
 #[tokio::test]
 async fn derive_with_a_missing_evidence_id_errors_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let ep = w
         .observe(
@@ -259,7 +259,7 @@ async fn derive_with_a_missing_evidence_id_errors_and_commits_nothing() {
 #[tokio::test]
 async fn contest_with_a_missing_claim_errors_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -295,7 +295,7 @@ async fn contest_with_a_missing_claim_errors_and_commits_nothing() {
 #[tokio::test]
 async fn rests_on_with_a_missing_assumption_errors_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -331,7 +331,7 @@ async fn rests_on_with_a_missing_assumption_errors_and_commits_nothing() {
 #[tokio::test]
 async fn record_prediction_rejects_an_out_of_range_probability() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     for p in [1.5, -0.1, f64::NAN] {
@@ -360,7 +360,7 @@ async fn record_prediction_rejects_an_out_of_range_probability() {
 #[tokio::test]
 async fn record_prediction_on_a_missing_belief_errors_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let msg = storage_msg(
@@ -387,7 +387,7 @@ async fn record_prediction_on_a_missing_belief_errors_and_commits_nothing() {
 async fn recording_a_second_open_prediction_is_refused_and_commits_nothing() {
     use gecko_extension_api::Outcome;
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -427,7 +427,7 @@ async fn recording_a_second_open_prediction_is_refused_and_commits_nothing() {
 async fn recording_a_prediction_after_resolution_is_allowed() {
     use gecko_extension_api::Outcome;
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let b = w
         .assert_belief(
@@ -455,7 +455,7 @@ async fn recording_a_prediction_after_resolution_is_allowed() {
 #[tokio::test]
 async fn supersede_allows_equal_or_higher_entrenchment() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     // EQUAL: a user-stated belief superseded by another user-stated belief.
@@ -518,7 +518,7 @@ async fn supersede_allows_equal_or_higher_entrenchment() {
 #[tokio::test]
 async fn contest_and_contradicts() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let b1 = w
@@ -566,7 +566,7 @@ async fn contest_and_contradicts() {
 #[tokio::test]
 async fn supersede_to_llm_refuses_confidence_one() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let old = w
         .assert_belief(
@@ -606,7 +606,7 @@ async fn supersede_to_llm_refuses_confidence_one() {
 #[tokio::test]
 async fn the_supersede_guard_holds_for_a_fresh_actor() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let held = w
         .assert_belief(
@@ -652,7 +652,7 @@ async fn the_supersede_guard_holds_for_a_fresh_actor() {
 #[tokio::test]
 async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let (old, successor) = superseded_shared(&w, "agent-a").await;
     let msg = storage_msg(
         w.supersede(
@@ -684,7 +684,7 @@ async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor
 #[tokio::test]
 async fn current_rows_read_returns_one_row_per_interval() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
@@ -716,7 +716,7 @@ async fn only_effect(fx: &Fixture, actor: &str) -> SupersedeEffect {
 #[tokio::test]
 async fn world_change_over_two_open_rows_commits_once() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
@@ -761,7 +761,7 @@ async fn world_change_over_two_open_rows_commits_once() {
 #[tokio::test]
 async fn world_change_before_every_row_is_still_refused_by_window() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-02-01T00:00:00Z")),
@@ -793,7 +793,7 @@ async fn world_change_before_every_row_is_still_refused_by_window() {
 #[tokio::test]
 async fn downgraded_world_change_is_stored_as_correction() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let old = w
         .assert_belief(

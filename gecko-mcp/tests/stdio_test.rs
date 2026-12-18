@@ -1,7 +1,7 @@
 //! The `gecko-mcp` binary driven by an MCP client over stdio, against live TypeDB
 //! (`localhost:1729`): tools over each policy, runs that succeed and fail, startup
 //! refusals, the password from the environment, a server that comes back, and a
-//! clean exit that releases the index lock. Each test uses throwaway databases; the
+//! clean exit once stdin closes. Each test uses throwaway databases; the
 //! real `gecko` database is never reached.
 
 use std::collections::BTreeSet;
@@ -9,7 +9,6 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gecko_semantic_index::{IndexLock, LockAttempt, index_lock_path};
 use rmcp::ServiceExt;
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
@@ -17,8 +16,8 @@ use tokio::task::JoinHandle;
 
 mod common;
 use common::{
-    Rig, Settings, TestDb, bytes, call, command, error_body, error_code, setup, spawn_mcp,
-    spawn_mcp_with, success, sync_bundle, toml_str,
+    Rig, Settings, TestDb, call, command, error_body, error_code, setup, spawn_mcp, spawn_mcp_with,
+    success, sync_bundle, toml_str,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -367,14 +366,14 @@ async fn an_invalid_database_exits_with_an_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_relative_index_dir_exits_with_an_error() {
+async fn an_obsolete_dir_key_exits_with_an_error() {
     let rig = Rig::with(Settings {
-        index_dir: Some(toml_str("idx")),
+        semantic_index: Some(format!("dir = {}", toml_str("/abs/idx"))),
         ..Settings::default()
     });
-    let (ok, stdout, stderr) = exit_of(command(&rig, "mcp_reldir", &[], &[])).await;
-    assert!(!ok, "a relative index dir fails startup");
-    assert!(stderr.contains("semantic_index.dir"), "{stderr}");
+    let (ok, stdout, stderr) = exit_of(command(&rig, "mcp_olddir", &[], &[])).await;
+    assert!(!ok, "an obsolete index dir fails startup");
+    assert!(stderr.contains("[semantic_index] dir"), "{stderr}");
     assert!(stdout.is_empty(), "stdout carries nothing: {stdout}");
 }
 
@@ -558,7 +557,7 @@ async fn a_bad_extension_fails_run_but_not_status() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn closing_stdin_exits_and_releases_the_lock() {
+async fn closing_stdin_exits_cleanly() {
     let rig = Rig::new();
     let db = TestDb::new("mcp_close");
     setup(&rig, &db).await;
@@ -573,8 +572,6 @@ async fn closing_stdin_exits_and_releases_the_lock() {
     let client = ().serve((stdout, stdin)).await.expect("client connects");
 
     success(&call(&client, "run", json!({"concept_id": "playbooks/first"})).await);
-    let index_file = rig.index_file(&db.name);
-    let before = bytes(&index_file);
     client.cancel().await.expect("client closes");
 
     let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
@@ -583,27 +580,13 @@ async fn closing_stdin_exits_and_releases_the_lock() {
         .expect("wait for gecko-mcp");
     assert!(status.success(), "a clean exit: {status}");
 
-    match IndexLock::try_acquire(&index_lock_path(&index_file)).expect("try the lock") {
-        LockAttempt::Acquired(lock) => drop(lock),
-        LockAttempt::Contended => panic!("the exited server still holds the lock"),
-    }
-    let rt = rig.runtime();
-    let outcome = rt
+    let outcome = rig
+        .runtime()
         .database(db.name.clone())
         .run_playbook("playbooks/second", None)
         .await
         .expect("run in process");
     assert!(outcome.execution.success(), "{outcome:?}");
-    assert_ne!(
-        bytes(&index_file),
-        before,
-        "the in-process run saved the index"
-    );
-    let name = db.name.clone();
-    let evicted = tokio::task::spawn_blocking(move || rt.evict_index(&name))
-        .await
-        .expect("evict");
-    assert!(evicted, "the in-process run held the index");
 }
 
 #[tokio::test(flavor = "multi_thread")]

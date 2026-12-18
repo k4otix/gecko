@@ -52,7 +52,7 @@ impl Drop for Cleanup {
     }
 }
 
-fn runtime(index_dir: &Path) -> GeckoRuntime {
+fn runtime() -> GeckoRuntime {
     let enabled = if cfg!(feature = "cyber") {
         vec!["cyber".to_string()]
     } else {
@@ -63,7 +63,6 @@ fn runtime(index_dir: &Path) -> GeckoRuntime {
             extensions: ExtSel { enabled },
             semantic_index: SemanticIndexConfig {
                 enabled: true,
-                dir: Some(index_dir.display().to_string()),
                 embedder: "stub".to_string(),
                 ..SemanticIndexConfig::default()
             },
@@ -106,7 +105,7 @@ async fn every_knowledge_change_moves_the_watermark_and_a_recall_does_not() {
     let name = unique("gecko_watermark");
     let _cleanup = Cleanup(name.clone());
     let tmp = tempfile::tempdir().expect("tempdir");
-    let db = runtime(&tmp.path().join("index")).database(&name);
+    let db = runtime().database(&name);
     db.schema_init(None).await.expect("schema");
     let s = db.mem_session();
 

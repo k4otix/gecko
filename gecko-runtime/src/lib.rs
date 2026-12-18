@@ -82,6 +82,7 @@ pub use mem_gecko::reads::{
     ConceptStatus, RunBelief, RunConcept, RunContradiction, RunCounts, RunEpisode, RunFacts,
     RunPage, RunRestsOn, RunRetraction, RunRetrieval, RunRow, RunSupersession, RunView, Section,
 };
+pub use mem_gecko::{EmbeddingRebuild, EmbeddingStatus};
 pub use observer::{BundleKind, NoopObserver, Observer, RuntimeEvent, RuntimeEventView};
 pub use ops::audit::{
     AnomalyListOpts, AnomalyListOutcome, DEFAULT_AUDIT_PAGE, DiffOpts, DiffOutcome, MAX_AUDIT_PAGE,
@@ -100,6 +101,7 @@ pub use ops::cyber::{
     PromoteClaimOpts, PromoteClaimOutcome, ReviseDispositionOpts, ReviseDispositionOutcome,
     SensorsOutcome, SourceRecommendationOutcome, StixCatalogOpts, StixCatalogOutcome,
 };
+pub use ops::embeddings::{RebuildOpts, RebuildOutcome};
 pub use ops::knowledge::{
     BundleInfo, BundleListOutcome, Citation, CitationTarget, ConceptDetail, ConceptDoc,
     ConceptLink, ConceptListOpts, ConceptListOutcome, ConceptRow, DEFAULT_CONCEPT_PAGE,
@@ -303,7 +305,7 @@ impl RuntimeInner {
     }
 
     /// Classifies an epistemic error from a graph read the runtime makes in
-    /// `database`, such as the index watermark or a reconciliation, `context`
+    /// `database`, such as the knowledge watermark, `context`
     /// naming it: a lost graph server is [`RuntimeError::TypeDbUnreachable`], a
     /// schema mismatch is [`RuntimeError::SchemaMissing`], and anything else, a
     /// refused query included, is a storage error, never the caller's input.
@@ -495,40 +497,6 @@ impl GeckoRuntime {
     /// when it starts a server.
     pub fn disconnect(&self) {
         self.inner.connection.disconnect();
-    }
-
-    /// Forgets this runtime's open handle onto `database`'s semantic index, so the
-    /// next run on it reopens the index file and reconciles it with the graph, and
-    /// returns whether a handle was open. Runs still holding the handle finish with
-    /// it but no longer write the file. The runtime keeps one handle per database a
-    /// run has touched, with no other bound: a host serving many databases calls
-    /// this to release the ones it is done with. `drop_database` evicts too. It may
-    /// wait for an index save already under way.
-    pub fn evict_index(&self, database: &str) -> bool {
-        self.inner.resources.evict_index(database)
-    }
-
-    /// Evicts every index handle this runtime holds, one after another, waiting out
-    /// any save under way, and returns each database's outcome: `Ok(true)` when a
-    /// handle was open. A host calls it at shutdown so no index file is left locked.
-    pub async fn evict_all_indexes(&self) -> Vec<(String, Result<bool, RuntimeError>)> {
-        let resources = &self.inner.resources;
-        let mut outcomes = Vec::new();
-        for name in resources.open_index_names() {
-            let outcome = resources.evict_index_off_thread(&name).await;
-            outcomes.push((name, outcome));
-        }
-        outcomes
-    }
-
-    /// How many reconciliations `database`'s open index handle has run, or `None`
-    /// when no handle is open. For tests that observe when the index reconciles.
-    #[doc(hidden)]
-    pub fn index_reconciles(&self, database: &str) -> Option<u64> {
-        self.inner
-            .resources
-            .cached_index(database)
-            .map(|open| open.reconcile_count())
     }
 
     /// A handle onto the database `name`, reporting to this runtime's observer and
@@ -1013,7 +981,7 @@ pub(crate) mod tests {
         let err = rt.inner.epistemic_error(
             gecko_extension_api::EpistemicError::Unreachable("refused".into()),
             "d",
-            Some("reconciling the semantic index"),
+            Some("reading the knowledge watermark"),
         );
         let RuntimeError::TypeDbUnreachable {
             orchestrated_hint, ..
@@ -1033,7 +1001,7 @@ pub(crate) mod tests {
             "{message}"
         );
         assert!(
-            message.contains("reconciling the semantic index"),
+            message.contains("reading the knowledge watermark"),
             "{message}"
         );
         assert_eq!(
@@ -1171,17 +1139,17 @@ pub(crate) mod tests {
         let err = rt.inner.graph_error(
             gecko_extension_api::EpistemicError::InvalidInput("not a fetch".into()),
             "d",
-            "reading the index watermark",
+            "reading the knowledge watermark",
         );
         assert_eq!(err.to_envelope().code, ErrorCode::StorageError, "{err:?}");
         assert!(
-            err.to_string().contains("reading the index watermark"),
+            err.to_string().contains("reading the knowledge watermark"),
             "{err}"
         );
         let lost = rt.inner.graph_error(
             gecko_extension_api::EpistemicError::Unreachable("gone".into()),
             "d",
-            "reading the index watermark",
+            "reading the knowledge watermark",
         );
         assert_eq!(lost.to_envelope().code, ErrorCode::TypedbUnreachable);
     }

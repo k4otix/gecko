@@ -4,10 +4,10 @@ use super::*;
 use DerivationMethod::LlmSynthesis;
 use async_trait::async_trait;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ConceptId, ContextBudget, DerivationMethod, EpistemicReader,
-    EpistemicWriter, FilterMeta, ProvenanceSource, RecallQuery, RunContext, Visibility,
+    ActorId, BeliefDraft, ContextBudget, DerivationMethod, EpistemicReader, EpistemicWriter,
+    ProvenanceSource, RecallQuery, RunContext, Visibility,
 };
-use gecko_extension_api::{GraphReader, GraphWrite, SupersedeMode};
+use gecko_extension_api::{ConceptId, GraphReader, GraphWrite, SupersedeMode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
@@ -26,8 +26,8 @@ fn confidence_validation_enforces_range_and_invariant_7() {
 
 #[test]
 fn similarity_score_is_clamped() {
-    // The index reports `1 - distance` as an f32, which can land just outside the
-    // cosine range the schema's `@range(-1.0..1.0)` allows.
+    // An f32 cosine can land just outside the range the schema's `@range(-1.0..1.0)`
+    // allows.
     let just_above = 1.0 - (-f32::EPSILON);
     assert!(just_above > 1.0);
     assert_eq!(finite_similarity(just_above), Some(1.0));
@@ -60,7 +60,7 @@ fn belief() -> BeliefDraft {
 }
 
 /// A fake [`GraphStore`] that records committed writes and can be forced to
-/// fail — enough to unit-test the best-effort index wrapper without a live DB.
+/// fail — enough to unit-test the writer without a live DB.
 #[derive(Default)]
 struct RecordingGraphStore {
     writes: Mutex<Vec<GraphWrite>>,
@@ -199,63 +199,21 @@ impl Embedder for FailingEmbedder {
     }
 }
 
-#[derive(Default)]
-struct FailingUpsertIndex {
-    upserts: AtomicUsize,
-    removes: AtomicUsize,
-}
-impl SemanticIndex for FailingUpsertIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        self.upserts.fetch_add(1, Ordering::SeqCst);
-        Err(EpistemicError::Index("upsert failed".into()))
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        self.removes.fetch_add(1, Ordering::SeqCst);
-        Err(EpistemicError::Index("remove failed".into()))
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
+/// A 1024-wide unit vector along axis `i`: a vector a `belief-embedding` stores.
+fn axis(i: usize) -> Vec<f32> {
+    let mut v = vec![0.0; crate::tql::BELIEF_EMBEDDING_DIM];
+    v[i] = 1.0;
+    v
 }
 
-#[derive(Default)]
-struct OkIndex {
-    upserts: Mutex<Vec<ConceptId>>,
-}
-impl SemanticIndex for OkIndex {
-    fn upsert(&self, id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        self.upserts.lock().unwrap().push(id);
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        Ok(())
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
-}
-
-/// An index whose `query` surfaces one fixed candidate.
-struct OneCandidateIndex;
-impl SemanticIndex for OneCandidateIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        Ok(())
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![(ConceptId("mem/bel/vanishing".into()), 0.9)])
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
+/// Whether any op `store` committed writes a `belief-embedding`.
+fn wrote_an_embedding(store: &RecordingGraphStore) -> bool {
+    store
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|op| op.query.contains("insert $b has belief-embedding"))
 }
 
 #[tokio::test]
@@ -263,16 +221,11 @@ async fn a_retrieval_event_mismatch_names_the_event() {
     let store = Arc::new(RecordingGraphStore {
         mismatch_at: Some(|ops| ops.len() - 1),
         read_reply: vec![
-            serde_json::json!({ "id": "mem/bel/vanishing", "title": "t", "act": 1.0 }),
+            serde_json::json!({ "id": "mem/bel/vanishing", "title": "t", "act": 1.0, "sim": 0.9 }),
         ],
         ..Default::default()
     });
-    let w = MemWriter::new(
-        store,
-        Some(Arc::new(OkEmbedder)),
-        Some(Arc::new(OneCandidateIndex)),
-    )
-    .with_retrieval_provenance(true);
+    let w = vector_writer(store).with_retrieval_provenance(true);
     let msg = storage(
         w.recall(
             &ctx(),
@@ -291,36 +244,6 @@ async fn a_retrieval_event_mismatch_names_the_event() {
     }
 }
 
-/// An index whose `query` returns its scripted candidates verbatim.
-struct CandidatesIndex(Vec<(ConceptId, f32)>);
-impl SemanticIndex for CandidatesIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        Ok(())
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(self.0.clone())
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
-}
-
-/// A writer over `store` whose index surfaces `cands` as `(id, similarity)`.
-fn indexed_writer(store: Arc<RecordingGraphStore>, cands: &[(&str, f32)]) -> MemWriter {
-    let cands = cands
-        .iter()
-        .map(|(id, s)| (ConceptId((*id).into()), *s))
-        .collect();
-    MemWriter::new(
-        store,
-        Some(Arc::new(OkEmbedder)),
-        Some(Arc::new(CandidatesIndex(cands))),
-    )
-}
-
 fn present(text: &str) -> RecallQuery {
     RecallQuery {
         text: text.into(),
@@ -334,136 +257,15 @@ fn ids(chunks: &[gecko_extension_api::Chunk]) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn indexed_recall_gates_in_one_read() {
-    let names = [
-        "mem/bel/a",
-        "mem/bel/b",
-        "mem/bel/c",
-        "mem/bel/d",
-        "mem/bel/e",
-    ];
+async fn vector_recall_orders_ties_by_similarity_then_id() {
     let store = Arc::new(RecordingGraphStore {
-        read_reply: names
+        read_reply: [("mem/bel/c", 0.5), ("mem/bel/b", 0.9), ("mem/bel/a", 0.9)]
             .iter()
-            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
+            .map(|(id, sim)| serde_json::json!({ "id": id, "title": "t", "act": 1.0, "sim": sim }))
             .collect(),
         ..Default::default()
     });
-    let cands: Vec<(&str, f32)> = names.iter().map(|id| (*id, 0.5)).collect();
-    let w = indexed_writer(store.clone(), &cands);
-    let got = w
-        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
-        .await
-        .unwrap();
-    assert_eq!(got.len(), 5);
-    assert_eq!(
-        store.read_rows_calls.lock().unwrap().len(),
-        1,
-        "one read_rows"
-    );
-    assert_eq!(*store.reads.lock().unwrap(), 0, "no per-candidate read");
-}
-
-#[tokio::test]
-async fn indexed_recall_dedups_repeated_candidates() {
-    let store = Arc::new(RecordingGraphStore {
-        read_reply: vec![
-            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 }),
-            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.5 }),
-        ],
-        ..Default::default()
-    });
-    let w = indexed_writer(
-        store.clone(),
-        &[("mem/bel/a", 0.9), ("mem/bel/a", 0.8), ("mem/bel/b", 0.7)],
-    );
-    let got = w
-        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
-        .await
-        .unwrap();
-    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
-    let calls = store.read_rows_calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].len(), 2, "one row per distinct candidate");
-}
-
-/// A candidate the index scores with a non-finite similarity never reaches the
-/// gated read or the retrieval-event write, whose `similarity-score` it would break.
-#[tokio::test]
-async fn indexed_recall_drops_non_finite_similarities() {
-    let store = Arc::new(RecordingGraphStore {
-        read_reply: vec![serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 })],
-        ..Default::default()
-    });
-    let w = indexed_writer(
-        store.clone(),
-        &[
-            ("mem/bel/nan", f32::NAN),
-            ("mem/bel/inf", f32::INFINITY),
-            ("mem/bel/-inf", f32::NEG_INFINITY),
-            ("mem/bel/a", 0.5),
-        ],
-    )
-    .with_retrieval_provenance(true);
-    let got = w
-        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
-        .await
-        .unwrap();
-    assert_eq!(ids(&got), ["mem/bel/a"]);
-    assert_eq!(got[0].score, 0.5);
-    {
-        let calls = store.read_rows_calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].len(), 1, "only the finite candidate is fetched");
-    }
-    let scores: Vec<f64> = store
-        .writes
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|op| op.query.contains("similarity-score"))
-        .flat_map(|op| {
-            op.vars
-                .iter()
-                .zip(op.rows.iter().flatten())
-                .filter(|(v, _)| v.starts_with('s'))
-                .filter_map(|(_, value)| match value {
-                    gecko_extension_api::GraphValue::Double(d) => Some(*d),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(
-        scores,
-        [0.5],
-        "only the finite score is recorded as surfaced"
-    );
-
-    let store = Arc::new(RecordingGraphStore::default());
-    let w = indexed_writer(store.clone(), &[("mem/bel/nan", f32::NAN)]);
-    let got = w
-        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
-        .await
-        .unwrap();
-    assert!(got.is_empty());
-    assert!(store.read_rows_calls.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn indexed_recall_orders_ties_by_similarity_then_id() {
-    let store = Arc::new(RecordingGraphStore {
-        read_reply: ["mem/bel/c", "mem/bel/b", "mem/bel/a"]
-            .iter()
-            .map(|id| serde_json::json!({ "id": id, "title": "t", "act": 1.0 }))
-            .collect(),
-        ..Default::default()
-    });
-    let w = indexed_writer(
-        store,
-        &[("mem/bel/c", 0.5), ("mem/bel/b", 0.9), ("mem/bel/a", 0.9)],
-    );
-    let got = w
+    let got = vector_writer(store)
         .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
         .await
         .unwrap();
@@ -471,20 +273,16 @@ async fn indexed_recall_orders_ties_by_similarity_then_id() {
 }
 
 #[tokio::test]
-async fn indexed_recall_records_only_returned_chunks() {
+async fn vector_recall_records_only_returned_chunks() {
     let store = Arc::new(RecordingGraphStore {
         read_reply: vec![
-            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2 }),
-            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9 }),
-            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9, "sim": 0.8 }),
+            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5, "sim": 0.7 }),
         ],
         ..Default::default()
     });
-    let w = indexed_writer(
-        store.clone(),
-        &[("mem/bel/a", 0.9), ("mem/bel/b", 0.8), ("mem/bel/c", 0.7)],
-    )
-    .with_retrieval_provenance(true);
+    let w = vector_writer(store.clone()).with_retrieval_provenance(true);
     let ctx = ctx();
     let got = w
         .recall(&ctx, present("q"), ContextBudget { max_chunks: 1 })
@@ -512,6 +310,53 @@ async fn indexed_recall_records_only_returned_chunks() {
     assert_eq!(matched[0].1, vec![MemId::new("mem/bel/b")]);
 }
 
+/// A writer recalling through TypeDB's vector search over `store`.
+fn vector_writer(store: Arc<RecordingGraphStore>) -> MemWriter {
+    MemWriter::new(
+        store,
+        Some(Arc::new(gecko_semantic_index::StubEmbedder::new(1024))),
+    )
+}
+
+#[tokio::test]
+async fn vector_recall_refuses_a_row_without_a_finite_similarity() {
+    for row in [
+        serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0 }),
+        serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 1.0, "sim": null }),
+    ] {
+        let store = Arc::new(RecordingGraphStore {
+            read_reply: vec![row.clone()],
+            ..Default::default()
+        });
+        let err = vector_writer(store)
+            .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, EpistemicError::Storage(m) if m.contains("no finite similarity")),
+            "{row}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vector_recall_keeps_each_beliefs_best_rank() {
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 1.0, "sim": 0.1 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 2.0, "sim": 0.9 }),
+        ],
+        ..Default::default()
+    });
+    let got = vector_writer(store)
+        .recall(&ctx(), present("q"), ContextBudget { max_chunks: 5 })
+        .await
+        .unwrap();
+    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
+    assert_eq!(got[0].score, 0.9);
+}
+
 #[tokio::test]
 async fn fallback_recall_breaks_rank_ties_by_id() {
     let store = Arc::new(RecordingGraphStore {
@@ -521,7 +366,7 @@ async fn fallback_recall_breaks_rank_ties_by_id() {
             .collect(),
         ..Default::default()
     });
-    let w = MemWriter::new(store, None, None);
+    let w = MemWriter::without_embedder(store);
     let got = w
         .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
         .await
@@ -530,181 +375,60 @@ async fn fallback_recall_breaks_rank_ties_by_id() {
 }
 
 #[tokio::test]
-async fn assert_belief_survives_failing_index() {
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::LlmSynthesis)
-        .await
-        .expect("belief write must succeed even when the index fails");
-    assert_eq!(idx.upserts.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
 async fn assert_belief_survives_failing_embed() {
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(FailingEmbedder)),
-        Some(idx.clone()),
-    );
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::new(store.clone(), Some(Arc::new(FailingEmbedder)));
     w.assert_belief(&ctx(), belief(), &[], DerivationMethod::LlmSynthesis)
         .await
         .expect("belief write must succeed even when embedding fails");
-    assert_eq!(
-        idx.upserts.load(Ordering::SeqCst),
-        0,
-        "embed failed ⇒ no upsert attempt"
-    );
-    assert!(w.index_drifted(), "the unindexed belief is flagged");
+    assert!(!wrote_an_embedding(&store), "embed failed ⇒ no embedding");
 }
 
 #[tokio::test]
-async fn a_belief_write_marks_the_index_changed() {
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(Arc::new(OkIndex::default())),
-    );
-    assert!(!w.index_changed());
+async fn assert_belief_with_an_embedder_writes_its_embedding_in_its_batch() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = vector_writer(store.clone());
     w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
         .await
         .unwrap();
-    assert!(w.index_changed());
-}
-
-#[tokio::test]
-async fn reconciling_does_not_mark_the_index_changed() {
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
-    let w = MemWriter::new(graph_with_one_item(), Some(Arc::new(OkEmbedder)), Some(idx));
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!(report.added, 1, "the reconciliation changed the index");
-    assert!(!w.index_changed());
-}
-
-#[tokio::test]
-async fn writes_without_an_index_do_not_mark_it() {
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        None,
+    let calls = store.write_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "one transaction");
+    assert!(
+        calls[0]
+            .iter()
+            .any(|op| op.query.contains("insert $b has belief-embedding")),
+        "the belief and its embedding commit together"
     );
-    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
-        .await
-        .unwrap();
-    assert!(!w.index_changed());
 }
 
 #[tokio::test]
-async fn a_post_commit_index_update_that_succeeds_raises_no_drift() {
-    let drift = Arc::new(crate::IndexDrift::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(Arc::new(OkIndex::default())),
-    )
-    .with_index_drift(drift.clone());
-    w.assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
-        .await
-        .unwrap();
-    assert!(!drift.is_raised());
-}
-
-#[tokio::test]
-async fn assert_belief_with_working_index_upserts_its_vector() {
-    let idx = Arc::new(OkIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let id = w
-        .assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
-        .await
-        .unwrap();
-    assert_eq!(idx.upserts.lock().unwrap().as_slice(), &[ConceptId(id.0)]);
-}
-
-#[tokio::test]
-async fn no_index_configured_skips_embed() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()));
+async fn no_embedder_configured_writes_no_embedding() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::without_embedder(store.clone());
     let id = w
         .assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
         .await
         .unwrap();
     assert!(id.0.starts_with("mem/bel/"));
+    assert!(!wrote_an_embedding(&store));
 }
 
 #[tokio::test]
-async fn authoritative_commit_failure_fails_the_write_and_indexes_nothing() {
-    let idx = Arc::new(OkIndex::default());
+async fn authoritative_commit_failure_fails_the_write() {
     let w = MemWriter::new(
         Arc::new(RecordingGraphStore::failing()),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
+        Some(Arc::new(gecko_semantic_index::StubEmbedder::new(1024))),
     );
     let err = w
         .assert_belief(&ctx(), belief(), &[], DerivationMethod::TypeJoin)
         .await
         .expect_err("a failed graph commit must fail the write");
     assert!(matches!(err, EpistemicError::Storage(_)));
-    assert_eq!(idx.upserts.lock().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn supersede_survives_a_failing_remove() {
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let old = MemId::new("mem/bel/OLD");
-    w.supersede(
-        &ctx(),
-        old.clone(),
-        belief(),
-        "found contradicting evidence",
-        SupersedeMode::WorldChange,
-    )
-    .await
-    .map(|s| s.id)
-    .expect("supersede must succeed even when the index errors");
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn supersede_without_embedder_never_removes() {
-    // Old-vector remove is gated on BOTH embedder+index.
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        None, // no embedder
-        Some(idx.clone()),
-    );
-    w.supersede(
-        &ctx(),
-        MemId::new("mem/bel/OLD"),
-        belief(),
-        "reason",
-        SupersedeMode::WorldChange,
-    )
-    .await
-    .map(|s| s.id)
-    .unwrap();
-    assert_eq!(
-        idx.removes.load(Ordering::SeqCst),
-        0,
-        "no embedder ⇒ no remove attempt (matches upsert gating)"
-    );
 }
 
 #[tokio::test]
 async fn contest_rejects_fewer_than_two_claims() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()));
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()));
     let e = w
         .contest(&ctx(), &[MemId::new("mem/bel/x")])
         .await
@@ -715,7 +439,7 @@ async fn contest_rejects_fewer_than_two_claims() {
 #[tokio::test]
 async fn contest_refuses_a_repeated_claim() {
     let store = Arc::new(RecordingGraphStore::default());
-    let w = MemWriter::without_index(store.clone());
+    let w = MemWriter::without_embedder(store.clone());
     let a = MemId::new("mem/bel/a");
     let e = w
         .contest(&ctx(), &[a.clone(), MemId::new("mem/bel/b"), a])
@@ -774,7 +498,7 @@ fn id_matching_ops_require_exactly_one_row() {
 
 #[test]
 fn belief_ops_reports_the_derivation_index() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()))
         .with_retrieval_provenance(true);
     let id = MemId::new("mem/bel/1");
     let ev = [MemId::new("mem/ep/1")];
@@ -819,7 +543,7 @@ fn link_op(ops: &[GraphWrite]) -> usize {
 
 /// A writer whose every write fails with a row-count mismatch at `at(ops)`.
 fn mismatching_writer(at: fn(&[GraphWrite]) -> usize) -> MemWriter {
-    MemWriter::without_index(Arc::new(RecordingGraphStore {
+    MemWriter::without_embedder(Arc::new(RecordingGraphStore {
         mismatch_at: Some(at),
         ..Default::default()
     }))
@@ -900,7 +624,7 @@ async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
 
 #[tokio::test]
 async fn a_refusal_whose_re_read_row_lacks_its_state_is_an_error_with_context() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore {
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore {
         mismatch_at: Some(link_op),
         read_reply: vec![serde_json::json!({})],
         ..Default::default()
@@ -1101,7 +825,7 @@ mod edges {
     }
 
     fn writer_over(store: &Arc<RecordingGraphStore>) -> Arc<MemWriter> {
-        Arc::new(MemWriter::without_index(store.clone()).with_belief_edges(registry()))
+        Arc::new(MemWriter::without_embedder(store.clone()).with_belief_edges(registry()))
     }
 
     fn s(v: &str) -> GraphValue {
@@ -1383,13 +1107,12 @@ mod edges {
     }
 
     #[tokio::test]
-    async fn a_bound_edge_writer_marks_the_index_changed() {
+    async fn a_bound_edge_writer_commits_the_embedding_with_the_belief_and_edges() {
         let store = passing_store();
         let w = Arc::new(
             MemWriter::new(
                 store.clone(),
-                Some(Arc::new(OkEmbedder)),
-                Some(Arc::new(OkIndex::default())),
+                Some(Arc::new(gecko_semantic_index::StubEmbedder::new(1024))),
             )
             .with_belief_edges(registry()),
         );
@@ -1403,7 +1126,14 @@ mod edges {
         )
         .await
         .expect("a valid belief with edges is written");
-        assert!(w.index_changed());
+        let calls = store.write_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one transaction");
+        assert!(
+            calls[0]
+                .iter()
+                .any(|op| op.query.contains("insert $b has belief-embedding")),
+            "the embedding commits with the belief and its edges"
+        );
     }
 
     #[tokio::test]
@@ -1452,11 +1182,13 @@ mod edges {
     async fn empty_edges_matches_assert_belief() {
         let run = |edges: bool| async move {
             let store = passing_store();
-            let idx = Arc::new(OkIndex::default());
             let w = Arc::new(
-                MemWriter::new(store.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()))
-                    .with_retrieval_provenance(true)
-                    .with_belief_edges(registry()),
+                MemWriter::new(
+                    store.clone(),
+                    Some(Arc::new(gecko_semantic_index::StubEmbedder::new(1024))),
+                )
+                .with_retrieval_provenance(true)
+                .with_belief_edges(registry()),
             );
             if edges {
                 w.edge_writer_for("probe-ext")
@@ -1476,14 +1208,13 @@ mod edges {
                     .unwrap();
             }
             let ops = queries(&store.writes.lock().unwrap());
-            let upserts = idx.upserts.lock().unwrap().len();
-            (ops, upserts)
+            (ops, wrote_an_embedding(&store))
         };
-        let (edge_ops, edge_upserts) = run(true).await;
-        let (plain_ops, plain_upserts) = run(false).await;
+        let (edge_ops, edge_embedded) = run(true).await;
+        let (plain_ops, plain_embedded) = run(false).await;
         assert_eq!(edge_ops, plain_ops);
-        assert_eq!(edge_upserts, 1);
-        assert_eq!(plain_upserts, 1);
+        assert!(edge_embedded);
+        assert!(plain_embedded);
     }
 
     #[test]
@@ -1753,7 +1484,7 @@ mod edges {
         use gecko_extension_api::WritePolicy;
         let store = passing_store();
         let w = Arc::new(
-            MemWriter::without_index(store.clone())
+            MemWriter::without_embedder(store.clone())
                 .with_belief_edges(registry())
                 .with_write_policy(WritePolicy::Agent),
         );
@@ -1777,214 +1508,6 @@ mod edges {
     }
 }
 
-/// The pre-filter the scripted graphs' rows carry: `agent-1`'s, private.
-fn agent_1_private() -> FilterMeta {
-    FilterMeta {
-        owner: ActorId::new("agent-1"),
-        visibility: Visibility::Private,
-        belief_state: gecko_extension_api::BeliefState::Asserted,
-        valid_from: chrono::Utc::now(),
-    }
-}
-
-/// An index with a configurable model id that either lists what it holds or
-/// manages itself (`held() == None`), recording resets and upserts — for the
-/// reconciliation branches the real `HnswIndex` never takes. Its initial ids hold
-/// [`agent_1_private`] pre-filters.
-struct ScriptedIndex {
-    model: &'static str,
-    self_managed: bool,
-    live: Mutex<std::collections::HashMap<ConceptId, FilterMeta>>,
-    resets: AtomicUsize,
-    upserts: AtomicUsize,
-}
-impl ScriptedIndex {
-    fn new(model: &'static str, self_managed: bool, live: &[&str]) -> Self {
-        Self {
-            model,
-            self_managed,
-            live: Mutex::new(
-                live.iter()
-                    .map(|id| (ConceptId((*id).into()), agent_1_private()))
-                    .collect(),
-            ),
-            resets: AtomicUsize::new(0),
-            upserts: AtomicUsize::new(0),
-        }
-    }
-}
-impl SemanticIndex for ScriptedIndex {
-    fn upsert(&self, id: ConceptId, _v: &[f32], m: FilterMeta) -> Result<()> {
-        self.upserts.fetch_add(1, Ordering::SeqCst);
-        self.live.lock().unwrap().insert(id, m);
-        Ok(())
-    }
-    fn remove(&self, id: ConceptId) -> Result<()> {
-        self.live.lock().unwrap().remove(&id);
-        Ok(())
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        self.model
-    }
-    fn held(&self) -> Option<std::collections::HashMap<ConceptId, FilterMeta>> {
-        (!self.self_managed).then(|| self.live.lock().unwrap().clone())
-    }
-    fn len(&self) -> usize {
-        self.live.lock().unwrap().len()
-    }
-    fn reset(&self) {
-        self.resets.fetch_add(1, Ordering::SeqCst);
-        self.live.lock().unwrap().clear();
-    }
-}
-
-/// A graph whose enumerate reads return one belief row, `mem/bel/live`.
-fn graph_with_one_item() -> Arc<RecordingGraphStore> {
-    Arc::new(RecordingGraphStore {
-        read_reply: vec![serde_json::json!({
-            "id": "mem/bel/live", "text": "a claim", "owner": "agent-1", "vis": "private"
-        })],
-        ..Default::default()
-    })
-}
-
-#[tokio::test]
-async fn reconcile_rebuilds_an_index_built_for_another_model() {
-    let idx = Arc::new(ScriptedIndex::new("another-model", false, &["mem/bel/old"]));
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!(
-        idx.resets.load(Ordering::SeqCst),
-        1,
-        "a model change resets"
-    );
-    assert_eq!(
-        idx.ids(),
-        Some([ConceptId("mem/bel/live".into())].into_iter().collect())
-    );
-    assert_eq!((report.added, report.removed), (1, 1));
-}
-
-#[tokio::test]
-async fn reconcile_leaves_a_populated_self_managed_index_alone() {
-    let idx = Arc::new(ScriptedIndex::new(
-        "test-embedder",
-        true,
-        &["mem/bel/other"],
-    ));
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!(idx.resets.load(Ordering::SeqCst), 0);
-    assert_eq!(idx.len(), 1, "nothing embedded or removed");
-    assert_eq!((report.added, report.removed), (0, 0));
-}
-
-#[tokio::test]
-async fn reconcile_fills_an_empty_self_managed_index() {
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", true, &[]));
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!(idx.len(), 1, "the graph's item was embedded");
-    assert_eq!((report.added, report.removed), (1, 0));
-}
-
-/// A reconciliation that could not embed an item reports it and raises the drift
-/// flag, so a host knows to reconcile again; one that leaves the index in step
-/// raises nothing.
-#[tokio::test]
-async fn reconcile_reports_what_it_could_not_index_and_raises_drift() {
-    let drift = Arc::new(crate::IndexDrift::default());
-    let idx = Arc::new(ScriptedIndex::new("failing-embedder", false, &[]));
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(FailingEmbedder)),
-        Some(idx.clone()),
-    )
-    .with_index_drift(drift.clone());
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.failures), (0, 1));
-    assert!(drift.take(), "the missing item is flagged");
-
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    )
-    .with_index_drift(drift.clone());
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.failures), (1, 0));
-    assert!(!drift.is_raised());
-}
-
-/// A graph whose every read first lets a concurrent run index a belief it commits
-/// after this read, then answers with `mem/bel/live` only.
-struct RacingGraph {
-    index: Arc<ScriptedIndex>,
-    inner: Arc<RecordingGraphStore>,
-}
-#[async_trait]
-impl GraphStore for RacingGraph {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
-        self.inner.write(ops).await
-    }
-}
-#[async_trait]
-impl GraphReader for RacingGraph {
-    async fn read(
-        &self,
-        query: &str,
-        vars: &[String],
-        row: &[gecko_extension_api::GraphValue],
-    ) -> Result<Vec<Value>> {
-        self.index.upsert(
-            ConceptId("mem/bel/concurrent".into()),
-            &[0.1, 0.2, 0.3],
-            FilterMeta {
-                owner: ActorId::new("agent-1"),
-                visibility: Visibility::Private,
-                belief_state: gecko_extension_api::BeliefState::Asserted,
-                valid_from: chrono::Utc::now(),
-            },
-        )?;
-        self.inner.read(query, vars, row).await
-    }
-}
-
-/// Regression test: a belief another run indexes while the graph is enumerated is
-/// not taken for a stale id and removed.
-#[tokio::test]
-async fn reconcile_keeps_a_belief_indexed_during_the_graph_read() {
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
-    let graph = Arc::new(RacingGraph {
-        index: idx.clone(),
-        inner: graph_with_one_item(),
-    });
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    w.reconcile_index().await.unwrap();
-    let held = idx.ids().unwrap();
-    assert!(
-        held.contains(&ConceptId("mem/bel/concurrent".into())),
-        "{held:?}"
-    );
-    assert!(held.contains(&ConceptId("mem/bel/live".into())), "{held:?}");
-}
-
 #[test]
 fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch() {
     let eff = chrono::DateTime::parse_from_rfc3339("2026-03-01T00:00:00Z")
@@ -1998,7 +1521,7 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
         crate::tql::SupersedeResolution::WorldChange { eff },
     );
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
-    assert_eq!(expectations, vec![Some(1), Some(1), None, None]);
+    assert_eq!(expectations, vec![Some(1), Some(1), None, None, None]);
     let link = &ops[crate::tql::SUPERSESSION_LINK_OP];
     assert!(link.query.contains("insert supersession"), "{}", link.query);
     assert!(
@@ -2042,6 +1565,11 @@ fn supersession_ops_guard_the_link_and_close_the_old_intervals_in_the_same_batch
     assert_eq!(
         ops[3],
         crate::tql::close_validity_from_op(&MemId::new("mem/bel/old"), eff)
+    );
+    assert_eq!(
+        ops[4],
+        crate::tql::drop_embedding_if_ended_op(&MemId::new("mem/bel/old")),
+        "the embedding pair's delete follows the truncate and close"
     );
 }
 
@@ -2160,7 +1688,7 @@ async fn supersede_against_stale_rows(state: Option<&'static str>) -> EpistemicE
         state,
         rows: Mutex::new(vec![vec![(eff - chrono::Duration::days(30), None)], vec![]]),
     });
-    let w = MemWriter::new(graph, None, None);
+    let w = MemWriter::new(graph, None);
     let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, eff);
     w.supersede(
         &run,
@@ -2204,7 +1732,7 @@ fn retraction_ops_expectations() {
     let built = crate::tql::retraction_ops(&ctx, &id, Some("wrong host"));
     let ops = &built.ops;
     let stamps = crate::tql::run_stamp_ops(&ctx);
-    let mut want = vec![None, None, Some(1), Some(1), None];
+    let mut want = vec![None, None, Some(1), Some(1), None, None];
     want.extend(stamps.iter().map(|o| o.expect_rows));
     let expectations: Vec<Option<usize>> = ops.iter().map(|o| o.expect_rows).collect();
     assert_eq!(expectations, want);
@@ -2217,6 +1745,7 @@ fn retraction_ops_expectations() {
         "the link carries the skew guard"
     );
     assert!(ops.contains(&crate::tql::close_open_validity_op(&id)));
+    assert!(ops.contains(&crate::tql::drop_embedding_op(&id)));
     assert_eq!(
         ops[ops.len() - stamps.len()..],
         stamps[..],
@@ -2251,42 +1780,12 @@ fn retraction_ops_expectations() {
 }
 
 #[tokio::test]
-async fn retract_survives_a_failing_remove() {
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let radius = w
-        .retract(&ctx(), MemId::new("mem/bel/OLD"), Some("wrong"))
-        .await
-        .expect("retract must succeed even when the index errors");
-    assert!(radius.is_empty());
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn retract_without_embedder_never_removes() {
-    let idx = Arc::new(FailingUpsertIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        None,
-        Some(idx.clone()),
-    );
-    w.retract(&ctx(), MemId::new("mem/bel/OLD"), None)
-        .await
-        .unwrap();
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn a_failed_blast_radius_read_says_the_retraction_committed() {
     let store = Arc::new(RecordingGraphStore {
         fail_read: true,
         ..Default::default()
     });
-    let w = MemWriter::new(store.clone(), None, None);
+    let w = MemWriter::new(store.clone(), None);
     let err = w
         .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
         .await
@@ -2309,7 +1808,7 @@ async fn a_refused_retract_names_the_id_and_reads_no_dependents() {
         mismatch_at: Some(link_op),
         ..Default::default()
     });
-    let w = MemWriter::new(store.clone(), None, None);
+    let w = MemWriter::new(store.clone(), None);
     let err = w
         .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
         .await
@@ -2337,7 +1836,7 @@ async fn retract_sorts_and_dedups_the_blast_radius() {
         ],
         ..Default::default()
     });
-    let w = MemWriter::new(store, None, None);
+    let w = MemWriter::new(store, None);
     let radius = w
         .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
         .await
@@ -2348,7 +1847,7 @@ async fn retract_sorts_and_dedups_the_blast_radius() {
     );
 }
 
-// ── The index hooks keep the async runtime unblocked ─────────────────────────
+// ── Embedding keeps the async runtime unblocked ──────────────────────────────
 
 /// Spawns a task that counts the ticks of a 5 ms interval: it can only count while
 /// the runtime gets to run it.
@@ -2366,34 +1865,18 @@ fn probe() -> Arc<AtomicUsize> {
     ticks
 }
 
-/// Waits up to 5 s for `done`, checking every 10 ms.
-async fn eventually(done: impl Fn() -> bool) -> bool {
-    for _ in 0..500 {
-        if done() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    done()
-}
-
 fn ms(n: u64) -> std::time::Duration {
     std::time::Duration::from_millis(n)
 }
 
-/// An embedder that blocks its thread for `delay`, then succeeds or fails.
+/// An embedder that blocks its thread for `delay`, then returns a storable vector.
 struct SlowEmbedder {
     delay: std::time::Duration,
-    fail: bool,
 }
 impl SlowEmbedder {
     fn embed(&self) -> Result<Vec<f32>> {
         std::thread::sleep(self.delay);
-        if self.fail {
-            Err(EpistemicError::Embedding("slow and broken".into()))
-        } else {
-            Ok(vec![0.1, 0.2, 0.3])
-        }
+        Ok(axis(0))
     }
 }
 impl Embedder for SlowEmbedder {
@@ -2401,7 +1884,7 @@ impl Embedder for SlowEmbedder {
         "test-embedder"
     }
     fn dim(&self) -> usize {
-        3
+        crate::tql::BELIEF_EMBEDDING_DIM
     }
     fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
         self.embed()
@@ -2420,7 +1903,7 @@ impl Embedder for PanickingEmbedder {
         "test-embedder"
     }
     fn dim(&self) -> usize {
-        3
+        crate::tql::BELIEF_EMBEDDING_DIM
     }
     fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
         std::thread::sleep(self.delay);
@@ -2432,61 +1915,16 @@ impl Embedder for PanickingEmbedder {
     }
 }
 
-/// An index whose `remove` blocks its thread for `delay` (and fails when `fail`),
-/// and whose `upsert` records the id.
-#[derive(Default)]
-struct SlowRemoveIndex {
-    delay: std::time::Duration,
-    fail: bool,
-    removes: AtomicUsize,
-    upserts: Mutex<Vec<ConceptId>>,
-}
-impl SemanticIndex for SlowRemoveIndex {
-    fn upsert(&self, id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        self.upserts.lock().unwrap().push(id);
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        std::thread::sleep(self.delay);
-        self.removes.fetch_add(1, Ordering::SeqCst);
-        if self.fail {
-            Err(EpistemicError::Index("remove failed".into()))
-        } else {
-            Ok(())
-        }
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
-}
-
-fn writer_over(
-    emb: impl Embedder + 'static,
-    idx: Arc<dyn SemanticIndex>,
-) -> (MemWriter, Arc<IndexDrift>) {
-    let drift = Arc::new(IndexDrift::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore::default()),
-        Some(Arc::new(emb)),
-        Some(idx),
-    )
-    .with_index_drift(Arc::clone(&drift));
-    (w, drift)
+/// A writer with embedder `emb` over a fresh recording store, and that store.
+fn writer_over(emb: impl Embedder + 'static) -> (MemWriter, Arc<RecordingGraphStore>) {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::new(store.clone(), Some(Arc::new(emb)));
+    (w, store)
 }
 
 #[tokio::test]
-async fn a_slow_index_update_leaves_other_tasks_running() {
-    let idx = Arc::new(OkIndex::default());
-    let (w, _) = writer_over(
-        SlowEmbedder {
-            delay: ms(300),
-            fail: false,
-        },
-        idx.clone(),
-    );
+async fn a_slow_write_embed_leaves_other_tasks_running() {
+    let (w, store) = writer_over(SlowEmbedder { delay: ms(300) });
     let ticks = probe();
     w.assert_belief(&ctx(), belief(), &[], LlmSynthesis)
         .await
@@ -2496,19 +1934,12 @@ async fn a_slow_index_update_leaves_other_tasks_running() {
         seen >= 5,
         "the probe ticked {seen} times beside a 300 ms embed"
     );
-    assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
+    assert!(wrote_an_embedding(&store), "the embedding is written");
 }
 
 #[tokio::test]
-async fn a_slow_supersede_leaves_other_tasks_running() {
-    let idx = Arc::new(OkIndex::default());
-    let (w, _) = writer_over(
-        SlowEmbedder {
-            delay: ms(300),
-            fail: false,
-        },
-        idx.clone(),
-    );
+async fn a_slow_supersede_embed_leaves_other_tasks_running() {
+    let (w, store) = writer_over(SlowEmbedder { delay: ms(300) });
     let ticks = probe();
     w.supersede(
         &ctx(),
@@ -2525,193 +1956,34 @@ async fn a_slow_supersede_leaves_other_tasks_running() {
         seen >= 5,
         "the probe ticked {seen} times beside a 300 ms embed"
     );
-    assert_eq!(idx.upserts.lock().unwrap().len(), 1, "read-your-write");
-}
-
-#[tokio::test]
-async fn a_slow_retract_leaves_other_tasks_running() {
-    let idx = Arc::new(SlowRemoveIndex {
-        delay: ms(300),
-        ..Default::default()
-    });
-    let (w, _) = writer_over(OkEmbedder, idx.clone());
-    let ticks = probe();
-    w.retract(&ctx(), MemId::new("mem/bel/OLD"), None)
-        .await
-        .unwrap();
-    let seen = ticks.load(Ordering::SeqCst);
     assert!(
-        seen >= 5,
-        "the probe ticked {seen} times beside a 300 ms remove"
-    );
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn a_dropped_write_still_raises_drift_when_its_update_fails() {
-    let (w, drift) = writer_over(
-        SlowEmbedder {
-            delay: ms(200),
-            fail: true,
-        },
-        Arc::new(OkIndex::default()),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the failed update raised no drift"
+        wrote_an_embedding(&store),
+        "the successor's embedding is written"
     );
 }
 
 #[tokio::test]
-async fn a_dropped_write_is_still_indexed() {
-    let idx = Arc::new(OkIndex::default());
-    let (w, drift) = writer_over(
-        SlowEmbedder {
-            delay: ms(200),
-            fail: false,
-        },
-        idx.clone(),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    // The update landed after that reconciliation, so it flags the index again.
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the late update raised no drift"
-    );
-}
-
-#[tokio::test]
-async fn a_dropped_supersede_still_indexes_the_new_belief() {
-    // Dropped inside the slow remove: a supersede that removed and indexed in two
-    // separate steps would never index the new belief.
-    let idx = Arc::new(SlowRemoveIndex {
-        delay: ms(200),
-        ..Default::default()
-    });
-    let (w, drift) = writer_over(OkEmbedder, idx.clone());
-    let c = ctx();
-    tokio::select! {
-        _ = w.supersede(
-            &c,
-            MemId::new("mem/bel/OLD"),
-            belief(),
-            "newer",
-            SupersedeMode::WorldChange,
-        ) => {
-            panic!("finished")
-        }
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(eventually(|| idx.upserts.lock().unwrap().len() == 1).await);
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the late update raised no drift"
-    );
-}
-
-#[tokio::test]
-async fn a_dropped_retract_still_removes_the_vector() {
-    let idx = Arc::new(SlowRemoveIndex {
-        delay: ms(200),
-        ..Default::default()
-    });
-    let (w, _) = writer_over(OkEmbedder, idx.clone());
-    let c = ctx();
-    tokio::select! {
-        _ = w.retract(&c, MemId::new("mem/bel/OLD"), None) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    assert!(eventually(|| idx.removes.load(Ordering::SeqCst) == 1).await);
-}
-
-#[tokio::test]
-async fn a_hook_that_panics_after_its_caller_left_raises_drift() {
-    let (w, drift) = writer_over(
-        PanickingEmbedder { delay: ms(200) },
-        Arc::new(OkIndex::default()),
-    );
-    let c = ctx();
-    tokio::select! {
-        _ = w.assert_belief(&c, belief(), &[], LlmSynthesis) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    // The caller's guard flags the index at once; a reconciliation starting now
-    // takes the flag while the update is still on its way.
-    assert!(drift.take(), "the abandoned caller raised no drift");
-    assert!(
-        eventually(|| drift.is_raised()).await,
-        "the panicking update raised no drift"
-    );
-}
-
-#[tokio::test]
-async fn a_hook_that_panics_raises_drift_and_the_write_succeeds() {
-    let (w, drift) = writer_over(
-        PanickingEmbedder { delay: ms(0) },
-        Arc::new(OkIndex::default()),
-    );
+async fn a_write_whose_embed_panics_commits_without_an_embedding() {
+    let (w, store) = writer_over(PanickingEmbedder { delay: ms(0) });
     w.assert_belief(&ctx(), belief(), &[], LlmSynthesis)
         .await
-        .expect("a panicking index update never fails the write");
-    assert!(drift.is_raised());
+        .expect("a panicking embed never fails the write");
+    assert_eq!(store.write_calls.lock().unwrap().len(), 1);
+    assert!(!wrote_an_embedding(&store));
 }
 
 #[tokio::test]
-async fn supersede_indexes_the_new_belief_when_the_remove_fails() {
-    // Regression: a failed remove does not stop the new belief being indexed.
-    let idx = Arc::new(SlowRemoveIndex {
-        fail: true,
-        ..Default::default()
-    });
-    let (w, drift) = writer_over(OkEmbedder, idx.clone());
-    w.supersede(
-        &ctx(),
-        MemId::new("mem/bel/OLD"),
-        belief(),
-        "newer",
-        SupersedeMode::WorldChange,
-    )
-    .await
-    .map(|s| s.id)
-    .unwrap();
-    assert_eq!(idx.removes.load(Ordering::SeqCst), 1);
-    assert_eq!(idx.upserts.lock().unwrap().len(), 1);
-    assert!(drift.is_raised());
-}
-
-#[tokio::test]
-async fn a_future_world_change_applied_as_a_correction_drops_the_old_vector() {
+async fn a_future_world_change_applied_as_a_correction_drops_the_old_embedding() {
     // The old belief's row starts at `eff`, so the world change is applied as a
-    // correction that closes every row: old holds at no time and loses its vector.
+    // correction that closes every row: old holds at no time and loses its pair in
+    // the same transaction.
     let c = ctx();
     let eff = c.occurred_at + chrono::Duration::days(1);
-    let idx = Arc::new(SlowRemoveIndex::default());
-    let w = MemWriter::new(
-        Arc::new(RecordingGraphStore {
-            read_reply: vec![serde_json::json!({ "vf": eff.to_rfc3339() })],
-            ..Default::default()
-        }),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![serde_json::json!({ "vf": eff.to_rfc3339() })],
+        ..Default::default()
+    });
+    let w = vector_writer(store.clone());
     let applied = w
         .supersede(
             &c,
@@ -2727,31 +1999,12 @@ async fn a_future_world_change_applied_as_a_correction_drops_the_old_vector() {
         .unwrap()
         .mode;
     assert_eq!(applied, SupersedeMode::Correction);
-    assert_eq!(
-        idx.removes.load(Ordering::SeqCst),
-        1,
-        "old's vector is dropped"
+    let calls = store.write_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "one transaction");
+    assert!(
+        calls[0].contains(&crate::tql::drop_embedding_op(&MemId::new("mem/bel/OLD"))),
+        "old's embedding pair is dropped"
     );
-}
-
-/// An index whose `query` blocks its thread for `delay` and finds nothing.
-struct SlowQueryIndex {
-    delay: std::time::Duration,
-}
-impl SemanticIndex for SlowQueryIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        Ok(())
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        std::thread::sleep(self.delay);
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        "test-embedder"
-    }
 }
 
 fn recall_query() -> RecallQuery {
@@ -2764,13 +2017,7 @@ fn recall_query() -> RecallQuery {
 
 #[tokio::test]
 async fn a_slow_query_embed_leaves_other_tasks_running() {
-    let (w, _) = writer_over(
-        SlowEmbedder {
-            delay: ms(300),
-            fail: false,
-        },
-        Arc::new(OkIndex::default()),
-    );
+    let (w, _) = writer_over(SlowEmbedder { delay: ms(300) });
     let ticks = probe();
     w.recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
         .await
@@ -2783,309 +2030,13 @@ async fn a_slow_query_embed_leaves_other_tasks_running() {
 }
 
 #[tokio::test]
-async fn a_slow_index_query_leaves_other_tasks_running() {
-    let (w, _) = writer_over(OkEmbedder, Arc::new(SlowQueryIndex { delay: ms(300) }));
-    let ticks = probe();
-    w.recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
-        .await
-        .unwrap();
-    let seen = ticks.load(Ordering::SeqCst);
-    assert!(
-        seen >= 5,
-        "the probe ticked {seen} times beside a 300 ms query"
-    );
-}
-
-#[tokio::test]
 async fn a_recall_whose_embed_panics_is_an_index_error() {
-    let (w, _) = writer_over(
-        PanickingEmbedder { delay: ms(0) },
-        Arc::new(OkIndex::default()),
-    );
+    let (w, _) = writer_over(PanickingEmbedder { delay: ms(0) });
     let err = w
         .recall(&ctx(), recall_query(), ContextBudget { max_chunks: 1 })
         .await
         .expect_err("a panicking embed fails recall");
     assert!(matches!(err, EpistemicError::Index(_)), "{err:?}");
-}
-
-/// An index whose id and length reads block their thread for `delay` (or panic),
-/// and that counts every change made to it.
-#[derive(Default)]
-struct SlowReadIndex {
-    delay: std::time::Duration,
-    model: &'static str,
-    /// The ids `held` lists, each with an [`agent_1_private`] pre-filter; `None` is
-    /// an index that does not track its ids.
-    ids: Option<HashSet<ConceptId>>,
-    panic: bool,
-    changes: AtomicUsize,
-    len_reads: AtomicUsize,
-}
-impl SlowReadIndex {
-    fn read(&self) {
-        std::thread::sleep(self.delay);
-        if self.panic {
-            panic!("the index panicked")
-        }
-    }
-}
-impl SemanticIndex for SlowReadIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<()> {
-        self.changes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn upsert_many(&self, _items: Vec<(ConceptId, Vec<f32>, FilterMeta)>) -> Result<()> {
-        self.changes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<()> {
-        self.changes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn remove_many(&self, _ids: Vec<ConceptId>) -> Result<()> {
-        self.changes.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-    fn held(&self) -> Option<std::collections::HashMap<ConceptId, FilterMeta>> {
-        self.read();
-        self.ids.as_ref().map(|ids| {
-            ids.iter()
-                .map(|id| (id.clone(), agent_1_private()))
-                .collect()
-        })
-    }
-    fn query(&self, _v: &[f32], _k: usize, _p: &FilterMeta) -> Result<Vec<(ConceptId, f32)>> {
-        Ok(vec![])
-    }
-    fn model_id(&self) -> &str {
-        self.model
-    }
-    fn len(&self) -> usize {
-        self.len_reads.fetch_add(1, Ordering::SeqCst);
-        self.read();
-        0
-    }
-    fn reset(&self) {
-        self.changes.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-#[tokio::test]
-async fn an_index_without_ids_is_asked_its_length_once_per_read() {
-    let idx = Arc::new(SlowReadIndex {
-        model: "test-embedder",
-        ids: None,
-        ..Default::default()
-    });
-    let (w, _) = writer_over(OkEmbedder, idx.clone());
-    w.reconcile_index().await.unwrap();
-    // Once in the first read, once after the rebuild.
-    assert_eq!(idx.len_reads.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn an_index_that_tracks_its_ids_is_not_asked_its_length() {
-    let idx = Arc::new(SlowReadIndex {
-        model: "test-embedder",
-        ids: Some(HashSet::new()),
-        ..Default::default()
-    });
-    let (w, _) = writer_over(OkEmbedder, idx.clone());
-    w.reconcile_index().await.unwrap();
-    assert_eq!(idx.len_reads.load(Ordering::SeqCst), 0);
-}
-
-async fn reconcile_beside_a_probe(idx: SlowReadIndex) -> usize {
-    let (w, _) = writer_over(OkEmbedder, Arc::new(idx));
-    let ticks = probe();
-    w.reconcile_index().await.unwrap();
-    ticks.load(Ordering::SeqCst)
-}
-
-#[tokio::test]
-async fn reconciling_a_slow_index_leaves_other_tasks_running() {
-    let seen = reconcile_beside_a_probe(SlowReadIndex {
-        delay: ms(300),
-        model: "test-embedder",
-        ids: Some(HashSet::new()),
-        ..Default::default()
-    })
-    .await;
-    assert!(
-        seen >= 5,
-        "the probe ticked {seen} times beside a 300 ms read"
-    );
-}
-
-#[tokio::test]
-async fn rebuilding_a_slow_index_leaves_other_tasks_running() {
-    let seen = reconcile_beside_a_probe(SlowReadIndex {
-        delay: ms(300),
-        model: "another-model",
-        ..Default::default()
-    })
-    .await;
-    assert!(
-        seen >= 5,
-        "the probe ticked {seen} times beside a 300 ms read"
-    );
-}
-
-#[tokio::test]
-async fn reconciling_a_slow_index_without_ids_leaves_other_tasks_running() {
-    let seen = reconcile_beside_a_probe(SlowReadIndex {
-        delay: ms(300),
-        model: "test-embedder",
-        ids: None,
-        ..Default::default()
-    })
-    .await;
-    assert!(
-        seen >= 5,
-        "the probe ticked {seen} times beside a 300 ms read"
-    );
-}
-
-#[tokio::test]
-async fn a_panicking_first_read_leaves_the_index_alone() {
-    let idx = Arc::new(SlowReadIndex {
-        model: "test-embedder",
-        ids: Some(HashSet::new()),
-        panic: true,
-        ..Default::default()
-    });
-    let (w, drift) = writer_over(OkEmbedder, idx.clone());
-    drift.take();
-    let report = w
-        .reconcile_index()
-        .await
-        .expect("an index failure is reported, not returned");
-    assert_eq!(report.failures, 1, "{report:?}");
-    assert_eq!(
-        idx.changes.load(Ordering::SeqCst),
-        0,
-        "the index was changed"
-    );
-    assert!(drift.is_raised());
-}
-
-#[tokio::test]
-async fn writes_without_an_index_succeed_and_raise_no_drift() {
-    // Regression: with either half of the index stack missing, no hook runs.
-    type IndexStack = (Option<Arc<dyn Embedder>>, Option<Arc<dyn SemanticIndex>>);
-    let stacks: [IndexStack; 2] = [
-        (Some(Arc::new(PanickingEmbedder { delay: ms(0) })), None),
-        (None, Some(Arc::new(SlowRemoveIndex::default()))),
-    ];
-    for (emb, idx) in stacks {
-        let drift = Arc::new(IndexDrift::default());
-        let w = MemWriter::new(Arc::new(RecordingGraphStore::default()), emb, idx)
-            .with_index_drift(Arc::clone(&drift));
-        let c = ctx();
-        let now = chrono::Utc::now();
-        w.observe(
-            &c,
-            gecko_extension_api::EpisodeDraft {
-                text: "seen".into(),
-                event_time: now,
-                ingest_time: now,
-            },
-        )
-        .await
-        .unwrap();
-        w.assert_belief(&c, belief(), &[], LlmSynthesis)
-            .await
-            .unwrap();
-        w.supersede(
-            &c,
-            MemId::new("mem/bel/OLD"),
-            belief(),
-            "newer",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .map(|s| s.id)
-        .unwrap();
-        w.retract(&c, MemId::new("mem/bel/OLD"), None)
-            .await
-            .unwrap();
-        assert!(!drift.is_raised());
-    }
-}
-
-// ── Index membership follows world-time windows ──────────────────────────────
-
-/// A graph that stamps every write at a fixed instant and answers each read by its
-/// query text: the read of a belief's currently believed rows with `rows`, the belief
-/// enumeration with those of `beliefs` whose window has not ended at the read's
-/// `$now`, and every other read with nothing.
-struct WindowedGraph {
-    stamp: gecko_extension_api::DateTime,
-    /// `(valid-from, valid-to)` of each currently believed row of the superseded belief.
-    rows: Vec<(
-        gecko_extension_api::DateTime,
-        Option<gecko_extension_api::DateTime>,
-    )>,
-    /// `(id, valid-to)` of each belief with a currently believed row.
-    beliefs: Mutex<Vec<(String, Option<gecko_extension_api::DateTime>)>>,
-    /// The belief id bound by each read of currently believed rows, in order.
-    rows_read: Mutex<Vec<String>>,
-}
-#[async_trait]
-impl GraphStore for WindowedGraph {
-    async fn write(&self, _ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
-        Ok(Some(self.stamp))
-    }
-}
-#[async_trait]
-impl GraphReader for WindowedGraph {
-    async fn read(
-        &self,
-        query: &str,
-        vars: &[String],
-        row: &[gecko_extension_api::GraphValue],
-    ) -> Result<Vec<Value>> {
-        if query.contains("\"vt\"") {
-            let bid = vars
-                .iter()
-                .position(|v| v == "bid")
-                .and_then(|i| match &row[i] {
-                    gecko_extension_api::GraphValue::String(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .expect("the rows read binds $bid");
-            self.rows_read.lock().unwrap().push(bid);
-            return Ok(self
-                .rows
-                .iter()
-                .map(|(vf, vt)| {
-                    serde_json::json!({ "vf": vf.to_rfc3339(), "vt": vt.map(|t| t.to_rfc3339()) })
-                })
-                .collect());
-        }
-        if !query.contains("belief-validity") {
-            return Ok(vec![]);
-        }
-        let now = vars
-            .iter()
-            .position(|v| v == "now")
-            .and_then(|i| match &row[i] {
-                gecko_extension_api::GraphValue::Datetime(t) => Some(*t),
-                _ => None,
-            })
-            .expect("the enumeration binds $now");
-        Ok(self
-            .beliefs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, vt)| vt.is_none_or(|vt| vt > now))
-            .map(|(id, _)| {
-                serde_json::json!({ "id": id, "text": "a claim", "owner": "agent-1", "vis": "private" })
-            })
-            .collect())
-    }
 }
 
 fn utc(s: &str) -> gecko_extension_api::DateTime {
@@ -3095,489 +2046,31 @@ fn utc(s: &str) -> gecko_extension_api::DateTime {
 }
 
 #[tokio::test]
-async fn a_future_effective_world_change_keeps_the_old_vector_until_reconcile() {
-    let stamp = chrono::Utc::now();
-    let graph = Arc::new(WindowedGraph {
-        stamp,
-        rows: vec![(stamp - chrono::Duration::days(30), None)],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let eff = stamp + chrono::Duration::days(10);
-    // Reconcile reads the clock: first a day before eff, then a day after.
-    let clock = gecko_extension_api::StepClock::new(vec![
-        eff - chrono::Duration::days(1),
-        eff + chrono::Duration::days(1),
-    ]);
-    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()))
-        .with_clock(Arc::new(clock));
-    let new = w
-        .supersede(
-            &ctx(),
-            MemId::new("mem/bel/OLD"),
-            BeliefDraft {
-                valid_from: Some(eff),
-                ..belief()
-            },
-            "changes in ten days",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .unwrap();
-    assert_eq!(new.mode, SupersedeMode::WorldChange);
-    let held = idx.ids().unwrap();
-    assert!(
-        held.contains(&ConceptId("mem/bel/OLD".into())),
-        "the old belief holds until eff, so it keeps its vector: {held:?}"
-    );
-    assert!(
-        held.contains(&ConceptId(new.id.0.clone())),
-        "the successor is indexed when written: {held:?}"
-    );
-
-    // The old row now ends at eff. Before eff a reconcile keeps both vectors; after
-    // it, the next reconcile drops the old one.
-    *graph.beliefs.lock().unwrap() =
-        vec![("mem/bel/OLD".into(), Some(eff)), (new.id.0.clone(), None)];
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.removed), (0, 0));
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!((report.added, report.removed), (0, 1));
-    assert_eq!(
-        idx.ids().unwrap(),
-        [ConceptId(new.id.0.clone())].into_iter().collect()
-    );
-
-    // A world change effective by the write stamp replaces the vector at once.
-    let run = RunContext::new(
-        ActorId::new("agent-1"),
-        ProvenanceSource::Manual,
-        stamp - chrono::Duration::seconds(1),
-    );
-    let now = w
-        .supersede(
-            &run,
-            new.id.clone(),
-            belief(),
-            "changed already",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        idx.ids().unwrap(),
-        [ConceptId(now.id.0)].into_iter().collect()
-    );
-}
-
-#[tokio::test]
-async fn a_world_change_at_a_later_rows_start_keeps_the_old_vector_while_an_earlier_row_holds() {
-    // Old holds over [Jan 1, Feb 1) and [Mar 1, ∞); a world change at Mar 1 closes
-    // only the later row, so old still holds on Jan 15, the write stamp.
-    let (jan1, jan15, feb1, mar1) = (
-        utc("2026-01-01T00:00:00Z"),
-        utc("2026-01-15T00:00:00Z"),
-        utc("2026-02-01T00:00:00Z"),
-        utc("2026-03-01T00:00:00Z"),
-    );
-    let graph = Arc::new(WindowedGraph {
-        stamp: jan15,
-        rows: vec![(jan1, Some(feb1)), (mar1, None)],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, jan15);
-    let new = w
-        .supersede(
-            &run,
-            MemId::new("mem/bel/OLD"),
-            BeliefDraft {
-                valid_from: Some(mar1),
-                ..belief()
-            },
-            "changes in march",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        new.mode,
-        SupersedeMode::WorldChange,
-        "an earlier row stays current, so the write is not a correction"
-    );
-    let held = idx.ids().unwrap();
-    assert!(
-        held.contains(&ConceptId("mem/bel/OLD".into())),
-        "old still holds at the write stamp, so it keeps its vector: {held:?}"
-    );
-    assert!(held.contains(&ConceptId(new.id.0.clone())), "{held:?}");
-}
-
-#[tokio::test]
-async fn a_world_change_at_the_only_rows_start_is_a_correction_that_drops_the_old_vector() {
-    let (jan15, mar1) = (utc("2026-01-15T00:00:00Z"), utc("2026-03-01T00:00:00Z"));
-    let graph = Arc::new(WindowedGraph {
-        stamp: jan15,
-        rows: vec![(mar1, None)],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, jan15);
-    let new = w
-        .supersede(
-            &run,
-            MemId::new("mem/bel/OLD"),
-            BeliefDraft {
-                valid_from: Some(mar1),
-                ..belief()
-            },
-            "restated from its start",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .unwrap();
-    assert_eq!(new.mode, SupersedeMode::Correction);
-    assert_eq!(
-        idx.ids().unwrap(),
-        [ConceptId(new.id.0)].into_iter().collect(),
-        "every row of old is closed, so its vector is replaced"
-    );
-}
-
-/// Supersedes `mem/bel/OLD` as `agent-1` at `stamp` by a correction that inherits
-/// its rows; returns the successor's id.
-async fn inherit_correction(w: &MemWriter, stamp: gecko_extension_api::DateTime) -> MemId {
-    let run = RunContext::new(ActorId::new("agent-1"), ProvenanceSource::Manual, stamp);
-    w.supersede(
-        &run,
-        MemId::new("mem/bel/OLD"),
-        belief(),
-        "restated",
-        SupersedeMode::Correction,
-    )
-    .await
-    .unwrap()
-    .id
-}
-
-#[tokio::test]
-async fn a_correction_inheriting_only_ended_rows_is_not_indexed() {
-    let (jan1, feb1, mar1) = (
-        utc("2026-01-01T00:00:00Z"),
-        utc("2026-02-01T00:00:00Z"),
-        utc("2026-03-01T00:00:00Z"),
-    );
-    let graph = Arc::new(WindowedGraph {
-        stamp: mar1,
-        rows: vec![(jan1, Some(feb1)), (jan1, Some(mar1))],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    let new = inherit_correction(&w, mar1).await;
-    assert_eq!(
-        *graph.rows_read.lock().unwrap(),
-        vec![new.0],
-        "the rows read is of the successor"
-    );
-    assert_eq!(
-        idx.ids().unwrap(),
-        HashSet::new(),
-        "old is dropped, new never added"
-    );
-    assert!(!w.index_drifted());
-}
-
-#[tokio::test]
-async fn a_correction_inheriting_an_open_row_is_indexed_from_its_start() {
-    let (jan1, feb1, mar1, apr1) = (
-        utc("2026-01-01T00:00:00Z"),
-        utc("2026-02-01T00:00:00Z"),
-        utc("2026-03-01T00:00:00Z"),
-        utc("2026-04-01T00:00:00Z"),
-    );
-    let graph = Arc::new(WindowedGraph {
-        stamp: mar1,
-        rows: vec![(jan1, Some(feb1)), (apr1, None), (feb1, Some(apr1))],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph.clone(), Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    let new = inherit_correction(&w, mar1).await;
-    assert_eq!(
-        *graph.rows_read.lock().unwrap(),
-        vec![new.0.clone()],
-        "the rows read is of the successor"
-    );
-    let held = idx.held().unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(
-        held[&ConceptId(new.0)].valid_from,
-        feb1,
-        "the earliest row not ended at the stamp starts the entry"
-    );
-}
-
-/// A [`WindowedGraph`] whose read of a belief's currently believed rows fails.
-struct RowsReadFails(WindowedGraph);
-#[async_trait]
-impl GraphStore for RowsReadFails {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
-        self.0.write(ops).await
-    }
-}
-#[async_trait]
-impl GraphReader for RowsReadFails {
-    async fn read(
-        &self,
-        query: &str,
-        vars: &[String],
-        row: &[gecko_extension_api::GraphValue],
-    ) -> Result<Vec<Value>> {
-        if query.contains("\"vt\"") {
-            return Err(EpistemicError::Storage("rows read failed".into()));
-        }
-        self.0.read(query, vars, row).await
-    }
-}
-
-#[tokio::test]
-async fn a_failed_inherited_rows_read_still_commits_and_raises_drift() {
-    let mar1 = utc("2026-03-01T00:00:00Z");
-    let graph = Arc::new(RowsReadFails(WindowedGraph {
-        stamp: mar1,
-        rows: vec![],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    }));
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    inherit_correction(&w, mar1).await;
-    assert_eq!(
-        idx.ids().unwrap(),
-        HashSet::new(),
-        "old is still dropped, and the successor waits for the next reconciliation"
-    );
-    assert!(
-        w.index_drifted(),
-        "the next reconciliation indexes the successor"
-    );
-}
-
-/// A [`WindowedGraph`] whose read of a belief's currently believed rows never
-/// answers.
-struct RowsReadHangs(WindowedGraph);
-#[async_trait]
-impl GraphStore for RowsReadHangs {
-    async fn write(&self, ops: &[GraphWrite]) -> Result<Option<gecko_extension_api::DateTime>> {
-        self.0.write(ops).await
-    }
-}
-#[async_trait]
-impl GraphReader for RowsReadHangs {
-    async fn read(
-        &self,
-        query: &str,
-        vars: &[String],
-        row: &[gecko_extension_api::GraphValue],
-    ) -> Result<Vec<Value>> {
-        if query.contains("\"vt\"") {
-            std::future::pending::<()>().await;
-        }
-        self.0.read(query, vars, row).await
-    }
-}
-
-#[tokio::test]
-async fn a_correction_dropped_while_reading_its_inherited_rows_raises_drift() {
-    let mar1 = utc("2026-03-01T00:00:00Z");
-    let graph = Arc::new(RowsReadHangs(WindowedGraph {
-        stamp: mar1,
-        rows: vec![],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    }));
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &["mem/bel/OLD"]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    tokio::select! {
-        _ = inherit_correction(&w, mar1) => panic!("finished"),
-        _ = tokio::time::sleep(ms(50)) => {}
-    }
-    assert!(
-        w.index_drifted(),
-        "the correction committed, so the next reconciliation must update the index"
-    );
-}
-
-#[tokio::test]
-async fn a_belief_is_indexed_under_the_writing_actor() {
-    let now = utc("2026-03-01T00:00:00Z");
-    let graph = Arc::new(WindowedGraph {
-        stamp: now,
-        rows: vec![],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
-    let run = RunContext::new(ActorId::new("agent-2"), ProvenanceSource::Manual, now);
-    let id = w
-        .assert_belief(&run, belief(), &[], DerivationMethod::HumanAssertion)
-        .await
-        .unwrap();
-    assert_eq!(
-        idx.held().unwrap()[&ConceptId(id.0)].owner,
-        ActorId::new("agent-2"),
-        "the writing actor owns the pre-filter"
-    );
-}
-
-#[tokio::test]
-async fn reconcile_repairs_a_pre_filter_that_disagrees_with_the_graph() {
-    let idx = Arc::new(ScriptedIndex::new(
-        "test-embedder",
-        false,
-        &["mem/bel/live"],
-    ));
-    idx.live.lock().unwrap().insert(
-        ConceptId("mem/bel/live".into()),
-        FilterMeta {
-            owner: ActorId::new("someone-else"),
-            ..agent_1_private()
-        },
-    );
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    let report = w.reconcile_index().await.unwrap();
-    assert_eq!(
-        report,
-        IndexReconciliation {
-            repaired: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(idx.upserts.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        idx.held().unwrap()[&ConceptId("mem/bel/live".into())].owner,
-        ActorId::new("agent-1")
-    );
-    let report = w.reconcile_index().await.unwrap();
-    assert!(
-        report.is_noop(),
-        "a repaired entry stays repaired: {report:?}"
-    );
-    assert_eq!(idx.upserts.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn reconcile_repairs_a_visibility_that_disagrees_with_the_graph() {
-    let idx = Arc::new(ScriptedIndex::new(
-        "test-embedder",
-        false,
-        &["mem/bel/live"],
-    ));
-    idx.live.lock().unwrap().insert(
-        ConceptId("mem/bel/live".into()),
-        FilterMeta {
-            visibility: Visibility::Shared,
-            ..agent_1_private()
-        },
-    );
-    let w = MemWriter::new(
-        graph_with_one_item(),
-        Some(Arc::new(OkEmbedder)),
-        Some(idx.clone()),
-    );
-    assert_eq!(w.reconcile_index().await.unwrap().repaired, 1);
-    assert_eq!(
-        idx.held().unwrap()[&ConceptId("mem/bel/live".into())].visibility,
-        Visibility::Private
-    );
-}
-
-#[tokio::test]
-async fn reconcile_drops_a_belief_whose_window_ended() {
-    let now = utc("2026-06-01T00:00:00Z");
-    let graph = Arc::new(WindowedGraph {
-        stamp: now,
-        rows: vec![],
-        rows_read: Mutex::default(),
-        beliefs: Mutex::new(vec![
-            ("mem/bel/ended".into(), Some(utc("2026-01-01T00:00:00Z"))),
-            ("mem/bel/ends-now".into(), Some(now)),
-            (
-                "mem/bel/ends-later".into(),
-                Some(utc("2026-06-02T00:00:00Z")),
-            ),
-            ("mem/bel/open".into(), None),
-        ]),
-    });
-    let idx = Arc::new(ScriptedIndex::new(
-        "test-embedder",
-        false,
-        &[
-            "mem/bel/ended",
-            "mem/bel/ends-now",
-            "mem/bel/ends-later",
-            "mem/bel/open",
-        ],
-    ));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()))
-        .with_clock(Arc::new(gecko_extension_api::FixedClock(now)));
-    let report = w.reconcile_index().await.unwrap();
-    // A window [vf, vt) has ended at `now` when vt <= now.
-    assert_eq!((report.added, report.removed), (0, 2));
-    assert_eq!(
-        idx.ids().unwrap(),
-        ["mem/bel/ends-later", "mem/bel/open"]
-            .into_iter()
-            .map(|id| ConceptId(id.into()))
-            .collect()
-    );
-}
-
-#[tokio::test]
-async fn an_assert_whose_window_already_ended_is_not_indexed() {
-    let stamp = chrono::Utc::now();
-    let graph = Arc::new(WindowedGraph {
-        stamp,
-        rows: vec![],
-        beliefs: Mutex::new(vec![]),
-        rows_read: Mutex::default(),
-    });
-    let idx = Arc::new(ScriptedIndex::new("test-embedder", false, &[]));
-    let w = MemWriter::new(graph, Some(Arc::new(OkEmbedder)), Some(idx.clone()));
+async fn an_assert_whose_window_already_ended_is_not_embedded() {
+    let (w, store) = writer_over(gecko_semantic_index::StubEmbedder::new(1024));
+    let now = chrono::Utc::now();
     let past = BeliefDraft {
-        valid_from: Some(stamp - chrono::Duration::days(60)),
-        valid_to: Some(stamp - chrono::Duration::days(30)),
+        valid_from: Some(now - chrono::Duration::days(60)),
+        valid_to: Some(now - chrono::Duration::days(30)),
         ..belief()
     };
     w.assert_belief(&ctx(), past, &[], LlmSynthesis)
         .await
         .unwrap();
-    assert_eq!(idx.len(), 0, "a historical fact is never indexed");
+    assert!(
+        !wrote_an_embedding(&store),
+        "a historical fact is never embedded"
+    );
     let expiring = BeliefDraft {
-        valid_to: Some(stamp + chrono::Duration::days(30)),
+        valid_to: Some(now + chrono::Duration::days(30)),
         ..belief()
     };
-    let id = w
-        .assert_belief(&ctx(), expiring, &[], LlmSynthesis)
+    w.assert_belief(&ctx(), expiring, &[], LlmSynthesis)
         .await
         .unwrap();
-    assert_eq!(
-        idx.ids().unwrap(),
-        [ConceptId(id.0)].into_iter().collect(),
-        "a belief whose window has not ended is indexed"
+    assert!(
+        wrote_an_embedding(&store),
+        "a belief whose window has not ended is embedded"
     );
 }
 
@@ -3613,7 +2106,7 @@ mod write_policy {
     }
 
     fn agent(store: &Arc<RecordingGraphStore>) -> MemWriter {
-        MemWriter::without_index(store.clone()).with_write_policy(WritePolicy::Agent)
+        MemWriter::without_embedder(store.clone()).with_write_policy(WritePolicy::Agent)
     }
 
     fn violation(err: EpistemicError) -> String {
@@ -3715,7 +2208,7 @@ mod write_policy {
     #[tokio::test]
     async fn supersede_with_a_method_refuses_a_tier_above_its_ceiling() {
         let s = store(tier("llm"));
-        let err = MemWriter::without_index(s.clone())
+        let err = MemWriter::without_embedder(s.clone())
             .supersede_with(
                 &ctx(),
                 MemId::new("mem/bel/OLD"),
@@ -3766,7 +2259,7 @@ mod write_policy {
         for (m, e) in cases {
             for policy in [WritePolicy::Unrestricted, WritePolicy::Agent] {
                 let s = store(vec![]);
-                let w = MemWriter::without_index(s.clone()).with_write_policy(policy);
+                let w = MemWriter::without_embedder(s.clone()).with_write_policy(policy);
                 let err = w
                     .assert_belief(&ctx(), tiered(e), &[], m)
                     .await
@@ -3786,7 +2279,7 @@ mod write_policy {
             confidence: Some(1.0),
             ..belief()
         };
-        let err = MemWriter::without_index(s.clone())
+        let err = MemWriter::without_embedder(s.clone())
             .assert_belief(&ctx(), draft, &[], DerivationMethod::HumanAssertion)
             .await
             .expect_err("refused");
@@ -3875,7 +2368,7 @@ mod write_policy {
     #[tokio::test]
     async fn unrestricted_supersede_still_inherits() {
         let s = store(tier("user-stated"));
-        let w = MemWriter::without_index(s.clone());
+        let w = MemWriter::without_embedder(s.clone());
         supersede(&w, belief()).await.expect("allowed");
         assert!(wrote(&s, "user-stated"));
     }
@@ -3915,7 +2408,7 @@ mod write_policy {
         // Unrestricted with no cap reads nothing before the write: its one read is
         // the blast radius after the commit.
         let s = store(vec![]);
-        MemWriter::without_index(s.clone())
+        MemWriter::without_embedder(s.clone())
             .retract_committed(&ctx(), MemId::new("mem/bel/OLD"), None, None)
             .await
             .expect("uncapped");
@@ -3925,7 +2418,7 @@ mod write_policy {
 
     #[test]
     fn with_write_policy_only_tightens() {
-        let w = MemWriter::without_index(store(vec![]))
+        let w = MemWriter::without_embedder(store(vec![]))
             .with_write_policy(WritePolicy::Agent)
             .with_write_policy(WritePolicy::Unrestricted);
         assert_eq!(w.write_policy(), WritePolicy::Agent);
@@ -4075,11 +2568,7 @@ async fn zero_chunk_recall_reads_and_writes_nothing() {
     let queries = [(None, None), (Some(t), None), (None, Some(t))];
     let budget = ContextBudget { max_chunks: 0 };
     let store = Arc::new(RecordingGraphStore::default());
-    let indexed = MemWriter::new(
-        store.clone(),
-        Some(Arc::new(OkEmbedder)),
-        Some(Arc::new(OkIndex::default())),
-    );
+    let indexed = MemWriter::new(store.clone(), Some(Arc::new(OkEmbedder)));
     for (as_of, known_at) in queries {
         let q = RecallQuery {
             text: "q".into(),
@@ -4089,7 +2578,7 @@ async fn zero_chunk_recall_reads_and_writes_nothing() {
         let got = indexed.recall(&ctx(), q, budget).await.expect("recall");
         assert!(got.is_empty());
     }
-    let fallback = MemWriter::new(store.clone(), None, None);
+    let fallback = MemWriter::new(store.clone(), None);
     let q = RecallQuery {
         text: "q".into(),
         as_of: None,
@@ -4161,7 +2650,7 @@ fn precheck_assert_matrix_matches_the_stated_rules() {
         .collect();
     let mut cases = 0;
     for policy in WritePolicy::ALL {
-        let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+        let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()))
             .with_write_policy(policy);
         for &explicit in &tiers {
             for method in DerivationMethod::ALL {
@@ -4199,7 +2688,7 @@ fn precheck_assert_matrix_matches_the_stated_rules() {
 
 #[test]
 fn precheck_assert_reports_the_ceiling_before_the_agent_cap() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()))
         .with_write_policy(WritePolicy::Agent);
     let draft = BeliefDraft {
         entrenchment: Some(Entrenchment::Axiom),
@@ -4219,7 +2708,7 @@ fn precheck_assert_reports_the_ceiling_before_the_agent_cap() {
         confidence: Some(1.0),
         ..belief()
     };
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()));
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()));
     assert!(matches!(
         w.precheck_assert(&ctx(), &human_as_llm, &[], DerivationMethod::HumanAssertion)
             .map(|c| c.entrenchment),
@@ -4231,7 +2720,7 @@ fn precheck_assert_reports_the_ceiling_before_the_agent_cap() {
 /// the agent's tier cap, so the ceiling refuses first.
 #[test]
 fn the_agent_cap_is_never_the_first_assert_refusal() {
-    let w = MemWriter::without_index(Arc::new(RecordingGraphStore::default()))
+    let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore::default()))
         .with_write_policy(WritePolicy::Agent);
     for explicit in Entrenchment::ALL.into_iter().map(Some).chain([None]) {
         for method in DerivationMethod::ALL {
@@ -4353,7 +2842,8 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                 .unwrap_or_default(),
                             ..Default::default()
                         });
-                        let w = MemWriter::without_index(store.clone()).with_write_policy(policy);
+                        let w =
+                            MemWriter::without_embedder(store.clone()).with_write_policy(policy);
                         let draft = BeliefDraft {
                             entrenchment: explicit,
                             confidence: Some(confidence),
@@ -4495,7 +2985,7 @@ fn written_visibility(store: &RecordingGraphStore) -> String {
 #[tokio::test]
 async fn assert_without_visibility_writes_private() {
     let store = Arc::new(RecordingGraphStore::default());
-    let w = MemWriter::without_index(store.clone());
+    let w = MemWriter::without_embedder(store.clone());
     let draft = BeliefDraft {
         visibility: None,
         ..belief()
@@ -4510,7 +3000,7 @@ async fn assert_without_visibility_writes_private() {
 #[tokio::test]
 async fn assert_with_team_visibility_writes_team() {
     let store = Arc::new(RecordingGraphStore::default());
-    let w = MemWriter::without_index(store.clone());
+    let w = MemWriter::without_embedder(store.clone());
     let draft = BeliefDraft {
         visibility: Some(Visibility::Team),
         ..belief()
@@ -4526,7 +3016,7 @@ mod domain_edge_relations {
     use serde_json::json;
 
     fn writer(edge_reply: Vec<Value>) -> MemWriter {
-        MemWriter::without_index(Arc::new(RecordingGraphStore {
+        MemWriter::without_embedder(Arc::new(RecordingGraphStore {
             edge_reply,
             read_reply: vec![json!({ "e": "inferred" })],
             ..Default::default()

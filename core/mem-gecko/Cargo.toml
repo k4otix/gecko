@@ -27,10 +27,9 @@ futures-util = "0.3"
 # Live schema-acceptance integration tests reuse the engine's TypeDB router to
 # drive raw parameterized TQL against a throwaway database.
 gecko-engine = { path = "../gecko-engine" }
-# The concrete HNSW accelerator, used to drive the real index through the writer in
-# the recall/rebuild integration tests. The load-bearing constraint on mem's
-# production deps is that none is gecko-engine (no cycle: the engine owns the driver,
-# mem owns its TQL).
+# The stub embedder, which drives the writer's embedding and vector-recall paths in
+# the integration tests. The load-bearing constraint on mem's production deps is that
+# none is gecko-engine (no cycle: the engine owns the driver, mem owns its TQL).
 gecko-semantic-index = { path = "../gecko-semantic-index" }
 typedb-driver = { workspace = true }
 proptest.workspace = true

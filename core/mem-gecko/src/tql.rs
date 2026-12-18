@@ -131,6 +131,12 @@ impl Params {
         self.add(name, "integer", GraphValue::Long(v));
     }
 
+    /// A `float32` vector param of `v.len()` components.
+    pub(crate) fn vector(&mut self, name: &str, v: Vec<f32>) {
+        let ty = format!("vector({}, \"float32\")", v.len());
+        self.add(name, &ty, GraphValue::Vector(v));
+    }
+
     fn given(&self) -> String {
         if self.decls.is_empty() {
             String::new()
@@ -147,6 +153,16 @@ impl Params {
     /// Finish as `(query, vars, row)` for a read.
     pub(crate) fn read(self, body: &str) -> (String, Vec<String>, Vec<GraphValue>) {
         (format!("{}{}", self.given(), body), self.names, self.row)
+    }
+
+    /// Finish as a read whose query-local functions, `preamble`, precede the `given`
+    /// stage.
+    fn read_with(self, preamble: &str, body: &str) -> Read {
+        (
+            format!("{preamble}{}{body}", self.given()),
+            self.names,
+            self.row,
+        )
     }
 }
 
@@ -546,11 +562,12 @@ impl SupersedeResolution {
 /// belief-state to "superseded". A world change at `eff` then truncates old's
 /// currently believed row that contains `eff` there and closes its rows from `eff`
 /// on; a correction copies old's currently believed rows onto new when `inherit` is
-/// set, then closes them all. The link matches only a currently asserted `old`
-/// visible to `actor` whose open rows were all recorded at or before the write stamp;
-/// a requested world change also needs `holds-at(old, eff)` and old's open rows to
-/// match the resolution: some open row starts before `eff` for a world change, none
-/// does for a downgraded one. Any other `old` matches no row and rolls the whole
+/// set, then closes them all. A correction then deletes old's embedding pair, and a
+/// world change deletes it only when none of old's rows still runs at the stamp. The
+/// link matches only a currently asserted `old` visible to `actor` whose open rows
+/// were all recorded at or before the write stamp; a requested world change also
+/// needs `holds-at(old, eff)` and old's open rows to match the resolution: some open
+/// row starts before `eff` for a world change, none does for a downgraded one. Any other `old` matches no row and rolls the whole
 /// batch back.
 pub(crate) fn supersession_ops(
     actor: &ActorId,
@@ -615,23 +632,125 @@ pub(crate) fn supersession_ops(
         SupersedeResolution::WorldChange { eff } => {
             ops.push(truncate_validity_op(old, eff));
             ops.push(close_validity_from_op(old, eff));
+            ops.push(drop_embedding_if_ended_op(old));
         }
         SupersedeResolution::DowngradedCorrection { .. } => {
             ops.push(close_open_validity_op(old));
+            ops.push(drop_embedding_op(old));
         }
         SupersedeResolution::Correction { inherit } => {
             if inherit {
                 ops.extend(inherit_validity_ops(old, new_id));
             }
             ops.push(close_open_validity_op(old));
+            ops.push(drop_embedding_op(old));
         }
     }
     ops
 }
 
+/// The width of a stored `belief-embedding`.
+pub(crate) const BELIEF_EMBEDDING_DIM: usize = 1024;
+
+/// The params `$id`, `$e` and `$model` of an embedding write.
+fn embedding_params(id: &MemId, v: Vec<f32>, model: &str) -> Params {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.vector("e", v);
+    p.s("model", model);
+    p
+}
+
+/// The insert of belief `id`'s pair when it holds neither, with `guard` after the
+/// match of the belief.
+fn attach_embedding_query(guard: &str) -> String {
+    format!(
+        "match
+           $b isa belief, has concept-id $bc; $bc == $id;{guard}
+           not {{ $b has belief-embedding $x; }};
+           not {{ $b has embedding-model $y; }};
+         insert $b has belief-embedding == $e, has embedding-model == $model;"
+    )
+}
+
+/// Gives belief `id`, when it holds neither, its `belief-embedding` `v` and the
+/// `embedding-model` that produced it. No row expectation: a belief that already holds
+/// the pair is left as it is, and the op is never read as another op's refusal.
+pub(crate) fn embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+    vec![embedding_params(id, v, model).write(&attach_embedding_query(""))]
+}
+
+/// A currently believed `belief-validity` row of `var` not ended at `$now`: no
+/// `recorded-to`, and no `valid-to` at or before `$now`.
+fn current_row(var: &str) -> String {
+    format!(
+        "$lv isa belief-validity, links (subject: {var}); not {{ $lv has recorded-to $lrt; }}; not {{ $lv has valid-to $lvt; $lvt <= $now; }};"
+    )
+}
+
+/// Matches only when belief `var` is live at `$now`: it has a currently believed
+/// row not ended at `$now`, whatever its belief-state. It binds no variable, so a
+/// belief with several such rows matches once.
+fn live(var: &str) -> String {
+    format!("not {{ not {{ {} }}; }};", current_row(var))
+}
+
+/// Gives live belief `id` the embedding `v` from `model`: replaces the pair it holds,
+/// or attaches one when it holds neither. A belief that is not live at the batch's
+/// write stamp, whatever it held when the embedding was read, is left as it is. No row
+/// expectation.
+pub(crate) fn replace_embedding_ops(id: &MemId, v: Vec<f32>, model: &str) -> Vec<GraphWrite> {
+    let guard = format!("\n           {}", live("$b"));
+    let mut replace = embedding_params(id, v.clone(), model);
+    replace.stamp("now");
+    let mut attach = embedding_params(id, v, model);
+    attach.stamp("now");
+    vec![
+        replace.write(&format!(
+            "match
+           $b isa belief, has concept-id $bc; $bc == $id;{guard}
+           $b has embedding-model $held;
+         update $b has belief-embedding == $e, has embedding-model == $model;"
+        )),
+        attach.write(&attach_embedding_query(&guard)),
+    ]
+}
+
+/// The match and delete of belief `id`'s embedding pair, with `guard` between them.
+fn drop_embedding_query(guard: &str) -> String {
+    format!(
+        "match
+           $o isa belief, has concept-id $oc; $oc == $id;
+           $o has belief-embedding $e, has embedding-model $m;{guard}
+         delete has $e of $o; has $m of $o;"
+    )
+}
+
+/// Deletes belief `id`'s `belief-embedding` and `embedding-model` when it holds them.
+pub(crate) fn drop_embedding_op(id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.write(&drop_embedding_query(""))
+}
+
+/// Deletes belief `id`'s embedding pair when, at the batch's write stamp, no
+/// currently believed row of it is still running: every open-recorded row has a
+/// `valid-to` at or before the stamp. A supersession runs it after the ops that
+/// truncate and close the belief's rows in the same batch; the rebuild's prune runs it
+/// so a belief that is live at the stamp keeps its pair.
+pub(crate) fn drop_embedding_if_ended_op(id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("id", id.0.clone());
+    p.stamp("now");
+    p.write(&drop_embedding_query(&format!(
+        "\n           not {{ {} }};",
+        current_row("$o")
+    )))
+}
+
 /// `retract`: records who withdrew belief `id`, in which run and why, stamped at the
-/// write stamp, flips its belief-state to "retracted" and closes every currently
-/// believed row of it at the stamp.
+/// write stamp, flips its belief-state to "retracted", closes every currently
+/// believed row of it at the stamp and deletes its embedding pair.
 ///
 /// The link matches only a currently asserted `id` visible to the actor and
 /// whose open rows were all recorded at or before the write stamp, so retracting a
@@ -682,6 +801,7 @@ pub(crate) fn retraction_ops(ctx: &RunContext, id: &MemId, reason: Option<&str>)
             link_op,
             flip_op,
             close_open_validity_op(id),
+            drop_embedding_op(id),
         ],
         2,
     )
@@ -797,33 +917,10 @@ pub(crate) fn record_prediction_op(b: &MemId, p_prob: f64) -> GraphWrite {
     .expecting(1)
 }
 
-// ── Index reconciliation reads ────────────────────────────────────────────────
-
-/// Enumerates the **beliefs** the index holds at `now`: those with a currently
-/// believed row that has not ended by `now` (no `valid-to`, or one after `now`),
-/// whatever their belief-state, with their embeddable title text, denormalized
-/// FilterMeta (owner/visibility) and that row's `valid-from`. The index is fully
-/// rebuildable from these (invariant 8). Deterministic ordering is imposed host-side
-/// (sorted by concept-id) so any reconstruction yields an identical ANN graph.
-pub(crate) fn enumerate_beliefs_read(now: DateTime) -> Read {
-    let mut p = Params::new();
-    p.dt("now", now);
-    p.read(
-        "match
-       $b isa belief, has concept-id $bid, has title $ttl;
-       $v isa belief-validity, links (subject: $b), has valid-from $vf;
-       not { $v has recorded-to $rt; };
-       not { $v has valid-to $vto; $vto <= $now; };
-       $own isa ownership, links (owned: $b, owner: $ag);
-       $own has visibility $vis;
-       $ag has agent-id $aid;
-     fetch { \"id\": $bid, \"text\": $ttl, \"owner\": $aid, \"vis\": $vis, \"vf\": $vf };",
-    )
-}
+// ── Watermark reads ──────────────────────────────────────────────────────────
 
 /// The `belief-validity` measures as query-local functions: the counts of rows and
-/// of closed rows, and the latest `recorded-from` and `recorded-to`. The index
-/// watermark and the knowledge watermark share them, so both count the same rows.
+/// of closed rows, and the latest `recorded-from` and `recorded-to`.
 macro_rules! validity_measures {
     () => {
         "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
@@ -842,17 +939,6 @@ macro_rules! episode_measures {
      with fun wm-last-ingest() -> datetime?: match $e isa episode, has ingest-time $it; not { $e isa retrieval-event; }; return max($it);
      "
     };
-}
-
-/// The index watermark in one read: the four `belief-validity` measures (`null` for
-/// a latest stamp when there is none). It always returns exactly one document.
-pub(crate) fn index_watermark_read() -> &'static str {
-    concat!(
-        validity_measures!(),
-        "match let $one = 1;
-     fetch { \"rows\": wm-rows(), \"closed\": wm-closed(),
-             \"last_from\": wm-last-from(), \"last_to\": wm-last-to() };"
-    )
 }
 
 /// The knowledge watermark in one read: the `belief-validity` and episode measures and the
@@ -874,12 +960,90 @@ pub(crate) fn knowledge_watermark_read() -> &'static str {
     )
 }
 
+// ── Embedding status and rebuild reads ──────────────────────────────────────
+
+/// The three needs-rebuild counts at `now` against `model`, in one read that always
+/// returns one document: live beliefs with no embedding (`missing`), live beliefs
+/// whose embedding another model produced (`mismatched`), and beliefs no longer live
+/// that still hold one (`stale`).
+pub(crate) fn embedding_status_read(now: DateTime, model: &str) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("model", model);
+    p.read_with(
+        &format!(
+            "with fun es-missing($now: datetime) -> integer:
+       match $b isa belief; {live}
+         not {{ $b has belief-embedding $x; }};
+       return count($b);
+     with fun es-mismatched($now: datetime, $model: string) -> integer:
+       match $b isa belief, has embedding-model $m; $m != $model; {live}
+       return count($b);
+     with fun es-stale($now: datetime) -> integer:
+       match $b isa belief, has belief-embedding $x; not {{ {current} }};
+       return count($b);
+     ",
+            live = live("$b"),
+            current = current_row("$b"),
+        ),
+        "match let $one = 1;
+     fetch { \"missing\": es-missing($now), \"mismatched\": es-mismatched($now, $model),
+             \"stale\": es-stale($now) };",
+    )
+}
+
+/// The next `limit` live beliefs at `now` after concept-id `after`, in concept-id
+/// order, with the text they embed (`id`, `text`): every one when `all`, otherwise
+/// those holding no embedding or one another model than `model` produced.
+pub(crate) fn embedding_candidates_read(
+    now: DateTime,
+    model: &str,
+    after: &str,
+    limit: usize,
+    all: bool,
+) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("after", after);
+    let needs = if all {
+        String::new()
+    } else {
+        p.s("model", model);
+        "\n       { not { $b has belief-embedding $x; }; } or { $b has embedding-model $m; $m != $model; };"
+            .to_string()
+    };
+    p.read(&format!(
+        "match
+       $b isa belief, has concept-id $id, has title $t; $id > $after;
+       {live}{needs}
+     sort $id asc; limit {limit};
+     fetch {{ \"id\": $id, \"text\": $t }};",
+        live = live("$b"),
+    ))
+}
+
+/// The next `limit` beliefs after concept-id `after`, in concept-id order, that hold
+/// an embedding though they are no longer live at `now` (`id`).
+pub(crate) fn stale_embeddings_read(now: DateTime, after: &str, limit: usize) -> Read {
+    let mut p = Params::new();
+    p.dt("now", now);
+    p.s("after", after);
+    p.read(&format!(
+        "match
+       $b isa belief, has concept-id $id, has belief-embedding $x; $id > $after;
+       not {{ {current} }};
+     sort $id asc; limit {limit};
+     fetch {{ \"id\": $id }};",
+        current = current_row("$b"),
+    ))
+}
+
 // ── Retrieval-provenance write path ───────────────────────────────────────────
 
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval
 /// happened, plus a `surfaced` edge per returned chunk (with its similarity score
 /// and `was-used=false`). This is an authoritative episodic write, DISTINCT from
-/// the best-effort index upsert (invariant 8 — two ledgers). The last op must match
+/// the belief's embedding (invariant 8 — two ledgers). The last op must match
 /// exactly one row, so a candidate that vanished since it was gated fails the write.
 pub(crate) fn retrieval_event_ops(
     ctx: &RunContext,
@@ -1301,35 +1465,6 @@ pub(crate) fn canonical_entity_as_of_read(rec: &ConceptId, vt: DateTime, tt: Dat
                $o has concept-id $oid;
          fetch { \"id\": $oid };",
     )
-}
-
-/// The recall candidates `ids`' ids, titles, `retrieval-score`s and `last-access`es,
-/// one `given` row per id, matching only those that pass `gate` for `actor` at `now`.
-pub(crate) fn gated_candidates_query(
-    actor: &ActorId,
-    now: DateTime,
-    ids: &[String],
-) -> (String, Vec<String>, Vec<Vec<GraphValue>>) {
-    let mut p = Params::new();
-    // The `$cid` slot comes first; each row fills it with one candidate id.
-    p.s("cid", String::new());
-    p.s("aid", actor.0.clone());
-    p.dt("now", now);
-    let (query, vars, first) = p.read(
-        "match $b isa belief, has concept-id $bc; $bc == $cid;
-               true == gate($b, $aid, $now);
-               let $act in retrieval-score($b, $now);
-         fetch { \"id\": $bc, \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
-    );
-    let rows = ids
-        .iter()
-        .map(|id| {
-            let mut row = first.clone();
-            row[0] = GraphValue::String(id.clone());
-            row
-        })
-        .collect();
-    (query, vars, rows)
 }
 
 // ── Belief edges ──────────────────────────────────────────────────────────────

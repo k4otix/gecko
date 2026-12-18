@@ -66,7 +66,7 @@ fn ids(linked: &LinkedBeliefs) -> Vec<String> {
 #[tokio::test]
 async fn a_belief_linked_twice_is_one_entry() {
     let fx = with_concept().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_as(&w, "alice", "linked twice", Visibility::Team).await;
     source_link(&fx, &b.0).await;
     source_link(&fx, &b.0).await;
@@ -140,7 +140,7 @@ async fn an_episode_is_not_a_linked_belief() {
 #[tokio::test]
 async fn linked_beliefs_follow_visibility() {
     let fx = with_concept().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let private = assert_as(&w, "alice", "alice private", Visibility::Private).await;
     let team = assert_as(&w, "alice", "alice team", Visibility::Team).await;
     let shared = assert_as(&w, "alice", "alice shared", Visibility::Shared).await;
@@ -170,7 +170,7 @@ async fn linked_beliefs_follow_visibility() {
 #[tokio::test]
 async fn linked_beliefs_stop_at_the_cap() {
     let fx = with_concept().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let rels = labels(&["source-link"]);
     let mut made = Vec::new();
     for i in 0..3 {

@@ -153,7 +153,7 @@ fn validator(components: &serde_json::Map<String, Value>, name: &str) -> jsonsch
 fn errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
     validator
         .iter_errors(value)
-        .map(|e| format!("{} at {}", e, e.instance_path))
+        .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect()
 }
 
@@ -873,7 +873,7 @@ fn surfaced() -> SurfacedView {
 fn retrieval() -> RetrievalView {
     RetrievalView {
         synthesized: "b-1".into(),
-        method: Some("hnsw".into()),
+        method: Some("semantic".into()),
         candidate_count: Some(12),
         surfaced: vec![surfaced()],
     }
@@ -1949,14 +1949,7 @@ fn fixtures() -> Vec<(&'static str, Value)> {
             extensions: strings(&["mem", "cyber"]),
         }),
     );
-    add(
-        "DropOutcome",
-        v(DropOutcome {
-            database: db(),
-            index_removed: true,
-            warnings: strings(&["could not remove lock"]),
-        }),
-    );
+    add("DropOutcome", v(DropOutcome { database: db() }));
     let bundle = BundleStatus {
         name: "hello".into(),
         path: Some("/bundles/hello".into()),
@@ -2982,16 +2975,6 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         },
         RuntimeEventView::ModelFetchEnded,
         RuntimeEventView::DatabaseDropped { database: db() },
-        RuntimeEventView::IndexRemoved {
-            path: "/index/x.hnsw".into(),
-        },
-        RuntimeEventView::IndexWarning {
-            message: "the index is stale".into(),
-        },
-        RuntimeEventView::IndexNotSaved {
-            database: db(),
-            reason: "disk full".into(),
-        },
         RuntimeEventView::ExecutingPlaybook {
             concept_id: "playbooks/hello".into(),
         },

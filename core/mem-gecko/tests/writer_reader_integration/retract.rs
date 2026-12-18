@@ -93,7 +93,7 @@ async fn retract_flips_state_closes_the_window_and_records_who_and_why() {
 #[tokio::test]
 async fn retract_without_a_reason_writes_no_reason() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "unsure").await;
     w.retract(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
@@ -110,7 +110,7 @@ async fn retract_without_a_reason_writes_no_reason() {
 #[tokio::test]
 async fn a_retracted_belief_leaves_present_state_recall_and_gate() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "withdrawn soon").await;
     let keep = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "still held").await;
     let now = dt("2026-01-03T00:00:00Z");
@@ -153,7 +153,7 @@ async fn a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of() {
         .retract(&ctx_at("agent-1", mar1), b.clone(), None)
         .await
         .unwrap();
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let run = dt("2026-06-01T00:00:00Z");
     let ctx = ctx_at("agent-1", run);
     for at in [
@@ -193,7 +193,7 @@ async fn a_retracted_belief_leaves_believed_at_and_stays_in_believed_as_of() {
 #[tokio::test]
 async fn a_same_instant_retract_is_returned_by_no_as_of_read() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = "2026-01-01T00:00:00Z";
     let b = assert_at(&w, "agent-1", t, "asserted and withdrawn in one run").await;
     w.retract(&ctx_at("agent-1", dt(t)), b.clone(), None)
@@ -213,7 +213,7 @@ async fn a_same_instant_retract_is_returned_by_no_as_of_read() {
 #[tokio::test]
 async fn retracting_another_agents_private_belief_is_refused_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let private = w
@@ -258,7 +258,7 @@ async fn retracting_another_agents_private_belief_is_refused_and_commits_nothing
 #[tokio::test]
 async fn retracting_a_team_belief_of_another_agent_is_allowed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let team = w
         .assert_belief(
@@ -286,7 +286,7 @@ async fn retracting_a_team_belief_of_another_agent_is_allowed() {
 #[tokio::test]
 async fn retracting_a_superseded_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first view").await;
     w.supersede(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
@@ -321,7 +321,7 @@ async fn retracting_a_superseded_belief_is_refused() {
 #[tokio::test]
 async fn fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let (old, successor) = superseded_shared(&w, "agent-a").await;
     let msg = storage_msg(
         w.retract(
@@ -348,7 +348,7 @@ async fn fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor()
 #[tokio::test]
 async fn retracting_twice_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "once only").await;
     w.retract(
         &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
@@ -373,7 +373,7 @@ async fn retracting_twice_is_refused() {
 #[tokio::test]
 async fn retracting_a_missing_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let msg = storage_msg(
         w.retract(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
@@ -391,7 +391,7 @@ async fn retracting_a_missing_belief_is_refused() {
 #[tokio::test]
 async fn retract_reports_the_visible_current_beliefs_that_rested_on_it() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let me = ctx_at("agent-1", at);
     let derive = |text: &'static str, from: MemId, ctx: RunContext| {
@@ -490,7 +490,7 @@ async fn retract_committed_reports_a_failed_radius_read() {
         inner: Arc::new(gecko_engine::db::RouterGraphStore::new(fx.shared.clone())),
         fail_reads: AtomicBool::new(false),
     });
-    let w = MemWriter::without_index(store.clone());
+    let w = MemWriter::without_embedder(store.clone());
     let at = "2026-01-01T00:00:00Z";
     let a = assert_at(&w, "agent-1", at, "first").await;
     let b = assert_at(&w, "agent-1", at, "second").await;
@@ -522,7 +522,7 @@ async fn retract_committed_reports_a_failed_radius_read() {
 #[tokio::test]
 async fn entrenchment_of_reads_the_tier() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = "2026-01-01T00:00:00Z";
     let held = assert_at(&w, "agent-1", at, "a human said so").await;
     observe_as(&w, "agent-2", dt(at)).await;

@@ -1454,7 +1454,7 @@ async fn stix_full_bundle_resync_is_stable() {
     )
     .expect("belief-edge registry");
     let mem =
-        Arc::new(mem_gecko::MemWriter::without_index(store.clone()).with_belief_edges(registry));
+        Arc::new(mem_gecko::MemWriter::without_embedder(store.clone()).with_belief_edges(registry));
     let edges = mem
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko declares belief edges");

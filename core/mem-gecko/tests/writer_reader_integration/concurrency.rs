@@ -23,7 +23,7 @@ async fn store_reads_run_concurrently_and_writes_are_gated() {
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     // Seed a few beliefs so recalls have current-state content to return.
-    let seed = fx.writer(None, None);
+    let seed = fx.writer(None);
     const N_SEED: usize = 5;
     for i in 0..N_SEED {
         seed.assert_belief(
@@ -38,7 +38,7 @@ async fn store_reads_run_concurrently_and_writes_are_gated() {
 
     // Many concurrent recalls through one shared store must all succeed and see the
     // committed state — the read path opens independent transactions with no lock.
-    let reader = Arc::new(fx.writer(None, None));
+    let reader = Arc::new(fx.writer(None));
     let reads: Vec<_> = (0..24)
         .map(|_| {
             let r = reader.clone();
@@ -64,7 +64,7 @@ async fn store_reads_run_concurrently_and_writes_are_gated() {
 
     // Many concurrent writers through one shared store must all commit. The
     // single-permit gate serializes them, so none conflict and each persists.
-    let writer = Arc::new(fx.writer(None, None));
+    let writer = Arc::new(fx.writer(None));
     const N_WRITES: usize = 12;
     let writes: Vec<_> = (0..N_WRITES)
         .map(|i| {
@@ -264,7 +264,6 @@ async fn racing_writers(fx: &Fixture) -> (MemWriter, MemWriter) {
         writers.push(MemWriter::new(
             Arc::new(RouterGraphStore::from_handle(handle)),
             None,
-            None,
         ));
     }
     let second = writers.pop().expect("second writer");
@@ -274,7 +273,7 @@ async fn racing_writers(fx: &Fixture) -> (MemWriter, MemWriter) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_racing_supersedes_commit_one() {
     let fx = Fixture::new().await;
-    let setup = fx.writer(None, None);
+    let setup = fx.writer(None);
     let old = assert_at(&setup, "agent-1", "2026-01-01T00:00:00Z", "contested").await;
     let (a, b) = racing_writers(&fx).await;
     let supersede = |w: MemWriter, text: &'static str, old: MemId| {
@@ -319,7 +318,7 @@ async fn two_racing_supersedes_commit_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_racing_supersede_and_retract_commit_one() {
     let fx = Fixture::new().await;
-    let setup = fx.writer(None, None);
+    let setup = fx.writer(None);
     let old = assert_at(&setup, "agent-1", "2026-01-01T00:00:00Z", "contested").await;
     let (a, b) = racing_writers(&fx).await;
     let ctx = ctx_at("agent-1", dt("2026-03-01T00:00:00Z"));
@@ -368,7 +367,7 @@ async fn a_racing_supersede_and_retract_commit_one() {
 #[tokio::test]
 async fn a_second_supersession_of_one_belief_is_refused_at_commit() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "old").await;
     let first = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first").await;
     let second = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "second").await;
@@ -435,13 +434,7 @@ async fn race_delete_and_link(delete_first: bool) -> RaceOutcome {
     let fx = Fixture::new().await;
     fx.raw_write("insert $c isa concept, has concept-id \"race/c\";")
         .await;
-    let b = assert_at(
-        &fx.writer(None, None),
-        "agent-1",
-        "2026-01-01T00:00:00Z",
-        "race",
-    )
-    .await;
+    let b = assert_at(&fx.writer(None), "agent-1", "2026-01-01T00:00:00Z", "race").await;
     let connect = || {
         TypeDbRouter::new(DbConfig {
             address: "localhost:1729".to_string(),

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
 use crate::ops::session::MemSession;
-use crate::ops::{Reconcile, RunIndex, build_epistemic_writer, non_blank};
+use crate::ops::{build_epistemic_writer, non_blank};
 
 /// An episode to remember.
 #[derive(Debug, Clone)]
@@ -274,27 +274,22 @@ impl MemSession {
         Ok(Arc::new(RouterGraphStore::from_handle(handle)))
     }
 
-    /// A writer that updates the semantic index after it commits, without
-    /// reconciling it first.
-    async fn indexed_writer(
-        &self,
-        doing: &str,
-    ) -> Result<(Arc<MemWriter>, Option<RunIndex>), RuntimeError> {
+    /// A writer over the database's graph store, embedding each belief it writes
+    /// when semantic recall is enabled.
+    async fn writer(&self, doing: &str) -> Result<Arc<MemWriter>, RuntimeError> {
         let db = self.database();
         build_epistemic_writer(
             self.store(doing).await?,
             &db.inner,
             mem_gecko::BeliefEdgeRegistry::default(),
-            &db.name,
-            Reconcile::Skip,
             db.write_policy,
         )
         .await
     }
 
     /// The database's graph store and a belief-edge writer bound to cyber-gecko's
-    /// declared edges, updating the semantic index after it commits without
-    /// reconciling it first.
+    /// declared edges, embedding each belief it writes when semantic recall is
+    /// enabled.
     #[cfg(feature = "cyber")]
     pub(super) async fn cyber_writer(
         &self,
@@ -303,7 +298,6 @@ impl MemSession {
         (
             Arc<dyn GraphStore>,
             Arc<dyn gecko_extension_api::BeliefEdgeWriter>,
-            Option<RunIndex>,
         ),
         RuntimeError,
     > {
@@ -311,25 +305,11 @@ impl MemSession {
         // A bad extension declaration fails here, before anything connects.
         let belief_edges = db.inner.belief_edges()?;
         let store = self.store(doing).await?;
-        let (writer, run_index) = build_epistemic_writer(
-            Arc::clone(&store),
-            &db.inner,
-            belief_edges,
-            &db.name,
-            Reconcile::Skip,
-            db.write_policy,
-        )
-        .await?;
+        let writer =
+            build_epistemic_writer(Arc::clone(&store), &db.inner, belief_edges, db.write_policy)
+                .await?;
         let edges = crate::ops::cyber_bridge_handles(&writer)?;
-        Ok((store, edges, run_index))
-    }
-
-    /// Reports an index change the write could not save.
-    pub(super) fn report(&self, run_index: &Option<RunIndex>) {
-        if let Some(run_index) = run_index {
-            let db = self.database();
-            run_index.report(db.observer.as_ref(), &db.name);
-        }
+        Ok((store, edges))
     }
 
     /// Refuses `method` when this session's write policy does not allow it, before
@@ -350,10 +330,9 @@ impl MemSession {
     pub async fn remember(&self, opts: RememberOpts) -> Result<RememberOutcome, RuntimeError> {
         non_blank("text", &opts.text)?;
         let req = RememberRequest::new(opts.text, opts.event_time)?;
-        let (writer, run_index) = self.indexed_writer("remembering").await?;
+        let writer = self.writer("remembering").await?;
         let ctx = self.context(opts.source);
         let result = execute_remember(writer.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "remembering"))?;
         let (database, actor, run_id) = self.stamp();
         Ok(RememberOutcome {
@@ -378,10 +357,9 @@ impl MemSession {
             opts.valid_to,
             opts.visibility,
         )?;
-        let (writer, run_index) = self.indexed_writer("deriving").await?;
+        let writer = self.writer("deriving").await?;
         let ctx = self.context(opts.source);
         let result = execute_derive(writer.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "deriving"))?;
         let (database, actor, run_id) = self.stamp();
         Ok(DeriveOutcome {
@@ -410,10 +388,9 @@ impl MemSession {
             opts.tier,
             opts.visibility,
         )?;
-        let (writer, run_index) = self.indexed_writer("superseding").await?;
+        let writer = self.writer("superseding").await?;
         let ctx = self.context(opts.source);
         let result = execute_supersede(writer.as_ref(), &ctx, req).await;
-        self.report(&run_index);
         let reply = result.map_err(|e| self.epistemic(e, "superseding"))?;
         let (database, actor, run_id) = self.stamp();
         Ok(SupersedeOutcome {
@@ -429,7 +406,7 @@ impl MemSession {
     pub async fn contest(&self, opts: ContestOpts) -> Result<ContestOutcome, RuntimeError> {
         non_empty_ids("claims", &opts.claims)?;
         let req = ContestRequest::new(mem_ids(opts.claims))?;
-        let writer = MemWriter::without_index(self.store("contesting").await?);
+        let writer = MemWriter::without_embedder(self.store("contesting").await?);
         let ctx = self.context(opts.source);
         let reply = execute_contest(&writer, &ctx, req)
             .await
@@ -448,12 +425,11 @@ impl MemSession {
     pub async fn retract(&self, opts: RetractOpts) -> Result<RetractOutcome, RuntimeError> {
         non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
-        let (writer, run_index) = self.indexed_writer("retracting").await?;
+        let writer = self.writer("retracting").await?;
         let ctx = self.context(opts.source);
         let result = writer
             .retract_committed(&ctx, req.id().clone(), req.reason(), opts.max_entrenchment)
             .await;
-        self.report(&run_index);
         let report = result.map_err(|e| self.epistemic(e, "retracting"))?;
         Ok(retract_outcome(self.stamp(), req.id().clone(), report))
     }
@@ -463,7 +439,7 @@ impl MemSession {
         non_empty_ids("resting", [&opts.resting])?;
         non_empty_ids("assumptions", &opts.assumptions)?;
         let req = RestsOnRequest::new(MemId::new(opts.resting), mem_ids(opts.assumptions))?;
-        let writer = MemWriter::without_index(self.store("recording rests_on").await?);
+        let writer = MemWriter::without_embedder(self.store("recording rests_on").await?);
         let ctx = self.context(opts.source);
         let reply = execute_rests_on(&writer, &ctx, req)
             .await

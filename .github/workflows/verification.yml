@@ -54,7 +54,6 @@ jobs:
             okf_parse_concept,
             okf_resolve_path,
             stix_to_okf,
-            hnsw_snapshot,
             mem_guest_args,
             cyber_guest_args,
             sensor_file,

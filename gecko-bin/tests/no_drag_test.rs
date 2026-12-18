@@ -3,9 +3,9 @@
 //!
 //! With `enabled=[]` (the mem substrate forced-on, no domain), a plain
 //! `gecko sync sample-bundle` runs the **record path** (the syncer) — which bypasses
-//! [`EpistemicWriter`] and the semantic index entirely (invariant 1/2). The
-//! proof: core concepts + OKF links ARE created, while **zero** `belief` /
-//! `derivation` / `source-link` instances and **zero** index upserts appear. Plain
+//! [`EpistemicWriter`] and the embedder entirely (invariant 1/2). The proof: core
+//! concepts + OKF links ARE created, while **zero** `belief` / `derivation` /
+//! `source-link` instances and so **zero** embeddings appear. Plain
 //! documentation → DB is drag-free.
 //!
 //! Requires a live TypeDB service (`localhost:1729`, admin/password). Each test
@@ -54,8 +54,8 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
         .expect("mem substrate schema applies");
 
     // Run the record path exactly as `gecko sync` does: parse the bundle, then
-    // sync_bundle over the plain engine writer. No EpistemicWriter, no index — the
-    // sync path constructs neither, which is *why* zero index upserts are possible.
+    // sync_bundle over the plain engine writer. No EpistemicWriter, no embedder — the
+    // sync path constructs neither, which is *why* zero embeddings are possible.
     let manifest = parse_bundle(std::path::Path::new(SAMPLE_BUNDLE)).expect("parse sample-bundle");
     let result = sync_bundle(&mut db, &manifest, &[], mem_gecko::BELIEF_TIER_ROOTS)
         .await
@@ -94,10 +94,10 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
         "no-drag: source-link instances must be 0"
     );
 
-    // Zero index upserts holds by construction: the sync path (`sync_bundle`) has no
-    // `EpistemicWriter`/`SemanticIndex` in scope at all — the belief/index upsert
-    // ride-along only exists on `EpistemicWriter::assert_belief`/`observe`, which the
-    // record path never calls. The zero belief/derivation counts above are the
+    // Zero embeddings holds by construction: the sync path (`sync_bundle`) has no
+    // `EpistemicWriter`/`Embedder` in scope at all — a belief's embedding is written
+    // only by `EpistemicWriter::assert_belief` and its kin, which the record path
+    // never calls. The zero belief/derivation counts above are the
     // observable consequence of that bypass.
 }
 
@@ -106,6 +106,8 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
 /// The belief-tier attributes a record-tier type must never own.
 const BELIEF_ATTRS: &[&str] = &[
     "belief-state",
+    "belief-embedding",
+    "embedding-model",
     "confidence",
     "entrenchment",
     "derivation-method",

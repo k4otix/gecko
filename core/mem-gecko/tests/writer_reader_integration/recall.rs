@@ -1,29 +1,28 @@
-//! Recall gating over ANN candidates, as-of recall that skips the index, and the non-vector fallback.
+//! Recall gating over vector-search candidates, as-of recall that runs no vector search, and the non-vector fallback.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gecko_extension_api::{
-    ConceptId, ContextBudget, DerivationMethod, EpistemicReader, EpistemicWriter, RecallQuery,
-    SupersedeMode, Visibility,
+    ContextBudget, DerivationMethod, Embedder, EpistemicError, EpistemicReader, EpistemicWriter,
+    RecallQuery, SupersedeMode, Visibility,
 };
 
 use super::support::{
-    Fixture, StubEmbedder, StubIndex, belief, belief_vis, ctx_at, dt, observe_as, recall_as_of,
+    Fixture, belief, belief_vis, ctx_at, dt, observe_as, recall_as_of, stub_embedder,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// THE CRUX (invariant 8): a stub index surfaces a SUPERSEDED belief's id, but
-// recall gates AFTER the authoritative fetch, so it is never returned.
+// THE CRUX (invariant 8): both beliefs were embedded, but recall gates inside the
+// vector search, so the superseded one is never returned.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
-async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
+async fn recall_never_leaks_a_superseded_belief() {
     let fx = Fixture::new().await;
     let ctx = ctx_at("agent-1", dt("2026-01-02T00:00:00Z"));
 
-    // Write two beliefs with the writer that has no index (writes only).
-    let writer_only = fx.writer(None, None);
-    let kept = writer_only
+    let w = fx.writer(Some(stub_embedder()));
+    let kept = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
             belief("still valid belief", 0.9),
@@ -32,7 +31,7 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
         )
         .await
         .unwrap();
-    let to_supersede = writer_only
+    let to_supersede = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
             belief("obsolete belief", 0.5),
@@ -42,7 +41,7 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
         .await
         .unwrap();
     // Supersede it → it becomes gateable.
-    let _new = writer_only
+    let replacement = w
         .supersede(
             &ctx,
             to_supersede.clone(),
@@ -54,17 +53,10 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
         .map(|s| s.id)
         .unwrap();
 
-    // The index deliberately surfaces the SUPERSEDED id first, then the kept id.
-    let index = StubIndex::with(vec![
-        (ConceptId(to_supersede.0.clone()), 0.99), // superseded — must be gated OUT
-        (ConceptId(kept.0.clone()), 0.42),
-    ]);
-    let recaller = fx.writer(Some(Arc::new(StubEmbedder)), Some(index.clone()));
-
-    let chunks = recaller
+    let chunks = w
         .recall(
             &ctx,
-            RecallQuery::now("anything"),
+            RecallQuery::now("obsolete belief"),
             ContextBudget { max_chunks: 10 },
         )
         .await
@@ -72,22 +64,48 @@ async fn recall_never_leaks_an_ann_surfaced_superseded_candidate() {
 
     let ids: Vec<String> = chunks.iter().map(|c| c.id.0.clone()).collect();
     assert!(ids.contains(&kept.0), "the still-valid belief is recalled");
+    assert!(ids.contains(&replacement.0), "its successor is recalled");
     assert!(
         !ids.contains(&to_supersede.0),
-        "the ANN-surfaced SUPERSEDED belief is gated out and never leaks (invariant 8)"
+        "the SUPERSEDED belief is gated out and never leaks (invariant 8)"
     );
 
     fx.drop_db().await;
 }
 
+/// The stub embedder, counting the queries it embeds.
+struct CountingQueries {
+    inner: Arc<dyn Embedder>,
+    queries: AtomicUsize,
+}
+impl Embedder for CountingQueries {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn embed_query(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        self.inner.embed_query(t)
+    }
+    fn embed_document(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.inner.embed_document(t)
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// As-of-T recall routes through believed-at and NEVER calls index.query.
+// As-of-T recall routes through believed-at and never runs a vector search.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
-async fn recall_as_of_t_skips_the_index_entirely() {
+async fn recall_as_of_t_runs_no_vector_search() {
     let fx = Fixture::new().await;
-    let w0 = fx.writer(None, None);
-    let b = w0
+    let counting = Arc::new(CountingQueries {
+        inner: stub_embedder(),
+        queries: AtomicUsize::new(0),
+    });
+    let w = fx.writer(Some(counting.clone()));
+    let b = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
             belief("historical belief", 0.8),
@@ -96,9 +114,6 @@ async fn recall_as_of_t_skips_the_index_entirely() {
         )
         .await
         .unwrap();
-
-    let index = StubIndex::with(vec![(ConceptId(b.0.clone()), 0.9)]);
-    let w = fx.writer(Some(Arc::new(StubEmbedder)), Some(index.clone()));
 
     let q = RecallQuery {
         text: "historical".into(),
@@ -114,9 +129,10 @@ async fn recall_as_of_t_skips_the_index_entirely() {
         .await
         .unwrap();
 
-    assert!(
-        !index.queried.load(Ordering::SeqCst),
-        "an as-of-T recall must NOT touch the semantic index"
+    assert_eq!(
+        counting.queries.load(Ordering::SeqCst),
+        0,
+        "an as-of-T recall never embeds a query for a vector search"
     );
     assert!(
         chunks.iter().any(|c| c.id == b),
@@ -132,7 +148,7 @@ async fn recall_as_of_t_skips_the_index_entirely() {
 #[tokio::test]
 async fn as_of_recall_hides_another_agents_private_belief() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let private = w
         .assert_belief(
@@ -163,7 +179,7 @@ async fn as_of_recall_hides_another_agents_private_belief() {
 #[tokio::test]
 async fn as_of_recall_returns_a_team_belief_to_another_agent() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let team = w
         .assert_belief(
@@ -191,7 +207,7 @@ async fn as_of_recall_returns_a_team_belief_to_another_agent() {
 #[tokio::test]
 async fn as_of_recall_returns_the_owners_private_belief() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let private = w
         .assert_belief(
@@ -219,7 +235,7 @@ async fn as_of_recall_returns_the_owners_private_belief() {
 #[tokio::test]
 async fn as_of_recall_is_newest_first_and_truncates_deterministically() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let mut ids = Vec::new();
     for (i, at) in [
@@ -297,7 +313,7 @@ async fn as_of_recall_is_newest_first_and_truncates_deterministically() {
 #[tokio::test]
 async fn as_of_recall_for_a_fresh_actor_sees_shared_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let shared = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
@@ -322,13 +338,13 @@ async fn as_of_recall_for_a_fresh_actor_sees_shared_beliefs() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Present-state recall without an index reads team and shared beliefs for an actor
+// Present-state recall without an embedder reads team and shared beliefs for an actor
 // with no agent node, and still hides private ones.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 async fn present_recall_for_a_fresh_actor_sees_shared_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let mut visible = Vec::new();
     for vis in [Visibility::Team, Visibility::Shared] {
@@ -371,13 +387,13 @@ async fn present_recall_for_a_fresh_actor_sees_shared_beliefs() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// No index configured → recall falls back to select-for-context cleanly.
+// No embedder configured → recall falls back to select-for-context cleanly.
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
-async fn recall_falls_back_when_no_index() {
+async fn recall_falls_back_without_an_embedder() {
     let fx = Fixture::new().await;
     let now = dt("2026-01-02T00:00:00Z");
-    let w = fx.writer(None, None); // no embedder, no index
+    let w = fx.writer(None); // no embedder
     let b = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),

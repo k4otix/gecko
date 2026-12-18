@@ -31,8 +31,8 @@ mod cyber;
 use crate::config::ToolPolicy;
 use crate::result::{
     CollectingObserver, NoteKind, belief_result, beliefs_result, blast_radius_result, err_result,
-    noted_ok_result, ok_result, playbook_result, playbooks_result, provenance_result, query_result,
-    recall_result, retract_result, run_result, sync_result,
+    ok_result, playbook_result, playbooks_result, provenance_result, query_result, recall_result,
+    retract_result, run_result, sync_result,
 };
 
 /// The read tools every policy offers beside `status`, `run` and `recall`: the
@@ -564,9 +564,8 @@ pub(crate) async fn sync_checked_bundle(
     })
 }
 
-/// An MCP server over one GECKO database. Each `run`, `sync` and index-touching
-/// write reports to its own observer, and `run` calls share a pool of
-/// `max_concurrent_runs` permits.
+/// An MCP server over one GECKO database. Each `sync` reports to its own observer,
+/// and `run` calls share a pool of `max_concurrent_runs` permits.
 ///
 /// One `GeckoMcp` is one MCP session: `recall` and the memory writes share one
 /// [`MemSession`] run, so a derive citing a recalled belief links to that recall.
@@ -791,15 +790,14 @@ impl GeckoMcp {
                 return Ok(err_result(&closed, vec![]));
             }
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
-        let db = self.db.with_observer(obs.clone());
         Ok(
-            match db
+            match self
+                .db
                 .run_playbook(&input.concept_id, input.args.as_ref())
                 .await
             {
-                Ok(outcome) => run_result(outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
+                Ok(outcome) => run_result(outcome),
+                Err(e) => err_result(&e, vec![]),
             },
         )
     }
@@ -1006,18 +1004,15 @@ impl GeckoMcp {
             Ok(t) => t,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = RememberOpts {
             text: input.text,
             event_time,
             source: tool("remember"),
         };
-        Ok(
-            match self.session.with_observer(obs.clone()).remember(opts).await {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.remember(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Writes a belief derived from evidence. With the semantic index enabled,
@@ -1047,7 +1042,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = DeriveOpts {
             text: input.text,
             evidence: input.evidence.unwrap_or_default(),
@@ -1058,12 +1052,10 @@ impl GeckoMcp {
             visibility,
             source: tool("derive"),
         };
-        Ok(
-            match self.session.with_observer(obs.clone()).derive(opts).await {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.derive(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Replaces a belief with a new one at the tier of `method`
@@ -1098,7 +1090,6 @@ impl GeckoMcp {
             Ok(parsed) => parsed,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = SupersedeOpts {
             old: input.old,
             text: input.text,
@@ -1111,17 +1102,10 @@ impl GeckoMcp {
             visibility,
             source: tool("supersede"),
         };
-        Ok(
-            match self
-                .session
-                .with_observer(obs.clone())
-                .supersede(opts)
-                .await
-            {
-                Ok(outcome) => noted_ok_result(&outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.supersede(opts).await {
+            Ok(outcome) => ok_result(&outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Opens an anomaly over at least two beliefs that cannot all hold, without
@@ -1162,19 +1146,16 @@ impl GeckoMcp {
             Ok(input) => input,
             Err(e) => return Ok(err_result(&e, vec![])),
         };
-        let obs = CollectingObserver::new(NoteKind::Run);
         let opts = RetractOpts {
             id: input.id,
             reason: input.reason,
             max_entrenchment: WritePolicy::Agent.tier_cap(),
             source: tool("retract"),
         };
-        Ok(
-            match self.session.with_observer(obs.clone()).retract(opts).await {
-                Ok(outcome) => retract_result(outcome, obs.notes()),
-                Err(e) => err_result(&e, obs.notes()),
-            },
-        )
+        Ok(match self.session.retract(opts).await {
+            Ok(outcome) => retract_result(outcome),
+            Err(e) => err_result(&e, vec![]),
+        })
     }
 
     /// Records that a belief rests on assumptions, so retracting one of them

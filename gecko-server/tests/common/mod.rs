@@ -1,7 +1,7 @@
 //! Helpers shared by the live-TypeDB route tests: the real `app()` over
 //! `localhost:1729` and throwaway databases that delete themselves.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::http::{Method, Request, header};
@@ -63,14 +63,12 @@ fn state_over(rt: GeckoRuntime, port: u16, cfg: ServerConfig) -> AppState {
     AppState::new(rt, cfg, token, port, doctor)
 }
 
-/// A runtime whose semantic index is enabled with the stub embedder and keeps its
-/// files in `dir`.
+/// A runtime whose semantic recall is enabled with the stub embedder.
 #[allow(dead_code)]
-pub fn indexed_runtime(dir: &Path) -> GeckoRuntime {
+pub fn indexed_runtime() -> GeckoRuntime {
     let cfg = GeckoConfig {
         semantic_index: SemanticIndexConfig {
             enabled: true,
-            dir: Some(dir.display().to_string()),
             embedder: "stub".to_string(),
             ..SemanticIndexConfig::default()
         },
@@ -293,7 +291,7 @@ pub fn cyber_runtime() -> GeckoRuntime {
 /// Writes `contents` to `root/file` and returns its path.
 #[cfg(feature = "cyber")]
 #[allow(dead_code)]
-pub fn file(root: &Path, file: &str, contents: &str) -> PathBuf {
+pub fn file(root: &std::path::Path, file: &str, contents: &str) -> PathBuf {
     let p = root.join(file);
     std::fs::write(&p, contents).unwrap();
     p

@@ -14,8 +14,8 @@
 //! cross the two mem calls. The wiring mirrors `gecko run`
 //! (`build_host_bridge` in `gecko-runtime/src/ops/mod.rs`).
 //!
-//! Every test provisions a throwaway, self-deleting database + a temp index file
-//! and cleans both up. The real `gecko` database is never touched.
+//! Every test provisions a throwaway, self-deleting database. The real `gecko`
+//! database is never touched.
 
 use std::sync::Arc;
 
@@ -32,11 +32,11 @@ use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, DateTime, DerivationMethod, Embedder, EpistemicWriter,
     GeckoExtension, ProvenanceSource, RunContext,
 };
-use gecko_semantic_index::{HnswIndex, StubEmbedder};
+use gecko_semantic_index::StubEmbedder;
 use mem_gecko::{MemGecko, MemWriter};
 
 const CORE_SCHEMA: &str = include_str!("../../core/gecko-engine/schema/core_schema.tql");
-const DIM: usize = 64;
+const DIM: usize = 1024;
 
 /// The real guest program: recall → derive over the recalled chunk ids. Returns
 /// how many chunks surfaced and the synthesized belief id — proving the whole
@@ -140,10 +140,6 @@ impl Drop for Fixture {
     }
 }
 
-fn tmp_index_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("gecko-e2e-{}.hnsw", Uuid::new_v4()))
-}
-
 fn dt(s: &str) -> DateTime {
     chrono::DateTime::parse_from_rfc3339(s)
         .unwrap()
@@ -161,15 +157,11 @@ fn belief(text: &str, conf: f64) -> BeliefDraft {
     }
 }
 
-/// Build the index-enabled, provenance-ON writer — the shape that mints
-/// retrieval-events. Returns the writer plus its temp index path (for cleanup).
-fn provenance_writer(fx: &Fixture) -> (MemWriter, std::path::PathBuf) {
-    let path = tmp_index_path();
+/// Build the embedder-enabled, provenance-ON writer — the shape that mints
+/// retrieval-events.
+fn provenance_writer(fx: &Fixture) -> MemWriter {
     let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
-    let writer =
-        MemWriter::new(fx.store(), Some(embedder), Some(index)).with_retrieval_provenance(true);
-    (writer, path)
+    MemWriter::new(fx.store(), Some(embedder)).with_retrieval_provenance(true)
 }
 
 /// The SAME bridge `gecko run` wires (`gecko-runtime/src/ops/mod.rs`): the mem writer is
@@ -185,7 +177,7 @@ fn run_callback(run_ctx: RunContext, writer: Arc<dyn EpistemicWriter>) -> Extens
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recall_then_derive_records_correlation() {
     let fx = Fixture::new().await;
-    let (mem_writer, index_path) = provenance_writer(&fx);
+    let mem_writer = provenance_writer(&fx);
 
     // Seed a prior belief the recall will surface — asserted DIRECTLY on the writer,
     // earlier, as the SAME actor the run uses. The exact "smb lateral movement
@@ -293,7 +285,6 @@ async fn recall_then_derive_records_correlation() {
         "the surfaced evidence is flagged was-used"
     );
 
-    std::fs::remove_file(&index_path).ok();
     fx.drop_db().await;
 }
 
@@ -302,7 +293,7 @@ async fn recall_then_derive_records_correlation() {
 async fn unscoped_recall_is_denied_by_s3_gate() {
     // A raw callback that panics if invoked — this pins the guarantee that the S3
     // default-deny gate rejects the un-scoped mem.recall BEFORE any host dispatch.
-    // No writer/reader/index is wired: if the gate were broken the callback would
+    // No writer/reader is wired: if the gate were broken the callback would
     // fire and panic, failing the test loudly, which is exactly the point.
     let cb: gecko_engine::sandbox::engine::ExtensionCallback = std::sync::Arc::new(|_e, _f, _a| {
         panic!("host callback must not run when the scope is denied")
@@ -351,7 +342,7 @@ const OVERSIZED_RECALL_PROGRAM: &str = r#"
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_recall_mints_one_retrieval_event() {
     let fx = Fixture::new().await;
-    let (mem_writer, index_path) = provenance_writer(&fx);
+    let mem_writer = provenance_writer(&fx);
     let seed_ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::Manual,
@@ -413,7 +404,6 @@ async fn an_oversized_recall_mints_one_retrieval_event() {
         "exactly one retrieval-event, got {events:?}"
     );
 
-    std::fs::remove_file(&index_path).ok();
     fx.drop_db().await;
 }
 
@@ -421,11 +411,8 @@ async fn an_oversized_recall_mints_one_retrieval_event() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_playbook_retracts_a_root_and_learns_what_rested_on_it() {
     let fx = Fixture::new().await;
-    let path = tmp_index_path();
     let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
-    let writer: Arc<dyn EpistemicWriter> =
-        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), Some(embedder)));
     let run_ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -483,7 +470,6 @@ async fn a_playbook_retracts_a_root_and_learns_what_rested_on_it() {
     assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert_eq!(reasons[0]["why"], "wrong host");
 
-    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 
@@ -491,11 +477,8 @@ async fn a_playbook_retracts_a_root_and_learns_what_rested_on_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_playbook_declares_an_assumption_and_learns_what_rested_on_it() {
     let fx = Fixture::new().await;
-    let path = tmp_index_path();
     let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
-    let writer: Arc<dyn EpistemicWriter> =
-        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), Some(embedder)));
     let run_ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -557,7 +540,6 @@ async fn a_playbook_declares_an_assumption_and_learns_what_rested_on_it() {
     assert_eq!(declarers.len(), 1, "{declarers:?}");
     assert_eq!(declarers[0]["aid"], "agent-1");
 
-    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 
@@ -565,11 +547,8 @@ async fn a_playbook_declares_an_assumption_and_learns_what_rested_on_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
     let fx = Fixture::new().await;
-    let path = tmp_index_path();
     let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
-    let writer: Arc<dyn EpistemicWriter> =
-        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), Some(embedder)));
     let run_ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -637,7 +616,6 @@ async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
         "nothing holds before that instant: {out}"
     );
 
-    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 
@@ -645,11 +623,8 @@ async fn a_playbook_corrects_a_belief_and_recalls_on_both_time_axes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_playbook_bounds_world_time_and_supersedes_as_a_world_change_by_default() {
     let fx = Fixture::new().await;
-    let path = tmp_index_path();
     let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(DIM));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), DIM).unwrap());
-    let writer: Arc<dyn EpistemicWriter> =
-        Arc::new(MemWriter::new(fx.store(), Some(embedder), Some(index)));
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), Some(embedder)));
     let run_ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::ExecutableDoc {
@@ -726,7 +701,6 @@ async fn a_playbook_bounds_world_time_and_supersedes_as_a_world_change_by_defaul
         "b ends at its validTo and a no longer holds after the change: {out}"
     );
 
-    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 
@@ -734,7 +708,7 @@ async fn a_playbook_bounds_world_time_and_supersedes_as_a_world_change_by_defaul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn playbook_team_belief_is_shared_and_kept_team_on_supersede() {
     let fx = Fixture::new().await;
-    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), None, None));
+    let writer: Arc<dyn EpistemicWriter> = Arc::new(MemWriter::new(fx.store(), None));
     let scopes = vec![
         "mem:derive".to_string(),
         "mem:supersede".to_string(),

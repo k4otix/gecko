@@ -27,11 +27,11 @@ use gecko_engine::db::{CORE_SCHEMA, RouterGraphStore, run_graph_writes};
 use gecko_engine::okf::parser::parse_bundle;
 use gecko_engine::syncer::bundle::sync_bundle;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, ConceptId, ContextBudget, DerivationMethod, Embedder,
-    EpisodeDraft, EpistemicWriter, GraphValue, GraphWrite, MemId, Outcome, ProvenanceSource,
-    RecallQuery, RunContext, SupersedeMode,
+    ActorId, BeliefDraft, BeliefEdge, ConceptId, ContextBudget, DerivationMethod, EpisodeDraft,
+    EpistemicWriter, GraphValue, GraphWrite, MemId, Outcome, ProvenanceSource, RecallQuery,
+    RunContext, SupersedeMode,
 };
-use gecko_semantic_index::{HnswIndex, StubEmbedder};
+use gecko_semantic_index::StubEmbedder;
 use mem_gecko::{BELIEF_TIER_ROOTS, BeliefEdgeRegistry, MemWriter};
 use typedb_driver::concept::Value;
 use typedb_driver::given::{GivenRowEntry, GivenRows};
@@ -236,7 +236,7 @@ const d = gecko.callExtension("cyber-gecko", "disposition", {{ logic_id: {logic}
 /// The rig's working directory: the config, cache, OKF bundle and STIX bundle the
 /// binary is driven with, and a copy of the OKF bundle without `rig_cyber`.
 struct Rig {
-    tmp: tempfile::TempDir,
+    _tmp: tempfile::TempDir,
     config: PathBuf,
     cache: PathBuf,
     okf_dir: PathBuf,
@@ -249,16 +249,12 @@ impl Rig {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let root = tmp.path();
         let config = root.join("gecko.toml");
-        let index = root.join("idx");
-        let index = toml::Value::String(index.to_str().expect("utf-8 temp path").to_string());
         std::fs::write(
             &config,
-            format!(
-                "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
-                 [extensions]\nenabled = [\"cyber\"]\n\n\
-                 [semantic_index]\nenabled = true\ndir = {index}\nembedder = \"stub\"\n\
-                 backend = \"hnsw\"\nrecord_retrieval_provenance = true\n"
-            ),
+            "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
+             [extensions]\nenabled = [\"cyber\"]\n\n\
+             [semantic_index]\nenabled = true\nembedder = \"stub\"\n\
+             record_retrieval_provenance = true\n",
         )
         .expect("write gecko.toml");
 
@@ -284,7 +280,7 @@ impl Rig {
         std::fs::write(&stix, STIX_BUNDLE).expect("write stix.json");
 
         Rig {
-            tmp,
+            _tmp: tmp,
             config,
             cache,
             okf_dir,
@@ -690,22 +686,17 @@ async fn memwriter_is_the_sole_belief_tier_writer() {
     let ref_store = Arc::new(RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(
         rig_ref.router(),
     ))));
-    let embedder = Arc::new(StubEmbedder::new(384));
-    let index = HnswIndex::open(rig.tmp.path().join("ref.hnsw"), embedder.model_id(), 384)
-        .expect("open ref index");
+    let embedder = Arc::new(StubEmbedder::new(1024));
     let registry = BeliefEdgeRegistry::from_extensions(
         CORE_SCHEMA,
         &[mem_gecko::extension(), cyber_gecko::extension()],
     )
     .expect("belief-edge registry");
-    let ref_writer = MemWriter::new(ref_store, Some(embedder), Some(Arc::new(index)))
-        .with_retrieval_provenance(true)
-        .with_belief_edges(registry);
-    ref_writer
-        .reconcile_index()
-        .await
-        .expect("reconcile ref index");
-    let ref_writer = Arc::new(ref_writer);
+    let ref_writer = Arc::new(
+        MemWriter::new(ref_store, Some(embedder))
+            .with_retrieval_provenance(true)
+            .with_belief_edges(registry),
+    );
     let mut ref_fp = fingerprint(&rig_ref).await;
 
     // Step 5: every guest mem write.

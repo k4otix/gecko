@@ -10,7 +10,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 gecko-engine = { path = "../core/gecko-engine", default-features = false }
-gecko-semantic-index = { path = "../core/gecko-semantic-index", default-features = false }
 cyber-gecko = { path = "../extensions/cyber-gecko", default-features = false }
 gecko-extension-api = { path = "../core/gecko-extension-api", default-features = false }
 serde_json = "1"
@@ -37,13 +36,6 @@ bench = false
 [[bin]]
 name = "stix_to_okf"
 path = "fuzz_targets/stix_to_okf.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "hnsw_snapshot"
-path = "fuzz_targets/hnsw_snapshot.rs"
 test = false
 doc = false
 bench = false

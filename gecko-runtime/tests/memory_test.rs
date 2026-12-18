@@ -1,19 +1,17 @@
 //! `MemSession`'s direct memory writes against live TypeDB (`localhost:1729`): each
-//! write, recall → derive linking within a session, the retract cap, and the index
-//! work a write does. Each test uses a throwaway database; the real `gecko`
+//! write, recall → derive linking within a session, the retract cap, and which
+//! writes build the embedder. Each test uses a throwaway database; the real `gecko`
 //! database is never reached.
 
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gecko_engine::db::router::{DbConfig, SharedConnection, TlsMode};
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::{
     ActorName, ConnectionOpts, ContestOpts, Database, DerivationMethod, DeriveOpts, Entrenchment,
-    ErrorCode, GeckoConfig, GeckoRuntime, MemSession, Observer, ProvenanceSource, QueryOpts,
-    QueryPayload, RecallOpts, RememberOpts, RestsOnOpts, RetractOpts, RuntimeEvent, SupersedeMode,
-    SupersedeOpts, WritePolicy,
+    ErrorCode, GeckoConfig, GeckoRuntime, MemSession, ProvenanceSource, QueryOpts, QueryPayload,
+    RecallOpts, RememberOpts, RestsOnOpts, RetractOpts, SupersedeMode, SupersedeOpts, WritePolicy,
 };
 
 const LIVE: &str = "127.0.0.1:1729";
@@ -50,23 +48,11 @@ impl Drop for Cleanup {
     }
 }
 
-/// Keeps every event it receives.
-#[derive(Default)]
-struct Recorder(Mutex<Vec<RuntimeEvent>>);
-
-impl Observer for Recorder {
-    fn event(&self, event: RuntimeEvent) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
-    }
-}
-
-/// A runtime whose semantic index, when `embedder` is given, is enabled with it and
-/// keeps its files in `dir`.
-fn runtime(dir: &Path, embedder: Option<&str>) -> GeckoRuntime {
+/// A runtime whose semantic recall, when `embedder` is given, is enabled with it.
+fn runtime(embedder: Option<&str>) -> GeckoRuntime {
     let semantic_index = match embedder {
         Some(embedder) => SemanticIndexConfig {
             enabled: true,
-            dir: Some(dir.display().to_string()),
             embedder: embedder.to_string(),
             ..SemanticIndexConfig::default()
         },
@@ -183,8 +169,7 @@ async fn used(db: &Database) -> usize {
 async fn each_write_round_trips() {
     let name = unique("gecko_mem_round");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let run_id = s.run_id().to_string();
 
@@ -257,8 +242,7 @@ async fn each_write_round_trips() {
 async fn a_session_links_recall_to_derive() {
     let name = unique("gecko_mem_link");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), Some("stub"));
+    let rt = runtime(Some("stub"));
     let s = session(&rt, &name).await;
     let ep = remember(&s, "port 4444 open").await;
     let b = derive(
@@ -296,8 +280,7 @@ async fn a_session_links_recall_to_derive() {
 async fn two_sessions_do_not_link() {
     let name = unique("gecko_mem_nolink");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), Some("stub"));
+    let rt = runtime(Some("stub"));
     let a = session(&rt, &name).await;
     let b_session = a.database().mem_session();
     let ep = remember(&a, "port 4444 open").await;
@@ -328,17 +311,16 @@ async fn two_sessions_do_not_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn contest_and_rests_on_open_no_index() {
+async fn contest_and_rests_on_build_no_embedder() {
     let name = unique("gecko_mem_noindex");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let plain = runtime(idx.path(), None);
+    let plain = runtime(None);
     let s = session(&plain, &name).await;
     let a = derive(&s, "one", vec![], DerivationMethod::LlmSynthesis).await;
     let b = derive(&s, "two", vec![], DerivationMethod::LlmSynthesis).await;
 
-    // An embedder that cannot be built: any op that opened the index would fail.
-    let broken = runtime(idx.path(), Some("no-such-embedder"))
+    // An embedder that cannot be built: any op that built one would fail.
+    let broken = runtime(Some("no-such-embedder"))
         .database(&name)
         .mem_session();
     broken
@@ -347,7 +329,7 @@ async fn contest_and_rests_on_open_no_index() {
             source: tool("contest"),
         })
         .await
-        .expect("contest opens no index");
+        .expect("contest builds no embedder");
     broken
         .rests_on(RestsOnOpts {
             resting: a,
@@ -355,76 +337,14 @@ async fn contest_and_rests_on_open_no_index() {
             source: tool("rests_on"),
         })
         .await
-        .expect("rests_on opens no index");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn writes_skip_the_reconcile() {
-    let name = unique("gecko_mem_skip");
-    let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), Some("stub"));
-    let s = session(&rt, &name).await;
-    let recall = || {
-        s.recall(RecallOpts {
-            text: Some("anything".into()),
-            as_of: None,
-            known_at: None,
-            max_chunks: None,
-            source: tool("recall"),
-        })
-    };
-    recall().await.unwrap();
-    assert_eq!(rt.index_reconciles(&name), Some(1));
-    for i in 0..3 {
-        derive(
-            &s,
-            &format!("belief {i}"),
-            vec![],
-            DerivationMethod::LlmSynthesis,
-        )
-        .await;
-    }
-    assert_eq!(
-        rt.index_reconciles(&name),
-        Some(1),
-        "writes never reconcile"
-    );
-    recall().await.unwrap();
-    assert_eq!(rt.index_reconciles(&name), Some(2));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unsaved_write_reports_it() {
-    let name = unique("gecko_mem_unsaved");
-    let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let holder = runtime(idx.path(), Some("stub"));
-    let s1 = session(&holder, &name).await;
-    derive(&s1, "first", vec![], DerivationMethod::LlmSynthesis).await;
-
-    let rec = Arc::new(Recorder::default());
-    let other = runtime(idx.path(), Some("stub"));
-    let s2 = other
-        .database(&name)
-        .mem_session()
-        .with_observer(rec.clone());
-    derive(&s2, "second", vec![], DerivationMethod::LlmSynthesis).await;
-    let events = rec.0.lock().unwrap().clone();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, RuntimeEvent::IndexNotSaved { .. })),
-        "{events:?}"
-    );
+        .expect("rests_on builds no embedder");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retract_cap_refuses_a_user_stated_belief() {
     let name = unique("gecko_mem_capus");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let held = derive(
         &s,
@@ -449,8 +369,7 @@ async fn retract_cap_refuses_a_user_stated_belief() {
 async fn retract_cap_refuses_an_invisible_belief_alike() {
     let name = unique("gecko_mem_capinv");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let mine = derive(&s, "private", vec![], DerivationMethod::LlmSynthesis).await;
     let stranger = s
@@ -479,8 +398,7 @@ async fn retract_cap_refuses_an_invisible_belief_alike() {
 async fn retract_cap_allows_a_tool_derived_and_an_llm_belief() {
     let name = unique("gecko_mem_capok");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     for method in [
         DerivationMethod::ExternalTool,
@@ -498,8 +416,7 @@ async fn retract_cap_allows_a_tool_derived_and_an_llm_belief() {
 async fn supersede_with_a_lower_tier_is_refused() {
     let name = unique("gecko_mem_suplow");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let held = derive(
         &s,
@@ -550,7 +467,7 @@ async fn shared_belief(name: &str, owner: &str, method: DerivationMethod) -> Str
         tls: TlsMode::Disabled,
     });
     let store = RouterGraphStore::new(Arc::new(tokio::sync::Mutex::new(router)));
-    let writer = mem_gecko::MemWriter::without_index(Arc::new(store));
+    let writer = mem_gecko::MemWriter::without_embedder(Arc::new(store));
     let ctx = RunContext::new(
         ActorId::new(owner),
         ProvenanceSource::Manual,
@@ -581,8 +498,7 @@ async fn shared_belief(name: &str, owner: &str, method: DerivationMethod) -> Str
 async fn retract_cap_allows_a_fresh_actor_a_shared_belief() {
     let name = unique("gecko_mem_capfresh");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let shared = shared_tool_belief(&name, "agent:owner").await;
     let fresh = s
@@ -601,8 +517,7 @@ async fn retract_cap_allows_a_fresh_actor_a_shared_belief() {
 async fn a_refused_retract_by_a_fresh_actor_writes_nothing() {
     let name = unique("gecko_mem_capnowrite");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let held = shared_belief(&name, "agent:owner", DerivationMethod::HumanAssertion).await;
     let fresh = s
@@ -633,8 +548,7 @@ async fn a_refused_retract_by_a_fresh_actor_writes_nothing() {
 async fn an_agent_handle_retract_without_a_cap_is_capped_at_tool_derived() {
     let name = unique("gecko_mem_agentcap");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let held = derive(
         &s,
@@ -660,8 +574,7 @@ async fn an_agent_handle_retract_without_a_cap_is_capped_at_tool_derived() {
 async fn a_caller_cap_tightens_an_agent_handle() {
     let name = unique("gecko_mem_agenttight");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let tool_derived = derive(&s, "a tool said so", vec![], DerivationMethod::ExternalTool).await;
     let agent = s
@@ -684,8 +597,7 @@ async fn a_caller_cap_tightens_an_agent_handle() {
 async fn an_agent_handle_derive_refuses_human_assertion() {
     let name = unique("gecko_mem_agenthuman");
     let _cleanup = Cleanup(name.clone());
-    let idx = tempfile::tempdir().unwrap();
-    let rt = runtime(idx.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let agent = s
         .database()
@@ -729,8 +641,7 @@ async fn team_ids(db: &Database) -> Vec<String> {
 async fn derive_and_supersede_carry_visibility() {
     let name = unique("rt_mem_visibility");
     let _cleanup = Cleanup(name.clone());
-    let dir = tempfile::tempdir().unwrap();
-    let rt = runtime(dir.path(), None);
+    let rt = runtime(None);
     let s = session(&rt, &name).await;
     let other = rt
         .database(name.as_str())

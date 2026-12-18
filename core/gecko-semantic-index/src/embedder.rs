@@ -34,9 +34,9 @@ impl StubEmbedder {
         }
     }
 
-    /// The default 384-dimensional stub (a modest, BGE-small-ish width).
+    /// The default 1024-dimensional stub (the width of `bge-large-en-v1.5`).
     pub fn default_dim() -> Self {
-        Self::new(384)
+        Self::new(1024)
     }
 
     /// FNV-1a 64-bit hash — small, stable across runs/platforms (unlike
@@ -96,7 +96,19 @@ mod tests {
     #[test]
     fn model_id_carries_the_dim_revision() {
         assert_eq!(StubEmbedder::new(256).model_id(), "stub-hash-v1@256");
-        assert_eq!(StubEmbedder::default_dim().model_id(), "stub-hash-v1@384");
+        assert_eq!(StubEmbedder::default_dim().model_id(), "stub-hash-v1@1024");
+    }
+
+    #[test]
+    fn default_stub_is_1024_wide() {
+        let e = StubEmbedder::default_dim();
+        assert_eq!(e.dim(), 1024);
+        assert_eq!(e.model_id(), "stub-hash-v1@1024");
+    }
+
+    #[test]
+    fn stub_is_always_ready() {
+        assert!(StubEmbedder::new(8).is_ready());
     }
 
     #[test]

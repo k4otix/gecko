@@ -1,7 +1,6 @@
-//! The shared harness: a throwaway-database fixture, draft builders, recall doubles, and graph readers.
+//! The shared harness: a throwaway-database fixture, draft builders, the recall embedder, and graph readers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::StreamExt;
 use tokio::sync::Mutex;
@@ -10,9 +9,9 @@ use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_engine::db::{RouterGraphStore, run_graph_writes};
 use gecko_extension_api::GeckoExtension;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
-    Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta,
-    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode, Visibility,
+    ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Embedder, Entrenchment,
+    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource,
+    RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
 use ulid::Ulid;
@@ -59,13 +58,9 @@ impl Fixture {
         }
     }
 
-    pub(crate) fn writer(
-        &self,
-        embedder: Option<Arc<dyn Embedder>>,
-        index: Option<Arc<dyn SemanticIndex>>,
-    ) -> MemWriter {
+    pub(crate) fn writer(&self, embedder: Option<Arc<dyn Embedder>>) -> MemWriter {
         let store = Arc::new(RouterGraphStore::new(self.shared.clone()));
-        MemWriter::new(store, embedder, index)
+        MemWriter::new(store, embedder)
     }
 
     /// Low-level fetch (bypasses the writer) for verifying stored graph state.
@@ -147,57 +142,37 @@ pub(crate) fn belief_ent(text: &str, conf: f64, ent: Entrenchment) -> BeliefDraf
     }
 }
 
-// ── Test doubles for recall ──────────────────────────────────────────────────
+// ── The recall embedder ─────────────────────────────────────────────────────
 
-pub(crate) struct StubEmbedder;
-impl Embedder for StubEmbedder {
+/// The deterministic stub embedder at the width a `belief-embedding` stores. A
+/// writer with it embeds every belief it writes, and its similarities sit above
+/// [`mem_gecko::STUB_FLOOR`], so every gated embedded belief is a recall candidate.
+pub(crate) fn stub_embedder() -> Arc<dyn Embedder> {
+    Arc::new(gecko_semantic_index::StubEmbedder::new(1024))
+}
+
+/// The stub embedder under the model id `model`. Recall matches only beliefs its own
+/// model embedded, so writers and recallers under one model see none of another's.
+pub(crate) fn stub_embedder_as(model: &'static str) -> Arc<dyn Embedder> {
+    Arc::new(NamedStub(
+        model,
+        gecko_semantic_index::StubEmbedder::new(1024),
+    ))
+}
+
+struct NamedStub(&'static str, gecko_semantic_index::StubEmbedder);
+impl Embedder for NamedStub {
     fn model_id(&self) -> &str {
-        "stub"
+        self.0
     }
     fn dim(&self) -> usize {
-        3
+        self.1.dim()
     }
-    fn embed_query(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
+    fn embed_query(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.1.embed_query(t)
     }
-    fn embed_document(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
-    }
-}
-
-/// A stub index that returns a FIXED candidate list (whatever ids the test seeds,
-/// including deliberately-gateable ones) and records whether `query` was called.
-/// Verifies that gating is applied after ANN retrieval.
-pub(crate) struct StubIndex {
-    candidates: Vec<(ConceptId, f32)>,
-    pub(crate) queried: AtomicBool,
-}
-impl StubIndex {
-    pub(crate) fn with(candidates: Vec<(ConceptId, f32)>) -> Arc<Self> {
-        Arc::new(Self {
-            candidates,
-            queried: AtomicBool::new(false),
-        })
-    }
-}
-impl SemanticIndex for StubIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn query(
-        &self,
-        _v: &[f32],
-        _k: usize,
-        _p: &FilterMeta,
-    ) -> Result<Vec<(ConceptId, f32)>, EpistemicError> {
-        self.queried.store(true, Ordering::SeqCst);
-        Ok(self.candidates.clone())
-    }
-    fn model_id(&self) -> &str {
-        "stub"
+    fn embed_document(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.1.embed_document(t)
     }
 }
 
@@ -396,7 +371,7 @@ impl Fixture {
             .await
             .expect("graph handle")
             .with_clock(Arc::new(gecko_engine::db::write_stamp::FixedClock(at)));
-        MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
+        MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None)
     }
 }
 

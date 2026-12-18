@@ -208,6 +208,7 @@ fn ctx(actor: &str, t: DateTime<Utc>) -> RunContext {
 }
 
 fn draft(
+    text: String,
     visibility: Option<Visibility>,
     confidence: Option<f64>,
     tier: Option<Entrenchment>,
@@ -215,7 +216,7 @@ fn draft(
     valid_to: Option<DateTime<Utc>>,
 ) -> BeliefDraft {
     BeliefDraft {
-        text: "oracle belief".into(),
+        text,
         visibility,
         confidence,
         entrenchment: tier,
@@ -230,7 +231,8 @@ fn ts(t: DateTime<Utc>) -> GraphValue {
 
 impl Db {
     /// A writer whose every write is stamped exactly `t`, whose own clock reads `t`,
-    /// under `policy`, with retrieval provenance off.
+    /// under `policy`, with retrieval provenance off, embedding each belief with the
+    /// recall checks' [`DesignedEmbedder`](crate::recall::DesignedEmbedder).
     pub async fn writer_at(
         &self,
         t: DateTime<Utc>,
@@ -245,11 +247,12 @@ impl Db {
             .await
             .map_err(db_error)?
             .with_clock(clock.clone());
-        Ok(
-            MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
-                .with_clock(clock)
-                .with_write_policy(policy),
+        Ok(MemWriter::new(
+            Arc::new(RouterGraphStore::from_handle(handle)),
+            Some(Arc::new(crate::recall::DesignedEmbedder)),
         )
+        .with_clock(clock)
+        .with_write_policy(policy))
     }
 
     /// Applies `op` at stamp `t` to the live database.
@@ -275,6 +278,7 @@ impl Db {
                 let w = self.writer_at(t, *policy).await?;
                 let evidence: Vec<MemId> = evidence.iter().map(|e| ids.item(*e)).collect();
                 let d = draft(
+                    crate::recall::belief_text(ids.beliefs.len()),
                     Some(*visibility),
                     *confidence,
                     *tier,
@@ -299,7 +303,14 @@ impl Db {
                 policy,
             } => {
                 let w = self.writer_at(t, *policy).await?;
-                let d = draft(*visibility, *confidence, *tier, *valid_from, *valid_to);
+                let d = draft(
+                    crate::recall::belief_text(ids.beliefs.len()),
+                    *visibility,
+                    *confidence,
+                    *tier,
+                    *valid_from,
+                    *valid_to,
+                );
                 let s = w
                     .supersede_with(
                         &ctx(actor, t),
@@ -357,6 +368,7 @@ impl Db {
                     writes.push(validity_row(&b, *vf, *vt, t));
                 }
                 writes.push(derivation(&ep, &b, DerivationMethod::HumanAssertion));
+                writes.push(seed_embedding(&b, ids.beliefs.len()));
                 writes.extend(provenance::seed_provenance());
                 self.store().write(&writes).await?;
                 out.episode = Some(ep);
@@ -381,6 +393,7 @@ impl Db {
                 for m in methods {
                     writes.push(derivation(&ep, &b, *m));
                 }
+                writes.push(seed_embedding(&b, ids.beliefs.len()));
                 writes.push(GraphWrite::single(
                     "given $bid: string, $ka: string, $kb: string;
                      match $r isa resolution, has concept-id $rc; $rc == $bid;
@@ -592,6 +605,28 @@ fn seed_belief(
             ],
         ),
     ]
+}
+
+/// The write giving seeded belief `b`, model belief `index`, the embedding pair a
+/// writer with the recall checks' [`DesignedEmbedder`](crate::recall::DesignedEmbedder)
+/// gives a belief it writes.
+fn seed_embedding(b: &MemId, index: usize) -> GraphWrite {
+    use gecko_extension_api::Embedder;
+    let e = crate::recall::DesignedEmbedder;
+    let v = e
+        .embed_document(&crate::recall::belief_text(index))
+        .expect("an oracle belief text embeds");
+    GraphWrite::single(
+        "given $bid: string, $e: vector(1024, \"float32\"), $m: string;
+         match $b isa belief, has concept-id $bc; $bc == $bid;
+         insert $b has belief-embedding == $e, has embedding-model == $m;",
+        vec!["bid".into(), "e".into(), "m".into()],
+        vec![
+            b.0.as_str().into(),
+            GraphValue::Vector(v),
+            e.model_id().into(),
+        ],
+    )
 }
 
 fn validity_row(

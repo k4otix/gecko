@@ -21,12 +21,12 @@
 //! Concepts, documents and OKF links are **records**: observed, authoritative,
 //! uncontested facts. This syncer writes them **directly** through the TypeDB
 //! router. It MUST NOT route through the host-mediated belief-write path, and it
-//! MUST NOT embed or push anything to the semantic retrieval accelerator. A
+//! MUST NOT embed anything or write a belief embedding. A
 //! documentation sync is drag-free: it mints zero provenance/derivation apparatus
-//! and zero accelerator entries. The belief tier — reified, run-id-stamped,
+//! and zero embeddings. The belief tier — reified, run-id-stamped,
 //! revisable — is populated exclusively by the epistemic writer in `mem-gecko`,
 //! never here. The test `syncer_stays_on_the_record_path` enforces that this
-//! module names none of those belief/accelerator types.
+//! module names none of those belief/embedding types.
 //!
 //! Every sync fingerprints the belief tier at the start and end of its
 //! transaction and refuses to commit when any count changed. A concept that a
@@ -1771,7 +1771,7 @@ mod tests {
     }
 
     /// Invariants 1/2/8 guardrail: the record path must never reach into the
-    /// belief-write path or the semantic accelerator. This module names none of
+    /// belief-write path or the embedder. This module names none of
     /// those types (the guardrail doc-comment above is worded to avoid them, so
     /// this is a real check, not a tautology).
     #[test]
@@ -1789,12 +1789,11 @@ mod tests {
             format!("{}{}", "Epistemic", "Writer"),
             format!("{}{}", "Epistemic", "Reader"),
             "Embedder".to_string(),
-            format!("{}{}", "Semantic", "Index"),
         ];
         for needle in forbidden {
             assert!(
                 !prod.contains(&needle),
-                "syncer must not reference `{needle}` — records bypass the belief/accelerator path"
+                "syncer must not reference `{needle}` — records bypass the belief/embedding path"
             );
         }
     }

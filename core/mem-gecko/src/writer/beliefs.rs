@@ -7,12 +7,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, ConceptId, DateTime, DerivationMethod, Entrenchment,
-    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome,
-    RowCountMismatch, RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
+    ActorId, AnomalyId, BeliefDraft, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
+    EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome, RowCountMismatch,
+    RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
 };
 
-use super::index::{RaiseOnDrop, not_ended};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::belief_edge::is_domain_relation;
 use crate::reads::{sub_strings, widest_visibility};
@@ -88,7 +87,6 @@ impl MemWriter {
                 _ => Err(e),
             };
         }
-        self.best_effort_remove(ConceptId(id.0.clone())).await;
         let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor, ctx.occurred_at);
         let radius = self
             .graph
@@ -440,11 +438,10 @@ impl EpistemicWriter for MemWriter {
         method: DerivationMethod,
     ) -> Result<MemId> {
         let checked = self.precheck_assert(ctx, &b, evidence, method)?;
-        let vf = checked.valid_from;
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
-            ops,
+            mut ops,
             derivation,
             provenance,
         } = self.belief_ops(
@@ -457,20 +454,11 @@ impl EpistemicWriter for MemWriter {
             checked.visibility,
             Some((checked.valid_from, b.valid_to)),
         );
-        let stamp = self.graph.write(&ops).await.map_err(|e| {
+        ops.extend(self.belief_embedding_ops(&id, &b.text, b.valid_to).await);
+        self.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             name_missing_provenance(e, &provenance, &id)
         })?;
-        // Best-effort embed + upsert; a failure warns and never fails the write.
-        self.index_new_belief(
-            &ctx.actor,
-            &id,
-            &b,
-            checked.visibility,
-            vf,
-            self.committed_at(stamp),
-        )
-        .await;
         Ok(id)
     }
 
@@ -660,8 +648,6 @@ pub(super) struct PlannedSupersede {
     pub(super) visibility: Visibility,
     /// How the old belief's rows resolve.
     pub(super) res: tql::SupersedeResolution,
-    /// The old belief's rows a world change keeps.
-    pub(super) kept: Vec<Window>,
 }
 
 impl MemWriter {
@@ -749,16 +735,15 @@ impl MemWriter {
         // at `eff`; when none does, it closes every row, which is a correction. The
         // resolution is read from old's rows here and proved again by the link op, so
         // a concurrent change to those rows rolls the write back.
-        let (res, kept) = match mode {
+        let res = match mode {
             SupersedeMode::WorldChange => {
                 let eff = draft_valid_from(ctx, &new);
                 let kept = world_change_kept_rows(&self.current_rows(old, &ctx.actor).await?, eff);
-                (resolve_world_change(&kept, eff), kept)
+                resolve_world_change(&kept, eff)
             }
-            SupersedeMode::Correction => (
-                tql::SupersedeResolution::Correction { inherit: !explicit },
-                Vec::new(),
-            ),
+            SupersedeMode::Correction => {
+                tql::SupersedeResolution::Correction { inherit: !explicit }
+            }
         };
         Ok(PlannedSupersede {
             new,
@@ -766,12 +751,11 @@ impl MemWriter {
             entrenchment,
             visibility,
             res,
-            kept,
         })
     }
 
     /// Writes `ops`, which write successor `new_id`, together with the supersession of
-    /// `old` that `plan` resolved, then runs the index hooks. A refusal at the link op
+    /// `old` that `plan` resolved. A refusal at the link op
     /// is worded by re-reading `old`; any other write error goes through `rewrite`.
     #[expect(
         clippy::too_many_arguments,
@@ -788,54 +772,31 @@ impl MemWriter {
         rewrite: impl FnOnce(EpistemicError) -> EpistemicError,
     ) -> Result<Superseded> {
         let PlannedSupersede {
-            new,
-            new_rows,
-            visibility,
-            res,
-            kept,
-            ..
+            new, new_rows, res, ..
         } = plan;
-        let (new_rows, visibility, res) = (*new_rows, *visibility, *res);
+        let (new_rows, res) = (*new_rows, *res);
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
-        // intervals commit first.
+        // intervals and embedding resolution commit together.
         let mut ops = ops;
+        // The successor's embedding precedes the supersession ops, so a refusal at
+        // the link op is still found at its own index.
+        ops.extend(
+            self.belief_embedding_ops(new_id, &new.text, new_rows.and_then(|(_, vt)| vt))
+                .await,
+        );
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(&ctx.actor, old, new_id, reason, res));
-        let now = match self.graph.write(&ops).await {
-            Ok(stamp) => self.committed_at(stamp),
-            Err(e) => {
-                return match RowCountMismatch::from_error(&e) {
-                    Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
-                        let why = self
-                            .refusal_reason(old, &ctx.actor, Some(res))
-                            .await
-                            .map_err(|re| unexplained_refusal(&e, "supersede", old, &re))?;
-                        Err(refusal(&e, "supersede", old, why))
-                    }
-                    _ => Err(rewrite(e)),
-                };
-            }
-        };
-        // Best-effort index hooks. Old keeps its vector while a row it keeps has not
-        // ended at the write stamp, until a reconcile after that row ends drops it; the
-        // new belief is indexed from the start of its earliest row that has not ended.
-        let keep_old = kept.iter().any(|&(_, vt)| not_ended(vt, now));
-        let index_from = match new_rows {
-            Some((vf, vt)) => not_ended(vt, now).then_some(vf),
-            None => self.inherited_index_start(ctx, new_id, now).await,
-        };
-        match (keep_old, index_from) {
-            (false, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
-                self.best_effort_replace(ConceptId(old.0.clone()), new_id, &new.text, meta)
-                    .await;
-            }
-            (false, None) => self.best_effort_remove(ConceptId(old.0.clone())).await,
-            (true, Some(vf)) => {
-                let meta = Self::belief_meta(&ctx.actor, visibility, vf);
-                self.best_effort_index(new_id, &new.text, meta).await;
-            }
-            (true, None) => {}
+        if let Err(e) = self.graph.write(&ops).await {
+            return match RowCountMismatch::from_error(&e) {
+                Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
+                    let why = self
+                        .refusal_reason(old, &ctx.actor, Some(res))
+                        .await
+                        .map_err(|re| unexplained_refusal(&e, "supersede", old, &re))?;
+                    Err(refusal(&e, "supersede", old, why))
+                }
+                _ => Err(rewrite(e)),
+            };
         }
         Ok(Superseded {
             id: new_id.clone(),
@@ -864,39 +825,6 @@ impl MemWriter {
                 Ok((vf, vt))
             })
             .collect()
-    }
-
-    /// The start of the earliest row of belief `new`, which inherited its rows in a
-    /// correction committed at `now`, that has not ended at `now`: where its index
-    /// entry starts, or `None` when every row had ended. Reads only when the writer
-    /// indexes; a failed read warns, raises the writer's [`IndexDrift`](super::IndexDrift)
-    /// and is `None`, so the next reconciliation indexes it, and a caller dropped during
-    /// the read raises it too.
-    async fn inherited_index_start(
-        &self,
-        ctx: &RunContext,
-        new: &MemId,
-        now: DateTime,
-    ) -> Option<DateTime> {
-        if self.embedder.is_none() || self.index.is_none() {
-            return None;
-        }
-        // The correction has committed: a caller dropped during this read, or a
-        // failed read, leaves the index behind the graph, so the guard flags it.
-        let guard = RaiseOnDrop::new(Arc::clone(&self.index_drift));
-        match self.current_rows(new, &ctx.actor).await {
-            Ok(rows) => {
-                guard.disarm();
-                rows.into_iter()
-                    .filter(|&(_, vt)| not_ended(vt, now))
-                    .map(|(vf, _)| vf)
-                    .min()
-            }
-            Err(e) => {
-                tracing::warn!(id = %new.0, error = %e, "semantic index: reading a correction's inherited rows failed");
-                None
-            }
-        }
     }
 
     /// The `(valid-from, valid-to)` of each currently believed row of belief `id`

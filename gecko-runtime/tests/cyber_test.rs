@@ -137,7 +137,6 @@ async fn blinded_and_recommend_sources_run_on_the_walkthrough() {
         .await
         .expect("precision");
     assert_eq!(precision.report.counts.totals.true_positives, 0);
-    assert_eq!(rt.index_reconciles(&name), None, "no read opened the index");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -309,15 +308,14 @@ mod writes {
         ProvenanceSource::Tool { name: name.into() }
     }
 
-    /// A cyber runtime whose stub semantic index keeps its files in `dir`, so a
-    /// session's recall is recorded and linked.
-    fn indexed_runtime(dir: &Path) -> GeckoRuntime {
+    /// A cyber runtime with stub semantic recall, so a session's recall is recorded
+    /// and linked.
+    fn indexed_runtime() -> GeckoRuntime {
         runtime_at(
             LIVE,
             GeckoConfig {
                 semantic_index: SemanticIndexConfig {
                     enabled: true,
-                    dir: Some(dir.display().to_string()),
                     embedder: "stub".into(),
                     ..SemanticIndexConfig::default()
                 },
@@ -408,8 +406,7 @@ mod writes {
     async fn a_claim_citing_a_recalled_belief_links_to_the_recall() {
         let name = unique("gecko_cyber_claimlink");
         let _cleanup = Cleanup(name.clone());
-        let idx = tempfile::tempdir().unwrap();
-        let rt = indexed_runtime(idx.path());
+        let rt = indexed_runtime();
         let db = rt.database(&name);
         let _tmp = seed(&db, true).await;
         let s = db.mem_session();

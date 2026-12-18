@@ -1,15 +1,13 @@
 //! The facts every write records on its run: actor, kind, a playbook run's concept,
 //! and the tools an MCP session called.
 
-use std::sync::Arc;
-
 use gecko_extension_api::{
     ActorId, ConceptId, ContextBudget, DerivationMethod, EpisodeDraft, EpistemicReader,
     EpistemicWriter, MemId, Outcome, ProvenanceSource, RecallQuery, RunContext, SupersedeMode,
     Visibility,
 };
 
-use super::support::{Fixture, StubEmbedder, StubIndex, belief_vis, ctx_at, dt};
+use super::support::{Fixture, belief_vis, ctx_at, dt, stub_embedder};
 
 const AT: &str = "2026-02-01T00:00:00Z";
 
@@ -84,7 +82,7 @@ async fn assert_one(w: &mem_gecko::MemWriter, ctx: &RunContext, text: &str) -> M
 #[tokio::test]
 async fn each_write_records_its_run_facts() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(Some(stub_embedder()));
     let run = || ctx_at("agent-1", dt(AT));
 
     let observe = run();
@@ -130,9 +128,8 @@ async fn each_write_records_its_run_facts() {
     let retract = run();
     w.retract(&retract, b.clone(), Some("wrong")).await.unwrap();
 
-    let index = StubIndex::with(vec![(ConceptId(a2.0.clone()), 0.9)]);
     let recaller = fx
-        .writer(Some(Arc::new(StubEmbedder)), Some(index))
+        .writer(Some(stub_embedder()))
         .with_retrieval_provenance(true);
     let recall = run();
     recaller
@@ -162,7 +159,7 @@ async fn each_write_records_its_run_facts() {
 #[tokio::test]
 async fn a_playbook_run_records_its_concept() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = with_source(ProvenanceSource::ExecutableDoc {
         concept_id: ConceptId("playbooks/x".into()),
     });
@@ -183,7 +180,7 @@ async fn a_playbook_run_records_its_concept() {
 #[tokio::test]
 async fn an_mcp_session_collects_its_tools() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let session = with_source(tool("remember"));
     let call = |name: &str| RunContext {
         source: tool(name),

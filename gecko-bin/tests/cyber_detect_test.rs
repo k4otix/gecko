@@ -104,7 +104,7 @@ fn detect_store(test_db: &TestDb) -> (Arc<RouterGraphStore>, Arc<dyn BeliefEdgeW
         &[mem_gecko::extension(), cyber_gecko::extension()],
     )
     .expect("belief-edge registry");
-    let mem = Arc::new(MemWriter::without_index(store.clone()).with_belief_edges(registry));
+    let mem = Arc::new(MemWriter::without_embedder(store.clone()).with_belief_edges(registry));
     let edges = mem
         .edge_writer_for("cyber-gecko")
         .expect("cyber-gecko declares belief edges");
@@ -595,9 +595,9 @@ async fn retracting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
     assert_ne!(rig.blinded(), report(vec![]), "the claim starts blind");
     assert_eq!(undetected(&rig.cb), 0, "the claim covers T1059");
 
-    let writer = MemWriter::without_index(Arc::new(RouterGraphStore::new(Arc::new(Mutex::new(
-        rig.test_db.router(),
-    )))));
+    let writer = MemWriter::without_embedder(Arc::new(RouterGraphStore::new(Arc::new(
+        Mutex::new(rig.test_db.router()),
+    ))));
     writer
         .retract(&run_ctx(LOGIC_ID), rig.claims[0].clone(), Some("bad rule"))
         .await

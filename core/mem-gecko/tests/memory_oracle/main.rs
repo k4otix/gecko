@@ -54,11 +54,7 @@ fn the_reset_leaves_no_instances() {
     let db = Db::create();
     let rt = db.rt.clone();
     rt.block_on(async {
-        let w = MemWriter::new(
-            Arc::new(RouterGraphStore::new(db.router.clone())),
-            None,
-            None,
-        );
+        let w = MemWriter::new(Arc::new(RouterGraphStore::new(db.router.clone())), None);
         let ctx = RunContext::new(
             ActorId::new("oracle-w0"),
             ProvenanceSource::Manual,
