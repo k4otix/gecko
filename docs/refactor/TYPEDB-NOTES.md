@@ -249,3 +249,16 @@ and were cut with them under D-ALPHA; they remain in git history up to commit `8
   numbers, each `f32` component widened to a double (`0.1f32` reads back as
   `0.10000000149011612`). `cosine_similarity_search(emb, $q, threshold)` refuses a zero-norm
   query vector with `COR33` (`gecko-runtime/tests/vector_value_test.rs`).
+  The index follows the data, all observed on 3.16.0-rc1 (2026-12-17):
+  - **`update` replaces an indexed vector in place.** `match $x …; update $x has emb ==
+    $v;` with a `given` `$v` is accepted; the owner reads back the new vector, a search finds
+    it, and a bare search for the old value returns no rows
+    (`a_stored_vector_can_be_replaced`). Rebuilds use `update`, not delete + insert.
+  - **A deleted vector leaves the index.** After `delete has $e of $x;` the owner has no
+    vector and a bare `match let $e, $s in cosine_similarity_search(emb, $q, -1.0);` (no owner
+    join) returns no rows (`a_deleted_vector_leaves_the_search`).
+  - **A vector attribute can be defined on a populated type.** Defining the attribute and
+    `thing owns emb` over existing entities commits; a vector then writes and searches
+    (`defining_a_vector_attribute_on_a_populated_type_succeeds`).
+  - **Re-applying an identical vector `define` is idempotent.** The second commit succeeds and
+    the stored vector still searches (`redefining_an_identical_vector_attribute_is_idempotent`).
