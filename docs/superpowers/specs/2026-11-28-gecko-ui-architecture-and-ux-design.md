@@ -186,7 +186,9 @@ Each line is `METHOD path?query-parameters` → response type; a body type is na
 - `GET /api/v0/db/{db}/memory/timeline?cursor&limit&view_as` → `supersede` and `retract` events, newest first by recorded time (`created_at`); it takes no time filter.
 - `GET /api/v0/db/{db}/memory/diff?from&to&as_of&view_as` → beliefs added and removed between two recorded times (`from` and `to` required).
 - `GET /api/v0/db/{db}/memory/anomalies?status&known_at&view_as&limit&cursor` → contradiction hubs (recorded time only; it never takes `as_of`).
-- `POST /api/v0/db/{db}/memory/recall?view_as` → body `RecallBody` (`text`, `max_chunks`, `as_of`, `known_at`); the time fields are in the body, never the query.
+- `POST /api/v0/db/{db}/memory/recall?view_as` → body `RecallBody` (`text`, `max_chunks`, `as_of`, `known_at`); the time fields are in the body, never the query. Two modes:
+  - **present-state** (neither `as_of` nor `known_at`): semantic recall by `text` (required); it records a `retrieval-event` as the configured actor, so it is a write (disabled in a History Snapshot), and it refuses `view_as` (`400 INVALID_INPUT`);
+  - **temporal** (`as_of` or `known_at` set): read-only, accepts `view_as`, returns the beliefs held at that point, and ignores `text`.
 - Writes, all `ProvenanceSource::Manual`, all stamped with the configured actor:
   - `POST /api/v0/db/{db}/memory/episodes` → body `EpisodeBody` (`text`, `event_time`);
   - `POST /api/v0/db/{db}/memory/beliefs` → body `BeliefBody` (`text`, `method`, `confidence`, `evidence`, `valid_from`, `valid_to`, `visibility`);
@@ -248,18 +250,18 @@ A snapshot at instant T means **"what we believed, as we knew it at T"**.
   | Read | `as_of` | `known_at` | Where |
   | --- | --- | --- | --- |
   | `/cyber/matrix`, `/cyber/matrix/navigator`, `/cyber/detections`, `/cyber/detection`, `/cyber/stix/neighborhood`, `/memory/beliefs` | yes | yes | query |
-  | `/memory/recall` | yes | yes | JSON body (`RecallBody`), never the query |
+  | `/memory/recall` | yes | yes | JSON body (`RecallBody`), never the query; with either set it is a read-only temporal recall that ignores `text` (§4) |
   | `/memory/anomalies` | never | yes | query |
   | `/memory/diff` | optional (`from`/`to` are recorded times; without `as_of` each side is read at its own recorded time) | — | query |
 
-- **"Live only" surfaces.** Reads with no historical form are labeled **Live only** in snapshot mode and show present state: Missing Logs (`/cyber/blinded`, `/cyber/recommend-sources`, `/cyber/sensors`, `/cyber/coverage-gaps`), `/cyber/precision`, the Run Page (`/runs/{run_id}`), and the Evidence & Impact drawer (`/memory/belief`, `/memory/provenance`, `/memory/blast-radius`).
+- **"Live only" surfaces.** Reads with no historical form are labeled **Live only** in snapshot mode and show present state: Missing Logs (`/cyber/blinded`, `/cyber/recommend-sources`, `/cyber/sensors`, `/cyber/coverage-gaps`), `/cyber/precision`, the Activity Log and Run Page (`/runs`, `/runs/{run_id}`), and the Evidence & Impact drawer (`/memory/belief`, `/memory/provenance`, `/memory/blast-radius`).
 - **Basis labels on hybrid screens.** Historical cyber reads join beliefs, which move in time, with synced reference data, which does not. Each response's `basis` says which is which: claims and verdicts carry a `ClaimsBasis` (`current` | `as-of` | `as-recorded`), while ATT&CK, documents and sensors carry a `ReferenceBasis` (always `current`). The matrix, detections, detection and neighborhood screens render it as a caption, e.g. *"Claims & verdicts as known at 2026-11-28 14:15Z · ATT&CK, documents & sensors are live"*.
 
 ### The Run Page and the Job Record
 
 - **Durable — the Run Page** (`GET /runs/{run_id}`, `RunView`): run id, kind, actor, `started_at`, the concept (`id`, `title`, `status`, `retired_at`) for a playbook run, the tools an MCP session called, and every memory write of the run the reader can see (beliefs, episodes, retrievals, supersessions, retractions, `rests_on`, contradictions). `GET /runs` lists runs.
 - **Ephemeral — the Job Record** (`GET /jobs/{id}` and its stream): the `ExecutionOutcome` (`success`, `output`, `duration_ms`, `logs`, `logs_truncated`, `failure`), `lifecycle` warnings and live `playbook_log` events. The server evicts it by age, count and size.
-- **Not stored by the server:** the `args` a run was given (Studio can show them only for a run it launched in this session) and the scopes a past run held (only the playbook's *current* `scopes`, from `GET /playbook?id=`).
+- **Not stored by the server:** the `args` a run was given (Studio can show them only for a run it launched in this session) and the scopes a past run held (only the playbook's *current* `scopes`, from `GET /concept?id=`, which answers for a retired concept too).
 - The Run Page shows the job panels only while the job is still held, and otherwise says that its logs were not kept.
 
 ### First Vertical Slice (Stage 4): The Cyber README Walkthrough
@@ -278,7 +280,7 @@ The first UI slice implements `extensions/cyber-gecko/README.md`'s walkthrough e
 ### Subsequent Views (Stage 5, Built on the Same Shell)
 - **Interactive Graph Explorer** (wireframe §5.5): curated threat → telemetry lenses. It needs sensor, verdict and retrieval nodes that `/cyber/stix/neighborhood` does not return, so its reads are scoped in Stage 5.
 - **Knowledge Workspace (OKF):** Bundle tree, Markdown reader showing the O2/O4/O7/O3 fields (`trust-tier` badges, `okf-status`, `stale-after` warnings, `superseded_by` redirect banner, `verification` history, structured `sources` and footnote citations, `retired-at` indicators), an interactive **Playbook Runner** (playbook search with the `prefix`, `q`, `okf_status` and `stale` filters; S3 capability scope pills; a `gecko.args` JSON editor; streamed `console.log` output; lifecycle warnings, shown but never blocking; result viewer; link to the Run Page), and a live `@doc` Schema Explorer.
-- **Memory Debugger (for agent developers):** full Belief Ledger, History Snapshot timeline + **Belief Diff** between two recorded times, contradiction (`anomaly`) queue, Semantic Recall sandbox, and a read-only `"View as"` visibility debugger. *(No `pivot` or `prediction-resolution` UI while M1/M2 remain deferred.)*
+- **Memory Debugger (for agent developers):** full Belief Ledger, History Snapshot timeline + **Belief Diff** between two recorded times, contradiction (`anomaly`) queue, Semantic Recall sandbox (present-state recall without `view_as`; temporal recall in a snapshot), and a read-only `"View as"` visibility debugger. *(No `pivot` or `prediction-resolution` UI while M1/M2 remain deferred.)*
 - **STIX Threat Neighborhood Explorer:** Searchable STIX catalog + WebGL 1–2 hop ego-graph (Sigma.js) with typed edge filters.
 - **Admin TypeQL Drawer:** Collapsible bottom scratchpad, shown only when `/health.allow_query` is true, executing strictly inside TypeDB read transactions and clearly labeled as bypassing `visible-to`.
 

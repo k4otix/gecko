@@ -53,7 +53,7 @@ Every view is linkable, bookmarkable, and refresh-safe. One database = one works
 | `/db/:db/cyber/matrix` | `platform`, `overlay`, `status`, `source`, `q`, `selected`, `known_at`, `as_of`, `view_as` | Live ATT&CK Coverage Matrix (Cyber home) |
 | `/db/:db/cyber/remediation` | `platform`, `view_as` | Missing Logs & Telemetry ROI Planner + Sensors (Live only) |
 | `/db/:db/cyber/detections` | `id`, `window`, `known_at`, `as_of`, `view_as` | Detection Rules catalog + Rule Workbench |
-| `/db/:db/runs` | `actor`, `concept_id`, `kind`, `view_as` | Activity Log list |
+| `/db/:db/runs` | `actor`, `concept_id`, `kind`, `view_as` | Activity Log list (Live only) |
 | `/db/:db/runs/:run_id` | `view_as` | First-class Run Page (Live only) |
 | `/db/:db/cyber/graph` | `preset`, `nodes`, `edges`, `focus`, `known_at`, `as_of`, `view_as` | Interactive Graph Explorer (Stage 5) |
 | `/db/:db/knowledge` | `id`, `bundle`, `status`, `trust` | OKF Bundle & Playbook Workspace (Stage 5) |
@@ -221,9 +221,9 @@ A claim that is neither human-verified nor AI-proposed (entrenchment `tool-deriv
 
 ### Key Matrix Interactions
 - **Clicking any Technique Cell:** Opens a **Slide-Over Technique Panel** (470px wide, keeping the matrix visible):
-  - Technique header (`T1059.001 — PowerShell`), platforms, STIX description.
+  - Technique header (`T1059.001 — PowerShell`), platforms and STIX description, read from `GET /api/v0/db/{db}/concept?id=<cell.concept_id>` (a `MatrixCell` carries only `name`, `attack_id` and per-platform status, and `platforms` is empty when undetected).
   - **Mapped Detection Rules:** Rule title, `Human-Verified` / `AI-Proposed` pill, **Trace Evidence & Impact**, **Open Rule ->**, **Revise Mapping**, and **Remove Mapping**.
-  - **Required Telemetry (ATT&CK Analytics):** Shows platform analytics (`ANxxxx`) and sensor checkmarks even when the technique is an **Undetected Gap** (so engineers immediately know whether telemetry exists to write a rule).
+  - **Required Telemetry (ATT&CK Analytics):** For a **claimed** technique, the platform analytics (`ANxxxx`) and sensor checkmarks come from a mapped rule's workbench read, `GET /api/v0/db/{db}/cyber/detection?id=<logic_id>` (`telemetry`, which covers that rule's claimed techniques). For an **Undetected Gap** no `v0` route serves them, so the panel says *"Required telemetry is shown once a rule maps this technique"*; showing it for gaps needs a technique-keyed telemetry read (Stage 5).
 - **Threat Overlay (`APT29`, `Scattered Spider`, `Volt Typhoon`, `Wizard Spider`, `Cobalt Strike`):**
   - Displays a slim **Adversary Overlay Strip** from `MatrixOutcome.overlay`: `Adversary Overlay: Scattered Spider (G1015) — 8 techniques · 3 covered · 2 blind · 3 gaps  [Clear Overlay]`.
   - Non-matching cells dim to `opacity: 0.20`; matching cells gain a 1px Cyber Ice-Cyan ring.
@@ -457,7 +457,7 @@ All write forms consume the shared structured error envelope (`{ error: { code, 
 ### A. Map Detection Rule Modal (`POST /api/v0/db/{db}/cyber/claim`, `ClaimBody`)
 - **Detection Rule (`logic_id`):** Pre-filled when opened from a rule; searchable selector otherwise.
 - **ATT&CK Technique (`technique_id`):** Searchable ATT&CK ID selector (`T1059.001 — PowerShell`).
-- **Verification Source (`method`):** Practitioner labels mapped to the API values: `Human-Verified` → `human-assertion`, `AI-Proposed` → `llm-synthesis`, `External Tool` → `external-tool`, plus the provable methods (`type-join`, `cardinality`, `functional-dependency`, `type-db-function`) under Advanced.
+- **Verification Source (`method`):** Practitioner labels mapped to the API values: `Human-Verified` → `human-assertion`, `AI-Proposed` → `llm-synthesis`, `External Tool` → `external-tool`, plus the other derivation methods under Advanced: the provable `type-join`, `cardinality` and `functional-dependency`, and `type-db-function` (not provable).
 - **Confidence (`confidence`):** Numeric `[0.0 .. 1.0]`. Enforces `< 1.0` inline for `AI-Proposed` (`llm-synthesis`, Invariant 7).
 - **Evidence (`evidence`, optional):** memory ids the mapping derives from, each once.
 - **Visibility (`visibility`).**
@@ -513,10 +513,10 @@ Comfortable density. Every manual UI write (`ProvenanceSource::Manual`), playboo
   - Header: `run_id`, provenance pill from `kind`, an open, nullable set (`manual` → `Manual Action`, `executable-doc` → `Playbook: playbooks/...`, `tool` → `MCP session` with its `tools`, `sync` → `Sync`, any other value or none → a generic `Run` pill), `actor`, `started_at`, and for a playbook run its concept (`title`, `status`, `retired_at`).
   - **Records Created or Changed:** the run's visible `beliefs`, `episodes`, `retrievals`, `superseded`, `retracted`, `rests_on` and `contradictions`, each with a one-click **Trace Evidence & Impact** trigger. Each section is capped and carries `has_more`; the page says so when it is set.
   - **[◷ As known when this run started]** opens a History Snapshot with `known_at` set to the run's `started_at`. The run's own writes are recorded after that instant, so the snapshot shows the state just before them, and the button's tooltip says so. When `started_at` is null (a run id that is not a ULID), the button is disabled.
-- **Job panels (ephemeral).** Job records carry no `run_id` in the job list; a run id appears only in a succeeded `playbook_run` job's `result.value.run_id`. Studio finds a run's job from its own session map (job id → run id, recorded when it launched the job), else by listing `GET /api/v0/jobs?database=<db>` and reading each held `playbook_run` job's record for that `run_id`. When found, the page adds **Output & Captured Logs**: `execution.success`, `duration_ms`, `output`, `logs` (with a *"logs truncated"* note when `logs_truncated`), `failure`, and `lifecycle` warnings. When Studio launched the run as a job and the server no longer holds it, the page says *"Job record expired; logs are not kept."* Otherwise — manual writes, CLI and MCP runs, or a job launched by another client and since evicted — it says *"No job record held for this run."*
+- **Job panels (ephemeral).** Job records carry no `run_id` in the job list; a run id appears only in a succeeded `playbook_run` job's `result.value.run_id`. Studio finds a run's job from its own session map (job id → run id, recorded when it launched the job), else — only for a run whose `kind` is `executable-doc` — by listing `GET /api/v0/jobs?database=<db>&status=succeeded` and reading each held `playbook_run` job's record for that `run_id` (at most the server's held finished jobs; a failed or cancelled job has no `run_id` to match). When found, the page adds **Output & Captured Logs**: `execution.success`, `duration_ms`, `output`, `logs` (with a *"logs truncated"* note when `logs_truncated`), `failure`, and `lifecycle` warnings. When Studio launched the run as a job and the server no longer holds it, the page says *"Job record expired; logs are not kept."* Otherwise — manual writes, CLI and MCP runs, or a job launched by another client and since evicted — it says *"No job record held for this run."*
 - **Not stored by the server:**
   - **Args:** shown only for a run Studio launched in this session, from its own memory, labelled "as submitted".
-  - **Sandbox Permissions:** the playbook's *current* `scopes` from `GET /api/v0/db/{db}/playbook?id=...`, labelled "current" — the scopes a past run held are not recorded.
+  - **Sandbox Permissions:** the playbook's *current* `scopes` from `GET /api/v0/db/{db}/concept?id=...` (which answers for a live or retired concept; `/playbook?id=` refuses a retired or non-executable one), labelled "current", and omitted when `concept.status` is `missing` — the scopes a past run held are not recorded.
 
 **Playbook Launcher (Stage 4f).** The Activity Log has a minimal **Run Playbook** action: a playbook id picker over `GET /api/v0/db/{db}/playbooks`, an `args` JSON editor, and `POST /api/v0/db/{db}/playbooks/run?id=...` with `{ args }`. The run streams in the job tray, and the finished job opens its Run Page with the job panels attached. It is what the walkthrough's seven `gecko run playbooks/...` steps use in the Stage 4 UI; the full runner below is Stage 5.
 
@@ -527,7 +527,7 @@ Comfortable density. Every manual UI write (`ProvenanceSource::Manual`), playboo
 ## 11. Keyboard, Accessibility & Motion Standards
 
 - **Keyboard First:**
-  - `⌘K` / `Ctrl+K` — Quick Jump (techniques, detection rules, threat overlays, semantic recall).
+  - `⌘K` / `Ctrl+K` — Quick Jump (techniques, detection rules, threat overlays). Semantic recall joins it in Stage 5 with the Memory Debugger: semantic recall is live only (a present-state recall records a retrieval, so it is disabled in a History Snapshot, and it refuses `view_as`, so it never sends the global lens).
   - `Esc` — Closes top-most modal / slide-over drawer.
   - `[` / `]` — Step backward / forward through the timeline's events when History Snapshot mode is active.
   - Full focus management on slide-over drawers and modals (`<dialog>` / Radix focus trap) with visible plugin-accent focus rings (`2px` outline + offset).
