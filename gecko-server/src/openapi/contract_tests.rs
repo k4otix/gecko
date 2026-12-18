@@ -3258,9 +3258,15 @@ fn every_request_example_validates_and_deserializes() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
-    let doc = openapi();
+    let bodies = request_body_schemas(openapi().as_json());
+    let covered: BTreeSet<String> = examples.iter().map(|(n, ..)| n.to_string()).collect();
+    assert_eq!(bodies, covered, "request bodies and examples differ");
+}
+
+/// The name of every component a request body references.
+fn request_body_schemas(doc: &Value) -> BTreeSet<String> {
     let mut bodies = BTreeSet::new();
-    for item in doc.as_json()["paths"].as_object().unwrap().values() {
+    for item in doc["paths"].as_object().unwrap().values() {
         for op in item.as_object().unwrap().values() {
             if let Some(body) = op.get("requestBody") {
                 let target = body["content"]["application/json"]["schema"]["$ref"]
@@ -3270,8 +3276,73 @@ fn every_request_example_validates_and_deserializes() {
             }
         }
     }
-    let covered: BTreeSet<String> = examples.iter().map(|(n, ..)| n.to_string()).collect();
-    assert_eq!(bodies, covered, "request bodies and examples differ");
+    bodies
+}
+
+/// The names in `schema`'s `required` list.
+fn required_names(schema: &Value) -> BTreeSet<&str> {
+    schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+#[test]
+fn no_optional_request_property_carries_a_default() {
+    let doc = openapi().as_json().clone();
+    let bodies = request_body_schemas(&doc);
+    assert_eq!(bodies.len(), 16, "request bodies: {bodies:?}");
+    let mut offenders = Vec::new();
+    for name in &bodies {
+        let schema = &doc["components"]["schemas"][name];
+        let required = required_names(schema);
+        for (prop, p) in schema["properties"].as_object().into_iter().flatten() {
+            if !required.contains(prop.as_str()) && p.get("default").is_some() {
+                offenders.push(format!("{name}.{prop}"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "optional request properties with a default: {offenders:?}"
+    );
+}
+
+#[test]
+fn every_write_body_accepts_its_required_fields_alone() {
+    let components = components();
+    let mut failures = Vec::new();
+    for (name, example, deserialize) in request_examples() {
+        if ![
+            "BeliefBody",
+            "SupersedeBody",
+            "RetractBody",
+            "ClaimBody",
+            "DispositionBody",
+            "PromoteClaimBody",
+            "ReviseDispositionBody",
+        ]
+        .contains(&name)
+        {
+            continue;
+        }
+        let required = required_names(&components[name]);
+        let mut minimal = example.clone();
+        minimal
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| required.contains(k.as_str()));
+        assert_ne!(minimal, example, "{name}'s example sets no optional field");
+        for e in errors(&validator(&components, name), &minimal) {
+            failures.push(format!("{name} schema: {e}"));
+        }
+        if let Err(e) = deserialize(&minimal) {
+            failures.push(format!("{name} deserialize: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

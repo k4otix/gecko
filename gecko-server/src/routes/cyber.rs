@@ -222,7 +222,7 @@ pub struct ClaimBody {
     pub method: DerivationMethod,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
-    /// The memory ids the claim is derived from, each named once.
+    /// The memory ids the claim is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the claim; `private` when absent.
@@ -243,7 +243,7 @@ pub struct DispositionBody {
     #[serde(with = "kebab")]
     #[schemars(with = "KebabDerivationMethod")]
     pub method: DerivationMethod,
-    /// The memory ids the verdict is derived from, each named once.
+    /// The memory ids the verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the verdict; `private` when absent.
@@ -264,7 +264,7 @@ pub struct PromoteClaimBody {
     pub method: DerivationMethod,
     /// How sure the writer is, in `[0, 1]`.
     pub confidence: f64,
-    /// The memory ids the revised claim is derived from, each named once.
+    /// The memory ids the revised claim is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the revised claim; the replaced claim's visibility when absent.
@@ -287,7 +287,7 @@ pub struct ReviseDispositionBody {
     #[serde(with = "kebab")]
     #[schemars(with = "KebabDerivationMethod")]
     pub method: DerivationMethod,
-    /// The memory ids the revised verdict is derived from, each named once.
+    /// The memory ids the revised verdict is derived from, each named once; empty when absent.
     #[serde(default)]
     pub evidence: Vec<String>,
     /// Who may see the revised verdict; the replaced verdict's visibility when absent.
