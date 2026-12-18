@@ -231,8 +231,10 @@ unit tests of the embedder may keep small widths.
   iterate over every database. Only `doctor`'s read-only count does.
 - It re-embeds every live, present-state belief whose embedding is missing or whose
   `embedding-model` differs from the configured model (with `--force`, every live
-  belief), and deletes the pair from beliefs that are no longer live (retracted,
-  superseded or ended).
+  belief), and deletes the pair from beliefs that are no longer live. "Live" means having a
+  currently believed `belief-validity` row (no `recorded-to`) not ended at now, the
+  predicate the current-beliefs read uses, whatever the `belief-state`. An old belief that a
+  future-effective world change already flipped to `superseded` is still live until `eff`.
 - It works in batches: read candidates, embed the batch on a blocking task, write the
   batch in one transaction whose `not { … }` guards keep it idempotent against a
   concurrent write or retract. The outcome reports attempted counts (re-embedded, pruned,
@@ -277,14 +279,17 @@ dependency there, `fuzz/seeds/hnsw_snapshot/`, and its entry in
 `.github/workflows/verification.yml`. The other seven targets stay (`okf_parse_concept`,
 `okf_resolve_path`, `stix_to_okf`, `mem_guest_args`, `cyber_guest_args`, `sensor_file`,
 `guest_output`). `GeckoRuntime::evict_index` and the `#[doc(hidden)]`
-`GeckoRuntime::index_reconciles`, and their callers (`gecko-mcp/src/main.rs`,
+`GeckoRuntime::index_reconciles`, `GeckoRuntime::evict_all_indexes` (called by
+`gecko-server/src/main.rs` at shutdown), and their callers (`gecko-mcp/src/main.rs`,
 `gecko-mcp/tests/stdio_test.rs`, `gecko-runtime/tests/{connection,memory,cyber}_test.rs`).
 `gecko-semantic-index`'s `test-hooks` feature, and its activation in
 `gecko-runtime/Cargo.toml`. `DropOutcome.warnings` together with `index_removed`
 (D-ALPHA), because it only ever carried index-file cleanup warnings. `DropOutcome`
 keeps `database`. `gecko-mcp`'s `NoteKind::Run`, which only collected `IndexNotSaved`,
-and the run/write observer plumbing that existed only for it. `index_lock_test.rs`,
-`watermark_test.rs`, `index_per_database_cli_test.rs` and the reconciliation/drift tests,
+and the run/write observer plumbing that existed only for it. `index_lock_test.rs`, mem-gecko's
+`writer_reader_integration/watermark.rs` (the index watermark; `gecko-runtime/tests/watermark_test.rs`
+tests the surviving knowledge watermark and is ported, not deleted),
+`index_per_database_cli_test.rs` and the reconciliation/drift tests,
 except where a test still pins behavior that survives, which is ported, not deleted. In
 particular, `gecko-bin/tests/mcp_cli_concurrent_test.rs` loses its `.hnsw` lock
 assertions but keeps (ported) its cross-process CLI→MCP recall visibility and
