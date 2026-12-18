@@ -1,12 +1,11 @@
 //! A `gecko` CLI run beside a live in-process MCP session on the same database,
-//! against live TypeDB (`localhost:1729`): the session's runtime holds the index
-//! lock, so the CLI run commits its belief but leaves the index file alone, while
-//! the holder keeps saving. The session's `recall` sees the CLI run's belief with
+//! against live TypeDB (`localhost:1729`): the CLI run commits its belief beside
+//! the session's own runs. The session's `recall` sees the CLI run's belief with
 //! no restart, and records its retrieval as a tool's. Runs beyond the permit count
 //! wait and all complete.
 //! Each test uses throwaway databases; the real `gecko` database is never reached.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gecko_mcp::{GeckoMcp, McpConfig, ToolPolicy, validate_startup};
 use gecko_runtime::config::PathEnv;
@@ -29,18 +28,13 @@ fn derive_playbook(text: &str) -> String {
     )
 }
 
-fn toml_str(s: &str) -> String {
-    toml::Value::String(s.to_string()).to_string()
-}
-
-/// A temp working directory: a config with an absolute index directory, a cache
-/// for the CLI child, and an OKF bundle with two derive playbooks.
+/// A temp working directory: a config with stub semantic recall, a cache for the
+/// CLI child, and an OKF bundle with two derive playbooks.
 struct Rig {
     _tmp: tempfile::TempDir,
     config: PathBuf,
     config_text: String,
     cache: PathBuf,
-    index_dir: PathBuf,
     okf_dir: PathBuf,
 }
 
@@ -49,13 +43,11 @@ impl Rig {
     fn with(extra: &str) -> Rig {
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let root = tmp.path();
-        let index_dir = root.join("idx");
         let config = root.join("gecko.toml");
         let config_text = format!(
             "[typedb]\nendpoint = \"localhost:1729\"\nmode = \"external\"\n\n\
              [extensions]\nenabled = []\n\n\
-             [semantic_index]\nenabled = true\ndir = {}\nembedder = \"stub\"\nbackend = \"hnsw\"\n{extra}",
-            toml_str(index_dir.to_str().expect("utf-8 temp path"))
+             [semantic_index]\nenabled = true\nembedder = \"stub\"\n{extra}"
         );
         std::fs::write(&config, &config_text).expect("write gecko.toml");
         let cache = root.join("cache");
@@ -79,13 +71,8 @@ impl Rig {
             config,
             config_text,
             cache,
-            index_dir,
             okf_dir,
         }
-    }
-
-    fn index_file(&self, db: &str) -> PathBuf {
-        self.index_dir.join(format!("{db}.hnsw"))
     }
 
     /// The rig's config as the in-process runtime reads it.
@@ -219,29 +206,16 @@ fn success(result: &CallToolResult) -> Value {
     body
 }
 
-fn bytes(path: &Path) -> Vec<u8> {
-    std::fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cli_run_beside_an_mcp_session_never_overwrites_the_index() {
+async fn a_cli_run_beside_an_mcp_session_commits_its_belief() {
     let rig = Rig::with("");
     let db = TestDb::new("mcp_cli");
     setup(&rig, &db.name).await;
     let client = serve(&rig, &db.name).await;
 
     success(&run(&client, "playbooks/first").await);
-    let file = rig.index_file(&db.name);
-    let saved = bytes(&file);
-
     let (ok, stdout, stderr) = gecko(&rig, &db.name, false, &["run", "playbooks/second"]).await;
     assert!(ok, "{stdout}{stderr}");
-    let note = format!(
-        "note: index changes for '{}' were kept in memory only: another runtime holds its lock",
-        db.name
-    );
-    assert!(stderr.contains(&note), "{stderr}");
-    assert_eq!(bytes(&file), saved, "the CLI run left the index file alone");
 
     let titles = belief_titles(&rig, &db.name).await;
     for text in ["first claim", "second claim"] {
@@ -249,7 +223,6 @@ async fn a_cli_run_beside_an_mcp_session_never_overwrites_the_index() {
     }
 
     success(&run(&client, "playbooks/first").await);
-    assert_ne!(bytes(&file), saved, "the lock holder still saves");
     client.cancel().await.expect("client closes");
 }
 

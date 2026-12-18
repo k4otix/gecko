@@ -1,5 +1,5 @@
 //! `Database::recall`: a direct, host-stamped recall over the database's memory,
-//! by text against the semantic index or as of a past time against the graph.
+//! by text through TypeDB's vector search or as of a past time against the graph.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,9 +17,8 @@ use crate::error::RuntimeError;
 use crate::ops::build_epistemic_writer;
 use crate::ops::session::MemSession;
 
-/// The most chunks one recall may ask for. Recall over-fetches four times this
-/// from the index and gates each candidate with its own graph read, so the bound
-/// caps that work.
+/// The most chunks one recall may ask for. Each rung of a ladder recall reads up to
+/// this many gated beliefs, so the bound caps that work.
 pub const MAX_RECALL_CHUNKS: usize = 100;
 
 /// What to recall, and who is asking.
@@ -46,7 +45,7 @@ pub struct RecallChunk {
     pub id: String,
     /// Its text.
     pub text: String,
-    /// The index similarity of a present-state recall; 0 otherwise.
+    /// The cosine similarity of a present-state recall's vector search; 0 otherwise.
     pub score: f32,
 }
 
@@ -55,9 +54,10 @@ pub struct RecallChunk {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecallRanking {
-    /// By similarity to the recall's text, through the semantic index.
+    /// By rank among the beliefs most similar to the recall's text, through
+    /// TypeDB's vector search.
     Similarity,
-    /// By recency and salience, without reading the text: the semantic index is
+    /// By recency and salience, without reading the text: semantic recall is
     /// disabled.
     Salience,
     /// The beliefs held at the recall's time, newest interval first; the text is
@@ -74,8 +74,8 @@ pub struct RecallOutcome {
     /// The actor the recall ran as.
     pub actor: String,
     /// The run id the recall was stamped with. A `doc-run` with this id exists only
-    /// when the recall recorded its retrieval: an index-seeded recall with
-    /// recording on and at least one hit.
+    /// when the recall recorded its retrieval: a similarity recall with recording
+    /// on and at least one hit.
     pub run_id: String,
     /// How the chunks were chosen: [`RecallRanking::Time`] for a temporal recall,
     /// and only [`RecallRanking::Similarity`] reads the text.
@@ -86,25 +86,18 @@ pub struct RecallOutcome {
 
 impl Database {
     /// Recalls memories visible to this handle's actor. A present-state recall
-    /// ranks by `text` through the semantic index when it is enabled (reconciling
-    /// it first when the database has changed), or returns recent, salient beliefs
-    /// whatever the text when it is not. A temporal recall reads the believed set
-    /// at `as_of`/`known_at` from the graph and never opens the index. The
-    /// outcome's `ranking` says which.
-    ///
-    /// With the index enabled, a present-state recall on a database that does not
-    /// exist opens and locks `<db>.hnsw`, and keeps the handle, before its first
-    /// graph read fails; a run fails earlier, at its playbook fetch. A host serving
-    /// many databases releases such a handle with
-    /// [`GeckoRuntime::evict_index`](crate::GeckoRuntime::evict_index); the lock
-    /// file stays on disk, as every lock file does.
+    /// asks TypeDB's vector search for the beliefs most similar to `text` when
+    /// semantic recall is enabled, or returns recent, salient beliefs whatever the
+    /// text when it is not. A temporal recall reads the believed set at
+    /// `as_of`/`known_at` from the graph and runs no vector search. The outcome's
+    /// `ranking` says which.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
         self.mem_session().recall(opts).await
     }
 }
 
 impl MemSession {
-    /// Recalls as [`Database::recall`] does, in this session's run: an index-seeded
+    /// Recalls as [`Database::recall`] does, in this session's run: a similarity
     /// recall records its retrieval in the session's scratch, so a later derive in
     /// the session citing a recalled belief links to it.
     pub async fn recall(&self, opts: RecallOpts) -> Result<RecallOutcome, RuntimeError> {
@@ -140,31 +133,29 @@ impl MemSession {
             .await
             .map_err(|e| db.inner.db_error(e, Some("recalling")))?;
         let store: Arc<dyn GraphStore> = Arc::new(RouterGraphStore::from_handle(handle));
-        // A temporal recall never consults the index (invariant 8), so it never
-        // builds the embedder or opens the index file.
-        let (reader, _run_index, ranking) = if temporal {
+        // A temporal recall never runs a vector search (invariant 8), so it never
+        // builds the embedder.
+        let (reader, ranking) = if temporal {
             let reader: Arc<dyn EpistemicReader> =
-                Arc::new(mem_gecko::MemWriter::without_index(store));
-            (reader, None, RecallRanking::Time)
+                Arc::new(mem_gecko::MemWriter::without_embedder(store));
+            (reader, RecallRanking::Time)
         } else {
-            let (writer, run_index) = build_epistemic_writer(
+            let writer = build_epistemic_writer(
                 store,
                 &db.inner,
                 mem_gecko::BeliefEdgeRegistry::default(),
-                &db.name,
-                crate::ops::Reconcile::Before,
                 db.write_policy,
             )
             .await?;
-            // A writer with an index handle ranks by similarity; without one, recall
-            // falls back to salience.
-            let ranking = if run_index.is_some() {
+            // With semantic recall enabled the writer ranks by similarity; without
+            // it, recall falls back to salience.
+            let ranking = if db.inner.cfg.semantic_index.enabled {
                 RecallRanking::Similarity
             } else {
                 RecallRanking::Salience
             };
             let reader: Arc<dyn EpistemicReader> = writer;
-            (reader, run_index, ranking)
+            (reader, ranking)
         };
 
         let ctx = self.context(opts.source);

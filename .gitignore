@@ -28,8 +28,6 @@ models/
 *.gguf
 # Model weight blobs (surgical: no *.bin fixtures exist in-tree today).
 *.weights.bin
-# Persisted HNSW index (derived, rebuildable).
-*.hnsw
 # Any local cache copies.
 .cache/gecko/
 /cache/

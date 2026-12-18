@@ -93,7 +93,6 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .map(|e| validate_edge(&self.writer.belief_edges, &self.extension, e))
             .collect::<Result<Vec<_>>>()?;
         let checked = self.writer.precheck_assert(ctx, &draft, evidence, method)?;
-        let vf = checked.valid_from;
 
         self.live_check_each(&decls).await?;
 
@@ -125,22 +124,11 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
                 .await,
         );
         // AUTHORITATIVE: the belief and every edge commit together or not at all.
-        let stamp = self.writer.graph.write(&ops).await.map_err(|e| {
+        self.writer.graph.write(&ops).await.map_err(|e| {
             let e = name_missing_evidence(e, derivation, &id, evidence);
             let e = name_missing_provenance(e, &provenance, &id);
             name_failing_edge(e, first_edge, &decls, edges)
         })?;
-        // Best-effort embed + upsert; a failure warns and never fails the write.
-        self.writer
-            .index_new_belief(
-                &ctx.actor,
-                &id,
-                &draft,
-                checked.visibility,
-                vf,
-                self.writer.committed_at(stamp),
-            )
-            .await;
         Ok(id)
     }
 

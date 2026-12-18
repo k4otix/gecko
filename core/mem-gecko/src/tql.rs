@@ -859,33 +859,10 @@ pub(crate) fn record_prediction_op(b: &MemId, p_prob: f64) -> GraphWrite {
     .expecting(1)
 }
 
-// ── Index reconciliation reads ────────────────────────────────────────────────
-
-/// Enumerates the **beliefs** the index holds at `now`: those with a currently
-/// believed row that has not ended by `now` (no `valid-to`, or one after `now`),
-/// whatever their belief-state, with their embeddable title text, denormalized
-/// FilterMeta (owner/visibility) and that row's `valid-from`. The index is fully
-/// rebuildable from these (invariant 8). Deterministic ordering is imposed host-side
-/// (sorted by concept-id) so any reconstruction yields an identical ANN graph.
-pub(crate) fn enumerate_beliefs_read(now: DateTime) -> Read {
-    let mut p = Params::new();
-    p.dt("now", now);
-    p.read(
-        "match
-       $b isa belief, has concept-id $bid, has title $ttl;
-       $v isa belief-validity, links (subject: $b), has valid-from $vf;
-       not { $v has recorded-to $rt; };
-       not { $v has valid-to $vto; $vto <= $now; };
-       $own isa ownership, links (owned: $b, owner: $ag);
-       $own has visibility $vis;
-       $ag has agent-id $aid;
-     fetch { \"id\": $bid, \"text\": $ttl, \"owner\": $aid, \"vis\": $vis, \"vf\": $vf };",
-    )
-}
+// ── Watermark reads ──────────────────────────────────────────────────────────
 
 /// The `belief-validity` measures as query-local functions: the counts of rows and
-/// of closed rows, and the latest `recorded-from` and `recorded-to`. The index
-/// watermark and the knowledge watermark share them, so both count the same rows.
+/// of closed rows, and the latest `recorded-from` and `recorded-to`.
 macro_rules! validity_measures {
     () => {
         "with fun wm-rows() -> integer: match $v isa belief-validity; return count($v);
@@ -904,17 +881,6 @@ macro_rules! episode_measures {
      with fun wm-last-ingest() -> datetime?: match $e isa episode, has ingest-time $it; not { $e isa retrieval-event; }; return max($it);
      "
     };
-}
-
-/// The index watermark in one read: the four `belief-validity` measures (`null` for
-/// a latest stamp when there is none). It always returns exactly one document.
-pub(crate) fn index_watermark_read() -> &'static str {
-    concat!(
-        validity_measures!(),
-        "match let $one = 1;
-     fetch { \"rows\": wm-rows(), \"closed\": wm-closed(),
-             \"last_from\": wm-last-from(), \"last_to\": wm-last-to() };"
-    )
 }
 
 /// The knowledge watermark in one read: the `belief-validity` and episode measures and the
@@ -941,7 +907,7 @@ pub(crate) fn knowledge_watermark_read() -> &'static str {
 /// `retrieval-event`: the stamped episodic record that a semantic retrieval
 /// happened, plus a `surfaced` edge per returned chunk (with its similarity score
 /// and `was-used=false`). This is an authoritative episodic write, DISTINCT from
-/// the best-effort index upsert (invariant 8 — two ledgers). The last op must match
+/// the belief's embedding (invariant 8 — two ledgers). The last op must match
 /// exactly one row, so a candidate that vanished since it was gated fails the write.
 pub(crate) fn retrieval_event_ops(
     ctx: &RunContext,
@@ -1363,35 +1329,6 @@ pub(crate) fn canonical_entity_as_of_read(rec: &ConceptId, vt: DateTime, tt: Dat
                $o has concept-id $oid;
          fetch { \"id\": $oid };",
     )
-}
-
-/// The recall candidates `ids`' ids, titles, `retrieval-score`s and `last-access`es,
-/// one `given` row per id, matching only those that pass `gate` for `actor` at `now`.
-pub(crate) fn gated_candidates_query(
-    actor: &ActorId,
-    now: DateTime,
-    ids: &[String],
-) -> (String, Vec<String>, Vec<Vec<GraphValue>>) {
-    let mut p = Params::new();
-    // The `$cid` slot comes first; each row fills it with one candidate id.
-    p.s("cid", String::new());
-    p.s("aid", actor.0.clone());
-    p.dt("now", now);
-    let (query, vars, first) = p.read(
-        "match $b isa belief, has concept-id $bc; $bc == $cid;
-               true == gate($b, $aid, $now);
-               let $act in retrieval-score($b, $now);
-         fetch { \"id\": $bc, \"title\": $b.title, \"act\": $act, \"la\": $b.last-access };",
-    );
-    let rows = ids
-        .iter()
-        .map(|id| {
-            let mut row = first.clone();
-            row[0] = GraphValue::String(id.clone());
-            row
-        })
-        .collect();
-    (query, vars, rows)
 }
 
 // ── Belief edges ──────────────────────────────────────────────────────────────

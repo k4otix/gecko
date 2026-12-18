@@ -42,7 +42,7 @@ pub(crate) async fn concept(fx: &Fixture, id: &str) {
 #[tokio::test]
 async fn missing_hidden_and_non_belief_ids_are_all_none() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let private = assert_as(&w, "a", "a private", Visibility::Private).await;
     let t1 = assert_as(&w, "a", "t1", Visibility::Team).await;
     let t2 = assert_as(&w, "a", "t2", Visibility::Team).await;
@@ -76,7 +76,7 @@ async fn missing_hidden_and_non_belief_ids_are_all_none() {
 #[tokio::test]
 async fn a_fresh_actor_opens_a_team_card() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let actx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
     let assumption = assert_as(&w, "a", "assumption", Visibility::Team).await;
@@ -119,7 +119,7 @@ async fn a_fresh_actor_opens_a_team_card() {
 #[tokio::test]
 async fn card_filters_every_linked_item() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let actx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let bctx = ctx_at("b", dt("2026-01-01T00:00:00Z"));
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
@@ -157,7 +157,7 @@ async fn card_filters_every_linked_item() {
 #[tokio::test]
 async fn card_intervals_are_sorted_and_retraction_names_its_run() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let actx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let old = assert_as(&w, "a", "old", Visibility::Team).await;
     let new = w
@@ -206,7 +206,7 @@ async fn card_intervals_are_sorted_and_retraction_names_its_run() {
 #[tokio::test]
 async fn contradiction_with_no_visible_peer_is_omitted() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t3 = assert_as(&w, "a", "t3", Visibility::Team).await;
     let p = assert_as(&w, "b", "b private", Visibility::Private).await;
     w.contest(
@@ -234,7 +234,7 @@ async fn contradiction_with_no_visible_peer_is_omitted() {
 #[tokio::test]
 async fn a_substrate_only_database_reads_a_card() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
     assert!(
         card_as(&fx, "a", &t.0)

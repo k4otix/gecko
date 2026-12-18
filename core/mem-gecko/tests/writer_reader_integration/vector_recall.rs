@@ -55,9 +55,9 @@ fn stub() -> Arc<StubEmbedder> {
     Arc::new(StubEmbedder::new(DIM))
 }
 
-/// A writer with the stub embedder, no index, recalling as `recall` says.
+/// A writer with the stub embedder, recalling as `recall` says.
 fn native_writer(fx: &Fixture, recall: VectorRecall) -> MemWriter {
-    fx.writer(Some(stub()), None).with_vector_recall(recall)
+    fx.writer(Some(stub())).with_vector_recall(recall)
 }
 
 /// Asserts `draft` for `actor` at [`WRITTEN`] and returns its id.
@@ -220,7 +220,7 @@ async fn model_of(fx: &Fixture, id: &MemId) -> Option<String> {
 async fn a_belief_from_another_model_is_not_recalled() {
     let fx = Fixture::new().await;
     let query = "dumping credentials from lsass";
-    let other = fx.writer(Some(Arc::new(OtherModel(StubEmbedder::new(DIM)))), None);
+    let other = fx.writer(Some(Arc::new(OtherModel(StubEmbedder::new(DIM)))));
     let foreign = write(&other, "agent-1", belief(query, 0.9)).await;
     assert_eq!(
         model_of(&fx, &foreign).await.as_deref(),

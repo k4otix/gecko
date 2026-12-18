@@ -39,4 +39,3 @@ mod retract;
 mod run_facts;
 mod supersede;
 mod vector_recall;
-mod watermark;

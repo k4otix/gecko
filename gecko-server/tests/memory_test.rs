@@ -195,10 +195,9 @@ async fn a_missing_or_blank_id_is_invalid_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn present_state_recall_ranks_by_similarity_and_releases_its_hold() {
-    let dir = tempfile::tempdir().unwrap();
     let guard = created().await;
     let name = guard.0.clone();
-    let rt = indexed_runtime(dir.path());
+    let rt = indexed_runtime();
     let id = derive(&rt.database(name.clone()), "the sky is blue").await;
     let state = state_with(rt, ServerConfig::default());
 
@@ -226,10 +225,9 @@ async fn present_state_recall_ranks_by_similarity_and_releases_its_hold() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn present_state_recall_refuses_view_as() {
-    let dir = tempfile::tempdir().unwrap();
     let guard = created().await;
     let name = guard.0.clone();
-    let state = state_with(indexed_runtime(dir.path()), ServerConfig::default());
+    let state = state_with(indexed_runtime(), ServerConfig::default());
     let (status, body) = recall(state, &name, "?view_as=alice", json!({"text": "sky"})).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_INPUT");
@@ -238,10 +236,9 @@ async fn present_state_recall_refuses_view_as() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn temporal_recall_accepts_view_as() {
-    let dir = tempfile::tempdir().unwrap();
     let guard = created().await;
     let name = guard.0.clone();
-    let rt = indexed_runtime(dir.path());
+    let rt = indexed_runtime();
     let id = derive(
         &as_actor(&rt.database(name.clone()), "alice"),
         "alice's view",
@@ -270,10 +267,9 @@ async fn temporal_recall_accepts_view_as() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recall_is_refused_during_an_exclusive_hold() {
-    let dir = tempfile::tempdir().unwrap();
     let guard = created().await;
     let name = guard.0.clone();
-    let state = state_with(indexed_runtime(dir.path()), ServerConfig::default());
+    let state = state_with(indexed_runtime(), ServerConfig::default());
     let _held = state
         .locks
         .try_exclusive(&name, Holder::request(HoldKind::SyncOkf))

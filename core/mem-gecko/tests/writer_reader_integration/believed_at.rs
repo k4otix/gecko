@@ -10,12 +10,12 @@ use super::support::{
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// believed-at is the temporal path (never the index).
+// believed-at is the temporal path (never a vector search).
 // ─────────────────────────────────────────────────────────────────────────────
 #[tokio::test]
 async fn believed_at_returns_the_as_of_set() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
 
     let b1 = w
         .assert_belief(
@@ -63,7 +63,7 @@ async fn believed_at_returns_the_as_of_set() {
 #[tokio::test]
 async fn believed_at_reads_across_a_supersede() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = w
         .assert_belief(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
@@ -163,7 +163,7 @@ async fn a_world_change_inside_a_closed_window_truncates_it_at_eff() {
 #[tokio::test]
 async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
 
     // Out of scope: another agent's private belief keeps its open interval.
     let theirs = assert_at(&w, "agent-2", "2026-01-01T00:00:00Z", "theirs").await;
@@ -212,7 +212,7 @@ async fn a_refused_supersede_leaves_the_old_intervals_untouched() {
 #[tokio::test]
 async fn a_supersede_chain_gives_the_middle_belief_its_window() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "a").await;
     let b = w
         .supersede(
@@ -253,7 +253,7 @@ async fn a_supersede_chain_gives_the_middle_belief_its_window() {
 #[tokio::test]
 async fn as_of_recall_reads_across_a_supersede() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "first view").await;
     let new = w
         .supersede(
@@ -285,7 +285,7 @@ async fn as_of_recall_reads_across_a_supersede() {
 #[tokio::test]
 async fn believed_at_hides_another_agents_private_belief() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let private = w
         .assert_belief(
@@ -326,7 +326,7 @@ async fn believed_at_hides_another_agents_private_belief() {
 #[tokio::test]
 async fn believed_at_lists_newest_valid_from_first() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let older = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
@@ -361,7 +361,7 @@ async fn believed_at_lists_newest_valid_from_first() {
 #[tokio::test]
 async fn believed_at_returns_a_team_belief_to_another_agent() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     observe_as(&w, "agent-b", dt("2026-01-01T00:00:00Z")).await;
     let team = w
         .assert_belief(
@@ -388,7 +388,7 @@ async fn believed_at_returns_a_team_belief_to_another_agent() {
 #[tokio::test]
 async fn believed_at_for_a_fresh_actor_sees_shared_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let shared = w
         .assert_belief(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),

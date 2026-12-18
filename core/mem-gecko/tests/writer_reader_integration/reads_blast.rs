@@ -33,7 +33,7 @@ async fn rest(w: &mem_gecko::MemWriter, actor: &str, resting: &MemId, on: &MemId
 #[tokio::test]
 async fn a_fresh_actor_previews_team_dependents() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let r = assert_as(&w, "a", "r", Visibility::Team).await;
     let d = assert_as(&w, "a", "d", Visibility::Team).await;
     rest(&w, "a", &d, &r).await;
@@ -49,7 +49,7 @@ async fn a_fresh_actor_previews_team_dependents() {
 /// R with a holding team dependent, a retracted team dependent and `b`'s private
 /// dependent; returns `(r, holding)`.
 async fn mixed(fx: &Fixture) -> (MemId, MemId) {
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let r = assert_as(&w, "a", "r", Visibility::Team).await;
     let d1 = assert_as(&w, "a", "d1", Visibility::Team).await;
     let d2 = assert_as(&w, "a", "d2", Visibility::Team).await;
@@ -71,7 +71,7 @@ async fn the_preview_matches_what_retract_reports() {
         let preview = dependents(&preview_as(&fx, actor, &r.0).await.unwrap());
         assert_eq!(preview, vec![d1.0.clone()], "{actor}");
 
-        let w = fx.writer(None, None);
+        let w = fx.writer(None);
         let reported: Vec<String> = w
             .retract(&ctx_at(actor, chrono::Utc::now()), r.clone(), None)
             .await
@@ -90,7 +90,7 @@ async fn the_preview_matches_what_retract_reports() {
 #[tokio::test]
 async fn a_dependent_through_a_hidden_belief_is_reported() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let r = assert_as(&w, "a", "r", Visibility::Team).await;
     let p = assert_as(&w, "b", "p", Visibility::Private).await;
     let d = assert_as(&w, "b", "d", Visibility::Team).await;
@@ -106,7 +106,7 @@ async fn a_dependent_through_a_hidden_belief_is_reported() {
 #[tokio::test]
 async fn missing_hidden_and_non_belief_targets_are_none() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let private = assert_as(&w, "a", "a private", Visibility::Private).await;
     let ep = episode(&w, "a").await;
     concept(&fx, "playbooks/a_concept").await;
@@ -124,7 +124,7 @@ async fn missing_hidden_and_non_belief_targets_are_none() {
 #[tokio::test]
 async fn a_retracted_target_still_reports_its_state() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let r = assert_as(&w, "a", "r", Visibility::Team).await;
     let d = assert_as(&w, "a", "d", Visibility::Team).await;
     rest(&w, "a", &d, &r).await;

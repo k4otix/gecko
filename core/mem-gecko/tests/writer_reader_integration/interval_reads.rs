@@ -1,6 +1,6 @@
-//! Reads over interval rows, the link op's guards, the skew guard, and the belief-state and index-membership invariants.
+//! Reads over interval rows, the link op's guards, the skew guard, and the belief-state invariants.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gecko_engine::db::RouterGraphStore;
@@ -228,7 +228,7 @@ async fn two_runs_in_one_process_never_trip_the_skew_guard() {
         .expect("graph handle")
         .with_clock(clock);
     let run = |h: gecko_engine::db::router::GraphHandle| {
-        MemWriter::new(Arc::new(RouterGraphStore::from_handle(h)), None, None)
+        MemWriter::new(Arc::new(RouterGraphStore::from_handle(h)), None)
     };
     let (first, second) = (run(handle.clone()), run(handle));
     let jan1 = "2026-01-01T00:00:00Z";
@@ -429,7 +429,7 @@ async fn check_belief_states(fx: &Fixture, world_changes: &BTreeMap<String, Date
 #[tokio::test]
 async fn belief_state_tracks_intervals() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let jan1 = "2026-01-01T00:00:00Z";
     let mut changes = BTreeMap::new();
     let mut ids = Vec::new();
@@ -486,112 +486,9 @@ async fn belief_state_tracks_intervals() {
 }
 
 #[tokio::test]
-async fn index_membership_follows_current_intervals_not_state() {
-    let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
-    let jan1 = "2026-01-01T00:00:00Z";
-    let held = assert_at(&w, "agent-1", jan1, "held").await;
-    let future = assert_at(&w, "agent-1", jan1, "future").await;
-    rewrite_rows(
-        &fx,
-        &future,
-        "2026-01-02T00:00:00",
-        &[("2099-01-01T00:00:00", None)],
-    )
-    .await;
-    let ended = assert_at(&w, "agent-1", jan1, "ended").await;
-    rewrite_rows(
-        &fx,
-        &ended,
-        "2026-01-02T00:00:00",
-        &[("2026-01-01T00:00:00", Some("2026-02-01T00:00:00"))],
-    )
-    .await;
-    let ends_later = assert_at(&w, "agent-1", jan1, "ends later").await;
-    rewrite_rows(
-        &fx,
-        &ends_later,
-        "2026-01-02T00:00:00",
-        &[("2026-01-01T00:00:00", Some("2099-01-01T00:00:00"))],
-    )
-    .await;
-    let labelled_superseded = assert_at(&w, "agent-1", jan1, "labelled superseded").await;
-    fx.raw_write(&format!(
-        r#"match $b isa belief, has concept-id "{}";
-           update $b has belief-state "superseded";"#,
-        labelled_superseded.0
-    ))
-    .await;
-    let closed = assert_at(&w, "agent-1", jan1, "closed but asserted").await;
-    rewrite_rows(&fx, &closed, "2026-01-02T00:00:00", &[]).await;
-    let retracted = assert_at(&w, "agent-1", jan1, "retracted").await;
-    w.retract(
-        &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
-        retracted,
-        None,
-    )
-    .await
-    .unwrap();
-    let changed = assert_at(&w, "agent-1", jan1, "changed").await;
-    let successor = w
-        .supersede(
-            &ctx_at("agent-1", dt("2026-02-01T00:00:00Z")),
-            changed,
-            belief("successor", 0.8),
-            "world change",
-            SupersedeMode::WorldChange,
-        )
-        .await
-        .map(|s| s.id)
-        .unwrap();
-
-    let members: BTreeSet<MemId> = w
-        .enumerate_current_beliefs()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(id, _, _)| MemId(id.0))
-        .filter(|id| id.0.starts_with("mem/bel/"))
-        .collect();
-    assert_eq!(
-        members,
-        BTreeSet::from([held, future, ends_later, labelled_superseded, successor]),
-        "a belief is indexed while a current interval has not ended"
-    );
-    fx.drop_db().await;
-}
-
-#[tokio::test]
-async fn a_belief_with_several_current_intervals_is_enumerated_once_from_its_earliest_start() {
-    let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
-    let split = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "split").await;
-    rewrite_rows(
-        &fx,
-        &split,
-        "2026-01-02T00:00:00",
-        &[
-            ("2098-01-01T00:00:00", None),
-            ("2026-01-01T00:00:00", Some("2098-01-01T00:00:00")),
-        ],
-    )
-    .await;
-    let starts: Vec<DateTime> = w
-        .enumerate_current_beliefs()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|(id, _, _)| id.0 == split.0)
-        .map(|(_, _, meta)| meta.valid_from)
-        .collect();
-    assert_eq!(starts, vec![dt("2026-01-01T00:00:00Z")]);
-    fx.drop_db().await;
-}
-
-#[tokio::test]
 async fn retract_blast_radius_counts_a_dependent_that_still_holds() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let jan1 = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let root = assert_at(&w, "agent-1", "2026-01-01T00:00:00Z", "root").await;
     let derive = |text: &'static str| {

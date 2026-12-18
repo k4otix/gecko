@@ -132,8 +132,5 @@ async fn serve(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
-
-    // Eviction may wait on an index save under way, so it runs off the async workers.
-    tokio::task::spawn_blocking(move || rt.evict_index(&db_name)).await?;
     Ok(())
 }

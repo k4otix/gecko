@@ -104,7 +104,6 @@ jobs:
           [semantic_index]
           enabled = true
           embedder = "stub"
-          backend = "hnsw"
           model_id = "${MODEL_ID}@${MODEL_REVISION}"
           model_source = "${MODEL_MIRROR_URL}"
           EOF

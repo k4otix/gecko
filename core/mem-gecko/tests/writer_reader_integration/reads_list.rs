@@ -59,7 +59,7 @@ pub(crate) async fn agent_count(fx: &Fixture, actor: &str) -> usize {
 #[tokio::test]
 async fn an_owned_team_belief_lists_once() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = assert_as(&w, "a", "team view", Visibility::Team).await;
 
     let page = list_as(&fx, "a", &query(10)).await;
@@ -72,7 +72,7 @@ async fn an_owned_team_belief_lists_once() {
 #[tokio::test]
 async fn a_fresh_actor_lists_team_and_shared_but_not_private() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let _p = assert_as(&w, "a", "private view", Visibility::Private).await;
     let t = assert_as(&w, "a", "team view", Visibility::Team).await;
     let s = assert_as(&w, "a", "shared view", Visibility::Shared).await;
@@ -94,7 +94,7 @@ async fn a_fresh_actor_lists_team_and_shared_but_not_private() {
 #[tokio::test]
 async fn owner_filter_still_enforces_visibility() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let _p = assert_as(&w, "alice", "alice private", Visibility::Private).await;
     let t = assert_as(&w, "alice", "alice team", Visibility::Team).await;
     let _b = assert_as(&w, "bob", "bob team", Visibility::Team).await;
@@ -111,7 +111,7 @@ async fn owner_filter_still_enforces_visibility() {
 #[tokio::test]
 async fn filters_state_entrenchment_visibility() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let old = assert_as(&w, "a", "old", Visibility::Team).await;
     let new = w
@@ -182,7 +182,7 @@ async fn filters_state_entrenchment_visibility() {
 #[tokio::test]
 async fn paging_is_exact_newest_first() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     for i in 0..7 {
         assert_as(&w, "lister", &format!("team {i}"), Visibility::Team).await;
     }
@@ -244,7 +244,7 @@ async fn a_belief_without_optional_attributes_still_lists() {
 #[tokio::test]
 async fn recorded_from_is_the_earliest_interval_even_when_closed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let old = assert_as(&w, "a", "old", Visibility::Team).await;
     w.supersede(
@@ -306,7 +306,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[tokio::test]
 async fn time_filters_follow_recall_routing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let hm = DerivationMethod::HumanAssertion;
     let x = w
@@ -382,7 +382,7 @@ async fn time_filters_follow_recall_routing() {
 #[tokio::test]
 async fn contested_needs_a_visible_peer() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t1 = assert_as(&w, "a", "t1", Visibility::Team).await;
     let t2 = assert_as(&w, "a", "t2", Visibility::Team).await;
     let t3 = assert_as(&w, "a", "t3", Visibility::Team).await;
@@ -431,7 +431,7 @@ async fn contested_needs_a_visible_peer() {
 #[tokio::test]
 async fn as_of_contested_ignores_later_contradictions() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t5 = assert_as(&w, "a", "t5", Visibility::Team).await;
     let t6 = assert_as(&w, "a", "t6", Visibility::Team).await;
     let before = chrono::Utc::now();
@@ -466,7 +466,7 @@ async fn as_of_contested_ignores_later_contradictions() {
 #[tokio::test]
 async fn list_without_a_time_includes_retracted_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let kept = assert_as(&w, "a", "kept", Visibility::Team).await;
     let gone = assert_as(&w, "a", "gone", Visibility::Team).await;
     let expired = w
@@ -507,7 +507,7 @@ async fn list_without_a_time_includes_retracted_beliefs() {
 #[tokio::test]
 async fn list_known_at_with_contested_filters_by_the_recorded_time() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_as(&w, "a", "a1", Visibility::Team).await;
     let b = assert_as(&w, "a", "a2", Visibility::Team).await;
     let before = chrono::Utc::now();
@@ -551,7 +551,7 @@ async fn list_known_at_with_contested_filters_by_the_recorded_time() {
 #[tokio::test]
 async fn a_huge_limit_lists_everything_without_overflow() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
     let q = BeliefQuery {
         limit: std::num::NonZeroUsize::MAX,
@@ -567,7 +567,7 @@ async fn a_huge_limit_lists_everything_without_overflow() {
 #[tokio::test]
 async fn recorded_from_is_the_earliest_of_several_intervals() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("a", dt("2026-01-01T00:00:00Z"));
     let old = assert_as(&w, "a", "old", Visibility::Team).await;
     let later = gecko_extension_api::BeliefDraft {

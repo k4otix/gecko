@@ -56,7 +56,7 @@ async fn assert_unembedded(fx: &Fixture, id: &MemId) {
 }
 
 fn stub_writer(fx: &Fixture) -> MemWriter {
-    fx.writer(Some(Arc::new(StubEmbedder::new(DIM))), None)
+    fx.writer(Some(Arc::new(StubEmbedder::new(DIM))))
 }
 
 /// An embedder whose every document embeds as `v`, or fails when `v` is `None`.
@@ -175,7 +175,7 @@ async fn an_unembeddable_belief_commits_without_an_embedding() {
         ("failing", None),
     ];
     for (name, v) in doubles {
-        let w = fx.writer(Some(Arc::new(FixedEmbedder(v))), None);
+        let w = fx.writer(Some(Arc::new(FixedEmbedder(v))));
         let b = assert_human(&w, "2026-01-01T00:00:00Z", belief(name, 0.8)).await;
         assert_eq!(belief_state(&fx, &b).await, "asserted", "{name}");
         assert_unembedded(&fx, &b).await;
@@ -187,7 +187,7 @@ async fn an_unembeddable_belief_commits_without_an_embedding() {
 async fn a_not_ready_embedder_is_never_asked_to_embed() {
     let fx = Fixture::new().await;
     let embedder = Arc::new(NotReadyEmbedder::default());
-    let w = fx.writer(Some(embedder.clone()), None);
+    let w = fx.writer(Some(embedder.clone()));
     let b = assert_human(&w, "2026-01-01T00:00:00Z", belief("no model yet", 0.8)).await;
     assert_eq!(belief_state(&fx, &b).await, "asserted");
     assert_unembedded(&fx, &b).await;
@@ -199,7 +199,7 @@ async fn a_not_ready_embedder_is_never_asked_to_embed() {
 async fn a_refused_write_never_embeds() {
     let fx = Fixture::new().await;
     let old = assert_human(
-        &fx.writer(None, None),
+        &fx.writer(None),
         "2026-01-01T00:00:00Z",
         belief_ent("an axiom", 0.8, Entrenchment::Axiom),
     )
@@ -208,7 +208,7 @@ async fn a_refused_write_never_embeds() {
         inner: StubEmbedder::new(DIM),
         calls: AtomicUsize::new(0),
     });
-    let w = fx.writer(Some(counting.clone()), None);
+    let w = fx.writer(Some(counting.clone()));
     let ctx = ctx_at("agent-1", dt("2026-02-01T00:00:00Z"));
 
     // An LLM synthesis may not claim the axiom tier: `precheck_assert` refuses it.

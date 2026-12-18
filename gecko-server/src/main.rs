@@ -250,8 +250,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         only: None,
     };
     let rt = GeckoRuntime::new(loaded.gecko, conn);
-    let state =
-        AppState::new(rt.clone(), loaded.server, token, bound_port, doctor).with_roots(roots);
+    let state = AppState::new(rt, loaded.server, token, bound_port, doctor).with_roots(roots);
 
     tracing::info!("gecko-server listening on 127.0.0.1:{bound_port}");
     match &source {
@@ -315,13 +314,6 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
         }
     }
 
-    for (db, outcome) in rt.evict_all_indexes().await {
-        match outcome {
-            Ok(true) => tracing::info!("released the semantic index of `{db}`"),
-            Ok(false) => {}
-            Err(e) => tracing::warn!("could not release the semantic index of `{db}`: {e}"),
-        }
-    }
     Ok(())
 }
 

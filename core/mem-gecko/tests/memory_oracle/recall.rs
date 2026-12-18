@@ -1,5 +1,5 @@
 //! Recall checks, run last in a case: zero-chunk recall does no I/O; fallback,
-//! indexed and as-of recall return the model's gated sets, truncated, in the
+//! vector and as-of recall return the model's gated sets, truncated, in the
 //! writer's order; with retrieval provenance on, one event records exactly the
 //! returned chunks.
 
@@ -9,9 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    ActorId, ConceptId, ContextBudget, Embedder, EpistemicError, EpistemicReader, FilterMeta,
-    GraphReader, GraphStore, GraphValue, GraphWrite, ProvenanceSource, RecallQuery, RunContext,
-    SemanticIndex,
+    ActorId, ContextBudget, Embedder, EpistemicError, EpistemicReader, GraphReader, GraphStore,
+    GraphValue, GraphWrite, ProvenanceSource, RecallQuery, RunContext,
 };
 use mem_gecko::MemWriter;
 use serde_json::Value;
@@ -21,8 +20,65 @@ use crate::harness::{Db, IdMap};
 use crate::model::{FRESH, Model, T};
 use crate::reads::{R, ReadError, actors, bix_str};
 
-/// The similarity the stub index gives the i-th model belief; repeats make ties.
-const SIMS: [f32; 4] = [0.9, 0.5, 0.5, 0.1];
+/// The cosine similarity between the recall query and the i-th model belief's
+/// embedding; repeats make ties. None sits near a ladder rung (a multiple of 0.05), so
+/// `f32` rounding never moves a belief across one.
+const SIMS: [f64; 4] = [0.92, 0.52, 0.52, 0.12];
+
+/// The width of a stored `belief-embedding`.
+const DIM: usize = 1024;
+
+/// The ladder's rungs over [`STUB_FLOOR`](mem_gecko::STUB_FLOOR), descending: 0.80
+/// down in steps of 0.05 while above the floor, then the floor.
+fn rungs() -> Vec<f64> {
+    let floor = mem_gecko::STUB_FLOOR;
+    let mut out: Vec<f64> = (0..)
+        .map(|i| f64::from(80 - 5 * i) / 100.0)
+        .take_while(|t| *t > floor + 1e-9)
+        .collect();
+    out.push(floor);
+    out
+}
+
+/// The similarity of model belief `b` to the recall query.
+fn sim(b: usize) -> f64 {
+    SIMS[b % SIMS.len()]
+}
+
+/// The text the harness gives model belief `b`.
+pub fn belief_text(b: usize) -> String {
+    format!("oracle belief {b}")
+}
+
+/// An embedder whose vectors have designed cosines: every query embeds to the first
+/// axis, and the document `oracle belief <b>` to a unit vector at cosine [`sim`]`(b)`
+/// from it, its remainder on an axis of its own.
+pub struct DesignedEmbedder;
+
+impl Embedder for DesignedEmbedder {
+    fn model_id(&self) -> &str {
+        "oracle-designed@1024"
+    }
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn embed_query(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
+        let mut v = vec![0.0; DIM];
+        v[0] = 1.0;
+        Ok(v)
+    }
+    fn embed_document(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        let b: usize = t
+            .strip_prefix("oracle belief ")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| EpistemicError::Embedding(format!("not an oracle belief: {t}")))?;
+        let s = sim(b);
+        let mut v = vec![0.0; DIM];
+        v[0] = s as f32;
+        v[1 + b % (DIM - 1)] = (1.0 - s * s).sqrt() as f32;
+        Ok(v)
+    }
+}
 
 /// A store that counts the reads and writes passed to `inner`.
 pub struct CountingStore {
@@ -69,6 +125,20 @@ impl GraphReader for CountingStore {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_rows(query, vars, rows).await
     }
+
+    async fn read_until(
+        &self,
+        queries: &[String],
+        vars: &[String],
+        row: &[GraphValue],
+        min_distinct: usize,
+        key: &str,
+    ) -> Result<Vec<Value>, EpistemicError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .read_until(queries, vars, row, min_distinct, key)
+            .await
+    }
 }
 
 #[async_trait]
@@ -76,51 +146,6 @@ impl GraphStore for CountingStore {
     async fn write(&self, ops: &[GraphWrite]) -> Result<Option<T>, EpistemicError> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.inner.write(ops).await
-    }
-}
-
-/// An embedder with one fixed vector (copied from
-/// `tests/writer_reader_integration/support.rs`).
-struct StubEmbedder;
-
-impl Embedder for StubEmbedder {
-    fn model_id(&self) -> &str {
-        "stub"
-    }
-    fn dim(&self) -> usize {
-        3
-    }
-    fn embed_query(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
-    }
-    fn embed_document(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
-    }
-}
-
-/// An index returning a fixed candidate list, gateable ids included (copied from
-/// `tests/writer_reader_integration/support.rs`).
-struct StubIndex {
-    candidates: Vec<(ConceptId, f32)>,
-}
-
-impl SemanticIndex for StubIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn query(
-        &self,
-        _v: &[f32],
-        _k: usize,
-        _p: &FilterMeta,
-    ) -> Result<Vec<(ConceptId, f32)>, EpistemicError> {
-        Ok(self.candidates.clone())
-    }
-    fn model_id(&self) -> &str {
-        "stub"
     }
 }
 
@@ -215,26 +240,34 @@ fn may_precede(model: &Model, ids: &IdMap, first: usize, second: usize) -> bool 
     if !same_rank_inputs(model, first, second) {
         return true;
     }
-    let (sf, ss) = (SIMS[first % SIMS.len()], SIMS[second % SIMS.len()]);
+    let (sf, ss) = (sim(first), sim(second));
     sf > ss || (sf == ss && ids.beliefs[first].0 < ids.beliefs[second].0)
 }
 
-/// A recalling writer over a counting store, with the stub index when `index`.
+/// The pool the ladder answers `k` from: the gated beliefs at or above the first rung
+/// that holds at least `k` of them, or every gated belief when none does.
+fn ladder_pool(gated: &BTreeSet<usize>, k: usize) -> BTreeSet<usize> {
+    let at = |rung: f64| -> BTreeSet<usize> {
+        gated.iter().copied().filter(|&b| sim(b) >= rung).collect()
+    };
+    rungs()
+        .into_iter()
+        .map(at)
+        .find(|pool| pool.len() >= k)
+        .unwrap_or_else(|| gated.clone())
+}
+
+/// A recalling writer over a counting store, with the designed embedder when
+/// `vector`.
 fn recall_writer(
     db: &Db,
-    index: bool,
-    candidates: &[(ConceptId, f32)],
+    vector: bool,
     now: T,
     provenance: bool,
 ) -> (MemWriter, Arc<CountingStore>) {
     let store = CountingStore::new(Arc::new(db.store()));
-    let emb: Option<Arc<dyn Embedder>> = index.then(|| Arc::new(StubEmbedder) as _);
-    let idx: Option<Arc<dyn SemanticIndex>> = index.then(|| {
-        Arc::new(StubIndex {
-            candidates: candidates.to_vec(),
-        }) as _
-    });
-    let w = MemWriter::new(store.clone(), emb, idx)
+    let emb: Option<Arc<dyn Embedder>> = vector.then(|| Arc::new(DesignedEmbedder) as _);
+    let w = MemWriter::new(store.clone(), emb)
         .with_clock(Arc::new(gecko_engine::db::write_stamp::FixedClock(now)))
         .with_retrieval_provenance(provenance);
     (w, store)
@@ -251,25 +284,22 @@ pub async fn recall_checks(
     cov: &Coverage,
 ) -> R<()> {
     let nb = model.beliefs.len();
-    let candidates: Vec<(ConceptId, f32)> = (0..nb)
-        .map(|b| (ConceptId(ids.beliefs[b].0.clone()), SIMS[b % SIMS.len()]))
-        .collect();
     for actor in actors() {
         let provenance = actor != FRESH;
         let ctx = RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, now);
-        let writer = |index: bool| recall_writer(db, index, &candidates, now, provenance);
+        let writer = |vector: bool| recall_writer(db, vector, now, provenance);
 
         // Zero chunks: nothing returned, no I/O, on every path.
-        for (index, q) in [
+        for (vector, q) in [
             (true, query(None, None)),
             (false, query(None, None)),
             (true, query(Some(now), None)),
         ] {
-            let (w, store) = writer(index);
+            let (w, store) = writer(vector);
             let got = w.recall(&ctx, q, ContextBudget { max_chunks: 0 }).await?;
             if !got.is_empty() || store.io() != (0, 0) {
                 return Err(mismatch(format!(
-                    "zero-chunk recall({actor}, index {index}): {} chunks, (reads, writes) {:?}",
+                    "zero-chunk recall({actor}, vector {vector}): {} chunks, (reads, writes) {:?}",
                     got.len(),
                     store.io()
                 )));
@@ -279,7 +309,7 @@ pub async fn recall_checks(
 
         let gated = model.select_for_context(actor, now);
         if gated.len() < nb {
-            cov.hit(Trigger::IndexedRecallGatedOut);
+            cov.hit(Trigger::VectorRecallGatedOut);
         }
         for max in [nb + 1, (gated.len() / 2).max(1)] {
             let budget = ContextBudget { max_chunks: max };
@@ -299,24 +329,27 @@ pub async fn recall_checks(
                 return Err(mismatch(format!("{what} recorded a retrieval event")));
             }
 
-            // Indexed recall.
+            // Vector recall answers from the winning rung's pool.
             let (w, _) = writer(true);
             let chunks = w.recall(&ctx, query(None, None), budget).await?;
-            let what = format!("indexed recall({actor}, {max})");
+            let what = format!("vector recall({actor}, {max})");
             let got = chunk_ids(ids, &chunks, &what)?;
             let set: BTreeSet<usize> = got.iter().copied().collect();
-            if !set.is_subset(&gated) || got.len() != max.min(gated.len()) {
-                return Err(mismatch(format!("{what}: {got:?}, gated {gated:?}")));
+            let pool = ladder_pool(&gated, max);
+            if !set.is_subset(&pool) || got.len() != max.min(pool.len()) {
+                return Err(mismatch(format!(
+                    "{what}: {got:?}, pool {pool:?}, gated {gated:?}"
+                )));
             }
             if provenance && gated.len() > max {
-                cov.hit(Trigger::IndexedRecallTruncatedWithProvenance);
+                cov.hit(Trigger::VectorRecallTruncatedWithProvenance);
             }
             if got.iter().enumerate().any(|(i, &a)| {
-                got[i + 1..].iter().any(|&b| {
-                    same_rank_inputs(model, a, b) && SIMS[a % SIMS.len()] == SIMS[b % SIMS.len()]
-                })
+                got[i + 1..]
+                    .iter()
+                    .any(|&b| same_rank_inputs(model, a, b) && sim(a) == sim(b))
             }) {
-                cov.hit(Trigger::IndexedRecallRankTie);
+                cov.hit(Trigger::VectorRecallRankTie);
             }
             for w2 in got.windows(2) {
                 if !may_precede(model, ids, w2[0], w2[1]) {
@@ -327,7 +360,7 @@ pub async fn recall_checks(
                 }
             }
             if let Some(&last) = got.last() {
-                for &c in gated.difference(&set) {
+                for &c in pool.difference(&set) {
                     if !may_precede(model, ids, last, c) {
                         return Err(mismatch(format!(
                             "{what}: omitted {c} ranks above returned {last}"

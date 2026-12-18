@@ -1,8 +1,7 @@
 //! The runtime's shared TypeDB connection against live TypeDB (`localhost:1729`):
 //! one driver serves every operation and outlives each router, losing the server
-//! discards it so the next request reconnects, and a dropped database's index
-//! handle is evicted when the delete reached the server, and a database's write
-//! stamps keep increasing across routers that never overlap until the database is
+//! discards it so the next request reconnects, and a database's write stamps keep
+//! increasing across routers that never overlap until the database is
 //! deleted, after which a recreated one starts a fresh stamper. Each test uses throwaway
 //! databases; the real `gecko` database is never reached.
 
@@ -374,14 +373,16 @@ async fn a_cut_connection_mid_view_is_unreachable_and_drops_it() {
     assert!(!conn.is_connected(), "the lost driver is discarded");
 }
 
-/// A sensor check and an index reconciliation over a store whose server went away
-/// both fail as unreachable.
+/// A sensor check and a vector recall over a store whose server went away both
+/// fail as unreachable.
 #[cfg(feature = "cyber")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
+async fn a_cut_store_fails_a_sensor_check_and_a_recall_as_unreachable() {
     use cyber_gecko::sensors::{self, SensorError};
-    use gecko_extension_api::{Embedder, SemanticIndex};
-    use gecko_semantic_index::{HnswIndex, StubEmbedder};
+    use gecko_extension_api::{
+        ActorId, ContextBudget, EpistemicReader, ProvenanceSource, RecallQuery, RunContext,
+    };
+    use gecko_semantic_index::StubEmbedder;
 
     let relay = Relay::start(0).await;
     let conn = Arc::new(SharedConnection::new(server(&relay.address())));
@@ -404,12 +405,18 @@ async fn a_cut_store_fails_a_sensor_check_and_reconcile_as_unreachable() {
         "{err:?}"
     );
 
-    let dir = tempfile::tempdir().expect("temp dir");
-    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(8));
-    let index: Arc<dyn SemanticIndex> =
-        Arc::new(HnswIndex::open(dir.path().join("index"), embedder.model_id(), 8).expect("index"));
-    let writer = mem_gecko::MemWriter::new(store, Some(embedder), Some(index));
-    let err = tokio::time::timeout(Duration::from_secs(60), writer.reconcile_index())
+    let writer = mem_gecko::MemWriter::new(store, Some(Arc::new(StubEmbedder::new(1024))));
+    let ctx = RunContext::new(
+        ActorId::new("system"),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    );
+    let recall = writer.recall(
+        &ctx,
+        RecallQuery::now("beacon"),
+        ContextBudget { max_chunks: 5 },
+    );
+    let err = tokio::time::timeout(Duration::from_secs(60), recall)
         .await
         .expect("a cut connection fails promptly")
         .expect_err("the server is gone");
@@ -514,12 +521,11 @@ impl Drop for Cleanup {
     }
 }
 
-/// A runtime on the live server with the semantic index under `dir`.
+/// A runtime on the live server with semantic recall on and its cache under `dir`.
 fn indexed_runtime(dir: &std::path::Path) -> GeckoRuntime {
     let cfg = GeckoConfig {
         semantic_index: SemanticIndexConfig {
             enabled: true,
-            dir: Some(dir.join("idx").display().to_string()),
             ..SemanticIndexConfig::default()
         },
         cache_dir: Some(dir.join("cache").display().to_string()),
@@ -550,11 +556,10 @@ fn bundle(dir: &std::path::Path) -> std::path::PathBuf {
     okf
 }
 
-/// Operations on one runtime share its connection; a drop that reached the server
-/// evicts the database's index handle, and `evict_index` reports whether one was
-/// open.
+/// Operations on one runtime share its connection, and the next operation after a
+/// disconnect reconnects.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_runtime_reuses_its_connection_and_a_reached_drop_evicts_the_index() {
+async fn a_runtime_reuses_its_connection_and_reconnects_after_a_disconnect() {
     let tmp = tempfile::tempdir().unwrap();
     let rt = indexed_runtime(tmp.path());
     let name = unique("gecko_conn_rt");
@@ -566,12 +571,9 @@ async fn a_runtime_reuses_its_connection_and_a_reached_drop_evicts_the_index() {
     assert!(rt.is_connected());
     let run = db.run_playbook("playbooks/hello", None).await.expect("run");
     assert!(run.execution.success(), "{run:?}");
-    assert!(rt.evict_index(&name), "the run opened the index");
-    assert!(!rt.evict_index(&name), "nothing is left to evict");
 
     db.run_playbook("playbooks/hello", None).await.expect("run");
     rt.drop_database(&name).await.expect("drop");
-    assert!(!rt.evict_index(&name), "the drop evicted the index");
 
     rt.disconnect();
     assert!(!rt.is_connected());

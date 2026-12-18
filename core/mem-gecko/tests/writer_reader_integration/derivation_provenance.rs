@@ -14,7 +14,7 @@ use super::support::{Fixture, belief, belief_ids, ctx_at, dt};
 #[tokio::test]
 async fn provenance_stamp_roundtrips_run_id_and_source() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     // observe → episode stamped with the run's run_id + both bitemporal times.
@@ -100,7 +100,7 @@ async fn provenance_stamp_roundtrips_run_id_and_source() {
 #[tokio::test]
 async fn derivation_chain_never_touches_the_retrieval_ledger() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let ev = w
@@ -160,7 +160,7 @@ async fn derivation_chain_never_touches_the_retrieval_ledger() {
 #[tokio::test]
 async fn blast_radius_propagates_transitively() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let a = w
@@ -211,7 +211,7 @@ async fn blast_radius_propagates_transitively() {
 #[tokio::test]
 async fn blast_radius_of_a_leaf_belief_is_empty() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let leaf = w
@@ -232,7 +232,7 @@ async fn blast_radius_of_a_leaf_belief_is_empty() {
 #[tokio::test]
 async fn blast_radius_terminates_on_a_rests_on_cycle() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let a = w
@@ -290,7 +290,7 @@ async fn blast_radius_terminates_on_a_rests_on_cycle() {
 #[tokio::test]
 async fn blast_radius_follows_a_derivation_chain() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
 
     let a = w
@@ -331,7 +331,7 @@ async fn blast_radius_follows_a_derivation_chain() {
 #[tokio::test]
 async fn derive_refuses_duplicate_evidence() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let ep = w
         .observe(

@@ -62,7 +62,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[tokio::test]
 async fn the_walk_stops_at_a_hidden_node() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
     let p = derive(&w, "b", "p", Visibility::Private, std::slice::from_ref(&t)).await;
     let b = derive(&w, "b", "b", Visibility::Team, std::slice::from_ref(&p)).await;
@@ -89,7 +89,7 @@ async fn the_walk_stops_at_a_hidden_node() {
 #[tokio::test]
 async fn a_diamond_is_one_node_two_edges() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let e = assert_as(&w, "a", "e", Visibility::Team).await;
     let a = derive(&w, "a", "a", Visibility::Team, std::slice::from_ref(&e)).await;
     let b = derive(&w, "a", "b", Visibility::Team, std::slice::from_ref(&e)).await;
@@ -113,7 +113,7 @@ async fn a_diamond_is_one_node_two_edges() {
 #[tokio::test]
 async fn truncation_is_deterministic_and_honest() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let mut sources = Vec::new();
     for i in 0..5 {
         sources.push(assert_as(&w, "a", &format!("s{i}"), Visibility::Team).await);
@@ -162,7 +162,7 @@ async fn truncation_is_deterministic_and_honest() {
 #[tokio::test]
 async fn anomaly_nodes_have_no_text() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t1 = assert_as(&w, "a", "t1", Visibility::Team).await;
     let t2 = assert_as(&w, "a", "t2", Visibility::Team).await;
     let anomaly = w
@@ -190,7 +190,7 @@ async fn anomaly_nodes_have_no_text() {
 #[tokio::test]
 async fn origins_are_typed_and_an_external_resource_shows() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let t = assert_as(&w, "a", "t", Visibility::Team).await;
     concept(&fx, "playbooks/origin").await;
     fx.raw_write(&format!(
@@ -245,7 +245,7 @@ async fn seed_retrieval(fx: &Fixture, owner: &str, belief: &MemId, surfaced: &[(
 #[tokio::test]
 async fn a_non_owner_sees_trimmed_retrieval_context() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let x = assert_as(&w, "a", "x", Visibility::Team).await;
     let y = assert_as(&w, "a", "y", Visibility::Private).await;
     let d = assert_as(&w, "a", "d", Visibility::Team).await;
@@ -280,7 +280,7 @@ async fn a_non_owner_sees_trimmed_retrieval_context() {
 #[tokio::test]
 async fn missing_hidden_and_non_belief_roots_are_none() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let private = assert_as(&w, "a", "a private", Visibility::Private).await;
     let ep = episode(&w, "a").await;
     concept(&fx, "playbooks/a_concept").await;
@@ -298,7 +298,7 @@ async fn missing_hidden_and_non_belief_roots_are_none() {
 #[tokio::test]
 async fn a_fresh_actor_walks_team_provenance() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_as(&w, "a", "a", Visibility::Team).await;
     let b = derive(&w, "a", "b", Visibility::Team, std::slice::from_ref(&a)).await;
 
@@ -314,7 +314,7 @@ async fn a_fresh_actor_walks_team_provenance() {
 #[tokio::test]
 async fn an_edge_back_into_the_graph_at_the_depth_limit_is_kept() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let b = assert_as(&w, "a", "b", Visibility::Team).await;
     let a = derive(&w, "a", "a", Visibility::Team, std::slice::from_ref(&b)).await;
     let c = derive(&w, "a", "c", Visibility::Team, &[a.clone(), b.clone()]).await;
@@ -343,7 +343,7 @@ async fn an_edge_back_into_the_graph_at_the_depth_limit_is_kept() {
 #[tokio::test]
 async fn at_the_depth_limit_the_in_graph_part_of_an_edge_is_kept() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let d = assert_as(&w, "a", "d", Visibility::Team).await;
     let b = assert_as(&w, "a", "b", Visibility::Team).await;
     let a = derive(&w, "a", "a", Visibility::Team, &[b.clone(), d.clone()]).await;
@@ -370,7 +370,7 @@ async fn at_the_depth_limit_the_in_graph_part_of_an_edge_is_kept() {
 #[tokio::test]
 async fn a_node_cut_edge_is_not_shown_as_hidden_sources() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let a = assert_as(&w, "a", "a", Visibility::Team).await;
     let root = derive(&w, "a", "root", Visibility::Team, std::slice::from_ref(&a)).await;
 

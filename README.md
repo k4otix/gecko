@@ -243,7 +243,6 @@ gecko model fetch      # stage bge-large-en-v1.5 (~1.3 GB, one time)
 [semantic_index]
 enabled  = true
 embedder = "candle"   # the bge-large-en-v1.5 model; requires a build with the `real-embedder` feature
-backend  = "hnsw"
 record_retrieval_provenance = true
 ```
 

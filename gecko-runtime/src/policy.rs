@@ -417,11 +417,10 @@ mod tests {
         }
     }
 
-    fn indexed(dir: Option<&str>, model_path: Option<&str>) -> GeckoConfig {
+    fn indexed(model_path: Option<&str>) -> GeckoConfig {
         GeckoConfig {
             semantic_index: crate::config::SemanticIndexConfig {
                 enabled: true,
-                dir: dir.map(str::to_string),
                 model_path: model_path.map(str::to_string),
                 embedder: "candle".to_string(),
                 ..crate::config::SemanticIndexConfig::default()
@@ -436,13 +435,7 @@ mod tests {
             home: Some("/home/u".to_string()),
             ..PathEnv::default()
         };
-        for (cfg, field) in [
-            (indexed(Some("relative/index"), None), "semantic_index.dir"),
-            (
-                indexed(Some("/abs/index"), Some("models/bge")),
-                "semantic_index.model_path",
-            ),
-        ] {
+        for (cfg, field) in [(indexed(Some("models/bge")), "semantic_index.model_path")] {
             match validate_absolute_paths(&cfg, &env).unwrap_err() {
                 RuntimeError::Config {
                     field: Some(got),
@@ -463,7 +456,7 @@ mod tests {
             home: Some("/home/u".to_string()),
             ..PathEnv::default()
         };
-        let cfg = indexed(Some("/abs/index"), Some("/abs/models/bge"));
+        let cfg = indexed(Some("/abs/models/bge"));
         validate_absolute_paths(&cfg, &env).expect("absolute paths pass");
         validate_absolute_paths(&GeckoConfig::default(), &env).expect("no paths pass");
     }

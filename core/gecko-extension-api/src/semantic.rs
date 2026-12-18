@@ -1,15 +1,9 @@
-//! Embedder + semantic-index contract, and the coarse pre-filter metadata.
-//!
-//! These traits are **sync** and deliberately minimal so a native TypeDB vector
-//! backend is a drop-in replacement later (invariant 8: the index is a pure,
-//! rebuildable retrieval accelerator, never a source of truth).
-
-use std::collections::{HashMap, HashSet};
+//! The embedder contract, vector validation, and the belief enums the mem schema's
+//! `@values(...)` sets mirror.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::EpistemicError;
-use crate::ids::{ActorId, ConceptId, DateTime};
 
 // Module-local alias so the trait signatures read exactly like the plan.
 type Result<T> = std::result::Result<T, EpistemicError>;
@@ -111,26 +105,15 @@ impl Entrenchment {
     }
 }
 
-/// Coarse, denormalized pre-filter carried alongside a vector in the index so ANN
-/// does not return obviously-gateable candidates. **Best-effort, never
-/// authoritative** — real gating happens in TypeDB after the fetch (invariant 8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FilterMeta {
-    pub owner: ActorId,
-    pub visibility: Visibility,
-    pub belief_state: BeliefState,
-    pub valid_from: DateTime,
-}
-
 /// Produces embedding vectors for text.
 ///
 /// BGE-style models require an asymmetric prefix on queries vs documents; that
-/// asymmetry is enforced **on the trait** so the recall and index-upsert paths
+/// asymmetry is enforced **on the trait** so the recall and belief-write paths
 /// cannot drift. Implementors override
 /// [`embed_query`](Embedder::embed_query) / [`embed_document`](Embedder::embed_document);
 /// [`embed`](Embedder::embed) defaults to the document side.
 pub trait Embedder: Send + Sync {
-    /// Model identity, recorded in the index header for versioning.
+    /// Model identity, stamped on each stored embedding.
     fn model_id(&self) -> &str;
 
     /// Embedding dimensionality.
@@ -142,7 +125,7 @@ pub trait Embedder: Send + Sync {
     /// Embeds text as a **document** (applies the document-side prefix).
     fn embed_document(&self, text: &str) -> Result<Vec<f32>>;
 
-    /// Embeds text for storage. Defaults to the document side; the index-upsert
+    /// Embeds text for storage. Defaults to the document side; the belief-write
     /// path always embeds documents.
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         self.embed_document(text)
@@ -265,76 +248,6 @@ mod vector_tests {
             prop_assert!(validate_vector(&v, DIM).is_err());
         }
     }
-}
-
-/// A swappable approximate-nearest-neighbour index over belief embeddings.
-///
-/// Stores only `(embedding, concept_id, coarse FilterMeta)` and answers one
-/// question: which concept-ids are semantically near a query. Every hit is then
-/// fetched + gated in TypeDB (invariant 8).
-pub trait SemanticIndex: Send + Sync {
-    /// Inserts or replaces the vector + pre-filter for `id`.
-    fn upsert(&self, id: ConceptId, v: &[f32], meta: FilterMeta) -> Result<()>;
-
-    /// Inserts or replaces many vectors, persisting durable state at most once for
-    /// the whole batch. Bulk-load paths (startup reconciliation) use
-    /// this so a load of `n` vectors costs one persist rather than `n`. The default
-    /// applies each item via [`upsert`](Self::upsert); impls that persist per call
-    /// should override it to defer persistence until the batch completes.
-    fn upsert_many(&self, items: Vec<(ConceptId, Vec<f32>, FilterMeta)>) -> Result<()> {
-        for (id, v, meta) in items {
-            self.upsert(id, &v, meta)?;
-        }
-        Ok(())
-    }
-
-    /// Removes `id`'s vector (e.g. on supersession).
-    fn remove(&self, id: ConceptId) -> Result<()>;
-
-    /// Removes many vectors, persisting durable state at most once for the batch.
-    /// The default applies each id via [`remove`](Self::remove).
-    fn remove_many(&self, ids: Vec<ConceptId>) -> Result<()> {
-        for id in ids {
-            self.remove(id)?;
-        }
-        Ok(())
-    }
-
-    /// The concept-ids the index holds with their pre-filters, for reconciling it
-    /// with the graph. `None` means the backend keeps itself in step with the graph,
-    /// so callers skip the diff; the default is `None`.
-    fn held(&self) -> Option<HashMap<ConceptId, FilterMeta>> {
-        None
-    }
-
-    /// The concept-ids of [`held`](Self::held). Defaults to its keys; an impl that
-    /// can list its ids without cloning their pre-filters may override it.
-    fn ids(&self) -> Option<HashSet<ConceptId>> {
-        self.held().map(|held| held.into_keys().collect())
-    }
-
-    /// Returns up to `k` nearest concept-ids with similarity scores.
-    fn query(&self, v: &[f32], k: usize, pre: &FilterMeta) -> Result<Vec<(ConceptId, f32)>>;
-
-    /// Model identity; must match the [`Embedder`]'s or the index needs a rebuild.
-    fn model_id(&self) -> &str;
-
-    /// Number of live vectors currently held. A self-managed index (no
-    /// [`ids`](Self::ids)) that reports `0` is rebuilt in full at startup. Defaults
-    /// to `0` for trivial/no-op impls.
-    fn len(&self) -> usize {
-        0
-    }
-
-    /// Whether the index holds no live vectors (see [`len`](Self::len)).
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Drops all vectors, returning the index to an empty state (retaining its
-    /// model identity). Startup reconciliation calls this on a model change before
-    /// replaying the graph's current-state embeddables. Defaults to a no-op.
-    fn reset(&self) {}
 }
 
 #[cfg(test)]

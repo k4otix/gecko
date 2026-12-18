@@ -205,16 +205,19 @@ mod tests {
     }
 
     #[test]
-    fn a_relative_index_dir_is_refused_by_name() {
-        let cfg = indexed("dir = \"idx\"\n");
+    fn a_relative_model_path_is_refused_by_name() {
+        let cfg = indexed("embedder = \"candle\"\nmodel_path = \"models\"\n");
         let e = validate_startup(&cfg, &McpConfig::default(), &PathEnv::default()).unwrap_err();
-        assert_eq!(config_field(e).as_deref(), Some("semantic_index.dir"));
+        assert_eq!(
+            config_field(e).as_deref(),
+            Some("semantic_index.model_path")
+        );
     }
 
     #[test]
     fn a_relative_winning_cache_variable_is_refused() {
         let cfg = GeckoConfig::parse(
-            "cache_dir = \"/abs\"\n[semantic_index]\nenabled = true\n",
+            "cache_dir = \"/abs\"\n[semantic_index]\nenabled = true\nembedder = \"candle\"\n",
             p(),
         )
         .unwrap();
@@ -228,9 +231,12 @@ mod tests {
 
     #[test]
     fn a_tilde_path_is_relative() {
-        let cfg = indexed("dir = \"~/idx\"\n");
+        let cfg = indexed("embedder = \"candle\"\nmodel_path = \"~/models\"\n");
         let e = validate_startup(&cfg, &McpConfig::default(), &PathEnv::default()).unwrap_err();
-        assert_eq!(config_field(e).as_deref(), Some("semantic_index.dir"));
+        assert_eq!(
+            config_field(e).as_deref(),
+            Some("semantic_index.model_path")
+        );
     }
 
     #[test]

@@ -260,7 +260,7 @@ async fn expect_rows_counts_an_update() {
     seed_two_concepts(&fx).await;
 
     let store = Arc::new(fx.store());
-    let writer = MemWriter::new(store.clone(), None, None);
+    let writer = MemWriter::new(store.clone(), None);
     let ctx = RunContext::new(
         ActorId::new("agent-1"),
         ProvenanceSource::Manual,
@@ -395,7 +395,8 @@ fn writer_with(
     fx: &Fixture,
     registry: BeliefEdgeRegistry,
 ) -> Arc<dyn gecko_extension_api::BeliefEdgeWriter> {
-    let arc = Arc::new(MemWriter::without_index(Arc::new(fx.store())).with_belief_edges(registry));
+    let arc =
+        Arc::new(MemWriter::without_embedder(Arc::new(fx.store())).with_belief_edges(registry));
     arc.edge_writer_for("probe-ext")
         .expect("probe-ext declares belief edges")
 }
@@ -868,7 +869,7 @@ mod card_edges {
     }
 
     async fn claim(fx: &Fixture) -> (MemWriter, MemId) {
-        let w = MemWriter::without_index(Arc::new(fx.store()));
+        let w = MemWriter::without_embedder(Arc::new(fx.store()));
         let id = w
             .assert_belief(
                 &run_ctx(),
@@ -937,7 +938,7 @@ mod card_edges {
     #[tokio::test]
     async fn a_run_page_carries_each_beliefs_domain_edges() {
         let fx = Fixture::new().await;
-        let w = MemWriter::without_index(Arc::new(fx.store()));
+        let w = MemWriter::without_embedder(Arc::new(fx.store()));
         let ctx = run_ctx();
         let mut beliefs = Vec::new();
         for text in ["first claim", "second claim"] {
@@ -1372,7 +1373,7 @@ async fn plain_supersede_of_an_edged_belief_is_refused() {
         .await
         .expect("the claim commits");
 
-    let err = MemWriter::without_index(Arc::new(fx.store()))
+    let err = MemWriter::without_embedder(Arc::new(fx.store()))
         .supersede(
             &ctx,
             claim.clone(),
@@ -1398,7 +1399,7 @@ async fn relation_labels_read_once_per_label() {
     let fx = Fixture::new().await;
     seed_probe(&fx).await;
     let mw = Arc::new(
-        MemWriter::without_index(Arc::new(fx.store()))
+        MemWriter::without_embedder(Arc::new(fx.store()))
             .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
     );
     let w = mw.edge_writer_for("probe-ext").expect("probe-ext binds");
@@ -1446,7 +1447,7 @@ async fn relation_labels_read_once_per_label() {
 async fn plain_supersede_of_an_edge_free_belief_is_unchanged() {
     let fx = Fixture::new().await;
     let ctx = run_ctx();
-    let mw = MemWriter::without_index(Arc::new(fx.store()));
+    let mw = MemWriter::without_embedder(Arc::new(fx.store()));
     let old = mw
         .assert_belief(
             &ctx,
@@ -1496,7 +1497,7 @@ async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
     .await
     .expect("the primitive commits");
 
-    let err = MemWriter::without_index(Arc::new(fx.store()))
+    let err = MemWriter::without_embedder(Arc::new(fx.store()))
         .supersede(
             &ctx,
             old.clone(),
@@ -1542,7 +1543,7 @@ async fn a_hidden_edged_belief_gets_the_not_visible_refusal() {
         .await
         .expect("the private claim commits");
 
-    let err = MemWriter::without_index(Arc::new(fx.store()))
+    let err = MemWriter::without_embedder(Arc::new(fx.store()))
         .supersede(
             &run_ctx(),
             hidden.clone(),
@@ -1619,7 +1620,7 @@ fn ghost_edge() -> BeliefEdge {
 }
 
 fn plain_writer(fx: &Fixture) -> MemWriter {
-    MemWriter::without_index(Arc::new(fx.store()))
+    MemWriter::without_embedder(Arc::new(fx.store()))
 }
 
 /// The `belief-state` of each belief with concept id `id`.
@@ -2049,15 +2050,13 @@ async fn primitive_refuses_duplicate_evidence_before_io() {
 #[tokio::test(flavor = "multi_thread")]
 async fn primitive_links_evidence_to_a_recall() {
     use gecko_extension_api::{ContextBudget, Embedder, EpistemicReader, RecallQuery};
-    use gecko_semantic_index::{HnswIndex, StubEmbedder};
+    use gecko_semantic_index::StubEmbedder;
 
     let fx = Fixture::new().await;
     seed_probe(&fx).await;
-    let path = std::env::temp_dir().join(format!("gecko-primitive-{}.hnsw", Ulid::generate()));
-    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(64));
-    let index = Arc::new(HnswIndex::open(&path, embedder.model_id(), 64).unwrap());
+    let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder::new(1024));
     let mw = Arc::new(
-        MemWriter::new(Arc::new(fx.store()), Some(embedder), Some(index))
+        MemWriter::new(Arc::new(fx.store()), Some(embedder))
             .with_retrieval_provenance(true)
             .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF)),
     );
@@ -2114,7 +2113,6 @@ async fn primitive_links_evidence_to_a_recall() {
         .await;
     assert_eq!(link.len(), 1, "{link:?}");
     assert_eq!(link[0]["u"], true);
-    std::fs::remove_file(&path).ok();
     fx.drop_db().await;
 }
 

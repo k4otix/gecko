@@ -1,6 +1,6 @@
 [package]
 name = "gecko-semantic-index"
-description = "GECKO in-process semantic retrieval accelerator: an HNSW ANN index + stub embedder implementing the gecko-extension-api SemanticIndex/Embedder traits. A pure, rebuildable bolt-on (invariant 8) — deletable when TypeDB ships native vector search."
+description = "GECKO embedders (a deterministic stub and the candle-backed bge model) implementing the gecko-extension-api Embedder trait, and the model fetch."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -28,15 +28,9 @@ real-embedder = [
 # accident, not policed by review.
 integration-model = ["real-embedder"]
 
-# `test-hooks` (NON-default, enabled only by dependents' dev-dependencies) exposes
-# `HnswIndex::hold_as_persist`, which lets a test keep a persist under way.
-test-hooks = []
-
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
-serde = { workspace = true }
 serde_json = { workspace = true }
-hnsw_rs = "0.3"
 tracing = { workspace = true }
 
 # Model acquisition (`fetch` module) — compiled ALWAYS (it downloads bytes; it does
@@ -56,6 +50,4 @@ tokenizers = { version = "0.23", optional = true, default-features = false, feat
 safetensors = { version = "0.8", optional = true }
 
 [dev-dependencies]
-chrono = { workspace = true }
 tempfile = "3"
-proptest.workspace = true

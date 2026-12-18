@@ -17,7 +17,7 @@ use super::support::{
 #[tokio::test]
 async fn gate_and_is_superseded_exclude_superseded_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let now = dt("2026-01-02T00:00:00Z");
 
@@ -68,7 +68,7 @@ async fn gate_and_is_superseded_exclude_superseded_beliefs() {
 #[tokio::test]
 async fn gate_composes_visibility_across_owners() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let now = dt("2026-01-02T00:00:00Z");
     // The graph owner is the ctx actor (see `insert_belief_ops`), so beliefs written
     // under `owner_ctx` are owned by "owner-agent".
@@ -136,7 +136,7 @@ async fn gate_composes_visibility_across_owners() {
 #[tokio::test]
 async fn gate_passes_a_team_belief_for_a_fresh_actor() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let team = w
         .assert_belief(
             &ctx_at("owner-agent", dt("2026-01-01T00:00:00Z")),
@@ -170,7 +170,7 @@ async fn gate_passes_a_team_belief_for_a_fresh_actor() {
 #[tokio::test]
 async fn gate_excludes_superseded_and_expired_beliefs() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let ctx = ctx_at("agent-1", dt("2026-01-01T00:00:00Z"));
     let now = dt("2026-01-03T00:00:00Z");
     let agent = ActorId::new("agent-1");
@@ -232,7 +232,7 @@ async fn gate_excludes_superseded_and_expired_beliefs() {
 #[tokio::test]
 async fn superseding_another_agents_private_belief_is_refused_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let private = w
@@ -278,7 +278,7 @@ async fn superseding_another_agents_private_belief_is_refused_and_commits_nothin
 async fn superseding_another_agents_private_user_stated_belief_reports_not_visible_not_entrenchment()
  {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let private = w
@@ -318,7 +318,7 @@ async fn superseding_another_agents_private_user_stated_belief_reports_not_visib
 #[tokio::test]
 async fn superseding_a_team_belief_of_another_agent_is_allowed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let team = w
@@ -352,7 +352,7 @@ async fn superseding_a_team_belief_of_another_agent_is_allowed() {
 #[tokio::test]
 async fn contesting_another_agents_private_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let a = ctx_at("agent-a", at);
     let b = ctx_at("agent-b", at);
@@ -398,7 +398,7 @@ async fn contesting_another_agents_private_belief_is_refused() {
 #[tokio::test]
 async fn deriving_from_another_agents_private_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let private = w
@@ -439,7 +439,7 @@ async fn deriving_from_another_agents_private_belief_is_refused() {
 #[tokio::test]
 async fn deriving_from_another_agents_episode_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     observe_as(&w, "agent-b", at).await;
     let episode = w
@@ -484,7 +484,7 @@ async fn deriving_from_another_agents_episode_is_refused() {
 #[tokio::test]
 async fn deriving_from_a_team_belief_and_an_own_episode_is_allowed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let at = dt("2026-01-01T00:00:00Z");
     let b = ctx_at("agent-b", at);
     let episode = w
@@ -562,7 +562,7 @@ async fn supersede_vis(
 #[tokio::test]
 async fn supersede_of_a_team_belief_without_visibility_inherits_team() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Team).await;
 
     let new = supersede_vis(&w, "agent-b", &old, None, SupersedeMode::WorldChange)
@@ -589,7 +589,7 @@ async fn supersede_of_a_team_belief_without_visibility_inherits_team() {
 #[tokio::test]
 async fn supersede_of_a_shared_belief_without_visibility_inherits_shared() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Shared).await;
 
     let new = supersede_vis(&w, "agent-b", &old, None, SupersedeMode::Correction)
@@ -604,7 +604,7 @@ async fn supersede_of_a_shared_belief_without_visibility_inherits_shared() {
 #[tokio::test]
 async fn supersede_of_a_private_belief_without_visibility_stays_private() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Private).await;
 
     let new = supersede_vis(&w, "agent-a", &old, None, SupersedeMode::WorldChange)
@@ -618,7 +618,7 @@ async fn supersede_of_a_private_belief_without_visibility_stays_private() {
 #[tokio::test]
 async fn narrowing_a_team_belief_is_refused_and_commits_nothing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Team).await;
     let before = belief_count(&fx).await;
 
@@ -647,7 +647,7 @@ async fn narrowing_a_team_belief_is_refused_and_commits_nothing() {
 #[tokio::test]
 async fn narrowing_a_shared_belief_is_refused() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Shared).await;
 
     let err = supersede_vis(
@@ -666,7 +666,7 @@ async fn narrowing_a_shared_belief_is_refused() {
 #[tokio::test]
 async fn narrowing_a_superseded_team_belief_is_refused_as_narrowing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = assert_vis(&w, "agent-a", Visibility::Team).await;
     supersede_vis(&w, "agent-a", &old, None, SupersedeMode::Correction)
         .await
@@ -689,7 +689,7 @@ async fn narrowing_a_superseded_team_belief_is_refused_as_narrowing() {
 #[tokio::test]
 async fn an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     let old = w
         .assert_belief(
             &ctx_at("human", dt("2026-01-01T00:00:00Z")),
@@ -702,7 +702,7 @@ async fn an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing() {
         )
         .await
         .unwrap();
-    let agent = fx.writer(None, None).with_write_policy(WritePolicy::Agent);
+    let agent = fx.writer(None).with_write_policy(WritePolicy::Agent);
 
     let err = supersede_vis(
         &agent,
@@ -724,7 +724,7 @@ async fn an_agent_barred_by_invariant_7_gets_entrenchment_not_narrowing() {
 #[tokio::test]
 async fn widening_and_team_shared_moves_are_allowed() {
     let fx = Fixture::new().await;
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
     for (from, to, want) in [
         (Visibility::Private, Visibility::Team, "team"),
         (Visibility::Team, Visibility::Shared, "shared"),
@@ -743,12 +743,7 @@ async fn widening_and_team_shared_moves_are_allowed() {
 #[tokio::test]
 async fn a_belief_with_no_stored_visibility_supersedes_to_private() {
     let fx = Fixture::new().await;
-    observe_as(
-        &fx.writer(None, None),
-        "agent-a",
-        dt("2026-01-01T00:00:00Z"),
-    )
-    .await;
+    observe_as(&fx.writer(None), "agent-a", dt("2026-01-01T00:00:00Z")).await;
     fx.raw_seed(
         r#"match $ag isa agent, has agent-id "agent-a";
            insert $b isa belief, has concept-id "mem/bel/novis", has title "unscoped",
@@ -757,7 +752,7 @@ async fn a_belief_with_no_stored_visibility_supersedes_to_private() {
     )
     .await;
     assert_eq!(visibility_of(&fx, &MemId::new("mem/bel/novis")).await, "");
-    let w = fx.writer(None, None);
+    let w = fx.writer(None);
 
     let new = supersede_vis(
         &w,
@@ -776,12 +771,7 @@ async fn a_belief_with_no_stored_visibility_supersedes_to_private() {
 #[tokio::test]
 async fn a_team_belief_with_no_stored_tier_inherits_team() {
     let fx = Fixture::new().await;
-    observe_as(
-        &fx.writer(None, None),
-        "agent-a",
-        dt("2026-01-01T00:00:00Z"),
-    )
-    .await;
+    observe_as(&fx.writer(None), "agent-a", dt("2026-01-01T00:00:00Z")).await;
     fx.raw_seed(
         r#"match $ag isa agent, has agent-id "agent-a";
            insert $b isa belief, has concept-id "mem/bel/notier", has title "untiered",
@@ -792,7 +782,7 @@ async fn a_team_belief_with_no_stored_tier_inherits_team() {
     let old = MemId::new("mem/bel/notier");
 
     // The agent half is a regression check: an unreadable tier is refused.
-    let agent = fx.writer(None, None).with_write_policy(WritePolicy::Agent);
+    let agent = fx.writer(None).with_write_policy(WritePolicy::Agent);
     let err = supersede_vis(&agent, "agent-b", &old, None, SupersedeMode::Correction)
         .await
         .expect_err("an agent cannot supersede a belief whose tier it cannot read");
@@ -802,7 +792,7 @@ async fn a_team_belief_with_no_stored_tier_inherits_team() {
     );
 
     let new = supersede_vis(
-        &fx.writer(None, None),
+        &fx.writer(None),
         "agent-b",
         &old,
         None,

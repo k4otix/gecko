@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    ActorId, BeliefState, BitemporalPoint, Chunk, ConceptId, ContextBudget, DateTime, Embedder,
-    EpistemicError, EpistemicReader, FilterMeta, KnowledgeChange, MemId, RecallQuery,
-    RowCountMismatch, RunContext, SemanticIndex, Visibility, validate_vector,
+    ActorId, BitemporalPoint, Chunk, ConceptId, ContextBudget, DateTime, Embedder, EpistemicError,
+    EpistemicReader, KnowledgeChange, MemId, RecallQuery, RowCountMismatch, RunContext,
+    validate_vector,
 };
 use serde_json::Value;
 
@@ -22,9 +22,9 @@ use crate::vector_recall;
 /// currently read.
 pub(super) const DEFAULT_HALF_LIFE_HOURS: f64 = 168.0;
 
-/// An index similarity clamped to the cosine range `[-1, 1]` the schema's
-/// `similarity-score` allows (the index's f32 `1 - distance` can land just outside),
-/// or `None` when it is not finite and so has no place in that range.
+/// A similarity clamped to the cosine range `[-1, 1]` the schema's
+/// `similarity-score` allows (an `f32` cosine can land just outside), or `None` when
+/// it is not finite and so has no place in that range.
 pub(super) fn finite_similarity(similarity: f32) -> Option<f32> {
     similarity.is_finite().then(|| similarity.clamp(-1.0, 1.0))
 }
@@ -170,8 +170,8 @@ impl MemWriter {
 
     /// As-of recall: the beliefs visible to the run's actor that `read` returns,
     /// newest start of the answering interval first and truncated to budget; an actor
-    /// with no `agent` node reads team and shared beliefs. It **never touches the
-    /// index** (present-state only).
+    /// with no `agent` node reads team and shared beliefs. It never runs a vector
+    /// search (present-state only).
     async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
         let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;
@@ -185,93 +185,6 @@ impl MemWriter {
                 })
             })
             .collect()
-    }
-
-    /// Index-seeded present-state recall: the ANN generates candidates, then every
-    /// distinct candidate is fetched authoritatively and gated in one read (invariant 8,
-    /// the crux). Hits are ordered by rank, then similarity, both descending, then id
-    /// ascending, and truncated to budget; only the returned chunks are recorded.
-    async fn recall_indexed(
-        &self,
-        ctx: &RunContext,
-        emb: &Arc<dyn Embedder>,
-        idx: &Arc<dyn SemanticIndex>,
-        q: &RecallQuery,
-        budget: ContextBudget,
-    ) -> Result<Vec<Chunk>> {
-        let now = ctx.occurred_at;
-        let pre = FilterMeta {
-            owner: ctx.actor.clone(),
-            visibility: Visibility::Private,
-            belief_state: BeliefState::Asserted,
-            valid_from: now,
-        };
-        // Over-fetch (k*4) so gating has candidates to survive on.
-        let k = budget.max_chunks.saturating_mul(4);
-        // Embedding the query (BGE query-prefix path) and the ANN search are CPU work
-        // under the index's lock: one blocking task runs both.
-        let (emb, idx, text) = (Arc::clone(emb), Arc::clone(idx), q.text.clone());
-        let cand = tokio::task::spawn_blocking(move || {
-            let qv = emb.embed_query(&text)?;
-            idx.query(&qv, k, &pre) // ids + similarity scores
-        })
-        .await
-        .map_err(|e| {
-            EpistemicError::Index(format!("recall's embed and index query failed: {e}"))
-        })??;
-
-        // One similarity per distinct candidate id; a repeated id keeps its highest.
-        // A candidate scored with a non-finite similarity is dropped.
-        let mut similarity: HashMap<String, f32> = HashMap::new();
-        for (cid, raw) in cand {
-            let Some(sim) = finite_similarity(raw) else {
-                tracing::warn!(id = %cid.0, similarity = raw, "recall dropped a candidate the index scored with a non-finite similarity");
-                continue;
-            };
-            similarity
-                .entry(cid.0)
-                .and_modify(|s| *s = s.max(sim))
-                .or_insert(sim);
-        }
-        if similarity.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = similarity.keys().cloned().collect();
-
-        // AUTHORITATIVE fetch + gate of every candidate in one snapshot. An
-        // ANN-surfaced but gated-out id yields no document and is dropped.
-        let (query, vars, rows) = tql::gated_candidates_query(&ctx.actor, now, &ids);
-        let docs = self.graph.read_rows(&query, &vars, &rows).await?;
-        // A candidate matching several rows keeps its highest rank.
-        let mut best: HashMap<String, (Chunk, f64)> = HashMap::new();
-        for d in &docs {
-            let id = required_str(d, "id")?;
-            let sim = *similarity.get(&id).ok_or_else(|| {
-                EpistemicError::Storage(format!("recall fetched a non-candidate `{id}`"))
-            })?;
-            let rank = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
-            if best
-                .get(&id)
-                .is_some_and(|(_, r)| r.total_cmp(&rank).is_ge())
-            {
-                continue;
-            }
-            let chunk = Chunk {
-                id: MemId(id.clone()),
-                text: str_field(d, "title"),
-                score: sim,
-            };
-            best.insert(id, (chunk, rank));
-        }
-        let returned = ranked(best.into_values().collect(), budget.max_chunks);
-
-        // Record the retrieval as episodic provenance (authoritative, stamped) —
-        // DISTINCT from the best-effort index upsert. Gated by config; off ⇒ no
-        // retrieval-events, no flags (no-drag preserved).
-        if self.record_retrieval_provenance && !returned.is_empty() {
-            self.record_retrieval(ctx, &returned).await?;
-        }
-        Ok(returned)
     }
 
     /// Present-state recall from TypeDB's vector search, as the writer's
@@ -339,7 +252,7 @@ impl MemWriter {
         Ok(returned)
     }
 
-    /// Non-vector present-state recall (no index / NoopIndex): recent + salient +
+    /// Non-vector present-state recall (no embedder): recent + salient +
     /// scoped beliefs via `select-for-context`, sorted by score descending, then id
     /// ascending.
     async fn recall_fallback(&self, ctx: &RunContext, budget: ContextBudget) -> Result<Vec<Chunk>> {
@@ -369,7 +282,7 @@ impl EpistemicReader for MemWriter {
         if budget.max_chunks == 0 {
             return Ok(Vec::new());
         }
-        // Either time set ⇒ temporal path; SKIP the index entirely (invariant 8).
+        // Either time set ⇒ temporal path, with no vector search (invariant 8).
         // `as_of` alone is current knowledge about it, `known_at` alone is as known
         // then about then, and both read world time `as_of` as recorded at `known_at`.
         let as_of_read = (q.as_of.is_some() || q.known_at.is_some()).then(|| {
@@ -379,12 +292,11 @@ impl EpistemicReader for MemWriter {
         if let Some(read) = as_of_read {
             return self.recall_as_of(read, budget).await;
         }
-        // Present-state: TypeDB's vector search with an embedder alone, index-seeded
-        // with an embedder and an index, else the non-vector fallback.
-        match (&self.embedder, &self.index) {
-            (Some(emb), None) => self.recall_vector(ctx, emb, &q, budget).await,
-            (Some(emb), Some(idx)) => self.recall_indexed(ctx, emb, idx, &q, budget).await,
-            _ => self.recall_fallback(ctx, budget).await,
+        // Present-state: TypeDB's vector search with an embedder, else the
+        // non-vector fallback.
+        match &self.embedder {
+            Some(emb) => self.recall_vector(ctx, emb, &q, budget).await,
+            None => self.recall_fallback(ctx, budget).await,
         }
     }
 
@@ -396,7 +308,7 @@ impl EpistemicReader for MemWriter {
     }
 
     async fn believed_at(&self, ctx: &RunContext, at: DateTime) -> Result<Vec<MemId>> {
-        // Temporal path; the index is NEVER consulted (invariant 8).
+        // Temporal path; no vector search (invariant 8).
         let (q, v, r) =
             tql::believed_chunks_read(BitemporalPoint::AsOf { valid_at: at }, &ctx.actor);
         let docs = self.graph.read(&q, &v, &r).await?;
@@ -409,7 +321,7 @@ impl EpistemicReader for MemWriter {
         vt: DateTime,
         tt: DateTime,
     ) -> Result<Vec<MemId>> {
-        // Temporal path; the index is NEVER consulted (invariant 8).
+        // Temporal path; no vector search (invariant 8).
         let (q, v, r) = tql::believed_chunks_read(
             BitemporalPoint::AsRecorded {
                 valid_at: vt,

@@ -18,8 +18,8 @@ use gecko_engine::db::write_stamp::FixedClock;
 use gecko_engine::db::{RouterGraphStore, run_graph_writes};
 use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
-    EpistemicError, EpistemicReader, EpistemicWriter, FilterMeta, GeckoExtension, KnowledgeChange,
-    MemId, ProvenanceSource, RecallQuery, RunContext, SemanticIndex, SupersedeMode, Visibility,
+    EpistemicError, EpistemicReader, EpistemicWriter, GeckoExtension, KnowledgeChange, MemId,
+    ProvenanceSource, RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
 use ulid::Ulid;
@@ -63,15 +63,14 @@ impl Fixture {
     /// A writer whose writes are stamped by a fresh stamper over a clock fixed at
     /// `at`: its first write is stamped `at`, and each later one 1µs after the last.
     async fn writer_at(&self, at: DateTime) -> MemWriter {
-        self.writer_with_index_at(at, None, None).await
+        self.writer_with_embedder_at(at, None).await
     }
 
-    /// [`writer_at`](Self::writer_at) with an embedder and index.
-    async fn writer_with_index_at(
+    /// [`writer_at`](Self::writer_at) with an embedder.
+    async fn writer_with_embedder_at(
         &self,
         at: DateTime,
         embedder: Option<Arc<dyn Embedder>>,
-        index: Option<Arc<dyn SemanticIndex>>,
     ) -> MemWriter {
         let handle = self
             .shared
@@ -81,11 +80,7 @@ impl Fixture {
             .await
             .expect("graph handle")
             .with_clock(Arc::new(FixedClock(at)));
-        MemWriter::new(
-            Arc::new(RouterGraphStore::from_handle(handle)),
-            embedder,
-            index,
-        )
+        MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), embedder)
     }
 
     async fn raw_fetch(&self, tql: &str) -> Vec<serde_json::Value> {
@@ -1169,45 +1164,25 @@ async fn supersede_reports_correction_for_a_same_instant_world_change() {
 
 // ── Recall routing ───────────────────────────────────────────────────────────
 
-struct StubEmbedder;
-impl Embedder for StubEmbedder {
-    fn model_id(&self) -> &str {
-        "stub"
-    }
-    fn dim(&self) -> usize {
-        3
-    }
-    fn embed_query(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
-    }
-    fn embed_document(&self, _t: &str) -> Result<Vec<f32>, EpistemicError> {
-        Ok(vec![0.1, 0.2, 0.3])
-    }
-}
-
-/// An index that records whether it was queried and surfaces nothing.
+/// The stub embedder, recording whether it embedded a query (which a vector search
+/// needs).
 #[derive(Default)]
-struct WatchedIndex {
+struct WatchedEmbedder {
     queried: AtomicBool,
 }
-impl SemanticIndex for WatchedIndex {
-    fn upsert(&self, _id: ConceptId, _v: &[f32], _m: FilterMeta) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn remove(&self, _id: ConceptId) -> Result<(), EpistemicError> {
-        Ok(())
-    }
-    fn query(
-        &self,
-        _v: &[f32],
-        _k: usize,
-        _p: &FilterMeta,
-    ) -> Result<Vec<(ConceptId, f32)>, EpistemicError> {
-        self.queried.store(true, Ordering::SeqCst);
-        Ok(vec![])
-    }
+impl Embedder for WatchedEmbedder {
     fn model_id(&self) -> &str {
-        "stub"
+        "stub-hash-v1@1024"
+    }
+    fn dim(&self) -> usize {
+        1024
+    }
+    fn embed_query(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.queried.store(true, Ordering::SeqCst);
+        gecko_semantic_index::StubEmbedder::new(1024).embed_query(t)
+    }
+    fn embed_document(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        gecko_semantic_index::StubEmbedder::new(1024).embed_document(t)
     }
 }
 
@@ -1227,13 +1202,9 @@ async fn recall_as_of_without_known_at_reads_current_knowledge() {
         .retract(&ctx_at("agent-1", mar1), b.clone(), None)
         .await
         .unwrap();
-    let index = Arc::new(WatchedIndex::default());
+    let embedder = Arc::new(WatchedEmbedder::default());
     let w = fx
-        .writer_with_index_at(
-            dt("2026-06-01T00:00:00Z"),
-            Some(Arc::new(StubEmbedder)),
-            Some(index.clone()),
-        )
+        .writer_with_embedder_at(dt("2026-06-01T00:00:00Z"), Some(embedder.clone()))
         .await;
     let (run, feb1) = (dt("2026-06-01T00:00:00Z"), dt("2026-02-01T00:00:00Z"));
     assert!(
@@ -1248,8 +1219,8 @@ async fn recall_as_of_without_known_at_reads_current_knowledge() {
         "asOf with knownAt reads the recording of Feb 1"
     );
     assert!(
-        !index.queried.load(Ordering::SeqCst),
-        "an as-of recall never touches the index"
+        !embedder.queried.load(Ordering::SeqCst),
+        "an as-of recall never runs a vector search"
     );
     fx.drop_db().await;
 }
@@ -1279,13 +1250,9 @@ async fn recall_known_at_alone_reads_as_known_then() {
         .await
         .unwrap()
         .id;
-    let index = Arc::new(WatchedIndex::default());
+    let embedder = Arc::new(WatchedEmbedder::default());
     let w = fx
-        .writer_with_index_at(
-            dt("2026-06-01T00:00:00Z"),
-            Some(Arc::new(StubEmbedder)),
-            Some(index.clone()),
-        )
+        .writer_with_embedder_at(dt("2026-06-01T00:00:00Z"), Some(embedder.clone()))
         .await;
     let (run, feb25) = (dt("2026-06-01T00:00:00Z"), dt("2026-02-25T00:00:00Z"));
     assert_eq!(
@@ -1298,7 +1265,7 @@ async fn recall_known_at_alone_reads_as_known_then() {
         vec![b2],
         "asOf alone is what we now believe about Feb 25"
     );
-    assert!(!index.queried.load(Ordering::SeqCst));
+    assert!(!embedder.queried.load(Ordering::SeqCst));
     fx.drop_db().await;
 }
 

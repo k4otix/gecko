@@ -158,11 +158,16 @@ enum ConfigState {
     Unparseable(String),
     /// File present but could not be read as text (carries the reason).
     Unreadable(String),
+    /// File parsed but sets a key the config refuses (carries the reason). The
+    /// parsed config still drives the other checks.
+    Refused(String),
 }
 
 /// Loads `gecko.toml` leniently — never errors. A missing, unreadable or
 /// unparseable file yields the default config so the *other* checks can still
-/// run; the reason is carried in [`ConfigState`] for `check_config` to surface.
+/// run; the reason is carried in [`ConfigState`] for `check_config` to surface. A
+/// file that parses but sets a key [`GeckoConfig::parse`] refuses keeps its parsed
+/// config and is [`ConfigState::Refused`].
 fn load_config_lenient(path: &Path) -> LoadedConfig {
     let loaded = |cfg, status| LoadedConfig {
         path: path.to_path_buf(),
@@ -171,7 +176,15 @@ fn load_config_lenient(path: &Path) -> LoadedConfig {
     };
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<GeckoConfig>(&text) {
-            Ok(cfg) => loaded(cfg, ConfigState::Present),
+            Ok(cfg) => {
+                let refused = toml::from_str::<toml::Table>(&text)
+                    .ok()
+                    .and_then(|raw| config::refuse_removed_index_keys(&raw).err());
+                match refused {
+                    Some(e) => loaded(cfg, ConfigState::Refused(e.to_string())),
+                    None => loaded(cfg, ConfigState::Present),
+                }
+            }
             Err(e) => loaded(
                 GeckoConfig::default(),
                 ConfigState::Unparseable(e.to_string()),
@@ -210,6 +223,11 @@ fn check_config(loaded: &LoadedConfig) -> CheckResult {
             "config",
             format!("{p} could not be read: {why}"),
             Some("make the config path a readable UTF-8 file (check its type and permissions)"),
+        ),
+        ConfigState::Refused(why) => CheckResult::fail(
+            "config",
+            format!("{p} is refused: {why}"),
+            Some("remove the reported key from gecko.toml"),
         ),
     }
 }
@@ -488,31 +506,20 @@ fn check_model(cfg: &GeckoConfig) -> CheckResult {
     }
 }
 
-/// `index`: never FAILs (each database's index is reconciled with the graph on its
-/// next run). Checks the index directory without creating it: Ok when present, WARN
-/// when absent, and WARN with the fix when the config would make the next run fail.
+/// `index`: whether semantic recall is enabled, and with which embedder. Never
+/// FAILs.
 fn check_index(cfg: &GeckoConfig) -> CheckResult {
-    if !cfg.semantic_index.enabled {
-        return CheckResult::ok("index", "semantic_index disabled — no index expected");
+    let sic = &cfg.semantic_index;
+    if !sic.enabled {
+        return CheckResult::ok("index", "semantic_index disabled — nothing is embedded");
     }
-    match config::index_dir(cfg) {
-        Ok(dir) if dir.is_dir() => {
-            CheckResult::ok("index", format!("index directory at {}", dir.display()))
-        }
-        Ok(dir) => CheckResult::warn(
-            "index",
-            format!(
-                "index directory absent at {} — created and filled from the graph on the next run",
-                dir.display()
-            ),
-            None,
+    CheckResult::ok(
+        "index",
+        format!(
+            "semantic_index enabled with embedder \"{}\" — embeddings live in TypeDB",
+            sic.embedder
         ),
-        Err(e) => CheckResult::warn(
-            "index",
-            format!("{e:#} — the next run will fail until this is fixed"),
-            Some("set [semantic_index] dir to a directory (and remove any [semantic_index] path)"),
-        ),
-    }
+    )
 }
 
 /// `embedder`: WARN on a stub build (fine for dev), Ok when the real embedder is
@@ -783,43 +790,63 @@ mod tests {
     }
 
     #[test]
-    fn check_index_reports_dir_state_without_side_effects() {
-        let cfg = GeckoConfig::default();
-        assert_eq!(check_index(&cfg).status, Status::Ok);
+    fn check_index_reports_whether_recall_is_enabled_and_its_embedder() {
+        let r = check_index(&GeckoConfig::default());
+        assert_eq!(r.status, Status::Ok);
+        assert!(r.detail.contains("disabled"), "{}", r.detail);
 
-        let tmp = tempfile::tempdir().unwrap();
-        let with = |dir: Option<String>, path: Option<toml::Value>| GeckoConfig {
+        let cfg = GeckoConfig {
             semantic_index: SemanticIndexConfig {
                 enabled: true,
-                dir,
-                path,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let absent = tmp.path().join("idx");
-        let r = check_index(&with(Some(absent.to_string_lossy().into_owned()), None));
-        assert_eq!(r.status, Status::Warn);
-        assert!(!absent.exists(), "doctor creates nothing");
+        let r = check_index(&cfg);
+        assert_eq!(r.status, Status::Ok);
+        assert!(r.detail.contains("enabled"), "{}", r.detail);
+        assert!(r.detail.contains("\"stub\""), "{}", r.detail);
+    }
 
-        let present = tmp.path().to_string_lossy().into_owned();
-        assert_eq!(check_index(&with(Some(present), None)).status, Status::Ok);
+    /// A `gecko.toml` setting a removed `[semantic_index]` key is refused with
+    /// guidance by [`GeckoConfig::parse`], and fails doctor's `check_config` with
+    /// the same guidance while its parsed config still drives the other checks.
+    #[test]
+    fn removed_index_keys_are_refused_with_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (key, value, guidance) in [
+            ("dir", "\"idx\"", "cache_dir/index/"),
+            ("path", "\"gecko.idx\"", "cache_dir/index/"),
+            ("backend", "\"typedb-native\"", "native vector search"),
+        ] {
+            let file = tmp.path().join(format!("{key}.toml"));
+            std::fs::write(
+                &file,
+                format!("[semantic_index]\nenabled = true\nembedder = \"stub\"\n{key} = {value}\n"),
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            let err = GeckoConfig::parse(&text, &file).expect_err(key);
+            assert!(
+                matches!(&err, crate::RuntimeError::Config { field: Some(f), .. }
+                    if *f == format!("semantic_index.{key}")),
+                "{key}: {err:?}"
+            );
+            assert!(err.to_string().contains(guidance), "{key}: {err}");
 
-        let r = check_index(&with(None, Some(toml::Value::String("x.hnsw".into()))));
-        assert_eq!(r.status, Status::Warn);
-        assert!(r.detail.contains("[semantic_index] dir"), "{}", r.detail);
-        assert!(
-            r.fix
-                .as_deref()
-                .is_some_and(|f| f.contains("[semantic_index] dir")),
-            "the warning carries a fix: {:?}",
-            r.fix
-        );
-
-        let file = tmp.path().join("f");
-        std::fs::write(&file, b"x").unwrap();
-        let r = check_index(&with(Some(file.to_string_lossy().into_owned()), None));
-        assert_eq!(r.status, Status::Warn);
+            let loaded = load_config_lenient(&file);
+            let r = check_config(&loaded);
+            assert_eq!(r.status, Status::Fail, "{key}: {r:?}");
+            assert!(
+                r.detail.contains(&format!("[semantic_index] {key}")),
+                "{r:?}"
+            );
+            assert!(r.detail.contains(guidance), "{key}: {r:?}");
+            assert!(
+                loaded.cfg.semantic_index.enabled,
+                "{key}: the parsed config is kept"
+            );
+        }
     }
 
     #[test]

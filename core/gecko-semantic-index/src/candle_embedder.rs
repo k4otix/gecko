@@ -89,9 +89,8 @@ impl CandleEmbedder {
         Ok(self.lock_loaded()?.is_some())
     }
 
-    /// Locks `self.loaded`, mapping mutex poisoning to an `Err` instead of
-    /// panicking — mirroring how [`HnswIndex`](crate::HnswIndex) treats lock
-    /// poisoning as a caller-visible error rather than an unwind.
+    /// Locks `self.loaded`, mapping mutex poisoning to a caller-visible `Err`
+    /// instead of panicking.
     fn lock_loaded(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, Option<Arc<Loaded>>>, EpistemicError> {

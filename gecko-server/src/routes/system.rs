@@ -120,7 +120,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         "/api/v0/databases/{db}",
         Op {
             id: "dropDatabase",
-            summary: "Delete the database and its index file; deleting an absent one is a no-op",
+            summary: "Delete the database; deleting an absent one is a no-op",
             tag: TAG,
             errors: &DROP_ERRORS,
         },

@@ -78,19 +78,8 @@ pub enum RuntimeEvent {
     /// The model fetch finished, whether it succeeded or failed; no further model
     /// events follow.
     ModelFetchEnded,
-    /// The server deleted `database` (or it did not exist); its index file is
-    /// cleaned up next.
+    /// The server deleted `database` (or it did not exist).
     DatabaseDropped { database: String },
-    /// A dropped database's index file was removed.
-    IndexRemoved { path: PathBuf },
-    /// Removing or locating a dropped database's index file failed. The index is a
-    /// rebuildable bolt-on, so the drop itself succeeded.
-    IndexWarning { message: String },
-    /// A run changed `database`'s semantic index but its handle does not save the
-    /// index file, so the changes stay in this process's memory; `reason` says why
-    /// (another process holds the file's lock, the index was evicted, or the lock
-    /// file failed). Sent at the end of the run, after its playbook logs.
-    IndexNotSaved { database: String, reason: String },
     /// A run of the playbook `concept_id` is starting; the playbook is fetched next.
     ExecutingPlaybook { concept_id: String },
     /// The playbook `concept_id` was fetched and is about to run in the sandbox
@@ -170,12 +159,6 @@ pub enum RuntimeEventView {
     ModelFetchEnded,
     /// See [`RuntimeEvent::DatabaseDropped`].
     DatabaseDropped { database: String },
-    /// See [`RuntimeEvent::IndexRemoved`].
-    IndexRemoved { path: String },
-    /// See [`RuntimeEvent::IndexWarning`].
-    IndexWarning { message: String },
-    /// See [`RuntimeEvent::IndexNotSaved`].
-    IndexNotSaved { database: String, reason: String },
     /// See [`RuntimeEvent::ExecutingPlaybook`].
     ExecutingPlaybook { concept_id: String },
     /// See [`RuntimeEvent::PlaybookResolved`].
@@ -275,16 +258,6 @@ impl From<&RuntimeEvent> for RuntimeEventView {
             E::ModelFetchEnded => Self::ModelFetchEnded,
             E::DatabaseDropped { database } => Self::DatabaseDropped {
                 database: database.clone(),
-            },
-            E::IndexRemoved { path } => Self::IndexRemoved {
-                path: path.display().to_string(),
-            },
-            E::IndexWarning { message } => Self::IndexWarning {
-                message: message.clone(),
-            },
-            E::IndexNotSaved { database, reason } => Self::IndexNotSaved {
-                database: database.clone(),
-                reason: reason.clone(),
             },
             E::ExecutingPlaybook { concept_id } => Self::ExecutingPlaybook {
                 concept_id: concept_id.clone(),
@@ -435,10 +408,10 @@ mod tests {
                 }),
             ),
             (
-                RuntimeEvent::IndexRemoved {
-                    path: PathBuf::from("/data/db.hnsw"),
+                RuntimeEvent::DatabaseDropped {
+                    database: "db".into(),
                 },
-                serde_json::json!({"name": "index_removed", "path": "/data/db.hnsw"}),
+                serde_json::json!({"name": "database_dropped", "database": "db"}),
             ),
         ];
         for (event, wire) in cases {

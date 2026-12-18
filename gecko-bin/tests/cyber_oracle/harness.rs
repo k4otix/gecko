@@ -145,7 +145,7 @@ impl Db {
             .map_err(db_error)?
             .with_clock(clock.clone());
         let mem = Arc::new(
-            MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None, None)
+            MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None)
                 .with_clock(clock)
                 .with_belief_edges(self.registry.clone()),
         );
