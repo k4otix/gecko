@@ -600,10 +600,21 @@ async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
             );
         }
     };
+    let mut outcomes = Vec::with_capacity(databases.len());
+    for database in databases {
+        let need = index_need(&shared, &database, &model).await;
+        outcomes.push((database, need));
+    }
+    index_result(&enabled, outcomes)
+}
+
+/// The `index` result for each database's outcome: Warn when any needs a rebuild or
+/// a schema re-apply, or could not be read; Ok otherwise.
+fn index_result(enabled: &str, outcomes: Vec<(String, Result<IndexNeed, String>)>) -> CheckResult {
     let mut lines = Vec::new();
     let mut unread = Vec::new();
-    for database in &databases {
-        match index_need(&shared, database, &model).await {
+    for (database, need) in outcomes {
+        match need {
             Ok(IndexNeed::Nothing) => {}
             Ok(IndexNeed::Rebuild(s)) => lines.push(format!(
                 "{database}: missing {}, other model {}, stale {} — run gecko index rebuild --database {database}",
@@ -615,20 +626,17 @@ async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
             Err(e) => unread.push(format!("{database} ({e})")),
         }
     }
-    let unread_note = if unread.is_empty() {
-        String::new()
-    } else {
-        format!("; could not read: {}", unread.join(", "))
-    };
-    if lines.is_empty() {
-        CheckResult::ok("index", format!("{enabled}{unread_note}"))
-    } else {
-        CheckResult::warn(
-            "index",
-            format!("{enabled}; {}{unread_note}", lines.join("; ")),
-            Some("gecko index rebuild --database <database>"),
-        )
+    if !unread.is_empty() {
+        lines.push(format!("could not read: {}", unread.join(", ")));
     }
+    if lines.is_empty() {
+        return CheckResult::ok("index", enabled.to_string());
+    }
+    let fix = lines
+        .iter()
+        .any(|l| l.contains("gecko index rebuild"))
+        .then_some("gecko index rebuild --database <database>");
+    CheckResult::warn("index", format!("{enabled}; {}", lines.join("; ")), fix)
 }
 
 /// `embedder`: WARN on a stub build (fine for dev), Ok when the real embedder is
@@ -907,6 +915,29 @@ mod tests {
             password: throwaway_secret(),
             tls: TlsMode::Disabled,
         }
+    }
+
+    #[test]
+    fn index_result_warns_on_a_database_it_could_not_read() {
+        let enabled = "semantic_index enabled";
+        let clean = |n: &str| (n.to_string(), Ok(IndexNeed::Nothing));
+        let r = index_result(enabled, vec![clean("a"), clean("b")]);
+        assert_eq!(r.status, Status::Ok);
+        let r = index_result(
+            enabled,
+            vec![
+                clean("a"),
+                ("broken".into(), Err("denied".into())),
+                clean("b"),
+            ],
+        );
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(
+            r.detail.contains("could not read: broken (denied)"),
+            "{}",
+            r.detail
+        );
+        assert_eq!(r.fix, None);
     }
 
     #[tokio::test]
