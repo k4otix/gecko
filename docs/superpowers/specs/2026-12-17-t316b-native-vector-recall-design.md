@@ -40,8 +40,11 @@ sidecar.
   attributes when its schema is re-applied, and `gecko index rebuild` fills them.
 - Upstream TypeDB patches (A1/A2/A10/A19, banded top-k). `topk` mode is shipped ready for
   them, but stays non-default.
-- Renaming the `gecko-semantic-index` crate. It keeps the embedders, `fetch` and
-  `validate_vector`.
+- Renaming the `gecko-semantic-index` crate. It keeps the embedders and `fetch`.
+  `validate_vector` moves to `gecko-extension-api::semantic`, next to `Embedder`, with its
+  unit and property tests. `mem-gecko` calls it on the write path, and its only
+  production dependency is `gecko-extension-api`. `gecko-semantic-index` must not become
+  one, since it would pull `ureq`/`sha2`/`fs2` into the substrate.
 
 ## Anti-goals
 
@@ -155,15 +158,27 @@ unit tests of the embedder may keep small widths.
   `validate_vector` refuses, a warning is logged and the belief commits without either
   attribute. There is no other consequence, and rebuild fills it in later.
 - `assert_belief` skips embedding when `valid_to <= clock.now()`, since an already-ended
-  belief is never present-state.
+  belief is never present-state. This is only an optimization. The write stamp can land
+  up to 1µs past `clock.now()`, so a belief ending in that gap still gets an embedding,
+  which is harmless: `gate` filters it and rebuild prunes it.
 - `supersede`: the new belief gets an embedding as above. A `Correction` with
   `inherit: true` attaches the embedding to the new belief without pre-reading the old
   one's rows: `gate` filters an expired belief, and rebuild prunes it.
 - Retract and immediate supersede delete the old belief's `belief-embedding` and
-  `embedding-model` in the same transaction, which keeps search O(live). A
-  `WorldChange` deletes the old belief's pair only when no kept row extends past now. A
-  future-effective world change keeps the old belief's embedding until it takes effect
-  (OP-4); `gate` excludes the old belief once it does, and rebuild prunes it.
+  `embedding-model` in the same transaction, which keeps search O(live). In
+  `tql::supersession_ops`, the pair's delete op is placed after the truncate and close
+  ops. `Correction` and `DowngradedCorrection` delete unconditionally (when the pair is
+  present). `WorldChange` deletes only when, after those ops, the old belief has no
+  open-recorded `belief-validity` row still running at the batch's own write stamp
+  `$now`:
+  `not { $v isa belief-validity, links (subject: $o); not { $v has recorded-to $rt; }; not { $v has valid-to $vt; $vt <= $now; }; };`.
+  The guard is TypeQL against the stamp, not Rust against `clock.now()` before the write
+  (they can disagree by the stamper's monotonic tick) and not a bare `$eff <= $now`
+  (which misreads a belief holding an ended `[t0, t1)` plus the future `[eff, open)` the
+  world change closes). A future-effective world change therefore keeps the old belief's
+  embedding until it takes effect (OP-4); `gate` excludes the old belief once it does,
+  and rebuild prunes it. The post-commit `keep_old`/`index_from` logic in
+  `writer/beliefs.rs` is deleted.
 
 ### Recall (`core/mem-gecko`)
 
@@ -211,6 +226,9 @@ unit tests of the embedder may keep small widths.
   `belief_tier_reconciliation_test.rs` holds it. `Database::rebuild_embeddings` in
   `gecko-runtime`, the CLI `gecko index rebuild [--database <db>] [--force] [--dry-run]`
   and `doctor` only delegate to it. None of them issues belief-tier TQL.
+- Without `--database`, the CLI resolves one database through `resolve_db` (default
+  `gecko`), as other single-database commands do. Rebuild and `--dry-run` never
+  iterate over every database. Only `doctor`'s read-only count does.
 - It re-embeds every live, present-state belief whose embedding is missing or whose
   `embedding-model` differs from the configured model (with `--force`, every live
   belief), and deletes the pair from beliefs that are no longer live (retracted,
@@ -253,9 +271,25 @@ take no new parameters. The check's text changes, but its shape does not.
 `IndexNotSaved` and their views; `DropOutcome.index_removed` and its index-file cleanup;
 `verification/quint/open_index.qnt` and `open_index_test.qnt` (their manifest rows,
 witnesses and README text; `stamps.qnt` and `sync_vs_beliefs.qnt` stay); the
-`hnsw_snapshot` fuzz target (the other three stay); `index_lock_test.rs`,
+`hnsw_snapshot` fuzz target, everywhere it appears: `fuzz/fuzz_targets/hnsw_snapshot.rs`,
+its `[[bin]]` entry in `fuzz/Cargo.toml` and the then-unused `gecko-semantic-index`
+dependency there, `fuzz/seeds/hnsw_snapshot/`, and its entry in
+`.github/workflows/verification.yml`. The other seven targets stay (`okf_parse_concept`,
+`okf_resolve_path`, `stix_to_okf`, `mem_guest_args`, `cyber_guest_args`, `sensor_file`,
+`guest_output`). `GeckoRuntime::evict_index` and the `#[doc(hidden)]`
+`GeckoRuntime::index_reconciles`, and their callers (`gecko-mcp/src/main.rs`,
+`gecko-mcp/tests/stdio_test.rs`, `gecko-runtime/tests/{connection,memory,cyber}_test.rs`).
+`gecko-semantic-index`'s `test-hooks` feature, and its activation in
+`gecko-runtime/Cargo.toml`. `DropOutcome.warnings` together with `index_removed`
+(D-ALPHA), because it only ever carried index-file cleanup warnings. `DropOutcome`
+keeps `database`. `gecko-mcp`'s `NoteKind::Run`, which only collected `IndexNotSaved`,
+and the run/write observer plumbing that existed only for it. `index_lock_test.rs`,
 `watermark_test.rs`, `index_per_database_cli_test.rs` and the reconciliation/drift tests,
-except where a test still pins behavior that survives, which is ported, not deleted.
+except where a test still pins behavior that survives, which is ported, not deleted. In
+particular, `gecko-bin/tests/mcp_cli_concurrent_test.rs` loses its `.hnsw` lock
+assertions but keeps (ported) its cross-process CLI→MCP recall visibility and
+concurrency-permit tests. `belief_tier_reconciliation_test.rs` drops its
+`dir`/`backend`/`HnswIndex`/`reconcile_index` use and moves its stub to 1024.
 `index_dir()`, the legacy index-path helpers in `config/paths.rs`,
 `encode_database_name` (no other callers) and N40's ignored `stems_differ_ignoring_case`
 property. Existing `.hnsw`/`.hnsw.lock` files are not swept (D-ALPHA rebuilds every
@@ -265,12 +299,14 @@ database, and a stray file is inert). `KNOWN-LIMITATIONS.md` says the old
 ### Kept
 
 `Embedder`, `StubEmbedder`, `CandleEmbedder`, `fetch` (including the pinned model and
-checksums), `validate_vector`, `record_retrieval_provenance`, `[semantic_index] enabled`,
+checksums), `validate_vector` (moved to `gecko-extension-api`), `record_retrieval_provenance`, `[semantic_index] enabled`,
 `embedder`, `model_*`, `auto_fetch`, and `gecko-server`'s health fields
 `semantic_index_enabled`/`embedder`.
 
 ### Tests
 
+- `no_drag_test.rs`'s `BELIEF_ATTRS` gains `belief-embedding` and `embedding-model`, so
+  its lint that no record-tier type owns a belief-tier attribute covers them.
 - `memory_oracle/recall.rs`: the "no omitted gated belief outranks the last returned
   one" check (today over every belief, because `StubIndex` returned all of them) is
   restated over the winning rung's candidate pool, which is every belief when all of them
