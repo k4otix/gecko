@@ -115,8 +115,8 @@ fn rungs(floor: f64) -> Vec<f64> {
 /// text (the nearest vector overall, which the gate hides from agent-1), recalls
 /// `query` as agent-1 under `recall`, and compares with brute force over agent-1's
 /// beliefs: the winning rung's pool (or the top k for topk), ordered rank → similarity
-/// → id, truncated to `k`.
-async fn recall_matches_brute_force(recall_as: VectorRecall, k: usize) {
+/// → id, truncated to `k`. Returns how many beliefs recall returned.
+async fn recall_matches_brute_force(recall_as: VectorRecall, k: usize) -> usize {
     let fx = Fixture::new().await;
     let w = native_writer(&fx, recall_as);
     // Shares words with most of `TEXTS`, so their similarities differ.
@@ -178,6 +178,7 @@ async fn recall_matches_brute_force(recall_as: VectorRecall, k: usize) {
         assert!((c.score - o.1).abs() < 1e-4, "{} vs {}", c.score, o.1);
     }
     fx.drop_db().await;
+    got.len()
 }
 
 #[tokio::test]
@@ -191,7 +192,12 @@ async fn ladder_recall_is_the_gated_ranked_pool() {
 
 #[tokio::test]
 async fn ladder_recall_with_a_floor_returns_fewer_than_k() {
-    recall_matches_brute_force(VectorRecall::new(RecallMode::Ladder, 0.05).unwrap(), 8).await;
+    let n =
+        recall_matches_brute_force(VectorRecall::new(RecallMode::Ladder, 0.05).unwrap(), 8).await;
+    assert!(
+        0 < n && n < 8,
+        "the floor cut some but not all beliefs: {n}"
+    );
 }
 
 #[tokio::test]
@@ -201,7 +207,11 @@ async fn topk_recall_is_the_gated_ranked_top_k() {
 
 #[tokio::test]
 async fn topk_recall_with_a_floor_returns_fewer_than_k() {
-    recall_matches_brute_force(VectorRecall::new(RecallMode::TopK, 0.05).unwrap(), 8).await;
+    let n = recall_matches_brute_force(VectorRecall::new(RecallMode::TopK, 0.05).unwrap(), 8).await;
+    assert!(
+        0 < n && n < 8,
+        "the floor cut some but not all beliefs: {n}"
+    );
 }
 
 /// The stored `embedding-model` of belief `id`, or `None` when it has none.

@@ -13,8 +13,7 @@ proven through the real sandbox against live TypeDB.
 - `EpistemicReader::recall` (present-state, vector-seeded, and as-of-T paths) and the
   A5.7 retrieval-provenance write path (`retrieval-event` stamping +
   `informs-synthesis` correlation on a later `assert_belief`) are implemented in
-  `core/mem-gecko` and covered by that crate's tests (`writer_reader_integration`,
-  `vector_recall_integration`).
+  `core/mem-gecko` and covered by that crate's tests (`writer_reader_integration`).
 - The host reader bridge (`core/gecko-engine/src/sandbox/mem_host.rs`):
   `dispatch_mem_recall` binds the host `RunContext`, parses the payload into a
   `RecallQuery`/`ContextBudget`, calls the injected `EpistemicReader`, and serializes

@@ -191,8 +191,8 @@ fn candidates(docs: &[Value]) -> Result<Vec<Candidate>> {
 
 /// Embeds `batch` on the blocking pool: the embeddings `validate_vector` accepts, and
 /// the count of beliefs that got none, each logged. When `probe`, an embedder error
-/// on the batch's first belief is returned instead. A panicked task fails the whole
-/// batch.
+/// on the batch's first belief, or a panic in the task, is returned instead. Otherwise
+/// a panicked task counts the whole batch as failures.
 async fn embed_batch(
     embedder: Arc<dyn Embedder>,
     batch: Vec<Candidate>,
@@ -223,8 +223,14 @@ async fn embed_batch(
         Ok((embedded, failures))
     })
     .await;
-    joined.unwrap_or_else(|e| {
-        warn!(error = %e, "a rebuild embedding task failed");
-        Ok((Vec::new(), size))
-    })
+    match joined {
+        Ok(result) => result,
+        Err(e) if probe => Err(EpistemicError::Embedding(format!(
+            "the rebuild embedding probe failed: {e}"
+        ))),
+        Err(e) => {
+            warn!(error = %e, "a rebuild embedding task failed");
+            Ok((Vec::new(), size))
+        }
+    }
 }

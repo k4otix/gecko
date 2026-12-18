@@ -528,6 +528,42 @@ async fn an_unusable_model_fails_the_rebuild_before_any_write() {
     fx.drop_db().await;
 }
 
+/// An embedder that panics on every document.
+struct PanickingEmbedder(StubEmbedder);
+
+impl Embedder for PanickingEmbedder {
+    fn model_id(&self) -> &str {
+        self.0.model_id()
+    }
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn embed_query(&self, t: &str) -> Result<Vec<f32>, EpistemicError> {
+        self.0.embed_query(t)
+    }
+    fn embed_document(&self, _: &str) -> Result<Vec<f32>, EpistemicError> {
+        panic!("the model crashed")
+    }
+}
+
+/// An embedder that panics on the run's first batch fails the rebuild before any
+/// write, as an embedder error does.
+#[tokio::test]
+async fn a_panicking_model_fails_the_rebuild_before_any_write() {
+    let fx = Fixture::new().await;
+    let bare = fx.writer(None);
+    for text in ["one", "two", "three"] {
+        assert_at(&bare, "agent-1", JAN1, text).await;
+    }
+    let w = fx.writer(Some(Arc::new(PanickingEmbedder(StubEmbedder::new(DIM)))));
+    match w.rebuild_embeddings(false).await {
+        Err(EpistemicError::Embedding(msg)) => assert!(msg.contains("probe"), "{msg}"),
+        other => panic!("expected the probe's error, got {other:?}"),
+    }
+    assert!(embedded_ids(&fx).await.is_empty());
+    fx.drop_db().await;
+}
+
 /// Once the first embedding succeeds, a belief the embedder fails on is counted and
 /// left as it was, and the rest are rebuilt.
 #[tokio::test]

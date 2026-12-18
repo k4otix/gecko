@@ -585,9 +585,10 @@ async fn check_index(cfg: &GeckoConfig, conn: &ConnectionOpts) -> CheckResult {
         sic.embedder
     );
     let Some(model) = configured_model_id(cfg) else {
-        return CheckResult::ok(
+        return CheckResult::warn(
             "index",
-            format!("{enabled}; embedding counts skipped (unknown embedder)"),
+            format!("{enabled}; unknown embedder — embedding counts skipped"),
+            Some("set [semantic_index] embedder to \"stub\" or \"candle\""),
         );
     };
     let address = conn
@@ -1044,6 +1045,27 @@ mod tests {
         assert!(r.detail.contains("enabled"), "{}", r.detail);
         assert!(r.detail.contains("\"stub\""), "{}", r.detail);
         assert!(r.detail.contains("skipped"), "{}", r.detail);
+    }
+
+    /// An embedder name this build does not know warns with the fix, since recall,
+    /// runs and rebuilds all refuse that config.
+    #[tokio::test]
+    async fn check_index_warns_on_an_unknown_embedder() {
+        let cfg = GeckoConfig {
+            semantic_index: SemanticIndexConfig {
+                enabled: true,
+                embedder: "bge".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = check_index(&cfg, &dead_conn()).await;
+        assert_eq!(r.status, Status::Warn, "{}", r.detail);
+        assert!(r.detail.contains("unknown embedder"), "{}", r.detail);
+        assert_eq!(
+            r.fix.as_deref(),
+            Some("set [semantic_index] embedder to \"stub\" or \"candle\"")
+        );
     }
 
     /// A `gecko.toml` setting a removed `[semantic_index]` key is refused with
