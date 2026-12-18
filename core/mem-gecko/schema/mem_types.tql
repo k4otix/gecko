@@ -23,6 +23,10 @@ define
   attribute last-access value datetime;
   attribute half-life-hours value double;
 
+  # ── Semantic embedding ────────────────────────────────────────────
+  attribute belief-embedding @doc("The unit-length embedding of a belief's text that semantic recall searches by cosine similarity."), value vector(1024, "float32") @index(hnsw:cosine);
+  attribute embedding-model @doc("The id of the embedding model that produced a belief's embedding."), value string;
+
   # ── misc scalar attrs ─────────────────────────────────────────────
   attribute confidence value double;
   attribute supersession-reason value string;
@@ -82,6 +86,8 @@ define
       owns confidence @card(0..1) @range(0.0..1.0),
       owns entrenchment @card(0..1),
       owns retrieval-provenance @card(0..1),   # write-once summary flag
+      owns belief-embedding @card(0..1),
+      owns embedding-model @card(0..1),
       plays contradiction:claim,
       plays retraction:retracted @card(0..1),
       plays prediction-resolution:predicted-belief,

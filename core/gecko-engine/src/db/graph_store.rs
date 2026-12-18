@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use gecko_extension_api::{
     DateTime, EpistemicError, GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite,
-    RowCountMismatch, validate_read_rows,
+    RowCountMismatch, distinct_string_values, validate_read_rows,
 };
 use tokio::sync::{Mutex, OnceCell};
 use typedb_driver::Transaction;
@@ -311,6 +311,32 @@ impl GraphReader for RouterGraphStore {
         read_rows_tx(&tx, query, vars, rows)
             .await
             .map_err(|e| self.op_error(handle, e))
+    }
+
+    async fn read_until(
+        &self,
+        queries: &[String],
+        vars: &[String],
+        row: &[GraphValue],
+        min_distinct: usize,
+        key: &str,
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        let handle = self.handle().await?;
+        let tx = handle
+            .begin_read()
+            .await
+            .map_err(|e| self.epistemic_error(e))?;
+        let read = async {
+            let mut docs = Vec::new();
+            for query in queries {
+                docs = read_tx(&tx, query, vars, row).await?;
+                if distinct_string_values(&docs, key) >= min_distinct {
+                    break;
+                }
+            }
+            Ok(docs)
+        };
+        read.await.map_err(|e| self.op_error(handle, e))
     }
 }
 

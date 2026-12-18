@@ -59,7 +59,7 @@ pub use epistemic::{
 pub use error::EpistemicError;
 pub use graph::{
     GraphReader, GraphSnapshots, GraphStore, GraphValue, GraphWrite, RowCountMismatch, SyncHook,
-    is_schema_label, validate_read_rows,
+    distinct_string_values, is_schema_label, validate_read_rows,
 };
 pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};

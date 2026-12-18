@@ -203,9 +203,11 @@ mod tests {
             1,
             "only belief-validity owns valid-to"
         );
-        // Invariant 8: NO vector/embedding storage in the schema.
-        assert!(!schema.contains("embedding"));
-        assert!(!schema.contains("vector"));
+        // A belief's embedding is one optional vector attribute and the id of the
+        // model that produced it.
+        assert!(schema.contains("owns belief-embedding @card(0..1)"));
+        assert!(schema.contains("owns embedding-model @card(0..1)"));
+        assert!(schema.contains("value vector(1024, \"float32\") @index(hnsw:cosine)"));
     }
 
     #[test]

@@ -203,6 +203,41 @@ pub trait GraphReader: Send + Sync {
         }
         Ok(out)
     }
+
+    /// Runs `queries` in order over one `given` row and returns the documents of the
+    /// first whose count of distinct string values of field `key` is at least
+    /// `min_distinct`, or of the last when none reaches it.
+    ///
+    /// Counting distinct keys, not rows, keeps a query that yields several rows per
+    /// key from stopping the run early. A store that opens a transaction per read
+    /// overrides this to answer every query from one snapshot; the default reads each
+    /// query separately.
+    async fn read_until(
+        &self,
+        queries: &[String],
+        vars: &[String],
+        row: &[GraphValue],
+        min_distinct: usize,
+        key: &str,
+    ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+        let mut docs = Vec::new();
+        for query in queries {
+            docs = self.read(query, vars, row).await?;
+            if distinct_string_values(&docs, key) >= min_distinct {
+                break;
+            }
+        }
+        Ok(docs)
+    }
+}
+
+/// The number of distinct string values of field `key` across `docs`; a document
+/// without a string `key` counts for nothing.
+pub fn distinct_string_values(docs: &[serde_json::Value], key: &str) -> usize {
+    docs.iter()
+        .filter_map(|d| d.get(key).and_then(serde_json::Value::as_str))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 /// A graph store that can answer a run of reads from one snapshot.
@@ -332,6 +367,46 @@ mod tests {
 
     fn vars() -> Vec<String> {
         vec!["a".to_string()]
+    }
+
+    /// A reader answering the Nth distinct query string with the Nth canned id list.
+    struct IdsReader(Vec<Vec<&'static str>>);
+
+    #[async_trait]
+    impl GraphReader for IdsReader {
+        async fn read(
+            &self,
+            query: &str,
+            _vars: &[String],
+            _row: &[GraphValue],
+        ) -> Result<Vec<serde_json::Value>, EpistemicError> {
+            let n: usize = query.parse().unwrap();
+            Ok(self.0[n]
+                .iter()
+                .map(|id| serde_json::json!({ "id": id }))
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_until_counts_distinct_keys() {
+        let reader = IdsReader(vec![vec!["a", "a", "b"], vec!["a", "b", "c"]]);
+        let queries = vec!["0".to_string(), "1".to_string()];
+        let ids = |docs: Vec<serde_json::Value>| -> Vec<String> {
+            docs.iter()
+                .map(|d| d["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let three = reader
+            .read_until(&queries, &[], &[], 3, "id")
+            .await
+            .unwrap();
+        assert_eq!(ids(three), ["a", "b", "c"]);
+        let two = reader
+            .read_until(&queries, &[], &[], 2, "id")
+            .await
+            .unwrap();
+        assert_eq!(ids(two), ["a", "a", "b"]);
     }
 
     #[tokio::test]

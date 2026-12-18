@@ -106,6 +106,8 @@ async fn no_drag_sync_creates_records_and_zero_epistemic_apparatus() {
 /// The belief-tier attributes a record-tier type must never own.
 const BELIEF_ATTRS: &[&str] = &[
     "belief-state",
+    "belief-embedding",
+    "embedding-model",
     "confidence",
     "entrenchment",
     "derivation-method",
