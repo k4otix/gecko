@@ -41,7 +41,7 @@ proven through the real sandbox against live TypeDB.
   an error.
 - The guest is a prebuilt binary CI never rebuilds (it only clippy-checks the source for
   `wasm32-wasip1`); after editing the guest you must `just build-guest` and re-commit the
-  wasm with its stamp (see `docs/refactor/guest-wasm.md`). The `guest-stamp` check in
+  wasm with its stamp (see `docs/guest-wasm.md`). The `guest-stamp` check in
   `just lint`, `just pre-review` and CI fails when the guest's sources, its `Cargo.toml` or
   the wasm differ from the stamp. It does not see a `Cargo.lock`-only bump of a guest
   dependency, a root `Cargo.toml` workspace-dependency or profile change, or a
@@ -169,9 +169,9 @@ proven through the real sandbox against live TypeDB.
 GECKO reads OKF by the v0.3 consumer rules
 (<https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md>),
 whatever `okf_version` a bundle declares. Designs:
-`docs/superpowers/specs/2026-11-28-okf-v03-reads-design.md`,
-`docs/superpowers/specs/2026-11-28-okf-v03-fields-design.md` and
-`docs/superpowers/specs/2026-11-28-okf-v03-sources-design.md`.
+`2026-11-28-okf-v03-reads-design.md`,
+`2026-11-28-okf-v03-fields-design.md` and
+`2026-11-28-okf-v03-sources-design.md`.
 
 - **The body is CommonMark.** A concept body is read as CommonMark with GFM tables and
   `[^label]` footnotes (OKF §4.2). Links are `[text](target)` and reference-style links;
@@ -663,7 +663,7 @@ check visibility.
 
 Another agent may supersede or retract a team or shared belief. A supersede keeps the
 replaced belief's visibility unless it names one (design:
-[`2026-12-13-n46-belief-write-visibility-design.md`](../superpowers/specs/2026-12-13-n46-belief-write-visibility-design.md)),
+`2026-12-13-n46-belief-write-visibility-design.md`),
 so the successor stays in the original owner's recall
 (`supersede_of_a_team_belief_without_visibility_inherits_team`). A supersede never narrows:
 a private successor to a team or shared belief is refused for every caller, the owner
@@ -768,8 +768,8 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 ## Playbook discovery over MCP
 
 `playbooks` lists the concepts `run` accepts and `playbook` opens one with its body
-(designs: [`2026-12-02-playbook-discovery-design.md`](../superpowers/specs/2026-12-02-playbook-discovery-design.md),
-[`2026-12-17-n54-playbook-discovery-filters-design.md`](../superpowers/specs/2026-12-17-n54-playbook-discovery-filters-design.md)).
+(designs: `2026-12-02-playbook-discovery-design.md`,
+`2026-12-17-n54-playbook-discovery-filters-design.md`).
 
 - **A playbook's arguments are prose.** There is no machine-readable argument schema in
   OKF frontmatter: what a playbook reads from `gecko.args` is described in its markdown
@@ -798,7 +798,7 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
 
 The cyber detect reads count only the claims and verdicts the reading actor may see, the
 rule the memory reads use: `team` or `shared` visibility, or owned by the actor (design:
-[`2026-12-05-n29-pre-cyber-visibility-design.md`](../superpowers/specs/2026-12-05-n29-pre-cyber-visibility-design.md)).
+`2026-12-05-n29-pre-cyber-visibility-design.md`).
 A playbook reads as its run's actor, MCP as the configured actor, and the server as the
 configured actor or `view_as`.
 
@@ -1001,7 +1001,7 @@ only `llm-synthesis` and `external-tool`, so an agent's claim or verdict lands i
 ## Audit reads
 
 `GET /memory/timeline`, `GET /memory/diff` and `GET /memory/anomalies` (design
-[`2026-12-04-epistemic-audit-reads-design.md`](../superpowers/specs/2026-12-04-epistemic-audit-reads-design.md)).
+`2026-12-04-epistemic-audit-reads-design.md`).
 
 - **The timeline's axis is recorded time.** Each event is placed at its `created_at`, when
   the system recorded the supersede or retract; a world-change supersede also carries the

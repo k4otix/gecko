@@ -255,7 +255,7 @@ enum Change {
 /// stored versions of its callees) and the plan is refused. Any other signature change
 /// is a plain `redefine`: TypeDB re-checks every stored function at commit and refuses
 /// the transaction atomically when a stored caller no longer matches, and accepts a
-/// compatible change (see `docs/refactor/TYPEDB-NOTES.md`).
+/// compatible change.
 /// [`SchemaPlan::unrewritten_callers`] lists the stored functions such a refusal would
 /// come from.
 pub fn plan_queries(

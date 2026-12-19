@@ -31,3 +31,9 @@ models/
 # Any local cache copies.
 .cache/gecko/
 /cache/
+
+# Local links to planning notes (made by a local script, never committed)
+/.notes
+/.agents
+/.claude/skills/review-handoff
+CLAUDE.local.md

@@ -15,7 +15,7 @@ An agent on `gecko-mcp` reaches the same operations as the tools `cyber_claim`,
 `external-tool`). The [worked example](#worked-example) walks through all of them but the
 two revisions. The
 extension contract it follows is [`extensions/README.md`](../README.md); its caveats
-are in [`docs/refactor/KNOWN-LIMITATIONS.md`](../../docs/refactor/KNOWN-LIMITATIONS.md).
+are in [`docs/KNOWN-LIMITATIONS.md`](../../docs/KNOWN-LIMITATIONS.md).
 
 ## Importing ATT&CK
 

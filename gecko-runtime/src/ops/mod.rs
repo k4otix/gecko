@@ -297,7 +297,7 @@ pub(crate) async fn build_host_bridge(
     let mem_writer = build_epistemic_writer(store.clone(), inner, edges, policy).await?;
     let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
     // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
-    // the same object (shared per-run scratch). See docs/refactor/KNOWN-LIMITATIONS.md.
+    // the same object (shared per-run scratch). See docs/KNOWN-LIMITATIONS.md.
     let reader = writer.clone().as_epistemic_reader();
 
     #[cfg(feature = "cyber")]

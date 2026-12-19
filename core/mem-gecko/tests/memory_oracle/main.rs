@@ -1,7 +1,7 @@
 //! A live-TypeDB differential oracle for epistemic memory: random multi-actor write
 //! sequences run through the real `MemWriter`, and a pure-Rust reference model
 //! predicts every outcome and every read (design:
-//! `docs/superpowers/specs/2026-12-08-n38a-mem-differential-oracle-design.md`).
+//! `2026-12-08-n38a-mem-differential-oracle-design.md`).
 //!
 //! One throwaway database on `localhost:1729` (admin/password) holds every case; it is
 //! wiped before each one and dropped when the binary's tests end. The real `gecko`

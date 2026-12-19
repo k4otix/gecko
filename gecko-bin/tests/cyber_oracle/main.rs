@@ -2,7 +2,7 @@
 //! bitemporal claims are written to TypeDB, and a pure-Rust reference evaluator
 //! predicts `claim-platforms`, `undetected-techniques`, `claim_platform_statuses`,
 //! `coverage_gaps`, `blinded` and `recommend_sources` (design:
-//! `docs/superpowers/specs/2026-12-08-n38b-cyber-parity-oracle-design.md`).
+//! `2026-12-08-n38b-cyber-parity-oracle-design.md`).
 //!
 //! One throwaway database on `localhost:1729` (admin/password) holds every case; it is
 //! wiped before each one and dropped when the binary's tests end. The real `gecko`
