@@ -23,7 +23,7 @@ use axum::extract::Request;
 use axum::http::Method;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::error::LoggedErrorCode;
 use crate::openapi::OpenApi;
@@ -46,6 +46,12 @@ fn query_view_as(query: Option<&str>) -> Option<String> {
     None
 }
 
+/// High-frequency Studio poll routes whose successful responses log at `debug`
+/// rather than `info`.
+fn is_poll_request(method: &str, path: &str) -> bool {
+    method == "GET" && (path == "/api/v0/jobs" || path.ends_with("/watermark"))
+}
+
 /// Logs every HTTP request as a structured `http.request` event inside an `http`
 /// span, without touching headers or buffering response bodies (preserving SSE).
 async fn log_requests(req: Request, next: Next) -> Response {
@@ -62,8 +68,18 @@ async fn log_requests(req: Request, next: Next) -> Response {
         .get::<LoggedErrorCode>()
         .map(|c| c.0.as_str());
     let _entered = span.enter();
-    if status < 400 {
-        info!(
+    if status >= 400 {
+        warn!(
+            method = %method,
+            path = %path,
+            status = status,
+            duration_ms = duration_ms,
+            view_as = view_as.as_deref(),
+            error_code = error_code,
+            "http.request"
+        );
+    } else if is_poll_request(&method, &path) {
+        debug!(
             method = %method,
             path = %path,
             status = status,
@@ -72,13 +88,12 @@ async fn log_requests(req: Request, next: Next) -> Response {
             "http.request"
         );
     } else {
-        warn!(
+        info!(
             method = %method,
             path = %path,
             status = status,
             duration_ms = duration_ms,
             view_as = view_as.as_deref(),
-            error_code = error_code,
             "http.request"
         );
     }
@@ -229,5 +244,90 @@ mod logging_tests {
             .find(|r| r["message"] == "http.request" && r["fields"]["status"] == 401)
             .expect("401 http.request log");
         assert_eq!(unauth_log["fields"]["error_code"], "UNAUTHORIZED");
+    }
+
+    #[tokio::test]
+    async fn poll_requests_log_at_debug_on_success_and_warn_on_error() {
+        use tracing::instrument::WithSubscriber;
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::registry().with(JsonlLayer::new(buf.clone()));
+        let token = "0123456789abcdef0123456789abcdef";
+        let app = app(test_state());
+
+        let ok_jobs = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v0/jobs")
+            .header(header::HOST, "127.0.0.1:7429")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let unauth_jobs = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v0/jobs")
+            .header(header::HOST, "127.0.0.1:7429")
+            .body(Body::empty())
+            .unwrap();
+
+        async {
+            assert_eq!(app.clone().oneshot(ok_jobs).await.unwrap().status(), 200);
+            assert_eq!(app.oneshot(unauth_jobs).await.unwrap().status(), 401);
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let records: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ok_log = records
+            .iter()
+            .find(|r| r["message"] == "http.request" && r["fields"]["status"] == 200)
+            .expect("200 jobs log");
+        assert_eq!(ok_log["level"], "DEBUG");
+        let err_log = records
+            .iter()
+            .find(|r| r["message"] == "http.request" && r["fields"]["status"] == 401)
+            .expect("401 jobs log");
+        assert_eq!(err_log["level"], "WARN");
+    }
+
+    #[tokio::test]
+    async fn run_held_preserves_enclosing_span_across_spawn() {
+        use tracing::instrument::WithSubscriber;
+
+        let buf = SharedBuf::default();
+        let subscriber = tracing_subscriber::registry().with(JsonlLayer::new(buf.clone()));
+        let locks = crate::locks::DbLocks::default();
+        let guard = locks
+            .try_shared(
+                "db",
+                crate::locks::Holder::request(crate::locks::HoldKind::MemoryWrite),
+            )
+            .unwrap();
+
+        async {
+            let span = info_span!(
+                "http",
+                method = "POST",
+                path = "/api/v0/db/db/memory/beliefs"
+            );
+            let res = crate::routes::run_held(guard, async {
+                info!(op = "derive", "mem.write");
+                Ok::<_, gecko_runtime::RuntimeError>(serde_json::json!({"ok": true}))
+            })
+            .instrument(span)
+            .await;
+            assert!(res.is_ok());
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let record: Value = serde_json::from_str(raw.lines().next().expect("event")).unwrap();
+        assert_eq!(record["message"], "mem.write");
+        assert_eq!(record["span"]["method"], "POST");
+        assert_eq!(record["span"]["path"], "/api/v0/db/db/memory/beliefs");
     }
 }

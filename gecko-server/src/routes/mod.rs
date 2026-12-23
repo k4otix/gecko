@@ -5,6 +5,8 @@ use std::future::Future;
 use gecko_runtime::RuntimeError;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiResult};
@@ -99,11 +101,15 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, RuntimeError>> + Send + 'static,
 {
-    let task = tokio::spawn(async move {
-        let outcome = work.await;
-        drop(guard);
-        outcome
-    });
+    let task = tokio::spawn(
+        async move {
+            let outcome = work.await;
+            drop(guard);
+            outcome
+        }
+        .instrument(tracing::Span::current())
+        .with_current_subscriber(),
+    );
     match task.await {
         Ok(outcome) => Ok(ApiJson(outcome?)),
         Err(e) => Err(RuntimeError::internal("the request's task failed", e).into()),
