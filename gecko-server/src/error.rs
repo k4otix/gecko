@@ -146,10 +146,18 @@ impl From<RuntimeError> for ApiError {
     }
 }
 
+/// Attached to error responses so the request-logging middleware can record the
+/// error code without buffering the response body.
+#[derive(Clone, Debug)]
+pub(crate) struct LoggedErrorCode(pub String);
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.code.http_status())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let code_str = serde_json::to_value(self.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned));
         let body = ApiErrorBody {
             error: ApiErrorDetail {
                 code: self.code,
@@ -158,7 +166,11 @@ impl IntoResponse for ApiError {
                 details: self.details,
             },
         };
-        (status, Json(body)).into_response()
+        let mut res = (status, Json(body)).into_response();
+        if let Some(code) = code_str {
+            res.extensions_mut().insert(LoggedErrorCode(code));
+        }
+        res
     }
 }
 

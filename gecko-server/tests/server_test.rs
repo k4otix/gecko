@@ -59,6 +59,7 @@ impl Setup {
             .args(args)
             .current_dir(self.dir.path())
             .env_remove("GECKO_CACHE_DIR")
+            .env_remove("GECKO_LOG_FILE")
             .env_remove("GECKO_SERVER_TOKEN")
             .env_remove("GECKO_TYPEDB_PASSWORD")
             .env("RUST_LOG", "info")
@@ -613,4 +614,20 @@ async fn sigterm_with_an_open_stream_exits_within_the_deadline() {
         "{}",
         log.join("\n")
     );
+}
+
+#[test]
+fn relative_log_file_refuses_startup() {
+    let setup = Setup::new(false, "");
+    let out = setup
+        .command(
+            &["--port", "0", "--log-file", "rel/server.jsonl"],
+            Some(TOKEN),
+        )
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--log-file"), "{stderr}");
 }

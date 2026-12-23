@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use gecko_extension_api::validation;
@@ -11,11 +12,26 @@ use gecko_extension_api::{
     EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome, RowCountMismatch,
     RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
 };
+use tracing::{info, warn};
 
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::belief_edge::is_domain_relation;
 use crate::reads::{sub_strings, widest_visibility};
 use crate::tql;
+
+/// Short machine-readable tag for an [`EpistemicError`] variant in structured logs.
+pub(crate) fn epistemic_error_kind(err: &EpistemicError) -> &'static str {
+    match err {
+        EpistemicError::Storage(_) => "storage",
+        EpistemicError::Unreachable(_) => "unreachable",
+        EpistemicError::Embedding(_) => "embedding",
+        EpistemicError::Index(_) => "index",
+        EpistemicError::InvalidInput(_) => "invalid_input",
+        EpistemicError::EntrenchmentViolation(_) => "entrenchment_violation",
+        EpistemicError::Parse(_) => "parse",
+        EpistemicError::SchemaMismatch { .. } => "schema_mismatch",
+    }
+}
 
 /// The ops that write one belief, with the indices of the ops that must each
 /// affect exactly one row.
@@ -72,20 +88,40 @@ impl MemWriter {
     ) -> Result<RetractReport> {
         if let Some(cap) = WritePolicy::stricter_cap(cap, self.write_policy.tier_cap()) {
             let read = self.entrenchment_of(&id, &ctx.actor).await;
-            cap_verdict(&id, read, cap)?;
+            if let Err(e) = cap_verdict(&id, read, cap) {
+                warn!(
+                    op = "retract",
+                    run_id = %ctx.run_id,
+                    actor = %ctx.actor,
+                    id = %id,
+                    ok = false,
+                    error_kind = epistemic_error_kind(&e),
+                    "mem.write"
+                );
+                return Err(e);
+            }
         }
         let built = tql::retraction_ops(ctx, &id, reason);
         if let Err(e) = self.graph.write(&built.ops).await {
-            return match RowCountMismatch::from_error(&e) {
+            let err = match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= built.link => {
-                    let why = self
-                        .refusal_reason(&id, &ctx.actor, None)
-                        .await
-                        .map_err(|re| unexplained_refusal(&e, "retract", &id, &re))?;
-                    Err(refusal(&e, "retract", &id, why))
+                    match self.refusal_reason(&id, &ctx.actor, None).await {
+                        Ok(why) => refusal(&e, "retract", &id, why),
+                        Err(re) => unexplained_refusal(&e, "retract", &id, &re),
+                    }
                 }
-                _ => Err(e),
+                _ => e,
             };
+            warn!(
+                op = "retract",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                id = %id,
+                ok = false,
+                error_kind = epistemic_error_kind(&err),
+                "mem.write"
+            );
+            return Err(err);
         }
         let (q, v, r) = tql::visible_blast_radius_read(&id, &ctx.actor, ctx.occurred_at);
         let radius = self
@@ -103,6 +139,17 @@ impl MemWriter {
                     id.0
                 ))
             });
+        let blast_radius = radius.as_ref().ok().map(|r: &Vec<MemId>| r.len() as u64);
+        info!(
+            op = "retract",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            id = %id,
+            ok = true,
+            blast_radius = blast_radius,
+            radius_read_ok = radius.is_ok(),
+            "mem.write"
+        );
         Ok(RetractReport { radius })
     }
 
@@ -426,7 +473,25 @@ impl EpistemicWriter for MemWriter {
         let id = mint("mem/ep");
         // AUTHORITATIVE: commit the episode (both times + run/actor stamp). Only
         // beliefs are recallable through the index, so an episode is not indexed.
-        self.graph.write(&tql::observe_ops(ctx, &ep, &id)).await?;
+        if let Err(e) = self.graph.write(&tql::observe_ops(ctx, &ep, &id)).await {
+            warn!(
+                op = "remember",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                ok = false,
+                error_kind = epistemic_error_kind(&e),
+                "mem.write"
+            );
+            return Err(e);
+        }
+        info!(
+            op = "remember",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            id = %id,
+            ok = true,
+            "mem.write"
+        );
         Ok(id)
     }
 
@@ -437,7 +502,22 @@ impl EpistemicWriter for MemWriter {
         evidence: &[MemId],
         method: DerivationMethod,
     ) -> Result<MemId> {
-        let checked = self.precheck_assert(ctx, &b, evidence, method)?;
+        let checked = match self.precheck_assert(ctx, &b, evidence, method) {
+            Ok(checked) => checked,
+            Err(e) => {
+                warn!(
+                    op = "derive",
+                    run_id = %ctx.run_id,
+                    actor = %ctx.actor,
+                    method = method.as_str(),
+                    evidence_count = evidence.len() as u64,
+                    ok = false,
+                    error_kind = epistemic_error_kind(&e),
+                    "mem.write"
+                );
+                return Err(e);
+            }
+        };
         let id = mint("mem/bel");
         // AUTHORITATIVE: belief + provenance stamp + (evidence⇒derivation) commit first.
         let BeliefOps {
@@ -454,11 +534,46 @@ impl EpistemicWriter for MemWriter {
             checked.visibility,
             Some((checked.valid_from, b.valid_to)),
         );
-        ops.extend(self.belief_embedding_ops(&id, &b.text, b.valid_to).await);
-        self.graph.write(&ops).await.map_err(|e| {
+        let used_retrievals = provenance.iter().filter(|p| p.item.is_none()).count() as u64;
+        let embed_started = Instant::now();
+        let embed_ops = self.belief_embedding_ops(&id, &b.text, b.valid_to).await;
+        let embed_ms = embed_started.elapsed().as_millis() as u64;
+        let embedded = !embed_ops.is_empty();
+        ops.extend(embed_ops);
+        if let Err(e) = self.graph.write(&ops).await {
             let e = name_missing_evidence(e, derivation, &id, evidence);
-            name_missing_provenance(e, &provenance, &id)
-        })?;
+            let e = name_missing_provenance(e, &provenance, &id);
+            warn!(
+                op = "derive",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                method = method.as_str(),
+                entrenchment = checked.entrenchment.as_str(),
+                visibility = checked.visibility.as_str(),
+                evidence_count = evidence.len() as u64,
+                embed_ms = embed_ms,
+                embedded = embedded,
+                ok = false,
+                error_kind = epistemic_error_kind(&e),
+                "mem.write"
+            );
+            return Err(e);
+        }
+        info!(
+            op = "derive",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            id = %id,
+            method = method.as_str(),
+            entrenchment = checked.entrenchment.as_str(),
+            visibility = checked.visibility.as_str(),
+            evidence_count = evidence.len() as u64,
+            used_retrievals = used_retrievals,
+            embed_ms = embed_ms,
+            embedded = embedded,
+            ok = true,
+            "mem.write"
+        );
         Ok(id)
     }
 
@@ -471,13 +586,39 @@ impl EpistemicWriter for MemWriter {
         mode: SupersedeMode,
         method: Option<DerivationMethod>,
     ) -> Result<Superseded> {
-        let plan = self.plan_supersede(ctx, &old, new, mode, method).await?;
+        let plan = match self.plan_supersede(ctx, &old, new, mode, method).await {
+            Ok(plan) => plan,
+            Err(e) => {
+                warn!(
+                    op = "supersede",
+                    run_id = %ctx.run_id,
+                    actor = %ctx.actor,
+                    old_id = %old,
+                    requested_mode = mode.as_str(),
+                    ok = false,
+                    error_kind = epistemic_error_kind(&e),
+                    "mem.write"
+                );
+                return Err(e);
+            }
+        };
         // A plain supersede would drop every domain edge `old` carries. A belief the
         // caller cannot see, or one no longer current, reads no edge and gets its usual
         // refusal at the link op.
         let edged = self.domain_edge_relations(&old, &ctx.actor).await?;
         if !edged.is_empty() {
-            return Err(domain_edge_refusal(&old, &edged));
+            let err = domain_edge_refusal(&old, &edged);
+            warn!(
+                op = "supersede",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                old_id = %old,
+                requested_mode = mode.as_str(),
+                ok = false,
+                error_kind = epistemic_error_kind(&err),
+                "mem.write"
+            );
+            return Err(err);
         }
         let new_id = mint("mem/bel");
         let ops = tql::insert_belief_ops(
@@ -502,19 +643,49 @@ impl EpistemicWriter for MemWriter {
     }
 
     async fn contest(&self, ctx: &RunContext, claims: &[MemId]) -> Result<AnomalyId> {
-        refused(validation::contest_refusal(claims))?;
+        if let Err(e) = refused(validation::contest_refusal(claims)) {
+            warn!(
+                op = "contest",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                claims_count = claims.len() as u64,
+                ok = false,
+                error_kind = epistemic_error_kind(&e),
+                "mem.write"
+            );
+            return Err(e);
+        }
         let anomaly = mint("mem/anom");
         let built = tql::contest_ops(ctx, &anomaly, claims);
         let ids: Vec<&MemId> = claims.iter().collect();
-        self.graph.write(&built.ops).await.map_err(|e| {
-            name_missing_ids(
+        if let Err(e) = self.graph.write(&built.ops).await {
+            let err = name_missing_ids(
                 e,
                 Some(built.link),
                 "contest",
                 "belief visible to the caller",
                 &ids,
-            )
-        })?;
+            );
+            warn!(
+                op = "contest",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                claims_count = claims.len() as u64,
+                ok = false,
+                error_kind = epistemic_error_kind(&err),
+                "mem.write"
+            );
+            return Err(err);
+        }
+        info!(
+            op = "contest",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            id = %anomaly,
+            claims_count = claims.len() as u64,
+            ok = true,
+            "mem.write"
+        );
         Ok(AnomalyId(anomaly.0))
     }
 
@@ -524,18 +695,50 @@ impl EpistemicWriter for MemWriter {
         resting: MemId,
         assumptions: &[MemId],
     ) -> Result<()> {
-        refused(validation::rests_on_refusal(&resting, assumptions))?;
+        if let Err(e) = refused(validation::rests_on_refusal(&resting, assumptions)) {
+            warn!(
+                op = "rests_on",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                resting = %resting,
+                assumptions_count = assumptions.len() as u64,
+                ok = false,
+                error_kind = epistemic_error_kind(&e),
+                "mem.write"
+            );
+            return Err(e);
+        }
         let built = tql::rests_on_ops(ctx, &resting, assumptions);
         let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
-        self.graph.write(&built.ops).await.map_err(|e| {
-            name_missing_ids(
+        if let Err(e) = self.graph.write(&built.ops).await {
+            let err = name_missing_ids(
                 e,
                 Some(built.link),
                 "rests_on",
                 "memory item visible to the caller",
                 &ids,
-            )
-        })?;
+            );
+            warn!(
+                op = "rests_on",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                resting = %resting,
+                assumptions_count = assumptions.len() as u64,
+                ok = false,
+                error_kind = epistemic_error_kind(&err),
+                "mem.write"
+            );
+            return Err(err);
+        }
+        info!(
+            op = "rests_on",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            resting = %resting,
+            assumptions_count = assumptions.len() as u64,
+            ok = true,
+            "mem.write"
+        );
         Ok(())
     }
 
@@ -780,24 +983,55 @@ impl MemWriter {
         let mut ops = ops;
         // The successor's embedding precedes the supersession ops, so a refusal at
         // the link op is still found at its own index.
-        ops.extend(
-            self.belief_embedding_ops(new_id, &new.text, new_rows.and_then(|(_, vt)| vt))
-                .await,
-        );
+        let embed_started = Instant::now();
+        let embed_ops = self
+            .belief_embedding_ops(new_id, &new.text, new_rows.and_then(|(_, vt)| vt))
+            .await;
+        let embed_ms = embed_started.elapsed().as_millis() as u64;
+        let embedded = !embed_ops.is_empty();
+        ops.extend(embed_ops);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(&ctx.actor, old, new_id, reason, res));
         if let Err(e) = self.graph.write(&ops).await {
-            return match RowCountMismatch::from_error(&e) {
+            let err = match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
-                    let why = self
-                        .refusal_reason(old, &ctx.actor, Some(res))
-                        .await
-                        .map_err(|re| unexplained_refusal(&e, "supersede", old, &re))?;
-                    Err(refusal(&e, "supersede", old, why))
+                    match self.refusal_reason(old, &ctx.actor, Some(res)).await {
+                        Ok(why) => refusal(&e, "supersede", old, why),
+                        Err(re) => unexplained_refusal(&e, "supersede", old, &re),
+                    }
                 }
-                _ => Err(rewrite(e)),
+                _ => rewrite(e),
             };
+            warn!(
+                op = "supersede",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                old_id = %old,
+                entrenchment = plan.entrenchment.as_str(),
+                visibility = plan.visibility.as_str(),
+                mode = res.applied_mode().as_str(),
+                embed_ms = embed_ms,
+                embedded = embedded,
+                ok = false,
+                error_kind = epistemic_error_kind(&err),
+                "mem.write"
+            );
+            return Err(err);
         }
+        info!(
+            op = "supersede",
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            old_id = %old,
+            new_id = %new_id,
+            entrenchment = plan.entrenchment.as_str(),
+            visibility = plan.visibility.as_str(),
+            mode = res.applied_mode().as_str(),
+            embed_ms = embed_ms,
+            embedded = embedded,
+            ok = true,
+            "mem.write"
+        );
         Ok(Superseded {
             id: new_id.clone(),
             mode: res.applied_mode(),

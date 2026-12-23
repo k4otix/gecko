@@ -46,6 +46,14 @@ impl RecallMode {
             _ => None,
         }
     }
+
+    /// The mode's canonical name (`ladder` or `topk`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ladder => "ladder",
+            Self::TopK => "topk",
+        }
+    }
 }
 
 /// How present-state recall asks TypeDB's vector search: the query shape and the

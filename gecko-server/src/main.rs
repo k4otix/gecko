@@ -11,13 +11,13 @@ use std::time::Duration;
 use clap::Parser;
 use gecko_runtime::config::{PathEnv, cache_root};
 use gecko_runtime::doctor::DoctorOpts;
+use gecko_runtime::logging::init_subscriber;
 use gecko_runtime::policy::{AllowedRoots, absolute_required, validate_absolute_paths};
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use gecko_server::config::ServerConfig;
 use gecko_server::jobs::{JobStore, SWEEP_INTERVAL};
 use gecko_server::state::AppState;
 use gecko_server::token::{BearerToken, TokenSource, check_cache_root, resolve_token};
-use tracing_subscriber::EnvFilter;
 
 /// The environment variable that carries the bearer token.
 const TOKEN_VAR: &str = "GECKO_SERVER_TOKEN";
@@ -86,6 +86,10 @@ struct Cli {
     /// `[server] allowed_roots`. Must be absolute.
     #[arg(long = "allow-root", value_name = "DIR")]
     allow_root: Vec<PathBuf>,
+
+    /// Absolute path to an append-only JSONL log file
+    #[arg(long, env = "GECKO_LOG_FILE")]
+    log_file: Option<PathBuf>,
 }
 
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
@@ -100,14 +104,11 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
     let cli = Cli::parse();
+    if let Err(e) = init_subscriber(cli.log_file.as_deref()) {
+        eprintln!("gecko-server: {e}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

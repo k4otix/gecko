@@ -214,6 +214,7 @@ pub fn command(
         .args(args)
         .env("GECKO_CACHE_DIR", &rig.cache)
         .env("RUST_LOG", "warn")
+        .env_remove("GECKO_LOG_FILE")
         .env_remove("GECKO_TYPEDB_PASSWORD");
     for (key, value) in env {
         cmd.env(key, value);

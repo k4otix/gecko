@@ -12,7 +12,7 @@ cyber = ["gecko-runtime/cyber"]
 real-embedder = ["gecko-runtime/real-embedder"]
 
 [dependencies]
-gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate", "schema"] }
+gecko-runtime = { path = "../gecko-runtime", default-features = false, features = ["orchestrate", "schema", "logging"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors"] }
@@ -32,7 +32,6 @@ tracing = { workspace = true }
 futures-util = "0.3"
 tokio-util = "0.7"
 clap = { workspace = true, features = ["derive", "env"] }
-tracing-subscriber = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -43,6 +42,7 @@ proptest.workspace = true
 jsonschema = { version = "0.65", default-features = false }
 ureq = "3"
 http-body-util = "0.1"
+tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "cyber_test"

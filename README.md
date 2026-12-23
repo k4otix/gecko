@@ -147,7 +147,7 @@ Concept IDs are plain bundle-relative OKF paths, e.g. `playbooks/hello_js`. One 
 }
 ```
 
-`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. The actor comes from `gecko.toml` only.
+`--config` (an existing file) and `--database` are required. `--address`, `--username` (default `admin`), `--tls` and `--ca-cert` (an absolute path, only with `--tls`) reach TypeDB; the password comes from `--password` or `GECKO_TYPEDB_PASSWORD` (default `password`), and the flag wins. `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL tracing events (tool calls, recall diagnostics, and write metadata without belief text) alongside stderr logs. The actor comes from `gecko.toml` only.
 
 `status`, `run`, `recall`, the two playbook reads (`playbooks`, `playbook`) and the four belief reads (`beliefs`, `belief`, `provenance`, `blast_radius`) are always available. The `[mcp]` table in `gecko.toml` turns on the rest:
 
@@ -181,7 +181,7 @@ Failures are tool results with `isError: true` and `{"error": <envelope>}`; bad 
 GECKO_SERVER_TOKEN=... gecko-server --config /abs/gecko.toml [--port 7429]
 ```
 
-`--address`, `--username`, `--password`, `--tls` and `--ca-cert` reach TypeDB as they do for `gecko-mcp`. Every request needs `Authorization: Bearer <token>` and an allowed `Host`. The token is read from the `GECKO_SERVER_TOKEN` environment variable, never from an argument; otherwise from `[server] token_file`, otherwise from `<cache root>/server/<port>.token`, which the server creates with mode `0600`. `gecko-server --config /abs/gecko.toml --print-token` prints the token and exits.
+`--address`, `--username`, `--password`, `--tls` and `--ca-cert` reach TypeDB as they do for `gecko-mcp`, and `--log-file <abs-path>` (or `GECKO_LOG_FILE`) appends structured JSONL request and memory events. Every request needs `Authorization: Bearer <token>` and an allowed `Host`. The token is read from the `GECKO_SERVER_TOKEN` environment variable, never from an argument; otherwise from `[server] token_file`, otherwise from `<cache root>/server/<port>.token`, which the server creates with mode `0600`. `gecko-server --config /abs/gecko.toml --print-token` prints the token and exits.
 
 ```toml
 [server]
