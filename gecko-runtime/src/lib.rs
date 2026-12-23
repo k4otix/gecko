@@ -17,6 +17,8 @@ pub(crate) mod builder;
 pub mod config;
 pub mod doctor;
 pub mod error;
+#[cfg(feature = "logging")]
+pub mod logging;
 pub mod observer;
 pub(crate) mod ops;
 pub mod orchestrator;

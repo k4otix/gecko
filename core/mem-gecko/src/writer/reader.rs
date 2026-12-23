@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
@@ -12,10 +13,23 @@ use gecko_extension_api::{
     validate_vector,
 };
 use serde_json::Value;
+use tracing::info;
 
 use super::{MemWriter, Result, dedup_mapped, dt_field, f64_field, mint, required_str, str_field};
 use crate::tql::{self, BELIEF_EMBEDDING_DIM};
 use crate::vector_recall;
+
+/// Maximum query characters recorded in `mem.recall` diagnostic events.
+pub(crate) const MAX_LOGGED_QUERY_CHARS: usize = 256;
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values, returning the
+/// prefix and whether characters were dropped.
+pub(crate) fn truncate_query(text: &str, max_chars: usize) -> (&str, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&text[..byte_idx], true),
+        None => (text, false),
+    }
+}
 
 /// Belief half-life for the recency-decay layer (one week). The decay layer applies
 /// this single substrate-wide half-life to every item; per-item half-lives are not
@@ -172,10 +186,17 @@ impl MemWriter {
     /// newest start of the answering interval first and truncated to budget; an actor
     /// with no `agent` node reads team and shared beliefs. It never runs a vector
     /// search (present-state only).
-    async fn recall_as_of(&self, read: tql::Read, budget: ContextBudget) -> Result<Vec<Chunk>> {
+    async fn recall_as_of(
+        &self,
+        ctx: &RunContext,
+        read: tql::Read,
+        budget: ContextBudget,
+    ) -> Result<Vec<Chunk>> {
+        let started = Instant::now();
         let (q, v, r) = read;
         let docs = self.graph.read(&q, &v, &r).await?;
-        docs.iter()
+        let chunks = docs
+            .iter()
             .take(budget.max_chunks)
             .map(|d| {
                 Ok(Chunk {
@@ -184,7 +205,18 @@ impl MemWriter {
                     score: 0.0,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        info!(
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            ranking = "time",
+            k = budget.max_chunks as u64,
+            hits = chunks.len() as u64,
+            zero_hit = chunks.is_empty(),
+            search_ms = started.elapsed().as_millis() as u64,
+            "mem.recall"
+        );
+        Ok(chunks)
     }
 
     /// Present-state recall from TypeDB's vector search, as the writer's
@@ -204,6 +236,7 @@ impl MemWriter {
         let k = budget.max_chunks;
         // Embedding the query is CPU work (and may fetch the model when auto-fetch is
         // on): it runs on the blocking pool.
+        let embed_started = Instant::now();
         let (emb, text) = (Arc::clone(emb), q.text.clone());
         let (qv, model) = tokio::task::spawn_blocking(move || {
             let qv = emb.embed_query(&text)?;
@@ -212,13 +245,16 @@ impl MemWriter {
         })
         .await
         .map_err(|e| EpistemicError::Index(format!("recall's query embedding failed: {e}")))??;
+        let embed_ms = embed_started.elapsed().as_millis() as u64;
 
+        let search_started = Instant::now();
         let (queries, vars, row) =
             vector_recall::queries(self.vector_recall, k, &qv, &model, &ctx.actor, now);
         let docs = self
             .graph
             .read_until(&queries, &vars, &row, k, "id")
             .await?;
+        let search_ms = search_started.elapsed().as_millis() as u64;
         // A belief matching several rows keeps its highest rank.
         let mut best: HashMap<String, (Chunk, f64)> = HashMap::new();
         for d in &docs {
@@ -246,9 +282,31 @@ impl MemWriter {
             best.insert(id, (chunk, rank));
         }
         let returned = ranked(best.into_values().collect(), k);
-        if self.record_retrieval_provenance && !returned.is_empty() {
+        let provenance_recorded = self.record_retrieval_provenance && !returned.is_empty();
+        if provenance_recorded {
             self.record_retrieval(ctx, &returned).await?;
         }
+        let top_score = returned.iter().map(|c| f64::from(c.score)).reduce(f64::max);
+        let min_score = returned.iter().map(|c| f64::from(c.score)).reduce(f64::min);
+        let (query_text, query_truncated) = truncate_query(&q.text, MAX_LOGGED_QUERY_CHARS);
+        info!(
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            ranking = "similarity",
+            mode = self.vector_recall.mode.as_str(),
+            floor = self.vector_recall.floor,
+            k = k as u64,
+            hits = returned.len() as u64,
+            zero_hit = returned.is_empty(),
+            top_score = top_score,
+            min_score = min_score,
+            embed_ms = embed_ms,
+            search_ms = search_ms,
+            provenance_recorded = provenance_recorded,
+            query_text = query_text,
+            query_truncated = query_truncated,
+            "mem.recall"
+        );
         Ok(returned)
     }
 
@@ -256,10 +314,11 @@ impl MemWriter {
     /// scoped beliefs via `select-for-context`, sorted by score descending, then id
     /// ascending.
     async fn recall_fallback(&self, ctx: &RunContext, budget: ContextBudget) -> Result<Vec<Chunk>> {
+        let started = Instant::now();
         let now = ctx.occurred_at;
         let mut scored = self.scored_for_context(&ctx.actor, now).await?;
         scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.0.cmp(&b.0.0)));
-        Ok(scored
+        let chunks: Vec<Chunk> = scored
             .into_iter()
             .take(budget.max_chunks)
             .map(|(id, text, _)| Chunk {
@@ -267,7 +326,18 @@ impl MemWriter {
                 text,
                 score: 0.0,
             })
-            .collect())
+            .collect();
+        info!(
+            run_id = %ctx.run_id,
+            actor = %ctx.actor,
+            ranking = "salience",
+            k = budget.max_chunks as u64,
+            hits = chunks.len() as u64,
+            zero_hit = chunks.is_empty(),
+            search_ms = started.elapsed().as_millis() as u64,
+            "mem.recall"
+        );
+        Ok(chunks)
     }
 }
 
@@ -290,7 +360,7 @@ impl EpistemicReader for MemWriter {
             tql::believed_chunks_read(point, &ctx.actor)
         });
         if let Some(read) = as_of_read {
-            return self.recall_as_of(read, budget).await;
+            return self.recall_as_of(ctx, read, budget).await;
         }
         // Present-state: TypeDB's vector search with an embedder, else the
         // non-vector fallback.
@@ -394,5 +464,21 @@ fn decay_of(d: &Value, now: DateTime) -> f64 {
     match dt_field(d, "la") {
         Some(la) => recency_decay(la, now, DEFAULT_HALF_LIFE_HOURS),
         None => 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_query_respects_char_boundaries_and_limit() {
+        assert_eq!(truncate_query("", 4), ("", false));
+        assert_eq!(truncate_query("abcd", 4), ("abcd", false));
+        assert_eq!(truncate_query("abcde", 4), ("abcd", true));
+        // Multi-byte UTF-8 characters never panic or split mid-codepoint.
+        assert_eq!(truncate_query("αβγδε", 3), ("αβγ", true));
+        assert_eq!(truncate_query("🦀🚀✨", 3), ("🦀🚀✨", false));
+        assert_eq!(truncate_query("🦀🚀✨🔥", 2), ("🦀🚀", true));
     }
 }

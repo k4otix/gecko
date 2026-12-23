@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["stdio", "cyber", "real-embedder"]
-stdio = ["dep:clap", "dep:tracing-subscriber", "rmcp/transport-io"]
+stdio = ["dep:clap", "gecko-runtime/logging", "rmcp/transport-io"]
 cyber = ["gecko-runtime/cyber"]
 real-embedder = ["gecko-runtime/real-embedder"]
 
@@ -23,7 +23,6 @@ toml = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["env"], optional = true }
-tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }

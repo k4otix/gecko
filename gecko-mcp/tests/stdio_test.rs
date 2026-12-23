@@ -630,3 +630,110 @@ async fn the_read_tools_list_and_answer_over_stdio() {
     assert_eq!(blast["dependents"], json!([]), "{blast}");
     client.cancel().await.expect("client closes");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_file_writes_jsonl_for_tool_calls_recalls_and_writes() {
+    let rig = Rig::with(Settings {
+        actor: Some("agent:dogfood".to_string()),
+        mcp: Some("allow_writes = true".to_string()),
+        ..Settings::default()
+    });
+    let db = TestDb::new("mcp_jsonl");
+    setup(&rig, &db).await;
+
+    let log_dir = tempfile::tempdir().expect("log dir");
+    let log_path = log_dir.path().join("mcp.jsonl");
+    let secret_belief = "SECRET_BELIEF_BODY_NEVER_IN_LOGS";
+    let client = spawn_mcp_with(
+        &rig,
+        &db.name,
+        &["--log-file", log_path.to_str().expect("utf8 path")],
+        &[("RUST_LOG", "info")],
+    )
+    .await;
+
+    let derived = success(
+        &call(
+            &client,
+            "derive",
+            json!({"text": secret_belief, "visibility": "team"}),
+        )
+        .await,
+    );
+    let _ = success(&call(&client, "recall", json!({"text": "find my belief"})).await);
+    let refused = call(
+        &client,
+        "derive",
+        json!({"text": "not allowed", "method": "human-assertion"}),
+    )
+    .await;
+    assert_eq!(error_code(&refused), "ENTRENCHMENT_VIOLATION");
+    client.cancel().await.expect("client closes");
+
+    let raw = std::fs::read_to_string(&log_path).expect("read jsonl log");
+    assert!(
+        !raw.contains(secret_belief),
+        "belief text must not leak into JSONL logs: {raw}"
+    );
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+
+    let derive_write = records
+        .iter()
+        .find(|r| r["message"] == "mem.write" && r["fields"]["op"] == "derive")
+        .expect("mem.write for derive");
+    assert_eq!(derive_write["fields"]["id"], derived["id"]);
+    assert_eq!(derive_write["fields"]["ok"], true);
+    assert_eq!(derive_write["fields"]["visibility"], "team");
+    assert_eq!(derive_write["span"]["database"], db.name.as_str());
+    assert_eq!(derive_write["span"]["actor"], "agent:dogfood");
+    assert_eq!(derive_write["span"]["tool"], "derive");
+
+    let recall_event = records
+        .iter()
+        .find(|r| r["message"] == "mem.recall")
+        .expect("mem.recall event");
+    assert_eq!(recall_event["fields"]["ranking"], "similarity");
+    assert_eq!(recall_event["fields"]["query_text"], "find my belief");
+    assert_eq!(recall_event["fields"]["query_truncated"], false);
+    assert_eq!(recall_event["span"]["tool"], "recall");
+
+    let refused_call = records
+        .iter()
+        .find(|r| {
+            r["message"] == "mcp.tool_call"
+                && r["fields"]["tool"] == "derive"
+                && r["fields"]["ok"] == false
+        })
+        .expect("refused mcp.tool_call");
+    assert_eq!(
+        refused_call["fields"]["error_code"],
+        "ENTRENCHMENT_VIOLATION"
+    );
+    assert_eq!(refused_call["fields"]["actor"], "agent:dogfood");
+    assert_eq!(refused_call["fields"]["database"], db.name.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_log_file_refuses_startup_with_nothing_on_stdout() {
+    let rig = Rig::new();
+    let out = command(
+        &rig,
+        "unused_db",
+        &["--log-file", "relative/mcp.jsonl"],
+        &[],
+    )
+    .output()
+    .await
+    .expect("run gecko-mcp");
+    assert!(!out.status.success(), "must refuse relative --log-file");
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay empty: {:?}",
+        out.stdout
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--log-file"), "stderr: {stderr}");
+}

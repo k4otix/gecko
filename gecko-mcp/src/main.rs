@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use gecko_mcp::{GeckoMcp, McpConfig, validate_database_name, validate_startup};
 use gecko_runtime::config::PathEnv;
+use gecko_runtime::logging::init_subscriber;
 use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, RuntimeError, TlsMode};
 use rmcp::ServiceExt;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +52,10 @@ struct Cli {
     /// Absolute path to a CA certificate for TLS; needs `--tls`
     #[arg(long, requires = "tls")]
     ca_cert: Option<PathBuf>,
+
+    /// Absolute path to an append-only JSONL log file
+    #[arg(long, env = "GECKO_LOG_FILE")]
+    log_file: Option<PathBuf>,
 }
 
 /// Maps the `--tls` flag (and optional `--ca-cert`) to a [`TlsMode`].
@@ -67,14 +71,11 @@ fn tls_mode(tls: bool, ca_cert: Option<&Path>) -> TlsMode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
     let cli = Cli::parse();
+    if let Err(e) = init_subscriber(cli.log_file.as_deref()) {
+        eprintln!("gecko-mcp: {e}");
+        return ExitCode::FAILURE;
+    }
     match serve(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

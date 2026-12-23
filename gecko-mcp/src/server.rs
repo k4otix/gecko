@@ -2,6 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gecko_runtime::policy::{AllowedRoots, CheckedDir};
 use gecko_runtime::{
@@ -16,14 +17,20 @@ use gecko_runtime::{
 };
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, JsonObject, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_router};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
+use tracing::{Instrument, info, info_span, warn};
 
 #[cfg(feature = "cyber")]
 mod cyber;
@@ -1184,12 +1191,138 @@ impl GeckoMcp {
     }
 }
 
-#[tool_handler(router = self.tool_router)]
+/// Summary extracted from a completed MCP tool call for structured logging.
+#[derive(Debug, PartialEq, Eq)]
+struct ToolCallSummary {
+    ok: bool,
+    error_code: Option<String>,
+    notes_count: usize,
+    result_bytes: usize,
+}
+
+/// Extracts status, error code, note count and byte size from an MCP tool response.
+fn summarize_tool_result(res: &Result<CallToolResponse, ErrorData>) -> ToolCallSummary {
+    match res {
+        Err(_) => ToolCallSummary {
+            ok: false,
+            error_code: Some("MCP_PROTOCOL_ERROR".to_string()),
+            notes_count: 0,
+            result_bytes: 0,
+        },
+        Ok(CallToolResponse::Complete(result)) => {
+            let ok = !result.is_error.unwrap_or(false);
+            let mut result_bytes = 0usize;
+            let mut first_text: Option<&str> = None;
+            for block in &result.content {
+                if let Some(text) = block.as_text() {
+                    result_bytes += text.text.len();
+                    if first_text.is_none() {
+                        first_text = Some(text.text.as_str());
+                    }
+                }
+            }
+            let parsed = first_text.and_then(|t| serde_json::from_str::<Value>(t).ok());
+            let error_code = if ok {
+                None
+            } else {
+                parsed
+                    .as_ref()
+                    .and_then(|v| v.get("error")?.get("code")?.as_str().map(str::to_owned))
+            };
+            let notes_count = parsed
+                .as_ref()
+                .and_then(|v| v.get("notes")?.as_array().map(Vec::len))
+                .unwrap_or(0);
+            ToolCallSummary {
+                ok,
+                error_code,
+                notes_count,
+                result_bytes,
+            }
+        }
+        Ok(_) => ToolCallSummary {
+            ok: true,
+            error_code: None,
+            notes_count: 0,
+            result_bytes: 0,
+        },
+    }
+}
+
 impl ServerHandler for GeckoMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("gecko-mcp", env!("CARGO_PKG_VERSION")))
             .with_instructions(self.instructions())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult {
+            tools: self.tool_router.list_all(),
+            ..Default::default()
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tool_name = request.name.to_string();
+        let run_id = self.session.run_id().to_string();
+        let actor = self.db.actor().as_str().to_string();
+        let database = self.db.name().to_string();
+        let span = info_span!(
+            "mcp",
+            tool = %tool_name,
+            run_id = %run_id,
+            actor = %actor,
+            database = %database,
+        );
+        let started = Instant::now();
+        let res = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .instrument(span.clone())
+            .await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let summary = summarize_tool_result(&res);
+        let _entered = span.enter();
+        if summary.ok {
+            info!(
+                tool = %tool_name,
+                run_id = %run_id,
+                actor = %actor,
+                database = %database,
+                duration_ms = duration_ms,
+                ok = true,
+                notes_count = summary.notes_count as u64,
+                result_bytes = summary.result_bytes as u64,
+                "mcp.tool_call"
+            );
+        } else {
+            warn!(
+                tool = %tool_name,
+                run_id = %run_id,
+                actor = %actor,
+                database = %database,
+                duration_ms = duration_ms,
+                ok = false,
+                error_code = summary.error_code.as_deref(),
+                notes_count = summary.notes_count as u64,
+                result_bytes = summary.result_bytes as u64,
+                "mcp.tool_call"
+            );
+        }
+        res
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
     }
 }
 
@@ -1478,5 +1611,39 @@ mod tests {
         std::fs::remove_dir(path.path()).unwrap();
         let err = sync_checked_bundle(&dead_db(), &path).await.unwrap_err();
         assert_eq!(err.to_envelope().message, BUNDLE_PATH_REFUSED);
+    }
+
+    #[test]
+    fn summarize_tool_result_extracts_status_error_code_and_notes() {
+        let ok = Ok(CallToolResponse::Complete(ok_result(&json!({
+            "id": "mem/bel/1",
+            "notes": ["first note", "second note"]
+        }))));
+        let summary = summarize_tool_result(&ok);
+        assert!(summary.ok);
+        assert_eq!(summary.error_code, None);
+        assert_eq!(summary.notes_count, 2);
+        assert!(summary.result_bytes > 0);
+
+        let err = Ok(CallToolResponse::Complete(err_result(
+            &RuntimeError::EntrenchmentViolation {
+                message: "refused".to_string(),
+            },
+            vec!["one note".to_string()],
+        )));
+        let summary = summarize_tool_result(&err);
+        assert!(!summary.ok);
+        assert_eq!(
+            summary.error_code.as_deref(),
+            Some("ENTRENCHMENT_VIOLATION")
+        );
+        assert_eq!(summary.notes_count, 1);
+
+        let proto: Result<CallToolResponse, ErrorData> =
+            Err(ErrorData::invalid_params("tool not found", None));
+        let summary = summarize_tool_result(&proto);
+        assert!(!summary.ok);
+        assert_eq!(summary.error_code.as_deref(), Some("MCP_PROTOCOL_ERROR"));
+        assert_eq!(summary.result_bytes, 0);
     }
 }

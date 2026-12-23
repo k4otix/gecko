@@ -27,6 +27,9 @@ schema = [
     "gecko-extension-api/schema",
     "cyber-gecko?/schema",
 ]
+# Process-wide tracing subscriber setup with an optional append-only JSONL file sink,
+# shared by the long-lived binary hosts (`gecko-mcp` and `gecko-server`).
+logging = ["dep:tracing-subscriber"]
 
 [dependencies]
 gecko-engine = { path = "../core/gecko-engine" }
@@ -37,6 +40,7 @@ cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
 tokio = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
