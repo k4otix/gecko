@@ -351,6 +351,7 @@ async fn vector_recall_keeps_each_beliefs_best_rank() {
             serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.87 }),
             serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 1.0, "sim": 0.88 }),
             serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 2.0, "sim": 0.87 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.87 }),
         ],
         ..Default::default()
     });
