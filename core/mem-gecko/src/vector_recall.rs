@@ -3,7 +3,8 @@
 //!
 //! Every query matches only beliefs whose `embedding-model` is the recalling
 //! embedder's, passes them through `gate`, and fetches each one's
-//! `retrieval-score` for the rank the reader orders by.
+//! `retrieval-score`, from which the reader adds a bounded boost to the similarity it
+//! orders by.
 //!
 //! - [`RecallMode::Ladder`] runs a threshold ladder in one read transaction, each rung
 //!   one gated query, until a rung yields `k` distinct beliefs.
