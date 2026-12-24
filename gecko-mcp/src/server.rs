@@ -809,8 +809,11 @@ impl GeckoMcp {
         )
     }
 
-    /// Recalls beliefs. With the semantic index enabled, the beliefs most similar
-    /// to `text`; without it, the most recent and salient, whatever `text` says.
+    /// Recalls beliefs. With the semantic index enabled, beliefs similar to `text`,
+    /// each with its similarity as `score`. They are ordered by salience and recency,
+    /// not by `score`, and cut to `max_chunks` in that order, so the closest match may
+    /// not be first and a low `max_chunks` can leave it out. Without the index, the
+    /// most recent and salient beliefs, whatever `text` says.
     /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
     /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
     /// A similarity recall with at least one result is recorded in the graph when
@@ -1068,10 +1071,12 @@ impl GeckoMcp {
     /// Replaces a belief with a new one at the tier of `method`
     /// (`llm-synthesis`, the default, or `external-tool`); a belief of a higher
     /// tier, such as one a human stated, is refused, and so is replacing a
-    /// `tool-derived` belief with the default method: pass `external-tool`. With the
-    /// default `world-change` mode the old belief stays valid up to this call, so a
-    /// supersede soon after a derive is a world change, not a correction: pass
-    /// `mode: "correction"` to replace the belief from its start.
+    /// `tool-derived` belief with the default method. Pass `external-tool` only when
+    /// the new belief is a tool's direct output; to dispute a belief of a higher tier
+    /// with your own conclusion, `contest` it. With the default `world-change` mode
+    /// the old belief stays valid up to this call, so a supersede soon after a derive
+    /// is a world change, not a correction: pass `mode: "correction"` to replace the
+    /// belief from its start.
     #[tool(
         input_schema = schema_for_type::<SupersedeInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
