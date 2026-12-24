@@ -1,6 +1,7 @@
 //! Present-state recall from TypeDB's native vector search: both modes return the
-//! winning rung's gated, model-matched pool ordered rank → similarity → id, which a
-//! brute-force cosine over the stored vectors confirms.
+//! winning rung's gated, model-matched pool ordered by similarity plus a small boost
+//! for confidence and recency, which a brute-force cosine over the stored vectors
+//! confirms.
 
 use std::sync::Arc;
 
@@ -21,10 +22,11 @@ const WRITTEN: &str = "2026-01-01T00:00:00Z";
 /// When every recall runs.
 const RECALLED: &str = "2026-01-02T00:00:00Z";
 
-/// Distinct beliefs of agent-1, each with its confidence (and so its rank).
+/// Distinct beliefs of agent-1, each with its confidence (and so its boost). The most
+/// similar to the brute-force query is among the least confident.
 const TEXTS: [(&str, f64); 8] = [
-    ("credential dumping from process memory", 0.3),
-    ("lateral movement over remote services", 0.9),
+    ("credential dumping from process memory", 0.9),
+    ("lateral movement over remote services", 0.3),
     ("scheduled task persistence", 0.5),
     ("phishing with malicious attachments", 0.7),
     ("data exfiltration over DNS", 0.4),
@@ -114,8 +116,9 @@ fn rungs(floor: f64) -> Vec<f64> {
 /// Seeds `TEXTS` for agent-1 plus one private belief of agent-2's holding the query
 /// text (the nearest vector overall, which the gate hides from agent-1), recalls
 /// `query` as agent-1 under `recall`, and compares with brute force over agent-1's
-/// beliefs: the winning rung's pool (or the top k for topk), ordered rank → similarity
-/// → id, truncated to `k`. Returns how many beliefs recall returned.
+/// beliefs: the winning rung's pool (or the top k for topk), ordered by similarity plus
+/// boost, then similarity, then id, truncated to `k`. Returns how many beliefs recall
+/// returned.
 async fn recall_matches_brute_force(recall_as: VectorRecall, k: usize) -> usize {
     let fx = Fixture::new().await;
     let w = native_writer(&fx, recall_as);
@@ -160,10 +163,12 @@ async fn recall_matches_brute_force(recall_as: VectorRecall, k: usize) -> usize 
                 .collect()
         }
     };
-    // Every belief was written and is recalled at the same instants, so the decay is
-    // shared and rank orders as `1 + confidence` does.
+    // Every belief is a day old, so `act` is (1 + confidence) * 0.5^(1/7), and the boost
+    // 0.05 * act / 2 is 0.022643 * (1 + confidence).
+    let key = |o: &(String, f32, f64)| f64::from(o.1) + 0.022643 * (1.0 + o.2);
     pool.sort_by(|a, b| {
-        b.2.total_cmp(&a.2)
+        key(b)
+            .total_cmp(&key(a))
             .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.0.cmp(&b.0))
     });
@@ -249,37 +254,28 @@ async fn a_belief_from_another_model_is_not_recalled() {
 }
 
 #[tokio::test]
-async fn recall_orders_by_rank_then_similarity_then_id() {
+async fn recall_orders_by_similarity_then_confidence_then_id() {
     let fx = Fixture::new().await;
     let w = native_writer(&fx, VectorRecall::default());
     let (near, far) = ("t one", "something else entirely");
     assert!(
-        sim(near, near) > sim(near, far),
-        "the near text is the more similar"
+        sim(near, near) > sim(near, far) + 0.05,
+        "the near text is closer by more than the largest boost"
     );
-    let low_sim_top_rank = write(&w, "agent-1", belief(far, 0.95)).await;
-    let top_sim_high_rank = write(&w, "agent-1", belief(near, 0.9)).await;
-    // Written first, so its id is the smallest of the three that share a rank.
-    let low_sim = write(&w, "agent-1", belief(far, 0.8)).await;
+    let far_sure = write(&w, "agent-1", belief(far, 0.95)).await;
+    let near_unsure = write(&w, "agent-1", belief(near, 0.1)).await;
+    let near_sure = write(&w, "agent-1", belief(near, 0.9)).await;
     let mut tied = [
-        write(&w, "agent-1", belief(near, 0.8)).await,
-        write(&w, "agent-1", belief(near, 0.8)).await,
+        write(&w, "agent-1", belief(near, 0.5)).await,
+        write(&w, "agent-1", belief(near, 0.5)).await,
     ];
     tied.sort_by(|a, b| a.0.cmp(&b.0));
-    assert!(low_sim.0 < tied[0].0, "ids are minted in write order");
 
     let got = recall(&w, near, 5).await;
     assert_eq!(
         ids(&got),
-        [
-            &low_sim_top_rank,
-            &top_sim_high_rank,
-            &tied[0],
-            &tied[1],
-            &low_sim
-        ]
-        .map(|m| m.0.clone()),
-        "rank first, then similarity, then id"
+        [&near_sure, &tied[0], &tied[1], &near_unsure, &far_sure].map(|m| m.0.clone()),
+        "similarity first, then confidence, then id"
     );
     fx.drop_db().await;
 }
