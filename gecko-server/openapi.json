@@ -5696,7 +5696,7 @@
         "oneOf": [
           {
             "const": "similarity",
-            "description": "By rank among the beliefs most similar to the recall's text, through\nTypeDB's vector search.",
+            "description": "By similarity to the recall's text, through TypeDB's vector search; salience\nand recency decide only between close matches.",
             "type": "string"
           },
           {

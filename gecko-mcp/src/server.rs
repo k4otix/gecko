@@ -810,10 +810,10 @@ impl GeckoMcp {
     }
 
     /// Recalls beliefs. With the semantic index enabled, beliefs similar to `text`,
-    /// each with its similarity as `score`. They are ordered by salience and recency,
-    /// not by `score`, and cut to `max_chunks` in that order, so the closest match may
-    /// not be first and a low `max_chunks` can leave it out. Without the index, the
-    /// most recent and salient beliefs, whatever `text` says.
+    /// closest first, each with its similarity as `score`. Salience and recency decide
+    /// only between close matches, so a `score` can be up to 0.05 above one listed
+    /// before it. Without the index, the most recent and salient beliefs, whatever
+    /// `text` says.
     /// With `as_of`/`known_at`, the beliefs held at that time, which `text` does not
     /// rank. The result's `ranking` (`similarity`, `salience` or `time`) says which.
     /// A similarity recall with at least one result is recorded in the graph when
