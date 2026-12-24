@@ -1684,7 +1684,7 @@ pub(crate) fn rule_precision(
 /// Precision = TP / (TP + FP); `None` when there are no positives to score.
 fn precision_ratio(c: &VerdictCounts) -> Option<f64> {
     let denom = c.true_positives + c.false_positives;
-    (denom > 0).then(|| c.true_positives as f64 / denom as f64)
+    (denom > 0).then_some(c.true_positives as f64 / denom as f64)
 }
 
 // ── argument + graph helpers ────────────────────────────────────────────────
@@ -2784,7 +2784,7 @@ mod tests {
 
         fn ratio(c: &VerdictCounts) -> Option<f64> {
             let denom = c.true_positives + c.false_positives;
-            (denom > 0).then(|| c.true_positives as f64 / denom as f64)
+            (denom > 0).then_some(c.true_positives as f64 / denom as f64)
         }
 
         fn sum<'a>(it: impl Iterator<Item = &'a VerdictCounts>) -> (u64, u64, u64) {

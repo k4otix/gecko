@@ -436,7 +436,7 @@ impl GeckoRuntime {
         };
         // Refused before any disk access or event: the id is both the URL path and
         // the cache directory name.
-        config::validate_model_id(&model_id).map_err(&refuse)?;
+        config::validate_model_id(&model_id).map_err(refuse)?;
         // The placeholder names no upstream revision to fetch.
         if model_id.contains("<revision>") {
             return Err(refuse(format!(

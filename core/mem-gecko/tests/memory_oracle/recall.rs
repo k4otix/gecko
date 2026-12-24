@@ -21,9 +21,9 @@ use crate::model::{FRESH, Model, T};
 use crate::reads::{R, ReadError, actors, bix_str};
 
 /// The cosine similarity between the recall query and the i-th model belief's
-/// embedding; repeats make ties. None sits near a ladder rung (a multiple of 0.05), so
-/// `f32` rounding never moves a belief across one.
-const SIMS: [f64; 4] = [0.92, 0.52, 0.52, 0.12];
+/// embedding; repeats make ties, and 0.92 and 0.91 are a close pair. None sits near a
+/// ladder rung (a multiple of 0.05), so `f32` rounding never moves a belief across one.
+const SIMS: [f64; 8] = [0.92, 0.52, 0.52, 0.12, 0.91, 0.52, 0.52, 0.12];
 
 /// The width of a stored `belief-embedding`.
 const DIM: usize = 1024;
@@ -217,31 +217,24 @@ pub fn chunk_ids(ids: &IdMap, chunks: &[gecko_extension_api::Chunk], what: &str)
     Ok(got)
 }
 
-/// `x` ranks strictly above `y` on the inputs rank is monotone in: salience and
-/// `last-access` both at least `y`'s, one strictly.
-fn dominates(model: &Model, x: usize, y: usize) -> bool {
-    let (a, b) = (&model.beliefs[x], &model.beliefs[y]);
-    a.salience >= b.salience
-        && a.last_access >= b.last_access
-        && (a.salience > b.salience || a.last_access > b.last_access)
-}
-
 fn same_rank_inputs(model: &Model, x: usize, y: usize) -> bool {
     let (a, b) = (&model.beliefs[x], &model.beliefs[y]);
     a.salience == b.salience && a.last_access == b.last_access
 }
 
-/// `first` may come before `second` in the writer's order (rank, then similarity,
-/// then id ascending).
+/// `first` may come before `second`. More than 0.05 apart in similarity, the closer goes
+/// first. Otherwise `second` must not be at least `first`'s equal on similarity, salience
+/// and last access and better on one; equal on all three, the smaller id goes first.
 fn may_precede(model: &Model, ids: &IdMap, first: usize, second: usize) -> bool {
-    if dominates(model, second, first) {
-        return false;
-    }
-    if !same_rank_inputs(model, first, second) {
-        return true;
-    }
     let (sf, ss) = (sim(first), sim(second));
-    sf > ss || (sf == ss && ids.beliefs[first].0 < ids.beliefs[second].0)
+    if (sf - ss).abs() > 0.05 {
+        return sf > ss;
+    }
+    if sf == ss && same_rank_inputs(model, first, second) {
+        return ids.beliefs[first].0 < ids.beliefs[second].0;
+    }
+    let (a, b) = (&model.beliefs[first], &model.beliefs[second]);
+    !(ss >= sf && b.salience >= a.salience && b.last_access >= a.last_access)
 }
 
 /// The pool the ladder answers `k` from: the gated beliefs at or above the first rung
@@ -351,19 +344,19 @@ pub async fn recall_checks(
             }) {
                 cov.hit(Trigger::VectorRecallRankTie);
             }
-            for w2 in got.windows(2) {
-                if !may_precede(model, ids, w2[0], w2[1]) {
-                    return Err(mismatch(format!(
-                        "{what}: {} before {} breaks the order: {got:?}",
-                        w2[0], w2[1]
-                    )));
-                }
-            }
-            if let Some(&last) = got.last() {
-                for &c in pool.difference(&set) {
-                    if !may_precede(model, ids, last, c) {
+            // `may_precede` is not transitive, so every pair is checked, not only neighbours.
+            for (i, &a) in got.iter().enumerate() {
+                for &b in &got[i + 1..] {
+                    if !may_precede(model, ids, a, b) {
                         return Err(mismatch(format!(
-                            "{what}: omitted {c} ranks above returned {last}"
+                            "{what}: {a} before {b} breaks the order: {got:?}"
+                        )));
+                    }
+                }
+                for &c in pool.difference(&set) {
+                    if !may_precede(model, ids, a, c) {
+                        return Err(mismatch(format!(
+                            "{what}: omitted {c} ranks above returned {a}"
                         )));
                     }
                 }

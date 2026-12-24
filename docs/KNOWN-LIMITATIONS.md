@@ -334,12 +334,23 @@ still sets `[semantic_index] dir`, `backend` or `path` fails every command, `dat
   `recall_floor`, which defaults to `0.55` for `candle` and `-1.0` for `stub`; the stub's
   similarities for a matching short query sit near 0.3, so a higher stub floor drops real
   matches. A recall with fewer than `k` beliefs above the floor returns fewer than `k`.
+- **Similarity decides the order.** Recall orders beliefs by the key
+  `similarity + 0.05 * clamp(act / 2, 0, 1)`, then by similarity, then by id, and cuts to
+  `max_chunks` in that order; `act` is salience plus base activation, decayed by age. A
+  belief at least 0.05 closer is never ranked below another. `score` is the raw
+  similarity, so scores can run out of order, by less than 0.05. The weight was checked
+  with `bge-large` only. A belief with no confidence counts as salience 0.5, so a
+  standing one loses close calls to newer, more confident beliefs: it sits 0.047 below a
+  new belief of confidence 0.95 at 30 days old, and at most 0.04875 below.
 - **The ladder costs reads on stock rc1.** The default `recall_mode = "ladder"` asks the
   search at thresholds 0.80 down to the floor in steps of 0.05, in one read transaction,
   and stops at the first rung with `k` distinct gated beliefs. An off-topic `candle`
   query walks every rung down to the floor, and each rung gates what it finds. `topk`
-  asks once with `sort`/`limit` over the floor, which is exact but gates every match above
-  the floor; it stays opt-in until TypeDB ships a banded top-k.
+  asks once with `sort`/`limit` over the floor, which is exact for the `k` most similar
+  beliefs, not for the final order, and gates every match above the floor; it stays opt-in
+  until TypeDB ships a banded top-k. In both modes the boost is added only to the beliefs
+  the search returned, so an omitted belief's key can exceed the last returned one's, by
+  at most 0.05.
 - **After an embedder or revision change recall returns fewer or no results** until
   `gecko index rebuild`. Recall skips a belief whose `embedding-model` differs from the
   configured one, and a pinned-revision bump changes the model id. `doctor` warns
@@ -516,10 +527,10 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   make no such pre-read.
 - **Native recall reads one snapshot.** The search, the gate and the retrieval score run in
   one read transaction, so no candidate sees a different supersede state from another;
-  ties order by similarity then id,
+  equal keys order by similarity, then id,
   only the returned chunks get a `retrieval-event`, and a zero-chunk budget reads and
   writes nothing (`ladder_recall_is_the_gated_ranked_pool`,
-  `recall_orders_by_rank_then_similarity_then_id`,
+  `recall_orders_by_similarity_then_confidence_then_id`,
   `recall_records_only_returned_chunks`, `zero_chunk_recall_reads_and_writes_nothing`).
 - **Entity resolution reads the world at now.** `MemWriter::canonical_entity` follows
   `canonical-entity-at` at the current time, so a resolution whose world change is not yet

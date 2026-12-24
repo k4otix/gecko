@@ -54,8 +54,8 @@ pub struct RecallChunk {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecallRanking {
-    /// By rank among the beliefs most similar to the recall's text, through
-    /// TypeDB's vector search.
+    /// By similarity to the recall's text, through TypeDB's vector search; salience
+    /// and recency decide only between close matches.
     Similarity,
     /// By recency and salience, without reading the text: semantic recall is
     /// disabled.

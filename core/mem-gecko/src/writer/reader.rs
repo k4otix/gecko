@@ -36,6 +36,10 @@ pub(crate) fn truncate_query(text: &str, max_chars: usize) -> (&str, bool) {
 /// currently read.
 pub(super) const DEFAULT_HALF_LIFE_HOURS: f64 = 168.0;
 
+/// The most that salience and recency add to a belief's similarity in the order of
+/// vector recall, so they settle only close matches.
+const MAX_RANK_BOOST: f64 = 0.05;
+
 /// A similarity clamped to the cosine range `[-1, 1]` the schema's
 /// `similarity-score` allows (an `f32` cosine can land just outside), or `None` when
 /// it is not finite and so has no place in that range.
@@ -222,7 +226,7 @@ impl MemWriter {
     /// Present-state recall from TypeDB's vector search, as the writer's
     /// [`VectorRecall`](crate::VectorRecall) says. Every query matches only beliefs
     /// embedded by this embedder's model and gates them, all in one read transaction;
-    /// the winning query's beliefs are ordered by rank, then similarity, both
+    /// the winning query's beliefs are ordered by [`rank_key`], then similarity, both
     /// descending, then id ascending, and truncated to budget. Only the returned
     /// chunks are recorded.
     async fn recall_vector(
@@ -255,7 +259,7 @@ impl MemWriter {
             .read_until(&queries, &vars, &row, k, "id")
             .await?;
         let search_ms = search_started.elapsed().as_millis() as u64;
-        // A belief matching several rows keeps its highest rank.
+        // A belief matching several rows keeps its highest key.
         let mut best: HashMap<String, (Chunk, f64)> = HashMap::new();
         for d in &docs {
             let id = required_str(d, "id")?;
@@ -267,10 +271,11 @@ impl MemWriter {
                     "recall's vector search returned `{id}` with no finite similarity"
                 )));
             };
-            let rank = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
+            let act = f64_field(d, "act").unwrap_or(0.0) * decay_of(d, now);
+            let key = rank_key(sim, act);
             if best
                 .get(&id)
-                .is_some_and(|(_, r)| r.total_cmp(&rank).is_ge())
+                .is_some_and(|(_, best_key)| best_key.total_cmp(&key).is_ge())
             {
                 continue;
             }
@@ -279,7 +284,7 @@ impl MemWriter {
                 text: str_field(d, "title"),
                 score: sim,
             };
-            best.insert(id, (chunk, rank));
+            best.insert(id, (chunk, key));
         }
         let returned = ranked(best.into_values().collect(), k);
         let provenance_recorded = self.record_retrieval_provenance && !returned.is_empty();
@@ -438,11 +443,21 @@ impl EpistemicReader for MemWriter {
     }
 }
 
-/// `scored` ordered by rank, then similarity, both descending, then id ascending, and
+/// The key vector recall orders by: the similarity `sim` plus a boost of at most
+/// [`MAX_RANK_BOOST`] from `act`, the belief's salience and activation decayed by age.
+/// The schema puts no range on salience or activation, so the boost is clamped, and a
+/// non-finite `act` adds nothing.
+fn rank_key(sim: f32, act: f64) -> f64 {
+    let act = if act.is_finite() { act } else { 0.0 };
+    f64::from(sim) + MAX_RANK_BOOST * (act / 2.0).clamp(0.0, 1.0)
+}
+
+/// `scored` ordered by key, then similarity, both descending, then id ascending, and
 /// truncated to `k`.
 fn ranked(mut scored: Vec<(Chunk, f64)>, k: usize) -> Vec<Chunk> {
-    scored.sort_by(|(a, ar), (b, br)| {
-        br.total_cmp(ar)
+    scored.sort_by(|(a, a_key), (b, b_key)| {
+        b_key
+            .total_cmp(a_key)
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.id.0.cmp(&b.id.0))
     });
@@ -470,6 +485,7 @@ fn decay_of(d: &Value, now: DateTime) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn truncate_query_respects_char_boundaries_and_limit() {
@@ -480,5 +496,30 @@ mod tests {
         assert_eq!(truncate_query("αβγδε", 3), ("αβγ", true));
         assert_eq!(truncate_query("🦀🚀✨", 3), ("🦀🚀✨", false));
         assert_eq!(truncate_query("🦀🚀✨🔥", 2), ("🦀🚀", true));
+    }
+
+    #[test]
+    fn rank_key_adds_a_twentieth_of_half_the_activation() {
+        for (act, want) in [
+            (1.95, 0.54875),
+            (1.0, 0.525),
+            (3.0, 0.55),
+            (-1.0, 0.5),
+            (f64::NAN, 0.5),
+            (f64::INFINITY, 0.5),
+            (f64::NEG_INFINITY, 0.5),
+        ] {
+            assert_eq!(rank_key(0.5, act), want, "act {act}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::prop::prop_config(256))]
+
+        #[test]
+        fn rank_key_boosts_by_at_most_a_twentieth(sim in -1.0f32..=1.0, act in any::<f64>()) {
+            let (s, key) = (f64::from(sim), rank_key(sim, act));
+            prop_assert!(s <= key && key <= s + 0.05, "{s} {act} {key}");
+        }
     }
 }

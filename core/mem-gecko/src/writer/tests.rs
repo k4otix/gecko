@@ -259,26 +259,31 @@ fn ids(chunks: &[gecko_extension_api::Chunk]) -> Vec<&str> {
 #[tokio::test]
 async fn vector_recall_orders_ties_by_similarity_then_id() {
     let store = Arc::new(RecordingGraphStore {
-        read_reply: [("mem/bel/c", 0.5), ("mem/bel/b", 0.9), ("mem/bel/a", 0.9)]
-            .iter()
-            .map(|(id, sim)| serde_json::json!({ "id": id, "title": "t", "act": 1.0, "sim": sim }))
-            .collect(),
+        // Every key is exactly 0.53125: 0.5 + 0.05 * 1.25 / 2, and 0.53125 with no boost.
+        read_reply: [
+            ("mem/bel/c", 0.53125, 0.0),
+            ("mem/bel/a", 0.5, 1.25),
+            ("mem/bel/b", 0.53125, 0.0),
+        ]
+        .iter()
+        .map(|(id, sim, act)| serde_json::json!({ "id": id, "title": "t", "act": act, "sim": sim }))
+        .collect(),
         ..Default::default()
     });
     let got = vector_writer(store)
         .recall(&ctx(), present("q"), ContextBudget { max_chunks: 3 })
         .await
         .unwrap();
-    assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b", "mem/bel/c"]);
+    assert_eq!(ids(&got), ["mem/bel/b", "mem/bel/c", "mem/bel/a"]);
 }
 
 #[tokio::test]
 async fn vector_recall_records_only_returned_chunks() {
     let store = Arc::new(RecordingGraphStore {
         read_reply: vec![
-            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.9 }),
-            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9, "sim": 0.8 }),
-            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5, "sim": 0.7 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.80 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 0.9, "sim": 0.79 }),
+            serde_json::json!({ "id": "mem/bel/c", "title": "c", "act": 0.5, "sim": 0.70 }),
         ],
         ..Default::default()
     });
@@ -343,9 +348,10 @@ async fn vector_recall_refuses_a_row_without_a_finite_similarity() {
 async fn vector_recall_keeps_each_beliefs_best_rank() {
     let store = Arc::new(RecordingGraphStore {
         read_reply: vec![
-            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.9 }),
-            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 1.0, "sim": 0.1 }),
-            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 2.0, "sim": 0.9 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.87 }),
+            serde_json::json!({ "id": "mem/bel/b", "title": "b", "act": 1.0, "sim": 0.88 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 2.0, "sim": 0.87 }),
+            serde_json::json!({ "id": "mem/bel/a", "title": "a", "act": 0.2, "sim": 0.87 }),
         ],
         ..Default::default()
     });
@@ -354,7 +360,7 @@ async fn vector_recall_keeps_each_beliefs_best_rank() {
         .await
         .unwrap();
     assert_eq!(ids(&got), ["mem/bel/a", "mem/bel/b"]);
-    assert_eq!(got[0].score, 0.9);
+    assert_eq!(got[0].score, 0.87);
 }
 
 #[tokio::test]
