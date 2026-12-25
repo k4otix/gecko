@@ -421,8 +421,8 @@ mod tests {
             let res = [
                 R::WorldChange { eff },
                 R::DowngradedCorrection { eff },
-                R::Correction { inherit: true },
-                R::Correction { inherit: false },
+                R::Correction { inherit: true, same_claim: false },
+                R::Correction { inherit: false, same_claim: false },
             ][which];
             let want = match res {
                 R::WorldChange { eff } => SupersedeEffect::WorldChange { effective_at: eff },

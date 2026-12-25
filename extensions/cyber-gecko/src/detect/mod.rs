@@ -702,7 +702,10 @@ pub async fn revise_disposition(
             &evidence,
             &[edge],
             &[],
-            Carry { assumptions: true },
+            Carry {
+                assumptions: true,
+                ..Carry::default()
+            },
         )
         .await?;
     Ok(ReviseDispositionReply {
@@ -3403,7 +3406,16 @@ mod tests {
         .expect("promoted");
 
         let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
-        assert_eq!(carried, [Carry { assumptions: true }, Carry::default()]);
+        assert_eq!(
+            carried,
+            [
+                Carry {
+                    assumptions: true,
+                    ..Carry::default()
+                },
+                Carry::default()
+            ]
+        );
     }
 
     #[tokio::test]

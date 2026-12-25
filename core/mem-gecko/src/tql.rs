@@ -533,8 +533,9 @@ pub(crate) enum SupersedeResolution {
     /// A world change at `eff` that found no row starting before it: closes every
     /// current row of old, stored as a correction.
     DowngradedCorrection { eff: DateTime },
-    /// Closes every current row of old; copies them onto new when `inherit`.
-    Correction { inherit: bool },
+    /// Closes every current row of old; copies them onto new when `inherit`, and marks the
+    /// supersession when `same_claim`.
+    Correction { inherit: bool, same_claim: bool },
 }
 
 impl SupersedeResolution {
@@ -558,8 +559,8 @@ impl SupersedeResolution {
 }
 
 /// `supersede`: links old → new with the supersession stamped at the write stamp,
-/// recording its mode (and, for a world change, its effective time), and flips old's
-/// belief-state to "superseded". A world change at `eff` then truncates old's
+/// recording its mode (and, for a world change, its effective time; for a correction of
+/// the same claim, that mark), and flips old's belief-state to "superseded". A world change at `eff` then truncates old's
 /// currently believed row that contains `eff` there and closes its rows from `eff`
 /// on; a correction copies old's currently believed rows onto new when `inherit` is
 /// set, then closes them all. A correction then deletes old's embedding pair, and a
@@ -601,6 +602,12 @@ pub(crate) fn supersession_ops(
             ),
             "has supersession-mode \"correction\"",
         ),
+        SupersedeResolution::Correction {
+            same_claim: true, ..
+        } => (
+            String::new(),
+            "has supersession-mode \"correction\", has same-claim true",
+        ),
         SupersedeResolution::Correction { .. } => {
             (String::new(), "has supersession-mode \"correction\"")
         }
@@ -638,7 +645,7 @@ pub(crate) fn supersession_ops(
             ops.push(close_open_validity_op(old));
             ops.push(drop_embedding_op(old));
         }
-        SupersedeResolution::Correction { inherit } => {
+        SupersedeResolution::Correction { inherit, .. } => {
             if inherit {
                 ops.extend(inherit_validity_ops(old, new_id));
             }

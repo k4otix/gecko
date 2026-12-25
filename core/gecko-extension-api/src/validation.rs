@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use crate::epistemic::DerivationMethod;
+use crate::epistemic::{DerivationMethod, SupersedeMode};
 use crate::ids::{DateTime, MemId};
 
 /// Why `confidence` is refused: outside `[0.0, 1.0]`, or 1.0 for a probabilistic
@@ -38,6 +38,15 @@ pub fn window_refusal(valid_from: DateTime, valid_to: Option<DateTime>) -> Optio
         )),
         _ => None,
     }
+}
+
+/// Why a supersede marked `same_claim` is refused under `mode`: a world change replaces the
+/// claim itself.
+pub fn same_claim_refusal(same_claim: bool, mode: SupersedeMode) -> Option<String> {
+    (same_claim && mode == SupersedeMode::WorldChange).then(|| {
+        "same_claim requires mode 'correction': a 'world-change' replaces the claim itself"
+            .to_string()
+    })
 }
 
 /// Why `ids` is refused: it names one id more than once. `op` and `noun` word it, as
@@ -95,6 +104,20 @@ mod tests {
         assert_eq!(
             rests_on_refusal(&id("r"), &[id("r")]).as_deref(),
             Some("rests_on: r cannot rest on itself")
+        );
+    }
+
+    /// catches: a rule that refuses every mark, or none.
+    #[test]
+    fn same_claim_refuses_a_world_change() {
+        use SupersedeMode::*;
+        assert_eq!(same_claim_refusal(false, Correction), None);
+        assert_eq!(same_claim_refusal(false, WorldChange), None);
+        assert_eq!(same_claim_refusal(true, Correction), None);
+        let refusal = same_claim_refusal(true, WorldChange).unwrap_or_default();
+        assert!(
+            refusal.contains("same_claim") && refusal.contains("world-change"),
+            "{refusal:?}"
         );
     }
 }

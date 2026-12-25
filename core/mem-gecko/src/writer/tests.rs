@@ -7,7 +7,7 @@ use gecko_extension_api::{
     ActorId, BeliefDraft, ContextBudget, DerivationMethod, EpistemicReader, EpistemicWriter,
     ProvenanceSource, RecallQuery, RunContext, Visibility,
 };
-use gecko_extension_api::{ConceptId, GraphReader, GraphWrite, SupersedeMode};
+use gecko_extension_api::{Carry, ConceptId, GraphReader, GraphWrite, SupersedeMode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
@@ -1610,7 +1610,10 @@ fn supersession_ops_record_each_resolution_with_its_row_guard() {
     );
     assert!(!downgraded.contains("effective-at"), "{downgraded}");
     for inherit in [true, false] {
-        let corr = link_of(crate::tql::SupersedeResolution::Correction { inherit });
+        let corr = link_of(crate::tql::SupersedeResolution::Correction {
+            inherit,
+            same_claim: false,
+        });
         assert!(!corr.contains("$eff") && !corr.contains("$vk"), "{corr}");
         assert!(
             corr.contains("has supersession-mode \"correction\";"),
@@ -2182,11 +2185,37 @@ mod write_policy {
                 "r",
                 SupersedeMode::WorldChange,
                 Some(DerivationMethod::TypeJoin),
+                Carry::default(),
             )
             .await
             .expect_err("refused");
         let msg = violation(err);
         assert!(msg.contains("type-join"), "{msg}");
+        untouched(&s);
+    }
+
+    /// catches: a caller that skips the typed request and marks a world change.
+    #[tokio::test]
+    async fn a_same_claim_world_change_is_refused_before_any_io() {
+        let s = store(tier("llm"));
+        let err = MemWriter::without_embedder(s.clone())
+            .supersede_with(
+                &ctx(),
+                MemId::new("mem/bel/OLD"),
+                belief(),
+                "r",
+                SupersedeMode::WorldChange,
+                None,
+                Carry {
+                    same_claim: true,
+                    ..Carry::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(&err, Err(EpistemicError::InvalidInput(m)) if m.contains("same_claim")),
+            "{err:?}"
+        );
         untouched(&s);
     }
 
@@ -2205,6 +2234,7 @@ mod write_policy {
                     "revised",
                     SupersedeMode::Correction,
                     Some(method),
+                    Carry::default(),
                 )
                 .await
                 .expect("allowed");
@@ -2223,6 +2253,7 @@ mod write_policy {
                 "revised",
                 SupersedeMode::Correction,
                 Some(DerivationMethod::LlmSynthesis),
+                Carry::default(),
             )
             .await
             .expect_err("refused");
@@ -2864,6 +2895,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                 "revised",
                                 SupersedeMode::Correction,
                                 method,
+                                Carry::default(),
                             )
                             .await;
                         let writes = store.writes.lock().unwrap().len();

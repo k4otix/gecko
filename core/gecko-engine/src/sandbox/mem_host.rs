@@ -35,9 +35,9 @@ use std::sync::Arc;
 
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
-    EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource, RecallQuery,
-    RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
+    ActorId, BeliefDraft, Carry, ContextBudget, DateTime, DerivationMethod, Entrenchment,
+    EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter, MemId, ProvenanceSource,
+    RecallQuery, RunContext, RunId, SupersedeMode, SupersedeTier, Visibility, shown, whole_number,
 };
 use serde_json::{Value, json};
 
@@ -848,7 +848,15 @@ pub async fn execute_supersede(
     );
     let reason = req.reason.as_deref().unwrap_or("");
     let superseded = writer
-        .supersede_with(ctx, req.old, belief, reason, req.mode, method)
+        .supersede_with(
+            ctx,
+            req.old,
+            belief,
+            reason,
+            req.mode,
+            method,
+            Carry::default(),
+        )
         .await?;
     Ok(SupersedeReply {
         id: superseded.id,
@@ -1656,6 +1664,7 @@ mod tests {
             reason: &str,
             mode: SupersedeMode,
             _: Option<DerivationMethod>,
+            _: Carry,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             *self.draft.lock().unwrap() = Some(belief.clone());
             *self.mode.lock().unwrap() = Some(mode);
@@ -2108,6 +2117,7 @@ mod tests {
             _: &str,
             _: SupersedeMode,
             _: Option<DerivationMethod>,
+            _: Carry,
         ) -> Result<gecko_extension_api::Superseded, EpistemicError> {
             Err(EpistemicError::Unreachable("down".into()))
         }
