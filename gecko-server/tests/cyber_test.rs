@@ -1020,6 +1020,69 @@ async fn a_revised_verdict_stays_in_its_mappings_blast_radius() {
     }
 }
 
+/// A verdict that rests on a claim is undermined by withdrawing the claim's promotion.
+/// catches: the mark lost on the write path of a belief that carries a domain edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn retracting_a_promoted_claim_flags_its_verdict() {
+    let db = seeded().await;
+    let claim = claim_by(&db.0, "external-tool").await;
+    let (status, verdict) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": PROMOTE_LOGIC,
+            "verdict": "true-positive",
+            "method": "external-tool",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{verdict}");
+    let verdict = &verdict["belief_id"];
+    let memory = async |method, tail: String, body| {
+        let (status, out) = send(
+            state_with(cyber_runtime(), ServerConfig::default()),
+            method,
+            &format!("/api/v0/db/{}/memory/{tail}", db.0),
+            body,
+        )
+        .await;
+        assert_eq!(status, 200, "{tail}: {out}");
+        out
+    };
+    memory(
+        Method::POST,
+        "rests-on".to_string(),
+        Some(json!({"resting": verdict, "assumptions": [claim]})),
+    )
+    .await;
+    let (status, promoted) = cyber(
+        Method::POST,
+        &db.0,
+        "claim/promote",
+        Some(promote_body(&claim, "human-assertion")),
+    )
+    .await;
+    assert_eq!(status, 200, "{promoted}");
+    let promoted = promoted["belief_id"].as_str().expect("belief id");
+
+    let preview = memory(Method::GET, format!("blast-radius?id={promoted}"), None).await;
+    let dependents: Vec<&Value> = preview["dependents"]
+        .as_array()
+        .expect("dependents")
+        .iter()
+        .map(|d| &d["id"])
+        .collect();
+    assert_eq!(dependents, [verdict], "{preview}");
+    let out = memory(
+        Method::POST,
+        format!("retract?id={promoted}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(out["blast_radius"], json!([verdict]), "{out}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn promote_claim_refuses_unknown_fields() {
     let db = seeded().await;

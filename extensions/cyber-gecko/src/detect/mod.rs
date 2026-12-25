@@ -600,7 +600,10 @@ pub async fn promote_claim(
             &evidence,
             &[edge],
             &[],
-            Carry::default(),
+            Carry {
+                assumptions: true,
+                same_claim: true,
+            },
         )
         .await?;
     Ok(PromoteClaimReply {
@@ -3401,6 +3404,27 @@ mod tests {
         let want = Carry {
             assumptions: true,
             same_claim: false,
+        };
+        assert_eq!(carried, [want]);
+    }
+
+    /// catches: a promotion that keeps only one of its two kinds of link.
+    #[tokio::test]
+    async fn a_promotion_carries_assumptions_and_the_mark() {
+        let edges = RecordingEdges::default();
+        promote_claim(
+            &ScriptedReader::new(vec![vec![live_claim_row()]]),
+            &edges,
+            &ctx(),
+            promote_request(None),
+        )
+        .await
+        .expect("promoted");
+
+        let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
+        let want = Carry {
+            assumptions: true,
+            same_claim: true,
         };
         assert_eq!(carried, [want]);
     }
