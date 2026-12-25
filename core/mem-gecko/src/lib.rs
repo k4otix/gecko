@@ -11,6 +11,8 @@ pub mod belief_edge;
 #[cfg(test)]
 pub(crate) mod prop;
 pub mod reads;
+#[cfg(test)]
+mod recursion;
 mod tql;
 mod vector_recall;
 pub mod writer;

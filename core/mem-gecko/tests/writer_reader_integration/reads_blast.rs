@@ -1,12 +1,14 @@
 //! The blast-radius preview: what `retract` would report, for any actor.
 
 use gecko_engine::db::TransactionReader;
-use gecko_extension_api::{ActorId, BeliefState, EpistemicWriter, MemId, Visibility};
+use gecko_extension_api::{
+    ActorId, BeliefState, DerivationMethod, EpistemicWriter, MemId, Visibility,
+};
 use mem_gecko::reads::{self, BlastPreviewView, ReadScope};
 
 use super::reads_card::{concept, episode};
 use super::reads_list::{agent_count, assert_as};
-use super::support::{Fixture, ctx_at, dt};
+use super::support::{Fixture, belief_vis, ctx_at, dt};
 
 async fn preview_as(fx: &Fixture, actor: &str, id: &str) -> Option<BlastPreviewView> {
     let handle = fx.shared.lock().await.graph_handle().await.unwrap();
@@ -28,6 +30,24 @@ async fn rest(w: &mem_gecko::MemWriter, actor: &str, resting: &MemId, on: &MemId
     )
     .await
     .unwrap();
+}
+
+/// A team belief of `owner`'s derived from `source`.
+async fn derived_from(w: &mem_gecko::MemWriter, owner: &str, text: &str, source: &MemId) -> MemId {
+    w.assert_belief(
+        &ctx_at(owner, dt("2026-01-01T00:00:00Z")),
+        belief_vis(text, 0.5, Visibility::Team),
+        std::slice::from_ref(source),
+        DerivationMethod::HumanAssertion,
+    )
+    .await
+    .unwrap()
+}
+
+fn sorted(ids: Vec<MemId>) -> Vec<String> {
+    let mut ids: Vec<String> = ids.into_iter().map(|m| m.0).collect();
+    ids.sort();
+    ids
 }
 
 #[tokio::test]
@@ -136,6 +156,43 @@ async fn a_retracted_target_still_reports_its_state() {
     assert_eq!(view.target.state, BeliefState::Retracted);
     assert!(!view.target.holds_now);
     assert_eq!(dependents(&view), vec![d.0.clone()]);
+
+    fx.drop_db().await;
+}
+
+/// Regression test: a closure that nested a call per link ended the TypeDB server past
+/// about 32 links.
+/// catches: that recursion, and a closure that stops early or drops an edge kind.
+#[tokio::test]
+async fn a_sixty_link_chain_is_reported_whole() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let root = assert_as(&w, "a", "b0", Visibility::Team).await;
+    let mut chain = vec![root.clone()];
+    for i in 1..=60 {
+        let text = format!("b{i}");
+        let before = chain.last().unwrap().clone();
+        let next = if i % 2 == 0 {
+            derived_from(&w, "a", &text, &before).await
+        } else {
+            let next = assert_as(&w, "a", &text, Visibility::Team).await;
+            rest(&w, "a", &next, &before).await;
+            next
+        };
+        chain.push(next);
+    }
+    let mut want: Vec<String> = chain[1..].iter().map(|m| m.0.clone()).collect();
+    want.sort();
+
+    let mut previewed = dependents(&preview_as(&fx, "a", &root.0).await.unwrap());
+    previewed.sort();
+    assert_eq!(previewed, want);
+
+    let reported = w
+        .retract(&ctx_at("a", chrono::Utc::now()), root, None)
+        .await
+        .unwrap();
+    assert_eq!(sorted(reported), want);
 
     fx.drop_db().await;
 }
