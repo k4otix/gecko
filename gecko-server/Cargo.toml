@@ -39,7 +39,7 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3.27.0"
 proptest.workspace = true
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 ureq = "3"
 http-body-util = "0.1"
 tracing-subscriber = { workspace = true }
