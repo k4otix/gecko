@@ -300,6 +300,7 @@ impl Db {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             } => {
                 let w = self.writer_at(t, *policy).await?;
@@ -319,7 +320,10 @@ impl Db {
                         "oracle",
                         *mode,
                         *method,
-                        Carry::default(),
+                        Carry {
+                            assumptions: *same_claim,
+                            same_claim: *same_claim,
+                        },
                     )
                     .await?;
                 out.belief = Some(s.id);

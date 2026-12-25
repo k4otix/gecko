@@ -99,6 +99,7 @@ pub enum Op {
         valid_to: Option<i64>,
         tier: Option<Entrenchment>,
         method: Option<DerivationMethod>,
+        same_claim: bool,
         policy: WritePolicy,
     },
     Retract {
@@ -217,6 +218,7 @@ pub fn resolve(step: &Step, model: &Model, prev: Option<T>) -> (ResolvedOp, T) {
             valid_to,
             tier,
             method,
+            same_claim,
             policy,
         } => {
             let old = resolve_target(old, model);
@@ -250,6 +252,7 @@ pub fn resolve(step: &Step, model: &Model, prev: Option<T>) -> (ResolvedOp, T) {
                 valid_to: valid_to.map(|s| secs(vf.unwrap_or(t), s)),
                 tier: *tier,
                 method: *method,
+                same_claim: *same_claim,
                 policy: *policy,
             }
         }
@@ -437,9 +440,12 @@ fn op() -> impl Strategy<Value = Op> {
         (
             actor(),
             target(),
+            // The mode and the same-claim mark, which is refused on a world change.
             prop_oneof![
-                Just(SupersedeMode::WorldChange),
-                Just(SupersedeMode::Correction)
+                9 => Just((SupersedeMode::WorldChange, false)),
+                1 => Just((SupersedeMode::WorldChange, true)),
+                5 => Just((SupersedeMode::Correction, false)),
+                5 => Just((SupersedeMode::Correction, true)),
             ],
         ),
         (
@@ -456,7 +462,7 @@ fn op() -> impl Strategy<Value = Op> {
     )
         .prop_map(
             |(
-                (actor, old, mode),
+                (actor, old, (mode, same_claim)),
                 (visibility, confidence, valid_from, valid_to),
                 (tier, method, policy),
             )| Op::Supersede {
@@ -469,6 +475,7 @@ fn op() -> impl Strategy<Value = Op> {
                 valid_to,
                 tier,
                 method,
+                same_claim,
                 policy,
             },
         );
@@ -558,6 +565,7 @@ fn plain_supersede(
         valid_to: None,
         tier: None,
         method: None,
+        same_claim: false,
         policy: WritePolicy::Unrestricted,
     }
 }
@@ -569,7 +577,9 @@ fn plain_supersede(
 /// resolution superseded by a future-effective world change; a world change at a later
 /// row of a multi-interval belief; two beliefs equal in every rank input; and a
 /// retract stamped before the belief's own row; a world change at a belief's own start,
-/// applied as a correction; and a write by the fresh actor, which is skipped.
+/// applied as a correction; a write by the fresh actor, which is skipped; and a belief
+/// with an assumption and a dependent, promoted by its owner or by a writer who may not
+/// see the assumption.
 fn motif() -> impl Strategy<Value = Vec<Step>> {
     let same_stamp = (writer(), visibility(), 10i64..=60).prop_map(|(w, vis, end)| {
         let a = ActorSlot::Writer(w);
@@ -720,6 +730,35 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
             actor: ActorSlot::Fresh,
         },
     )]);
+    let promotion = (writer(), 0u8..2, visibility(), shared()).prop_map(|(w, by, hidden, vis)| {
+        let a = ActorSlot::Writer(w);
+        let rest = |resting, assumption| Op::RestsOn {
+            actor: a,
+            resting: Target::Latest(resting),
+            assumptions: vec![ItemTarget::Belief(Target::Latest(assumption))],
+        };
+        let mut promote = plain_supersede(
+            ActorSlot::Writer((w + by) % 3),
+            Target::Latest(1),
+            SupersedeMode::Correction,
+            None,
+            FromChoice::Unset,
+        );
+        if let Op::Supersede { same_claim, .. } = &mut promote {
+            *same_claim = true;
+        }
+        // The assumption, the claim and its dependent, from oldest to newest.
+        [
+            plain_assert(a, hidden, None),
+            plain_assert(a, vis, None),
+            plain_assert(a, vis, None),
+            rest(1, 2),
+            rest(0, 1),
+            promote,
+        ]
+        .map(|op| step(ClockStep::Advance(1), op))
+        .into()
+    });
     prop_oneof![
         1 => same_stamp,
         3 => successor,
@@ -728,7 +767,8 @@ fn motif() -> impl Strategy<Value = Vec<Step>> {
         1 => tie,
         2 => skew,
         1 => downgrade,
-        1 => fresh_write
+        1 => fresh_write,
+        2 => promotion
     ]
 }
 

@@ -831,6 +831,10 @@ async fn lineage_reads(
                 Some(c) => Some((
                     c.row.state.as_str().to_string(),
                     c.superseded_by.map(|l| bix_str(ids, &l.id)).transpose()?,
+                    c.rests_on
+                        .iter()
+                        .map(|a| item_ref(ids, a))
+                        .collect::<R<Vec<_>>>()?,
                 )),
             };
             let want = vis(b).then(|| {
@@ -838,7 +842,11 @@ async fn lineage_reads(
                     Lineage::Superseded { by, .. } if vis(by) => Some(by),
                     _ => None,
                 };
-                (state_of(model.beliefs[b].lineage).to_string(), next)
+                let mut rests_on: Vec<ItemRef> =
+                    model.visible_assumptions(b, actor).into_iter().collect();
+                rests_on.sort_by_key(|a| ids.item(Some(*a)).0);
+                let state = state_of(model.beliefs[b].lineage).to_string();
+                (state, next, rests_on)
             });
             check(&format!("belief_card({actor}, {id})"), got, want)?;
 
