@@ -192,8 +192,8 @@ pub struct RetractOutcome {
     pub run_id: String,
     /// The belief retracted.
     pub id: String,
-    /// The visible current beliefs resting on it, or `null` when they could not be
-    /// read after the retraction committed.
+    /// The visible current beliefs resting on it, or on a belief it replaced as the same
+    /// claim, or `null` when they could not be read after the retraction committed.
     pub blast_radius: Option<Vec<String>>,
     /// Why the blast radius could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]

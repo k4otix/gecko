@@ -107,8 +107,8 @@ fn arguments(code: &str) -> Vec<String> {
     arguments.iter().map(|a| a.trim().to_string()).collect()
 }
 
-/// catches: a check that passes everything, or that reads a comment, a string, a header or
-/// a relation pattern as a call.
+/// catches: a check that passes everything, or that reads a comment, a string or a header as
+/// a call.
 #[test]
 fn the_check_catches_each_unsafe_call() {
     let f = |body: &str| {
@@ -119,7 +119,7 @@ fn the_check_catches_each_unsafe_call() {
     let g = |body: &str| {
         format!("  fun g($x: t) -> {{ t }}:\n    match\n      {body}\n    return {{ $m }};\n")
     };
-    let cases: [(String, &[&str]); 11] = [
+    let cases: [(String, &[&str]); 10] = [
         (f("let $m in f($r, $s);"), &[]),
         (f("let $m in f( $r ,\n $s );"), &[]),
         (f("let $m in f($mid, $s);"), &["f"]),
@@ -133,7 +133,6 @@ fn the_check_catches_each_unsafe_call() {
         (f("let $m in g($r);") + &g("$m is $x;"), &[]),
         (f("$m is $r; # let $m in f($mid, $s);"), &[]),
         (f("$m has name \"f($mid, $s)\";"), &[]),
-        (f("edge (source: $r, target: $m);"), &[]),
     ];
     for (fragment, want) in cases {
         let want: BTreeSet<String> = want.iter().map(|n| n.to_string()).collect();

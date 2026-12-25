@@ -519,9 +519,16 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   same claim: the texts are not compared. Only `POST /memory/supersede`,
   `MemSession::supersede` and `promote_claim` can say so; `mem.supersede` and the MCP
   `supersede` tool replace a belief without its links, and what rested on the old one is
-  not in the new one's blast radius. A supersession without the mark is never crossed. A
-  database whose schema lacks the mark refuses the write with `409 SCHEMA_MISSING` and
-  writes nothing, `promote_claim` included; `gecko schema-init` adds it.
+  not in the new one's blast radius. A supersession without the mark is never crossed.
+- **`same_claim` keeps assumptions, not evidence.** The body takes no evidence, so a belief
+  promoted with `POST /memory/supersede` has no derivation of its own, and
+  `/memory/provenance` does not cross to the one it replaced. An assumption the caller
+  cannot see is left out without a notice; retracting it still reports the new belief, as a
+  later version of the old one.
+- **A database whose schema lacks the `same-claim` mark needs `gecko schema-init`.** Until
+  then a `same_claim` supersede and every `promote_claim` answer `409 SCHEMA_MISSING` and
+  write nothing, and the `blast-radius` stored in that database nests a call per link, so a
+  preview or retract over a chain of about 32 links can end the TypeDB server.
 - **The effect of a supersede is stored, not inferred.** The `supersession` records its
   mode (`world-change` or `correction`) and effective time, and `timeline` reads them, so a
   same-stamp correction of a bounded belief reports as a correction

@@ -6082,7 +6082,7 @@
             "type": "string"
           },
           "blast_radius": {
-            "description": "The visible current beliefs resting on it, or `null` when they could not be\nread after the retraction committed.",
+            "description": "The visible current beliefs resting on it, or on a belief it replaced as the same\nclaim, or `null` when they could not be read after the retraction committed.",
             "items": {
               "type": "string"
             },
