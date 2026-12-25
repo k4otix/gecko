@@ -108,7 +108,7 @@ use std::sync::Arc;
 
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, Entrenchment,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, Entrenchment,
     ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId, RunContext, SupersedeMode,
     Visibility,
 };
@@ -599,6 +599,7 @@ pub async fn promote_claim(
             &evidence,
             &[edge],
             &[],
+            Carry::default(),
         )
         .await?;
     Ok(PromoteClaimReply {
@@ -699,6 +700,7 @@ pub async fn revise_disposition(
             &evidence,
             &[edge],
             &[],
+            Carry::default(),
         )
         .await?;
     Ok(ReviseDispositionReply {
@@ -2945,6 +2947,7 @@ mod tests {
             _evidence: &[MemId],
             _edges: &[BeliefEdge],
             _dropped: &[&str],
+            _carry: Carry,
         ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
             panic!("no write expected")
         }

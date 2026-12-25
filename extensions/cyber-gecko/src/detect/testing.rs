@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, EpistemicError, GraphReader,
-    GraphValue, MemId, RunContext, SupersedeMode, Superseded,
+    BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, EpistemicError,
+    GraphReader, GraphValue, MemId, RunContext, SupersedeMode, Superseded,
 };
 use serde_json::Value;
 
@@ -129,6 +129,7 @@ impl BeliefEdgeWriter for RecordingEdges {
         evidence: &[MemId],
         edges: &[BeliefEdge],
         dropped: &[&str],
+        _carry: Carry,
     ) -> Result<Superseded, EpistemicError> {
         self.supersedes
             .lock()

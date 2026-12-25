@@ -21,10 +21,10 @@ use tokio::sync::Mutex;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
-    ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, DerivationMethod,
-    EpistemicError, EpistemicWriter, GeckoExtension, GraphReader, GraphStore, GraphValue,
-    GraphWrite, MemId, ProvenanceSource, RoleDecl, RowCountMismatch, RunContext, SupersedeMode,
-    Visibility,
+    ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter,
+    Carry, DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
+    GraphReader, GraphStore, GraphValue, GraphWrite, MemId, ProvenanceSource, RoleDecl,
+    RowCountMismatch, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemWriter};
 use ulid::Ulid;
@@ -1494,6 +1494,7 @@ async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
         &[],
         &[edge("probe-object", "t2", "no")],
         &[],
+        Carry::default(),
     )
     .await
     .expect("the primitive commits");
@@ -1699,6 +1700,7 @@ async fn primitive_commits_successor_edge_and_lineage() {
             &[],
             &[edge("probe-object", "t2", "no")],
             &[],
+            Carry::default(),
         )
         .await
         .expect("the primitive commits")
@@ -1756,6 +1758,7 @@ async fn primitive_successor_inherits_team_visibility() {
             &[],
             &[edge("probe-object", "t1", "yes")],
             &[],
+            Carry::default(),
         )
         .await
         .expect("a team claim may be superseded")
@@ -1806,6 +1809,7 @@ async fn primitive_correction_keeps_held_since() {
             &[],
             &[edge("probe-object", "t1", "yes")],
             &[],
+            Carry::default(),
         )
         .await
         .expect("the correction commits")
@@ -1844,6 +1848,7 @@ async fn primitive_failing_edge_commits_nothing() {
             &[],
             &[edge("probe-object", "nope", "yes")],
             &[],
+            Carry::default(),
         )
         .await
         .expect_err("a missing target commits nothing");
@@ -1876,6 +1881,7 @@ async fn primitive_refuses_an_unsupplied_edge() {
             &[],
             &[],
             &[],
+            Carry::default(),
         )
         .await
         .expect_err("an edge neither supplied nor dropped is refused");
@@ -1924,6 +1930,7 @@ async fn primitive_drops_a_named_edge_at_a_world_time() {
             &[],
             &[],
             &["probe-link"],
+            Carry::default(),
         )
         .await
         .expect("a named drop commits");
@@ -1999,6 +2006,7 @@ async fn primitive_refuses_bad_dropped_before_any_read() {
                 &[],
                 &[ghost_edge()],
                 dropped,
+                Carry::default(),
             )
             .await
             .expect_err(name);
@@ -2034,6 +2042,7 @@ async fn primitive_refuses_duplicate_evidence_before_io() {
             &[e.clone(), e],
             &[ghost_edge()],
             &[],
+            Carry::default(),
         )
         .await
         .expect_err("duplicate evidence is refused");
@@ -2124,6 +2133,7 @@ async fn primitive_links_evidence_to_a_recall() {
             std::slice::from_ref(&evidence),
             &[edge("probe-object", "t1", "yes")],
             &[],
+            Carry::default(),
         )
         .await
         .expect("the primitive commits")
@@ -2174,6 +2184,7 @@ async fn primitive_refuses_a_downgrade() {
             &[],
             &[edge("probe-object", "t1", "no")],
             &[],
+            Carry::default(),
         )
         .await
         .expect_err("invariant 7 refuses a downgrade");
@@ -2211,6 +2222,7 @@ async fn primitive_on_a_hidden_belief_gets_the_not_visible_refusal() {
             &[],
             &[],
             &[],
+            Carry::default(),
         )
         .await
         .expect_err("a hidden belief cannot be superseded");
@@ -2252,6 +2264,7 @@ async fn primitive_dropping_a_relation_old_lacks_is_a_no_op() {
             &[],
             &[],
             &["probe-link"],
+            Carry::default(),
         )
         .await
         .expect("dropping an absent relation commits")
@@ -2259,5 +2272,204 @@ async fn primitive_dropping_a_relation_old_lacks_is_a_no_op() {
 
     assert_eq!(states_of(&fx, &new).await, ["asserted"]);
     assert_eq!(states_of(&fx, &old).await, ["superseded"]);
+    fx.drop_db().await;
+}
+
+// ── Carrying `rests-on` assumptions to the successor ─────────────────────────
+
+fn ctx_as(actor: &str) -> RunContext {
+    RunContext::new(
+        ActorId::new(actor),
+        ProvenanceSource::Manual,
+        chrono::Utc::now(),
+    )
+}
+
+fn draft_vis(text: &str, visibility: Visibility) -> BeliefDraft {
+    BeliefDraft {
+        visibility: Some(visibility),
+        ..draft(text)
+    }
+}
+
+/// Asserts a belief of `ctx`'s actor with no edge.
+async fn plain_belief(fx: &Fixture, ctx: &RunContext, text: &str, vis: Visibility) -> MemId {
+    plain_writer(fx)
+        .assert_belief(
+            ctx,
+            draft_vis(text, vis),
+            &[],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect("the belief commits")
+}
+
+/// Asserts a team belief carrying one `probe-link` to `t1`.
+async fn edged_team_claim(w: &Arc<dyn BeliefEdgeWriter>, ctx: &RunContext) -> MemId {
+    w.assert_belief_with_edges(
+        ctx,
+        draft_vis("the old claim", Visibility::Team),
+        &[],
+        DerivationMethod::LlmSynthesis,
+        &[edge("probe-object", "t1", "yes")],
+    )
+    .await
+    .expect("the edged claim commits")
+}
+
+/// Supersedes `old` as `ctx`'s actor, re-supplying its probe-link, with `carry`.
+async fn supersede_carrying(
+    w: &Arc<dyn BeliefEdgeWriter>,
+    ctx: &RunContext,
+    old: &MemId,
+    carry: Carry,
+) -> Result<MemId, EpistemicError> {
+    w.supersede_belief_with_edges(
+        ctx,
+        old.clone(),
+        draft("the new claim"),
+        "re-checked",
+        SupersedeMode::Correction,
+        DerivationMethod::LlmSynthesis,
+        &[],
+        &[edge("probe-object", "t1", "no")],
+        &[],
+        carry,
+    )
+    .await
+    .map(|s| s.id)
+}
+
+/// Every `rests-on` link of `id`: its assumption, declarer, run and created-at, sorted.
+/// The relation is named, so a duplicate link is a row of its own.
+async fn assumptions_of(fx: &Fixture, id: &MemId) -> Vec<[String; 4]> {
+    let mut out: Vec<[String; 4]> = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $r isa belief, has concept-id "{}";
+                 $e isa rests-on, links (resting: $r, assumption: $a, declarer: $ag, run: $run),
+                   has created-at $ca;
+                 $a has concept-id $aid; $ag has agent-id $by; $run has run-id $rid;
+               fetch {{ "a": $aid, "by": $by, "rid": $rid, "ca": $ca }};"#,
+            id.0
+        ))
+        .await
+        .iter()
+        .map(|d| ["a", "by", "rid", "ca"].map(|k| d[k].as_str().unwrap().to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A carry copies each assumption the actor may see to the successor once, whatever
+/// the assumption's state or type and however the old links were grouped. The copies
+/// are the superseding actor's, in its run and at the batch's stamp, and the old
+/// belief keeps its own links.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carry_copies_each_visible_assumption_once() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let mem = plain_writer(&fx);
+    let (author, helper) = (ctx_as("agent-1"), ctx_as("agent-2"));
+    let old = edged_team_claim(&w, &author).await;
+    let gone = plain_belief(&fx, &author, "later retracted", Visibility::Team).await;
+    let hidden = plain_belief(&fx, &author, "agent-1's own", Visibility::Private).await;
+    let mine = plain_belief(&fx, &helper, "agent-2's own", Visibility::Private).await;
+    let at = chrono::Utc::now();
+    let ep = mem
+        .observe(
+            &helper,
+            EpisodeDraft {
+                text: "agent-2 looked".to_string(),
+                event_time: at,
+                ingest_time: at,
+            },
+        )
+        .await
+        .expect("the episode commits");
+    mem.rests_on(&author, old.clone(), &[gone.clone(), hidden])
+        .await
+        .expect("agent-1 links");
+    mem.rests_on(
+        &helper,
+        old.clone(),
+        &[gone.clone(), mine.clone(), ep.clone()],
+    )
+    .await
+    .expect("agent-2 links");
+    mem.retract(&author, gone.clone(), Some("withdrawn"))
+        .await
+        .expect("the retraction commits");
+    let before = assumptions_of(&fx, &old).await;
+
+    let revising = ctx_as("agent-2");
+    let new = supersede_carrying(&w, &revising, &old, Carry { assumptions: true })
+        .await
+        .expect("the supersede commits");
+
+    let lineage = fx
+        .raw_fetch(&format!(
+            r#"match
+                 $n isa belief, has concept-id "{}";
+                 $s isa supersession, links (superseding: $n), has created-at $ca;
+               fetch {{ "ca": $ca }};"#,
+            new.0
+        ))
+        .await;
+    let stamp = lineage[0]["ca"].as_str().unwrap();
+    let run = revising.run_id.to_string();
+    let mut want =
+        [gone, mine, ep].map(|a| [a.0, "agent-2".to_string(), run.clone(), stamp.to_string()]);
+    want.sort();
+    assert_eq!(assumptions_of(&fx, &new).await, want);
+    assert_eq!(assumptions_of(&fx, &old).await, before);
+    fx.drop_db().await;
+}
+
+/// A belief whose every assumption is hidden from the actor is still superseded, by
+/// one that rests on nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carry_with_no_visible_assumption_commits() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let author = ctx_as("agent-1");
+    let old = edged_team_claim(&w, &author).await;
+    let hidden = plain_belief(&fx, &author, "agent-1's own", Visibility::Private).await;
+    plain_writer(&fx)
+        .rests_on(&author, old.clone(), &[hidden])
+        .await
+        .expect("agent-1 links");
+
+    let new = supersede_carrying(&w, &ctx_as("agent-2"), &old, Carry { assumptions: true })
+        .await
+        .expect("the supersede commits");
+
+    assert_eq!(states_of(&fx, &new).await, ["asserted"]);
+    assert!(assumptions_of(&fx, &new).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// The default [`Carry`] leaves the successor resting on nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supersede_carries_nothing_by_default() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ctx = ctx_as("agent-1");
+    let old = edged_team_claim(&w, &ctx).await;
+    let assumption = plain_belief(&fx, &ctx, "an assumption", Visibility::Team).await;
+    plain_writer(&fx)
+        .rests_on(&ctx, old.clone(), &[assumption])
+        .await
+        .expect("the link commits");
+
+    let new = supersede_carrying(&w, &ctx, &old, Carry::default())
+        .await
+        .expect("the supersede commits");
+
+    assert!(assumptions_of(&fx, &new).await.is_empty());
     fx.drop_db().await;
 }

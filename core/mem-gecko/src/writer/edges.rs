@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, DerivationMethod, EpistemicError,
-    GraphValue, MemId, RowCountMismatch, RunContext, SupersedeMode, Superseded,
+    BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, Carry, DerivationMethod,
+    EpistemicError, GraphValue, MemId, RowCountMismatch, RunContext, SupersedeMode, Superseded,
 };
 
 use super::beliefs::{
@@ -143,6 +143,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         evidence: &[MemId],
         edges: &[BeliefEdge],
         dropped: &[&str],
+        carry: Carry,
     ) -> Result<Superseded> {
         let registry = &self.writer.belief_edges;
         let decls = edges
@@ -201,7 +202,7 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
         );
         // AUTHORITATIVE: the successor, its edges and the lineage commit together.
         self.writer
-            .commit_supersede(ctx, &old, &plan, &new_id, ops, reason, |e| {
+            .commit_supersede(ctx, &old, &plan, &new_id, ops, reason, carry, |e| {
                 let e = name_missing_evidence(e, derivation, &new_id, evidence);
                 let e = name_missing_provenance(e, &provenance, &new_id);
                 name_failing_edge(e, first_edge, &decls, edges)

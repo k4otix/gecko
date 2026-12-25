@@ -649,6 +649,33 @@ pub(crate) fn supersession_ops(
     ops
 }
 
+/// Copies each `rests-on` assumption of `old` that the actor may see to its successor
+/// `new_id`, one link per assumption, declared by the actor in `ctx`'s run at the write
+/// stamp; `old` keeps its own links. It expects no row count: `old` may have no visible
+/// assumption, and a hidden one is skipped without a sign. `distinct` keeps one row for
+/// an assumption that several links of `old` share, and `$ca` is selected because
+/// `select` drops every variable it does not name, a `given` one included.
+pub(crate) fn carry_assumptions_op(ctx: &RunContext, old: &MemId, new_id: &MemId) -> GraphWrite {
+    let mut p = Params::new();
+    p.s("oid", old.0.clone());
+    p.s("nid", new_id.0.clone());
+    p.s("rid", ctx.run_id.to_string());
+    p.s("aid", ctx.actor.0.clone());
+    p.stamp("ca");
+    p.write(&format!(
+        "match
+           $o isa belief, has concept-id $oc; $oc == $oid;
+           $n isa belief, has concept-id $nc; $nc == $nid;
+           $run isa doc-run, has run-id $rr; $rr == $rid;
+           $ag isa agent, has agent-id $aa; $aa == $aid;
+           rests-on (resting: $o, assumption: $a);
+           {}         select $n, $a, $ag, $run, $ca;
+         distinct;
+         insert rests-on (resting: $n, assumption: $a, declarer: $ag, run: $run), has created-at == $ca;",
+        visible_to_actor("$a", "a")
+    ))
+}
+
 /// The width of a stored `belief-embedding`.
 pub(crate) const BELIEF_EMBEDDING_DIM: usize = 1024;
 
