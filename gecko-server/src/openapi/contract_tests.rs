@@ -3175,6 +3175,7 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
                 "valid_to": "2026-12-02T10:00:00Z",
                 "mode": "correction",
                 "entrenchment": "user-stated",
+                "same_claim": true,
             }),
             deserializes::<SupersedeBody>,
         ),

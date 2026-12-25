@@ -1112,6 +1112,7 @@ impl GeckoMcp {
             mode,
             tier: gecko_runtime::SupersedeTier::Method(method),
             visibility,
+            same_claim: false,
             source: tool("supersede"),
         };
         Ok(match self.session.supersede(opts).await {

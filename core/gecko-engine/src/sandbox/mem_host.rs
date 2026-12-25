@@ -297,12 +297,15 @@ pub struct SupersedeRequest {
     mode: SupersedeMode,
     tier: SupersedeTier,
     visibility: Option<Visibility>,
+    same_claim: bool,
 }
 
 impl SupersedeRequest {
     /// A belief `text` replacing `old` in `mode`, at the tier `tier` names (chosen by
     /// the writer's policy for [`SupersedeTier::Inherit`]), with `old`'s visibility
     /// when `visibility` is `None`; an `llm` tier at confidence 1.0 is refused.
+    /// `same_claim` keeps `old`'s visible assumptions and what depends on it, and is
+    /// refused unless `mode` is a correction.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         old: MemId,
@@ -314,7 +317,9 @@ impl SupersedeRequest {
         mode: SupersedeMode,
         tier: SupersedeTier,
         visibility: Option<Visibility>,
+        same_claim: bool,
     ) -> Input<Self> {
+        writer_rule("mode", validation::same_claim_refusal(same_claim, mode))?;
         let probabilistic =
             (tier.parts().0 == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
         writer_rule(
@@ -332,6 +337,7 @@ impl SupersedeRequest {
             mode,
             tier,
             visibility,
+            same_claim,
         })
     }
 }
@@ -702,7 +708,7 @@ pub fn parse_supersede(p: &Value) -> Input<SupersedeRequest> {
     let tier = opt_derivation_method(p)?.map_or(SupersedeTier::Inherit, SupersedeTier::Method);
     let visibility = opt_visibility(p)?;
     SupersedeRequest::new(
-        old, text, reason, confidence, valid_from, valid_to, mode, tier, visibility,
+        old, text, reason, confidence, valid_from, valid_to, mode, tier, visibility, false,
     )
 }
 
@@ -855,7 +861,10 @@ pub async fn execute_supersede(
             reason,
             req.mode,
             method,
-            Carry::default(),
+            Carry {
+                assumptions: req.same_claim,
+                same_claim: req.same_claim,
+            },
         )
         .await?;
     Ok(SupersedeReply {
@@ -2086,6 +2095,7 @@ mod tests {
             SupersedeMode::WorldChange,
             SupersedeTier::Entrenchment(Entrenchment::Llm),
             None,
+            false,
         )
         .unwrap_err();
         assert_eq!(e.field, "confidence");

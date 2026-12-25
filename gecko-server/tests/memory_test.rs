@@ -766,3 +766,84 @@ async fn belief_and_supersede_bodies_take_visibility() {
     .await;
     assert!(kept["id"].is_string(), "{kept}");
 }
+
+/// catches: the flag lost between the body and the writer, or keeping only one of the two
+/// kinds of link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promotion_over_http_keeps_its_links() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let mut ids = Vec::new();
+    for text in ["an assumption", "a claim", "a conclusion"] {
+        let out = write(
+            &state,
+            &name,
+            "memory/beliefs",
+            json!({"text": text, "evidence": [], "method": "llm-synthesis"}),
+        )
+        .await;
+        ids.push(out["id"].as_str().unwrap().to_string());
+    }
+    let [assumption, claim, conclusion] = &ids[..] else {
+        unreachable!("three beliefs")
+    };
+    for (resting, on) in [(claim, assumption), (conclusion, claim)] {
+        write(
+            &state,
+            &name,
+            "memory/rests-on",
+            json!({"resting": resting, "assumptions": [on]}),
+        )
+        .await;
+    }
+
+    let promoted = write(
+        &state,
+        &name,
+        &format!("memory/supersede?id={claim}"),
+        json!({"text": "a claim, confirmed", "mode": "correction",
+               "entrenchment": "user-stated", "same_claim": true}),
+    )
+    .await;
+    let promoted = promoted["id"].as_str().unwrap();
+
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={promoted}")).await;
+    assert_eq!(card["rests_on"], json!([assumption]), "{card}");
+    let out = write(
+        &state,
+        &name,
+        &format!("memory/retract?id={promoted}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(out["blast_radius"], json!([conclusion]), "{out}");
+}
+
+/// catches: the rule missing from the request, where the refusal names the field.
+#[tokio::test(flavor = "multi_thread")]
+async fn same_claim_with_a_world_change_is_refused() {
+    let guard = created().await;
+    let name = guard.0.clone();
+    let state = state(ServerConfig::default());
+    let belief = write(
+        &state,
+        &name,
+        "memory/beliefs",
+        json!({"text": "a claim", "evidence": [], "method": "human-assertion"}),
+    )
+    .await;
+    let id = belief["id"].as_str().unwrap();
+    let (status, out) = post(
+        state.clone(),
+        &name,
+        &format!("memory/supersede?id={id}"),
+        json!({"text": "a claim", "mode": "world-change", "same_claim": true}),
+    )
+    .await;
+    assert_eq!(status, 400, "{out}");
+    assert_eq!(out["error"]["code"], "INVALID_INPUT", "{out}");
+    assert_eq!(out["error"]["field"], "mode", "{out}");
+    let (_, card) = get_as(&state, &name, &format!("memory/belief?id={id}")).await;
+    assert_eq!(card["state"], "asserted", "{card}");
+}

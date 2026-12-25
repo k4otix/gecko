@@ -125,6 +125,12 @@ pub struct SupersedeBody {
     #[serde(default, with = "kebab::option")]
     #[schemars(with = "Option<KebabVisibility>")]
     pub visibility: Option<Visibility>,
+    /// The new belief makes the same claim as the old one, for example at a higher tier. It
+    /// then rests on each assumption of the old one that the caller can see, and retracting
+    /// it reports what depends on the old one. Requires mode `correction`. The server takes
+    /// the caller's word: it does not compare the texts. False when absent.
+    #[serde(default)]
+    pub same_claim: bool,
 }
 
 /// The retraction of the belief named by `?id=`.
@@ -286,6 +292,7 @@ async fn supersede(
             gecko_runtime::SupersedeTier::Entrenchment,
         ),
         visibility: body.visibility,
+        same_claim: body.same_claim,
         source: ProvenanceSource::Manual,
     };
     let session = db.0.mem_session();

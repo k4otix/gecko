@@ -856,6 +856,7 @@ pub(crate) mod tests {
             session
                 .supersede(crate::SupersedeOpts {
                     visibility: None,
+                    same_claim: false,
                     old: "o".into(),
                     text: "t".into(),
                     reason: None,
