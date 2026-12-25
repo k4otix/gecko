@@ -269,8 +269,11 @@ Notes and invariants:
   the bound extension declares. A named relation ends with `old` and is not carried to
   the successor; one `old` does not carry is accepted and does nothing. A relation named
   twice in `dropped`, or in both `dropped` and `edges`, is refused.
-  `Carry { assumptions: true }` copies to the successor each `rests-on` assumption of
-  `old` that the actor may see; `Carry::default()` copies none. An edged belief is
+  `Carry` says what is kept: `assumptions` copies to the successor each `rests-on`
+  assumption of `old` that the actor may see, and `same_claim` marks the supersession so
+  that the successor's blast radius reaches what depends on `old`. Set both when the
+  successor makes the same claim, as a promotion does; `same_claim` is refused with
+  `world-change`. `Carry::default()` keeps neither. An edged belief is
   revised or ended only through its own extension.
 - **Import-time writes.** An import-time post-sync step (e.g. cyber's
   `cyber_post_sync`) returns a `Vec<GraphWrite>`, which the engine runs inside the

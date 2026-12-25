@@ -244,7 +244,9 @@ A playbook granted the `cyber-gecko:promote_claim` scope calls
 `gecko.callExtension("cyber-gecko", "promote_claim", args)`. It revises a current detection
 claim the caller may see at a new method, confidence or visibility. One correction supersede
 re-asserts the claim's own logic and technique, so the successor keeps the claim's validity
-and its technique is never swapped for another.
+and its technique is never swapped for another. The successor rests on each assumption of the
+claim that the caller may see, and retracting it reports the verdicts that rested on the claim
+it replaced.
 
 | Argument | Type | |
 | --- | --- | --- |

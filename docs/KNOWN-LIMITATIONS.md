@@ -515,6 +515,13 @@ ending only closes `recorded-to` (`a_world_change_never_rewrites_a_committed_val
   draft window, and a `validTo` alone at or before the default start, are refused
   (`an_inverted_or_empty_draft_window_is_refused`,
   `a_valid_to_at_or_before_the_default_start_is_refused`).
+- **`supersede` with `same_claim`** takes the caller's word that the new belief makes the
+  same claim: the texts are not compared. Only `POST /memory/supersede`,
+  `MemSession::supersede` and `promote_claim` can say so; `mem.supersede` and the MCP
+  `supersede` tool replace a belief without its links, and what rested on the old one is
+  not in the new one's blast radius. A supersession without the mark is never crossed. A
+  database whose schema lacks the mark refuses the write with `409 SCHEMA_MISSING` and
+  writes nothing, `promote_claim` included; `gecko schema-init` adds it.
 - **The effect of a supersede is stored, not inferred.** The `supersession` records its
   mode (`world-change` or `correction`) and effective time, and `timeline` reads them, so a
   same-stamp correction of a bounded belief reports as a correction
@@ -649,8 +656,8 @@ it inside its own write, so a refused write commits nothing:
   `retracting_a_team_belief_of_another_agent_is_allowed`). It has no entrenchment guard:
   there is no replacement to compare tiers against, so visibility and the `mem:retract`
   scope are the gate. Its reply lists the blast radius only as the beliefs that rested on the
-  retracted one that the caller can see and that are still current, read after the
-  retraction commits, so a refused retract reveals nothing
+  retracted one, or on a belief it was promoted from, that the caller can see and that are
+  still current, read after the retraction commits, so a refused retract reveals nothing
   (`retract_reports_the_visible_current_beliefs_that_rested_on_it`). Dependents are
   reported, not retracted.
 - **`contest`** requires every claim to be visible to the caller
@@ -767,7 +774,9 @@ the actor cannot see and an id that is not a belief return the same `NOT_FOUND`.
   beliefs the actor can see that still hold and depend on the target through
   `rests-on` or `derivation`, through any memory item. With R ← P (hidden) ← D it lists
   D, so the actor learns that some hidden item links R and D, though not which
-  (`a_dependent_through_a_hidden_belief_is_reported`).
+  (`a_dependent_through_a_hidden_belief_is_reported`). It crosses a promotion the same
+  way: retracting a belief also reports what depends on an earlier version of it, and the
+  later versions of each dependent, whether or not the actor can see the versions between.
 - **The list has no total count.** It pages newest first by id with `has_more` and
   `next_cursor`, at most 100 rows a page.
 - **Domain edges show identifying fields only.** A card's domain edges carry each
@@ -838,8 +847,13 @@ configured actor or `view_as`.
 - **A revised verdict keeps only the assumptions its reviser can see.** `revise_disposition`
   copies the old verdict's `rests-on` assumptions to the successor, retracted ones included,
   so the verdict stays in their blast radius. An assumption the reviser cannot see is left
-  out without a notice. `promote_claim` copies none, and a verdict that rests on a promoted
-  claim still rests on the old claim, not on its successor, after a revision too.
+  out without a notice.
+- **A promoted claim keeps its links, but its dependents still name the old claim.**
+  `promote_claim` copies the claim's visible assumptions as a revision does, and marks the
+  supersession as the same claim, so retracting the promoted claim flags the verdicts that
+  rest on the old one (`retracting_a_promoted_claim_flags_its_verdict`). The verdict's own
+  `rests_on` keeps the old claim's id, after a revision too, and `/memory/provenance` does
+  not cross a promotion.
 - **No product surface ends a claim or verdict at a world time.** `retract` withdraws in
   recorded time only, and the two operations replace a belief with one that still holds.
   Only the primitive `BeliefEdgeWriter::supersede_belief_with_edges`, through its

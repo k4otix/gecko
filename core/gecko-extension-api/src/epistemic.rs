@@ -326,7 +326,9 @@ pub trait EpistemicWriter: Send + Sync {
     /// Withdraws belief `id` with no replacement, recording the caller, the run and
     /// `reason`, and ending every interval it is currently believed over. Returns
     /// the beliefs that rested on it (its blast radius) that the caller can see and
-    /// that are still current, sorted by id.
+    /// that are still current, sorted by id. The radius crosses a supersession marked
+    /// [`same_claim`](Carry::same_claim): it counts what rested on a belief this one
+    /// replaced so, and what replaced a dependent so.
     async fn retract(
         &self,
         ctx: &RunContext,

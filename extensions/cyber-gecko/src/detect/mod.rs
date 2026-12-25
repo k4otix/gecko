@@ -24,8 +24,9 @@
 //!   live end of its `revoked-by` chain when it has one.
 //! - `promote_claim` revises a current claim the caller may see, at a new method,
 //!   confidence or visibility: one correction supersede re-asserts the claim's own
-//!   logic and technique. A claim whose technique is no longer live is refused, naming
-//!   the technique's live replacements; it is never moved onto another technique.
+//!   logic and technique, and keeps its visible assumptions and what depends on it. A
+//!   claim whose technique is no longer live is refused, naming the technique's live
+//!   replacements; it is never moved onto another technique.
 //! - `disposition` records an analyst verdict as a belief with an
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
 //! - `revise_disposition` revises a current verdict the caller may see: one
@@ -518,7 +519,9 @@ pub async fn claim(
 
 /// Revises the current detection claim `belief_id` that the caller may see: one
 /// correction supersede re-asserts the claim's own logic and technique at the
-/// request's method, confidence and visibility. Refuses when the belief is absent,
+/// request's method, confidence and visibility. The successor keeps the claim's
+/// visible assumptions, and the supersession is marked as the same claim, so retracting
+/// the successor reports what depends on the claim. Refuses when the belief is absent,
 /// hidden from the caller, or not a claim, and when its technique is no longer live;
 /// a retired technique is never swapped for another with its id.
 pub async fn promote_claim(

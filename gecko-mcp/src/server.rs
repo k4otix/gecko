@@ -919,8 +919,9 @@ impl GeckoMcp {
     }
 
     /// Previews retracting a belief: the beliefs you can see that rest on it or
-    /// were derived from it and still hold, exactly what `retract` would report.
-    /// It writes nothing.
+    /// were derived from it and still hold, exactly what `retract` would report,
+    /// counting those that rest on a claim this one was promoted from. It writes
+    /// nothing.
     #[tool(
         input_schema = schema_for_type::<BeliefIdInput>(),
         annotations(read_only_hint = true, idempotent_hint = true, destructive_hint = false)
@@ -1076,7 +1077,8 @@ impl GeckoMcp {
     /// with your own conclusion, `contest` it. With the default `world-change` mode
     /// the old belief stays valid up to this call, so a supersede soon after a derive
     /// is a world change, not a correction: pass `mode: "correction"` to replace the
-    /// belief from its start.
+    /// belief from its start. The new belief keeps none of the old one's links: declare
+    /// what it assumes with `rests_on`.
     #[tool(
         input_schema = schema_for_type::<SupersedeInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = true)
