@@ -835,6 +835,11 @@ configured actor or `view_as`.
   caller can see, and whose tier is no higher than the caller's method may write, can be
   revised, and the lineage records the reviser. Over MCP the method is `llm-synthesis` or
   `external-tool`.
+- **A revised verdict keeps only the assumptions its reviser can see.** `revise_disposition`
+  copies the old verdict's `rests-on` assumptions to the successor, retracted ones included,
+  so the verdict stays in their blast radius. An assumption the reviser cannot see is left
+  out without a notice. `promote_claim` copies none, and a verdict that rests on a promoted
+  claim still rests on the old claim, not on its successor, after a revision too.
 - **No product surface ends a claim or verdict at a world time.** `retract` withdraws in
   recorded time only, and the two operations replace a belief with one that still holds.
   Only the primitive `BeliefEdgeWriter::supersede_belief_with_edges`, through its

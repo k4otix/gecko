@@ -367,8 +367,9 @@ impl GeckoMcp {
         })
     }
 
-    /// Replaces a verdict by a revised one in one write, keeping its lineage and
-    /// precision window; plain `supersede` refuses a verdict.
+    /// Replaces a verdict by a revised one in one write, keeping its lineage,
+    /// precision window and the assumptions you can see that it rests on; plain
+    /// `supersede` refuses a verdict.
     #[tool(
         input_schema = schema_for_type::<CyberReviseDispositionInput>(),
         annotations(read_only_hint = false, idempotent_hint = false, destructive_hint = false)

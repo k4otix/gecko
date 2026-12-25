@@ -956,6 +956,70 @@ async fn revise_disposition_route_round_trip() {
     assert_ne!(body["belief_id"], old, "{body}");
 }
 
+/// Each revision of a verdict that rests on a mapping rests on it too, so retracting
+/// the mapping still flags the verdict that holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revised_verdict_stays_in_its_mappings_blast_radius() {
+    let db = seeded().await;
+    let mapping = claim_by(&db.0, "external-tool").await;
+    let (status, first) = cyber(
+        Method::POST,
+        &db.0,
+        "disposition",
+        Some(json!({
+            "logic_id": PROMOTE_LOGIC,
+            "verdict": "false-positive",
+            "method": "external-tool",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{first}");
+    let mut verdict = first["belief_id"].as_str().expect("belief id").to_string();
+    let memory = async |method, tail: String, body| {
+        send(
+            state_with(cyber_runtime(), ServerConfig::default()),
+            method,
+            &format!("/api/v0/db/{}/memory/{tail}", db.0),
+            body,
+        )
+        .await
+    };
+    let (status, linked) = memory(
+        Method::POST,
+        "rests-on".to_string(),
+        Some(json!({"resting": verdict, "assumptions": [mapping]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{linked}");
+
+    for revised in ["true-positive", "benign-true"] {
+        let (status, body) = cyber(
+            Method::POST,
+            &db.0,
+            "disposition/revise",
+            Some(json!({
+                "belief_id": verdict,
+                "verdict": revised,
+                "method": "external-tool",
+                "reason": "the analyst reopened the alert",
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        verdict = body["belief_id"].as_str().expect("belief id").to_string();
+
+        let (status, blast) = memory(Method::GET, format!("blast-radius?id={mapping}"), None).await;
+        assert_eq!(status, 200, "{blast}");
+        let dependents: Vec<&str> = blast["dependents"]
+            .as_array()
+            .expect("dependents")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(dependents, [verdict.as_str()], "after {revised}: {blast}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn promote_claim_refuses_unknown_fields() {
     let db = seeded().await;
