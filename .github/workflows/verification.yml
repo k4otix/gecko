@@ -36,7 +36,7 @@ jobs:
           java-version: "17"
 
       - name: Install just
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: just
 
@@ -68,7 +68,7 @@ jobs:
           toolchain: nightly
 
       - name: Install just and cargo-fuzz
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: just,cargo-fuzz
 
