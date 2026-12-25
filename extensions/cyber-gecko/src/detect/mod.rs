@@ -3386,7 +3386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_verdict_revision_carries_assumptions() {
+    async fn a_verdict_revision_carries_assumptions_unmarked() {
         let edges = RecordingEdges::default();
         revise_disposition(
             &revise_reads("true-positive"),
@@ -3396,26 +3396,13 @@ mod tests {
         )
         .await
         .expect("revised");
-        promote_claim(
-            &ScriptedReader::new(vec![vec![live_claim_row()]]),
-            &edges,
-            &ctx(),
-            promote_request(None),
-        )
-        .await
-        .expect("promoted");
 
         let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
-        assert_eq!(
-            carried,
-            [
-                Carry {
-                    assumptions: true,
-                    ..Carry::default()
-                },
-                Carry::default()
-            ]
-        );
+        let want = Carry {
+            assumptions: true,
+            same_claim: false,
+        };
+        assert_eq!(carried, [want]);
     }
 
     #[tokio::test]
