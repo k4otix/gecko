@@ -978,6 +978,7 @@ mod card_edges {
             assert_eq!(b.domain_edges, card.domain_edges, "{}", b.row.id);
         }
 
+        drop(reader);
         fx.drop_db().await;
     }
 
