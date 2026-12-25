@@ -30,7 +30,8 @@
 //!   `alert-disposition` edge carrying the verdict, so `precision` can count it.
 //! - `revise_disposition` revises a current verdict the caller may see: one
 //!   correction supersede re-records a verdict on the verdict's own logic, at the
-//!   request's verdict, method and visibility.
+//!   request's verdict, method and visibility, resting on each assumption of the old
+//!   verdict that the caller may see.
 //! - The reads count only the claims and verdicts the reading actor may see: those
 //!   with `team` or `shared` visibility, and the actor's own. A claim or verdict is
 //!   written `private` unless its request names a visibility.
@@ -108,7 +109,7 @@ use std::sync::Arc;
 
 use gecko_extension_api::visibility::visible_to_actor;
 use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, Entrenchment,
+    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, Entrenchment,
     ExtensionCallback, GraphReader, GraphSnapshots, GraphValue, MemId, RunContext, SupersedeMode,
     Visibility,
 };
@@ -599,6 +600,7 @@ pub async fn promote_claim(
             &evidence,
             &[edge],
             &[],
+            Carry::default(),
         )
         .await?;
     Ok(PromoteClaimReply {
@@ -667,7 +669,8 @@ pub async fn disposition(
 }
 
 /// Revises the current verdict `belief_id` that the caller may see: one correction
-/// supersede re-records a verdict on the verdict's own logic. Refuses when the belief
+/// supersede re-records a verdict on the verdict's own logic. The successor also rests on
+/// each assumption of the old verdict that the caller may see. Refuses when the belief
 /// is absent, hidden from the caller, or not a verdict. A revision to the same
 /// verdict is allowed.
 pub async fn revise_disposition(
@@ -699,6 +702,7 @@ pub async fn revise_disposition(
             &evidence,
             &[edge],
             &[],
+            Carry { assumptions: true },
         )
         .await?;
     Ok(ReviseDispositionReply {
@@ -2945,6 +2949,7 @@ mod tests {
             _evidence: &[MemId],
             _edges: &[BeliefEdge],
             _dropped: &[&str],
+            _carry: Carry,
         ) -> Result<gecko_extension_api::Superseded, gecko_extension_api::EpistemicError> {
             panic!("no write expected")
         }
@@ -3375,6 +3380,30 @@ mod tests {
             DetectError::InvalidInput { field, .. } => assert_eq!(field, "evidence"),
             other => panic!("expected InvalidInput, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verdict_revision_carries_assumptions() {
+        let edges = RecordingEdges::default();
+        revise_disposition(
+            &revise_reads("true-positive"),
+            &edges,
+            &ctx(),
+            revise_request(DetectionVerdict::FalsePositive, None),
+        )
+        .await
+        .expect("revised");
+        promote_claim(
+            &ScriptedReader::new(vec![vec![live_claim_row()]]),
+            &edges,
+            &ctx(),
+            promote_request(None),
+        )
+        .await
+        .expect("promoted");
+
+        let carried: Vec<Carry> = edges.supersedes().iter().map(|c| c.carry).collect();
+        assert_eq!(carried, [Carry { assumptions: true }, Carry::default()]);
     }
 
     #[tokio::test]

@@ -260,6 +260,7 @@ async fn precision_with_no_asserted_dispositions_is_null() {
             &[],
             &[],
             &["alert-disposition"],
+            gecko_extension_api::Carry::default(),
         )
         .await
         .expect("supersede the false-positive disposition, dropping its edge");
@@ -647,6 +648,7 @@ async fn correcting_a_claim_removes_it_from_blinded_and_reopens_its_gap() {
             &[],
             &[],
             &["technique-detection"],
+            gecko_extension_api::Carry::default(),
         )
         .await
         .expect("correct the claim");

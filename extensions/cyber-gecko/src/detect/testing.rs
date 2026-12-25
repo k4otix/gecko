@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use gecko_extension_api::{
-    BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, EpistemicError, GraphReader,
-    GraphValue, MemId, RunContext, SupersedeMode, Superseded,
+    BeliefDraft, BeliefEdge, BeliefEdgeWriter, Carry, DerivationMethod, EpistemicError,
+    GraphReader, GraphValue, MemId, RunContext, SupersedeMode, Superseded,
 };
 use serde_json::Value;
 
@@ -82,6 +82,7 @@ pub(crate) struct SupersedeCall {
     pub(crate) evidence: Vec<MemId>,
     pub(crate) edges: Vec<BeliefEdge>,
     pub(crate) dropped: Vec<String>,
+    pub(crate) carry: Carry,
 }
 
 /// A belief-edge writer that records each supersede and answers it with the
@@ -129,6 +130,7 @@ impl BeliefEdgeWriter for RecordingEdges {
         evidence: &[MemId],
         edges: &[BeliefEdge],
         dropped: &[&str],
+        carry: Carry,
     ) -> Result<Superseded, EpistemicError> {
         self.supersedes
             .lock()
@@ -142,6 +144,7 @@ impl BeliefEdgeWriter for RecordingEdges {
                 evidence: evidence.to_vec(),
                 edges: edges.to_vec(),
                 dropped: dropped.iter().map(|d| d.to_string()).collect(),
+                carry,
             });
         Ok(Superseded {
             id: MemId::new(Self::SUCCESSOR),

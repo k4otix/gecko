@@ -642,6 +642,7 @@ impl Db {
                             &[],
                             &[],
                             &["technique-detection"],
+                            gecko_extension_api::Carry::default(),
                         )
                         .await
                         .map(|_| ()),
@@ -656,6 +657,7 @@ impl Db {
                             &[],
                             &[],
                             &["technique-detection"],
+                            gecko_extension_api::Carry::default(),
                         )
                         .await
                         .map(|_| ()),

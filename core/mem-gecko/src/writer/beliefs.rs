@@ -8,7 +8,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
+    ActorId, AnomalyId, BeliefDraft, Carry, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
     EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome, RowCountMismatch,
     RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
 };
@@ -629,8 +629,17 @@ impl EpistemicWriter for MemWriter {
             plan.visibility,
             plan.new_rows,
         );
-        self.commit_supersede(ctx, &old, &plan, &new_id, ops, reason, |e| e)
-            .await
+        self.commit_supersede(
+            ctx,
+            &old,
+            &plan,
+            &new_id,
+            ops,
+            reason,
+            Carry::default(),
+            |e| e,
+        )
+        .await
     }
 
     async fn retract(
@@ -958,7 +967,7 @@ impl MemWriter {
     }
 
     /// Writes `ops`, which write successor `new_id`, together with the supersession of
-    /// `old` that `plan` resolved. A refusal at the link op
+    /// `old` that `plan` resolved and what `carry` copies from it. A refusal at the link op
     /// is worded by re-reading `old`; any other write error goes through `rewrite`.
     #[expect(
         clippy::too_many_arguments,
@@ -972,6 +981,7 @@ impl MemWriter {
         new_id: &MemId,
         ops: Vec<GraphWrite>,
         reason: &str,
+        carry: Carry,
         rewrite: impl FnOnce(EpistemicError) -> EpistemicError,
     ) -> Result<Superseded> {
         let PlannedSupersede {
@@ -992,6 +1002,9 @@ impl MemWriter {
         ops.extend(embed_ops);
         let first_supersession = ops.len();
         ops.extend(tql::supersession_ops(&ctx.actor, old, new_id, reason, res));
+        if carry.assumptions {
+            ops.push(tql::carry_assumptions_op(ctx, old, new_id));
+        }
         if let Err(e) = self.graph.write(&ops).await {
             let err = match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {

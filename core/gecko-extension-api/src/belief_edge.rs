@@ -94,6 +94,14 @@ pub struct BeliefEdge {
     pub attrs: Vec<(String, GraphValue)>,
 }
 
+/// What a supersede copies from the belief it replaces to its successor. The default
+/// copies nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carry {
+    /// The `rests-on` assumptions of the replaced belief that the actor may see.
+    pub assumptions: bool,
+}
+
 /// Writes a belief and its declared edges in one atomic transaction.
 #[async_trait]
 pub trait BeliefEdgeWriter: Send + Sync {
@@ -110,7 +118,8 @@ pub trait BeliefEdgeWriter: Send + Sync {
     /// Supersedes `old` with a belief backed by `evidence` and written with `edges`, all
     /// or nothing, recording the lineage and `reason`. Each relation in `dropped` ends with
     /// `old` and is not carried to the successor. Refused when `old` carries a domain edge
-    /// whose relation is in neither `edges` nor `dropped`.
+    /// whose relation is in neither `edges` nor `dropped`. What `carry` names is copied to
+    /// the successor in the same transaction; `old` keeps its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "the primitive's inputs are each a distinct part of the supersede"
@@ -126,6 +135,7 @@ pub trait BeliefEdgeWriter: Send + Sync {
         evidence: &[MemId],
         edges: &[BeliefEdge],
         dropped: &[&str],
+        carry: Carry,
     ) -> Result<Superseded, EpistemicError>;
 }
 

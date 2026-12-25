@@ -1384,6 +1384,7 @@ mod edges {
                 evidence,
                 edges,
                 dropped,
+                gecko_extension_api::Carry::default(),
             )
             .await
     }

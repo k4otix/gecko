@@ -245,7 +245,8 @@ impl MemSession {
 
     /// Revises a current verdict the session's actor may see, in one correction
     /// supersede that records `verdict` on the verdict's own logic. The successor
-    /// keeps the original's validity, so it stays in the same precision window.
+    /// keeps the original's validity, so it stays in the same precision window, and
+    /// rests on each of the original's assumptions that the actor may see.
     pub async fn revise_disposition(
         &self,
         opts: ReviseDispositionOpts,

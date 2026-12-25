@@ -47,7 +47,7 @@ pub mod visibility;
 pub mod write_policy;
 
 pub use belief_edge::{
-    AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, RoleDecl,
+    AttrDecl, AttrValueType, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter, Carry, RoleDecl,
 };
 pub use bitemporal::{BitemporalPoint, ClaimsBasis};
 pub use clock::{FixedClock, StepClock, SystemClock, WriteClock};

@@ -296,7 +296,9 @@ A playbook granted the `cyber-gecko:revise_disposition` scope calls
 `gecko.callExtension("cyber-gecko", "revise_disposition", args)`. It revises a current verdict
 the caller may see. One correction supersede re-records a verdict on the verdict's own logic,
 so the successor keeps the verdict's validity and stays in its `precision` window. A revision
-to the same verdict is allowed: it re-records it at a different tier or visibility.
+to the same verdict is allowed: it re-records it at a different tier or visibility. The
+successor also rests on each `rests-on` assumption of the old verdict that the caller may see;
+one the caller may not see is left out without a notice.
 
 | Argument | Type | |
 | --- | --- | --- |
