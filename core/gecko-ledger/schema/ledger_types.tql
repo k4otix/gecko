@@ -148,6 +148,20 @@ define
       owns last-stamp @card(1);
 
   # ══════════════════════════════════════════════════════════════════
+  # Extension edges
+  #   An extension's own schema declares the relations. What is kept here can be read
+  #   without the extension. A relation with no node is in scope everywhere.
+  # ══════════════════════════════════════════════════════════════════
+  attribute edge-relation @doc("The label of a relation that an extension attaches to beliefs."), value string;
+  attribute in-recall @doc("Whether a default recall returns beliefs that carry an edge."), value boolean;
+  attribute in-anomaly-queue @doc("Whether the anomaly queue shows contradictions among beliefs that carry an edge."), value boolean;
+
+  entity edge-scope @doc("Where beliefs that carry one kind of extension edge appear by default, as the extension last declared it."),
+      owns edge-relation @key,
+      owns in-recall @card(1),
+      owns in-anomaly-queue @card(1);
+
+  # ══════════════════════════════════════════════════════════════════
   # Edges
   #   The three that can be withdrawn carry an edge-id, their run and their stamp. The
   #   others are written with an item, whose run and stamp are theirs.

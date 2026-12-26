@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 gecko-extension-api = { path = "../gecko-extension-api" }
 serde_json.workspace = true
+thiserror = { workspace = true }
 chrono = { workspace = true }
 async-trait = "0.1"
 ulid = "3"

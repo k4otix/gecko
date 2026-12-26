@@ -118,7 +118,7 @@ fn require_endable(successor: &StoredBelief) -> Result<()> {
             ),
         ));
     }
-    if successor.extension_edge {
+    if !successor.extension_relations.is_empty() {
         return Err(refused(
             "id",
             format!("the successor `{id}` carries an extension's edge, which its end would lose"),

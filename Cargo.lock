@@ -1887,6 +1887,7 @@ dependencies = [
  "mem-gecko",
  "proptest",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "ulid",
