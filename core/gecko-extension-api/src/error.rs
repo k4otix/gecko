@@ -114,7 +114,7 @@ impl MissingIds {
 pub struct EndedBelief {
     pub id: MemId,
     pub state: EndedState,
-    /// The ending by which it stopped, from a store whose endings can be withdrawn.
+    /// The ending by which it stopped, the one to withdraw to undo it.
     pub edge: Option<EdgeId>,
 }
 
@@ -122,9 +122,8 @@ pub struct EndedBelief {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndedState {
     Retracted,
-    /// Replaced. `successor` is a belief the caller can see: in the run ledger the one its
-    /// ending names, in mem-gecko the latest visible one of the chain. It is `None` when
-    /// there is none to show.
+    /// Replaced. `successor` is the belief its ending names; `None` when the caller cannot
+    /// see it.
     Superseded {
         successor: Option<MemId>,
     },
