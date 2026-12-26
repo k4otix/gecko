@@ -115,7 +115,7 @@ pub(crate) fn not_found(field: &'static str, kind: Kind, ids: MissingIds) -> Epi
         field,
         resource: kind.resource,
         message: format!(
-            "{field}: no {} visible to the caller has the id {}; nothing was written",
+            "{field}: no {} visible to the caller has the id {}",
             kind.noun,
             named.join(", ")
         ),

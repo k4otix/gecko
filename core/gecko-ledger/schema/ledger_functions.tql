@@ -1,0 +1,33 @@
+
+  # The ledger's stored functions, which continue the `define` of ledger_types.tql. One
+  # exists only where a read needs a recursion.
+  #
+  # A recursive function calls itself first and with its own argument unchanged: a call that
+  # follows the step instead nests one level per edge and overflows the server's stack.
+
+  fun direct-dependents($b: belief) -> { belief } @doc("The beliefs that cite b or rest on it by an edge in force."):
+    match
+      { derivation (source: $b, derived: $d); }
+      or { $r isa rests-on, links (assumption: $b, resting: $d);
+           not { withdrawal (withdrawn: $r); }; };
+    return { $d };
+
+  # A belief reached only as an earlier version is not in the blast radius, but what depends
+  # on it is, so each belief comes with whether it depends on b.
+  fun blast-walk($b: belief) -> { belief, boolean } @doc("Every belief on the way to one that depends on the claim of b: true with a belief that depends on it, false with one that a belief on the way restates."):
+    match
+      { let $d in direct-dependents($b); let $depends = true; }
+      or { let $x, $any in blast-walk($b);
+           let $d in direct-dependents($x); let $depends = true; }
+      or { let $old, $in in blast-walk($b); $in == true;
+           $e isa ending, links (ended: $old, successor: $d), has same-claim true;
+           not { withdrawal (withdrawn: $e); };
+           let $depends = true; }
+      or { $f isa ending, links (ended: $d, successor: $b), has same-claim true;
+           not { withdrawal (withdrawn: $f); };
+           let $depends = false; }
+      or { let $new, $either in blast-walk($b);
+           $g isa ending, links (ended: $d, successor: $new), has same-claim true;
+           not { withdrawal (withdrawn: $g); };
+           let $depends = false; };
+    return { $d, $depends };
