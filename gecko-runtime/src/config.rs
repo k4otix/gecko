@@ -13,7 +13,9 @@
 use std::fmt;
 use std::path::Path;
 
+use gecko_engine::sandbox::mem_host::MEM;
 use gecko_extension_api::GeckoExtension;
+use gecko_ledger::{BeliefEdgeRegistry, ExtensionFragment, Thresholds};
 use gecko_semantic_index::fetch::PINNED_MODEL_REVISION;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -143,20 +145,10 @@ pub struct SemanticIndexConfig {
     /// `"candle"` (bge-large-en-v1.5, compiled only with the `real-embedder` feature).
     #[serde(default = "default_embedder")]
     pub embedder: String,
-    /// How present-state recall asks the vector search: `"ladder"` (the default), a
-    /// threshold ladder down to the floor in one read transaction, or `"topk"`, one
-    /// sorted and limited query over the floor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recall_mode: Option<String>,
     /// The lowest similarity recall returns, in `-1.0..=1.0`. Unset, it is
-    /// [`mem_gecko::CANDLE_FLOOR`] for `"candle"` and [`mem_gecko::STUB_FLOOR`] for
-    /// `"stub"`.
+    /// 0.55 for `"candle"` and -1.0, which is no floor, for `"stub"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_floor: Option<f64>,
-    /// Whether to record retrieval provenance. When unset, defaults to
-    /// `enabled` (on when semantic recall is on).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record_retrieval_provenance: Option<bool>,
     /// The SINGLE SOURCE OF TRUTH for the embedding model, of the form
     /// `"<model>@<revision-hash>"`. The model is a RUNTIME asset: its
     /// on-disk path is DERIVED as `cache_dir/models/<model_id>/` ([`model_path`])
@@ -201,9 +193,7 @@ impl Default for SemanticIndexConfig {
         Self {
             enabled: false,
             embedder: default_embedder(),
-            recall_mode: None,
             recall_floor: None,
-            record_retrieval_provenance: None,
             model_id: default_model_id(),
             auto_fetch: false,
             model_path: None,
@@ -258,33 +248,16 @@ impl Default for TypedbConfig {
 }
 
 impl SemanticIndexConfig {
-    /// Resolves whether retrieval-provenance recording is on: the explicit setting
-    /// if given, else defaults to `enabled` (on when semantic recall is on).
-    pub fn record_provenance(&self) -> bool {
-        self.record_retrieval_provenance.unwrap_or(self.enabled)
-    }
-
-    /// How present-state recall asks TypeDB's vector search: `recall_mode`
-    /// (default ladder) over `recall_floor` (default by embedder). An unknown mode,
-    /// or a floor outside `-1.0..=1.0`, is a config error naming its key.
-    pub fn vector_recall(&self) -> Result<mem_gecko::VectorRecall, RuntimeError> {
-        let mode = match self.recall_mode.as_deref() {
-            None => mem_gecko::RecallMode::Ladder,
-            Some(name) => mem_gecko::RecallMode::parse(name).ok_or_else(|| {
-                RuntimeError::config_message(
-                    Some("semantic_index.recall_mode"),
-                    format!(
-                        "unknown semantic_index.recall_mode '{name}': expected 'ladder' or 'topk'"
-                    ),
-                )
-            })?,
-        };
+    /// The similarities the ledger goes by: `recall_floor` (default by embedder), and its own
+    /// default for a near duplicate. A floor outside `-1.0..=1.0` is a config error naming
+    /// its key.
+    pub fn thresholds(&self) -> Result<Thresholds, RuntimeError> {
         let floor = self.recall_floor.unwrap_or(if self.embedder == "candle" {
-            mem_gecko::CANDLE_FLOOR
+            CANDLE_FLOOR
         } else {
-            mem_gecko::STUB_FLOOR
+            STUB_FLOOR
         });
-        mem_gecko::VectorRecall::new(mode, floor).ok_or_else(|| {
+        Thresholds::default().with_recall(floor).ok_or_else(|| {
             RuntimeError::config_message(
                 Some("semantic_index.recall_floor"),
                 format!("semantic_index.recall_floor {floor} is outside -1.0..=1.0"),
@@ -293,10 +266,15 @@ impl SemanticIndexConfig {
     }
 }
 
-/// Refuses the obsolete `[semantic_index]` keys of the in-process index, each with
-/// guidance: `dir` and `path` (belief embeddings live in TypeDB, and the old
-/// `cache_dir/index/` directory may be deleted) and `backend` (TypeDB's native vector
-/// search is the only backend).
+/// The recall floor for bge-large-en-v1.5, whose unrelated texts still score well above 0.
+const CANDLE_FLOOR: f64 = 0.55;
+/// The recall floor for the stub, whose similarities say nothing: every one passes.
+const STUB_FLOOR: f64 = -1.0;
+
+/// Refuses the obsolete `[semantic_index]` keys, each with guidance: `dir` and `path`
+/// (belief embeddings live in TypeDB, and the old `cache_dir/index/` directory may be
+/// deleted), `backend` and `recall_mode` (TypeDB's native vector search is the only backend,
+/// asked in one way) and `record_retrieval_provenance` (every recall is recorded).
 pub(crate) fn refuse_removed_index_keys(raw: &toml::Table) -> Result<(), RuntimeError> {
     let Some(sic) = raw.get("semantic_index").and_then(toml::Value::as_table) else {
         return Ok(());
@@ -318,6 +296,20 @@ pub(crate) fn refuse_removed_index_keys(raw: &toml::Table) -> Result<(), Runtime
             Some("semantic_index.backend"),
             "`[semantic_index] backend` is obsolete: TypeDB's native vector search is the \
              only backend, so remove the key",
+        ));
+    }
+    if sic.contains_key("recall_mode") {
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.recall_mode"),
+            "`[semantic_index] recall_mode` is obsolete: recall asks the vector search in \
+             one way, so remove the key",
+        ));
+    }
+    if sic.contains_key("record_retrieval_provenance") {
+        return Err(RuntimeError::config_message(
+            Some("semantic_index.record_retrieval_provenance"),
+            "`[semantic_index] record_retrieval_provenance` is obsolete: every recall is \
+             recorded, so remove the key",
         ));
     }
     Ok(())
@@ -442,7 +434,6 @@ enabled = []
 [semantic_index]
 enabled  = false
 embedder = "stub"          # deterministic hash stub; "candle" is bge-large-en-v1.5
-# recall_mode = "ladder"   # "ladder" (default) or "topk"
 # recall_floor = 0.55      # the lowest similarity returned; default 0.55 for candle, -1.0 for stub
 # The SINGLE SOURCE OF TRUTH for the model. The model directory is DERIVED as
 # cache_dir/models/<model_id>/ (content-addressed) — never hand-configured.
@@ -482,10 +473,10 @@ mode = "orchestrated"
 # max_output_bytes = 65536   # how much of the end of the output is kept; all of it is digested
 
 # The `gecko-mcp` server's tool policy. Absent, only `status`, `run`, `recall` and the belief
-# reads `beliefs`, `belief`, `provenance` and `blast_radius` are listed.
+# reads `beliefs`, `belief`, `provenance`, `blast_radius` and `observations` are listed.
 # [mcp]
 # allow_query = false        # true lists `query`, which reads every actor's beliefs (bypasses `visible-to`)
-# allow_writes = false       # true lists remember, derive, supersede, contest, retract, rests_on, and cyber_claim and cyber_disposition when cyber is enabled; not run, sync or recall
+# allow_writes = false       # true lists observe, assert, end, withdraw, contest, rests_on, check when a [check.<name>] is configured, and the cyber writes when cyber is enabled; not run, sync or recall
 # sync_roots = []            # absolute folders; non-empty lists `sync` for bundle directories inside one
 # max_concurrent_runs = 4    # runs beyond this wait for a permit
 
@@ -513,17 +504,17 @@ mode = "orchestrated"
 /// operator's config can never silently disagree. Any other key names an
 /// extension registered on the runtime builder (`custom`); an unregistered key is
 /// refused. Two activated extensions with one `name()` are refused, because host
-/// calls are dispatched by that name; `mem` and `mem-gecko` are the substrate's.
+/// calls are dispatched by that name; `mem` is the substrate's.
 pub(crate) fn build_extensions(
     cfg: &GeckoConfig,
     custom: &[(String, crate::builder::ExtensionFactory)],
 ) -> Result<Vec<Box<dyn GeckoExtension>>, RuntimeError> {
     // Substrate — always-on, always first (mem types must exist before any
     // domain extension can subtype them).
-    let mut extensions: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension()];
+    let mut extensions: Vec<Box<dyn GeckoExtension>> = vec![substrate()];
     // The `enabled` key each extension was activated by, parallel to `extensions`.
     let mut keys: Vec<&str> = vec!["mem"];
-    info!(extension = "mem-gecko", "Registered substrate (forced-on)");
+    info!(extension = MEM, "Registered substrate (forced-on)");
 
     let mut seen = std::collections::HashSet::new();
     for name in &cfg.extensions.enabled {
@@ -570,10 +561,7 @@ pub(crate) fn build_extensions(
         }
     }
 
-    // The substrate answers sandbox `mem.*` calls under `mem` as well as its own
-    // `mem-gecko`, so both names are taken.
-    let mut named: std::collections::HashMap<&str, &str> =
-        std::collections::HashMap::from([("mem", "mem")]);
+    let mut named: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (extension, key) in extensions.iter().zip(&keys) {
         if let Some(first) = named.insert(extension.name(), key) {
             let name = extension.name();
@@ -626,14 +614,51 @@ pub(crate) fn build_extensions(
     Ok(extensions)
 }
 
+/// The memory substrate among the extensions: it brings the ledger's schema and no plain
+/// host import. The `mem.*` functions of a run are the host bridge's.
+struct MemSubstrate;
+
+/// The memory substrate, which every runtime has.
+pub(crate) fn substrate() -> Box<dyn GeckoExtension> {
+    Box::new(MemSubstrate)
+}
+
+impl GeckoExtension for MemSubstrate {
+    fn name(&self) -> &str {
+        MEM
+    }
+
+    fn schema(&self) -> &str {
+        gecko_ledger::SCHEMA
+    }
+
+    fn host_imports(&self) -> Vec<gecko_extension_api::HostImportDef> {
+        vec![]
+    }
+
+    fn call_import(
+        &self,
+        name: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("mem has no plain host import '{name}'"))
+    }
+}
+
 /// Builds the belief-edge registry from the core schema and every extension, refusing
-/// any extension schema that modifies what core or mem introduces. Run
+/// any extension schema that modifies what core or the ledger introduces. Run
 /// before any extension schema reaches the database.
 pub(crate) fn check_extension_schemas(
     core_schema: &str,
     extensions: &[Box<dyn GeckoExtension>],
-) -> Result<mem_gecko::BeliefEdgeRegistry, RuntimeError> {
-    mem_gecko::BeliefEdgeRegistry::from_extensions(core_schema, extensions)
+) -> Result<BeliefEdgeRegistry, RuntimeError> {
+    // The registry knows the ledger's schema itself.
+    let fragments: Vec<ExtensionFragment<'_>> = extensions
+        .iter()
+        .filter(|ext| ext.name() != MEM)
+        .map(|ext| ExtensionFragment::of(ext.as_ref()))
+        .collect();
+    BeliefEdgeRegistry::build(core_schema, &fragments)
         .map_err(|e| RuntimeError::schema("extension schema check", e))
 }
 
@@ -779,12 +804,12 @@ mod tests {
 
     #[test]
     fn check_refuses_an_extension_that_undefines_a_mem_type() {
-        let exts: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension(), Box::new(BadExt)];
+        let exts: Vec<Box<dyn GeckoExtension>> = vec![substrate(), Box::new(BadExt)];
         let err = check_extension_schemas(CORE_SCHEMA, &exts).unwrap_err();
         assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
         let source = std::error::Error::source(&err).expect("the registry error is the source");
-        match source.downcast_ref::<mem_gecko::RegistryError>() {
-            Some(mem_gecko::RegistryError::ModifiesBase {
+        match source.downcast_ref::<gecko_ledger::RegistryError>() {
+            Some(gecko_ledger::RegistryError::ModifiesBase {
                 extension,
                 mode: "undefine",
                 label,
@@ -952,7 +977,7 @@ mod tests {
 
     #[test]
     fn check_builds_the_registry_from_mem_alone() {
-        check_extension_schemas(CORE_SCHEMA, &[mem_gecko::extension()]).unwrap();
+        check_extension_schemas(CORE_SCHEMA, &[substrate()]).unwrap();
     }
 
     #[cfg(feature = "cyber")]
@@ -1040,7 +1065,7 @@ mod tests {
     fn a_registered_but_unlisted_extension_is_not_assembled() {
         let (custom, built) = registered("x", "x-ext");
         let exts = build_extensions(&cfg_with(&[]), &[custom]).unwrap();
-        assert_eq!(names(&exts), vec!["mem-gecko"]);
+        assert_eq!(names(&exts), vec!["mem"]);
         assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -1048,7 +1073,7 @@ mod tests {
     fn a_listed_custom_extension_is_assembled_in_order() {
         let (custom, built) = registered("x", "x-ext");
         let exts = build_extensions(&cfg_with(&["x"]), &[custom]).unwrap();
-        assert_eq!(names(&exts), vec!["mem-gecko", "x-ext"]);
+        assert_eq!(names(&exts), vec!["mem", "x-ext"]);
         assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 1);
         check_extension_schemas(gecko_engine::db::CORE_SCHEMA, &exts)
             .expect("a custom type passes the registry");
@@ -1080,25 +1105,15 @@ mod tests {
             assert!(message.contains(part), "{part}: {message}");
         }
 
-        let (shadow, _) = registered("shadow-mem", "mem-gecko");
+        let (shadow, _) = registered("shadow-mem", "mem");
         let message = config_error(build_extensions(&cfg_with(&["shadow-mem"]), &[shadow]));
-        for part in ["shadow-mem", "mem-gecko", "rename or remove"] {
+        for part in ["shadow-mem", "mem", "rename or remove"] {
             assert!(message.contains(part), "{part}: {message}");
         }
         assert!(
             !message.contains("enable only one"),
             "mem cannot be disabled: {message}"
         );
-
-        // Sandbox `mem.*` calls are addressed to `mem`, not `mem-gecko`.
-        let (shadow, _) = registered("shadow-mem-calls", "mem");
-        let message = config_error(build_extensions(
-            &cfg_with(&["shadow-mem-calls"]),
-            &[shadow],
-        ));
-        for part in ["shadow-mem-calls", "rename or remove"] {
-            assert!(message.contains(part), "{part}: {message}");
-        }
 
         #[cfg(feature = "cyber")]
         {
@@ -1136,101 +1151,86 @@ mod tests {
         let cfg = GeckoConfig::default();
         assert!(!cfg.semantic_index.enabled);
         assert_eq!(cfg.semantic_index.embedder, "stub");
-        assert!(cfg.semantic_index.recall_mode.is_none());
         assert!(cfg.semantic_index.recall_floor.is_none());
-        // record-provenance defaults to `enabled` (off here).
-        assert!(!cfg.semantic_index.record_provenance());
     }
 
     #[test]
     fn parses_semantic_index_table() {
         let cfg: GeckoConfig = toml::from_str(
-            "[semantic_index]\nenabled = true\nembedder = \"stub\"\nrecall_mode = \"topk\"\nrecall_floor = 0.3\n",
+            "[semantic_index]\nenabled = true\nembedder = \"stub\"\nrecall_floor = 0.3\n",
         )
         .unwrap();
         assert!(cfg.semantic_index.enabled);
-        assert_eq!(cfg.semantic_index.recall_mode.as_deref(), Some("topk"));
         assert_eq!(cfg.semantic_index.recall_floor, Some(0.3));
-        // Unset record flag defaults to `enabled` (true here).
-        assert!(cfg.semantic_index.record_provenance());
+    }
+
+    fn floor(value: f64) -> Thresholds {
+        Thresholds::default().with_recall(value).unwrap()
     }
 
     #[test]
-    fn vector_recall_defaults_the_floor_by_embedder() {
+    fn the_recall_floor_defaults_by_embedder() {
         let sic = |embedder: &str| SemanticIndexConfig {
             enabled: true,
             embedder: embedder.into(),
             ..Default::default()
         };
-        let stub = sic("stub").vector_recall().unwrap();
-        assert_eq!(stub.mode, mem_gecko::RecallMode::Ladder);
-        assert_eq!(stub.floor, mem_gecko::STUB_FLOOR);
-        let candle = sic("candle").vector_recall().unwrap();
-        assert_eq!(candle.mode, mem_gecko::RecallMode::Ladder);
-        assert_eq!(candle.floor, mem_gecko::CANDLE_FLOOR);
+        assert_eq!(sic("stub").thresholds().unwrap(), floor(-1.0));
+        assert_eq!(sic("candle").thresholds().unwrap(), floor(0.55));
 
         let set = SemanticIndexConfig {
-            recall_mode: Some("topk".into()),
             recall_floor: Some(0.3),
             ..sic("candle")
-        }
-        .vector_recall()
-        .unwrap();
-        assert_eq!(set.mode, mem_gecko::RecallMode::TopK);
-        assert_eq!(set.floor, 0.3);
-    }
-
-    #[test]
-    fn a_bad_recall_mode_or_floor_is_refused() {
-        let field_of = |sic: SemanticIndexConfig| match sic.vector_recall() {
-            Err(RuntimeError::Config { field, .. }) => field,
-            other => panic!("expected a config error, got {other:?}"),
         };
-        assert_eq!(
-            field_of(SemanticIndexConfig {
-                recall_mode: Some("fastest".into()),
-                ..Default::default()
-            })
-            .as_deref(),
-            Some("semantic_index.recall_mode")
-        );
-        for floor in [1.5, -1.01, f64::NAN] {
-            assert_eq!(
-                field_of(SemanticIndexConfig {
-                    recall_floor: Some(floor),
-                    ..Default::default()
-                })
-                .as_deref(),
-                Some("semantic_index.recall_floor"),
-                "{floor}"
-            );
-        }
-        for floor in [-1.0, 0.0, 1.0] {
-            let sic = SemanticIndexConfig {
-                recall_floor: Some(floor),
-                ..Default::default()
-            };
-            assert_eq!(sic.vector_recall().unwrap().floor, floor);
-        }
+        assert_eq!(set.thresholds().unwrap(), floor(0.3));
     }
 
     #[test]
-    fn record_provenance_can_be_overridden() {
-        let cfg: GeckoConfig = toml::from_str(
-            "[semantic_index]\nenabled = true\nrecord_retrieval_provenance = false\n",
-        )
-        .unwrap();
-        assert!(cfg.semantic_index.enabled);
-        assert!(!cfg.semantic_index.record_provenance());
+    fn a_bad_recall_floor_is_refused() {
+        let with = |floor: f64| SemanticIndexConfig {
+            recall_floor: Some(floor),
+            ..Default::default()
+        };
+        for bad in [1.5, -1.01, f64::NAN] {
+            match with(bad).thresholds() {
+                Err(RuntimeError::Config { field, .. }) => {
+                    assert_eq!(
+                        field.as_deref(),
+                        Some("semantic_index.recall_floor"),
+                        "{bad}"
+                    );
+                }
+                other => panic!("expected a config error, got {other:?}"),
+            }
+        }
+        for good in [-1.0, 0.0, 1.0] {
+            assert_eq!(with(good).thresholds().unwrap(), floor(good));
+        }
+    }
+
+    /// catches: a setting that has no effect accepted, so that an owner who turned the
+    /// record of recalls off believes that it is off.
+    #[test]
+    fn an_obsolete_recall_setting_is_refused_by_name() {
+        for (key, value) in [
+            ("recall_mode", "\"topk\""),
+            ("record_retrieval_provenance", "false"),
+        ] {
+            let text = format!("[semantic_index]\nenabled = true\n{key} = {value}\n");
+            match GeckoConfig::parse(&text, Path::new("gecko.toml")) {
+                Err(RuntimeError::Config { field, message, .. }) => {
+                    assert_eq!(field, Some(format!("semantic_index.{key}")));
+                    assert!(message.contains("remove the key"), "{message}");
+                }
+                other => panic!("{key}: expected a config error, got {other:?}"),
+            }
+        }
     }
 
     #[test]
     fn empty_config_is_substrate_only() {
         let cfg = GeckoConfig::default();
-        assert_eq!(
-            names(&build_extensions(&cfg, &[]).unwrap()),
-            vec!["mem-gecko"]
-        );
+        assert_eq!(names(&build_extensions(&cfg, &[]).unwrap()), vec!["mem"]);
     }
 
     #[cfg(feature = "cyber")]
@@ -1238,13 +1238,13 @@ mod tests {
     fn mem_is_forced_on_and_first() {
         // Even listing only cyber, mem is registered first (schema subtyping order).
         let exts = build_extensions(&cfg_with(&["cyber"]), &[]).unwrap();
-        assert_eq!(exts[0].name(), "mem-gecko");
+        assert_eq!(exts[0].name(), "mem");
     }
 
     #[test]
     fn listing_mem_is_a_harmless_noop() {
         let exts = build_extensions(&cfg_with(&["mem"]), &[]).unwrap();
-        assert_eq!(names(&exts), vec!["mem-gecko"]);
+        assert_eq!(names(&exts), vec!["mem"]);
     }
 
     /// The CI model-mirror config template must parse as a single, complete,
@@ -1302,7 +1302,7 @@ mod tests {
     #[test]
     fn cyber_registered_after_mem_when_compiled() {
         let exts = build_extensions(&cfg_with(&["cyber"]), &[]).unwrap();
-        assert_eq!(names(&exts), vec!["mem-gecko", "cyber-gecko"]);
+        assert_eq!(names(&exts), vec!["mem", "cyber-gecko"]);
     }
 
     #[cfg(not(feature = "cyber"))]

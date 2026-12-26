@@ -5,8 +5,9 @@ use std::num::NonZeroUsize;
 
 use chrono::{DateTime, Utc};
 use gecko_engine::db::TransactionReader;
-use gecko_extension_api::{ActorId, BeliefState, Entrenchment, EpistemicError, Visibility};
-use mem_gecko::reads::{
+use gecko_extension_api::ledger::{Audience, Tier};
+use gecko_extension_api::{ActorId, BeliefState, EpistemicError, MemId};
+use gecko_ledger::reads::{
     self, BeliefCardView, BeliefPage, BeliefQuery, BlastPreviewView, ProvenanceBounds,
     ProvenanceView, ReadScope,
 };
@@ -33,15 +34,19 @@ pub const DEFAULT_PROVENANCE_NODES: usize = 100;
 /// What to list. Every filter is optional and they combine with AND.
 #[derive(Debug, Clone, Default)]
 pub struct BeliefListOpts {
-    /// The raw `belief-state` lineage label.
+    /// The computed state, by all that is recorded now.
     pub state: Option<BeliefState>,
     /// `true`: a contradiction over it has another claim the actor can see.
     pub contested: Option<bool>,
-    pub entrenchment: Option<Entrenchment>,
+    /// Exactly this tier.
+    pub entrenchment: Option<Tier>,
+    /// This tier or a higher one.
+    pub min_tier: Option<Tier>,
+    /// Beliefs with an edge of this relation, which an extension defines.
+    pub edge_kind: Option<String>,
     /// Beliefs this actor owns; visibility still applies.
     pub owner: Option<ActorName>,
-    /// `Private` also matches a belief with no recorded visibility.
-    pub visibility: Option<Visibility>,
+    pub visibility: Option<Audience>,
     /// World time: beliefs that held then.
     pub as_of: Option<DateTime<Utc>>,
     /// Recorded time: beliefs as the system knew them then.
@@ -94,7 +99,7 @@ pub struct ProvenanceOutcome {
     pub provenance: ProvenanceView,
 }
 
-/// What retracting a belief would undermine.
+/// What ending a belief would undermine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlastRadiusPreview {
@@ -104,17 +109,9 @@ pub struct BlastRadiusPreview {
     pub preview: BlastPreviewView,
 }
 
-/// The one answer for an id the actor cannot open, whatever the reason.
-fn not_found(id: &str) -> RuntimeError {
-    RuntimeError::NotFound {
-        resource: "belief".to_string(),
-        id: id.to_string(),
-        message: format!("belief `{id}` not found"),
-    }
-}
-
 impl Database {
-    /// A reader over one read transaction of this database.
+    /// A reader over one read transaction of this database, which must hold a ledger: a
+    /// read of one that does not would answer that it is empty.
     pub(crate) async fn snapshot(&self, doing: &str) -> Result<TransactionReader, RuntimeError> {
         let handle = self
             .inner
@@ -122,9 +119,17 @@ impl Database {
             .graph_handle()
             .await
             .map_err(|e| self.inner.db_error(e, Some(doing)))?;
-        TransactionReader::open(handle)
+        let reader = TransactionReader::open(handle)
             .await
-            .map_err(|e| self.inner.db_error(e, Some(doing)))
+            .map_err(|e| self.inner.db_error(e, Some(doing)))?;
+        gecko_ledger::require_head(&reader)
+            .await
+            .map_err(|e| self.read_error(e, doing))?;
+        Ok(reader)
+    }
+
+    pub(crate) fn view_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
+        self.inner.view_error(err, &self.name, doing)
     }
 
     pub(crate) fn read_error(&self, err: EpistemicError, doing: &str) -> RuntimeError {
@@ -149,6 +154,8 @@ impl Database {
             state: opts.state,
             contested: opts.contested,
             entrenchment: opts.entrenchment,
+            min_tier: opts.min_tier,
+            edge_kind: opts.edge_kind,
             owner: opts.owner.map(|o| ActorId::new(o.as_str())),
             visibility: opts.visibility,
             as_of: opts.as_of,
@@ -158,7 +165,7 @@ impl Database {
         };
         let page = reads::belief_list(&scope, &query)
             .await
-            .map_err(|e| self.read_error(e, doing))?;
+            .map_err(|e| self.view_error(e, doing))?;
         Ok(BeliefListOutcome {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
@@ -174,10 +181,9 @@ impl Database {
         let actor = ActorId::new(self.actor.as_str());
         let scope =
             ReadScope::new(&reader, &actor, Utc::now()).with_key_hints(self.inner.key_hints());
-        let card = reads::belief_card(&scope, id)
+        let card = reads::belief_card(&scope, &MemId::new(id))
             .await
-            .map_err(|e| self.read_error(e, doing))?
-            .ok_or_else(|| not_found(id))?;
+            .map_err(|e| self.view_error(e, doing))?;
         Ok(BeliefCard {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
@@ -205,10 +211,9 @@ impl Database {
             max_depth,
             max_nodes,
         };
-        let provenance = reads::provenance(&scope, &opts.id, bounds)
+        let provenance = reads::provenance(&scope, &MemId::new(&opts.id), bounds)
             .await
-            .map_err(|e| self.read_error(e, doing))?
-            .ok_or_else(|| not_found(&opts.id))?;
+            .map_err(|e| self.view_error(e, doing))?;
         Ok(ProvenanceOutcome {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
@@ -216,17 +221,16 @@ impl Database {
         })
     }
 
-    /// What retracting belief `id` would undermine, as `retract` would report it.
+    /// The beliefs that depend on belief `id`, directly or through others, and hold now.
     pub async fn blast_radius_preview(&self, id: &str) -> Result<BlastRadiusPreview, RuntimeError> {
         non_blank("id", id)?;
-        let doing = "previewing a retraction";
+        let doing = "previewing an ending";
         let reader = self.snapshot(doing).await?;
         let actor = ActorId::new(self.actor.as_str());
         let scope = ReadScope::new(&reader, &actor, Utc::now());
-        let preview = reads::blast_radius_preview(&scope, id)
+        let preview = reads::blast_radius_preview(&scope, &MemId::new(id))
             .await
-            .map_err(|e| self.read_error(e, doing))?
-            .ok_or_else(|| not_found(id))?;
+            .map_err(|e| self.view_error(e, doing))?;
         Ok(BlastRadiusPreview {
             database: self.name.clone(),
             actor: self.actor.as_str().to_string(),
@@ -239,16 +243,16 @@ impl Database {
 mod tests {
     use std::num::NonZeroUsize;
 
-    use mem_gecko::reads::{
-        BeliefCardView, BeliefPage, BeliefRow, BlastPreviewView, BlastTarget, DerivationEdge,
-        NodeKind, Origin, OriginLink, ProvNode, ProvenanceView,
+    use gecko_ledger::reads::{
+        BeliefCardView, BeliefListRow, BeliefPage, BeliefRow, BlastPreviewView, BlastTarget,
+        DerivationEdge, NodeKind, Origin, OriginLink, ProvNode, ProvenanceView,
     };
     use serde_json::json;
 
     use super::*;
     use crate::GeckoConfig;
     use crate::tests::runtime_at;
-    use gecko_extension_api::DerivationMethod;
+    use gecko_extension_api::ledger::{Method, Undermined};
 
     fn db() -> crate::Database {
         runtime_at("127.0.0.1:1", GeckoConfig::default()).database("x")
@@ -324,18 +328,23 @@ mod tests {
         "2026-01-02T03:04:05Z".parse().unwrap()
     }
 
-    fn row() -> BeliefRow {
-        BeliefRow {
-            id: "mem/bel/1".into(),
-            text: Some("t".into()),
-            state: BeliefState::Asserted,
-            holds_now: true,
-            confidence: Some(0.5),
-            entrenchment: Some(Entrenchment::UserStated),
-            visibility: Visibility::Team,
-            owners: vec!["a".into()],
-            contested: false,
-            recorded_from: Some(at()),
+    fn row() -> BeliefListRow {
+        BeliefListRow {
+            row: BeliefRow {
+                id: "mem/bel/1".into(),
+                text: Some("t".into()),
+                method: Method::HumanAssertion,
+                entrenchment: Tier::UserStated,
+                confidence: Some(0.5),
+                visibility: Audience::Team,
+                owners: vec!["a".into()],
+                recorded_from: Some(at()),
+                state: BeliefState::Asserted,
+                holds_now: true,
+                contested: false,
+            },
+            supported: None,
+            undermined: Some(Undermined::Expired),
         }
     }
 
@@ -363,6 +372,7 @@ mod tests {
         assert_eq!(list["database"], json!("d"));
         assert_eq!(list["beliefs"][0]["state"], json!("asserted"));
         assert_eq!(list["beliefs"][0]["entrenchment"], json!("user-stated"));
+        assert_eq!(list["beliefs"][0]["undermined"], json!("expired"));
         assert_eq!(list["beliefs"][0]["visibility"], json!("team"));
 
         let card = round_trips(&BeliefCard {
@@ -372,11 +382,10 @@ mod tests {
                 row: row(),
                 retrieval_provenance: None,
                 intervals: vec![],
-                supersedes: vec![],
-                superseded_by: None,
+                ending: None,
+                replaces: vec![],
                 rests_on: vec![],
                 contradictions: vec![],
-                retraction: None,
                 domain_edges: vec![],
             },
         });
@@ -396,6 +405,7 @@ mod tests {
                         text: None,
                         state: Some(BeliefState::Superseded),
                         holds_now: Some(false),
+                        observation: None,
                     },
                     ProvNode {
                         id: "mem/ep/1".into(),
@@ -403,12 +413,13 @@ mod tests {
                         text: None,
                         state: None,
                         holds_now: None,
+                        observation: None,
                     },
                 ],
                 derivations: vec![DerivationEdge {
                     derived: "mem/bel/1".into(),
                     sources: vec!["mem/ep/1".into()],
-                    method: DerivationMethod::LlmSynthesis,
+                    method: Method::LlmSynthesis,
                     confidence: None,
                 }],
                 origins: vec![
@@ -448,15 +459,18 @@ mod tests {
             preview: BlastPreviewView {
                 target: BlastTarget {
                     id: "mem/bel/1".into(),
+                    method: Method::ExternalTool,
                     state: BeliefState::Retracted,
                     holds_now: false,
-                    entrenchment: None,
+                    entrenchment: Tier::ToolDerived,
                 },
                 dependents: vec![],
+                dependents_total: 0,
+                truncated: false,
             },
         });
         assert_eq!(blast["target"]["state"], json!("retracted"));
-        assert_eq!(blast["target"]["entrenchment"], json!(null));
+        assert_eq!(blast["target"]["entrenchment"], json!("tool-derived"));
     }
 
     #[cfg(feature = "cyber")]

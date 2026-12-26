@@ -386,7 +386,7 @@ fn a_check_stopped_before_it_started_runs_nothing() {
     let check = command(&["./probe"], dir.path());
 
     let err = supervise("probe", &check, &AtomicBool::new(false)).unwrap_err();
-    assert!(matches!(err, RuntimeError::Io { .. }), "{err:?}");
+    assert!(matches!(err, RuntimeError::Orchestrator { .. }), "{err:?}");
     let run = supervise("probe", &check, &AtomicBool::new(true)).unwrap();
     assert_eq!(run.observation.outcome, CallOutcome::Error);
     assert_eq!(run.observation.summary["cancelled"], json!(true));

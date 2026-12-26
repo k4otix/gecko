@@ -7,11 +7,11 @@ use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbError, RESERVED_DATABASE, TypeDbRouter};
 use gecko_engine::okf::types::OkfBundle;
 use gecko_engine::sandbox::engine::ExtensionCallback;
-use gecko_engine::sandbox::mem_host::epistemic_extension_callback;
+use gecko_engine::sandbox::mem_host::{MEM, ledger_extension_callback};
+use gecko_engine::sandbox::observe::observing_callback;
 use gecko_engine::syncer::bundle::{SyncResult, sync_bundle_with};
-use gecko_extension_api::{
-    EpistemicWriter, GeckoExtension, GraphStore, GraphWrite, RunContext, SyncHook,
-};
+use gecko_extension_api::{EpistemicError, GeckoExtension, GraphWrite, RunContext, SyncHook};
+use gecko_ledger::{BeliefEdgeRegistry, Ledger};
 use tracing::info;
 
 use crate::RuntimeInner;
@@ -20,6 +20,7 @@ use crate::error::RuntimeError;
 
 pub mod audit;
 pub mod beliefs;
+pub mod check;
 pub(crate) mod cursor;
 #[cfg(feature = "cyber")]
 pub mod cyber;
@@ -28,6 +29,7 @@ pub(crate) mod knowledge;
 pub mod lifecycle;
 pub(crate) mod list_guards;
 pub mod memory;
+pub mod observations;
 pub mod playbooks;
 pub mod query;
 pub mod recall;
@@ -127,7 +129,7 @@ pub(crate) async fn sync_bundle_applied(
         manifest,
         extension_writes,
         hook,
-        mem_gecko::BELIEF_TIER_ROOTS,
+        &gecko_ledger::TIER_ROOTS,
     )
     .await
     .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to sync bundle")))
@@ -164,8 +166,18 @@ fn schema_failure(e: DbError, address: &str, context: &str, hint: Option<&str>) 
     }
 }
 
+/// Whether `schema` holds the types of the earlier memory, which the ledger's cannot be
+/// applied over: beliefs and no ledger head, or the one entity type only it had.
+pub(crate) fn holds_earlier_memory(schema: &str) -> bool {
+    use gecko_engine::db::required::defines_entity;
+    (defines_entity(schema, "belief") && !defines_entity(schema, "ledger-head"))
+        || defines_entity(schema, "execution-episode")
+}
+
 /// Applies the core schema (embedded or a custom file) plus every extension
-/// schema, and runs each extension's init hook. Safe to re-run on every sync:
+/// schema, runs each extension's init hook, and then makes the ledger ready to write to
+/// with the extensions' belief edges. A database that holds the earlier memory is refused as
+/// [`RuntimeError::SchemaMissing`], and nothing is applied to it. Safe to re-run on every sync:
 /// unchanged types re-`define` idempotently and functions the database already holds
 /// are `redefine`d. A custom core schema must be a superset of the embedded one, which
 /// every read assumes. The database's schema is read once, before the core applies,
@@ -198,7 +210,7 @@ pub(crate) async fn apply_all_schemas(
         gecko_engine::db::CORE_SCHEMA.to_string()
     };
 
-    check_extension_schemas(&core_schema, extensions)?;
+    let edges = check_extension_schemas(&core_schema, extensions)?;
 
     let address = db.address().to_string();
     let read = async {
@@ -208,6 +220,9 @@ pub(crate) async fn apply_all_schemas(
     let current = read
         .await
         .map_err(|e| RuntimeError::from_db(e, &address, Some("Failed to apply core schema")))?;
+    if holds_earlier_memory(&current) {
+        return Err(crate::ledger_missing(db.database(), None));
+    }
     let ext_hint = gecko_engine::db::required::defines_entity(&current, "concept")
         .then(|| stale_schema_hint(db.database()));
     let core_hint = ext_hint.as_deref().filter(|_| custom_schema.is_none());
@@ -232,41 +247,47 @@ pub(crate) async fn apply_all_schemas(
             source: None,
         })?;
     }
+
+    // Without a ledger the schema is only part of GECKO's, and there is nothing to make ready.
+    if extensions.iter().any(|ext| ext.name() == MEM) {
+        let doing = "Failed to initialize the memory ledger";
+        let handle = db
+            .graph_handle()
+            .await
+            .map_err(|e| RuntimeError::from_db(e, &address, Some(doing)))?;
+        Ledger::new(Arc::new(RouterGraphStore::from_handle(handle)), None)
+            .with_belief_edges(edges)
+            .init()
+            .await
+            .map_err(|e| match e {
+                EpistemicError::Unreachable(message) => {
+                    RuntimeError::from_db(DbError::Unreachable(message), &address, Some(doing))
+                }
+                other => RuntimeError::storage(doing, other),
+            })?;
+        info!("Memory ledger ready");
+    }
     Ok(())
 }
 
-/// Builds mem's epistemic writer over the belief-edge registry `edges` under
-/// `policy`, wiring semantic recall when `[semantic_index]` enables it.
-///
-/// - **Disabled** ⇒ `MemWriter::without_embedder` (recall falls back to the
-///   non-vector path; no drag).
-/// - **Enabled** ⇒ the configured `Embedder`, shared by every run on `inner`: each
-///   belief write carries its embedding, and present-state recall asks TypeDB's
-///   vector search as `[semantic_index] recall_mode` and `recall_floor` say,
-///   recording retrieval provenance per config.
-pub(crate) async fn build_epistemic_writer(
-    store: Arc<dyn GraphStore>,
+/// The ledger in `store`, writing the belief edges of `edges`. With `[semantic_index]`
+/// enabled it embeds what it writes with the embedder every run on `inner` shares, and
+/// compares by `recall_floor`; disabled, nothing is embedded or compared.
+pub(crate) async fn build_ledger(
+    store: Arc<RouterGraphStore>,
     inner: &RuntimeInner,
-    edges: mem_gecko::BeliefEdgeRegistry,
-    policy: gecko_extension_api::WritePolicy,
-) -> Result<Arc<mem_gecko::MemWriter>, RuntimeError> {
-    let cfg = &inner.cfg;
-    let sic = &cfg.semantic_index;
+    edges: BeliefEdgeRegistry,
+) -> Result<Arc<Ledger>, RuntimeError> {
+    let sic = &inner.cfg.semantic_index;
     if !sic.enabled {
-        return Ok(Arc::new(
-            mem_gecko::MemWriter::without_embedder(store)
-                .with_belief_edges(edges)
-                .with_write_policy(policy),
-        ));
+        return Ok(Arc::new(Ledger::new(store, None).with_belief_edges(edges)));
     }
-    let recall = sic.vector_recall()?;
-    let (embedder, _) = inner.resources.embedder(cfg).await?;
+    let thresholds = sic.thresholds()?;
+    let (embedder, _) = inner.resources.embedder(&inner.cfg).await?;
     Ok(Arc::new(
-        mem_gecko::MemWriter::new(store, Some(embedder))
-            .with_vector_recall(recall)
-            .with_retrieval_provenance(sic.record_provenance())
-            .with_belief_edges(edges)
-            .with_write_policy(policy),
+        Ledger::new(store, Some(embedder))
+            .with_thresholds(thresholds)
+            .with_belief_edges(edges),
     ))
 }
 
@@ -278,27 +299,23 @@ pub(crate) fn storage_error(err: gecko_extension_api::EpistemicError) -> Runtime
     }
 }
 
-/// Builds the sandbox host-call bridge for one run over `store`. mem's epistemic
-/// writer goes only to mem's bridge, which stamps every `mem.*` host fn with
-/// `run_ctx` (invariant 2: the sandbox cannot forge or omit `run_id`/`actor`/
-/// `source`). When cyber is activated, its bridge folds on top. No extension
-/// receives the writer. Registration is the gate: only the activated extensions'
-/// imports are reachable from the sandbox.
+/// Builds the sandbox host-call bridge for one run over `store`. The ledger goes only to
+/// mem's bridge, which makes every `mem.*` call with `run_ctx` (invariant 2: the sandbox
+/// cannot forge or omit the run's id, actor, class or source). When cyber is activated, its
+/// bridge folds on top, and then the builder's layers. The observer wraps them all, so that
+/// a call is recorded whichever of them answers it; every one shares `run_ctx`'s scratch, so
+/// a belief can cite it. No extension receives the ledger. Registration is the gate: only
+/// the activated extensions' imports are reachable from the sandbox.
 pub(crate) async fn build_host_bridge(
     run_ctx: &RunContext,
     inner: &RuntimeInner,
     store: Arc<RouterGraphStore>,
     database: &str,
     extensions: Arc<[Box<dyn GeckoExtension>]>,
-    policy: gecko_extension_api::WritePolicy,
 ) -> Result<ExtensionCallback, RuntimeError> {
     // A bad extension declaration fails the run before anything executes.
     let edges = inner.belief_edges()?;
-    let mem_writer = build_epistemic_writer(store.clone(), inner, edges, policy).await?;
-    let writer: Arc<dyn EpistemicWriter> = mem_writer.clone();
-    // mem's writer is also a reader, so the `mem.recall` reader bridge is wired from
-    // the same object (shared per-run scratch). See docs/KNOWN-LIMITATIONS.md.
-    let reader = writer.clone().as_epistemic_reader();
+    let ledger = build_ledger(store.clone(), inner, edges).await?;
 
     #[cfg(feature = "cyber")]
     let cyber_active = extensions.iter().any(|e| e.name() == "cyber-gecko");
@@ -317,17 +334,21 @@ pub(crate) async fn build_host_bridge(
         Err(format!("Extension '{ext_name}' not found"))
     });
 
-    // Wraps the base bridge so mem host fns
-    // (`remember`/`derive`/`supersede`/`contest`/`retract`/`rests_on`/`recall`) reach
-    // mem's writer.
-    let mem_cb = epistemic_extension_callback(run_ctx.clone(), writer, reader, base_cb);
+    // Wraps the base bridge so the `mem.*` functions reach the ledger.
+    let mem_cb = ledger_extension_callback(
+        run_ctx.clone(),
+        database.to_string(),
+        ledger.clone(),
+        ledger.clone(),
+        base_cb,
+    );
 
     // cyber's detect host imports read the graph and write beliefs with cyber's
     // declared edges through their own bridge, wrapping mem's so a non-detect call
     // falls through to it (and then to the base dispatcher).
     #[cfg(feature = "cyber")]
     let mem_cb = if cyber_active {
-        let cyber_edges = cyber_bridge_handles(&mem_writer)?;
+        let cyber_edges = cyber_edge_writer(&ledger)?;
         cyber_gecko::detect::cyber_extension_callback(
             store as Arc<dyn gecko_extension_api::GraphSnapshots>,
             cyber_edges,
@@ -341,7 +362,7 @@ pub(crate) async fn build_host_bridge(
     // The builder's layers wrap last, in registration order, so the last registered
     // sees a call first.
     let edge_writer_for = |extension: &str| {
-        mem_writer.edge_writer_for(extension).map_err(|e| {
+        ledger.edge_writer_for(extension).map_err(|e| {
             RuntimeError::config(
                 None,
                 &format!("no belief-edge writer for extension '{extension}'"),
@@ -360,16 +381,17 @@ pub(crate) async fn build_host_bridge(
         .bridge_layers
         .iter()
         .try_fold(mem_cb, |next, layer| layer(&ctx, next))?;
-    Ok(callback)
+    Ok(observing_callback(run_ctx.clone(), activated, callback))
 }
 
-/// The belief-edge writer bound to cyber-gecko's declared edges, for the detect
-/// bridge. Fails when the writer's registry records no cyber-gecko edges.
+/// The belief-edge writer bound to cyber-gecko's declared edges. Fails when the ledger's
+/// registry records no cyber-gecko edges.
 #[cfg(feature = "cyber")]
-pub(crate) fn cyber_bridge_handles(
-    mem: &Arc<mem_gecko::MemWriter>,
-) -> Result<Arc<dyn gecko_extension_api::BeliefEdgeWriter>, RuntimeError> {
-    mem.edge_writer_for("cyber-gecko")
+pub(crate) fn cyber_edge_writer(
+    ledger: &Arc<Ledger>,
+) -> Result<Arc<dyn gecko_extension_api::ledger::LedgerEdgeWriter>, RuntimeError> {
+    ledger
+        .edge_writer_for("cyber-gecko")
         .map_err(|e| RuntimeError::internal("wiring the cyber-gecko detect bridge", e))
 }
 
@@ -378,6 +400,26 @@ mod tests {
     use super::*;
     use crate::config::BadExt;
     use gecko_engine::db::router::DbConfig;
+
+    /// catches: a database of the earlier memory that this one is then applied over, and a
+    /// database without memory, or with this one, that is refused as if it had it.
+    #[test]
+    fn only_a_schema_of_the_earlier_memory_is_recognised_as_one() {
+        let earlier = mem_gecko::extension();
+        let core = gecko_engine::db::CORE_SCHEMA;
+        assert!(holds_earlier_memory(earlier.schema()));
+        assert!(holds_earlier_memory(&format!(
+            "{core}\n{}",
+            earlier.schema()
+        )));
+        // Whatever got into it since.
+        let both = format!("{}\n{}", earlier.schema(), gecko_ledger::SCHEMA);
+        assert!(holds_earlier_memory(&both));
+
+        assert!(!holds_earlier_memory(""));
+        assert!(!holds_earlier_memory(core));
+        assert!(!holds_earlier_memory(gecko_ledger::SCHEMA));
+    }
 
     #[test]
     fn only_a_refused_schema_gets_the_rebuild_hint() {
@@ -426,14 +468,14 @@ mod tests {
             address: "127.0.0.1:1".to_string(),
             ..DbConfig::default()
         });
-        let exts: Vec<Box<dyn GeckoExtension>> = vec![mem_gecko::extension(), Box::new(BadExt)];
+        let exts: Vec<Box<dyn GeckoExtension>> = vec![crate::config::substrate(), Box::new(BadExt)];
         let err = apply_all_schemas(&mut db, &exts, None).await.unwrap_err();
         assert!(matches!(err, RuntimeError::Schema { .. }), "{err}");
         let source = std::error::Error::source(&err).expect("the registry error is the source");
         assert!(
             matches!(
-                source.downcast_ref::<mem_gecko::RegistryError>(),
-                Some(mem_gecko::RegistryError::ModifiesBase { .. })
+                source.downcast_ref::<gecko_ledger::RegistryError>(),
+                Some(gecko_ledger::RegistryError::ModifiesBase { .. })
             ),
             "expected a registry refusal, got {err}"
         );
@@ -493,7 +535,7 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let manifest = gecko_engine::okf::parser::parse_bundle(dir.path()).unwrap();
-        let err = sync_manifest(&mut db, &[mem_gecko::extension()], &manifest, &[], None)
+        let err = sync_manifest(&mut db, &[crate::config::substrate()], &manifest, &[], None)
             .await
             .unwrap_err();
         assert!(
@@ -517,7 +559,7 @@ mod tests {
             address: "127.0.0.1:1".to_string(),
             ..DbConfig::default()
         });
-        let err = apply_all_schemas(&mut db, &[mem_gecko::extension()], None)
+        let err = apply_all_schemas(&mut db, &[crate::config::substrate()], None)
             .await
             .unwrap_err();
         match &err {
@@ -547,7 +589,7 @@ mod tests {
 
         let bad = crate::tests::runtime_at("127.0.0.1:1", crate::GeckoConfig::default());
         let exts: crate::Extensions =
-            vec![mem_gecko::extension(), Box::new(BadExt) as Box<_>].into();
+            vec![crate::config::substrate(), Box::new(BadExt) as Box<_>].into();
         assert!(bad.inner.extensions.set(exts).is_ok());
         for _ in 0..2 {
             let err = bad.inner.belief_edges().unwrap_err();
@@ -567,13 +609,10 @@ mod tests {
                 ..DbConfig::default()
             }),
         ))));
-        let mem = Arc::new(
-            mem_gecko::MemWriter::without_embedder(store)
-                .with_belief_edges(mem_gecko::BeliefEdgeRegistry::default()),
-        );
-        let err = cyber_bridge_handles(&mem)
+        let ledger = Arc::new(Ledger::new(store, None));
+        let err = cyber_edge_writer(&ledger)
             .err()
-            .expect("a writer with no cyber belief edges must refuse the cyber bridge");
+            .expect("a ledger with no cyber belief edges must refuse the cyber bridge");
         assert!(
             err.to_string().contains("declares no belief edges"),
             "unexpected error: {err}"
@@ -611,15 +650,7 @@ mod tests {
             chrono::Utc::now(),
         );
         let extensions = rt.inner.extensions()?;
-        build_host_bridge(
-            &run_ctx,
-            &rt.inner,
-            store,
-            "bridge-rig",
-            extensions,
-            gecko_extension_api::WritePolicy::Unrestricted,
-        )
-        .await
+        build_host_bridge(&run_ctx, &rt.inner, store, "bridge-rig", extensions).await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -665,10 +696,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_layer_sees_only_the_activated_extensions() {
-        for (enabled, expected) in [
-            (&[][..], vec!["mem-gecko"]),
-            (&["x"][..], vec!["mem-gecko", "x-ext"]),
-        ] {
+        for (enabled, expected) in [(&[][..], vec!["mem"]), (&["x"][..], vec!["mem", "x-ext"])] {
             let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
             let record = Arc::clone(&seen);
             let rt = layered(enabled)
@@ -699,19 +727,19 @@ mod tests {
         let rt = layered(enabled)
             .with_bridge_layer(move |ctx, next| {
                 let mut outcomes = record.lock().unwrap();
-                for name in ["mem-gecko", "cyber-gecko"] {
+                for name in ["mem", "cyber-gecko"] {
                     outcomes.push((name, (ctx.edge_writer_for)(name).is_ok()));
                 }
-                *refused.lock().unwrap() = (ctx.edge_writer_for)("mem-gecko").err();
+                *refused.lock().unwrap() = (ctx.edge_writer_for)("mem").err();
                 Ok(next)
             })
             .build();
         bridge_of(&rt, lazy_store(&rt)).await.unwrap();
         let outcomes = outcomes.lock().unwrap();
-        assert_eq!(outcomes[0], ("mem-gecko", false), "mem declares no edges");
+        assert_eq!(outcomes[0], ("mem", false), "mem declares no edges");
         match refusal.lock().unwrap().take() {
             Some(RuntimeError::Config { message, .. }) => {
-                assert!(message.contains("mem-gecko"), "{message}");
+                assert!(message.contains("mem"), "{message}");
             }
             other => panic!("expected a Config error naming the extension, got {other:?}"),
         }
@@ -779,7 +807,7 @@ mod tests {
             .with_bridge_layer(|_ctx, next| Ok(next))
             .build();
         let db = rt.database("bridge-rig");
-        let run = db.run_playbook("playbooks/x", None);
+        let run = db.run_playbook("playbooks/x", crate::RunOpts::mcp());
         assert_send(&run);
     }
 }

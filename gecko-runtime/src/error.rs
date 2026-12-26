@@ -51,6 +51,13 @@ pub enum ErrorCode {
     Internal,
 }
 
+impl std::fmt::Display for ErrorCode {
+    /// The name the code has in JSON.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.serialize(f)
+    }
+}
+
 impl ErrorCode {
     /// The HTTP status a server answers with for this error class.
     pub fn http_status(self) -> u16 {
@@ -855,8 +862,8 @@ impl RuntimeError {
     }
 }
 
-impl From<gecko_engine::sandbox::mem_host::MemInputError> for RuntimeError {
-    fn from(e: gecko_engine::sandbox::mem_host::MemInputError) -> Self {
+impl From<gecko_engine::sandbox::mem_host::request::MemInputError> for RuntimeError {
+    fn from(e: gecko_engine::sandbox::mem_host::request::MemInputError) -> Self {
         RuntimeError::InvalidInput {
             field: e.field,
             message: e.message,
@@ -881,6 +888,9 @@ fn ended_details(ended: &EndedBelief) -> Value {
     let mut details = json!({ "id": ended.id, "state": state.as_str() });
     if let Some(successor) = successor {
         details["successor"] = json!(successor);
+    }
+    if let Some(edge) = &ended.edge {
+        details["edge_id"] = json!(edge);
     }
     details
 }
@@ -1246,7 +1256,7 @@ mod tests {
 
     #[test]
     fn mem_input_error_keeps_its_field() {
-        let e = gecko_engine::sandbox::mem_host::ContestRequest::new(vec![]).unwrap_err();
+        let e = gecko_engine::sandbox::mem_host::request::Contest::new(vec![]).unwrap_err();
         match RuntimeError::from(e) {
             RuntimeError::InvalidInput { field, message } => {
                 assert_eq!(field, "claims");

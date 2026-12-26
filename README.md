@@ -247,7 +247,6 @@ gecko model fetch      # stage bge-large-en-v1.5 (~1.3 GB, one time)
 [semantic_index]
 enabled  = true
 embedder = "candle"   # the bge-large-en-v1.5 model; requires a build with the `real-embedder` feature
-record_retrieval_provenance = true
 ```
 
 Each belief carries its embedding (`belief-embedding` and `embedding-model`) in the graph, written in the belief's own transaction, so a write is searchable in every process once it commits; present-state recall asks TypeDB's native vector search. The embedding is derived data: when `enabled = false` (or absent), nothing is embedded and recall falls back to a non-vector path with zero drag on writes. `recall_mode` (`"ladder"`, the default, or `"topk"`) and `recall_floor` (the lowest similarity returned; `0.55` for `candle`, `-1.0` for `stub`) tune the search. A belief written while the model is not staged, or under another embedder, has no usable embedding until `gecko index rebuild [--database <db>] [--force] [--dry-run]` restores it; `gecko doctor` warns when a database needs one. `dir`, `backend` and `path` are not accepted.

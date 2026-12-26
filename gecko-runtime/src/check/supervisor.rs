@@ -53,7 +53,10 @@ pub(super) fn supervise(
         group::run(command.build(check), timeout, stop, &mut |bytes| {
             output.push(bytes);
         })
-        .map_err(|e| RuntimeError::io(&format!("cannot run check `{name}`"), e))?
+        .map_err(|e| RuntimeError::Orchestrator {
+            message: format!("cannot run check `{name}`: {e}"),
+            source: Some(Box::new(e)),
+        })?
     };
     Ok(output.receipt(name, args_digest, &ended))
 }
@@ -104,6 +107,7 @@ impl Output {
 
     fn receipt(self, name: &str, args_digest: String, ended: &Ended) -> CheckRun {
         let output = Vec::from(self.end);
+        let output_tail = tail_text(&output, MAX_SUMMARY_TAIL);
         let succeeded = ended.end == End::Exited && ended.code == Some(0);
         CheckRun {
             observation: ObservationDraft {
@@ -123,9 +127,13 @@ impl Output {
                     "timed_out": ended.end == End::TimedOut,
                     "cancelled": ended.end == End::Cancelled,
                     "duration_ms": u64::try_from(ended.duration.as_millis()).unwrap_or(u64::MAX),
-                    "output_tail": tail_text(&output, MAX_SUMMARY_TAIL),
+                    "output_tail": output_tail,
                 }),
             },
+            exit_code: ended.code,
+            timed_out: ended.end == End::TimedOut,
+            cancelled: ended.end == End::Cancelled,
+            output_tail,
             output,
         }
     }

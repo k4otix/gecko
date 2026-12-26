@@ -8,6 +8,7 @@ use gecko_engine::db::router::TypeDbRouter;
 use gecko_engine::pipeline::{self, PlaybookRun};
 use gecko_engine::sandbox::engine::{ExecutionResult, FailureKind, HostImports};
 use gecko_engine::sandbox::wasm_executor::{MAX_RUN_ARGS_LEN, MAX_TIMEOUT_MS};
+use gecko_extension_api::ledger::ActorClass;
 use gecko_extension_api::{ActorId, ConceptId, ProvenanceSource, RunContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
@@ -29,6 +30,58 @@ pub enum PlaybookRunExit {
     Completed(Box<RunOutcome>),
     /// The run stopped because its cancel was requested.
     Cancelled,
+}
+
+/// A playbook run's arguments and whose authority its memory writes have.
+///
+/// Each surface has its own constructor. The writes are an agent's, since a playbook may be
+/// a model's work, unless the person who starts the run on the command line or over HTTP
+/// says that they are theirs; an MCP run cannot say so.
+#[derive(Debug, Clone)]
+pub struct RunOpts {
+    args: Option<Map<String, Json>>,
+    class: ActorClass,
+}
+
+impl RunOpts {
+    /// A run started on the command line, with a person's authority when `as_human`.
+    pub fn cli(as_human: bool) -> Self {
+        Self::of_person(as_human)
+    }
+
+    /// A run started over HTTP, with a person's authority when `as_human`.
+    pub fn http(as_human: bool) -> Self {
+        Self::of_person(as_human)
+    }
+
+    /// A run started by an MCP client, always with an agent's authority.
+    pub fn mcp() -> Self {
+        Self {
+            args: None,
+            class: ActorClass::Agent,
+        }
+    }
+
+    fn of_person(as_human: bool) -> Self {
+        Self {
+            args: None,
+            class: if as_human {
+                ActorClass::Human
+            } else {
+                ActorClass::Agent
+            },
+        }
+    }
+
+    /// This run with `args` as the playbook's `gecko.args`.
+    pub fn with_args(self, args: Option<Map<String, Json>>) -> Self {
+        Self { args, ..self }
+    }
+
+    /// The class the run's memory writes have.
+    pub fn class(&self) -> ActorClass {
+        self.class
+    }
 }
 
 /// Why a sandboxed run failed.
@@ -515,9 +568,9 @@ fn require_multi_thread_runtime() -> Result<(), RuntimeError> {
 }
 
 impl Database {
-    /// Runs the playbook `concept_id` in the sandbox, with `args` as its
+    /// Runs the playbook `concept_id` in the sandbox as `opts` says, with its arguments as
     /// `gecko.args`. A playbook that runs and fails is an `Ok` outcome whose
-    /// `execution.success` is false; an error means it could not be run. `args`
+    /// `execution.success` is false; an error means it could not be run. Arguments
     /// that serialize to more than [`MAX_RUN_ARGS_LEN`] bytes are refused as
     /// [`RuntimeError::InvalidInput`] before anything runs.
     ///
@@ -532,11 +585,11 @@ impl Database {
     pub async fn run_playbook(
         &self,
         concept_id: &str,
-        args: Option<&Map<String, Json>>,
+        opts: RunOpts,
     ) -> Result<RunOutcome, RuntimeError> {
         let never = Arc::new(RunCancel::default());
         match self
-            .run_playbook_cancellable(concept_id, args, &never)
+            .run_playbook_cancellable(concept_id, opts, &never)
             .await?
         {
             PlaybookRunExit::Completed(outcome) => Ok(*outcome),
@@ -557,10 +610,10 @@ impl Database {
     pub async fn run_playbook_cancellable(
         &self,
         concept_id: &str,
-        args: Option<&Map<String, Json>>,
+        opts: RunOpts,
         cancel: &Arc<RunCancel>,
     ) -> Result<PlaybookRunExit, RuntimeError> {
-        if let Some(args) = args {
+        if let Some(args) = &opts.args {
             check_run_args(args)?;
         }
         require_multi_thread_runtime()?;
@@ -589,19 +642,24 @@ impl Database {
                 concept_id: ConceptId::new(concept_id),
             },
             chrono::Utc::now(),
-        );
+        )
+        .with_class(opts.class);
         let handle = db
             .graph_handle()
             .await
             .map_err(|e| self.inner.db_error(e, None))?;
         let store = Arc::new(RouterGraphStore::from_handle(handle));
+        // The calls a run makes are recorded beside the ledger's head, which a database
+        // without a ledger lacks.
+        gecko_ledger::require_head(&*store)
+            .await
+            .map_err(|e| self.read_error(e, "running a playbook"))?;
         let ext_cb = build_host_bridge(
             &run_ctx,
             &self.inner,
             Arc::clone(&store),
             &self.name,
             extensions,
-            self.write_policy,
         )
         .await
         .map_err(|e| self.inner.with_mode(e))?;
@@ -621,7 +679,7 @@ impl Database {
             program: &playbook.code_block,
             scopes: &playbook.scopes,
             timeout_ms: playbook.timeout_ms,
-            args,
+            args: opts.args.as_ref(),
             stop: Some(store.stop_flag()),
             cancel: Some(cancel),
             logs: sink.as_ref(),
@@ -669,6 +727,24 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
+    /// catches: a playbook run that has a person's authority without anyone saying so.
+    #[test]
+    fn a_run_is_an_agents_unless_a_person_says_otherwise() {
+        for (opts, class) in [
+            (RunOpts::cli(false), ActorClass::Agent),
+            (RunOpts::http(false), ActorClass::Agent),
+            (RunOpts::mcp(), ActorClass::Agent),
+            (RunOpts::cli(true), ActorClass::Human),
+            (RunOpts::http(true), ActorClass::Human),
+        ] {
+            assert_eq!(
+                opts.clone().with_args(Some(Map::new())).class(),
+                class,
+                "{opts:?}"
+            );
+        }
+    }
+
     fn is_args_input(err: &RuntimeError) -> bool {
         matches!(err, RuntimeError::InvalidInput { field, .. } if field == "args")
     }
@@ -711,7 +787,7 @@ mod tests {
         args.insert("blob".into(), json!("x".repeat(MAX_RUN_ARGS_LEN)));
         let err = rt
             .database("d")
-            .run_playbook("playbooks/x", Some(&args))
+            .run_playbook("playbooks/x", RunOpts::mcp().with_args(Some(args)))
             .await
             .unwrap_err();
         assert!(is_args_input(&err), "{err}");
@@ -848,7 +924,7 @@ mod tests {
             run_id: "01J".into(),
             actor: "system".into(),
             concept_id: "playbooks/p".into(),
-            extensions: vec!["mem-gecko".into()],
+            extensions: vec!["mem".into()],
             execution,
             lifecycle: None,
         }
@@ -880,7 +956,7 @@ mod tests {
                 "run_id": "01J",
                 "actor": "system",
                 "concept_id": "playbooks/p",
-                "extensions": ["mem-gecko"],
+                "extensions": ["mem"],
                 "execution": {
                     "success": true,
                     "output": { "ok": 1 },
@@ -1006,7 +1082,10 @@ mod tests {
         let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
             .database("d")
             .with_observer(recording.clone());
-        let err = db.run_playbook("playbooks/p", None).await.unwrap_err();
+        let err = db
+            .run_playbook("playbooks/p", RunOpts::mcp())
+            .await
+            .unwrap_err();
         assert!(matches!(err, RuntimeError::Internal { .. }), "{err}");
         assert!(err.to_string().contains("multi-thread"), "{err}");
         assert!(recording.events().is_empty());
@@ -1019,7 +1098,7 @@ mod tests {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
         let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default()).database("d");
-        let mut run = std::pin::pin!(db.run_playbook("playbooks/p", None));
+        let mut run = std::pin::pin!(db.run_playbook("playbooks/p", RunOpts::mcp()));
         let mut cx = Context::from_waker(Waker::noop());
         let Poll::Ready(result) = run.as_mut().poll(&mut cx) else {
             panic!("the refusal needs no I/O");
@@ -1089,7 +1168,10 @@ mod tests {
         let db = crate::tests::runtime_at("127.0.0.1:1", GeckoConfig::default())
             .database("d")
             .with_observer(recording.clone());
-        let err = db.run_playbook("playbooks/p", None).await.unwrap_err();
+        let err = db
+            .run_playbook("playbooks/p", RunOpts::mcp())
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1129,7 +1211,10 @@ mod tests {
         let db = crate::tests::runtime_at("127.0.0.1:1", bad)
             .database("d")
             .with_observer(recording.clone());
-        let err = db.run_playbook("playbooks/p", None).await.unwrap_err();
+        let err = db
+            .run_playbook("playbooks/p", RunOpts::mcp())
+            .await
+            .unwrap_err();
         assert!(matches!(err, RuntimeError::Config { .. }), "{err}");
         assert!(recording.events().is_empty());
     }

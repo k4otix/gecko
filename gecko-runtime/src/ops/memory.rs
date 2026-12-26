@@ -1,30 +1,27 @@
-//! A [`MemSession`]'s direct memory writes: `remember`, `derive`, `supersede`,
-//! `contest`, `retract` and `rests_on`, validated by the sandbox's own rules
-//! (`gecko_engine::sandbox::mem_host`) and stamped with the caller's source.
+//! A [`MemSession`]'s direct memory writes: `observe`, `assert`, `end`, `withdraw`,
+//! `contest` and `rests_on`, validated by the sandbox's own rules
+//! (`gecko_engine::sandbox::mem_host::request`) and stamped with the caller's source.
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gecko_engine::db::RouterGraphStore;
-use gecko_engine::sandbox::mem_host::{
-    ContestRequest, DeriveRequest, RememberRequest, RestsOnRequest, RetractRequest,
-    SupersedeRequest, execute_contest, execute_derive, execute_remember, execute_rests_on,
-    execute_supersede,
+use gecko_engine::sandbox::mem_host::request::{Assert, Contest, End, Observe, RestsOn, Withdraw};
+use gecko_extension_api::ledger::{
+    AssertRequest, Asserted, Audience, Draft, EndRequest, Ended, Method, NearDuplicate, Tier,
+    Undermined, UnderminedBeliefs, Withdrawn, WithdrawnKind,
 };
-use gecko_extension_api::{
-    DerivationMethod, Entrenchment, EpistemicError, GraphStore, MemId, ProvenanceSource,
-    SupersedeMode, SupersedeTier, Visibility,
-};
-use mem_gecko::{MemWriter, RetractReport};
+use gecko_extension_api::{ActorId, EdgeId, MemId, ProvenanceSource, kebab};
+use gecko_ledger::reads::{self, BeliefRow, ReadScope};
+use gecko_ledger::{BeliefEdgeRegistry, Ledger};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::ops::build_ledger;
 use crate::ops::session::MemSession;
-use crate::ops::{build_epistemic_writer, non_blank};
 
-/// An episode to remember.
+/// An episode to record.
 #[derive(Debug, Clone)]
-pub struct RememberOpts {
+pub struct ObserveOpts {
     /// What happened. Must not be blank.
     pub text: String,
     /// When it happened; the call's time when absent.
@@ -33,56 +30,84 @@ pub struct RememberOpts {
     pub source: ProvenanceSource,
 }
 
-/// A belief to derive.
-#[derive(Debug, Clone)]
-pub struct DeriveOpts {
-    /// The belief. Must not be blank.
+/// A belief to write.
+#[derive(Debug, Clone, Default)]
+pub struct BeliefDraft {
+    /// The claim. Must not be blank.
     pub text: String,
-    /// The memory ids it is derived from, each named once.
+    /// How it came about; it sets the belief's tier. A person's session must name it, and
+    /// an agent's must not: the ledger decides it by the evidence.
+    pub method: Option<Method>,
+    /// The memory ids it derives from, observations included, each named once.
     pub evidence: Vec<String>,
-    /// How it was derived; it sets the belief's entrenchment.
-    pub method: DerivationMethod,
-    /// How sure the deriver is, in `[0, 1]`.
+    /// How sure the writer is, in `[0, 1]`, and below 1 for `llm-synthesis`.
     pub confidence: Option<f64>,
-    /// When it starts to hold; the call's time when absent.
+    /// When it starts to hold.
     pub valid_from: Option<DateTime<Utc>>,
     /// When it stops holding.
     pub valid_to: Option<DateTime<Utc>>,
-    /// Who may see it; private when absent.
-    pub visibility: Option<Visibility>,
+    /// Who may see it; when absent, private for a new belief and as the ended belief's for
+    /// a successor.
+    pub visibility: Option<Audience>,
+}
+
+impl From<BeliefDraft> for Draft {
+    fn from(draft: BeliefDraft) -> Self {
+        Draft {
+            text: draft.text,
+            method: draft.method,
+            confidence: draft.confidence,
+            evidence: mem_ids(draft.evidence),
+            valid_from: draft.valid_from,
+            valid_to: draft.valid_to,
+            visibility: draft.visibility,
+        }
+    }
+}
+
+/// A belief to assert.
+#[derive(Debug, Clone)]
+pub struct AssertOpts {
+    /// The belief.
+    pub draft: BeliefDraft,
+    /// Writes it also beside a belief that says nearly the same.
+    pub proceed: bool,
+    /// Ends this belief with the new one as its successor, as a correction. Not together
+    /// with `proceed`.
+    pub replaces: Option<String>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
 
-/// A belief that replaces another.
+/// A belief to end.
 #[derive(Debug, Clone)]
-pub struct SupersedeOpts {
-    /// The belief replaced.
-    pub old: String,
-    /// The new belief. Must not be blank.
-    pub text: String,
-    /// Why it is replaced.
+pub struct EndOpts {
+    /// The belief.
+    pub id: String,
+    /// Why.
     pub reason: Option<String>,
-    /// How sure the writer is, in `[0, 1]`.
-    pub confidence: Option<f64>,
-    /// When the new belief starts to hold.
-    pub valid_from: Option<DateTime<Utc>>,
-    /// When it stops holding.
-    pub valid_to: Option<DateTime<Utc>>,
-    /// A change in the world, or a correction of the old belief.
-    pub mode: SupersedeMode,
-    /// Where the new belief's tier comes from. [`SupersedeTier::Inherit`] takes the
-    /// old belief's on an unrestricted handle and `llm` on an agent handle; a method
-    /// the handle's write policy does not allow is refused; a tier below the old one
-    /// is refused (invariant 7).
-    pub tier: SupersedeTier,
-    /// Who may see the new belief; the old belief's when absent. A team or shared
-    /// belief cannot be replaced by a private one: retract it instead.
-    pub visibility: Option<Visibility>,
-    /// The new belief makes the same claim as the old one, on the caller's word: it keeps
-    /// the old belief's visible assumptions, and retracting it reports what depends on the
-    /// old one. Only a correction can say so.
+    /// When it stops holding. Without one it is ended as never having held.
+    pub effective_at: Option<DateTime<Utc>>,
+    /// The belief that replaces it: a correction, or with `effective_at` what holds from
+    /// then on. Its tier may not be below the old one's (invariant 7).
+    pub successor: Option<BeliefDraft>,
+    /// The successor makes the same claim, on the caller's word, and takes over the
+    /// assumptions the caller can see. Needs a successor and no `effective_at`.
     pub same_claim: bool,
+    /// Refuses a belief above this tier; an agent's session is held to `tool-derived`
+    /// whatever is passed.
+    pub max_entrenchment: Option<Tier>,
+    /// Where the write comes from.
+    pub source: ProvenanceSource,
+}
+
+/// An edge to withdraw.
+#[derive(Debug, Clone)]
+pub struct WithdrawOpts {
+    /// An ending, a rests-on or a contradiction, by its edge id, or an anomaly.
+    pub id: String,
+    /// Why.
+    pub reason: Option<String>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -92,21 +117,6 @@ pub struct SupersedeOpts {
 pub struct ContestOpts {
     /// At least two distinct belief ids.
     pub claims: Vec<String>,
-    /// Where the write comes from.
-    pub source: ProvenanceSource,
-}
-
-/// A belief to retract.
-#[derive(Debug, Clone)]
-pub struct RetractOpts {
-    /// The belief withdrawn.
-    pub id: String,
-    /// Why.
-    pub reason: Option<String>,
-    /// The most entrenched tier the caller may retract; an agent handle caps at
-    /// `tool-derived` whatever is passed. A belief above the cap, or one whose tier
-    /// the actor cannot read, is refused with nothing written.
-    pub max_entrenchment: Option<Entrenchment>,
     /// Where the write comes from.
     pub source: ProvenanceSource,
 }
@@ -122,10 +132,10 @@ pub struct RestsOnOpts {
     pub source: ProvenanceSource,
 }
 
-/// What a `remember` wrote.
+/// The episode an `observe` recorded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RememberOutcome {
+pub struct ObserveOutcome {
     /// The database written.
     pub database: String,
     /// The actor the write ran as.
@@ -136,34 +146,173 @@ pub struct RememberOutcome {
     pub id: String,
 }
 
-/// What a `derive` wrote.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A belief that a write left without intact support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DeriveOutcome {
-    /// The database written.
-    pub database: String,
-    /// The actor the write ran as.
-    pub actor: String,
-    /// The run the write is stamped with.
-    pub run_id: String,
-    /// The new belief.
+pub struct UndermineRef {
     pub id: String,
+    /// What became of its support.
+    #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabUndermined")
+    )]
+    pub undermined: Undermined,
 }
 
-/// What a `supersede` wrote.
+/// What a committed write undermined. It is read after the commit, so a failure of that
+/// read is told here and never as a failure of the write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnderminedList {
+    /// The visible beliefs that directly cite or assume what ended; `null` when they could
+    /// not be read.
+    pub undermined: Option<Vec<UndermineRef>>,
+    /// Whether there are more than the ones listed.
+    pub undermined_more: bool,
+    /// Why they could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undermined_error: Option<String>,
+}
+
+impl From<Result<UnderminedBeliefs, String>> for UnderminedList {
+    fn from(read: Result<UnderminedBeliefs, String>) -> Self {
+        match read {
+            Ok(UnderminedBeliefs { beliefs, more }) => Self {
+                undermined: Some(
+                    beliefs
+                        .into_iter()
+                        .map(|(id, undermined)| UndermineRef {
+                            id: id.0,
+                            undermined,
+                        })
+                        .collect(),
+                ),
+                undermined_more: more,
+                undermined_error: None,
+            },
+            Err(error) => Self {
+                undermined: None,
+                undermined_more: false,
+                undermined_error: Some(error),
+            },
+        }
+    }
+}
+
+/// What an `assert` did.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SupersedeOutcome {
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum AssertOutcome {
+    /// It wrote the belief.
+    Written {
+        /// The database written.
+        database: String,
+        /// The actor the write ran as.
+        actor: String,
+        /// The run the write is stamped with.
+        run_id: String,
+        /// The new belief.
+        id: String,
+        /// The belief it replaced, when the call named one.
+        replaced: Option<Replaced>,
+    },
+    /// It wrote nothing, because beliefs that hold say nearly the same.
+    NearDuplicate {
+        /// The database asked.
+        database: String,
+        /// The actor the call ran as.
+        actor: String,
+        /// The session's run.
+        run_id: String,
+        /// Those beliefs, the most similar first.
+        near_duplicates: Vec<NearDuplicateRow>,
+        /// Whether there are more than the ones listed.
+        near_duplicates_more: bool,
+    },
+}
+
+/// The belief an `assert` replaced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Replaced {
+    /// The belief that ended.
+    pub id: String,
+    /// Its ending, by which it can be withdrawn.
+    pub edge_id: String,
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
+}
+
+/// A belief that says nearly the same as the one asserted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NearDuplicateRow {
+    #[serde(flatten)]
+    pub belief: BeliefRow,
+    /// The cosine similarity of the two texts' embeddings.
+    pub similarity: f64,
+}
+
+/// What an `end` wrote. The ending committed whenever this is returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EndOutcome {
     /// The database written.
     pub database: String,
     /// The actor the write ran as.
     pub actor: String,
     /// The run the write is stamped with.
     pub run_id: String,
-    /// The new belief.
+    /// The belief that ended.
     pub id: String,
-    /// The mode applied: `world-change` or `correction`.
-    pub mode: SupersedeMode,
+    /// The ending, by which it can be withdrawn.
+    pub edge_id: String,
+    /// The new belief that replaced it.
+    pub successor: Option<String>,
+    /// The effective time as stored: `null` also when the one asked for was the start of
+    /// the belief's window, since it then never held.
+    pub effective_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
+}
+
+/// The successor that ended with a withdrawn ending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EndedSuccessor {
+    pub id: String,
+    /// Its new ending.
+    pub edge_id: String,
+}
+
+/// What a `withdraw` wrote. The withdrawal committed whenever this is returned.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WithdrawOutcome {
+    /// The database written.
+    pub database: String,
+    /// The actor the write ran as.
+    pub actor: String,
+    /// The run the write is stamped with.
+    pub run_id: String,
+    /// The edge that stopped counting, also when the call named its anomaly.
+    pub edge_id: String,
+    /// What that edge was.
+    #[serde(with = "kebab")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(with = "gecko_extension_api::kebab::KebabWithdrawnKind")
+    )]
+    pub kind: WithdrawnKind,
+    /// The belief whose ending was withdrawn.
+    pub restored: Option<String>,
+    /// The successor that ended with it.
+    pub ended_successor: Option<EndedSuccessor>,
+    /// What the end of the successor undermined.
+    #[serde(flatten)]
+    pub undermined: UnderminedList,
 }
 
 /// What a `contest` wrote.
@@ -178,26 +327,17 @@ pub struct ContestOutcome {
     pub run_id: String,
     /// The anomaly opened over the claims.
     pub anomaly: String,
+    /// The contradiction. Either id withdraws it.
+    pub edge_id: String,
 }
 
-/// What a `retract` did. The retraction committed whenever this is returned.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One assumption, with its edge in force.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RetractOutcome {
-    /// The database written.
-    pub database: String,
-    /// The actor the write ran as.
-    pub actor: String,
-    /// The run the write is stamped with.
-    pub run_id: String,
-    /// The belief retracted.
-    pub id: String,
-    /// The visible current beliefs resting on it, or on a belief it replaced as the same
-    /// claim, or `null` when they could not be read after the retraction committed.
-    pub blast_radius: Option<Vec<String>>,
-    /// Why the blast radius could not be read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blast_radius_error: Option<String>,
+pub struct RestsOnEdge {
+    /// The edge, new, or the one there was already.
+    pub edge_id: String,
+    pub assumption: String,
 }
 
 /// What a `rests_on` wrote.
@@ -212,389 +352,518 @@ pub struct RestsOnOutcome {
     pub run_id: String,
     /// The belief that rests.
     pub resting: String,
-    /// What it rests on.
-    pub assumptions: Vec<String>,
+    /// What it rests on, in the order given.
+    pub edges: Vec<RestsOnEdge>,
 }
 
-fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
+pub(super) fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
     ids.into_iter().map(MemId::new).collect()
 }
 
-/// The outcome of a committed retraction; a failed radius read is reported beside
-/// it, never as an error.
-pub(crate) fn retract_outcome(
-    (database, actor, run_id): (String, String, String),
-    id: MemId,
-    report: RetractReport,
-) -> RetractOutcome {
-    let (blast_radius, blast_radius_error) = match report.radius {
-        Ok(radius) => (Some(radius.into_iter().map(|m| m.0).collect()), None),
-        Err(e) => (None, Some(e.to_string())),
-    };
-    RetractOutcome {
+type Stamp = (String, String, String);
+
+/// The outcome of the committed ending `ended`.
+fn end_outcome((database, actor, run_id): Stamp, ended: Ended) -> EndOutcome {
+    EndOutcome {
         database,
         actor,
         run_id,
+        id: ended.id.0,
+        edge_id: ended.edge.0,
+        successor: ended.successor.map(|id| id.0),
+        effective_at: ended.effective_at,
+        undermined: ended.undermined.into(),
+    }
+}
+
+/// The outcome of the committed withdrawal `withdrawn`.
+fn withdraw_outcome((database, actor, run_id): Stamp, withdrawn: Withdrawn) -> WithdrawOutcome {
+    let ended_successor = |(id, edge): (MemId, EdgeId)| EndedSuccessor {
         id: id.0,
-        blast_radius,
-        blast_radius_error,
+        edge_id: edge.0,
+    };
+    WithdrawOutcome {
+        database,
+        actor,
+        run_id,
+        edge_id: withdrawn.edge.0,
+        kind: withdrawn.kind,
+        restored: withdrawn.restored.map(|id| id.0),
+        ended_successor: withdrawn.ended_successor.map(ended_successor),
+        undermined: withdrawn.undermined.into(),
     }
 }
 
 impl MemSession {
-    /// The database, actor and run every outcome names.
-    pub(super) fn stamp(&self) -> (String, String, String) {
-        let db = self.database();
-        (
-            db.name.clone(),
-            db.actor.as_str().to_string(),
-            self.run_id().to_string(),
-        )
+    /// The database's ledger, embedding and comparing what it writes when semantic recall
+    /// is enabled.
+    async fn embedding_ledger(&self, doing: &str) -> Result<Arc<Ledger>, RuntimeError> {
+        let store = self.store(doing).await?;
+        let inner = &self.database().inner;
+        build_ledger(store, inner, BeliefEdgeRegistry::default()).await
     }
 
-    /// The database's graph store.
-    pub(super) async fn store(&self, doing: &str) -> Result<Arc<dyn GraphStore>, RuntimeError> {
-        let db = self.database();
-        let handle = db
-            .inner
-            .router(&db.name)
-            .graph_handle()
-            .await
-            .map_err(|e| db.inner.db_error(e, Some(doing)))?;
-        Ok(Arc::new(RouterGraphStore::from_handle(handle)))
+    /// The database's ledger, for an operation with no text to embed.
+    async fn ledger(&self, doing: &str) -> Result<Ledger, RuntimeError> {
+        Ok(Ledger::new(self.store(doing).await?, None))
     }
 
-    /// A writer over the database's graph store, embedding each belief it writes
-    /// when semantic recall is enabled.
-    async fn writer(&self, doing: &str) -> Result<Arc<MemWriter>, RuntimeError> {
-        let db = self.database();
-        build_epistemic_writer(
-            self.store(doing).await?,
-            &db.inner,
-            mem_gecko::BeliefEdgeRegistry::default(),
-            db.write_policy,
-        )
-        .await
-    }
-
-    /// The database's graph store and a belief-edge writer bound to cyber-gecko's
-    /// declared edges, embedding each belief it writes when semantic recall is
-    /// enabled.
+    /// The database's graph store and a belief-edge writer bound to cyber-gecko's declared
+    /// edges, embedding each belief it writes when semantic recall is enabled.
     #[cfg(feature = "cyber")]
     pub(super) async fn cyber_writer(
         &self,
         doing: &str,
     ) -> Result<
         (
-            Arc<dyn GraphStore>,
-            Arc<dyn gecko_extension_api::BeliefEdgeWriter>,
+            Arc<gecko_engine::db::RouterGraphStore>,
+            Arc<dyn gecko_extension_api::ledger::LedgerEdgeWriter>,
         ),
         RuntimeError,
     > {
-        let db = self.database();
+        let inner = &self.database().inner;
         // A bad extension declaration fails here, before anything connects.
-        let belief_edges = db.inner.belief_edges()?;
+        let belief_edges = inner.belief_edges()?;
         let store = self.store(doing).await?;
-        let writer =
-            build_epistemic_writer(Arc::clone(&store), &db.inner, belief_edges, db.write_policy)
-                .await?;
-        let edges = crate::ops::cyber_bridge_handles(&writer)?;
+        let ledger = build_ledger(Arc::clone(&store), inner, belief_edges).await?;
+        let edges = crate::ops::cyber_edge_writer(&ledger)?;
         Ok((store, edges))
     }
 
-    /// Refuses `method` when this session's write policy does not allow it, before
-    /// anything connects, with the bare policy message every write path reports.
-    pub(crate) fn check_method(&self, method: DerivationMethod) -> Result<(), RuntimeError> {
+    /// Records an episode, which only the session's actor sees.
+    pub async fn observe(&self, opts: ObserveOpts) -> Result<ObserveOutcome, RuntimeError> {
+        let doing = "observing";
+        self.logged("observe", self.run_id(), async {
+            let req = Observe::new(opts.text, opts.event_time)?;
+            let ledger = self.ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let id = req
+                .run(&ledger, &ctx)
+                .await
+                .map_err(|e| self.epistemic(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ObserveOutcome {
+                database,
+                actor,
+                run_id,
+                id: id.0,
+            })
+        })
+        .await
+    }
+
+    /// Writes a belief, unless one that holds says nearly the same and the call neither
+    /// proceeds nor replaces.
+    pub async fn assert(&self, opts: AssertOpts) -> Result<AssertOutcome, RuntimeError> {
+        let doing = "asserting";
+        self.logged("assert", self.run_id(), async {
+            let req = AssertRequest {
+                draft: opts.draft.into(),
+                proceed: opts.proceed,
+                replaces: opts.replaces.map(MemId::new),
+            };
+            let req = Assert::new(self.class(), req)?;
+            let ledger = self.embedding_ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let asserted = req.run(&*ledger, &ctx).await.map_err(|e| {
+                // The one belief an assert acts on is the one it replaces.
+                self.epistemic(e, doing)
+                    .with_field_renamed("id", "replaces")
+            })?;
+            let (database, actor, run_id) = self.stamp();
+            let (id, replaced) = match asserted {
+                Asserted::Written(id) => (id, None),
+                Asserted::Replaced(ended) => {
+                    let id = ended.successor.ok_or_else(|| RuntimeError::Internal {
+                        message: format!("the ending `{}` names no successor", ended.edge),
+                        source: None,
+                    })?;
+                    let replaced = Replaced {
+                        id: ended.id.0,
+                        edge_id: ended.edge.0,
+                        undermined: ended.undermined.into(),
+                    };
+                    (id, Some(replaced))
+                }
+                Asserted::NearDuplicates(near) => {
+                    return Ok(AssertOutcome::NearDuplicate {
+                        database,
+                        actor,
+                        run_id,
+                        near_duplicates: self.near_duplicates(near.beliefs, doing).await?,
+                        near_duplicates_more: near.more,
+                    });
+                }
+            };
+            Ok(AssertOutcome::Written {
+                database,
+                actor,
+                run_id,
+                id: id.0,
+                replaced,
+            })
+        })
+        .await
+    }
+
+    /// The rows of `near`, which the ledger found visible to the session's actor.
+    async fn near_duplicates(
+        &self,
+        near: Vec<NearDuplicate>,
+        doing: &str,
+    ) -> Result<Vec<NearDuplicateRow>, RuntimeError> {
         let db = self.database();
-        db.write_policy()
-            .check_method(method)
-            .map_err(|e| db.inner.epistemic_error(e, &db.name, None))
+        let reader = db.snapshot(doing).await?;
+        let actor = ActorId::new(db.actor.as_str());
+        let scope = ReadScope::new(&reader, &actor, Utc::now());
+        let ids: Vec<MemId> = near.iter().map(|b| b.id.clone()).collect();
+        let rows = reads::belief_rows(&scope, &ids)
+            .await
+            .map_err(|e| db.read_error(e, doing))?;
+        Ok(rows
+            .into_iter()
+            .zip(near)
+            .map(|(belief, near)| NearDuplicateRow {
+                belief,
+                similarity: near.similarity,
+            })
+            .collect())
     }
 
-    fn epistemic(&self, e: EpistemicError, doing: &str) -> RuntimeError {
-        let db = self.database();
-        db.inner.epistemic_error(e, &db.name, Some(doing))
-    }
-
-    /// Records an episode.
-    pub async fn remember(&self, opts: RememberOpts) -> Result<RememberOutcome, RuntimeError> {
-        non_blank("text", &opts.text)?;
-        let req = RememberRequest::new(opts.text, opts.event_time)?;
-        let writer = self.writer("remembering").await?;
-        let ctx = self.context(opts.source);
-        let result = execute_remember(writer.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| self.epistemic(e, "remembering"))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(RememberOutcome {
-            database,
-            actor,
-            run_id,
-            id: reply.id.0,
+    /// Ends a belief, with or without a successor.
+    pub async fn end(&self, opts: EndOpts) -> Result<EndOutcome, RuntimeError> {
+        let doing = "ending a belief";
+        self.logged("end", self.run_id(), async {
+            let embeds = opts.successor.is_some();
+            let req = EndRequest {
+                id: MemId::new(opts.id),
+                successor: opts.successor.map(Draft::from),
+                effective_at: opts.effective_at,
+                same_claim: opts.same_claim,
+                reason: opts.reason,
+                max_tier: opts.max_entrenchment,
+            };
+            let req = End::new(self.class(), req)?;
+            // Without a successor there is no text, and so no need of the model.
+            let ledger = if embeds {
+                self.embedding_ledger(doing).await?
+            } else {
+                Arc::new(self.ledger(doing).await?)
+            };
+            let ctx = self.context(opts.source);
+            let ended = req.run(&*ledger, &ctx).await.map_err(|e| {
+                self.epistemic(e, doing)
+                    .with_field_renamed("visibility", "successor.visibility")
+                    .with_field_renamed("evidence", "successor.evidence")
+            })?;
+            Ok(end_outcome(self.stamp(), ended))
         })
+        .await
     }
 
-    /// Derives a belief from evidence.
-    pub async fn derive(&self, opts: DeriveOpts) -> Result<DeriveOutcome, RuntimeError> {
-        self.check_method(opts.method)?;
-        non_blank("text", &opts.text)?;
-        let req = DeriveRequest::new(
-            opts.text,
-            mem_ids(opts.evidence),
-            opts.method,
-            opts.confidence,
-            opts.valid_from,
-            opts.valid_to,
-            opts.visibility,
-        )?;
-        let writer = self.writer("deriving").await?;
-        let ctx = self.context(opts.source);
-        let result = execute_derive(writer.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| self.epistemic(e, "deriving"))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(DeriveOutcome {
-            database,
-            actor,
-            run_id,
-            id: reply.id.0,
+    /// Makes an ending, a rests-on or a contradiction stop counting.
+    pub async fn withdraw(&self, opts: WithdrawOpts) -> Result<WithdrawOutcome, RuntimeError> {
+        let doing = "withdrawing";
+        self.logged("withdraw", self.run_id(), async {
+            let req = Withdraw::new(opts.id, opts.reason)?;
+            // A belief that is restored is embedded again.
+            let ledger = self.embedding_ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let withdrawn = req
+                .run(&*ledger, &ctx)
+                .await
+                .map_err(|e| self.epistemic(e, doing))?;
+            Ok(withdraw_outcome(self.stamp(), withdrawn))
         })
-    }
-
-    /// Replaces a belief with a new one.
-    pub async fn supersede(&self, opts: SupersedeOpts) -> Result<SupersedeOutcome, RuntimeError> {
-        if let SupersedeTier::Method(method) = opts.tier {
-            self.check_method(method)?;
-        }
-        non_blank("text", &opts.text)?;
-        let req = SupersedeRequest::new(
-            MemId::new(opts.old),
-            opts.text,
-            opts.reason,
-            opts.confidence,
-            opts.valid_from,
-            opts.valid_to,
-            opts.mode,
-            opts.tier,
-            opts.visibility,
-            opts.same_claim,
-        )?;
-        let writer = self.writer("superseding").await?;
-        let ctx = self.context(opts.source);
-        let result = execute_supersede(writer.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| self.epistemic(e, "superseding"))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(SupersedeOutcome {
-            database,
-            actor,
-            run_id,
-            id: reply.id.0,
-            mode: reply.mode,
-        })
+        .await
     }
 
     /// Opens an anomaly over claims that cannot all hold.
     pub async fn contest(&self, opts: ContestOpts) -> Result<ContestOutcome, RuntimeError> {
-        let req = ContestRequest::new(mem_ids(opts.claims))?;
-        let writer = MemWriter::without_embedder(self.store("contesting").await?);
-        let ctx = self.context(opts.source);
-        let reply = execute_contest(&writer, &ctx, req)
-            .await
-            .map_err(|e| self.epistemic(e, "contesting"))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(ContestOutcome {
-            database,
-            actor,
-            run_id,
-            anomaly: reply.anomaly.0,
+        let doing = "contesting";
+        self.logged("contest", self.run_id(), async {
+            let req = Contest::new(mem_ids(opts.claims))?;
+            let ledger = self.ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let contested = req
+                .run(&ledger, &ctx)
+                .await
+                .map_err(|e| self.epistemic(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(ContestOutcome {
+                database,
+                actor,
+                run_id,
+                anomaly: contested.anomaly.0,
+                edge_id: contested.edge.0,
+            })
         })
-    }
-
-    /// Withdraws a belief, within the stricter of `max_entrenchment` and the handle's
-    /// write policy.
-    pub async fn retract(&self, opts: RetractOpts) -> Result<RetractOutcome, RuntimeError> {
-        let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
-        let writer = self.writer("retracting").await?;
-        let ctx = self.context(opts.source);
-        let result = writer
-            .retract_committed(&ctx, req.id().clone(), req.reason(), opts.max_entrenchment)
-            .await;
-        let report = result.map_err(|e| self.epistemic(e, "retracting"))?;
-        Ok(retract_outcome(self.stamp(), req.id().clone(), report))
+        .await
     }
 
     /// Records that a belief rests on assumptions.
     pub async fn rests_on(&self, opts: RestsOnOpts) -> Result<RestsOnOutcome, RuntimeError> {
-        let req = RestsOnRequest::new(MemId::new(opts.resting), mem_ids(opts.assumptions))?;
-        let writer = MemWriter::without_embedder(self.store("recording rests_on").await?);
-        let ctx = self.context(opts.source);
-        let reply = execute_rests_on(&writer, &ctx, req)
-            .await
-            .map_err(|e| self.epistemic(e, "recording rests_on"))?;
-        let (database, actor, run_id) = self.stamp();
-        Ok(RestsOnOutcome {
-            database,
-            actor,
-            run_id,
-            resting: reply.resting.0,
-            assumptions: reply.assumptions.into_iter().map(|m| m.0).collect(),
+        let doing = "recording rests_on";
+        self.logged("rests_on", self.run_id(), async {
+            let req = RestsOn::new(MemId::new(opts.resting), mem_ids(opts.assumptions))?;
+            let resting = req.resting().0.clone();
+            let ledger = self.ledger(doing).await?;
+            let ctx = self.context(opts.source);
+            let edges = req
+                .run(&ledger, &ctx)
+                .await
+                .map_err(|e| self.epistemic(e, doing))?;
+            let (database, actor, run_id) = self.stamp();
+            Ok(RestsOnOutcome {
+                database,
+                actor,
+                run_id,
+                resting,
+                edges: edges
+                    .into_iter()
+                    .map(|(assumption, edge)| RestsOnEdge {
+                        edge_id: edge.0,
+                        assumption: assumption.0,
+                    })
+                    .collect(),
+            })
         })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GeckoConfig;
     use crate::tests::runtime_at;
+    use crate::{GeckoConfig, Surface};
+    use serde_json::json;
 
-    fn id() -> MemId {
-        MemId::new("mem/bel/x")
-    }
-
-    fn stamp() -> (String, String, String) {
+    fn stamp() -> Stamp {
         ("d".into(), "system".into(), "r".into())
     }
 
-    #[test]
-    fn retract_outcome_keeps_a_failed_radius() {
-        let report = RetractReport {
-            radius: Err(EpistemicError::Storage("lost".into())),
-        };
-        let out = retract_outcome(stamp(), id(), report);
-        assert_eq!(out.blast_radius, None);
-        assert!(out.blast_radius_error.unwrap().contains("lost"));
+    fn ended(undermined: Result<UnderminedBeliefs, String>) -> Ended {
+        Ended {
+            id: MemId::new("mem/bel/x"),
+            edge: EdgeId("mem/edge/e".into()),
+            successor: Some(MemId::new("mem/bel/y")),
+            effective_at: None,
+            undermined,
+        }
     }
 
+    /// catches: an ending that committed reported as if nothing was undermined, or as an
+    /// error, because the read after it failed.
     #[test]
-    fn retract_outcome_serializes_a_null_radius_and_skips_no_error() {
-        let failed = retract_outcome(
-            stamp(),
-            id(),
-            RetractReport {
-                radius: Err(EpistemicError::Storage("lost".into())),
-            },
-        );
-        let json = serde_json::to_value(&failed).unwrap();
-        assert!(json["blast_radius"].is_null() && json.get("blast_radius").is_some());
-        assert!(json["blast_radius_error"].is_string());
-
-        let read = retract_outcome(
-            stamp(),
-            id(),
-            RetractReport {
-                radius: Ok(vec![MemId::new("mem/bel/y")]),
-            },
-        );
+    fn a_failed_read_after_the_commit_is_a_note() {
+        let outcome = end_outcome(stamp(), ended(Err("lost".into())));
+        let json = serde_json::to_value(&outcome).unwrap();
         assert_eq!(
-            serde_json::to_value(&read).unwrap(),
-            serde_json::json!({
-                "database": "d",
-                "actor": "system",
-                "run_id": "r",
-                "id": "mem/bel/x",
-                "blast_radius": ["mem/bel/y"],
+            json,
+            json!({
+                "database": "d", "actor": "system", "run_id": "r",
+                "id": "mem/bel/x", "edge_id": "mem/edge/e", "successor": "mem/bel/y",
+                "effective_at": null,
+                "undermined": null, "undermined_more": false, "undermined_error": "lost",
             })
         );
     }
 
+    /// catches: a renamed or nested field of a write's reply, which clients read by name.
     #[test]
-    fn outcomes_serialize_their_fields() {
-        let derive = DeriveOutcome {
-            database: "d".into(),
-            actor: "system".into(),
-            run_id: "r".into(),
-            id: "mem/bel/x".into(),
+    fn outcomes_have_the_shape_the_surfaces_promise() {
+        let undermined = || {
+            Ok(UnderminedBeliefs {
+                beliefs: vec![(MemId::new("mem/bel/z"), Undermined::Refuted)],
+                more: true,
+            })
+        };
+        let listed = json!([{ "id": "mem/bel/z", "undermined": "refuted" }]);
+
+        let end = serde_json::to_value(end_outcome(stamp(), ended(undermined()))).unwrap();
+        assert_eq!(end["undermined"], listed);
+        assert_eq!(end["undermined_more"], true);
+        assert!(end.get("undermined_error").is_none(), "{end}");
+
+        let withdrawn = Withdrawn {
+            edge: EdgeId("mem/edge/e".into()),
+            kind: WithdrawnKind::RestsOn,
+            restored: Some(MemId::new("mem/bel/x")),
+            ended_successor: Some((MemId::new("mem/bel/y"), EdgeId("mem/edge/f".into()))),
+            undermined: undermined(),
         };
         assert_eq!(
-            serde_json::to_value(&derive).unwrap(),
-            serde_json::json!({"database": "d", "actor": "system", "run_id": "r", "id": "mem/bel/x"})
+            serde_json::to_value(withdraw_outcome(stamp(), withdrawn)).unwrap(),
+            json!({
+                "database": "d", "actor": "system", "run_id": "r",
+                "edge_id": "mem/edge/e", "kind": "rests-on", "restored": "mem/bel/x",
+                "ended_successor": { "id": "mem/bel/y", "edge_id": "mem/edge/f" },
+                "undermined": listed, "undermined_more": true,
+            })
         );
-        let sup = SupersedeOutcome {
-            database: "d".into(),
-            actor: "system".into(),
-            run_id: "r".into(),
-            id: "mem/bel/x".into(),
-            mode: SupersedeMode::Correction,
+
+        let (database, actor, run_id) = stamp();
+        let written = AssertOutcome::Written {
+            database,
+            actor,
+            run_id,
+            id: "mem/bel/y".into(),
+            replaced: Some(Replaced {
+                id: "mem/bel/x".into(),
+                edge_id: "mem/edge/e".into(),
+                undermined: undermined().into(),
+            }),
         };
-        assert_eq!(serde_json::to_value(&sup).unwrap()["mode"], "correction");
+        let json = serde_json::to_value(&written).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "outcome": "written",
+                "database": "d", "actor": "system", "run_id": "r", "id": "mem/bel/y",
+                "replaced": {
+                    "id": "mem/bel/x", "edge_id": "mem/edge/e",
+                    "undermined": listed, "undermined_more": true,
+                },
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AssertOutcome>(json).unwrap(),
+            written
+        );
     }
 
-    /// A blank `rests_on` id is refused on its field, before any connection is tried.
-    ///
+    fn session(surface: Surface) -> MemSession {
+        runtime_at("127.0.0.1:1", GeckoConfig::default())
+            .database("d")
+            .mem_session(surface)
+    }
+
+    fn refusal<T: std::fmt::Debug>(result: Result<T, RuntimeError>) -> (String, String) {
+        match result {
+            Err(RuntimeError::InvalidInput { field, message }) => (field, message),
+            other => panic!("expected a refusal before anything connects, got {other:?}"),
+        }
+    }
+
+    fn draft(text: &str, method: Option<Method>) -> BeliefDraft {
+        BeliefDraft {
+            text: text.into(),
+            method,
+            ..BeliefDraft::default()
+        }
+    }
+
+    fn assert_of(draft: BeliefDraft) -> AssertOpts {
+        AssertOpts {
+            draft,
+            proceed: false,
+            replaces: None,
+            source: ProvenanceSource::Manual,
+        }
+    }
+
+    fn end_of(id: &str) -> EndOpts {
+        EndOpts {
+            id: id.into(),
+            reason: None,
+            effective_at: None,
+            successor: None,
+            same_claim: false,
+            max_entrenchment: None,
+            source: ProvenanceSource::Manual,
+        }
+    }
+
+    /// catches: a surface that opens a session with another's authority. A person must say
+    /// how a belief came about, and a model must not be able to.
+    #[tokio::test]
+    async fn each_surface_has_its_own_authority() {
+        let human = Some(Method::HumanAssertion);
+        for surface in [Surface::Cli, Surface::Http] {
+            let s = session(surface);
+            let (field, _) = refusal(s.assert(assert_of(draft("t", None))).await);
+            assert_eq!(field, "method", "{surface:?}");
+            let named = s.assert(assert_of(draft("t", human))).await.unwrap_err();
+            assert!(
+                matches!(named, RuntimeError::TypeDbUnreachable { .. }),
+                "{surface:?}: {named:?}"
+            );
+        }
+        let s = session(Surface::Mcp);
+        for method in Method::ALL {
+            let (field, _) = refusal(s.assert(assert_of(draft("t", Some(method)))).await);
+            assert_eq!(field, "method", "{method:?}");
+            let mut end = end_of("mem/bel/x");
+            end.successor = Some(draft("t", Some(method)));
+            assert_eq!(refusal(s.end(end).await).0, "successor.method");
+        }
+        let unnamed = s.assert(assert_of(draft("t", None))).await.unwrap_err();
+        assert!(
+            matches!(unnamed, RuntimeError::TypeDbUnreachable { .. }),
+            "{unnamed:?}"
+        );
+    }
+
     /// catches: a blank id reported as a lost server, or on the wrong field.
     #[tokio::test]
     async fn a_blank_id_is_refused_before_connecting() {
-        let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
-            .database("d")
-            .mem_session();
+        let s = session(Surface::Http);
         for (resting, assumptions, field) in [
             (" ", vec!["b".to_string()], "resting"),
             ("a", vec![String::new()], "assumptions"),
         ] {
-            let err = s
-                .rests_on(RestsOnOpts {
-                    resting: resting.into(),
-                    assumptions,
-                    source: ProvenanceSource::Manual,
-                })
-                .await
-                .unwrap_err();
-            match err {
-                RuntimeError::InvalidInput { field: f, message } => {
-                    assert_eq!(f, field);
-                    assert_eq!(message, format!("{field} must not hold a blank id"));
-                }
-                other => panic!("{other:?}"),
-            }
+            let opts = RestsOnOpts {
+                resting: resting.into(),
+                assumptions,
+                source: ProvenanceSource::Manual,
+            };
+            assert_eq!(
+                refusal(s.rests_on(opts).await),
+                (field.into(), format!("{field} must not hold a blank id"))
+            );
         }
+        assert_eq!(refusal(s.end(end_of("")).await).0, "id");
+        let withdraw = WithdrawOpts {
+            id: " ".into(),
+            reason: None,
+            source: ProvenanceSource::Manual,
+        };
+        assert_eq!(refusal(s.withdraw(withdraw).await).0, "id");
     }
 
-    /// Blank text and empty ids are refused before any connection is tried.
+    /// catches: input the graph is not needed for refused only once the server answered.
     #[tokio::test]
-    async fn blank_text_is_refused() {
-        let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
-            .database("d")
-            .mem_session();
-        let err = s
-            .remember(RememberOpts {
-                text: "  ".into(),
-                event_time: None,
-                source: ProvenanceSource::Manual,
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "text"),
-            "{err:?}"
-        );
-        let err = s
-            .retract(RetractOpts {
-                id: String::new(),
-                reason: None,
-                max_entrenchment: None,
-                source: ProvenanceSource::Manual,
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "id"),
-            "{err:?}"
-        );
-        let err = s
-            .derive(DeriveOpts {
-                visibility: None,
-                text: "t".into(),
-                evidence: vec!["a".into(), "a".into()],
-                method: DerivationMethod::LlmSynthesis,
-                confidence: None,
-                valid_from: None,
-                valid_to: None,
-                source: ProvenanceSource::Manual,
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&err, RuntimeError::InvalidInput { field, .. } if field == "evidence"),
-            "{err:?}"
-        );
+    async fn bad_text_evidence_and_confidence_are_refused_before_connecting() {
+        let s = session(Surface::Http);
+        let observe = ObserveOpts {
+            text: "  ".into(),
+            event_time: None,
+            source: ProvenanceSource::Manual,
+        };
+        assert_eq!(refusal(s.observe(observe).await).0, "text");
+
+        let method = Some(Method::LlmSynthesis);
+        let twice = BeliefDraft {
+            evidence: vec!["a".into(), "a".into()],
+            ..draft("t", method)
+        };
+        assert_eq!(refusal(s.assert(assert_of(twice)).await).0, "evidence");
+        let certain = BeliefDraft {
+            confidence: Some(1.0),
+            ..draft("t", method)
+        };
+        assert_eq!(refusal(s.assert(assert_of(certain)).await).0, "confidence");
+        let both = AssertOpts {
+            proceed: true,
+            replaces: Some("mem/bel/x".into()),
+            ..assert_of(draft("t", method))
+        };
+        assert_eq!(refusal(s.assert(both).await).0, "proceed");
+        let alone = EndOpts {
+            same_claim: true,
+            ..end_of("mem/bel/x")
+        };
+        assert_eq!(refusal(s.end(alone).await).0, "same_claim");
     }
 }

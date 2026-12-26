@@ -10,7 +10,7 @@ use gecko_engine::db::TransactionReader;
 use gecko_engine::db::router::DbError;
 use gecko_engine::db::surface::belief_tier_surface;
 use gecko_extension_api::{ActorId, GraphReader, GraphValue};
-use mem_gecko::reads::{self, LinkedBelief, ReadScope};
+use gecko_ledger::reads::{self, LinkedBelief, ReadScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -810,7 +810,7 @@ impl Database {
         // The surface is schema, not data, so it is read in its own transaction.
         let surface = async {
             let tx = handle.begin_read().await?;
-            belief_tier_surface(&tx, mem_gecko::BELIEF_TIER_ROOTS).await
+            belief_tier_surface(&tx, &gecko_ledger::TIER_ROOTS).await
         }
         .await
         .map_err(|e| {

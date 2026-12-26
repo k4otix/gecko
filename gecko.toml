@@ -16,4 +16,3 @@ enabled = ["cyber"]
 [semantic_index]
 enabled  = true
 embedder = "stub"          # deterministic hash stub; "candle" = bge-large-en-v1.5 (real-embedder builds)
-record_retrieval_provenance = true   # defaults to `enabled` when omitted

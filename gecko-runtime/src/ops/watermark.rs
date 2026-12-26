@@ -1,7 +1,7 @@
 //! The knowledge watermark: a token that changes exactly when the knowledge in a
 //! database does.
 
-use mem_gecko::reads::{KnowledgeWatermark, knowledge_watermark};
+use gecko_ledger::reads::{KnowledgeWatermark, Measure, knowledge_watermark};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,28 +18,36 @@ pub struct Watermark {
     pub token: String,
 }
 
-/// The lowercase hex SHA-256 of `w`'s fields in declaration order, each written as
-/// its decimal count, its RFC 3339 time or `-` for none, joined by `|`.
+/// The lowercase hex SHA-256 of `w`'s measures in declaration order, each written as its
+/// decimal count and its RFC 3339 time, or `-` for none, all joined by `|`.
 fn token_of(w: &KnowledgeWatermark) -> String {
-    let time = |t: Option<chrono::DateTime<chrono::Utc>>| {
-        t.map_or_else(
-            || "-".to_string(),
-            |t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-        )
-    };
-    let text = [
-        w.validity_rows.to_string(),
-        w.closed_validity_rows.to_string(),
-        time(w.last_recorded_from),
-        time(w.last_recorded_to),
-        w.episodes.to_string(),
-        time(w.last_episode_ingest),
-        w.anomalies.to_string(),
-        w.rests_on.to_string(),
-        w.bundles.to_string(),
-        time(w.last_bundle_sync),
-    ]
-    .join("|");
+    let KnowledgeWatermark {
+        beliefs,
+        endings,
+        withdrawals,
+        rests_on,
+        anomalies,
+        episodes,
+        bundles,
+    } = w;
+    let measures = [
+        beliefs,
+        endings,
+        withdrawals,
+        rests_on,
+        anomalies,
+        episodes,
+        bundles,
+    ];
+    let text = measures
+        .map(|Measure { count, latest }| {
+            let latest = latest.map_or_else(
+                || "-".to_string(),
+                |t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            );
+            format!("{count}|{latest}")
+        })
+        .join("|");
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -47,10 +55,10 @@ fn token_of(w: &KnowledgeWatermark) -> String {
 }
 
 impl Database {
-    /// The change token over this database's knowledge: beliefs and their validity
-    /// intervals, episodes, anomalies, `rests-on` edges and synced bundles. Runs,
-    /// retrieval events, surfaced edges and agent nodes are audit records and do not
-    /// move it.
+    /// The change token over this database's knowledge: beliefs, endings, withdrawals,
+    /// `rests-on` edges, anomalies, episodes with observations, and synced bundles. Runs
+    /// and recalls are audit records and do not move it, and neither does the ledger's
+    /// head.
     pub async fn watermark(&self) -> Result<Watermark, RuntimeError> {
         let doing = "reading the watermark";
         let reader = self.snapshot(doing).await?;

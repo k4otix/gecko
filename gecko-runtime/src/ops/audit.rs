@@ -1,4 +1,4 @@
-//! The audit reads: the timeline of supersedes and retracts, the belief diff between
+//! The audit reads: the timeline of endings and withdrawals, the belief diff between
 //! two recorded times, and the anomaly queue, each answered as the handle's actor
 //! from one read transaction.
 
@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use gecko_extension_api::ActorId;
-use mem_gecko::reads::{
+use gecko_ledger::reads::{
     self, AnomalyPage, AnomalyQuery, AnomalyStatus, BeliefDiff, DiffQuery, ReadScope, TimelineKey,
     TimelinePage, TimelineQuery,
 };
@@ -122,7 +122,7 @@ fn open_timeline_cursor(
 }
 
 impl Database {
-    /// The supersedes and retracts visible to this handle's actor, newest first.
+    /// The endings and withdrawals visible to this handle's actor, newest first.
     pub async fn memory_timeline(
         &self,
         opts: TimelineOpts,
@@ -190,7 +190,7 @@ impl Database {
         let scope = ReadScope::new(&reader, &actor, Utc::now());
         let query = DiffQuery {
             from: opts.from,
-            to: opts.to,
+            to: Some(opts.to),
             as_of: opts.as_of,
         };
         let diff = reads::belief_diff(&scope, &query)
@@ -298,12 +298,12 @@ mod tests {
         let bound = timeline();
         let key = TimelineKey {
             created_at: Utc::now(),
-            kind: reads::EventKind::Retract,
-            belief: "mem/bel/x".to_string(),
+            kind: reads::EventKind::End,
+            edge_id: "mem/edge/x".to_string(),
         };
         let token = seal.seal(&bound, key.encode().as_bytes()).unwrap();
         assert_eq!(open_timeline_cursor(&seal, &bound, &token).unwrap(), key);
-        for plain in [&[0xff, 0xfe][..], b"not a key", b"{\"belief\":\"x\"}"] {
+        for plain in [&[0xff, 0xfe][..], b"not a key", b"{\"edge_id\":\"x\"}"] {
             let token = seal.seal(&bound, plain).unwrap();
             assert_eq!(seal.open(&bound, &token).unwrap(), plain);
             assert_eq!(

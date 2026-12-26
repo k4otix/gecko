@@ -23,7 +23,7 @@ real-embedder = ["gecko-semantic-index/real-embedder"]
 schema = [
     "dep:schemars",
     "gecko-engine/schema",
-    "mem-gecko/schema",
+    "gecko-ledger/schema",
     "gecko-extension-api/schema",
     "cyber-gecko?/schema",
 ]
@@ -34,7 +34,7 @@ logging = ["dep:tracing-subscriber"]
 [dependencies]
 gecko-engine = { path = "../core/gecko-engine" }
 gecko-extension-api = { path = "../core/gecko-extension-api" }
-mem-gecko = { path = "../core/mem-gecko" }
+gecko-ledger = { path = "../core/gecko-ledger" }
 gecko-semantic-index = { path = "../core/gecko-semantic-index" }
 cyber-gecko = { path = "../extensions/cyber-gecko", optional = true }
 
@@ -65,7 +65,7 @@ libc = "0.2"
 
 [dev-dependencies]
 async-trait = "0.1"
-# The store the receipts of checks are written to in the tests.
-gecko-ledger = { path = "../core/gecko-ledger" }
+# Makes the databases of the earlier memory that the runtime refuses.
+mem-gecko = { path = "../core/mem-gecko" }
 tempfile = "3.27.0"
 proptest.workspace = true
