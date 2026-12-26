@@ -15,7 +15,7 @@ Words used exactly:
 - **Refused** means an error is returned and nothing is written.
 - A **witness** is a named trace in the model. A **check** is a property the model tests on every transition of its bounded search. A **crate test** is one the implementation has to supply.
 
-The model is bounded and simplifies: ids are numbers, evidence and assumptions are beliefs or observations (an episode behaves like an observation that has no outcome), and text is absent.
+The model is bounded and simplifies: ids are numbers, evidence is beliefs or observations (an episode behaves like an observation that has no outcome), assumptions are beliefs (one on an episode or observation changes no read but the listing of edges), and text is absent.
 
 ## 2 State
 
@@ -28,7 +28,7 @@ Every item has an id, an owner, a visibility (`private` or `team`), and `created
 | episode | text; event time; always `private` |
 | observation, a kind of episode | extension, function, argument digest, result digest, result size, outcome (`ok` or `error`), a small typed summary; always `private` |
 | belief | text; method; optional confidence in [0, 1]; `valid_from`; optional `valid_to`; the actor class of its writer (from its run) |
-| anomaly | the hub of one contradiction |
+| anomaly | the hub of one contradiction; always `private`, but section 5.7 decides who sees it |
 
 A **run** has an id, an actor, an actor class, a kind, and the concept and tool it ran. Its *own time* is fixed when the host mints the call.
 
@@ -97,6 +97,8 @@ Authority to change a belief follows its tier, not its owner: any human may end 
 
 `visible(x, actor)` is: `x` is `team`, or `actor` owns `x`. It must answer correctly for an actor that has no node in the graph. An owner always sees their own items; episodes and observations are visible to their owner alone. The summary of an observation (call, outcome, digests, time) may also be read by anyone who can see a belief that cites it.
 
+An anomaly is the exception to `visible`: a reader sees it, and its contradiction, exactly when they see at least two of its claims. It can be neither evidence nor an assumption, for its owner either; an id that names one is refused there as one that names nothing.
+
 An id the caller cannot see and an id that names nothing get the same refusal, with the same text.
 
 ## 4 Operations
@@ -111,13 +113,13 @@ An id the caller cannot see and an id that names nothing get the same refusal, w
 
 **Protocol of a batch that moves the head:**
 
-1. Read the head, `h`, before reading any precondition.
-2. Check the preconditions.
+1. Open one read snapshot and read the head, `h`, from it.
+2. Check the preconditions in the same snapshot.
 3. Take the stamp `w`: the latest of the clock, one microsecond after `h`, and one microsecond after this process's previous stamp.
-4. In the batch, match the head where `last-stamp` equals `h`, and set it to `w`.
+4. In the batch, first match the head where `last-stamp` equals `h`, at the full precision stored, and set it to `w`. Unless that matches exactly one row, the whole transaction is rolled back.
 5. If that match finds nothing, or the commit is refused for a conflict, nothing was written: start again at 1. After a bounded number of attempts return `Contended`.
 
-The match is on equality. Requiring only `last-stamp < w` would admit a batch whose preconditions were read before another process's commit, whenever its clock is ahead: two endings of one belief could then both be in force. With equality, everything read in step 2 is still so at the commit. Embedding a text happens before the transaction opens and is not repeated on a retry.
+The match is on equality. Requiring only `last-stamp < w` would admit a batch whose preconditions were read before another process's commit, whenever its clock is ahead: two endings of one belief could then both be in force. With equality, everything read in step 2 is still so at the commit. One snapshot matters for refusals: preconditions read from two could give a refusal that was true at no single moment. Embedding a text happens before the transaction opens and is not repeated on a retry.
 
 **After the commit** a call never returns an error. A follow-up read that fails is reported inside the successful reply.
 
@@ -175,7 +177,7 @@ Belief checks, which read the evidence:
 
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
-| B1 | every evidence id names an item visible to the caller, stored or in this run's scratch | `NotFound` `evidence` | not found |
+| B1 | every evidence id names a belief, episode or observation visible to the caller, stored or in this run's scratch | `NotFound` `evidence` | not found |
 | B2 | the method is `llm-synthesis` (3.2) only if the confidence is absent or below 1 | `InvalidInput` | llm confidence below one |
 
 A refused confidence is never adjusted. Evidence may be a belief that no longer holds.
@@ -186,7 +188,7 @@ Writing the belief writes: the belief; its ownership and its link to the run; on
 
 Inputs: a draft; `proceed`, default false; `replaces`, an optional belief id. The default start is the run's time.
 
-`replaces` makes the call `end(replaces, successor = the draft)`, a correction, and 4.6 applies instead of this section.
+With `replaces`, once checks 1 and 2 below have passed, the call is `end(replaces, successor = the draft)`, a correction, and 4.6 applies instead of the rest of this section.
 
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
@@ -224,7 +226,7 @@ Inputs: `id`; `successor`, an optional draft; `effective_at`; `same_claim`, defa
 | 5 | the belief is visible to the caller | `NotFound` `id` | not found |
 | 6 | an agent: its tier is within the cap | `EntrenchmentViolation` | above the agent cap |
 | 7 | its tier is at most `max_tier`, if given | `EntrenchmentViolation` | above the caller's cap |
-| 8 | it has no ending in force, scheduled ones included | `Refused` `id`, with `ended` | one ending in force |
+| 8 | it has no ending in force, scheduled ones included | `Refused` `id`, with `ended`: how it ended, the ending's edge id, and the successor if the caller sees it | one ending in force |
 | 9 | `effective_at` lies in `[valid_from, valid_to)` of the belief | `Refused` `effective_at` | effective time inside the window |
 | 10 | with a successor, B1 and B2 | as listed | |
 | 11 | the successor's tier is at least the belief's, for every actor | `EntrenchmentViolation` | tier never falls |
@@ -247,7 +249,7 @@ Effect, in one batch, moving the head:
 - With `same_claim`, one new rests-on from the successor to each assumption that the belief has in force and the caller can see, declared by the caller in this run. The belief keeps its own.
 - The belief's embedding pair is removed, unless the ending has an effective time later than the stamp.
 
-Reply: the ended id; the edge id; the successor's id; the effective time as stored; and `undermined`: the beliefs visible to the caller that directly cite or rest on the ended belief and are now undermined, sorted by id, at most 100, with a flag when there are more.
+Reply: the ended id; the edge id; the successor's id; the effective time as stored; and `undermined`: the beliefs visible to the caller that directly cite or rest on the ended belief or on one of its earlier versions (5.4), and are now undermined, sorted by id, at most 100, with a flag when there are more.
 
 **`end_with_edges`** is the form for the owning extension. It always has a successor. It differs so:
 
@@ -263,7 +265,7 @@ Inputs: `id`, an edge id or an anomaly id; `reason`.
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
 | 1 | the class is `human` or `agent` | `InvalidInput` | the host writes observations only |
-| 2 | the id names a withdrawable edge, and the caller sees every belief it touches: the ended belief and successor; the resting belief and assumption; all claims | `NotFound` `id` | not found |
+| 2 | the id names a withdrawable edge, and the caller sees what it touches: the ended belief and successor; the resting belief and the assumption, whatever kind of item that is; at least two of the claims | `NotFound` `id` | not found |
 | 3 | an agent: no human-class run wrote the edge | `EntrenchmentViolation` | a human's edge |
 | 4 | an agent: the ended belief and successor, or the resting belief, are within the cap | `EntrenchmentViolation` | above the agent cap |
 | 5 | an agent: its actor declared the rests-on | `EntrenchmentViolation` | declarer or a human |
@@ -272,13 +274,13 @@ Inputs: `id`, an edge id or an anomaly id; `reason`.
 | 8 | an ending with a successor: the successor has no ending in force, scheduled ones included | `Refused` `id` | the successor has an ending in force |
 | 9 | an ending with a successor: the successor carries no extension edge | `Refused` `id` | extension edge |
 
-Rule 4 cannot refuse for edges written by these operations, since an agent's own writes stay within the cap. It is needed for edges an import brings in. There is no tier rule for contradictions.
+Rule 4 cannot refuse for edges written by these operations, since an agent's own writes stay within the cap. It is needed for edges an import brings in. There is no tier rule for contradictions. Two visible claims are enough to withdraw one, as they are to see it: a claim hidden from a human must not keep an anomaly in their queue, and a contradiction decides nothing about whether any belief holds.
 
 Effect, in one batch, moving the head:
 
 - One withdrawal of the edge.
-- If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
-- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. If the embedder is not ready the batch commits without it and an index rebuild restores it.
+- If the edge is an ending with a successor, also one ending of that successor, without successor, effective time or mark, and the removal of its embedding pair. The caller does not ask for it; the reply reports it. A batch without it is never committed (model: the successor must be ended).
+- If the edge is an ending, the ended belief gets its embedding pair again, computed before the transaction. A pair that is still there, because the ending lay in the future, is left as it is. If the embedder is not ready the batch commits without it and an index rebuild restores it.
 
 Reply: the edge id and its kind; the belief brought back, if any; the successor ended with its new edge id, if any; and `undermined` as in 4.6, for the successor.
 
@@ -307,19 +309,19 @@ Neither tier nor holding matters. Effect: one anomaly and its contradiction; the
 
 Declares what a belief assumes.
 
-Inputs: `resting`, a belief id; `assumptions`, a list of item ids.
+Inputs: `resting`, a belief id; `assumptions`, a list of ids of beliefs, episodes or observations.
 
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
 | 1 | the class is `human` or `agent` | `InvalidInput` | the host writes observations only |
 | 2 | at least one assumption, none repeated | `InvalidInput` | distinct assumptions |
 | 3 | `resting` is not among them | `InvalidInput` | a belief does not rest on itself |
-| 4 | `resting` is a belief visible to the caller, then every assumption is a visible item | `NotFound` `resting` or `assumptions` | not found |
+| 4 | `resting` is a belief visible to the caller, then every assumption is a visible belief, episode or observation, stored or in this run's scratch | `NotFound` `resting` or `assumptions` | not found |
 | 5 | an agent: the resting belief is within the cap | `EntrenchmentViolation` | above the agent cap |
 
 Assumptions may be of any tier. Cycles are allowed.
 
-Effect: one rests-on for each pair that has none in force, all in one batch, moving the head. If every pair already has one, nothing is written: no edge, no stamp, no head movement. Reply: for each assumption, in the order named, the edge id in force, new or existing.
+Effect: one rests-on for each pair that has none in force, and the observations among the assumptions that are still in the scratch, all in one batch, moving the head. If every pair already has one, nothing is written: no edge, no stamp, no head movement. Reply: for each assumption, in the order named, the edge id in force, new or existing.
 
 A repeated declaration therefore records no second affirmation. An edge an agent declared stays that agent's to withdraw, even after a human declared the same pair.
 
@@ -397,7 +399,7 @@ The status of an anomaly, for a reader who can see at least two of its claims (o
 | `active` | in force, and at least two visible claims hold now |
 | `resolved` | otherwise |
 
-As of `c`, both use `in_force(·, c)`; the status uses `held(·, c, c)`; an anomaly created after `c` is absent. The queue is ordered by anomaly id, newest first, and each row carries the number of distinct beliefs in the blast-radius reads of its visible claims.
+As of `c`, both use `in_force(·, c)`; the status uses `held(·, c, c)`; an anomaly created after `c` is absent. The queue is ordered by anomaly id, newest first, and each row carries the number of distinct beliefs in the blast-radius reads of its visible claims. That number is always the present one; as of `c` the row leaves it out.
 
 ### 5.8 Changed since
 
@@ -412,7 +414,7 @@ As of `c`, both use `in_force(·, c)`; the status uses `held(·, c, c)`; an anom
 
 Only a belief that is new, or that has an ending or a withdrawal of an ending recorded after `c`, can be in the set. The read starts from those records, never from all beliefs.
 
-The audit diff compares `held(b, t1, c1)` with `held(b, t2, c2)` for `c1 ≤ c2`, where each world time is the caller's or else the recorded time beside it. Added: `learned` if `created(b) > c1`; else `restored` if `held(b, t2, c1)` is false; else `became-effective`. Removed: `superseded` or `retracted` by `end(b, c2)`; `expired` if there is none.
+The audit diff compares `held(b, t1, c1)` with `held(b, t2, c2)` for `c1 ≤ c2`, where each world time is the caller's or else the recorded time beside it, and `t1 ≤ t2` is required (`InvalidInput`). Added: `learned` if `created(b) > c1`; else `restored` if `held(b, t2, c1)` is false; else `became-effective`. Removed: `superseded` or `retracted` by `end(b, c2)`; `expired` if there is none.
 
 ### 5.9 Belief card
 
@@ -447,7 +449,7 @@ One event per ending and one per withdrawal, of all three kinds of edge.
 | `end` | edge id; belief; successor or null; effective time or null; same-claim mark; reason; actor; run; created |
 | `withdrawal` | the withdrawn edge's id and kind; the beliefs that edge touches; reason; actor; run; created |
 
-Order: `created` descending, then `end` before `withdrawal`, then edge id descending. A cursor is that triple. A belief can have several `end` events, and an ending that was withdrawn stays listed. An `end` is shown to a reader who sees the belief and the successor; a withdrawal of a contradiction to one who sees two of its claims; any other withdrawal to one who sees every belief the edge touches, and only visible beliefs are named.
+Order: `created` descending, then `end` before `withdrawal`, then edge id descending. A cursor is that triple. A belief can have several `end` events, and an ending that was withdrawn stays listed. An `end` is shown to a reader who sees the belief and the successor; a withdrawal of a contradiction to one who sees two of its claims; any other withdrawal to one who sees every item the edge touches, and only visible items are named.
 
 ### 5.13 Run page
 
@@ -500,6 +502,8 @@ A trace is in the subset when all of these are so. A harness drops, or never gen
 7. An agent's step names `external-tool` exactly when its counterpart cites an `ok` observation of that agent, and `llm-synthesis` otherwise.
 8. A `rests_on` has a belief as its resting side; an agent's has one within the cap.
 9. Predictions are not used.
+10. No anomaly is cited as evidence or named as an assumption.
+11. A plain `supersede` carries assumptions exactly when it marks the same claim.
 
 ### 7.2 The mapping
 
@@ -507,6 +511,7 @@ A trace is in the subset when all of these are so. A harness drops, or never gen
 |---|---|
 | `observe` | `observe` |
 | `assert_belief(draft, evidence, method)` | `assert(draft)` with the same evidence. A human names the method. |
+| `assert_belief_with_edges` | `assert_with_edges`, with the same evidence and edges |
 | `retract(id)`, with or without a tier cap | `end(id)`, with `max_tier` for the cap |
 | `supersede`, `Correction`, no bound given | `end(old, successor)` with no bound |
 | `supersede`, `Correction`, a bound given | `end(old, successor)` with the same bounds |
@@ -539,6 +544,7 @@ Outside the subset, or not compared:
 | an agent may declare that any visible belief rests on something | only one within its cap |
 | a repeated `rests_on` writes a second edge; one edge holds several assumptions | nothing is written; one edge per pair |
 | the resting side may be any memory item | a belief |
+| evidence and assumptions may be any memory item, one's own anomalies included | beliefs, episodes and observations |
 | an ending is final | it can be withdrawn |
 | a belief cannot be ended at a date without a successor | `effective_at` alone |
 | a plain supersede takes no evidence | a successor may cite evidence |
