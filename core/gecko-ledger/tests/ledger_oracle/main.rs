@@ -1,149 +1,52 @@
-//! A reference model of the ledger, written from `verification/ledger/SPEC.md`, and the
-//! generator of the operation sequences it is compared over. Nothing here needs a
-//! database.
+//! A reference model of the ledger, written from `verification/ledger/SPEC.md`, the
+//! generator of the operation sequences it is compared over, and that comparison with the
+//! ledger in a live TypeDB. The model, the generator and their own tests need no database.
 
+mod batched;
+mod cases;
+mod check;
+#[path = "../common/mod.rs"]
+mod common;
 mod coverage;
+mod harness;
+mod instants;
 mod model;
 mod ops;
+mod situations;
 mod witness;
 
-use std::collections::BTreeSet;
+use std::sync::Mutex;
 
-use gecko_extension_api::MemId;
-use gecko_extension_api::ledger::{ActorClass, CallOutcome, EndRequest};
-use proptest::strategy::{Strategy, ValueTree};
-use proptest::test_runner::{Config, RngSeed, TestRunner};
+use gecko_extension_api::ledger::ActorClass;
 
-use coverage::{Coverage, expected};
-use model::{Link, Model, Op, Reply, Step};
-use ops::{Plan, READERS, at, sequence};
-
-/// The seed of every run, so a failure reproduces.
-const ORACLE_SEED: u64 = 0x6c65_6467_6572;
-
-/// The sequences within which the generator must reach everything.
-const CASES: usize = 400;
+use cases::{Queue, REPLAYED, Taken, Walk, choose, final_pairs, live_cases, steps_of};
+use check::Tally;
+use coverage::{Coverage, Goal, OpKind, goals};
+use model::{Link, Model, Op, Rule, Step};
+use ops::{Plan, at};
 
 fn sequences() -> impl Iterator<Item = Vec<Plan>> {
-    let mut runner = TestRunner::new(Config {
-        rng_seed: RngSeed::Fixed(ORACLE_SEED),
-        failure_persistence: None,
-        ..Config::default()
-    });
-    let strategy = sequence(8..=20);
-    (0..CASES).map(move |_| {
-        strategy
-            .new_tree(&mut runner)
-            .expect("a sequence")
-            .current()
-    })
+    (0..REPLAYED).map(steps_of)
 }
 
-/// Resolves and applies `plans` in order, showing `each` the model before and after.
-fn replay(
-    plans: &[Plan],
-    mut each: impl FnMut(&Model, &Step, &Result<Reply, model::Refusal>, &Model),
-) {
-    let mut model = Model::default();
-    let mut stamp = at(1_000);
+/// Resolves and applies `plans` in order, showing `each` step with the model after it.
+fn replay(plans: &[Plan], mut each: impl FnMut(&Taken, &Model)) {
+    let mut walk = Walk::new();
     for plan in plans {
-        let step = plan.resolve(&model, stamp);
-        stamp = step.stamp;
-        let before = model.clone();
-        let outcome = model.apply(&step);
-        each(&before, &step, &outcome, &model);
+        let step = walk.resolve(plan);
+        let taken = walk.take(step);
+        each(&taken, &walk.model);
     }
 }
 
-/// The situations a comparison of two stores needs beside the outcomes in [`Coverage`].
-const SITUATIONS: [&str; 13] = [
-    "evidence: a pending ok observation",
-    "evidence: a pending error observation",
-    "evidence: a stored observation",
-    "evidence: an episode",
-    "evidence: an anomaly",
-    "a world change",
-    "an end without a successor at a later time",
-    "a same-claim successor with assumptions",
-    "a pair declared again",
-    "a withdrawal that ends a successor",
-    "a blast radius with a member",
-    "a blast radius another reader sees less of",
-    "two readers believing different sets",
-];
-
-fn situations(
-    before: &Model,
-    step: &Step,
-    outcome: &Result<Reply, model::Refusal>,
-    after: &Model,
-) -> Vec<&'static str> {
-    let mut met = Vec::new();
-    let cited: &[MemId] = match &step.op {
-        Op::Assert(draft) => &draft.evidence,
-        Op::End(EndRequest {
-            successor: Some(draft),
-            ..
-        }) => &draft.evidence,
-        _ => &[],
+/// What each case meets.
+fn coverage() -> Vec<Coverage> {
+    let cover = |plans: Vec<Plan>| {
+        let mut coverage = Coverage::default();
+        replay(&plans, |taken, after| coverage.record(taken, after));
+        coverage
     };
-    let is_anomaly = |id: &MemId| {
-        before.edges.iter().any(|e| {
-            matches!(&e.link, Link::Contradiction { anomaly, .. } if anomaly.as_str() == id.as_str())
-        })
-    };
-    if cited.iter().any(is_anomaly) {
-        met.push(SITUATIONS[4]);
-    }
-    let Ok(reply) = outcome else {
-        return met;
-    };
-    for id in cited {
-        if before.episodes.contains_key(id) {
-            met.push(SITUATIONS[3]);
-        }
-        if let Some(o) = before.observations.get(id) {
-            met.push(match (o.pending_in, o.outcome) {
-                (Some(_), CallOutcome::Ok) => SITUATIONS[0],
-                (Some(_), CallOutcome::Error) => SITUATIONS[1],
-                (None, _) => SITUATIONS[2],
-            });
-        }
-    }
-    match (&step.op, reply) {
-        (Op::End(request), Reply::Ended(ended)) => match (&ended.successor, ended.effective_at) {
-            (Some(_), Some(_)) => met.push(SITUATIONS[5]),
-            (None, Some(_)) => met.push(SITUATIONS[6]),
-            (Some(new), None) if request.same_claim && !after.assumptions(new).is_empty() => {
-                met.push(SITUATIONS[7]);
-            }
-            _ => {}
-        },
-        (Op::RestsOn { .. }, _) if before.head == after.head => met.push(SITUATIONS[8]),
-        (_, Reply::Withdrawn(w)) if w.ended_successor.is_some() => met.push(SITUATIONS[9]),
-        _ => {}
-    }
-    for root in after.beliefs.keys() {
-        let radius = |reader| after.blast_radius(reader, root, step.time).ok();
-        let radii: BTreeSet<_> = READERS.into_iter().filter_map(radius).collect();
-        if radii.iter().any(|r| !r.is_empty()) {
-            met.push(SITUATIONS[10]);
-        }
-        if radii.len() > 1 {
-            met.push(SITUATIONS[11]);
-        }
-    }
-    let believed = |reader| after.believed_at(reader, step.time);
-    if READERS
-        .into_iter()
-        .map(believed)
-        .collect::<BTreeSet<_>>()
-        .len()
-        > 1
-    {
-        met.push(SITUATIONS[12]);
-    }
-    met
+    sequences().map(cover).collect()
 }
 
 /// catches: a generator change that stops reaching an operation, a refusal or a
@@ -151,18 +54,12 @@ fn situations(
 /// would pass without comparing much.
 #[test]
 fn the_generator_reaches_every_operation_and_refusal() {
-    let mut coverage = Coverage::default();
-    let mut met = BTreeSet::new();
-    for plans in sequences() {
-        replay(&plans, |before, step, outcome, after| {
-            coverage.record(step, outcome);
-            met.extend(situations(before, step, outcome, after));
-        });
+    let mut total = Coverage::default();
+    for case in coverage() {
+        total.add(&case);
     }
-    assert_eq!(coverage.unreached(), [], "never met");
-    let unmet: Vec<_> = SITUATIONS.iter().filter(|s| !met.contains(*s)).collect();
-    assert!(unmet.is_empty(), "never met: {unmet:?}");
-    let (accepted, refused) = coverage.totals();
+    assert_eq!(total.unmet(goals()), [], "never met");
+    let (accepted, refused) = total.totals();
     let share = f64::from(refused) / f64::from(accepted + refused);
     assert!((0.15..=0.30).contains(&share), "refused share {share:.2}");
 }
@@ -172,32 +69,27 @@ fn the_generator_reaches_every_operation_and_refusal() {
 #[test]
 fn coverage_tells_outcomes_and_classes_apart() {
     let mut coverage = Coverage::default();
-    assert_eq!(coverage.unreached(), expected(), "nothing is reached yet");
-    let mut model = Model::default();
-    let mut step = Step {
-        run: ops::RUNS[2],
-        time: at(0),
-        stamp: at(1),
-        op: Op::Withdraw(ops::MISSING.into()),
-    };
-    let outcome = model.apply(&step);
-    coverage.record(&step, &outcome);
-    step.op = Op::Observe;
-    let outcome = model.apply(&step);
-    coverage.record(&step, &outcome);
+    assert_eq!(coverage.unmet(goals()), goals(), "nothing is met yet");
+    let mut walk = Walk::new();
+    for op in [Op::Withdraw(ops::MISSING.into()), Op::Observe] {
+        let taken = walk.take(Step {
+            run: ops::RUNS[2],
+            time: at(0),
+            stamp: at(1),
+            op,
+        });
+        coverage.record(&taken, &walk.model);
+    }
     assert_eq!(coverage.totals(), (1, 1));
     let agent = ActorClass::Agent.as_str();
-    let mut left = expected();
-    left.retain(|event| {
-        *event != (agent, coverage::OpKind::Observe, None)
-            && *event
-                != (
-                    agent,
-                    coverage::OpKind::Withdraw,
-                    Some(model::Rule::IdNotFound),
-                )
-    });
-    assert_eq!(coverage.unreached(), left);
+    let met = [
+        (agent, OpKind::Observe, None),
+        (agent, OpKind::Withdraw, Some(Rule::IdNotFound)),
+    ]
+    .map(Goal::Event);
+    let mut left = goals();
+    left.retain(|goal| !met.contains(goal));
+    assert_eq!(coverage.unmet(goals()), left);
 }
 
 /// SPEC 6, P3 and N2, over generated sequences.
@@ -206,7 +98,12 @@ fn coverage_tells_outcomes_and_classes_apart() {
 #[test]
 fn a_write_changes_nothing_recorded_before_it() {
     for plans in sequences() {
-        replay(&plans, |before, step, outcome, after| {
+        replay(&plans, |taken, after| {
+            let Taken {
+                before,
+                step,
+                outcome,
+            } = taken;
             if outcome.is_err() {
                 assert_eq!(before, after, "a refused {step:?} wrote something");
             }
@@ -231,5 +128,52 @@ fn a_write_changes_nothing_recorded_before_it() {
                 assert!(endings.count() <= 1, "{b} after {step:?}");
             }
         });
+    }
+}
+
+/// How many databases a live comparison spreads its cases over.
+const DATABASES: usize = 4;
+
+/// The cases of the live comparison unless the environment names others.
+const LIVE: usize = 16;
+
+/// SPEC 3 to 5, over generated sequences on a live TypeDB.
+/// catches: a ledger that accepts, refuses, answers, stores or believes anything else than
+/// the specification says.
+#[test]
+fn the_ledger_does_what_the_model_does() {
+    let cases = live_cases(|| choose(LIVE, &coverage()));
+    let pairs = final_pairs(&cases);
+    let total = Mutex::new(Tally::default());
+    Queue::drain(&cases, DATABASES, async |queue| {
+        common::with_ledger(async |db| {
+            let mut tally = Tally::default();
+            queue
+                .run(async |plans, trace| check::compare(db, plans, pairs, trace, &mut tally).await)
+                .await;
+            total.lock().expect("no thread panicked").add(&tally);
+        })
+        .await;
+    });
+    let tally = total.into_inner().expect("no thread panicked");
+    eprintln!("{tally:#?}");
+    let unmet = tally.steps.unmet(goals());
+    if cases.len() >= REPLAYED {
+        assert_eq!(unmet, [], "never met");
+    } else if cases.len() == LIVE {
+        // The rarest refusals are left to the long run.
+        assert!(unmet.len() <= 12, "never met: {unmet:?}");
+        let situation = unmet.iter().find(|goal| matches!(goal, Goal::Situation(_)));
+        assert_eq!(situation, None, "never met");
+        assert!(
+            tally.inhabited > 40_000,
+            "{} reads found beliefs",
+            tally.inhabited
+        );
+        assert!(
+            tally.dependents > 400,
+            "{} radii had members",
+            tally.dependents
+        );
     }
 }
