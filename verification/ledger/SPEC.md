@@ -15,7 +15,7 @@ Words used exactly:
 - **Refused** means an error is returned and nothing is written.
 - A **witness** is a named trace in the model. A **check** is a property the model tests on every transition of its bounded search. A **crate test** is one the implementation has to supply.
 
-The model is bounded and simplifies: ids are numbers, evidence is beliefs or observations (an episode behaves like an observation that has no outcome), assumptions are beliefs (one on an episode or observation changes no read but the listing of edges), and text is absent.
+The model is bounded and simplifies: ids are numbers, evidence is beliefs or observations (an episode behaves like an observation that has no outcome), assumptions are beliefs (one on an episode or observation changes none of the reads modelled), and text is absent.
 
 ## 2 State
 
@@ -157,7 +157,7 @@ Inputs: the run the call belongs to; the call; digests, size, outcome, summary.
 |---|---|---|---|
 | 1 | the class is `host` | `InvalidInput` | host only |
 
-Effect: one observation, owned by the actor of the run. For a call made inside a playbook the host keeps it in the run's scratch and writes it in the batch of the first belief that cites it; if none does, it is never written. For a command run outside the sandbox it is written at once. Written on its own, it does not move the head.
+Effect: one observation, owned by the actor of the run. For a call made inside a playbook the host keeps it in the run's scratch and writes it in the batch of the first belief that cites it or the first rests-on that assumes it; if there is neither, it is never written. For a command run outside the sandbox it is written at once. Written on its own, it does not move the head.
 
 ### 4.4 A new belief
 
@@ -447,7 +447,7 @@ One event per ending and one per withdrawal, of all three kinds of edge.
 | Event | Contents |
 |---|---|
 | `end` | edge id; belief; successor or null; effective time or null; same-claim mark; reason; actor; run; created |
-| `withdrawal` | the withdrawn edge's id and kind; the beliefs that edge touches; reason; actor; run; created |
+| `withdrawal` | the withdrawn edge's id and kind; the items that edge touches; reason; actor; run; created |
 
 Order: `created` descending, then `end` before `withdrawal`, then edge id descending. A cursor is that triple. A belief can have several `end` events, and an ending that was withdrawn stays listed. An `end` is shown to a reader who sees the belief and the successor; a withdrawal of a contradiction to one who sees two of its claims; any other withdrawal to one who sees every item the edge touches, and only visible items are named.
 
@@ -465,7 +465,7 @@ The run's facts, its actor class among them, and what it wrote that the reader m
 | P4 | The blast radius exists, and computing it terminates on cycles. It may shrink, since edges can be withdrawn. | its definition as a least fixed point | witness `blast_radius_follows_edges_in_force` |
 | I6 | A successor's tier is at least the ended belief's. | 4.6 rule 11 | model check I6 |
 | I7 | A `team` belief has no `private` successor. | 4.6 rule 12 | model check I7 |
-| P8 | A hidden target and a missing one are told alike. | one lookup, one text; near-duplicates list visible beliefs only | witness `hidden_and_missing_are_refused_alike`; crate test for the text |
+| P8 | A hidden target and a missing one are told alike. | one lookup, one text; near-duplicates list visible beliefs only | witnesses `hidden_and_missing_are_refused_alike` and `a_hidden_claim_does_not_keep_an_anomaly_in_a_humans_queue`; crate test for the text |
 | I9 | Run, actor, actor class and stamps are the host's. | no operation takes them as input | crate test |
 | I10 | No dependency read (5.4, 5.6, derivation chain) follows the retrieval ledger. | distinct relation types | crate test |
 | N1 | Every observation was written by the host for a call it executed. | 4.3 rule 1 | witness `only_the_host_observes`; crate test |

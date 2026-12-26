@@ -214,10 +214,14 @@ def contested(s, b, reader):
 
 
 def anomaly_status(s, index, reader, now):
+    """None for a reader who sees fewer than two of its claims, and so not the anomaly."""
     contradiction = s.contradictions[index]
+    claims = visible_claims(s, contradiction, reader)
+    if len(claims) < 2:
+        return None
     if not in_force(s, contradiction):
         return "dismissed"
-    holding = [c for c in visible_claims(s, contradiction, reader) if holds(s, c, now)]
+    holding = [c for c in claims if holds(s, c, now)]
     return "active" if len(holding) >= 2 else "resolved"
 
 
@@ -400,19 +404,21 @@ def end(s, run, b, new=None, effective_at=None, same_claim=False, max_tier=None,
 def withdraw(s, run, edge, end_successor=False):
     """Withdraws an ending, a rests-on or a contradiction. `end_successor` ends, in the same
     batch and with no effective time, the successor the withdrawn ending introduced. The
-    caller must see every belief the edge touches."""
+    caller must see every belief an ending or a rests-on touches, and two of the claims of a
+    contradiction."""
     require_writer(run)
     target = next((e for e in s.endings + s.rests_on + s.contradictions if e.edge == edge), None)
     require(target is not None, "not found")
     successor = None
-    # The beliefs the edge touches, and those whose holding or assumptions it changes.
+    # The beliefs the caller must see, and those whose holding or assumptions change.
     if isinstance(target, Ending):
         successor = target.successor
         touched = changed = [target.ended] + ([] if successor is None else [successor])
     elif isinstance(target, RestsOn):
         touched, changed = [target.resting, target.assumption], [target.resting]
     else:
-        touched, changed = target.claims, []
+        touched, changed = [], []
+        require(len(visible_claims(s, target, run.actor)) >= 2, "not found")
     for b in touched:
         visible_belief(s, run, b)
     require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human's edge")
@@ -715,6 +721,20 @@ def witness_an_anomaly_is_active_while_two_visible_claims_hold():
     expect(anomaly_status(s, 0, "a", 0) == "dismissed", "withdrawn")
 
 
+def witness_a_hidden_claim_does_not_keep_an_anomaly_in_a_humans_queue():
+    s = assert_belief(assert_belief(State(), H, HUMAN_TEAM), H, HUMAN_TEAM)
+    s = assert_belief(s, A, New(visibility=PRIVATE))
+    s = contest(contest(s, A, (0, 1, 2)), A, (0, 2))
+    shown, unseen = (c.edge for c in s.contradictions)
+    expect(anomaly_status(s, 0, "h", 0) == "active", "h sees two of its three claims")
+    dismissed = withdraw(s, H, shown)
+    expect(anomaly_status(dismissed, 0, "h", 0) == "dismissed", "h dismissed it")
+    expect(not contested(dismissed, 1, "h"), "a claim of it alone is contested no more")
+    expect(anomaly_status(s, 1, "h", 0) is None, "one visible claim does not show an anomaly")
+    for edge in (unseen, 9):
+        expect_refused("not found", withdraw, s, H, edge)
+
+
 def witness_effective_time_outside_the_window_is_refused():
     s = assert_belief(State(), H, HUMAN_TEAM._replace(window=(2, 4)))
     for effective_at in (1, 4):
@@ -906,8 +926,8 @@ def run_witnesses():
 # transitions put it to work; the search prints how many did.
 CHECKS = {
     "H0": ("owner, visibility, method and confidence of a belief never change",
-           "a belief existed"),
-    "N2": ("at most one ending in force per belief at every recorded time",
+           "a belief with a confidence existed"),
+    "N2": ("at most one ending in force per belief at every recorded time and at present",
            "a belief has two or more endings"),
     "P2": ("an agent write changes neither whether a belief above its cap holds nor what it rests on",
            "an agent wrote beside a belief above its cap"),
@@ -944,11 +964,13 @@ class Reads:
         self._as_of = {}
 
     def as_of(self, recorded):
+        """What held at each probe and the edges in force, whole, so that a change to the
+        contents of an edge shows as well."""
         if recorded not in self._as_of:
             s = self.s
             self._as_of[recorded] = (
-                {(b, t) for b in self.ids for t in PROBES if held(s, b, t, recorded)},
-                {e.edge for e in s.rests_on + s.contradictions if in_force(s, e, recorded)})
+                [(b, t) for b in self.ids for t in PROBES if held(s, b, t, recorded)],
+                [e for e in s.endings + s.rests_on + s.contradictions if in_force(s, e, recorded)])
         return self._as_of[recorded]
 
     def undermined(self):
@@ -965,12 +987,14 @@ def check_transition(before, after, run, same_claim, record):
     a, b = before.s, after.s
     if a.beliefs:
         fixed = [(x.owner, x.visibility, x.method, x.confidence) for x in a.beliefs]
-        record("H0", True, fixed == [(x.owner, x.visibility, x.method, x.confidence)
-                                     for x in b.beliefs[:len(a.beliefs)]])
+        confident = any(x.confidence is not None for x in a.beliefs)
+        record("H0", confident, fixed == [(x.owner, x.visibility, x.method, x.confidence)
+                                          for x in b.beliefs[:len(a.beliefs)]])
 
     withdrew = len(b.withdrawals) > len(a.withdrawals)
-    if b.head != a.head or b.beliefs != a.beliefs:
-        # Every recorded time a reader could already have asked about, the head included.
+    if b != a._replace(observations=b.observations):
+        # Whether or not the write moved the head, as it should have. Every recorded
+        # time a reader could already have asked about counts, the head included.
         reached = range(max(a.head, b.head - 1) + 1)
         stable = all(before.as_of(c) == after.as_of(c) for c in reached)
         record("P3", bool(a.beliefs), stable)
@@ -989,7 +1013,8 @@ def check_transition(before, after, run, same_claim, record):
     if b.endings:
         amended = max(collections.Counter(e.ended for e in b.endings).values()) > 1
         record("N2", amended, not amended or all(
-            len(endings_in_force(b, i, c)) <= 1 for i in after.ids for c in range(b.head + 1)))
+            len(endings_in_force(b, i, c)) <= 1
+            for i in after.ids for c in (*range(b.head + 1), NOW)))
 
     for e in b.endings[len(a.endings):]:
         if e.successor is None:
@@ -1043,7 +1068,8 @@ def operations(s, slots):
                 yield run, assert_belief, (new,), {}
                 yield run._replace(time=1), assert_belief, (new,), {}
                 yield run, assert_belief, (new._replace(window=(0, 2)),), {}
-            yield run, assert_belief, (New(methods[0], TEAM, extension_edge=True),), {}
+            yield run, assert_belief, (
+                New(methods[0], TEAM, confidence=50, extension_edge=True),), {}
         for b in ids:
             for effective_at in (None, *PROBES):
                 yield run, end, (b,), {"effective_at": effective_at}
@@ -1202,8 +1228,20 @@ MUTATIONS = (
      "    return s._replace(head=stamp, beliefs=beliefs, endings=s.endings + (ending,),",
      "    beliefs = beliefs[:b] + (old._replace(visibility=PRIVATE),) + beliefs[b + 1:]\n"
      "    return s._replace(head=stamp, beliefs=beliefs, endings=s.endings + (ending,),"),
+    ("H0", "an ending clears the confidence of the ended belief",
+     "    return s._replace(head=stamp, beliefs=beliefs, endings=s.endings + (ending,),",
+     "    beliefs = beliefs[:b] + (old._replace(confidence=None),) + beliefs[b + 1:]\n"
+     "    return s._replace(head=stamp, beliefs=beliefs, endings=s.endings + (ending,),"),
     ("N2", "end accepts a belief that already has an ending in force",
      '    require(ending_of(s, b) is None, "one ending in force")\n', ""),
+    ("N2", "a withdrawal ends a successor that already ended, at a stamp above the head it sets",
+     '        require(ending_of(s, successor) is None, "the successor has an ending in force")\n'
+     '        require(not s.beliefs[successor].extension_edge, "extension edge")\n'
+     "        before = tuple(holds(s, successor, t) for t in PROBES)\n"
+     "        endings += (Ending(next_edge(s), successor, None, None, False, run.actor_class, stamp,\n",
+     '        require(not s.beliefs[successor].extension_edge, "extension edge")\n'
+     "        before = tuple(holds(s, successor, t) for t in PROBES)\n"
+     "        endings += (Ending(next_edge(s), successor, None, None, False, run.actor_class, stamp + 1,\n"),
     ("P2", "an agent may end a belief above its cap",
      "    require_authority(run, old)\n", ""),
     ("P2", "an agent may attach a rests-on to a belief above its cap",
@@ -1217,9 +1255,23 @@ MUTATIONS = (
      "    # An agent's own writes never change a belief above its cap, but an imported edge may.\n"
      "    for b in changed:\n        require_authority(run, s.beliefs[b])\n"
      "    if isinstance(target, RestsOn):\n"
-     '        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")\n', ""),
+     '        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")\n',
+     "    if not isinstance(target, RestsOn):\n"
+     '        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n'
+     "        for b in changed:\n            require_authority(run, s.beliefs[b])\n"),
     ("P3", "a stamp is not raised strictly above the head",
      "    return max(run.clock, s.head + 1)", "    return max(run.clock, s.head)"),
+    ("P3", "a rests-on is stamped at the head, which stays where it is",
+     "    stamp = next_stamp(s, run)\n    edges = tuple(RestsOn(",
+     "    stamp = s.head\n    edges = tuple(RestsOn("),
+    ("P3", "replacing a successor makes the ending that introduced it name the new one",
+     "    return s._replace(head=stamp, beliefs=beliefs, endings=s.endings + (ending,),",
+     "    earlier = tuple(e._replace(successor=successor) if e.successor == b and new else e\n"
+     "                    for e in s.endings)\n"
+     "    return s._replace(head=stamp, beliefs=beliefs, endings=earlier + (ending,),"),
+    ("N6", "a withdrawal is stamped at the head, which stays where it is",
+     "    stamp, endings = next_stamp(s, run), s.endings\n",
+     "    stamp, endings = s.head, s.endings\n"),
     ("N6", "a withdrawal applies to every recorded time",
      "        w.edge == edge.edge and w.created <= recorded for w in s.withdrawals)",
      "        w.edge == edge.edge for w in s.withdrawals)"),

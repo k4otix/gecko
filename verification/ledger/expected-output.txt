@@ -22,6 +22,7 @@ ok   witness a_window_may_give_one_bound
 ok   witness a_caller_may_cap_the_tier_it_ends
 ok   witness an_extension_may_keep_assumptions_of_a_new_claim
 ok   witness an_anomaly_is_active_while_two_visible_claims_hold
+ok   witness a_hidden_claim_does_not_keep_an_anomaly_in_a_humans_queue
 ok   witness effective_time_outside_the_window_is_refused
 ok   witness same_claim_needs_a_successor_and_no_effective_time
 ok   witness extension_edge_blocks_replacement_only
@@ -62,8 +63,8 @@ refused 12450567
       903235 tier never falls
       538429 visibility never narrows
 ok   H0 owner, visibility, method and confidence of a belief never change
-       exercised 10570418 times: a belief existed
-ok   N2 at most one ending in force per belief at every recorded time
+       exercised 980929 times: a belief with a confidence existed
+ok   N2 at most one ending in force per belief at every recorded time and at present
        exercised 115479 times: a belief has two or more endings
 ok   P2 an agent write changes neither whether a belief above its cap holds nor what it rests on
        exercised 1268786 times: an agent wrote beside a belief above its cap
@@ -93,11 +94,19 @@ ok   N10 an agent never withdraws an edge a human wrote
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: end(0)
+# ok   caught by H0: an ending clears the confidence of the ended belief
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team', confidence=50, extension_edge=True))
+#          human: end(0)
 # ok   caught by N2: end accepts a belief that already has an ending in force
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: end(0)
 #          human: end(0)
+# ok   caught by N2: a withdrawal ends a successor that already ended, at a stamp above the head it sets
+#        counterexample from a same-claim chain under a human belief:
+#          human: end(2)
+#          human: withdraw(1, end_successor=True)
 # ok   caught by P2: an agent may end a belief above its cap
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
@@ -113,13 +122,27 @@ ok   N10 an agent never withdraws an edge a human wrote
 #          human: end(0)
 #          agent: withdraw(0)
 # ok   caught by N7: an agent may withdraw a rests-on whoever declared it and whatever it is on (also N10, P2)
-#        counterexample from an empty store:
-#          human: assert_belief(New(method='human-assertion', visibility='team'))
-#          human: end(0)
-#          agent: withdraw(0)
+#        counterexample from a contested human belief an agent's rests on:
+#          human: rests_on(0, (1,))
+#          agent: withdraw(2)
 # ok   caught by P3: a stamp is not raised strictly above the head
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
+# ok   caught by P3: a rests-on is stamped at the head, which stays where it is
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: rests_on(0, (1,))
+# ok   caught by P3: replacing a successor makes the ending that introduced it name the new one
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0, New(method='human-assertion'))
+#          human: end(1, New(method='human-assertion'))
+# ok   caught by N6: a withdrawal is stamped at the head, which stays where it is (also P3)
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          human: withdraw(0)
 # ok   caught by N6: a withdrawal applies to every recorded time (also P3)
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
