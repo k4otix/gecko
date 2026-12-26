@@ -1922,6 +1922,7 @@ dependencies = [
  "futures-util",
  "gecko-engine",
  "gecko-extension-api",
+ "gecko-ledger",
  "gecko-semantic-index",
  "libc",
  "mem-gecko",
