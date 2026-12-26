@@ -59,6 +59,12 @@ pub enum EpistemicError {
     #[error("entrenchment violation: {0}")]
     EntrenchmentViolation(String),
 
+    /// Another write reached the graph first and nothing of this one was written, so the
+    /// same request may be made again. From a store it reports one lost attempt; from a
+    /// ledger, that every attempt was lost.
+    #[error("contended: {0}")]
+    Contended(String),
+
     /// An id or enum string could not be parsed against the schema contract.
     #[error("parse error: {0}")]
     Parse(String),

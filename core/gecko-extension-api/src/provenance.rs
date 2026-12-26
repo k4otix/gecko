@@ -7,8 +7,28 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ActorId, ConceptId, DateTime, MemId, RunId};
+use crate::ledger::{ActorClass, ObservationDraft};
 
-/// Per-run correlation state for the retrieval-provenance write path.
+/// The most observations a run holds while no belief has cited them. A playbook decides
+/// how many calls it makes, so this bounds the memory it can pin; it is far more than
+/// one derivation cites.
+pub const MAX_PENDING_OBSERVATIONS: usize = 1024;
+
+/// An observation a run holds and has not written: the writer stores it in the batch of
+/// the first belief that cites it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingObservation {
+    /// The id it is cited by, and stored under.
+    pub id: MemId,
+    /// The recorded call.
+    pub draft: ObservationDraft,
+    /// The time of the run context that made the call. The belief citing it may be
+    /// written later, by another call of the same run.
+    pub event_time: DateTime,
+}
+
+/// What a run remembers between its calls: the retrievals its beliefs are linked back
+/// to, and the observations no belief has cited yet.
 ///
 /// `recall` pushes each retrieval-event id together with the set of **gated
 /// candidate** concept-ids it surfaced; a later `assert_belief` in the *same run*
@@ -22,14 +42,16 @@ pub struct RunScratch {
     retrievals: VecDeque<(MemId, HashSet<ConceptId>)>,
     /// The most retrievals kept; the oldest is dropped past it. `None` is unbounded.
     cap: Option<NonZeroUsize>,
+    /// Oldest first, at most [`MAX_PENDING_OBSERVATIONS`].
+    observations: VecDeque<PendingObservation>,
 }
 
 impl RunScratch {
     /// A scratch that keeps at most the `cap` most recent retrievals.
     pub fn with_cap(cap: NonZeroUsize) -> RunScratch {
         RunScratch {
-            retrievals: VecDeque::new(),
             cap: Some(cap),
+            ..RunScratch::default()
         }
     }
 
@@ -78,11 +100,16 @@ pub struct RunContext {
     pub run_id: RunId,
     /// The authoring actor: agent | human | system.
     pub actor: ActorId,
+    /// Whose authority the run carries. Both constructors give the least a caller's run
+    /// can have, [`ActorClass::Agent`]; only a host path acting for a human raises it,
+    /// with [`with_class`](RunContext::with_class).
+    #[serde(default)]
+    pub class: ActorClass,
     /// What kind of op this run is, and what it is bound to.
     pub source: ProvenanceSource,
     /// Ingest-time anchor for this run.
     pub occurred_at: DateTime,
-    /// Per-run retrieval-provenance correlation state. Interior-mutable and
+    /// The run's [`RunScratch`]. Interior-mutable and
     /// shared across clones of this context; **never serialized** (it is transient
     /// run bookkeeping, not persisted provenance).
     #[serde(skip)]
@@ -95,6 +122,7 @@ impl RunContext {
         Self {
             run_id: RunId::new(),
             actor,
+            class: ActorClass::Agent,
             source,
             occurred_at,
             scratch: SharedScratch::default(),
@@ -113,10 +141,53 @@ impl RunContext {
         Self {
             run_id,
             actor,
+            class: ActorClass::Agent,
             source,
             occurred_at,
             scratch,
         }
+    }
+
+    /// This context with the authority of `class`. Host code only.
+    #[must_use]
+    pub fn with_class(self, class: ActorClass) -> Self {
+        Self { class, ..self }
+    }
+
+    /// Holds an observation of a call this run made, and returns the id minted for it.
+    ///
+    /// At [`MAX_PENDING_OBSERVATIONS`] the oldest pending one is dropped. It was never
+    /// written, so a belief that cites it later is refused as citing nothing.
+    pub fn push_observation(&self, draft: ObservationDraft) -> MemId {
+        let id = MemId::new(format!("mem/obs/{}", ulid::Ulid::generate()));
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        while scratch.observations.len() >= MAX_PENDING_OBSERVATIONS {
+            scratch.observations.pop_front();
+        }
+        scratch.observations.push_back(PendingObservation {
+            id: id.clone(),
+            draft,
+            event_time: self.occurred_at,
+        });
+        id
+    }
+
+    /// The observations this run holds and has not written, oldest first. Reading takes
+    /// nothing away, so a write that is retried finds them again.
+    ///
+    /// Another call of the run may write one between its commit and its
+    /// [`mark_persisted`](Self::mark_persisted): an id found both here and in the graph
+    /// is stored already.
+    pub fn observations(&self) -> Vec<PendingObservation> {
+        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        scratch.observations.iter().cloned().collect()
+    }
+
+    /// Stops holding the observations `ids`, which a committed batch wrote. Call it only
+    /// after the commit.
+    pub fn mark_persisted(&self, ids: &[MemId]) {
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        scratch.observations.retain(|o| !ids.contains(&o.id));
     }
 
     /// Records that retrieval-event `ev` surfaced the given gated `candidates`,
@@ -158,6 +229,7 @@ impl PartialEq for RunContext {
     fn eq(&self, other: &Self) -> bool {
         self.run_id == other.run_id
             && self.actor == other.actor
+            && self.class == other.class
             && self.source == other.source
             && self.occurred_at == other.occurred_at
     }
@@ -167,6 +239,7 @@ impl Eq for RunContext {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::CallOutcome;
 
     fn ctx(scratch: RunScratch) -> RunContext {
         let mut ctx = RunContext::new(
@@ -235,5 +308,69 @@ mod tests {
         assert_eq!(ctx.run_id, run_id);
         assert_eq!(ctx.occurred_at, at);
         assert!(Arc::ptr_eq(&ctx.scratch, &scratch));
+    }
+
+    /// catches: a host path that forgets the class getting a human's authority.
+    #[test]
+    fn a_new_context_is_an_agent() {
+        let new = ctx(RunScratch::default());
+        let shared = RunContext::with_scratch(
+            new.actor.clone(),
+            new.source.clone(),
+            new.occurred_at,
+            new.run_id,
+            Arc::clone(&new.scratch),
+        );
+        let mut json = serde_json::to_value(&new).unwrap();
+        json.as_object_mut().unwrap().remove("class");
+        let without_class: RunContext = serde_json::from_value(json).unwrap();
+        for ctx in [&new, &shared, &without_class] {
+            assert_eq!(ctx.class, ActorClass::Agent);
+        }
+        assert_eq!(
+            new.with_class(ActorClass::Human).class,
+            ActorClass::Human,
+            "the host can raise it"
+        );
+    }
+
+    fn call(n: usize) -> ObservationDraft {
+        ObservationDraft {
+            extension: "x".into(),
+            function: format!("f{n}"),
+            args_digest: "a".into(),
+            result_digest: "r".into(),
+            result_size: 1,
+            outcome: CallOutcome::Ok,
+            summary: serde_json::Value::Null,
+        }
+    }
+
+    fn pending(ctx: &RunContext) -> Vec<MemId> {
+        ctx.observations().into_iter().map(|o| o.id).collect()
+    }
+
+    /// catches: a retried write losing its observations because the first attempt took
+    /// them, or a persisted one being written again.
+    #[test]
+    fn observations_stay_until_marked_persisted() {
+        let ctx = ctx(RunScratch::default());
+        let a = ctx.push_observation(call(0));
+        let b = ctx.clone().push_observation(call(1));
+        assert_eq!(pending(&ctx), [a.clone(), b.clone()], "a clone shares them");
+        assert_eq!(pending(&ctx), [a.clone(), b.clone()], "a read takes none");
+        ctx.mark_persisted(&[a]);
+        assert_eq!(pending(&ctx), [b]);
+    }
+
+    /// catches: a playbook that calls the host in a loop growing the scratch without
+    /// bound, or the newest observation being the one lost.
+    #[test]
+    fn pending_observations_are_capped_and_drop_the_oldest() {
+        let ctx = ctx(RunScratch::default());
+        let ids: Vec<MemId> = (0..=MAX_PENDING_OBSERVATIONS)
+            .map(|n| ctx.push_observation(call(n)))
+            .collect();
+        assert_eq!(pending(&ctx), ids[1..]);
     }
 }

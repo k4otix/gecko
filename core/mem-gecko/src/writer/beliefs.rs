@@ -32,6 +32,7 @@ pub(crate) fn epistemic_error_kind(err: &EpistemicError) -> &'static str {
         EpistemicError::NotFound { .. } => "not_found",
         EpistemicError::Refused { .. } => "refused",
         EpistemicError::EntrenchmentViolation(_) => "entrenchment_violation",
+        EpistemicError::Contended(_) => "contended",
         EpistemicError::Parse(_) => "parse",
         EpistemicError::SchemaMismatch { .. } => "schema_mismatch",
     }

@@ -37,6 +37,7 @@ pub mod graph;
 pub mod guest_value;
 pub mod ids;
 pub mod kebab;
+pub mod ledger;
 pub mod okf;
 pub mod provenance;
 pub mod relation_syntax;
@@ -62,8 +63,11 @@ pub use graph::{
     distinct_string_values, is_schema_label, validate_read_rows,
 };
 pub use guest_value::{shown, whole_number};
-pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, MemId, RunId};
-pub use provenance::{ProvenanceSource, RunContext, RunScratch, SharedScratch};
+pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, EdgeId, MemId, RunId};
+pub use provenance::{
+    MAX_PENDING_OBSERVATIONS, PendingObservation, ProvenanceSource, RunContext, RunScratch,
+    SharedScratch,
+};
 pub use scope::{Scope, is_scope_part};
 pub use semantic::{BeliefState, Embedder, Entrenchment, Visibility, validate_vector};
 pub use write_policy::WritePolicy;
