@@ -69,8 +69,8 @@ mod tests {
     fn valid_scopes_parse() {
         assert_eq!(Scope::parse("mem:recall"), Some(scope("mem", "recall")));
         assert_eq!(
-            Scope::parse("mem-gecko:derive"),
-            Some(scope("mem-gecko", "derive"))
+            Scope::parse("cyber-gecko:detect"),
+            Some(scope("cyber-gecko", "detect"))
         );
         assert_eq!(
             Scope::parse("cyber:sync_stix"),

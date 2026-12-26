@@ -1,6 +1,3 @@
 model	invariant	expect	max_steps	verify
-stamps	S1_noInvertedWindow	hold	20	no
-stamps	S2_noStampBeforeStoredInstant	fail	20	no
-stamps	R_noRefusal	fail	20	no
 sync_vs_beliefs	Y1_noEdgeOnDeletedConcept	hold	12	no
 sync_vs_beliefs	R_noAbortedCommit	fail	12	no

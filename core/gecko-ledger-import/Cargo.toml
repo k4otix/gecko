@@ -1,6 +1,6 @@
 [package]
 name = "gecko-ledger-import"
-description = "Exports a memory database of the mem-gecko schema to a file and imports the file into a new run-ledger database."
+description = "Exports a memory database of the earlier schema to a file and imports the file into a new run-ledger database."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,7 +23,3 @@ ulid = "3"
 [dev-dependencies]
 futures-util = "0.3"
 gecko-semantic-index = { path = "../gecko-semantic-index" }
-cyber-gecko = { path = "../../extensions/cyber-gecko" }
-# The writer of the histories the live tests export. The tool itself reads an old database
-# by query alone.
-mem-gecko = { path = "../mem-gecko" }

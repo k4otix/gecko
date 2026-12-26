@@ -1,5 +1,5 @@
 //! Static lint over production sources: raw belief-tier write TQL is only in the `src/tql/` of
-//! `core/gecko-ledger` and of `core/gecko-ledger-import`, and in `core/mem-gecko/src/tql.rs`.
+//! `core/gecko-ledger` and of `core/gecko-ledger-import`.
 //!
 //! The belief-tier surface is introspected from the composed core→ledger→cyber schema
 //! (the `memory-item` subtype closure plus every belief-edge relation), so a new
@@ -465,10 +465,9 @@ const SURFACES: [&str; 4] = ["gecko-bin", "gecko-mcp", "gecko-runtime", "gecko-s
 
 /// The production files that may write the belief tier: whatever a path here starts.
 #[cfg(feature = "cyber")]
-const WRITERS: [&str; 3] = [
+const WRITERS: [&str; 2] = [
     "core/gecko-ledger/src/tql/",
     "core/gecko-ledger-import/src/tql/",
-    "core/mem-gecko/src/tql.rs",
 ];
 
 /// The production Rust sources: every `.rs` under the `src/` of each `core/*` and

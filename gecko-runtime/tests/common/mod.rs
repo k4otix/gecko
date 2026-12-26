@@ -259,8 +259,9 @@ pub async fn earlier_memory(prefix: &str) -> (String, Cleanup) {
     router.ensure_database().await.expect("a database");
     let core = gecko_engine::db::CORE_SCHEMA;
     router.apply_schema(core).await.expect("the core schema");
-    let earlier = mem_gecko::extension();
-    let applied = router.apply_schema(earlier.schema()).await;
+    let earlier =
+        include_str!("../../../core/gecko-ledger-import/tests/fixtures/earlier_memory.tql");
+    let applied = router.apply_schema(earlier).await;
     applied.expect("the earlier memory's schema");
     (name, cleanup)
 }

@@ -405,15 +405,13 @@ mod tests {
     /// database without memory, or with this one, that is refused as if it had it.
     #[test]
     fn only_a_schema_of_the_earlier_memory_is_recognised_as_one() {
-        let earlier = mem_gecko::extension();
+        let earlier =
+            include_str!("../../../core/gecko-ledger-import/tests/fixtures/earlier_memory.tql");
         let core = gecko_engine::db::CORE_SCHEMA;
-        assert!(holds_earlier_memory(earlier.schema()));
-        assert!(holds_earlier_memory(&format!(
-            "{core}\n{}",
-            earlier.schema()
-        )));
+        assert!(holds_earlier_memory(earlier));
+        assert!(holds_earlier_memory(&format!("{core}\n{earlier}")));
         // Whatever got into it since.
-        let both = format!("{}\n{}", earlier.schema(), gecko_ledger::SCHEMA);
+        let both = format!("{earlier}\n{}", gecko_ledger::SCHEMA);
         assert!(holds_earlier_memory(&both));
 
         assert!(!holds_earlier_memory(""));

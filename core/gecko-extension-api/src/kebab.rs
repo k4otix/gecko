@@ -74,8 +74,6 @@ macro_rules! kebab_via_inherent {
 
 kebab_via_inherent!(
     crate::BeliefState,
-    crate::Entrenchment,
-    crate::Visibility,
     crate::DerivationMethod,
     crate::ledger::Method,
     crate::ledger::Tier,
@@ -117,13 +115,6 @@ macro_rules! kebab_schema {
 kebab_schema!(
     /// The schema of a [`BeliefState`](crate::BeliefState) written as its kebab-case string.
     KebabBeliefState => crate::BeliefState,
-    /// The schema of an [`Entrenchment`](crate::Entrenchment) written as its kebab-case string.
-    KebabEntrenchment => crate::Entrenchment,
-    /// The schema of a [`Visibility`](crate::Visibility) written as its kebab-case string.
-    KebabVisibility => crate::Visibility,
-    /// The schema of a [`DerivationMethod`](crate::DerivationMethod) written as its
-    /// kebab-case string.
-    KebabDerivationMethod => crate::DerivationMethod,
     /// The schema of a [`Method`](crate::ledger::Method) written as its kebab-case string.
     KebabMethod => crate::ledger::Method,
     /// The schema of a [`Tier`](crate::ledger::Tier) written as its kebab-case string.
@@ -149,28 +140,29 @@ mod tests {
     use serde::{Deserialize, Serialize};
     use serde_json::json;
 
-    use crate::{BeliefState, DerivationMethod, Entrenchment, Visibility};
+    use crate::ledger::{Audience, Tier};
+    use crate::{BeliefState, DerivationMethod};
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Wire {
         #[serde(with = "crate::kebab")]
-        entrenchment: Entrenchment,
+        entrenchment: Tier,
         #[serde(with = "crate::kebab")]
         state: BeliefState,
         #[serde(with = "crate::kebab")]
-        visibility: Visibility,
+        visibility: Audience,
         #[serde(with = "crate::kebab")]
         method: DerivationMethod,
         #[serde(default, with = "crate::kebab::option")]
-        maybe: Option<Entrenchment>,
+        maybe: Option<Tier>,
     }
 
     #[test]
     fn kebab_adapter_round_trips_every_variant() {
         let wire = Wire {
-            entrenchment: Entrenchment::UserStated,
+            entrenchment: Tier::UserStated,
             state: BeliefState::Asserted,
-            visibility: Visibility::Team,
+            visibility: Audience::Team,
             method: DerivationMethod::LlmSynthesis,
             maybe: None,
         };
@@ -188,15 +180,15 @@ mod tests {
         assert_eq!(serde_json::from_value::<Wire>(value).unwrap(), wire);
 
         let some = json!({
-            "entrenchment": "llm", "state": "retracted", "visibility": "shared",
+            "entrenchment": "llm", "state": "retracted", "visibility": "private",
             "method": "type-join", "maybe": "tool-derived",
         });
         assert_eq!(
             serde_json::from_value::<Wire>(some).unwrap().maybe,
-            Some(Entrenchment::ToolDerived)
+            Some(Tier::ToolDerived)
         );
         let absent = json!({
-            "entrenchment": "llm", "state": "retracted", "visibility": "shared",
+            "entrenchment": "llm", "state": "retracted", "visibility": "private",
             "method": "type-join",
         });
         assert_eq!(serde_json::from_value::<Wire>(absent).unwrap().maybe, None);
