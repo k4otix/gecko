@@ -132,6 +132,10 @@ impl Ledger {
                 req.max_chunks
             ));
         }
+        if req.edge_kind.is_some() {
+            let snapshot = self.store.snapshot().await?;
+            check_edge_kind(&*snapshot, req.edge_kind.as_deref()).await?;
+        }
         if req.max_chunks == 0 {
             return Ok((Vec::new(), false));
         }
@@ -146,7 +150,6 @@ impl Ledger {
         let embed_ms = started.elapsed().as_millis() as u64;
 
         let snapshot = self.store.snapshot().await?;
-        check_edge_kind(&*snapshot, req.edge_kind.as_deref()).await?;
         let mut outside = scope_labels::out_of_scope(&*snapshot, |scope| scope.recall).await?;
         if let Some(named) = &req.edge_kind {
             outside.remove(named);

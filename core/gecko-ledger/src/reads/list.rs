@@ -31,7 +31,8 @@ pub struct BeliefQuery {
     /// Whether a contradiction in force has another claim the reader can see.
     pub contested: Option<bool>,
     /// A belief with an edge of this relation, which an extension defines, that links no
-    /// item hidden from the reader. A relation the database lacks matches nothing.
+    /// item hidden from the reader. A relation that no belief can have in this database is
+    /// refused.
     pub edge_kind: Option<String>,
     /// World time: beliefs that held then.
     pub as_of: Option<DateTime>,

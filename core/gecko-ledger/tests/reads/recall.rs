@@ -420,17 +420,21 @@ async fn filters_and_the_default_scope_apply_to_every_recall() {
             }
         }
 
-        // One of the ledger's own, and one the schema does not have.
-        for kind in ["contradiction", "nothing"] {
-            let req = RecallRequest {
-                edge_kind: Some(kind.into()),
-                ..ask(|_| {})
-            };
-            let err = without.recall(&agent("reader"), req).await.unwrap_err();
-            assert!(
-                matches!(&err, EpistemicError::InvalidInput(m) if m.starts_with("edge_kind")),
-                "{kind}: {err:?}"
-            );
+        // One of the ledger's own, one that no belief can have, and one the schema lacks. The
+        // embedder fails on the text, so an attempt to embed it would show.
+        for kind in ["contradiction", "citation", "nothing"] {
+            for max_chunks in [0, MAX_CHUNKS] {
+                let req = RecallRequest {
+                    text: "not embeddable".into(),
+                    edge_kind: Some(kind.into()),
+                    ..request(max_chunks)
+                };
+                let refused = by_similarity.recall(&agent("reader"), req).await;
+                assert!(
+                    matches!(&refused, Err(EpistemicError::InvalidInput(m)) if m.starts_with("edge_kind")),
+                    "{kind}, {max_chunks}: {refused:?}"
+                );
+            }
         }
     })
     .await;

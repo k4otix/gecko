@@ -269,6 +269,10 @@ async fn a_query_out_of_bounds_is_refused() {
                 "edge_kind",
             ),
             (
+                query(|q| q.edge_kind = Some("citation".into())),
+                "edge_kind",
+            ),
+            (
                 query(|q| q.limit = NonZeroUsize::new(MAX_PAGE + 1).unwrap()),
                 "limit",
             ),
