@@ -3,7 +3,9 @@
 # and typedb-driver in its normal, build and dev dependency trees, so extensions
 # reach the host only through gecko-extension-api. gecko-ledger is held to the same in
 # its normal and build trees, and there to be free of mem-gecko too; its tests run on the
-# engine's store.
+# engine's store. gecko-ledger-import writes past the ledger's authority rules, so no crate
+# may depend on it, and it must not need mem-gecko, whose databases it reads, outside its
+# tests.
 set -euo pipefail
 
 meta=$(cargo metadata --no-deps --format-version 1 --locked)
@@ -54,9 +56,17 @@ for c in $crates; do
   check "$c" normal,build,dev 'gecko-engine|typedb-driver'
 done
 check gecko-ledger normal,build 'gecko-engine|typedb-driver|mem-gecko'
+check gecko-ledger-import normal,build 'mem-gecko'
+
+for c in $(printf '%s' "$meta" | jq -r '.packages[]
+  | select(any(.dependencies[]; .name == "gecko-ledger-import")) | .name'); do
+  echo "::error::$c depends on gecko-ledger-import"
+  failed=1
+done
 
 if [ "$failed" -ne 0 ]; then
   exit 1
 fi
 
 echo "OK: $(printf '%s' "$crates" | tr '\n' ' ' | sed 's/ $//') and gecko-ledger depend on neither gecko-engine nor typedb-driver."
+echo "OK: no crate depends on gecko-ledger-import, which does not depend on mem-gecko."

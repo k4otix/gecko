@@ -1296,11 +1296,17 @@ settings parses `gecko.toml`, or its own file, itself.
 ## The run ledger is not in use
 
 `core/gecko-ledger` is a memory store that no command, route, tool or playbook reaches:
-every surface uses `mem-gecko`. A database holds one of the two schemas, not both, and
-nothing converts one into the other.
+every surface uses `mem-gecko`. A database holds one of the two schemas, not both.
+`gecko-ledger-import` moves the memory of a `mem-gecko` database into a new run-ledger one
+(`cargo run -p gecko-ledger-import -- --help`); nothing moves it back.
 
 - **`Ledger::init` has to run once the schema is applied.** Without it the first write that
   changes what is believed fails with a schema error that says so.
+- **An import guesses who a run's writer was.** `mem-gecko` does not record whether a human or
+  an agent ran it. A manual run, and one that wrote or ended a belief above `tool-derived`,
+  is imported as a human's, and any other as an agent's.
+- **An import stops at a link to a concept that the new database lacks,** one the old
+  database keeps as retired included.
 - **Blank text is accepted.** `observe` and `assert` leave that check to their caller.
 - **A replaced belief whose successor carries an extension's edge cannot be brought back.**
   The withdrawal would have to end that successor, and its edge with it.
