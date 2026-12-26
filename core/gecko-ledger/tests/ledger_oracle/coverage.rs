@@ -1,11 +1,14 @@
-//! Counts of the operations accepted and refused, by actor class, so that a generator
-//! which stops reaching one fails its test instead of passing quietly.
+//! Counts of the operations accepted and refused, by actor class, and of the situations met,
+//! so that a generator which stops reaching one fails its test instead of passing quietly.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use gecko_extension_api::ledger::ActorClass;
 
-use crate::model::{Op, Refusal, Reply, Rule, Step};
+use crate::cases::Taken;
+use crate::model::{Model, Op, Rule};
+use crate::situations::Situation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OpKind {
@@ -46,29 +49,82 @@ impl OpKind {
 /// accepted.
 pub type Event = (&'static str, OpKind, Option<Rule>);
 
-#[derive(Debug, Clone, Default)]
-pub struct Coverage(BTreeMap<Event, u32>);
+/// Something a comparison has to meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Goal {
+    Event(Event),
+    Situation(Situation),
+}
+
+/// The events and situations met, with how often.
+#[derive(Clone, Default)]
+pub struct Coverage(BTreeMap<Goal, u32>);
+
+/// One line for each goal.
+impl fmt::Debug for Coverage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (goal, n) in &self.0 {
+            match goal {
+                Goal::Event((class, op, rule)) => {
+                    let outcome = rule.map_or("accepted".into(), |rule| format!("{rule:?}"));
+                    map.entry(&format_args!("{class} {op:?} {outcome}"), n)
+                }
+                Goal::Situation(situation) => map.entry(situation, n),
+            };
+        }
+        map.finish()
+    }
+}
 
 impl Coverage {
-    pub fn record(&mut self, step: &Step, outcome: &Result<Reply, Refusal>) {
+    pub fn record(&mut self, taken: &Taken, after: &Model) {
+        let Taken { step, outcome, .. } = taken;
         let rule = outcome.as_ref().err().map(|refusal| refusal.rule);
         let event = (step.run.class.as_str(), OpKind::of(&step.op), rule);
-        *self.0.entry(event).or_default() += 1;
+        let situations = Situation::of(taken, after).into_iter();
+        let goals = situations.map(Goal::Situation);
+        for goal in goals.chain([Goal::Event(event)]) {
+            *self.0.entry(goal).or_default() += 1;
+        }
     }
 
     /// How many recorded steps were accepted, and how many refused.
     pub fn totals(&self) -> (u32, u32) {
-        let accepted = self.0.iter().filter(|((.., rule), _)| rule.is_none());
-        let accepted = accepted.map(|(_, n)| n).sum();
-        (accepted, self.0.values().sum::<u32>() - accepted)
+        let (mut accepted, mut refused) = (0, 0);
+        for (goal, n) in &self.0 {
+            match goal {
+                Goal::Event((.., None)) => accepted += n,
+                Goal::Event((.., Some(_))) => refused += n,
+                Goal::Situation(_) => {}
+            }
+        }
+        (accepted, refused)
     }
 
-    /// The [`expected`] events never recorded.
-    pub fn unreached(&self) -> Vec<Event> {
-        let mut missing = expected();
-        missing.retain(|event| !self.0.contains_key(event));
-        missing
+    pub fn add(&mut self, other: &Coverage) {
+        for (goal, n) in &other.0 {
+            *self.0.entry(*goal).or_default() += n;
+        }
     }
+
+    /// The goals met.
+    pub fn met(&self) -> impl Iterator<Item = &Goal> {
+        self.0.keys()
+    }
+
+    /// Those of `goals` never met.
+    pub fn unmet(&self, mut goals: Vec<Goal>) -> Vec<Goal> {
+        goals.retain(|goal| !self.0.contains_key(goal));
+        goals
+    }
+}
+
+/// Everything a comparison of all the generator makes has to meet.
+pub fn goals() -> Vec<Goal> {
+    let events = expected().into_iter().map(Goal::Event);
+    let situations = Situation::ALL.into_iter().map(Goal::Situation);
+    events.chain(situations).collect()
 }
 
 /// Every event the operations can produce: SPEC 4's tables, read per class.
@@ -76,7 +132,7 @@ impl Coverage {
 /// One row is absent. [`Rule::AboveAgentCap`] cannot refuse a withdrawal, since every
 /// edge an agent may touch was written by an agent, within the cap; it guards edges an
 /// import brings in.
-pub fn expected() -> Vec<Event> {
+fn expected() -> Vec<Event> {
     use Rule::*;
     let mut events = vec![(ActorClass::Host.as_str(), OpKind::HostCall, None)];
     for op in OpKind::ALL {

@@ -83,6 +83,8 @@ pub enum EdgePick {
 /// When a belief is asked to end, relative to its window.
 #[derive(Debug, Clone, Copy)]
 pub enum When {
+    /// The run's own time, which may lie outside.
+    Now,
     AtStart,
     /// Seconds after the start, when that is inside the window.
     Inside(i64),
@@ -192,6 +194,7 @@ impl Resolver<'_> {
                     let (start, end) =
                         old.map_or((self.time, None), |b| (b.valid_from, b.valid_to));
                     match when {
+                        When::Now => self.time,
                         When::AtStart => start,
                         When::Inside(s) => {
                             let t = start + Duration::seconds(s);
@@ -496,6 +499,7 @@ fn draft() -> impl Strategy<Value = DraftPlan> {
 
 fn when() -> impl Strategy<Value = When> {
     prop_oneof![
+        4 => Just(When::Now),
         2 => Just(When::AtStart),
         12 => (1i64..=10).prop_map(When::Inside),
         1 => Just(When::Outside),
@@ -512,7 +516,15 @@ fn end() -> impl Strategy<Value = OpPlan> {
         prop::bool::weighted(0.03),
         // Leaves the draft a start of its own beside an effective time.
         prop::bool::weighted(0.3),
-        prop::option::weighted(0.15, proptest::sample::select(Tier::ALL.to_vec())),
+        prop::option::weighted(
+            0.25,
+            // The low ones refuse; the highest never does.
+            prop_oneof![
+                4 => Just(Tier::Llm),
+                2 => Just(Tier::ToolDerived),
+                1 => Just(Tier::UserStated),
+            ],
+        ),
     )
         .prop_map(
             |(target, mut successor, when, same_claim, forced, own_start, max_tier)| {
