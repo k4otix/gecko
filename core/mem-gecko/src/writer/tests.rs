@@ -610,34 +610,43 @@ async fn a_failed_lookup_keeps_its_cause() {
             mismatch_at: Some(link_op),
             ..store
         }));
-        w.contest(&ctx(), &[MemId::new("mem/bel/a"), MemId::new("mem/bel/b")])
-            .await
-            .unwrap_err()
+        let claims = [MemId::new("mem/bel/a"), MemId::new("mem/bel/b")];
+        let contest = w.contest(&ctx(), &claims).await.unwrap_err();
+        let retract = w.retract(&ctx(), claims[0].clone(), None).await;
+        [("contest", contest), ("retract", retract.unwrap_err())]
     };
-    let err = refused(RecordingGraphStore {
+    for (verb, err) in refused(RecordingGraphStore {
         unreachable_read: true,
         ..Default::default()
     })
-    .await;
-    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
-    let err = refused(RecordingGraphStore {
+    .await
+    {
+        assert!(
+            matches!(err, EpistemicError::Unreachable(_)),
+            "{verb}: {err:?}"
+        );
+    }
+    for (verb, err) in refused(RecordingGraphStore {
         mismatch_read: true,
         ..Default::default()
     })
-    .await;
-    assert!(
-        matches!(err, EpistemicError::SchemaMismatch { .. }),
-        "{err:?}"
-    );
-    let msg = storage(
-        refused(RecordingGraphStore {
-            fail_read: true,
-            ..Default::default()
-        })
-        .await,
-    );
-    for want in ["contest: refused", "reading why failed", "read failed"] {
-        assert!(msg.contains(want), "{want}: {msg}");
+    .await
+    {
+        assert!(
+            matches!(err, EpistemicError::SchemaMismatch { .. }),
+            "{verb}: {err:?}"
+        );
+    }
+    for (verb, err) in refused(RecordingGraphStore {
+        fail_read: true,
+        ..Default::default()
+    })
+    .await
+    {
+        let msg = storage(err);
+        for want in [verb, "refused", "reading why failed", "read failed"] {
+            assert!(msg.contains(want), "{want}: {msg}");
+        }
     }
 }
 
@@ -2522,6 +2531,7 @@ mod write_policy {
         untouched(&s);
     }
 
+    /// catches: a missing belief reported as one above the agent's tier.
     #[tokio::test]
     async fn agent_supersede_of_an_absent_belief_is_not_found() {
         let s = store(vec![]);
@@ -2560,6 +2570,7 @@ mod write_policy {
         nothing_written(&s);
     }
 
+    /// catches: a lost server reported as a missing or unreadable belief.
     #[tokio::test]
     async fn agent_retract_propagates_unreachable() {
         let s = Arc::new(RecordingGraphStore {

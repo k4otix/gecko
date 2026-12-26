@@ -519,6 +519,8 @@ mod tests {
     }
 
     /// A blank `rests_on` id is refused on its field, before any connection is tried.
+    ///
+    /// catches: a blank id reported as a lost server, or on the wrong field.
     #[tokio::test]
     async fn a_blank_id_is_refused_before_connecting() {
         let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
