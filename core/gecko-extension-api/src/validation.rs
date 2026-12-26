@@ -5,6 +5,51 @@ use std::collections::HashSet;
 
 use crate::epistemic::{DerivationMethod, SupersedeMode};
 use crate::ids::{DateTime, MemId};
+use crate::ledger::{ActorClass, Method};
+
+/// Why a belief naming `method` is refused in a run of `class`: a human names one, and no
+/// one else does.
+pub fn method_refusal(class: ActorClass, method: Option<Method>) -> Option<String> {
+    match (class, method) {
+        (ActorClass::Human, None) => Some("a human's belief must name a method".to_string()),
+        (ActorClass::Agent | ActorClass::Host, Some(_)) => Some(
+            "an agent names no method: its evidence decides how its belief came about".to_string(),
+        ),
+        (ActorClass::Human, Some(_)) | (ActorClass::Agent | ActorClass::Host, None) => None,
+    }
+}
+
+/// Why an assertion is refused that says to `proceed` and also replaces a belief.
+pub fn proceed_refusal(proceed: bool, replaces: Option<&MemId>) -> Option<String> {
+    (proceed && replaces.is_some())
+        .then(|| "a belief that replaces another is written without `proceed`".to_string())
+}
+
+/// Why an end marked `same_claim` is refused: nothing restates the claim, or the claim
+/// itself changes at an effective time.
+pub fn restatement_refusal(
+    same_claim: bool,
+    has_successor: bool,
+    effective_at: Option<DateTime>,
+) -> Option<String> {
+    (same_claim && (!has_successor || effective_at.is_some()))
+        .then(|| "same_claim needs a successor and no effective_at".to_string())
+}
+
+/// Why a successor's `valid_from` is refused: it is not when the old belief stops.
+pub fn successor_start_refusal(
+    valid_from: Option<DateTime>,
+    effective_at: Option<DateTime>,
+) -> Option<String> {
+    let (from, at) = (valid_from?, effective_at?);
+    (from != at).then(|| {
+        format!(
+            "the successor starts at the effective time {}, not at valid_from {}",
+            at.to_rfc3339(),
+            from.to_rfc3339()
+        )
+    })
+}
 
 /// Why `confidence` is refused: outside `[0.0, 1.0]`, or 1.0 for a probabilistic
 /// `method` (invariant 7).

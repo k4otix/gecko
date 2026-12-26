@@ -66,8 +66,8 @@ pub use graph::{
 pub use guest_value::{shown, whole_number};
 pub use ids::{ActorId, AnomalyId, ConceptId, DateTime, EdgeId, MemId, RunId};
 pub use provenance::{
-    MAX_PENDING_OBSERVATIONS, PendingObservation, ProvenanceSource, RunContext, RunScratch,
-    SharedScratch,
+    MAX_RUN_OBSERVATIONS, ObservedCall, PendingObservation, ProvenanceSource, RunContext,
+    RunScratch, SharedScratch,
 };
 pub use scope::{Scope, is_scope_part};
 pub use semantic::{BeliefState, Embedder, Entrenchment, Visibility, validate_vector};
@@ -137,5 +137,19 @@ pub trait GeckoExtension: Send + Sync {
         _args: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         Err(format!("Import '{name}' not implemented"))
+    }
+
+    /// A few typed facts about one call of `function` that a playbook made and the host
+    /// serviced, kept with the call's observation: a count, a status, a name. `result` is
+    /// what the call returned.
+    ///
+    /// Whoever can see a belief that cites the call reads them, so they hold nothing raw or
+    /// secret. The host keeps an empty summary in place of one that is not small.
+    fn observation_summary(
+        &self,
+        _function: &str,
+        _result: Result<&serde_json::Value, &str>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
     }
 }
