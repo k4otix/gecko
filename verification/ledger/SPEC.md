@@ -15,7 +15,7 @@ Words used exactly:
 - **Refused** means an error is returned and nothing is written.
 - A **witness** is a named trace in the model. A **check** is a property the model tests on every transition of its bounded search. A **crate test** is one the implementation has to supply.
 
-The model is bounded and simplifies: ids are numbers, evidence is beliefs or observations (an episode behaves like an observation that has no outcome), assumptions are beliefs (one on an episode or observation changes no read but the listing of edges), and text is absent.
+The model is bounded and simplifies: ids are numbers, evidence is beliefs or observations (an episode behaves like an observation that has no outcome), assumptions are beliefs (one on an episode or observation changes none of the reads modelled), and text is absent.
 
 ## 2 State
 
