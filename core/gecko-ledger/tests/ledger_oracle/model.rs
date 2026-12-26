@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Duration;
 use gecko_extension_api::ledger::{
     ActorClass, Audience, CallOutcome, Contested, Draft, EndRequest, Ended, Method, Tier,
-    Withdrawn, WithdrawnKind,
+    UnderminedBeliefs, Withdrawn, WithdrawnKind,
 };
 use gecko_extension_api::{AnomalyId, DateTime, EdgeId, MemId};
 
@@ -20,6 +20,13 @@ pub type T = DateTime;
 /// The distance at which an instant beside a boundary is probed, and the finest step
 /// between two stamps.
 pub const UNIT: Duration = Duration::microseconds(1);
+
+/// What the model says of the beliefs a write undermined: nothing. Live tests of the replies
+/// check those against tables.
+pub const UNMODELLED: Result<UnderminedBeliefs, String> = Ok(UnderminedBeliefs {
+    beliefs: Vec::new(),
+    more: false,
+});
 
 /// A run: what the host fixes before any of its calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +448,7 @@ impl Model {
             edge,
             successor,
             effective_at: effective,
+            undermined: UNMODELLED,
         })
     }
 
@@ -511,6 +519,7 @@ impl Model {
             kind,
             restored,
             ended_successor,
+            undermined: UNMODELLED,
         })
     }
 

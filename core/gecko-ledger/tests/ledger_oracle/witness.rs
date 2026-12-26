@@ -8,7 +8,9 @@ use gecko_extension_api::ledger::{
 };
 use gecko_extension_api::{EdgeId, MemId};
 
-use crate::model::{HowEnded, Kind, Model, Op, Refusal, Reply, Rule, Run, Step, T, UNIT};
+use crate::model::{
+    HowEnded, Kind, Model, Op, Refusal, Reply, Rule, Run, Step, T, UNIT, UNMODELLED,
+};
 use crate::ops::{HOST, MISSING, RUNS, at};
 
 const H: Run = RUNS[0];
@@ -264,6 +266,7 @@ fn a_scheduled_end_is_amended_by_withdrawing_it() {
         kind: WithdrawnKind::Ending,
         restored: Some(b.clone()),
         ended_successor: None,
+        undermined: UNMODELLED,
     };
     assert_eq!(withdrawn, expected);
     w.end(H, effective(7, retract(&b)));
@@ -421,6 +424,7 @@ fn a_contradiction_decides_nothing() {
         kind: WithdrawnKind::Contradiction,
         restored: None,
         ended_successor: None,
+        undermined: UNMODELLED,
     };
     assert_eq!(withdrawn, expected);
     assert_eq!(w.holding([&high, &low], 0), [true, true]);
