@@ -5,7 +5,7 @@ model checks a protocol, not the Rust: an action names the function it stands fo
 and a counterexample becomes a failing Rust test before any fix.
 
 ```bash
-just verify-models     # needs Node 18+; Java 17+ for rows marked verify=yes
+just verify-models     # needs Node 18+ and Python 3; Java 17+ for rows marked verify=yes
 ```
 
 `scripts/verify-models.sh` runs every `*_test.qnt` witness file with `quint test`
@@ -14,7 +14,8 @@ if a different number pass), then each row of `manifest.tsv` with
 `quint run --seed=0x4e3339 --n-threads=1 --max-samples=20000 --max-steps=<row>`, and
 bounded `quint verify` for rows marked `verify=yes`. A `hold` row must report no
 violation, a `fail` row must report one; any other quint output is an error. Every row
-runs, and the script fails if any mismatched or the manifest is empty. A failing row's
+runs, and the script fails if any mismatched or the manifest is empty. It then runs the
+memory model, `../ledger/ledger_model.py`, at depth 3. A failing row's
 trace is written to `traces/` (git-ignored). Quint is pinned to 0.35.0 through `npx`.
 
 **Simulated, not verified.** Every `hold` row is the result of 20,000 seeded random

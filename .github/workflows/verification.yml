@@ -1,6 +1,6 @@
 name: Verification
 
-# The Quint models (`just verify-models`) and the cargo-fuzz targets (`just fuzz`).
+# The Quint and memory models (`just verify-models`) and the cargo-fuzz targets (`just fuzz`).
 # Manual dispatch only: neither runs on push or pull request, so per-push CI needs no
 # Node, Java, nightly toolchain or cargo-fuzz.
 on:
