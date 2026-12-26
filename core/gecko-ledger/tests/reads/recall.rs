@@ -199,7 +199,8 @@ async fn the_lowest_threshold_admits_an_opposite_vector() {
         let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Constant(query))));
         let chunks = recall(&ledger, request(1)).await;
         assert_eq!(ids(&chunks), ["opposite"]);
-        assert_eq!(chunks[0].score, -1.0);
+        let score = chunks[0].score;
+        assert!((-1.0..-1.0 + 1e-5).contains(&score), "{score}");
     })
     .await;
 }
@@ -559,7 +560,7 @@ async fn a_past_recall_orders_what_held_then_by_its_start() {
 }
 
 /// The retrieval events of `actor`: method, candidates, visibility, and each surfaced belief
-/// with its score.
+/// with its score, to the five decimals that every processor's cosine agrees on.
 async fn retrievals(
     db: &Db,
     actor: &str,
@@ -579,7 +580,10 @@ async fn retrievals(
             let text = |key: &str| doc[key].as_str().unwrap().to_string();
             let items = doc["items"].as_array().unwrap().iter();
             let items = items
-                .map(|i| (i["id"].as_str().unwrap().into(), i["score"].as_f64()))
+                .map(|i| {
+                    let score = i["score"].as_f64().map(|s| (s * 1e5).round() / 1e5);
+                    (i["id"].as_str().unwrap().into(), score)
+                })
                 .collect();
             (text("m"), doc["n"].as_u64().unwrap(), text("v"), items)
         })
