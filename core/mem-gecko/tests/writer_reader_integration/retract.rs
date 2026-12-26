@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gecko_extension_api::{
     ActorId, ContextBudget, DateTime, DerivationMethod, EndedBelief, EndedState, Entrenchment,
     EpistemicError, EpistemicReader, EpistemicWriter, GraphReader, GraphStore, GraphValue,
-    GraphWrite, MemId, RecallQuery, RunContext, SupersedeMode, Visibility,
+    GraphWrite, MemId, RecallQuery, RunContext, SupersedeMode, Visibility, WritePolicy,
 };
 use mem_gecko::MemWriter;
 
 use super::support::{
-    Fixture, agents_named, assert_at, belief, belief_state, belief_vis, closed_at, ctx_at, dt,
-    observe_as, recall_as_of, refusal_msg, retractions_of, superseded_shared, validity_rows,
+    Fixture, agents_named, assert_at, belief, belief_count, belief_state, belief_unscoped,
+    belief_vis, closed_at, ctx_at, dt, observe_as, recall_as_of, refusal_msg, retractions_of,
+    superseded_shared, validity_rows,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -556,5 +557,74 @@ async fn entrenchment_of_reads_the_tier() {
             .unwrap(),
         None
     );
+    fx.drop_db().await;
+}
+
+/// Under a tier cap a belief the actor cannot see is not found, one it can see without
+/// a readable tier is refused by the cap, and the cap is checked before whether the
+/// belief ended.
+///
+/// catches: the cap failing open, or a missing belief reported as a tier refusal.
+#[tokio::test]
+async fn the_cap_tells_absent_from_untiered() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let me = ctx_at("agent-b", at);
+    let hidden = assert_at(&w, "agent-a", "2026-01-01T00:00:00Z", "a's own").await;
+    let missing = MemId::new("mem/bel/NOPE");
+    let untiered = assert_at(&w, "agent-b", "2026-01-01T00:00:00Z", "no tier").await;
+    fx.raw_write(&format!(
+        r#"match $b isa belief, has concept-id "{}", has entrenchment $e; delete has $e of $b;"#,
+        untiered.0
+    ))
+    .await;
+    let ended = assert_at(&w, "agent-b", "2026-01-01T00:00:00Z", "a human said so").await;
+    w.retract(&me, ended.clone(), None).await.unwrap();
+    let count = belief_count(&fx).await;
+
+    let agent = fx.writer(None).with_write_policy(WritePolicy::Agent);
+    let refusals = async |id: &MemId| {
+        let retract = agent.retract(&me, id.clone(), None).await.unwrap_err();
+        let supersede = agent
+            .supersede(
+                &me,
+                id.clone(),
+                belief_unscoped("an agent's revision", 0.5),
+                "r",
+                SupersedeMode::Correction,
+            )
+            .await
+            .unwrap_err();
+        [retract, supersede]
+    };
+    let mut told = Vec::new();
+    for id in [&hidden, &missing] {
+        let words = refusals(id).await.map(|err| match err {
+            EpistemicError::NotFound { ids, message, .. } => {
+                assert_eq!(ids.iter().collect::<Vec<_>>(), [id]);
+                message.replace(&id.0, "<id>")
+            }
+            other => panic!("{}: expected NotFound, got {other:?}", id.0),
+        });
+        told.push(words);
+    }
+    assert_eq!(
+        told[0], told[1],
+        "a refusal does not reveal a hidden belief"
+    );
+    for id in [&untiered, &ended] {
+        for err in refusals(id).await {
+            assert!(
+                matches!(err, EpistemicError::EntrenchmentViolation(_)),
+                "{}: {err:?}",
+                id.0
+            );
+        }
+    }
+    assert_eq!(belief_count(&fx).await, count, "no revision was committed");
+    for id in [&hidden, &untiered] {
+        assert_eq!(belief_state(&fx, id).await, "asserted");
+    }
     fx.drop_db().await;
 }

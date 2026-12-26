@@ -2067,6 +2067,65 @@ async fn a_slow_supersede_embed_leaves_other_tasks_running() {
     );
 }
 
+/// Counts the documents it embeds.
+#[derive(Default)]
+struct CountingEmbedder(AtomicUsize);
+impl Embedder for CountingEmbedder {
+    fn model_id(&self) -> &str {
+        "counting-embedder"
+    }
+    fn dim(&self) -> usize {
+        crate::tql::BELIEF_EMBEDDING_DIM
+    }
+    fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
+        Ok(axis(0))
+    }
+    fn embed_document(&self, _t: &str) -> Result<Vec<f32>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(axis(0))
+    }
+}
+
+/// catches: the refusal left to the link op, after the embedding and the write.
+#[tokio::test]
+async fn an_absent_old_belief_is_refused_before_the_embedding() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let embedder = Arc::new(CountingEmbedder::default());
+    let err = MemWriter::new(store.clone(), Some(embedder.clone()))
+        .supersede(
+            &ctx(),
+            MemId::new("mem/bel/GONE"),
+            belief(),
+            "newer evidence",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .expect_err("there is nothing to supersede");
+    assert!(
+        matches!(&err, EpistemicError::NotFound { field: "old", .. }),
+        "{err:?}"
+    );
+    assert_eq!(embedder.0.load(Ordering::SeqCst), 0);
+    assert!(store.write_calls.lock().unwrap().is_empty());
+}
+
+/// catches: a state the writer does not know reported as a missing or ended belief.
+#[tokio::test]
+async fn an_unknown_state_is_a_storage_error() {
+    let store = Arc::new(RecordingGraphStore {
+        mismatch_at: Some(link_op),
+        read_reply: vec![serde_json::json!({ "state": "bogus" })],
+        ..Default::default()
+    });
+    let msg = storage(
+        MemWriter::without_embedder(store)
+            .retract(&ctx(), MemId::new("mem/bel/r"), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(msg.contains("`bogus`"), "{msg}");
+}
+
 #[tokio::test]
 async fn a_write_whose_embed_panics_commits_without_an_embedding() {
     let (w, store) = writer_over(PanickingEmbedder { delay: ms(0) });
@@ -2586,7 +2645,7 @@ mod cap_verdict {
 
     #[test]
     fn cap_verdict_refuses_an_unreadable_tier() {
-        match cap_verdict(&id(), Ok(None), Entrenchment::ToolDerived) {
+        match cap_verdict(&id(), None, Entrenchment::ToolDerived) {
             Err(EpistemicError::EntrenchmentViolation(m)) => {
                 assert!(
                     m.contains("its entrenchment is not readable as this actor"),
@@ -2602,7 +2661,7 @@ mod cap_verdict {
         let cap = Entrenchment::ToolDerived;
         for above in [Entrenchment::UserStated, Entrenchment::Axiom] {
             assert!(matches!(
-                cap_verdict(&id(), Ok(Some(above)), cap),
+                cap_verdict(&id(), Some(above), cap),
                 Err(EpistemicError::EntrenchmentViolation(_))
             ));
         }
@@ -2611,10 +2670,7 @@ mod cap_verdict {
             Entrenchment::Inferred,
             Entrenchment::Llm,
         ] {
-            assert!(
-                cap_verdict(&id(), Ok(Some(within)), cap).is_ok(),
-                "{within:?}"
-            );
+            assert!(cap_verdict(&id(), Some(within), cap).is_ok(), "{within:?}");
         }
     }
 }
@@ -3095,8 +3151,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
     }
 }
 
-/// The retract cap over every stored tier (or unreadable, or a
-/// failed read) × caller cap (or none) × policy. With no cap from either side the
+/// The retract cap over every stored tier (or unreadable) × caller cap (or none) × policy. With no cap from either side the
 /// writer runs no check.
 #[test]
 fn retract_cap_verdict_matrix() {
@@ -3112,7 +3167,7 @@ fn retract_cap_verdict_matrix() {
             };
             for &stored in &tiers {
                 let case = format!("{policy:?} cap={cap:?} stored={stored:?}");
-                match (stored, super::beliefs::cap_verdict(&id, Ok(stored), cap)) {
+                match (stored, super::beliefs::cap_verdict(&id, stored, cap)) {
                     (None, Err(EpistemicError::EntrenchmentViolation(msg))) => {
                         assert!(msg.contains("not readable"), "{case}: {msg}")
                     }
@@ -3125,10 +3180,6 @@ fn retract_cap_verdict_matrix() {
                     (_, got) => panic!("{case}: got {got:?}"),
                 }
             }
-            assert!(matches!(
-                super::beliefs::cap_verdict(&id, Err(EpistemicError::Storage("down".into())), cap),
-                Err(EpistemicError::Storage(_))
-            ));
         }
     }
 }

@@ -169,7 +169,7 @@ pub(super) fn earliest_claim_at(d: &Value) -> Result<DateTime> {
 }
 
 /// The required field `k` of `d` parsed as a belief state.
-fn state_of(d: &Value, k: &str) -> Result<BeliefState> {
+pub(crate) fn state_of(d: &Value, k: &str) -> Result<BeliefState> {
     let s = required_str(d, k)?;
     BeliefState::from_str(&s)
         .ok_or_else(|| EpistemicError::Storage(format!("unknown belief-state `{s}`")))

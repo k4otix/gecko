@@ -24,7 +24,7 @@ use gecko_extension_api::{
     ActorId, AttrDecl, AttrValueType, BeliefDraft, BeliefEdge, BeliefEdgeDecl, BeliefEdgeWriter,
     Carry, DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, GeckoExtension,
     GraphReader, GraphStore, GraphValue, GraphWrite, MemId, ProvenanceSource, RoleDecl,
-    RowCountMismatch, RunContext, SupersedeMode, Visibility,
+    RowCountMismatch, RunContext, SupersedeMode, Visibility, WritePolicy,
 };
 use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemWriter};
 use ulid::Ulid;
@@ -2487,5 +2487,55 @@ async fn a_supersede_carries_nothing_by_default() {
         .expect("the supersede commits");
 
     assert!(assumptions_of(&fx, &new).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// A belief the caller cannot see is blamed before the evidence, whatever the write
+/// policy; evidence is blamed before a visible belief that ended.
+///
+/// catches: a precedence that depends on the tier cap, or one reversed in the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_evidence_and_a_bad_old_belief() {
+    let fx = Fixture::new().await;
+    seed_probe(&fx).await;
+    let w = writer_with(&fx, registry(PROBE_SCHEMA, &DECL_BY_REF));
+    let ended = edged_claim(&w, &run_ctx(), "ended").await;
+    MemWriter::without_embedder(Arc::new(fx.store()))
+        .retract(&run_ctx(), ended.clone(), None)
+        .await
+        .expect("the claim is retracted");
+    let missing = MemId::new("mem/bel/does-not-exist");
+
+    for policy in [WritePolicy::Unrestricted, WritePolicy::Agent] {
+        let w = Arc::new(
+            MemWriter::without_embedder(Arc::new(fx.store()))
+                .with_belief_edges(registry(PROBE_SCHEMA, &DECL_BY_REF))
+                .with_write_policy(policy),
+        )
+        .edge_writer_for("probe-ext")
+        .expect("probe-ext declares belief edges");
+        for (old, blamed) in [(&missing, "old"), (&ended, "evidence")] {
+            let err = w
+                .supersede_belief_with_edges(
+                    &run_ctx(),
+                    old.clone(),
+                    draft("a revision"),
+                    "revised",
+                    SupersedeMode::Correction,
+                    DerivationMethod::LlmSynthesis,
+                    &[MemId::new("mem/ep/does-not-exist")],
+                    &[edge("probe-object", "t1", "no")],
+                    &[],
+                    Carry::default(),
+                )
+                .await
+                .expect_err("neither input can be used");
+            let EpistemicError::NotFound { field, .. } = err else {
+                panic!("{policy:?} {blamed}: expected NotFound, got {err:?}");
+            };
+            assert_eq!(field, blamed, "{policy:?}");
+        }
+    }
+    assert_eq!(beliefs_titled(&fx, "a revision").await, 0);
     fx.drop_db().await;
 }

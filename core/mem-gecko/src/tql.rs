@@ -25,24 +25,6 @@ pub(crate) fn origin_kind(source: &ProvenanceSource) -> &'static str {
     }
 }
 
-/// Reads the stored `entrenchment` attribute of a belief visible to `actor`, by
-/// concept-id (invariant-7 guard input). `None` when the belief is absent, not
-/// visible to `actor`, or carries no entrenchment.
-pub(crate) fn read_entrenchment_read(
-    old: &MemId,
-    actor: &ActorId,
-) -> (String, Vec<String>, Vec<GraphValue>) {
-    let mut p = Params::new();
-    p.s("bid", old.0.clone());
-    p.s("aid", actor.0.clone());
-    p.read(&format!(
-        "match $b isa belief, has concept-id $bc, has entrenchment $e; $bc == $bid;
-               {}
-         fetch {{ \"e\": $e }};",
-        visible_to_actor("$b", "b")
-    ))
-}
-
 /// Reads the tier (`e`, absent when it has none) and the ownership visibilities
 /// (`vis`) of belief `old` when it is visible to `actor`. Neither attribute is
 /// required, so a belief missing either still answers.

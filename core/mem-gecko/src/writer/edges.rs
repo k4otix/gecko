@@ -168,7 +168,6 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .await?;
 
         // Every domain edge `old` carries is either written again or named as dropped.
-        // A belief the caller cannot see reads no edge, so it gets the usual refusal.
         let uncovered = self
             .writer
             .domain_edge_relations(&old, &ctx.actor)
