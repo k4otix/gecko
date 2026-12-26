@@ -2,6 +2,10 @@
 //! of 7.1 runs on both, in two databases of a live TypeDB and by one clock, and after each
 //! step both accept or both refuse, and the same beliefs hold and held.
 
+#[allow(dead_code, reason = "the comparison with the model uses the rest")]
+#[path = "../ledger_oracle/answers.rs"]
+mod answers;
+#[allow(dead_code, reason = "the comparison with the model uses the rest")]
 #[path = "../ledger_oracle/batched.rs"]
 mod batched;
 #[path = "../ledger_oracle/cases.rs"]

@@ -1,6 +1,6 @@
 //! The reference model of the ledger: a plain transcription of sections 2 to 5 of
 //! `verification/ledger/SPEC.md` for the operations and reads of
-//! [`gecko_extension_api::ledger`]. It never calls into `gecko_ledger`, so agreement
+//! [`gecko_extension_api::ledger`]; `answers` beside it has the views. It never calls into `gecko_ledger`, so agreement
 //! between the two is evidence about both.
 //!
 //! The model mints its own ids; a harness pairs them with the store's by the step that
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Duration;
 use gecko_extension_api::ledger::{
     ActorClass, Audience, CallOutcome, Contested, Draft, EndRequest, Ended, Method, Tier,
-    UnderminedBeliefs, Withdrawn, WithdrawnKind,
+    Withdrawn, WithdrawnKind,
 };
 use gecko_extension_api::{AnomalyId, DateTime, EdgeId, MemId};
 
@@ -20,13 +20,6 @@ pub type T = DateTime;
 /// The distance at which an instant beside a boundary is probed, and the finest step
 /// between two stamps.
 pub const UNIT: Duration = Duration::microseconds(1);
-
-/// What the model says of the beliefs a write undermined: nothing. Live tests of the replies
-/// check those against tables.
-pub const UNMODELLED: Result<UnderminedBeliefs, String> = Ok(UnderminedBeliefs {
-    beliefs: Vec::new(),
-    more: false,
-});
 
 /// A run: what the host fixes before any of its calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +184,8 @@ fn distinct(ids: &[MemId]) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Belief {
+    pub text: String,
+    pub confidence: Option<f64>,
     pub owner: &'static str,
     pub visibility: Audience,
     pub method: Method,
@@ -221,8 +216,20 @@ pub struct Edge {
     pub link: Link,
     pub actor: &'static str,
     pub class: ActorClass,
+    /// The [id](Run::id) of the run that wrote it.
+    pub run: &'static str,
+    /// Why, for an ending whose request says so.
+    pub reason: Option<String>,
     pub created: T,
-    pub withdrawn: Option<T>,
+    pub withdrawn: Option<Withdrawal>,
+}
+
+/// Who withdrew an edge, and when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Withdrawal {
+    pub at: T,
+    pub actor: &'static str,
+    pub run: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,10 +252,10 @@ pub enum Link {
 
 impl Edge {
     /// In force at recorded time `c`, or by all that is recorded when `c` is `None`.
-    fn in_force(&self, c: Option<T>) -> bool {
+    pub fn in_force(&self, c: Option<T>) -> bool {
         match c {
             None => self.withdrawn.is_none(),
-            Some(c) => self.created <= c && self.withdrawn.is_none_or(|w| c < w),
+            Some(c) => self.created <= c && self.withdrawn.is_none_or(|w| c < w.at),
         }
     }
 }
@@ -448,7 +455,7 @@ impl Model {
             edge,
             successor,
             effective_at: effective,
-            undermined: UNMODELLED,
+            undermined: Ok(self.left_undermined(step, id)),
         })
     }
 
@@ -504,7 +511,11 @@ impl Model {
         }
 
         self.move_head(step.stamp);
-        self.edges[at].withdrawn = Some(step.stamp);
+        self.edges[at].withdrawn = Some(Withdrawal {
+            at: step.stamp,
+            actor: run.actor,
+            run: run.id,
+        });
         let ended_successor = successor.map(|successor| {
             let ending = Link::Ending {
                 ended: successor.clone(),
@@ -514,12 +525,15 @@ impl Model {
             };
             (successor, self.write_edge(step, ending))
         });
+        let undermined = ended_successor
+            .as_ref()
+            .map(|(b, _)| self.left_undermined(step, b));
         Ok(Withdrawn {
             edge: edge.id,
             kind,
             restored,
             ended_successor,
-            undermined: UNMODELLED,
+            undermined: Ok(undermined.unwrap_or_default()),
         })
     }
 
@@ -657,6 +671,8 @@ impl Model {
         self.beliefs.insert(
             id.clone(),
             Belief {
+                text: draft.text.clone(),
+                confidence: draft.confidence,
                 owner: step.run.actor,
                 visibility,
                 method,
@@ -671,11 +687,17 @@ impl Model {
 
     fn write_edge(&mut self, step: &Step, link: Link) -> EdgeId {
         let id = EdgeId::new(format!("x{:03}", self.edges.len()));
+        let reason = match (&step.op, &link) {
+            (Op::End(request), Link::Ending { .. }) => request.reason.clone(),
+            _ => None,
+        };
         self.edges.push(Edge {
             id: id.clone(),
             link,
             actor: step.run.actor,
             class: step.run.class,
+            run: step.run.id,
+            reason,
             created: step.stamp,
             withdrawn: None,
         });
@@ -764,7 +786,8 @@ impl Model {
 
 pub struct Ending<'a> {
     pub successor: Option<&'a MemId>,
-    effective: Option<T>,
+    pub effective: Option<T>,
+    pub same_claim: bool,
 }
 
 impl Model {
@@ -775,12 +798,13 @@ impl Model {
                 ended,
                 successor,
                 effective,
-                ..
+                same_claim,
             } if ended == b && e.in_force(c) => Some((
                 &e.id,
                 Ending {
                     successor: successor.as_ref(),
                     effective: *effective,
+                    same_claim: *same_claim,
                 },
             )),
             _ => None,
@@ -856,17 +880,24 @@ impl Model {
     fn hop(&self, x: &MemId) -> BTreeSet<MemId> {
         let mut reached = BTreeSet::new();
         for version in self.versions(x, Direction::Earlier) {
-            for (d, belief) in &self.beliefs {
-                if belief.evidence.contains(&version) || self.assumptions(d).contains(&version) {
-                    reached.extend(self.versions(d, Direction::Later));
-                }
+            for d in self.depends(&version) {
+                reached.extend(self.versions(&d, Direction::Later));
             }
         }
         reached
     }
 
+    /// The beliefs that cite `x`, or rest on it by an edge in force.
+    pub fn depends(&self, x: &MemId) -> BTreeSet<MemId> {
+        let beliefs = self.beliefs.iter();
+        beliefs
+            .filter(|(d, belief)| belief.evidence.contains(x) || self.assumptions(d).contains(x))
+            .map(|(d, _)| d.clone())
+            .collect()
+    }
+
     /// `x` and the beliefs that version steps reach from it.
-    fn versions(&self, x: &MemId, direction: Direction) -> BTreeSet<MemId> {
+    pub fn versions(&self, x: &MemId, direction: Direction) -> BTreeSet<MemId> {
         let mut reached = BTreeSet::from([x.clone()]);
         loop {
             let further: Vec<MemId> = self
@@ -912,7 +943,7 @@ impl Model {
             {
                 found.world.extend(around(at));
             }
-            let stamps = std::iter::once(e.created).chain(e.withdrawn);
+            let stamps = std::iter::once(e.created).chain(e.withdrawn.map(|w| w.at));
             found.recorded.extend(stamps.flat_map(around));
         }
         found
@@ -920,7 +951,7 @@ impl Model {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Direction {
+pub enum Direction {
     Earlier,
     Later,
 }

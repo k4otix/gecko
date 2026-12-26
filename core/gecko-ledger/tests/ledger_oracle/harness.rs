@@ -47,6 +47,11 @@ impl Runs {
         RunContext::with_scratch(actor, ProvenanceSource::Manual, time, id, scratch)
             .with_class(run.class)
     }
+
+    /// The id of the run that the model calls `run`, once it has made a call.
+    pub fn id(&self, run: &str) -> Option<String> {
+        self.0.get(run).map(|(id, _)| id.to_string())
+    }
 }
 
 /// A run of `reader` at world time `time` that only reads.
@@ -143,7 +148,7 @@ pub struct Live {
     pub store: Arc<RouterGraphStore>,
     pub ids: Ids,
     clock: Arc<Dial>,
-    runs: Runs,
+    pub runs: Runs,
 }
 
 impl Live {

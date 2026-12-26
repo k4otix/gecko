@@ -237,6 +237,8 @@ pub fn goals() -> Vec<Goal> {
                 | Situation::EndingWithdrawn
                 | Situation::ScheduledEndingWithdrawn
                 | Situation::SuccessorEndedByWithdrawal
+                | Situation::WithdrawalUndermines
+                | Situation::HiddenClaimWithdrawn
                 | Situation::DependentsLost
         ),
     });

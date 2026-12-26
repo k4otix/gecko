@@ -46,6 +46,10 @@ pub enum Situation {
     EndingWithdrawn,
     ScheduledEndingWithdrawn,
     SuccessorEndedByWithdrawal,
+    /// A withdrawal ended a successor that other beliefs are left resting on.
+    WithdrawalUndermines,
+    /// A withdrawn contradiction of which a reader sees two claims, and not all.
+    HiddenClaimWithdrawn,
     /// A blast radius with a member.
     Dependents,
     /// Two readers of one blast radius see different members.
@@ -54,11 +58,13 @@ pub enum Situation {
     DependentsOfAnEarlierVersion,
     /// A withdrawn rests-on left a blast radius smaller.
     DependentsLost,
+    /// A belief is undermined by a support that another reader of it does not see.
+    HiddenSupport,
     ReadersDisagree,
 }
 
 impl Situation {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 32] = [
         Self::CitesPendingOk,
         Self::CitesPendingError,
         Self::CitesStoredObservation,
@@ -83,10 +89,13 @@ impl Situation {
         Self::EndingWithdrawn,
         Self::ScheduledEndingWithdrawn,
         Self::SuccessorEndedByWithdrawal,
+        Self::WithdrawalUndermines,
+        Self::HiddenClaimWithdrawn,
         Self::Dependents,
         Self::HiddenDependents,
         Self::DependentsOfAnEarlierVersion,
         Self::DependentsLost,
+        Self::HiddenSupport,
         Self::ReadersDisagree,
     ];
 
@@ -234,11 +243,37 @@ fn withdrawal(taken: &Taken, after: &Model, met: &mut BTreeSet<Situation>) {
     if withdrawn.ended_successor.is_some() {
         met.insert(Situation::SuccessorEndedByWithdrawal);
     }
+    let undermined = withdrawn.undermined.as_ref();
+    if undermined.is_ok_and(|undermined| !undermined.beliefs.is_empty()) {
+        met.insert(Situation::WithdrawalUndermines);
+    }
+    if let Some(claims) = withdrawn_claims(taken, after) {
+        let seen = READERS.map(|r| claims.iter().filter(|c| after.sees_belief(r, c)).count());
+        if seen.iter().any(|seen| (2..claims.len()).contains(seen)) {
+            met.insert(Situation::HiddenClaimWithdrawn);
+        }
+    }
     if withdrawn.kind == WithdrawnKind::RestsOn
         && radii(&taken.before, taken).ne(radii(after, taken))
     {
         met.insert(Situation::DependentsLost);
     }
+}
+
+/// The claims of the contradiction that `taken` withdrew.
+fn withdrawn_claims<'a>(taken: &Taken, after: &'a Model) -> Option<&'a [MemId]> {
+    let was = taken
+        .before
+        .edges
+        .iter()
+        .map(|edge| edge.withdrawn.is_some());
+    let mut edges = after.edges.iter().zip(was);
+    edges.find_map(|(edge, was)| match &edge.link {
+        Link::Contradiction { claims, .. } if edge.withdrawn.is_some() && !was => {
+            Some(claims.as_slice())
+        }
+        _ => None,
+    })
 }
 
 /// The blast radius of each belief for each reader at the time of `taken`.
@@ -261,6 +296,20 @@ fn readers(taken: &Taken, after: &Model, met: &mut BTreeSet<Situation>) {
         if distinct.len() > 1 {
             met.insert(Situation::HiddenDependents);
         }
+    }
+    let disagree = |b: &MemId| {
+        let readers = READERS.iter().filter(|reader| after.sees_belief(reader, b));
+        let answers: BTreeSet<_> = readers
+            .map(|reader| {
+                after
+                    .undermined(b, reader, taken.step.time)
+                    .map(|u| u.as_str())
+            })
+            .collect();
+        answers.len() > 1
+    };
+    if after.beliefs.keys().any(disagree) {
+        met.insert(Situation::HiddenSupport);
     }
     let believed = READERS.map(|reader| after.believed_at(reader, taken.step.time));
     if believed.iter().collect::<BTreeSet<_>>().len() > 1 {

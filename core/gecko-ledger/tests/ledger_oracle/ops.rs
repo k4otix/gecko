@@ -214,7 +214,7 @@ impl Resolver<'_> {
                     successor: successor.as_ref().map(|d| self.draft(d, start, tier)),
                     effective_at,
                     same_claim: *same_claim,
-                    reason: None,
+                    reason: Some(format!("reason {}", self.model.edges.len())),
                     max_tier: *max_tier,
                 })
             }
