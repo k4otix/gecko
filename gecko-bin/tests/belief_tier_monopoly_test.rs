@@ -1,5 +1,6 @@
-//! Static lint over production sources: no raw belief-tier write TQL outside
-//! `core/mem-gecko/src/tql.rs`.
+//! Static lint over production sources: no raw belief-tier write TQL outside the query
+//! modules of the two memory stores, `core/mem-gecko/src/tql.rs` and
+//! `core/gecko-ledger/src/tql/`.
 //!
 //! The belief-tier surface is introspected from the composed core→mem→cyber schema
 //! (the `memory-item` subtype closure plus every belief-edge relation), so a new
@@ -505,12 +506,16 @@ fn production_tql_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// No production source outside `core/mem-gecko/src/tql.rs` carries raw write TQL
-/// against the introspected belief-tier surface; belief-tier writes go through mem's
-/// writers and the belief-edge seam.
+/// The query modules of the run ledger, the other store of beliefs.
+#[cfg(feature = "cyber")]
+const LEDGER_TQL: &str = "core/gecko-ledger/src/tql/";
+
+/// No production source outside the stores' query modules carries raw write TQL against the
+/// introspected belief-tier surface; belief-tier writes go through a store's writers and
+/// the belief-edge seam.
 #[cfg(feature = "cyber")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_raw_belief_tier_tql_outside_mem_tql() {
+async fn no_raw_belief_tier_tql_outside_the_stores_tql() {
     let db = TestDb::new("gecko_test_monopoly");
     let mut router = db.router();
     router
@@ -586,6 +591,16 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         );
     }
 
+    let (ledger_tql, hits_by_file): (BTreeMap<_, _>, BTreeMap<_, _>) = hits_by_file
+        .into_iter()
+        .partition(|(path, _)| path.starts_with(LEDGER_TQL));
+    for expected in ["belief", "contradiction", "rests-on"] {
+        assert!(
+            ledger_tql.values().flatten().any(|(_, l)| l == expected),
+            "positive control: the ledger's queries must show a `{expected}` write; got {ledger_tql:?}"
+        );
+    }
+
     let violations: Vec<String> = hits_by_file
         .iter()
         .flat_map(|(path, hits)| {
@@ -595,7 +610,7 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         .collect();
     assert!(
         violations.is_empty(),
-        "raw belief-tier write TQL outside core/mem-gecko/src/tql.rs:\n{}",
+        "raw belief-tier write TQL outside the stores' query modules:\n{}",
         violations.join("\n")
     );
 }
