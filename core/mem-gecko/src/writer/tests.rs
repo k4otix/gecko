@@ -76,6 +76,9 @@ struct RecordingGraphStore {
     edge_reply: Vec<Value>,
     /// How many `read` calls were made.
     reads: Mutex<usize>,
+    /// The documents every `read_rows` returns: `{"id": …}` for each id the actor can
+    /// see.
+    visible_ids: Vec<Value>,
     /// The `rows` of each `read_rows` call, one entry per call.
     read_rows_calls: Mutex<Vec<Vec<Vec<gecko_extension_api::GraphValue>>>>,
     /// When set, every `read` fails.
@@ -139,7 +142,7 @@ impl GraphReader for RecordingGraphStore {
         Ok(self.read_reply.clone())
     }
 
-    /// Records the rows and returns `read_reply` once for the whole batch.
+    /// Records the rows and returns `visible_ids` once for the whole batch.
     async fn read_rows(
         &self,
         _query: &str,
@@ -163,7 +166,7 @@ impl GraphReader for RecordingGraphStore {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.read_reply.clone())
+        Ok(self.visible_ids.clone())
     }
 }
 
@@ -562,11 +565,19 @@ fn storage(e: EpistemicError) -> String {
     }
 }
 
+/// The message of a write refused for ids its caller cannot see.
+fn not_found(e: EpistemicError) -> String {
+    match e {
+        EpistemicError::NotFound { message, .. } => message,
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_derivation_mismatch_names_the_evidence() {
     // Without retrieval provenance the derivation is the last op.
     let ev = [MemId::new("mem/ep/1"), MemId::new("mem/ep/gone")];
-    let msg = storage(
+    let msg = not_found(
         mismatching_writer(|ops| ops.len() - 1)
             .assert_belief(&ctx(), belief(), &ev, LlmSynthesis)
             .await
@@ -580,6 +591,7 @@ async fn a_derivation_mismatch_names_the_evidence() {
     ] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
+    assert!(!msg.contains("write op"), "{msg}");
     // A mismatch on another op passes through unchanged.
     let msg = storage(
         mismatching_writer(|_| 0)
@@ -588,6 +600,91 @@ async fn a_derivation_mismatch_names_the_evidence() {
             .unwrap_err(),
     );
     assert!(msg.starts_with("write op 0"), "{msg}");
+}
+
+/// catches: a lost server or a missing schema reported as an unusable id.
+#[tokio::test]
+async fn a_failed_lookup_keeps_its_cause() {
+    let refused = |store: RecordingGraphStore| async move {
+        let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore {
+            mismatch_at: Some(link_op),
+            ..store
+        }));
+        let claims = [MemId::new("mem/bel/a"), MemId::new("mem/bel/b")];
+        let contest = w.contest(&ctx(), &claims).await.unwrap_err();
+        let retract = w.retract(&ctx(), claims[0].clone(), None).await;
+        [("contest", contest), ("retract", retract.unwrap_err())]
+    };
+    for (verb, err) in refused(RecordingGraphStore {
+        unreachable_read: true,
+        ..Default::default()
+    })
+    .await
+    {
+        assert!(
+            matches!(err, EpistemicError::Unreachable(_)),
+            "{verb}: {err:?}"
+        );
+    }
+    for (verb, err) in refused(RecordingGraphStore {
+        mismatch_read: true,
+        ..Default::default()
+    })
+    .await
+    {
+        assert!(
+            matches!(err, EpistemicError::SchemaMismatch { .. }),
+            "{verb}: {err:?}"
+        );
+    }
+    for (verb, err) in refused(RecordingGraphStore {
+        fail_read: true,
+        ..Default::default()
+    })
+    .await
+    {
+        let msg = storage(err);
+        for want in [verb, "refused", "reading why failed", "read failed"] {
+            assert!(msg.contains(want), "{want}: {msg}");
+        }
+    }
+}
+
+/// catches: the caller blamed for a race, when every id it named is there.
+#[tokio::test]
+async fn ids_all_visible_on_the_lookup_stay_a_storage_error() {
+    let (a, b) = (MemId::new("mem/bel/a"), MemId::new("mem/bel/b"));
+    let store = Arc::new(RecordingGraphStore {
+        mismatch_at: Some(link_op),
+        visible_ids: vec![
+            serde_json::json!({ "id": a.0 }),
+            serde_json::json!({ "id": b.0 }),
+        ],
+        ..Default::default()
+    });
+    let msg = storage(
+        MemWriter::without_embedder(store.clone())
+            .contest(&ctx(), &[a, b])
+            .await
+            .unwrap_err(),
+    );
+    assert!(msg.contains("nothing was committed"), "{msg}");
+    assert_eq!(store.read_rows_calls.lock().unwrap().len(), 1);
+}
+
+/// catches: an extra read on a write that succeeds.
+#[tokio::test]
+async fn a_successful_write_looks_nothing_up() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::without_embedder(store.clone());
+    let (a, b) = (MemId::new("mem/bel/a"), MemId::new("mem/bel/b"));
+    w.assert_belief(&ctx(), belief(), &[a.clone(), b.clone()], LlmSynthesis)
+        .await
+        .unwrap();
+    w.contest(&ctx(), &[a.clone(), b.clone()]).await.unwrap();
+    w.rests_on(&ctx(), a, &[b]).await.unwrap();
+    assert_eq!(*store.reads.lock().unwrap(), 0);
+    assert!(store.read_rows_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -641,7 +738,7 @@ async fn a_refusal_whose_re_read_row_lacks_its_state_is_an_error_with_context() 
             .unwrap_err(),
     );
     for want in [
-        "retract of mem/bel/r",
+        "retract of `mem/bel/r`",
         "reading why failed",
         "lacks its `state` field",
         "nothing was committed",
@@ -681,7 +778,7 @@ async fn a_resolve_prediction_mismatch_names_the_belief() {
 async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     let a = MemId::new("mem/bel/a");
     let gone = MemId::new("mem/bel/gone");
-    let msg = storage(
+    let msg = not_found(
         mismatching_writer(link_op)
             .contest(&ctx(), &[a.clone(), gone.clone()])
             .await
@@ -695,7 +792,8 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     ] {
         assert!(msg.contains(want), "contest {want}: {msg}");
     }
-    let msg = storage(
+    // No id is visible, so the resting item is the one named.
+    let msg = not_found(
         mismatching_writer(link_op)
             .rests_on(&ctx(), a.clone(), std::slice::from_ref(&gone))
             .await
@@ -703,7 +801,6 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     );
     for want in [
         "mem/bel/a",
-        "mem/bel/gone",
         "no memory item visible to the caller",
         "nothing was committed",
     ] {
@@ -1026,9 +1123,7 @@ mod edges {
             )
             .await
             .expect_err("a derivation mismatch fails the write");
-        let EpistemicError::Storage(msg) = &e else {
-            panic!("expected Storage, got {e:?}");
-        };
+        let msg = not_found(e);
         assert!(msg.contains("mem/ep/gone"), "{msg}");
         assert!(msg.contains("no memory item"), "{msg}");
         assert!(!msg.contains("belief edge"), "{msg}");
@@ -1824,7 +1919,7 @@ async fn a_refused_retract_names_the_id_and_reads_no_dependents() {
         .await
         .expect_err("refused");
     let msg = err.to_string();
-    assert!(msg.contains("retract of mem/bel/OLD"), "{msg}");
+    assert!(msg.contains("retract of `mem/bel/OLD`"), "{msg}");
     assert!(
         msg.contains("not a current belief visible to the caller; nothing was committed"),
         "{msg}"
@@ -1949,7 +2044,16 @@ async fn a_slow_write_embed_leaves_other_tasks_running() {
 
 #[tokio::test]
 async fn a_slow_supersede_embed_leaves_other_tasks_running() {
-    let (w, store) = writer_over(SlowEmbedder { delay: ms(300) });
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "e": "inferred", "vf": ctx().occurred_at.to_rfc3339() }),
+        ],
+        ..Default::default()
+    });
+    let w = MemWriter::new(
+        store.clone(),
+        Some(Arc::new(SlowEmbedder { delay: ms(300) })),
+    );
     let ticks = probe();
     w.supersede(
         &ctx(),
@@ -1970,6 +2074,65 @@ async fn a_slow_supersede_embed_leaves_other_tasks_running() {
         wrote_an_embedding(&store),
         "the successor's embedding is written"
     );
+}
+
+/// Counts the documents it embeds.
+#[derive(Default)]
+struct CountingEmbedder(AtomicUsize);
+impl Embedder for CountingEmbedder {
+    fn model_id(&self) -> &str {
+        "counting-embedder"
+    }
+    fn dim(&self) -> usize {
+        crate::tql::BELIEF_EMBEDDING_DIM
+    }
+    fn embed_query(&self, _t: &str) -> Result<Vec<f32>> {
+        Ok(axis(0))
+    }
+    fn embed_document(&self, _t: &str) -> Result<Vec<f32>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(axis(0))
+    }
+}
+
+/// catches: the refusal left to the link op, after the embedding and the write.
+#[tokio::test]
+async fn an_absent_old_belief_is_refused_before_the_embedding() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let embedder = Arc::new(CountingEmbedder::default());
+    let err = MemWriter::new(store.clone(), Some(embedder.clone()))
+        .supersede(
+            &ctx(),
+            MemId::new("mem/bel/GONE"),
+            belief(),
+            "newer evidence",
+            SupersedeMode::WorldChange,
+        )
+        .await
+        .expect_err("there is nothing to supersede");
+    assert!(
+        matches!(&err, EpistemicError::NotFound { field: "old", .. }),
+        "{err:?}"
+    );
+    assert_eq!(embedder.0.load(Ordering::SeqCst), 0);
+    assert!(store.write_calls.lock().unwrap().is_empty());
+}
+
+/// catches: a state the writer does not know reported as a missing or ended belief.
+#[tokio::test]
+async fn an_unknown_state_is_a_storage_error() {
+    let store = Arc::new(RecordingGraphStore {
+        mismatch_at: Some(link_op),
+        read_reply: vec![serde_json::json!({ "state": "bogus" })],
+        ..Default::default()
+    });
+    let msg = storage(
+        MemWriter::without_embedder(store)
+            .retract(&ctx(), MemId::new("mem/bel/r"), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(msg.contains("`bogus`"), "{msg}");
 }
 
 #[tokio::test]
@@ -2368,11 +2531,15 @@ mod write_policy {
         untouched(&s);
     }
 
+    /// catches: a missing belief reported as one above the agent's tier.
     #[tokio::test]
-    async fn agent_supersede_of_an_unreadable_old_tier_is_refused() {
+    async fn agent_supersede_of_an_absent_belief_is_not_found() {
         let s = store(vec![]);
         let err = supersede(&agent(&s), belief()).await.expect_err("refused");
-        assert!(violation(err).contains("not readable as this actor"));
+        assert!(
+            matches!(&err, EpistemicError::NotFound { field: "old", .. }),
+            "{err:?}"
+        );
         nothing_written(&s);
     }
 
@@ -2399,6 +2566,21 @@ mod write_policy {
             ..Default::default()
         });
         let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+        nothing_written(&s);
+    }
+
+    /// catches: a lost server reported as a missing or unreadable belief.
+    #[tokio::test]
+    async fn agent_retract_propagates_unreachable() {
+        let s = Arc::new(RecordingGraphStore {
+            unreachable_read: true,
+            ..Default::default()
+        });
+        let err = agent(&s)
+            .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
+            .await
+            .expect_err("refused");
         assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
         nothing_written(&s);
     }
@@ -2473,17 +2655,8 @@ mod cap_verdict {
     }
 
     #[test]
-    fn cap_verdict_passes_a_failed_read_through() {
-        let read = Err(EpistemicError::Unreachable("down".into()));
-        match cap_verdict(&id(), read, Entrenchment::ToolDerived) {
-            Err(EpistemicError::Unreachable(_)) => {}
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
     fn cap_verdict_refuses_an_unreadable_tier() {
-        match cap_verdict(&id(), Ok(None), Entrenchment::ToolDerived) {
+        match cap_verdict(&id(), None, Entrenchment::ToolDerived) {
             Err(EpistemicError::EntrenchmentViolation(m)) => {
                 assert!(
                     m.contains("its entrenchment is not readable as this actor"),
@@ -2499,7 +2672,7 @@ mod cap_verdict {
         let cap = Entrenchment::ToolDerived;
         for above in [Entrenchment::UserStated, Entrenchment::Axiom] {
             assert!(matches!(
-                cap_verdict(&id(), Ok(Some(above)), cap),
+                cap_verdict(&id(), Some(above), cap),
                 Err(EpistemicError::EntrenchmentViolation(_))
             ));
         }
@@ -2508,10 +2681,7 @@ mod cap_verdict {
             Entrenchment::Inferred,
             Entrenchment::Llm,
         ] {
-            assert!(
-                cap_verdict(&id(), Ok(Some(within)), cap).is_ok(),
-                "{within:?}"
-            );
+            assert!(cap_verdict(&id(), Some(within), cap).is_ok(), "{within:?}");
         }
     }
 }
@@ -2789,18 +2959,28 @@ enum SupersedeRefusal {
     Ceiling,
     Cap,
     Confidence,
+    Absent,
     Unreadable,
     LessEntrenched,
 }
 
+/// The belief a supersede names, as its caller reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Old {
+    /// Missing or hidden.
+    Absent,
+    /// Visible, with no stored tier.
+    Untiered,
+    Tier(Entrenchment),
+}
+
 /// The supersede checks as stated, independent of the writer. `Ok` is the new
-/// belief's resolved tier. `old` is the superseded belief's tier as the caller reads
-/// it (`None` when unreadable). A refusal carries whether it comes before the read.
+/// belief's resolved tier. A refusal carries whether it comes before the read.
 fn expected_supersede(
     policy: WritePolicy,
     method: Option<DerivationMethod>,
     explicit: Option<Entrenchment>,
-    old: Option<Entrenchment>,
+    old: Old,
     confidence: f64,
 ) -> std::result::Result<Entrenchment, (SupersedeRefusal, bool)> {
     use DerivationMethod::*;
@@ -2829,22 +3009,25 @@ fn expected_supersede(
         draft = Some(tier);
     }
     // An agent's new belief never inherits: its tier is explicit or `llm`, checked
-    // against the cap and the `llm` confidence rule before the read.
+    // against the cap before the read.
     let capped = agent.then(|| draft.unwrap_or(E::Llm));
-    if let Some(tier) = capped {
-        if tier.strength() > E::ToolDerived.strength() {
-            return Err((R::Cap, true));
-        }
-        if tier == E::Llm && confidence >= 1.0 {
-            return Err((R::Confidence, true));
-        }
-        if old.is_none() {
-            return Err((R::Unreadable, false));
-        }
+    if capped.is_some_and(|tier| tier.strength() > E::ToolDerived.strength()) {
+        return Err((R::Cap, true));
     }
+    // A tier the caller named or the cap chose is checked before the read; only an
+    // inherited one has to wait for it.
     let new_tier = capped.or(draft);
+    if new_tier == Some(E::Llm) && confidence >= 1.0 {
+        return Err((R::Confidence, true));
+    }
+    let old = match old {
+        Old::Absent => return Err((R::Absent, false)),
+        Old::Untiered if agent => return Err((R::Unreadable, false)),
+        Old::Untiered => None,
+        Old::Tier(tier) => Some(tier),
+    };
     let resolved = new_tier.or(old).unwrap_or(E::Inferred);
-    if capped.is_none() && resolved == E::Llm && confidence >= 1.0 {
+    if resolved == E::Llm && confidence >= 1.0 {
         return Err((R::Confidence, false));
     }
     if let (Some(t), Some(o)) = (new_tier, old)
@@ -2855,8 +3038,8 @@ fn expected_supersede(
     Ok(resolved)
 }
 
-/// Every policy × method (or none) × requested tier (or none) × stored tier (or
-/// unreadable) × confidence meets the stated supersede rules: an allowed supersede
+/// Every policy × method (or none) × requested tier (or none) × old belief (absent,
+/// untiered or at a tier) × confidence meets the stated supersede rules: an allowed supersede
 /// writes the new belief at the resolved tier, and a refused one writes nothing (and
 /// reads nothing when refused before the read).
 #[tokio::test]
@@ -2867,17 +3050,23 @@ async fn supersede_prechecks_match_the_stated_rules() {
     let tiers: Vec<Option<Entrenchment>> = std::iter::once(None)
         .chain(Entrenchment::ALL.into_iter().map(Some))
         .collect();
+    let olds: Vec<Old> = [Old::Absent, Old::Untiered]
+        .into_iter()
+        .chain(Entrenchment::ALL.into_iter().map(Old::Tier))
+        .collect();
     for policy in WritePolicy::ALL {
         for &method in &methods {
             for &explicit in &tiers {
-                for &old in &tiers {
+                for &old in &olds {
                     for confidence in [1.0, 0.5] {
                         let case =
                             format!("{policy:?} {method:?} {explicit:?} old={old:?} {confidence}");
                         let store = Arc::new(RecordingGraphStore {
-                            read_reply: old
-                                .map(|t| vec![serde_json::json!({ "e": t.as_str() })])
-                                .unwrap_or_default(),
+                            read_reply: match old {
+                                Old::Absent => vec![],
+                                Old::Untiered => vec![serde_json::json!({})],
+                                Old::Tier(t) => vec![serde_json::json!({ "e": t.as_str() })],
+                            },
                             ..Default::default()
                         });
                         let w =
@@ -2931,6 +3120,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                     SupersedeRefusal::Ceiling => "may claim at most",
                                     SupersedeRefusal::Cap => "an agent cannot write",
                                     SupersedeRefusal::Confidence => "below 1.0",
+                                    SupersedeRefusal::Absent => "visible to the caller",
                                     SupersedeRefusal::Unreadable => "is not readable as this actor",
                                     SupersedeRefusal::LessEntrenched => {
                                         "cannot supersede a more-entrenched"
@@ -2941,8 +3131,19 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                         Err(EpistemicError::InvalidInput(msg)),
                                         SupersedeRefusal::Confidence,
                                     ) => assert!(msg.contains(words), "{case}: {msg}"),
+                                    (
+                                        Err(EpistemicError::NotFound {
+                                            field: "old",
+                                            message: msg,
+                                            ..
+                                        }),
+                                        SupersedeRefusal::Absent,
+                                    ) => assert!(msg.contains(words), "{case}: {msg}"),
                                     (Err(EpistemicError::EntrenchmentViolation(msg)), _)
-                                        if why != SupersedeRefusal::Confidence =>
+                                        if !matches!(
+                                            why,
+                                            SupersedeRefusal::Confidence | SupersedeRefusal::Absent
+                                        ) =>
                                     {
                                         assert!(msg.contains(words), "{case}: {why:?}: {msg}")
                                     }
@@ -2961,8 +3162,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
     }
 }
 
-/// The retract cap over every stored tier (or unreadable, or a
-/// failed read) × caller cap (or none) × policy. With no cap from either side the
+/// The retract cap over every stored tier (or unreadable) × caller cap (or none) × policy. With no cap from either side the
 /// writer runs no check.
 #[test]
 fn retract_cap_verdict_matrix() {
@@ -2978,7 +3178,7 @@ fn retract_cap_verdict_matrix() {
             };
             for &stored in &tiers {
                 let case = format!("{policy:?} cap={cap:?} stored={stored:?}");
-                match (stored, super::beliefs::cap_verdict(&id, Ok(stored), cap)) {
+                match (stored, super::beliefs::cap_verdict(&id, stored, cap)) {
                     (None, Err(EpistemicError::EntrenchmentViolation(msg))) => {
                         assert!(msg.contains("not readable"), "{case}: {msg}")
                     }
@@ -2991,10 +3191,6 @@ fn retract_cap_verdict_matrix() {
                     (_, got) => panic!("{case}: got {got:?}"),
                 }
             }
-            assert!(matches!(
-                super::beliefs::cap_verdict(&id, Err(EpistemicError::Storage("down".into())), cap),
-                Err(EpistemicError::Storage(_))
-            ));
         }
     }
 }

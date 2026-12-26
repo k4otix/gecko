@@ -393,3 +393,28 @@ async fn derive_and_supersede_take_visibility() {
     .await;
     assert_eq!(error_code(&bad), "INVALID_INPUT");
 }
+
+/// catches: another surface's field name in a tool's answer, or a missing belief
+/// reported as one above the agent's tier.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_belief_is_not_found_by_the_tools_own_name() {
+    let db = TestDb::new("mcp_writes_gone");
+    let rt = runtime();
+    let client = serve(&rt, &db).await;
+    let gone = "mem/bel/NOPE";
+    for (tool, arguments, field) in [
+        (
+            "supersede",
+            json!({"old": gone, "text": "a revision"}),
+            "old",
+        ),
+        ("retract", json!({"id": gone}), "id"),
+    ] {
+        let result = call(&client, tool, arguments).await;
+        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+        let text = &result.content[0].as_text().expect("text").text;
+        let body: Value = serde_json::from_str(text).expect("json");
+        assert_eq!(body["error"]["code"], "NOT_FOUND", "{tool}: {body}");
+        assert_eq!(body["error"]["field"], field, "{tool}: {body}");
+    }
+}

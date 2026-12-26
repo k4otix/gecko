@@ -292,13 +292,9 @@ pub(crate) fn non_blank(field: &str, value: &str) -> Result<(), DetectError> {
 }
 
 fn checked_evidence(evidence: &[MemId], op: &str) -> Result<(), DetectError> {
-    if evidence.iter().any(|id| id.0.trim().is_empty()) {
-        return Err(DetectError::invalid(
-            "evidence",
-            "evidence must not hold a blank id",
-        ));
-    }
-    if let Some(message) = validation::duplicate_refusal(evidence, op, "evidence") {
+    let refusal = validation::blank_id_refusal("evidence", evidence)
+        .or_else(|| validation::duplicate_refusal(evidence, op, "evidence"));
+    if let Some(message) = refusal {
         return Err(DetectError::invalid("evidence", message));
     }
     Ok(())

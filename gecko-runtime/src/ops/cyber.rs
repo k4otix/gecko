@@ -235,6 +235,7 @@ impl MemSession {
                 other => other,
             };
             db.detect_error(e, doing)
+                .with_field_renamed("old", "belief_id")
         })?;
         let (database, actor, run_id) = self.stamp();
         Ok(PromoteClaimOutcome {
@@ -269,7 +270,10 @@ impl MemSession {
         let (store, edges) = self.cyber_writer(doing).await?;
         let ctx = self.context(opts.source);
         let result = detect::revise_disposition(store.as_ref(), edges.as_ref(), &ctx, req).await;
-        let reply = result.map_err(|e| db.detect_error(e, doing))?;
+        let reply = result.map_err(|e| {
+            db.detect_error(e, doing)
+                .with_field_renamed("old", "belief_id")
+        })?;
         let (database, actor, run_id) = self.stamp();
         Ok(ReviseDispositionOutcome {
             database,

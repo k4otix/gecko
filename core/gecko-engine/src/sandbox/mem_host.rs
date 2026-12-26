@@ -211,6 +211,14 @@ impl std::error::Error for MemInputError {}
 
 type Input<T> = Result<T, MemInputError>;
 
+/// Refuses a blank id in `field`.
+fn no_blank_id(field: &str, ids: &[MemId]) -> Input<()> {
+    match validation::blank_id_refusal(field, ids) {
+        Some(message) => Err(MemInputError::new(field, message)),
+        None => Ok(()),
+    }
+}
+
 /// A refusal the writer also makes, on `field`, in the writer's words.
 fn writer_rule(field: &str, refusal: Option<String>) -> Input<()> {
     refusal.map_or(Ok(()), |m| Err(MemInputError::writer_rule(field, m)))
@@ -253,8 +261,8 @@ pub struct DeriveRequest {
 
 impl DeriveRequest {
     /// A belief `text` derived by `method` from `evidence`, private when `visibility`
-    /// is `None`. Its confidence is checked first, then its evidence for duplicates,
-    /// as the writer checks them.
+    /// is `None`. Its confidence is checked first, then its evidence for blank ids,
+    /// then for duplicates.
     pub fn new(
         text: String,
         evidence: Vec<MemId>,
@@ -268,6 +276,7 @@ impl DeriveRequest {
             "confidence",
             validation::confidence_refusal(confidence, Some(method)),
         )?;
+        no_blank_id("evidence", &evidence)?;
         writer_rule(
             "evidence",
             validation::duplicate_refusal(&evidence, "derive", "evidence"),
@@ -319,6 +328,7 @@ impl SupersedeRequest {
         visibility: Option<Visibility>,
         same_claim: bool,
     ) -> Input<Self> {
+        no_blank_id("old", std::slice::from_ref(&old))?;
         writer_rule("mode", validation::same_claim_refusal(same_claim, mode))?;
         let probabilistic =
             (tier.parts().0 == Some(Entrenchment::Llm)).then_some(DerivationMethod::LlmSynthesis);
@@ -351,6 +361,7 @@ pub struct ContestRequest {
 impl ContestRequest {
     /// An anomaly over at least two distinct `claims`.
     pub fn new(claims: Vec<MemId>) -> Input<Self> {
+        no_blank_id("claims", &claims)?;
         writer_rule("claims", validation::contest_refusal(&claims))?;
         Ok(Self { claims })
     }
@@ -366,6 +377,7 @@ pub struct RetractRequest {
 impl RetractRequest {
     /// Withdraws belief `id`, for `reason`.
     pub fn new(id: MemId, reason: Option<String>) -> Input<Self> {
+        no_blank_id("id", std::slice::from_ref(&id))?;
         Ok(Self { id, reason })
     }
 
@@ -388,21 +400,11 @@ pub struct RestsOnRequest {
 }
 
 impl RestsOnRequest {
-    /// Records that `resting` rests on each of at least one distinct, non-empty
+    /// Records that `resting` rests on each of at least one distinct, non-blank
     /// `assumptions`, none of them `resting` itself.
     pub fn new(resting: MemId, assumptions: Vec<MemId>) -> Input<Self> {
-        if resting.0.is_empty() {
-            return Err(MemInputError::new(
-                "resting",
-                "mem call field 'resting' must be a non-empty id",
-            ));
-        }
-        if assumptions.iter().any(|a| a.0.is_empty()) {
-            return Err(MemInputError::new(
-                "assumptions",
-                "mem call field 'assumptions' must be a non-empty id",
-            ));
-        }
+        no_blank_id("resting", std::slice::from_ref(&resting))?;
+        no_blank_id("assumptions", &assumptions)?;
         writer_rule(
             "assumptions",
             validation::rests_on_refusal(&resting, &assumptions),
@@ -730,7 +732,7 @@ pub fn parse_retract(p: &Value) -> Input<RetractRequest> {
 pub fn parse_rests_on(p: &Value) -> Input<RestsOnRequest> {
     check_payload(MemHostFn::RestsOn, p)?;
     let resting = req_str(p, "resting")?;
-    if resting.is_empty() {
+    if resting.trim().is_empty() {
         return RestsOnRequest::new(MemId::new(resting), Vec::new());
     }
     RestsOnRequest::new(MemId::new(resting), required_mem_ids(p, "assumptions")?)
@@ -1387,6 +1389,46 @@ mod tests {
             .unwrap_err();
             assert!(e.contains(key) && e.contains(stamped), "{key}: {e}");
             assert!(mock.last.lock().unwrap().is_none(), "the reader never ran");
+        }
+    }
+
+    /// catches: a request that skips the check, or a parse path that blames another field.
+    #[tokio::test]
+    async fn a_blank_id_is_refused_on_its_field_before_the_writer() {
+        for blank in ["", " \t"] {
+            for (func, args, field) in [
+                (
+                    MemHostFn::Derive,
+                    json!({"text": "t", "evidence": ["mem/ep/1", blank, blank]}),
+                    "evidence",
+                ),
+                (
+                    MemHostFn::Supersede,
+                    json!({"old": blank, "text": "t"}),
+                    "old",
+                ),
+                (MemHostFn::Contest, json!({"claims": [blank]}), "claims"),
+                (MemHostFn::Retract, json!({"id": blank}), "id"),
+                (
+                    MemHostFn::RestsOn,
+                    json!({"resting": blank, "assumptions": ["mem/bel/1"]}),
+                    "resting",
+                ),
+                (MemHostFn::RestsOn, json!({"resting": blank}), "resting"),
+                (
+                    MemHostFn::RestsOn,
+                    json!({"resting": "mem/bel/1", "assumptions": [blank]}),
+                    "assumptions",
+                ),
+            ] {
+                let (out, probe) = write_call(func, args.clone()).await;
+                assert_eq!(
+                    out.unwrap_err(),
+                    format!("{field} must not hold a blank id"),
+                    "{args}"
+                );
+                assert_eq!(probe.probed(), None, "{args}: the writer ran");
+            }
         }
     }
 

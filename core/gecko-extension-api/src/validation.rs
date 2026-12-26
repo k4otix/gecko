@@ -49,6 +49,13 @@ pub fn same_claim_refusal(same_claim: bool, mode: SupersedeMode) -> Option<Strin
     })
 }
 
+/// Why `ids`, given in `field`, is refused: one of them is blank.
+pub fn blank_id_refusal(field: &str, ids: &[MemId]) -> Option<String> {
+    ids.iter()
+        .any(|id| id.0.trim().is_empty())
+        .then(|| format!("{field} must not hold a blank id"))
+}
+
 /// Why `ids` is refused: it names one id more than once. `op` and `noun` word it, as
 /// in "derive names evidence X more than once".
 pub fn duplicate_refusal(ids: &[MemId], op: &str, noun: &str) -> Option<String> {

@@ -1,11 +1,12 @@
 //! The rests-on link op: its stamps, visibility gate, self and repeat refusals, and blast-radius listing.
 
 use gecko_extension_api::{
-    DerivationMethod, EpisodeDraft, EpistemicWriter, MemId, SupersedeMode, Visibility,
+    DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, MemId, SupersedeMode,
+    Visibility,
 };
 
 use super::support::{
-    Fixture, assert_at, belief, belief_vis, ctx_at, dt, rests_on_edges, storage_msg,
+    Fixture, assert_at, belief, belief_vis, ctx_at, dt, refusal_msg, rests_on_edges,
 };
 
 // ── rests_on: stamped, visibility-gated ──────────────────────────────────────
@@ -67,12 +68,12 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
     let b_ctx = ctx_at("agent-b", at);
 
     // As the assumption.
-    let hidden = storage_msg(
+    let hidden = refusal_msg(
         w.rests_on(&b_ctx, mine.clone(), std::slice::from_ref(&private))
             .await
             .expect_err("another agent's private belief is not an assumption b can name"),
     );
-    let absent = storage_msg(
+    let absent = refusal_msg(
         w.rests_on(&b_ctx, mine.clone(), std::slice::from_ref(&missing))
             .await
             .expect_err("a missing assumption"),
@@ -85,12 +86,12 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
     );
 
     // As the resting item.
-    let hidden = storage_msg(
+    let hidden = refusal_msg(
         w.rests_on(&b_ctx, private.clone(), std::slice::from_ref(&mine))
             .await
             .expect_err("b cannot hang a dependency on a's private belief"),
     );
-    let absent = storage_msg(
+    let absent = refusal_msg(
         w.rests_on(&b_ctx, missing.clone(), std::slice::from_ref(&mine))
             .await
             .expect_err("a missing resting item"),
@@ -344,13 +345,47 @@ async fn rests_on_another_agents_episode_is_refused_like_a_missing_one() {
                 .await,
         ),
     ] {
-        let hidden = storage_msg(hidden_call.expect_err("a's episode is not visible to b"));
-        let absent = storage_msg(absent_call.expect_err("a missing episode"));
+        let hidden = refusal_msg(hidden_call.expect_err("a's episode is not visible to b"));
+        let absent = refusal_msg(absent_call.expect_err("a missing episode"));
         assert_eq!(
             hidden.replace(&theirs.0, "<id>"),
             absent.replace(&missing.0, "<id>"),
             "a refused episode does not reveal whether it exists"
         );
+    }
+    assert!(all_rests_on(&fx).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// catches: the wrong field, or an assumption blamed while the resting item is missing.
+#[tokio::test]
+async fn rests_on_blames_resting_before_assumptions() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let at = "2026-01-01T00:00:00Z";
+    let ctx = ctx_at("agent-1", dt(at));
+    let a = assert_at(&w, "agent-1", at, "a").await;
+    let b = assert_at(&w, "agent-1", at, "b").await;
+    let (gone, lost) = (MemId::new("mem/bel/GONE"), MemId::new("mem/bel/LOST"));
+    for (resting, assumptions, field, named) in [
+        (&gone, [a.clone(), lost.clone()], "resting", &gone),
+        (&a, [b.clone(), lost.clone()], "assumptions", &lost),
+    ] {
+        let err = w
+            .rests_on(&ctx, resting.clone(), &assumptions)
+            .await
+            .expect_err("a missing id");
+        let EpistemicError::NotFound {
+            field: got,
+            resource,
+            ids,
+            ..
+        } = err
+        else {
+            panic!("expected NotFound, got {err:?}");
+        };
+        assert_eq!((got, resource), (field, "memory-item"));
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [named]);
     }
     assert!(all_rests_on(&fx).await.is_empty());
     fx.drop_db().await;

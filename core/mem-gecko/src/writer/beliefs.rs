@@ -1,22 +1,24 @@
 //! Belief and episode writes: the [`EpistemicWriter`] implementation and its
 //! invariant-7 guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use gecko_extension_api::validation;
 use gecko_extension_api::{
-    ActorId, AnomalyId, BeliefDraft, Carry, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
-    EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome, RowCountMismatch,
-    RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
+    ActorId, AnomalyId, BeliefDraft, BeliefState, Carry, DateTime, DerivationMethod, EndedBelief,
+    EndedState, Entrenchment, EpisodeDraft, EpistemicError, EpistemicReader, EpistemicWriter,
+    GraphWrite, MemId, MissingIds, Outcome, RowCountMismatch, RunContext, SupersedeMode,
+    Superseded, Visibility, WritePolicy,
 };
 use tracing::{info, warn};
 
+use super::edges::{WrittenEdges, name_failing_edge};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::belief_edge::is_domain_relation;
-use crate::reads::{sub_strings, widest_visibility};
+use crate::reads::{state_of, sub_strings, widest_visibility};
 use crate::tql;
 
 /// Short machine-readable tag for an [`EpistemicError`] variant in structured logs.
@@ -27,6 +29,8 @@ pub(crate) fn epistemic_error_kind(err: &EpistemicError) -> &'static str {
         EpistemicError::Embedding(_) => "embedding",
         EpistemicError::Index(_) => "index",
         EpistemicError::InvalidInput(_) => "invalid_input",
+        EpistemicError::NotFound { .. } => "not_found",
+        EpistemicError::Refused { .. } => "refused",
         EpistemicError::EntrenchmentViolation(_) => "entrenchment_violation",
         EpistemicError::Parse(_) => "parse",
         EpistemicError::SchemaMismatch { .. } => "schema_mismatch",
@@ -61,18 +65,32 @@ pub struct RetractReport {
 }
 
 impl MemWriter {
-    /// The entrenchment tier of belief `id` as `actor` sees it: `None` when the
-    /// belief is absent, not visible to `actor`, or has no readable tier. An actor
-    /// with no `agent` node yet reads team and shared beliefs.
+    /// The entrenchment tier of belief `id` as `actor` sees it, for integration tests:
+    /// `None` when the belief is absent, not visible to `actor`, or has no readable tier.
+    #[doc(hidden)]
     pub async fn entrenchment_of(
         &self,
         id: &MemId,
         actor: &ActorId,
     ) -> Result<Option<Entrenchment>> {
         Ok(self
-            .read_entrenchment(id, actor)
+            .read_old_belief(id, actor)
             .await?
-            .and_then(|e| Entrenchment::from_str(&e)))
+            .and_then(|b| b.entrenchment))
+    }
+
+    /// Refuses a retract of belief `id` that `cap` does not allow: `id` is not found
+    /// when `actor` cannot see it, and otherwise has [`cap_verdict`]'s answer.
+    async fn check_retract_cap(
+        &self,
+        id: &MemId,
+        actor: &ActorId,
+        cap: Entrenchment,
+    ) -> Result<()> {
+        match self.read_old_belief(id, actor).await? {
+            Some(belief) => cap_verdict(id, belief.entrenchment, cap),
+            None => Err(not_visible("retract", "id", id)),
+        }
     }
 
     /// Retracts belief `id` and then reads its blast radius. The stricter of `cap` and
@@ -86,29 +104,26 @@ impl MemWriter {
         reason: Option<&str>,
         cap: Option<Entrenchment>,
     ) -> Result<RetractReport> {
-        if let Some(cap) = WritePolicy::stricter_cap(cap, self.write_policy.tier_cap()) {
-            let read = self.entrenchment_of(&id, &ctx.actor).await;
-            if let Err(e) = cap_verdict(&id, read, cap) {
-                warn!(
-                    op = "retract",
-                    run_id = %ctx.run_id,
-                    actor = %ctx.actor,
-                    id = %id,
-                    ok = false,
-                    error_kind = epistemic_error_kind(&e),
-                    "mem.write"
-                );
-                return Err(e);
-            }
+        if let Some(cap) = WritePolicy::stricter_cap(cap, self.write_policy.tier_cap())
+            && let Err(e) = self.check_retract_cap(&id, &ctx.actor, cap).await
+        {
+            warn!(
+                op = "retract",
+                run_id = %ctx.run_id,
+                actor = %ctx.actor,
+                id = %id,
+                ok = false,
+                error_kind = epistemic_error_kind(&e),
+                "mem.write"
+            );
+            return Err(e);
         }
         let built = tql::retraction_ops(ctx, &id, reason);
         if let Err(e) = self.graph.write(&built.ops).await {
             let err = match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= built.link => {
-                    match self.refusal_reason(&id, &ctx.actor, None).await {
-                        Ok(why) => refusal(&e, "retract", &id, why),
-                        Err(re) => unexplained_refusal(&e, "retract", &id, &re),
-                    }
+                    self.explain_refusal(e, "retract", "id", &id, &ctx.actor, None)
+                        .await
                 }
                 _ => e,
             };
@@ -198,18 +213,6 @@ impl MemWriter {
             }
             _ => Ok(()),
         }
-    }
-
-    /// Reads the stored `entrenchment` tier of a belief visible to `actor`
-    /// (invariant-7 supersede guard input). `None` when the belief is absent, not
-    /// visible to `actor`, or carries no entrenchment attribute.
-    async fn read_entrenchment(&self, b: &MemId, actor: &ActorId) -> Result<Option<String>> {
-        let (q, v, r) = tql::read_entrenchment_read(b, actor);
-        let docs = self.graph.read(&q, &v, &r).await?;
-        Ok(docs
-            .first()
-            .map(|d| str_field(d, "e"))
-            .filter(|s| !s.is_empty()))
     }
 
     /// Reads the tier and visibility of belief `old` when it is visible to `actor`;
@@ -325,16 +328,13 @@ impl MemWriter {
 }
 
 /// The visibility of a successor drafted as `new` replacing `old`: the draft's, else
-/// `old`'s, else private. A team or shared belief is never given a private successor.
-fn successor_visibility(new: &BeliefDraft, old: Option<&OldBelief>) -> Result<Visibility> {
-    let old_vis = old.map(|o| o.visibility);
-    let visibility = new.visibility.or(old_vis).unwrap_or(Visibility::Private);
-    if let Some(from @ (Visibility::Team | Visibility::Shared)) = old_vis
-        && visibility == Visibility::Private
-    {
+/// `old`'s. A team or shared belief is never given a private successor.
+fn successor_visibility(new: &BeliefDraft, old: &OldBelief) -> Result<Visibility> {
+    let visibility = new.visibility.unwrap_or(old.visibility);
+    if old.visibility != Visibility::Private && visibility == Visibility::Private {
         return Err(EpistemicError::InvalidInput(format!(
             "cannot give a private successor to a {} belief; withdraw it with retract instead",
-            from.as_str()
+            old.visibility.as_str()
         )));
     }
     Ok(visibility)
@@ -423,48 +423,100 @@ pub(super) fn name_missing_provenance(
     }
 }
 
-/// Rewrites a row-count mismatch on op `at` into an error saying no `kind` matches
-/// one of `ids`; any other error is returned unchanged.
-fn name_missing_ids(
-    err: EpistemicError,
-    at: Option<usize>,
-    what: &str,
-    kind: &str,
-    ids: &[&MemId],
-) -> EpistemicError {
-    match (&err, RowCountMismatch::from_error(&err)) {
-        (EpistemicError::Storage(msg), Some(m)) if Some(m.op) == at => {
-            let ids = ids
-                .iter()
-                .map(|id| id.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            EpistemicError::Storage(format!(
-                "{what} matched {} row(s): no {kind} matches one of [{ids}]; nothing was committed: {msg}",
-                m.got
-            ))
-        }
-        _ => err,
-    }
+/// The parts of a belief write that name a failed op.
+pub(super) struct WrittenBelief<'a> {
+    /// The belief written.
+    pub(super) id: &'a MemId,
+    pub(super) evidence: &'a [MemId],
+    /// The derivation op's index, when the belief has evidence.
+    pub(super) derivation: Option<usize>,
+    pub(super) provenance: &'a [ProvenanceOp],
+    /// Its domain edges, when it was written with any.
+    pub(super) edges: Option<WrittenEdges<'a>>,
 }
 
-/// Rewrites a row-count mismatch on the derivation op of belief `id` (index
-/// `derivation`, from [`MemWriter::belief_ops`]) into an error naming `evidence`; any
-/// other error is returned unchanged.
-pub(super) fn name_missing_evidence(
-    err: EpistemicError,
-    derivation: Option<usize>,
-    id: &MemId,
-    evidence: &[MemId],
-) -> EpistemicError {
-    let ids: Vec<&MemId> = evidence.iter().collect();
-    name_missing_ids(
-        err,
-        derivation,
-        &format!("derivation of {}", id.0),
-        "memory item visible to the caller",
-        &ids,
-    )
+impl MemWriter {
+    /// `err`, or the refusal it stands for when op `at` failed on one of `inputs`, each
+    /// a field and the ids it named. The ids are read back as the write matched them;
+    /// the first input naming one that `actor` cannot see is blamed, with every such id
+    /// in it. When all are there the write lost a race, and stays a storage error.
+    /// `what` words the operation.
+    async fn name_missing_ids(
+        &self,
+        err: EpistemicError,
+        at: Option<usize>,
+        what: &str,
+        kind: tql::IdKind,
+        inputs: &[(&'static str, &[MemId])],
+        actor: &ActorId,
+    ) -> EpistemicError {
+        let Some(m) = RowCountMismatch::from_error(&err).filter(|m| Some(m.op) == at) else {
+            return err;
+        };
+        let named: Vec<&MemId> = inputs.iter().flat_map(|(_, ids)| *ids).collect();
+        let visible = match self.visible_ids(kind, &named, actor).await {
+            Ok(visible) => visible,
+            Err(reread) => return reread_failed(&err, what, reread),
+        };
+        let unmatched = |ids: &[&MemId]| {
+            format!(
+                "{what} matched {} row(s): no {} visible to the caller matches one of [{}]; \
+                 nothing was committed",
+                m.got,
+                kind.noun(),
+                backticked(ids.iter().map(|id| &id.0))
+            )
+        };
+        for (field, ids) in inputs {
+            let missing: Vec<&MemId> = ids.iter().filter(|id| !visible.contains(&id.0)).collect();
+            if let Some(ids) = MissingIds::from_ids(missing.iter().copied().cloned().collect()) {
+                return EpistemicError::NotFound {
+                    field,
+                    resource: kind.label(),
+                    ids,
+                    message: unmatched(&missing),
+                };
+            }
+        }
+        EpistemicError::Storage(format!("{}: {}", unmatched(&named), storage_words(&err)))
+    }
+
+    /// Which of `ids` name an item of `kind` visible to `actor`.
+    async fn visible_ids(
+        &self,
+        kind: tql::IdKind,
+        ids: &[&MemId],
+        actor: &ActorId,
+    ) -> Result<HashSet<String>> {
+        let (q, v, rows) = tql::visible_ids_read(kind, ids, actor);
+        let docs = self.graph.read_rows(&q, &v, &rows).await?;
+        docs.iter().map(|d| required_str(d, "id")).collect()
+    }
+
+    /// `err`, reworded when it is a row-count mismatch on an op of the belief `written`:
+    /// its derivation, a retrieval-provenance link, or a domain edge.
+    pub(super) async fn explain_belief_write(
+        &self,
+        err: EpistemicError,
+        actor: &ActorId,
+        written: &WrittenBelief<'_>,
+    ) -> EpistemicError {
+        let err = self
+            .name_missing_ids(
+                err,
+                written.derivation,
+                &format!("derivation of {}", written.id.0),
+                tql::IdKind::MemoryItem,
+                &[("evidence", written.evidence)],
+                actor,
+            )
+            .await;
+        let err = name_missing_provenance(err, written.provenance, written.id);
+        match &written.edges {
+            Some(edges) => name_failing_edge(err, edges),
+            None => err,
+        }
+    }
 }
 
 #[async_trait]
@@ -541,8 +593,14 @@ impl EpistemicWriter for MemWriter {
         let embedded = !embed_ops.is_empty();
         ops.extend(embed_ops);
         if let Err(e) = self.graph.write(&ops).await {
-            let e = name_missing_evidence(e, derivation, &id, evidence);
-            let e = name_missing_provenance(e, &provenance, &id);
+            let written = WrittenBelief {
+                id: &id,
+                evidence,
+                derivation,
+                provenance: &provenance,
+                edges: None,
+            };
+            let e = self.explain_belief_write(e, &ctx.actor, &written).await;
             warn!(
                 op = "derive",
                 run_id = %ctx.run_id,
@@ -606,9 +664,8 @@ impl EpistemicWriter for MemWriter {
                 return Err(e);
             }
         };
-        // A plain supersede would drop every domain edge `old` carries. A belief the
-        // caller cannot see, or one no longer current, reads no edge and gets its usual
-        // refusal at the link op.
+        // A plain supersede would drop every domain edge `old` carries. A belief no longer
+        // current reads no edge and gets its usual refusal at the link op.
         let edged = self.domain_edge_relations(&old, &ctx.actor).await?;
         if !edged.is_empty() {
             let err = domain_edge_refusal(&old, &edged);
@@ -633,7 +690,14 @@ impl EpistemicWriter for MemWriter {
             plan.visibility,
             plan.new_rows,
         );
-        self.commit_supersede(ctx, &old, &plan, &new_id, ops, reason, carry, |e| e)
+        let written = WrittenBelief {
+            id: &new_id,
+            evidence: &[],
+            derivation: None,
+            provenance: &[],
+            edges: None,
+        };
+        self.commit_supersede(ctx, &old, &plan, &written, ops, reason, carry)
             .await
     }
 
@@ -661,15 +725,17 @@ impl EpistemicWriter for MemWriter {
         }
         let anomaly = mint("mem/anom");
         let built = tql::contest_ops(ctx, &anomaly, claims);
-        let ids: Vec<&MemId> = claims.iter().collect();
         if let Err(e) = self.graph.write(&built.ops).await {
-            let err = name_missing_ids(
-                e,
-                Some(built.link),
-                "contest",
-                "belief visible to the caller",
-                &ids,
-            );
+            let err = self
+                .name_missing_ids(
+                    e,
+                    Some(built.link),
+                    "contest",
+                    tql::IdKind::Belief,
+                    &[("claims", claims)],
+                    &ctx.actor,
+                )
+                .await;
             warn!(
                 op = "contest",
                 run_id = %ctx.run_id,
@@ -713,15 +779,20 @@ impl EpistemicWriter for MemWriter {
             return Err(e);
         }
         let built = tql::rests_on_ops(ctx, &resting, assumptions);
-        let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
         if let Err(e) = self.graph.write(&built.ops).await {
-            let err = name_missing_ids(
-                e,
-                Some(built.link),
-                "rests_on",
-                "memory item visible to the caller",
-                &ids,
-            );
+            let err = self
+                .name_missing_ids(
+                    e,
+                    Some(built.link),
+                    "rests_on",
+                    tql::IdKind::MemoryItem,
+                    &[
+                        ("resting", std::slice::from_ref(&resting)),
+                        ("assumptions", assumptions),
+                    ],
+                    &ctx.actor,
+                )
+                .await;
             warn!(
                 op = "rests_on",
                 run_id = %ctx.run_id,
@@ -802,15 +873,15 @@ impl EpistemicWriter for MemWriter {
 /// Why a supersede or retract of a belief was refused at its link op.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Refusal {
-    /// The belief is missing, not asserted, or not visible to the caller.
-    NotCurrent,
-    /// The belief was superseded, and `successor` is the latest belief its lineage
-    /// reaches through successors the caller can see.
-    Superseded { successor: MemId },
+    /// The belief is missing or not visible to the caller.
+    Absent,
+    /// The belief is visible and no longer current.
+    Ended(EndedState),
     /// A currently believed row of the belief was recorded after the write's stamp.
     ClockSkew,
-    /// A world change's effective time lies outside every current row of the belief.
-    Window(DateTime),
+    /// A world change's effective time `eff`, set by the input `field`, lies outside
+    /// every current row of the belief.
+    Window { eff: DateTime, field: &'static str },
     /// The belief's current rows changed between the supersede's read of them and its
     /// write, so the resolution written no longer matches them.
     ConcurrentChange,
@@ -860,8 +931,8 @@ pub(super) struct PlannedSupersede {
 impl MemWriter {
     /// Every check a supersede of `old` by `new` makes before its write: the method's
     /// policy and ceiling, `carry` against `mode`, the confidence, the window, the tier cap,
-    /// invariant 7 and the successor's visibility; then the resolution of old's rows under
-    /// `mode`.
+    /// that the caller can see `old`, invariant 7 and the successor's visibility; then the
+    /// resolution of old's rows under `mode`.
     pub(super) async fn plan_supersede(
         &self,
         ctx: &RunContext,
@@ -899,8 +970,9 @@ impl MemWriter {
         // forbidden from superseding a higher-entrenchment one. Read the OLD belief's
         // entrenchment; the NEW belief's entrenchment is its explicit tier when the
         // draft carries one, else it INHERITS the old belief's tier (a revision
-        // preserves entrenchment) — falling back to "inferred" only when the old tier
-        // is unknown. Reject (writing NOTHING) when the new tier ranks below the old.
+        // preserves entrenchment) — falling back to "inferred" only when the old belief
+        // has no readable tier. Reject (writing NOTHING) when the new tier ranks below
+        // the old.
         // Under a tier cap the new belief never inherits: its tier is resolved here, to
         // its explicit tier or `llm`, and checked before anything is read.
         let capped_tier = self
@@ -909,24 +981,28 @@ impl MemWriter {
             .map(|_| new.entrenchment.unwrap_or(Entrenchment::Llm));
         if let Some(tier) = capped_tier {
             self.check_tier(tier)?;
-            if tier == Entrenchment::Llm {
-                validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
-            }
         }
-        let old_belief = self.read_old_belief(old, &ctx.actor).await?;
-        let old_tier = old_belief.as_ref().and_then(|o| o.entrenchment);
+        // `None` inherits the old tier as stored, which can never rank below it.
+        let new_tier = capped_tier.or(new.entrenchment);
+        let check_llm_confidence =
+            || validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis));
+        if new_tier == Some(Entrenchment::Llm) {
+            check_llm_confidence()?;
+        }
+        let Some(old_belief) = self.read_old_belief(old, &ctx.actor).await? else {
+            return Err(not_visible("supersede", "old", old));
+        };
+        let old_tier = old_belief.entrenchment;
         if capped_tier.is_some() && old_tier.is_none() {
             return Err(EpistemicError::EntrenchmentViolation(format!(
                 "cannot supersede {}: its entrenchment is not readable as this actor",
                 old.0
             )));
         }
-        // `None` inherits the old tier as stored, which can never rank below it.
-        let new_tier = capped_tier.or(new.entrenchment);
         let entrenchment = new_tier.or(old_tier).unwrap_or(Entrenchment::Inferred);
-        // A capped tier's confidence was checked before the read.
-        if capped_tier.is_none() && entrenchment == Entrenchment::Llm {
-            validate_confidence(new.confidence, Some(DerivationMethod::LlmSynthesis))?;
+        // A named tier's confidence was checked before the read.
+        if new_tier.is_none() && entrenchment == Entrenchment::Llm {
+            check_llm_confidence()?;
         }
         // An unknown or absent old tier ranks least, so it never blocks a supersede.
         if let (Some(tier), Some(old_ent)) = (new_tier, old_tier)
@@ -940,7 +1016,7 @@ impl MemWriter {
             )));
         }
         // Checked after invariant 7, so an agent barred by it is told so first.
-        let visibility = successor_visibility(&new, old_belief.as_ref())?;
+        let visibility = successor_visibility(&new, &old_belief)?;
         // A world change at `eff` keeps old's rows that start before `eff`, truncated
         // at `eff`; when none does, it closes every row, which is a correction. The
         // resolution is read from old's rows here and proved again by the link op, so
@@ -965,9 +1041,10 @@ impl MemWriter {
         })
     }
 
-    /// Writes `ops`, which write successor `new_id`, together with the supersession of
-    /// `old` that `plan` resolved and what `carry` copies from it. A refusal at the link op
-    /// is worded by re-reading `old`; any other write error goes through `rewrite`.
+    /// Writes `ops`, which write the successor `written`, together with the supersession
+    /// of `old` that `plan` resolved and what `carry` copies from it. A refusal at the link
+    /// op is worded by re-reading `old`; any other write error is explained as the
+    /// successor's ([`Self::explain_belief_write`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "each input is a distinct part of the write"
@@ -977,16 +1054,16 @@ impl MemWriter {
         ctx: &RunContext,
         old: &MemId,
         plan: &PlannedSupersede,
-        new_id: &MemId,
+        written: &WrittenBelief<'_>,
         ops: Vec<GraphWrite>,
         reason: &str,
         carry: Carry,
-        rewrite: impl FnOnce(EpistemicError) -> EpistemicError,
     ) -> Result<Superseded> {
         let PlannedSupersede {
             new, new_rows, res, ..
         } = plan;
         let (new_rows, res) = (*new_rows, *res);
+        let new_id = written.id;
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
         // intervals and embedding resolution commit together.
         let mut ops = ops;
@@ -1007,12 +1084,14 @@ impl MemWriter {
         if let Err(e) = self.graph.write(&ops).await {
             let err = match RowCountMismatch::from_error(&e) {
                 Some(m) if m.op >= first_supersession + tql::SUPERSESSION_LINK_OP => {
-                    match self.refusal_reason(old, &ctx.actor, Some(res)).await {
-                        Ok(why) => refusal(&e, "supersede", old, why),
-                        Err(re) => unexplained_refusal(&e, "supersede", old, &re),
-                    }
+                    let time = match new.valid_from {
+                        Some(_) => "valid_from",
+                        None => "mode",
+                    };
+                    self.explain_refusal(e, "supersede", "old", old, &ctx.actor, Some((res, time)))
+                        .await
                 }
-                _ => rewrite(e),
+                _ => self.explain_belief_write(e, &ctx.actor, written).await,
             };
             warn!(
                 op = "supersede",
@@ -1099,42 +1178,54 @@ impl MemWriter {
         Ok(latest)
     }
 
-    /// Re-reads belief `id` after its link op matched no row and words the refusal, in
-    /// this order: not a current belief visible to `actor`, naming its latest visible
-    /// successor when it was superseded and `actor` can see a successor; then, for a
-    /// supersede `written` as a requested world change at `eff`, a time the belief does
-    /// not hold at, then current rows that now resolve differently from `written`;
-    /// otherwise clock skew, the one condition left.
+    /// The error for a `verb` of belief `id`, named by the input `field`, refused with
+    /// `err` at its link op.
+    async fn explain_refusal(
+        &self,
+        err: EpistemicError,
+        verb: &str,
+        field: &'static str,
+        id: &MemId,
+        actor: &ActorId,
+        written: Option<(tql::SupersedeResolution, &'static str)>,
+    ) -> EpistemicError {
+        match self.refusal_reason(id, actor, written).await {
+            Ok(why) => refusal(&err, verb, field, id, why),
+            Err(reread) => reread_failed(&err, &format!("{verb} of `{}`", id.0), reread),
+        }
+    }
+
+    /// Re-reads belief `id` after its link op matched no row and says why, in this
+    /// order: `actor` cannot see it; it ended, with its latest visible successor when it
+    /// was superseded; then, for a supersede `written` as a requested world change at a
+    /// time set by the input beside it, a time the belief does not hold at, then current
+    /// rows that now resolve differently from `written`; otherwise clock skew, the one
+    /// condition left.
     async fn refusal_reason(
         &self,
         id: &MemId,
         actor: &ActorId,
-        written: Option<tql::SupersedeResolution>,
+        written: Option<(tql::SupersedeResolution, &'static str)>,
     ) -> Result<Refusal> {
         let (q, v, r) = tql::visible_belief_state_read(id, actor);
-        let states = self
-            .graph
-            .read(&q, &v, &r)
-            .await?
-            .iter()
-            .map(|d| required_str(d, "state"))
-            .collect::<Result<Vec<_>>>()?;
-        match states.first().map(String::as_str) {
-            Some("asserted") => {}
-            Some("superseded") => {
-                return Ok(match self.latest_visible_successor(id, actor).await? {
-                    Some(successor) => Refusal::Superseded { successor },
-                    None => Refusal::NotCurrent,
-                });
+        let docs = self.graph.read(&q, &v, &r).await?;
+        let Some(doc) = docs.first() else {
+            return Ok(Refusal::Absent);
+        };
+        match state_of(doc, "state")? {
+            BeliefState::Asserted => {}
+            BeliefState::Retracted => return Ok(Refusal::Ended(EndedState::Retracted)),
+            BeliefState::Superseded => {
+                let successor = self.latest_visible_successor(id, actor).await?;
+                return Ok(Refusal::Ended(EndedState::Superseded { successor }));
             }
-            _ => return Ok(Refusal::NotCurrent),
         }
-        if let Some(written) = written
+        if let Some((written, field)) = written
             && let Some(eff) = written.requested_eff()
         {
             let (q, v, r) = tql::holds_at_read(id, eff);
             if self.graph.read(&q, &v, &r).await?.is_empty() {
-                return Ok(Refusal::Window(eff));
+                return Ok(Refusal::Window { eff, field });
             }
             let kept = world_change_kept_rows(&self.current_rows(id, actor).await?, eff);
             if resolve_world_change(&kept, eff) != written {
@@ -1156,58 +1247,103 @@ fn domain_edge_refusal(old: &MemId, relations: &BTreeSet<String>) -> EpistemicEr
     ))
 }
 
-/// `relations` in backticks, comma-separated, in iteration order.
-pub(super) fn backticked<'a>(relations: impl IntoIterator<Item = &'a String>) -> String {
-    relations
+/// `names` in backticks, comma-separated, in iteration order.
+pub(super) fn backticked<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    names
         .into_iter()
-        .map(|rel| format!("`{rel}`"))
+        .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The error for a `verb` of belief `id` refused at its link op, worded by `why`.
-fn refusal(err: &EpistemicError, verb: &str, id: &MemId, why: Refusal) -> EpistemicError {
-    let msg = match err {
-        EpistemicError::Storage(msg) => msg.as_str(),
+/// The message of a storage error without its kind, to end another storage error with.
+fn storage_words(err: &EpistemicError) -> &str {
+    match err {
+        EpistemicError::Storage(msg) => msg,
         _ => "",
-    };
-    let reason = match why {
-        Refusal::NotCurrent => "not a current belief visible to the caller".to_string(),
-        Refusal::Superseded { successor } => format!(
-            "not a current belief visible to the caller: it was superseded, and its latest visible successor is {}",
-            successor.0
-        ),
-        Refusal::ClockSkew => format!(
-            "a currently believed interval of {} was recorded after this write's clock (clock skew)",
-            id.0
-        ),
-        Refusal::Window(eff) => format!(
-            "{} does not hold at the effective time {}; use mode correction",
-            id.0,
-            eff.to_rfc3339()
-        ),
-        Refusal::ConcurrentChange => {
-            format!("{} changed while this supersede was written; retry", id.0)
-        }
-    };
-    EpistemicError::Storage(format!(
-        "{verb} of {}: {reason}; nothing was committed: {msg}",
-        id.0
-    ))
+    }
 }
 
-/// The error for a `verb` of belief `id` refused at its link op when re-reading why
-/// failed with `reread`.
-fn unexplained_refusal(
+/// The refusal of a `verb` of belief `id`, named by the input `field`, which its caller
+/// cannot see. A hidden belief and a missing one are told alike.
+fn not_visible(verb: &str, field: &'static str, id: &MemId) -> EpistemicError {
+    EpistemicError::NotFound {
+        field,
+        resource: tql::IdKind::Belief.label(),
+        ids: MissingIds::one(id.clone()),
+        message: format!(
+            "{verb} of `{}`: not a current belief visible to the caller; nothing was committed",
+            id.0
+        ),
+    }
+}
+
+/// The error for a `verb` of belief `id`, named by the input `field`, refused with `err`
+/// at its link op because of `why`: the caller's to fix when the belief cannot be acted
+/// on as asked, and a storage error when the write met another or an earlier clock.
+fn refusal(
     err: &EpistemicError,
     verb: &str,
+    field: &'static str,
     id: &MemId,
-    reread: &EpistemicError,
+    why: Refusal,
 ) -> EpistemicError {
-    EpistemicError::Storage(format!(
-        "{verb} of {}: refused, and reading why failed ({reread}); nothing was committed: {err}",
-        id.0
-    ))
+    let worded = |reason: String| format!("{verb} of `{}`: {reason}; nothing was committed", id.0);
+    let raced = |reason: String| {
+        EpistemicError::Storage(format!("{}: {}", worded(reason), storage_words(err)))
+    };
+    match why {
+        Refusal::Absent => not_visible(verb, field, id),
+        Refusal::Ended(state) => {
+            let reason = match &state {
+                EndedState::Retracted => "it was retracted".to_string(),
+                EndedState::Superseded { successor: None } => "it was superseded".to_string(),
+                EndedState::Superseded {
+                    successor: Some(successor),
+                } => format!(
+                    "it was superseded, and its latest visible successor is {}",
+                    successor.0
+                ),
+            };
+            EpistemicError::Refused {
+                field,
+                message: worded(reason),
+                ended: Some(EndedBelief {
+                    id: id.clone(),
+                    state,
+                }),
+            }
+        }
+        Refusal::Window { eff, field } => EpistemicError::Refused {
+            field,
+            message: worded(format!(
+                "{} does not hold at the effective time {}; use mode correction",
+                id.0,
+                eff.to_rfc3339()
+            )),
+            ended: None,
+        },
+        Refusal::ClockSkew => raced(format!(
+            "a currently believed interval of {} was recorded after this write's clock (clock skew)",
+            id.0
+        )),
+        Refusal::ConcurrentChange => raced(format!(
+            "{} changed while this supersede was written; retry",
+            id.0
+        )),
+    }
+}
+
+/// The error for `what`, refused with `err`, when re-reading why failed with `reread`: a
+/// lost server or a schema mismatch as it is, since it is the cause to act on, and
+/// anything else as a storage error carrying both.
+fn reread_failed(err: &EpistemicError, what: &str, reread: EpistemicError) -> EpistemicError {
+    match reread {
+        EpistemicError::Unreachable(_) | EpistemicError::SchemaMismatch { .. } => reread,
+        _ => EpistemicError::Storage(format!(
+            "{what}: refused, and reading why failed ({reread}); nothing was committed: {err}"
+        )),
+    }
 }
 
 /// Refuses an evidence list that names one id more than once, worded for `verb`.
@@ -1229,15 +1365,10 @@ fn refused(refusal: Option<String>) -> Result<()> {
     refusal.map_or(Ok(()), |m| Err(EpistemicError::InvalidInput(m)))
 }
 
-/// The retract cap's verdict on the tier `read` returned for belief `id`: within
-/// `cap` is allowed; above it, or a tier the actor cannot read, is an invariant-7
-/// refusal; a failed read is returned as it is.
-pub(super) fn cap_verdict(
-    id: &MemId,
-    read: Result<Option<Entrenchment>>,
-    cap: Entrenchment,
-) -> Result<()> {
-    match read? {
+/// The retract cap's verdict on belief `id`, which the actor sees at `tier`: within `cap`
+/// is allowed; above it, or with no readable tier, is an invariant-7 refusal.
+pub(super) fn cap_verdict(id: &MemId, tier: Option<Entrenchment>, cap: Entrenchment) -> Result<()> {
+    match tier {
         None => Err(EpistemicError::EntrenchmentViolation(format!(
             "cannot retract {}: its entrenchment is not readable as this actor",
             id.0

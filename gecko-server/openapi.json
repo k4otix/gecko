@@ -12579,7 +12579,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "409": {
             "content": {
@@ -13079,7 +13079,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "409": {
             "content": {
@@ -13941,7 +13941,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "409": {
             "content": {
@@ -14081,7 +14081,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "409": {
             "content": {
@@ -14221,7 +14221,7 @@
                 }
               }
             },
-            "description": "DATABASE_NOT_FOUND"
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
           },
           "409": {
             "content": {

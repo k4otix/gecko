@@ -12,9 +12,7 @@ use gecko_extension_api::{
     EpistemicError, GraphValue, MemId, RowCountMismatch, RunContext, SupersedeMode, Superseded,
 };
 
-use super::beliefs::{
-    BeliefOps, backticked, name_missing_evidence, name_missing_provenance, validate_evidence,
-};
+use super::beliefs::{BeliefOps, WrittenBelief, backticked, validate_evidence};
 use super::{MemWriter, Result, mint};
 use crate::belief_edge::BeliefEdgeRegistry;
 use crate::tql;
@@ -124,11 +122,23 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
                 .await,
         );
         // AUTHORITATIVE: the belief and every edge commit together or not at all.
-        self.writer.graph.write(&ops).await.map_err(|e| {
-            let e = name_missing_evidence(e, derivation, &id, evidence);
-            let e = name_missing_provenance(e, &provenance, &id);
-            name_failing_edge(e, first_edge, &decls, edges)
-        })?;
+        if let Err(e) = self.writer.graph.write(&ops).await {
+            let written = WrittenBelief {
+                id: &id,
+                evidence,
+                derivation,
+                provenance: &provenance,
+                edges: Some(WrittenEdges {
+                    first: first_edge,
+                    decls: &decls,
+                    edges,
+                }),
+            };
+            return Err(self
+                .writer
+                .explain_belief_write(e, &ctx.actor, &written)
+                .await);
+        }
         Ok(id)
     }
 
@@ -158,7 +168,6 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
             .await?;
 
         // Every domain edge `old` carries is either written again or named as dropped.
-        // A belief the caller cannot see reads no edge, so it gets the usual refusal.
         let uncovered = self
             .writer
             .domain_edge_relations(&old, &ctx.actor)
@@ -201,32 +210,42 @@ impl BeliefEdgeWriter for BoundEdgeWriter {
                 .map(|(decl, edge)| tql::belief_edge_op(decl, &new_id, edge)),
         );
         // AUTHORITATIVE: the successor, its edges and the lineage commit together.
+        let written = WrittenBelief {
+            id: &new_id,
+            evidence,
+            derivation,
+            provenance: &provenance,
+            edges: Some(WrittenEdges {
+                first: first_edge,
+                decls: &decls,
+                edges,
+            }),
+        };
         self.writer
-            .commit_supersede(ctx, &old, &plan, &new_id, ops, reason, carry, |e| {
-                let e = name_missing_evidence(e, derivation, &new_id, evidence);
-                let e = name_missing_provenance(e, &provenance, &new_id);
-                name_failing_edge(e, first_edge, &decls, edges)
-            })
+            .commit_supersede(ctx, &old, &plan, &written, ops, reason, carry)
             .await
     }
 }
 
-/// Rewrites a row-count mismatch on an edge op (index `first_edge` onward) into an
-/// error naming that edge's relation and each role's key value; any other error is
-/// returned unchanged.
-fn name_failing_edge(
-    err: EpistemicError,
-    first_edge: usize,
-    decls: &[&BeliefEdgeDecl],
-    edges: &[BeliefEdge],
-) -> EpistemicError {
+/// The domain edges a belief write carried, each with its declaration, the op of the
+/// first at index `first` and the rest after it.
+pub(super) struct WrittenEdges<'a> {
+    pub(super) first: usize,
+    pub(super) decls: &'a [&'a BeliefEdgeDecl],
+    pub(super) edges: &'a [BeliefEdge],
+}
+
+/// Rewrites a row-count mismatch on the op of one of the edges `written` into an error
+/// naming that edge's relation and each role's key value; any other error is returned
+/// unchanged.
+pub(super) fn name_failing_edge(err: EpistemicError, written: &WrittenEdges<'_>) -> EpistemicError {
     let Some(m) = RowCountMismatch::from_error(&err) else {
         return err;
     };
-    let Some(i) = m.op.checked_sub(first_edge) else {
+    let Some(i) = m.op.checked_sub(written.first) else {
         return err;
     };
-    let (Some(decl), Some(edge)) = (decls.get(i), edges.get(i)) else {
+    let (Some(decl), Some(edge)) = (written.decls.get(i), written.edges.get(i)) else {
         return err;
     };
     let players = decl

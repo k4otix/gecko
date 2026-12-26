@@ -11,8 +11,8 @@ use mem_gecko::MemWriter;
 
 use super::support::{
     Fixture, all_validity_rows, assert_at, belief, belief_ids, belief_state, belief_vis, closed_at,
-    ctx_at, dt, late_world_change, observe_as, recall_as_of, retractions_of, rewrite_rows,
-    storage_msg, supersessions_of, tql_dt, validity_rows,
+    ctx_at, dt, late_world_change, observe_as, recall_as_of, refusal_msg, retractions_of,
+    rewrite_rows, storage_msg, supersessions_of, tql_dt, validity_rows,
 };
 
 // ── Reads over intervals, and the link op's guards ───────────────────────────
@@ -117,7 +117,7 @@ async fn a_world_change_outside_the_old_window_is_refused_and_commits_nothing() 
         (&ended, "2026-03-01T00:00:00Z"),
         (&ended, "2026-02-01T00:00:00Z"),
     ] {
-        let msg = storage_msg(
+        let msg = refusal_msg(
             w.supersede(
                 &ctx_at("agent-1", dt(eff)),
                 old.clone(),
@@ -285,13 +285,13 @@ async fn the_skew_refusal_does_not_reveal_an_invisible_belief() {
     let retract = |id: MemId| {
         let early = &early;
         let ctx = &ctx;
-        async move { storage_msg(early.retract(ctx, id, None).await.expect_err("refused")) }
+        async move { refusal_msg(early.retract(ctx, id, None).await.expect_err("refused")) }
     };
     let supersede = |id: MemId| {
         let early = &early;
         let ctx = &ctx;
         async move {
-            storage_msg(
+            refusal_msg(
                 early
                     .supersede(
                         ctx,

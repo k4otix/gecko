@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::ids::MemId;
+
 /// Errors surfaced by the epistemic write/read path and the embedder.
 #[derive(Debug, Error)]
 pub enum EpistemicError {
@@ -30,6 +32,26 @@ pub enum EpistemicError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// The write named ids that match nothing its caller can see. A hidden id and a
+    /// missing one read alike. `field` is the writer's name for the input, `resource`
+    /// the type the ids must have.
+    #[error("not found: {message}")]
+    NotFound {
+        field: &'static str,
+        resource: &'static str,
+        ids: MissingIds,
+        message: String,
+    },
+
+    /// The write cannot act on what the caller named in `field`, though the caller can
+    /// see it. `ended` says how the belief ended, when that is why.
+    #[error("invalid input: {message}")]
+    Refused {
+        field: &'static str,
+        message: String,
+        ended: Option<EndedBelief>,
+    },
+
     /// Invariant 7: a lower-entrenchment belief attempted to supersede a
     /// higher-entrenchment one. The write is rejected and nothing is committed —
     /// an `llm`/`inferred` synthesis is structurally forbidden from overwriting an
@@ -47,6 +69,60 @@ pub enum EpistemicError {
     SchemaMismatch {
         label: Option<String>,
         message: String,
+    },
+}
+
+/// The ids a write named that its caller cannot use: at least one, in the caller's
+/// order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingIds {
+    first: MemId,
+    rest: Vec<MemId>,
+}
+
+impl MissingIds {
+    /// The one id `id`.
+    pub fn one(id: MemId) -> Self {
+        Self {
+            first: id,
+            rest: Vec::new(),
+        }
+    }
+
+    /// `ids` in order, or `None` when there are none.
+    pub fn from_ids(ids: Vec<MemId>) -> Option<Self> {
+        let mut ids = ids.into_iter();
+        Some(Self {
+            first: ids.next()?,
+            rest: ids.collect(),
+        })
+    }
+
+    /// The first id.
+    pub fn first(&self) -> &MemId {
+        &self.first
+    }
+
+    /// Every id, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &MemId> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+}
+
+/// A belief that is not current, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedBelief {
+    pub id: MemId,
+    pub state: EndedState,
+}
+
+/// How a belief ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndedState {
+    Retracted,
+    /// Replaced; `successor` is its latest one the caller can see, if any.
+    Superseded {
+        successor: Option<MemId>,
     },
 }
 

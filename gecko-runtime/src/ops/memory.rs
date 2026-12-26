@@ -216,20 +216,6 @@ pub struct RestsOnOutcome {
     pub assumptions: Vec<String>,
 }
 
-/// Refuses an empty id in `field`.
-fn non_empty_ids<'a>(
-    field: &str,
-    ids: impl IntoIterator<Item = &'a String>,
-) -> Result<(), RuntimeError> {
-    if ids.into_iter().any(|id| id.is_empty()) {
-        return Err(RuntimeError::InvalidInput {
-            field: field.to_string(),
-            message: format!("{field} must not hold an empty id"),
-        });
-    }
-    Ok(())
-}
-
 fn mem_ids(ids: Vec<String>) -> Vec<MemId> {
     ids.into_iter().map(MemId::new).collect()
 }
@@ -351,7 +337,6 @@ impl MemSession {
     pub async fn derive(&self, opts: DeriveOpts) -> Result<DeriveOutcome, RuntimeError> {
         self.check_method(opts.method)?;
         non_blank("text", &opts.text)?;
-        non_empty_ids("evidence", &opts.evidence)?;
         let req = DeriveRequest::new(
             opts.text,
             mem_ids(opts.evidence),
@@ -379,7 +364,6 @@ impl MemSession {
         if let SupersedeTier::Method(method) = opts.tier {
             self.check_method(method)?;
         }
-        non_empty_ids("old", [&opts.old])?;
         non_blank("text", &opts.text)?;
         let req = SupersedeRequest::new(
             MemId::new(opts.old),
@@ -409,7 +393,6 @@ impl MemSession {
 
     /// Opens an anomaly over claims that cannot all hold.
     pub async fn contest(&self, opts: ContestOpts) -> Result<ContestOutcome, RuntimeError> {
-        non_empty_ids("claims", &opts.claims)?;
         let req = ContestRequest::new(mem_ids(opts.claims))?;
         let writer = MemWriter::without_embedder(self.store("contesting").await?);
         let ctx = self.context(opts.source);
@@ -428,7 +411,6 @@ impl MemSession {
     /// Withdraws a belief, within the stricter of `max_entrenchment` and the handle's
     /// write policy.
     pub async fn retract(&self, opts: RetractOpts) -> Result<RetractOutcome, RuntimeError> {
-        non_empty_ids("id", [&opts.id])?;
         let req = RetractRequest::new(MemId::new(opts.id), opts.reason)?;
         let writer = self.writer("retracting").await?;
         let ctx = self.context(opts.source);
@@ -441,8 +423,6 @@ impl MemSession {
 
     /// Records that a belief rests on assumptions.
     pub async fn rests_on(&self, opts: RestsOnOpts) -> Result<RestsOnOutcome, RuntimeError> {
-        non_empty_ids("resting", [&opts.resting])?;
-        non_empty_ids("assumptions", &opts.assumptions)?;
         let req = RestsOnRequest::new(MemId::new(opts.resting), mem_ids(opts.assumptions))?;
         let writer = MemWriter::without_embedder(self.store("recording rests_on").await?);
         let ctx = self.context(opts.source);
@@ -538,14 +518,16 @@ mod tests {
         assert_eq!(serde_json::to_value(&sup).unwrap()["mode"], "correction");
     }
 
-    /// An empty `rests_on` id is refused in the runtime's own wording, naming its field.
+    /// A blank `rests_on` id is refused on its field, before any connection is tried.
+    ///
+    /// catches: a blank id reported as a lost server, or on the wrong field.
     #[tokio::test]
-    async fn rests_on_empty_ids_use_the_runtime_wording() {
+    async fn a_blank_id_is_refused_before_connecting() {
         let s = runtime_at("127.0.0.1:1", GeckoConfig::default())
             .database("d")
             .mem_session();
         for (resting, assumptions, field) in [
-            ("", vec!["b".to_string()], "resting"),
+            (" ", vec!["b".to_string()], "resting"),
             ("a", vec![String::new()], "assumptions"),
         ] {
             let err = s
@@ -559,7 +541,7 @@ mod tests {
             match err {
                 RuntimeError::InvalidInput { field: f, message } => {
                     assert_eq!(f, field);
-                    assert_eq!(message, format!("{field} must not hold an empty id"));
+                    assert_eq!(message, format!("{field} must not hold a blank id"));
                 }
                 other => panic!("{other:?}"),
             }

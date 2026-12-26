@@ -7,8 +7,8 @@ use gecko_extension_api::{
 
 use super::reads_timeline::{first_page, timeline_as};
 use super::support::{
-    Fixture, belief, belief_count, belief_ent, belief_state, belief_unscoped, belief_vis, ctx_at,
-    dt, observe_as, rewrite_rows, storage_msg, supersessions_of, visibility_of,
+    Fixture, assert_at, belief, belief_count, belief_ent, belief_state, belief_unscoped,
+    belief_vis, ctx_at, dt, observe_as, refusal_msg, rewrite_rows, supersessions_of, visibility_of,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -245,7 +245,7 @@ async fn superseding_another_agents_private_belief_is_refused_and_commits_nothin
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.supersede(
             &ctx_at("agent-b", at),
             private.clone(),
@@ -302,7 +302,7 @@ async fn superseding_another_agents_private_user_stated_belief_reports_not_visib
         .await
         .map(|s| s.id)
         .expect_err("another agent's private belief cannot be superseded");
-    let msg = storage_msg(err);
+    let msg = refusal_msg(err);
     for want in [
         private.0.as_str(),
         "not a current belief visible to the caller",
@@ -375,7 +375,7 @@ async fn contesting_another_agents_private_belief_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.contest(&b, &[own.clone(), private.clone()])
             .await
             .expect_err("another agent's private belief cannot be contested"),
@@ -411,7 +411,7 @@ async fn deriving_from_another_agents_private_belief_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
             belief("b's derived belief", 0.5),
@@ -454,7 +454,7 @@ async fn deriving_from_another_agents_episode_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
             belief("b's belief from a's episode", 0.5),
@@ -801,5 +801,80 @@ async fn a_team_belief_with_no_stored_tier_inherits_team() {
     .await
     .unwrap();
     assert_eq!(visibility_of(&fx, &new).await, "team");
+    fx.drop_db().await;
+}
+
+/// catches: naming every id sent, or losing the caller's order.
+#[tokio::test]
+async fn evidence_names_only_the_ids_at_fault_in_order() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let at = "2026-01-01T00:00:00Z";
+    let hidden = assert_at(&w, "agent-a", at, "a's private evidence").await;
+    let own = assert_at(&w, "agent-b", at, "b's evidence").await;
+    let missing = MemId::new("mem/bel/NOPE");
+
+    let err = w
+        .assert_belief(
+            &ctx_at("agent-b", dt(at)),
+            belief("b's derived belief", 0.5),
+            &[hidden.clone(), own.clone(), missing.clone()],
+            DerivationMethod::LlmSynthesis,
+        )
+        .await
+        .expect_err("two of the three ids cannot be evidence");
+    let EpistemicError::NotFound {
+        field,
+        resource,
+        ids,
+        ..
+    } = err
+    else {
+        panic!("expected NotFound, got {err:?}");
+    };
+    assert_eq!((field, resource), ("evidence", "memory-item"));
+    assert_eq!(ids.iter().collect::<Vec<_>>(), [&hidden, &missing]);
+    let stored = fx
+        .raw_fetch(r#"match $b isa belief, has title "b's derived belief"; fetch { "k": "x" };"#)
+        .await;
+    assert!(stored.is_empty(), "no belief was committed");
+    fx.drop_db().await;
+}
+
+/// An episode is a memory item, so it can be evidence, but it is no belief.
+///
+/// catches: a lookup looser than the write it explains.
+#[tokio::test]
+async fn contesting_an_episode_names_it() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let at = dt("2026-01-01T00:00:00Z");
+    let own = assert_at(&w, "agent-b", "2026-01-01T00:00:00Z", "b's claim").await;
+    let episode = w
+        .observe(
+            &ctx_at("agent-b", at),
+            EpisodeDraft {
+                text: "b's observation".into(),
+                event_time: at,
+                ingest_time: at,
+            },
+        )
+        .await
+        .unwrap();
+    let err = w
+        .contest(&ctx_at("agent-b", at), &[own, episode.clone()])
+        .await
+        .expect_err("an episode is not a claim");
+    let EpistemicError::NotFound {
+        field,
+        resource,
+        ids,
+        ..
+    } = err
+    else {
+        panic!("expected NotFound, got {err:?}");
+    };
+    assert_eq!((field, resource), ("claims", "belief"));
+    assert_eq!(ids.iter().collect::<Vec<_>>(), [&episode]);
     fx.drop_db().await;
 }
