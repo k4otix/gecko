@@ -168,6 +168,36 @@ async fn a_hidden_near_duplicate_is_not_told_of() {
     .await;
 }
 
+/// catches: a draft that is refused, answered with what resembles it instead of its refusal.
+#[tokio::test]
+async fn a_refused_draft_is_not_compared() {
+    with_ledger(async |db| {
+        seed(db, &[("same", 1.0)]).await;
+        let ledger = db.ledger_with(&[]);
+        let ctx = agent("a");
+        let certain = Draft {
+            confidence: Some(1.0),
+            ..draft(&ctx, QUERY, &[])
+        };
+        for (case, refused, expected) in [
+            (
+                "evidence that is not there",
+                draft(&ctx, QUERY, &[&mem("nowhere")]),
+                Refusal::NotFound("evidence", "nowhere"),
+            ),
+            (
+                "certain without a receipt",
+                certain,
+                Refusal::Invalid("confidence"),
+            ),
+        ] {
+            let err = ledger.assert_request(&ctx, request(refused)).await;
+            expected.assert_is(case, &err.unwrap_err());
+        }
+    })
+    .await;
+}
+
 /// catches: an embedder whose similarities mean nothing holding back a belief.
 #[tokio::test]
 async fn a_stand_in_embedder_finds_no_near_duplicates() {

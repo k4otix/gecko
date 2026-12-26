@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gecko_extension_api::ledger::{ActorClass, Audience, Method, RecallRequest, Tier};
-use gecko_extension_api::{Chunk, EpistemicError, MemId, RunContext};
+use gecko_extension_api::{Chunk, Embedder, EpistemicError, MemId, RunContext};
 use gecko_ledger::{Ledger, MAX_CHUNKS, Thresholds};
 
 use crate::common::angle::{AngleEmbedder, MODEL, QUERY};
@@ -155,6 +155,79 @@ async fn a_recall_ranks_by_similarity_with_a_small_boost() {
     .await;
 }
 
+/// Embeds every text as the one vector it holds.
+struct Constant(Vec<f32>);
+
+impl Embedder for Constant {
+    fn model_id(&self) -> &str {
+        MODEL
+    }
+
+    fn dim(&self) -> usize {
+        self.0.len()
+    }
+
+    fn embed_query(&self, _: &str) -> Result<Vec<f32>, EpistemicError> {
+        Ok(self.0.clone())
+    }
+
+    fn embed_document(&self, _: &str) -> Result<Vec<f32>, EpistemicError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// catches: the belief least like the text left out at the lowest threshold, because the
+/// database's cosine of two opposite vectors can round to just under -1.
+#[tokio::test]
+async fn the_lowest_threshold_admits_an_opposite_vector() {
+    with_ledger(async |db| {
+        // A vector whose cosine with its opposite rounds that way.
+        let mut query = vec![0.0; 1024];
+        query[..6].copy_from_slice(&[
+            0.605_384_65,
+            0.589_200_9,
+            0.572_583_26,
+            -0.061_768_107,
+            0.443_555_33,
+            -0.275_404_07,
+        ]);
+        db.seed(&[Row::Belief(written("opposite", LONG_AGO, None))])
+            .await;
+        db.embed_vectors(MODEL, [("opposite", query.iter().map(|x| -x).collect())])
+            .await;
+
+        let ledger = Ledger::new(db.store.clone(), Some(Arc::new(Constant(query))));
+        let chunks = recall(&ledger, request(1)).await;
+        assert_eq!(ids(&chunks), ["opposite"]);
+        assert_eq!(chunks[0].score, -1.0);
+    })
+    .await;
+}
+
+/// catches: a threshold rounded to the decimals of a query's text, up past a belief that it
+/// admits or down to one that it does not.
+#[tokio::test]
+async fn a_threshold_is_held_to_every_decimal() {
+    with_ledger(async |db| {
+        let similarities = [("under", 0.95002), ("between", 0.95005), ("over", 0.95008)];
+        let rows: Vec<Row<'_>> = similarities
+            .iter()
+            .map(|(id, _)| Row::Belief(written(id, LONG_AGO, None)))
+            .collect();
+        db.seed(&rows).await;
+        db.embed(MODEL, &similarities).await;
+
+        for (threshold, expected) in [(0.95006, &["over"][..]), (0.95004, &["over", "between"])] {
+            let ledger = db
+                .ledger_with(&[])
+                .with_thresholds(Thresholds::new(threshold, 1.0).unwrap());
+            let chunks = recall(&ledger, request(MAX_CHUNKS)).await;
+            assert_eq!(ids(&chunks), expected, "at least {threshold}");
+        }
+    })
+    .await;
+}
+
 /// catches: a cut made before the filters, by the search or by the walk down its order, which
 /// returns nothing when enough beliefs that do not answer rank first.
 #[tokio::test]
@@ -195,6 +268,40 @@ async fn a_match_behind_many_that_do_not_answer_is_found() {
         )
         .await;
         assert_eq!(ids(&chunks), ["far", "farther"]);
+    })
+    .await;
+}
+
+/// catches: an answer the most similar matches settle that comes back empty or out of order,
+/// or that is taken from the least similar matches.
+#[tokio::test]
+async fn the_most_similar_of_many_settle_a_recall() {
+    with_ledger(async |db| {
+        // With the four below them, more than the 512 a recall reads first.
+        let others: Vec<String> = (0..600).map(|i| format!("other-{i:03}")).collect();
+        let mut rows: Vec<Row<'_>> = others
+            .iter()
+            .map(|id| Row::Belief(written(id, LONG_AGO, None)))
+            .collect();
+        for id in ["first", "second", "third", "least"] {
+            rows.push(Row::Belief(written(id, LONG_AGO, None)));
+        }
+        // New and certain: 0.87 + 0.05 is past "second" and short of "first".
+        rows.push(Row::Belief(written("boosted", RUN_TIME, Some(1.0))));
+        db.seed(&rows).await;
+        let mut similarities: Vec<(&str, f64)> =
+            others.iter().map(|id| (id.as_str(), 0.5)).collect();
+        similarities.extend([
+            ("first", 0.95),
+            ("second", 0.9),
+            ("third", 0.8),
+            ("boosted", 0.87),
+            ("least", 0.1),
+        ]);
+        db.embed(MODEL, &similarities).await;
+
+        let chunks = recall(&db.ledger_with(&[]), request(4)).await;
+        assert_eq!(ids(&chunks), ["first", "boosted", "second", "third"]);
     })
     .await;
 }

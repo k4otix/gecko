@@ -971,4 +971,7 @@ moves it back.
   settle the answer, for example because most of them are hidden from the reader.
 - **The watermark counts writes the reader cannot see.** Who polls it learns that something
   changed, not what.
+- **A reader can tell that something hidden exists.** Provenance shows a derivation with no
+  sources when every source is hidden from the reader, so it tells that the belief cites
+  something. A belief whose successor is hidden is still shown as "superseded".
 - **A blast radius preview lists at most 500 beliefs,** with the total and a flag beside them.
