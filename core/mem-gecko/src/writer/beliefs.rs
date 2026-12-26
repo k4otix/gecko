@@ -459,13 +459,12 @@ impl MemWriter {
             Err(reread) => return reread_failed(&err, what, reread),
         };
         let unmatched = |ids: &[&MemId]| {
-            let ids: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
             format!(
                 "{what} matched {} row(s): no {} visible to the caller matches one of [{}]; \
                  nothing was committed",
                 m.got,
                 kind.noun(),
-                ids.join(", ")
+                backticked(ids.iter().map(|id| &id.0))
             )
         };
         for (field, ids) in inputs {
@@ -1192,7 +1191,7 @@ impl MemWriter {
     ) -> EpistemicError {
         match self.refusal_reason(id, actor, written).await {
             Ok(why) => refusal(&err, verb, field, id, why),
-            Err(reread) => reread_failed(&err, &format!("{verb} of {}", id.0), reread),
+            Err(reread) => reread_failed(&err, &format!("{verb} of `{}`", id.0), reread),
         }
     }
 
@@ -1248,11 +1247,11 @@ fn domain_edge_refusal(old: &MemId, relations: &BTreeSet<String>) -> EpistemicEr
     ))
 }
 
-/// `relations` in backticks, comma-separated, in iteration order.
-pub(super) fn backticked<'a>(relations: impl IntoIterator<Item = &'a String>) -> String {
-    relations
+/// `names` in backticks, comma-separated, in iteration order.
+pub(super) fn backticked<'a>(names: impl IntoIterator<Item = &'a String>) -> String {
+    names
         .into_iter()
-        .map(|rel| format!("`{rel}`"))
+        .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1273,7 +1272,7 @@ fn not_visible(verb: &str, field: &'static str, id: &MemId) -> EpistemicError {
         resource: tql::IdKind::Belief.label(),
         ids: MissingIds::one(id.clone()),
         message: format!(
-            "{verb} of {}: not a current belief visible to the caller; nothing was committed",
+            "{verb} of `{}`: not a current belief visible to the caller; nothing was committed",
             id.0
         ),
     }
@@ -1289,7 +1288,7 @@ fn refusal(
     id: &MemId,
     why: Refusal,
 ) -> EpistemicError {
-    let worded = |reason: String| format!("{verb} of {}: {reason}; nothing was committed", id.0);
+    let worded = |reason: String| format!("{verb} of `{}`: {reason}; nothing was committed", id.0);
     let raced = |reason: String| {
         EpistemicError::Storage(format!("{}: {}", worded(reason), storage_words(err)))
     };
