@@ -1305,3 +1305,11 @@ nothing converts one into the other.
 - **A replaced belief whose successor carries an extension's edge cannot be brought back.**
   The withdrawal would have to end that successor, and its edge with it.
 - **A retraction does not stop the same text being asserted again,** by an agent either.
+- **A recall over embeddings compares its text with every embedded belief.** The vector index
+  leaves out matches when there are many and does not say so, so the ledger does not ask it to
+  choose. The cost grows with the number of beliefs; `spikes/ledger-probe/README.md` has the
+  times. A recall reads every match, and not only the most similar ones, when those cannot
+  settle the answer, for example because most of them are hidden from the reader.
+- **The watermark counts writes the reader cannot see.** Who polls it learns that something
+  changed, not what.
+- **A blast radius preview lists at most 500 beliefs,** with the total and a flag beside them.
