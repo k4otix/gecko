@@ -12,12 +12,13 @@ tags: [cyber, detection]
 Asserts that the detection `logic_id` (a concept id in this bundle) detects the ATT&CK
 technique `technique_id` (an ATT&CK id such as `T1059.001`, not a concept id).
 
-- `method` says how you know it: `human-assertion`, `external-tool`, and so on. Over MCP an
-  agent's run may claim only `llm-synthesis` or `external-tool`.
-- `confidence` is in `[0.0, 1.0]`.
+- `method` says how you know it: `human-assertion`, `external-tool` or `llm-synthesis`. Only a
+  run started with `--as-human` names it, and must. An agent's run leaves it out: the claim is
+  `external-tool` when its evidence cites a successful tool call, `llm-synthesis` otherwise.
+- `confidence` is in `[0.0, 1.0]`, and below `1.0` for `llm-synthesis`.
 - `evidence`, optional, lists memory ids that back the claim.
-- `visibility`, optional, says who may see the claim: `private` (the default), `team` or
-  `shared`. Coverage and blindness count only the claims the reader may see.
+- `visibility`, optional, says who may see the claim: `private` (the default) or `team`.
+  Coverage and blindness count only the claims the reader may see.
 
 The reply's `belief_id` is what `playbooks/withdraw_claim` takes to withdraw the claim.
 

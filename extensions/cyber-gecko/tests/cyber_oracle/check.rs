@@ -139,7 +139,7 @@ pub async fn run_case_digest(
     settle(outcome, fault)
 }
 
-fn mismatch<T: std::fmt::Debug>(what: &str, got: &T, want: &T, g: &GenGraph) -> CaseError {
+pub fn mismatch<T: std::fmt::Debug>(what: &str, got: &T, want: &T, g: &GenGraph) -> CaseError {
     CaseError::Fail(format!(
         "{what}:\n  live:      {got:?}\n  evaluator: {want:?}\n  graph: {g:?}"
     ))
@@ -153,8 +153,10 @@ async fn case(db: &Db, g: &GenGraph) -> Result<Digest, CaseError> {
         )));
     }
     db.reset().await?;
+    db.init().await?;
     db.insert_structure(g).await?;
-    db.write_claims(g).await?;
+    let claims = db.write_claims(g).await?;
+    let verdicts = db.write_verdicts(g, &claims).await?;
     db.retire_after_claims(g).await?;
 
     let e = Eval::new(g);
@@ -235,6 +237,8 @@ async fn case(db: &Db, g: &GenGraph) -> Result<Digest, CaseError> {
         }
         digest.insert(format!("recommend {actor}"), format!("{got:?}"));
     }
+
+    crate::workbench::check(&store, g, &claims, &verdicts, &mut digest).await?;
 
     let agents = store
         .read(

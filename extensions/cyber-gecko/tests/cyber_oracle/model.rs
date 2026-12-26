@@ -1,5 +1,5 @@
 //! The reference evaluator: what every cyber read should return for a generated
-//! graph, written from the rules in the design's "The reference evaluator" section.
+//! graph, written from what each read is documented to answer.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,7 +9,6 @@ use cyber_gecko::detect::{
     RetiredTechnique, StaleComponent, SubTechniqueCount, TacticCoverage, UndetectedTechnique,
     UnfixableClaim, UnfixableReason,
 };
-use gecko_extension_api::Visibility;
 
 use crate::graph::*;
 use crate::now;
@@ -23,16 +22,7 @@ pub type ClaimKey = (String, String);
 
 // ── claim timelines ─────────────────────────────────────────────────────────────
 
-/// One belief-validity row: world time `[valid_from, valid_to)`, currently believed
-/// while `recorded_to` is absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Interval {
-    pub valid_from: DateTime<Utc>,
-    pub valid_to: Option<DateTime<Utc>>,
-    pub recorded_to: Option<DateTime<Utc>>,
-}
-
-/// The write after a claim's assert.
+/// How a belief ends after it was asserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowUp {
     Retract,
@@ -40,91 +30,147 @@ pub enum FollowUp {
     WorldChange { eff: DateTime<Utc> },
 }
 
-/// The writes that give claim `i` its state.
+/// The ending of a belief, and its withdrawal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ending {
+    pub at: DateTime<Utc>,
+    pub how: FollowUp,
+    pub withdrawn_at: Option<DateTime<Utc>>,
+}
+
+/// The writes that give a claim or a verdict its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimWrites {
+pub struct BeliefModel {
     pub stamp: DateTime<Utc>,
     pub valid_from: DateTime<Utc>,
     pub valid_to: Option<DateTime<Utc>>,
-    pub follow_up: Option<(DateTime<Utc>, FollowUp)>,
+    pub ending: Option<Ending>,
 }
 
-/// The writes of claim `i` in `state`: asserted at `NOW − 3h + 20s·i`, followed up
-/// 10 s later.
-pub fn claim_times(i: usize, state: ClaimState) -> ClaimWrites {
-    let h = Duration::hours(1);
-    let stamp = now() - h * 3 + Duration::seconds(20 * i as i64);
-    let later = stamp + Duration::seconds(10);
-    let (valid_from, valid_to) = match state {
-        ClaimState::Holding { bounded: true } => (now() - h * 2, Some(now() + h)),
-        ClaimState::Future => (now() + h, None),
-        ClaimState::Expired => (now() - h * 2, Some(now() - h)),
-        _ => (now() - h * 2, None),
-    };
-    let follow_up = match state {
-        ClaimState::Retracted => Some((later, FollowUp::Retract)),
-        ClaimState::Corrected => Some((later, FollowUp::Correct)),
-        ClaimState::WorldChangePast => Some((later, FollowUp::WorldChange { eff: now() - h })),
-        ClaimState::WorldChangeFuture => Some((later, FollowUp::WorldChange { eff: now() + h })),
-        _ => None,
-    };
-    ClaimWrites {
-        stamp,
-        valid_from,
-        valid_to,
-        follow_up,
+/// The world time of a read, and the recorded time it is limited to, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    pub valid: DateTime<Utc>,
+    pub recorded: Option<DateTime<Utc>>,
+}
+
+/// World time `valid`, by all that is recorded.
+pub fn present(valid: DateTime<Utc>) -> Point {
+    Point {
+        valid,
+        recorded: None,
     }
 }
 
-/// A claim belief's validity rows after its writes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimModel {
-    pub rows: Vec<Interval>,
-}
+/// How long after its assert a claim is ended, and how long after that the ending is
+/// withdrawn.
+const CLAIM_STEP: i64 = 5;
 
-impl ClaimModel {
-    pub fn new(i: usize, state: ClaimState) -> ClaimModel {
-        let w = claim_times(i, state);
-        let mut rows = vec![Interval {
-            valid_from: w.valid_from,
-            valid_to: w.valid_to,
-            recorded_to: None,
-        }];
-        if let Some((t, follow_up)) = w.follow_up {
-            let mut added = Vec::new();
-            for r in rows.iter_mut().filter(|r| r.recorded_to.is_none()) {
-                match follow_up {
-                    // A world change keeps the part of each row before `eff`, leaves a
-                    // row that ends by `eff`, and closes a row that starts at or after
-                    // it.
-                    FollowUp::WorldChange { eff } if r.valid_from < eff => {
-                        if r.valid_to.is_none_or(|end| end > eff) {
-                            r.recorded_to = Some(t);
-                            added.push(Interval {
-                                valid_from: r.valid_from,
-                                valid_to: Some(eff),
-                                recorded_to: None,
-                            });
-                        }
-                    }
-                    _ => r.recorded_to = Some(t),
-                }
+impl BeliefModel {
+    /// The writes of claim `i` in `state`: asserted at `NOW − 3h + 20s·i`, ended 5 s later,
+    /// and the ending withdrawn 5 s after that.
+    pub fn claim(i: usize, state: ClaimState) -> BeliefModel {
+        let h = Duration::hours(1);
+        let stamp = now() - h * 3 + Duration::seconds(20 * i as i64);
+        let (valid_from, valid_to) = match state {
+            ClaimState::Holding { bounded: true } => (now() - h * 2, Some(now() + h)),
+            ClaimState::Future => (now() + h, None),
+            ClaimState::Expired => (now() - h * 2, Some(now() - h)),
+            _ => (now() - h * 2, None),
+        };
+        let how = match state {
+            ClaimState::Holding { .. } | ClaimState::Future | ClaimState::Expired => None,
+            ClaimState::Retracted | ClaimState::RetractionWithdrawn => Some(FollowUp::Retract),
+            ClaimState::Corrected | ClaimState::CorrectionWithdrawn => Some(FollowUp::Correct),
+            ClaimState::WorldChangePast | ClaimState::WorldChangeWithdrawn => {
+                Some(FollowUp::WorldChange { eff: now() - h })
             }
-            rows.extend(added);
+            ClaimState::WorldChangeFuture => Some(FollowUp::WorldChange { eff: now() + h }),
+        };
+        let withdrawn = matches!(
+            state,
+            ClaimState::RetractionWithdrawn
+                | ClaimState::CorrectionWithdrawn
+                | ClaimState::WorldChangeWithdrawn
+        );
+        let step = Duration::seconds(CLAIM_STEP);
+        BeliefModel {
+            stamp,
+            valid_from,
+            valid_to,
+            ending: how.map(|how| Ending {
+                at: stamp + step,
+                how,
+                withdrawn_at: withdrawn.then(|| stamp + step * 2),
+            }),
         }
-        ClaimModel { rows }
     }
 
-    /// Whether a currently believed row contains `NOW`.
-    pub fn holds_at_now(&self) -> bool {
-        self.holds_at(now())
+    /// The writes of verdict `i` in `state`: asserted at `NOW − 2h + 20s·i`, after every
+    /// claim, its assumptions declared 2 s later, ended 4 s later, its assumptions
+    /// withdrawn 8 s later and its ending 10 s later.
+    pub fn verdict(i: usize, state: VerdictState) -> BeliefModel {
+        let h = Duration::hours(1);
+        let stamp = now() - h * 2 + Duration::seconds(20 * i as i64);
+        let valid_from = match state {
+            VerdictState::Old => now() - h * 5,
+            VerdictState::Future => now() + h,
+            _ => stamp,
+        };
+        let ended = matches!(
+            state,
+            VerdictState::Retracted | VerdictState::RetractionWithdrawn
+        );
+        BeliefModel {
+            stamp,
+            valid_from,
+            valid_to: None,
+            ending: ended.then(|| Ending {
+                at: stamp + Duration::seconds(4),
+                how: FollowUp::Retract,
+                withdrawn_at: (state == VerdictState::RetractionWithdrawn)
+                    .then(|| stamp + Duration::seconds(10)),
+            }),
+        }
     }
 
-    /// Whether a currently believed row contains world time `t`.
-    pub fn holds_at(&self, t: DateTime<Utc>) -> bool {
-        self.rows.iter().any(|r| {
-            r.recorded_to.is_none() && r.valid_from <= t && r.valid_to.is_none_or(|end| end > t)
+    /// When the assumptions of a verdict are declared.
+    pub fn assumed_at(&self) -> DateTime<Utc> {
+        self.stamp + Duration::seconds(2)
+    }
+
+    /// When a verdict's withdrawn assumptions are withdrawn.
+    pub fn unassumed_at(&self) -> DateTime<Utc> {
+        self.stamp + Duration::seconds(8)
+    }
+
+    /// The moment of a claim's or a verdict's history at which it has ended, if it ever
+    /// does, and nothing is withdrawn yet.
+    pub fn before_withdrawals(&self) -> DateTime<Utc> {
+        self.stamp + Duration::seconds(7)
+    }
+
+    /// The ending in force as `p` sees it.
+    pub fn ending_at(&self, p: Point) -> Option<Ending> {
+        self.ending.filter(|e| match p.recorded {
+            None => e.withdrawn_at.is_none(),
+            Some(c) => e.at <= c && e.withdrawn_at.is_none_or(|w| c < w),
         })
+    }
+
+    /// Whether the belief is recorded by `p`, and its window has started.
+    pub fn exists_at(&self, p: Point) -> bool {
+        p.recorded.is_none_or(|c| self.stamp <= c) && self.valid_from <= p.valid
+    }
+
+    /// Whether `p` lies in the window, and no ending in force took the belief from then.
+    pub fn holds_at(&self, p: Point) -> bool {
+        self.exists_at(p)
+            && self.valid_to.is_none_or(|end| p.valid < end)
+            && self.ending_at(p).is_none_or(|e| match e.how {
+                FollowUp::WorldChange { eff } => p.valid < eff,
+                FollowUp::Retract | FollowUp::Correct => false,
+            })
     }
 }
 
@@ -278,10 +324,6 @@ impl<'g> Eval<'g> {
         all.into_iter().map(|(_, _, a)| a).collect()
     }
 
-    fn visible(&self, c: &GenClaim, actor: &str) -> bool {
-        c.visibility != Visibility::Private || WRITERS[c.writer] == actor
-    }
-
     /// The claims holding at `NOW` (visible to `actor` when one is given), keyed by
     /// (logic, technique), each with its technique's index.
     pub fn claims(&self, actor: Option<&str>) -> BTreeMap<ClaimKey, usize> {
@@ -289,8 +331,8 @@ impl<'g> Eval<'g> {
             .claims
             .iter()
             .enumerate()
-            .filter(|(i, c)| ClaimModel::new(*i, c.state).holds_at(self.at))
-            .filter(|(_, c)| actor.is_none_or(|a| self.visible(c, a)))
+            .filter(|(i, c)| BeliefModel::claim(*i, c.state).holds_at(present(self.at)))
+            .filter(|(_, c)| actor.is_none_or(|a| c.is_visible_to(a)))
             .map(|(_, c)| {
                 (
                     (
@@ -642,7 +684,7 @@ impl<'g> Eval<'g> {
 
 #[cfg(test)]
 mod tests {
-    use gecko_extension_api::Visibility;
+    use gecko_extension_api::ledger::Audience;
 
     use super::*;
 
@@ -708,12 +750,7 @@ mod tests {
         }
     }
 
-    fn claim(
-        writer: usize,
-        technique: usize,
-        visibility: Visibility,
-        state: ClaimState,
-    ) -> GenClaim {
+    fn claim(writer: usize, technique: usize, visibility: Audience, state: ClaimState) -> GenClaim {
         GenClaim {
             writer,
             logic: 0,
@@ -736,7 +773,7 @@ mod tests {
             sensors,
             environments: vec![env(vec![0, 1])],
             logics: 1,
-            claims: vec![claim(0, 0, Visibility::Team, HOLD)],
+            claims: vec![claim(0, 0, Audience::Team, HOLD)],
             ..empty_graph()
         }
     }
@@ -919,22 +956,42 @@ mod tests {
             (ClaimState::Corrected, false),
             (ClaimState::WorldChangePast, false),
             (ClaimState::WorldChangeFuture, true),
+            (ClaimState::RetractionWithdrawn, true),
+            (ClaimState::CorrectionWithdrawn, true),
+            (ClaimState::WorldChangeWithdrawn, true),
         ] {
-            assert_eq!(ClaimModel::new(3, state).holds_at_now(), holds, "{state:?}");
+            let claim = BeliefModel::claim(3, state);
+            assert_eq!(claim.holds_at(present(crate::now())), holds, "{state:?}");
         }
-        let wc = ClaimModel::new(0, ClaimState::WorldChangeFuture);
-        let open: Vec<_> = wc.rows.iter().filter(|r| r.recorded_to.is_none()).collect();
-        assert_eq!(open.len(), 1);
-        assert_eq!(
-            open[0].valid_to,
-            Some(crate::now() + chrono::Duration::hours(1))
-        );
+        let change = BeliefModel::claim(0, ClaimState::WorldChangeFuture);
+        let hour = Duration::hours(1);
+        assert!(!change.holds_at(present(crate::now() + hour)));
+        assert!(change.holds_at(present(crate::now() + hour - Duration::seconds(1))));
+    }
+
+    /// catches: a reference that answers a past recorded time with what is recorded now.
+    #[test]
+    fn a_withdrawn_ending_counts_until_its_withdrawal() {
+        let claim = BeliefModel::claim(0, ClaimState::RetractionWithdrawn);
+        let known = |c: DateTime<Utc>| Point {
+            valid: crate::now(),
+            recorded: Some(c),
+        };
+        let second = Duration::seconds(1);
+        for (c, holds) in [
+            (claim.stamp - second, false),
+            (claim.stamp, true),
+            (claim.before_withdrawals(), false),
+            (crate::now(), true),
+        ] {
+            assert_eq!(claim.holds_at(known(c)), holds, "as recorded by {c}");
+        }
     }
 
     #[test]
     fn private_claim_is_hidden_from_another_actor() {
         let mut g = base(vec![analytic(vec![0], vec![])], vec![]);
-        g.claims[0].visibility = Visibility::Private;
+        g.claims[0].visibility = Audience::Private;
         let e = Eval::new(&g);
         assert_eq!(e.statuses(W0).len(), 2);
         assert!(e.statuses(W1).is_empty());
@@ -986,7 +1043,7 @@ mod tests {
         for sub in g.techniques.iter_mut().skip(1) {
             sub.parent = Some(0);
         }
-        g.claims = vec![claim(0, 1, Visibility::Team, HOLD)];
+        g.claims = vec![claim(0, 1, Audience::Team, HOLD)];
         let gaps = Eval::new(&g).coverage_gaps(W0);
         let parent = &gaps.undetected_techniques[0];
         assert_eq!(parent.concept_id, "oracle/technique/0");

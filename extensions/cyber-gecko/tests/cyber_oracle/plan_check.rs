@@ -1,4 +1,4 @@
-//! `recommend_sources` checked by the properties of a greedy plan (the design's four
+//! `recommend_sources` checked by the properties of a greedy plan (four
 //! required properties), never by restating the planner.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ fn fixes(
         .collect()
 }
 
-/// Checks `got` against the design's four properties, naming the step and the
+/// Checks `got` against the four properties, naming the step and the
 /// property that fails.
 pub fn check_plan(f: &RecommendFacts, got: &SourceRecommendation) -> Result<(), String> {
     let mut added: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -393,7 +393,7 @@ mod tests {
                 writer: 0,
                 logic: 0,
                 technique: 0,
-                visibility: gecko_extension_api::Visibility::Team,
+                visibility: gecko_extension_api::ledger::Audience::Team,
                 state: ClaimState::Holding { bounded: false },
             }],
             ..empty_graph()

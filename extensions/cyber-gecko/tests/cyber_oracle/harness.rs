@@ -4,29 +4,29 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use cyber_gecko::CyberGecko;
-use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, DbError, TlsMode, TypeDbRouter};
 use gecko_engine::db::write_stamp::FixedClock;
-use gecko_extension_api::{
-    ActorId, BeliefDraft, BeliefEdge, BeliefEdgeWriter, DerivationMethod, EpistemicError,
-    EpistemicWriter, GeckoExtension, GraphReader, GraphStore, GraphValue, GraphWrite, MemId,
-    ProvenanceSource, RunContext, SupersedeMode,
+use gecko_extension_api::ledger::{
+    ActorClass, Draft, EdgedEnd, EndRequest, LedgerEdgeWriter, Method,
 };
-use mem_gecko::{BeliefEdgeRegistry, MemGecko, MemWriter};
+use gecko_extension_api::{
+    ActorId, BeliefEdge, EdgeId, EpistemicError, GraphReader, GraphStore, GraphValue, GraphWrite,
+    MemId, ProvenanceSource, RunContext,
+};
+use gecko_ledger::Ledger;
 use tokio::sync::Mutex;
 
+use crate::common;
 use crate::graph::*;
-use crate::model::{FollowUp, claim_times};
+use crate::model::{BeliefModel, FollowUp};
 
-/// A throwaway database with core, mem and cyber schema, and the runtime that drives
+/// A throwaway database with core, ledger and cyber schema, and the runtime that drives
 /// it. Dropping it deletes the database without panicking.
 pub struct Db {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub router: Arc<Mutex<TypeDbRouter>>,
     pub name: String,
-    pub registry: BeliefEdgeRegistry,
 }
 
 /// A router error as the oracle reads it: an unreachable server is an infrastructure
@@ -36,15 +36,6 @@ pub fn db_error(e: DbError) -> EpistemicError {
         DbError::Unreachable(m) => EpistemicError::Unreachable(m),
         other => EpistemicError::Storage(other.to_string()),
     }
-}
-
-/// The belief-edge registry of core, mem and cyber.
-pub fn registry() -> BeliefEdgeRegistry {
-    BeliefEdgeRegistry::from_extensions(
-        CORE_SCHEMA,
-        &[mem_gecko::extension(), cyber_gecko::extension()],
-    )
-    .expect("belief-edge registry")
 }
 
 /// A multi-thread runtime for one test.
@@ -70,7 +61,7 @@ pub fn router(address: &str, database: &str) -> TypeDbRouter {
 }
 
 impl Db {
-    /// Creates `cyberoracle_<uuid>` and applies core, mem and cyber schema.
+    /// Creates `cyberoracle_<uuid>` and applies core, ledger and cyber schema.
     pub fn create() -> Db {
         let name = format!("cyberoracle_{}", uuid::Uuid::new_v4().simple());
         // The guard exists before the first schema apply creates the database, so a
@@ -79,20 +70,12 @@ impl Db {
             rt: runtime(),
             router: Arc::new(Mutex::new(router("localhost:1729", &name))),
             name,
-            registry: registry(),
         };
         db.rt.block_on(async {
             let mut router = db.router.lock().await;
-            router.apply_schema(CORE_SCHEMA).await.expect("core schema");
-            for ext in [
-                Box::new(MemGecko::new()) as Box<dyn GeckoExtension>,
-                Box::new(CyberGecko::new()),
-            ] {
-                router
-                    .apply_schema(ext.schema())
-                    .await
-                    .unwrap_or_else(|e| panic!("{} schema: {e}", ext.name()));
-            }
+            common::apply_schemas(&mut router)
+                .await
+                .expect("apply the schemas");
         });
         db
     }
@@ -129,13 +112,17 @@ impl Db {
         Ok((out[0], out[1]))
     }
 
-    /// A memory writer and its cyber belief-edge writer, both stamping every write
-    /// exactly `t` and reading `t` as their clock.
+    /// Gives the ledger the head and the edge scopes that a reset deletes.
+    pub async fn init(&self) -> Result<(), EpistemicError> {
+        common::ledger(Arc::new(self.store())).init().await
+    }
+
+    /// The ledger and its cyber belief-edge writer, both stamping their first write exactly
+    /// `t`, and each further one a microsecond later.
     pub async fn claim_writer_at(
         &self,
         t: DateTime<Utc>,
-    ) -> Result<(Arc<MemWriter>, Arc<dyn BeliefEdgeWriter>), EpistemicError> {
-        let clock = Arc::new(FixedClock(t));
+    ) -> Result<(Arc<Ledger>, Arc<dyn LedgerEdgeWriter>), EpistemicError> {
         let handle = self
             .router
             .lock()
@@ -143,16 +130,10 @@ impl Db {
             .graph_handle()
             .await
             .map_err(db_error)?
-            .with_clock(clock.clone());
-        let mem = Arc::new(
-            MemWriter::new(Arc::new(RouterGraphStore::from_handle(handle)), None)
-                .with_clock(clock)
-                .with_belief_edges(self.registry.clone()),
-        );
-        let edges = mem
-            .edge_writer_for("cyber-gecko")
-            .map_err(|e| EpistemicError::Storage(e.to_string()))?;
-        Ok((mem, edges))
+            .with_clock(Arc::new(FixedClock(t)));
+        let ledger = common::ledger(Arc::new(RouterGraphStore::from_handle(handle)));
+        let edges = ledger.edge_writer_for("cyber-gecko")?;
+        Ok((ledger, edges))
     }
 }
 
@@ -354,22 +335,41 @@ fn technique_flag(i: &mut Insert, flag: DeadFlag) {
 }
 
 fn ctx(actor: &str, t: DateTime<Utc>) -> RunContext {
-    RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, t)
+    RunContext::new(ActorId::new(actor), ProvenanceSource::Manual, t).with_class(ActorClass::Human)
 }
 
-fn claim_draft(
-    c: &GenClaim,
-    valid_from: Option<DateTime<Utc>>,
-    valid_to: Option<DateTime<Utc>>,
-) -> BeliefDraft {
-    BeliefDraft {
+fn claim_draft(c: &GenClaim) -> Draft {
+    Draft {
         text: format!("oracle/logic/{} detects technique {}", c.logic, c.technique),
-        visibility: Some(c.visibility),
+        method: Some(Method::HumanAssertion),
         confidence: Some(0.9),
-        entrenchment: None,
-        valid_from,
-        valid_to,
+        visibility: Some(c.visibility),
+        ..Draft::default()
     }
+}
+
+/// The request that ends `id` as `how` says, with the successor it needs.
+fn end_request(id: &MemId, how: FollowUp, successor: Draft) -> EndRequest {
+    let (successor, effective_at) = match how {
+        FollowUp::Retract => (None, None),
+        FollowUp::Correct => (Some(successor), None),
+        FollowUp::WorldChange { eff } => (Some(successor), Some(eff)),
+    };
+    EndRequest {
+        id: id.clone(),
+        successor,
+        effective_at,
+        same_claim: false,
+        reason: Some("oracle".into()),
+        max_tier: None,
+    }
+}
+
+/// A belief the oracle wrote, with the ending it was given, withdrawn or not.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub id: MemId,
+    pub ending: Option<EdgeId>,
 }
 
 impl Db {
@@ -592,13 +592,14 @@ impl Db {
     }
 
     /// Writes every claim of `g` through the cyber belief-edge writer on fixed-clock
-    /// handles, with its follow-up; returns each claim's belief id, in claim order.
-    pub async fn write_claims(&self, g: &GenGraph) -> Result<Vec<MemId>, CaseError> {
-        let mut ids = Vec::new();
+    /// handles, with its ending and that ending's withdrawal; returns them in claim order.
+    pub async fn write_claims(&self, g: &GenGraph) -> Result<Vec<Written>, CaseError> {
+        let mut written = Vec::new();
         for (i, c) in g.claims.iter().enumerate() {
-            let w = claim_times(i, c.state);
+            let model = BeliefModel::claim(i, c.state);
+            let refused = |what, e| setup(format!("claim {i} {c:?}"), what, e);
             let actor = WRITERS[c.writer];
-            let (_, edges) = self.claim_writer_at(w.stamp).await?;
+            let (_, edges) = self.claim_writer_at(model.stamp).await?;
             let edge = BeliefEdge {
                 relation: "technique-detection".into(),
                 players: vec![
@@ -613,60 +614,149 @@ impl Db {
                 ],
                 attrs: vec![],
             };
+            let draft = Draft {
+                valid_from: Some(model.valid_from),
+                valid_to: model.valid_to,
+                ..claim_draft(c)
+            };
             let id = edges
-                .assert_belief_with_edges(
-                    &ctx(actor, w.stamp),
-                    claim_draft(c, Some(w.valid_from), w.valid_to),
-                    &[],
-                    DerivationMethod::HumanAssertion,
-                    &[edge],
-                )
+                .assert_with_edges(&ctx(actor, model.stamp), draft, &[edge])
                 .await
-                .map_err(|e| setup(i, c, "assert", e))?;
-            if let Some((t, follow_up)) = w.follow_up {
-                let (mem, edges) = self.claim_writer_at(t).await?;
-                let ctx = ctx(actor, t);
-                let result = match follow_up {
-                    FollowUp::Retract => mem
-                        .retract(&ctx, id.clone(), Some("oracle"))
-                        .await
-                        .map(|_| ()),
-                    FollowUp::Correct => edges
-                        .supersede_belief_with_edges(
-                            &ctx,
-                            id.clone(),
-                            claim_draft(c, None, None),
-                            "oracle",
-                            SupersedeMode::Correction,
-                            DerivationMethod::HumanAssertion,
-                            &[],
-                            &[],
-                            &["technique-detection"],
-                            gecko_extension_api::Carry::default(),
-                        )
-                        .await
-                        .map(|_| ()),
-                    FollowUp::WorldChange { eff } => edges
-                        .supersede_belief_with_edges(
-                            &ctx,
-                            id.clone(),
-                            claim_draft(c, Some(eff), None),
-                            "oracle",
-                            SupersedeMode::WorldChange,
-                            DerivationMethod::HumanAssertion,
-                            &[],
-                            &[],
-                            &["technique-detection"],
-                            gecko_extension_api::Carry::default(),
-                        )
-                        .await
-                        .map(|_| ()),
-                };
-                result.map_err(|e| setup(i, c, "follow-up", e))?;
-            }
-            ids.push(id);
+                .map_err(|e| refused("assert", e))?;
+            let ending = self
+                .end(actor, &id, &model, claim_draft(c), "technique-detection")
+                .await
+                .map_err(|e| refused("ending", e))?;
+            written.push(Written { id, ending });
         }
-        Ok(ids)
+        Ok(written)
+    }
+
+    /// Ends `id` as `model` says, dropping its edge in `relation` when a successor takes
+    /// over, and withdraws the ending if `model` does.
+    async fn end(
+        &self,
+        actor: &str,
+        id: &MemId,
+        model: &BeliefModel,
+        successor: Draft,
+        relation: &str,
+    ) -> Result<Option<EdgeId>, EpistemicError> {
+        let Some(ending) = model.ending else {
+            return Ok(None);
+        };
+        let (ledger, edges) = self.claim_writer_at(ending.at).await?;
+        let ctx_at = ctx(actor, ending.at);
+        let end = end_request(id, ending.how, successor);
+        let ended = if end.successor.is_none() {
+            ledger.end(&ctx_at, end).await?
+        } else {
+            let edged = EdgedEnd {
+                end,
+                written: vec![],
+                dropped: vec![relation.into()],
+                keep_others: false,
+                keep_assumptions: false,
+            };
+            edges.end_with_edges(&ctx_at, edged).await?
+        };
+        if let Some(t) = ending.withdrawn_at {
+            let (ledger, _) = self.claim_writer_at(t).await?;
+            ledger
+                .withdraw(&ctx(actor, t), &ended.edge.0, Some("oracle"))
+                .await?;
+        }
+        Ok(Some(ended.edge))
+    }
+
+    /// Writes every verdict of `g`, what it rests on, and the withdrawals; `claims` are the
+    /// claims as written.
+    pub async fn write_verdicts(
+        &self,
+        g: &GenGraph,
+        claims: &[Written],
+    ) -> Result<Vec<Written>, CaseError> {
+        let mut written = Vec::new();
+        for (i, v) in g.verdicts.iter().enumerate() {
+            let model = BeliefModel::verdict(i, v.state);
+            let refused = |what, e| setup(format!("verdict {i} {v:?}"), what, e);
+            let actor = WRITERS[v.writer];
+            let (_, edges) = self.claim_writer_at(model.stamp).await?;
+            let draft = Draft {
+                text: format!("oracle/logic/{} is {}", v.logic, v.verdict.as_str()),
+                method: Some(Method::HumanAssertion),
+                valid_from: Some(model.valid_from),
+                visibility: Some(v.visibility),
+                ..Draft::default()
+            };
+            let edge = BeliefEdge {
+                relation: "alert-disposition".into(),
+                players: vec![(
+                    "dispositioned-logic".into(),
+                    GraphValue::from(concept_id("logic", v.logic)),
+                )],
+                attrs: vec![(
+                    "detection-verdict".into(),
+                    GraphValue::from(v.verdict.as_str()),
+                )],
+            };
+            let id = edges
+                .assert_with_edges(&ctx(actor, model.stamp), draft.clone(), &[edge])
+                .await
+                .map_err(|e| refused("assert", e))?;
+
+            let mut withdrawn = Vec::new();
+            if !v.assumptions.is_empty() {
+                let assumed: Vec<MemId> = v
+                    .assumptions
+                    .iter()
+                    .map(|a| claims[a.claim].id.clone())
+                    .collect();
+                let (ledger, _) = self.claim_writer_at(model.assumed_at()).await?;
+                let declared = ledger
+                    .rests_on(&ctx(actor, model.assumed_at()), &id, &assumed)
+                    .await
+                    .map_err(|e| refused("assumptions", e))?;
+                for ((_, edge), a) in declared.into_iter().zip(&v.assumptions) {
+                    if a.withdrawn {
+                        withdrawn.push(edge);
+                    }
+                }
+            }
+            // The verdict's ending comes before its assumptions are withdrawn, and is
+            // itself withdrawn after them, so each step is its own moment.
+            let ending = match model.ending {
+                Some(ending) => {
+                    let (ledger, _) = self.claim_writer_at(ending.at).await?;
+                    let end = end_request(&id, ending.how, draft);
+                    let ended = ledger
+                        .end(&ctx(actor, ending.at), end)
+                        .await
+                        .map_err(|e| refused("ending", e))?;
+                    Some(ended.edge)
+                }
+                None => None,
+            };
+            if !withdrawn.is_empty() {
+                let at = model.unassumed_at();
+                let (ledger, _) = self.claim_writer_at(at).await?;
+                for edge in withdrawn {
+                    ledger
+                        .withdraw(&ctx(actor, at), &edge.0, None)
+                        .await
+                        .map_err(|e| refused("withdrawal of an assumption", e))?;
+                }
+            }
+            if let (Some(edge), Some(at)) = (&ending, model.ending.and_then(|e| e.withdrawn_at)) {
+                let (ledger, _) = self.claim_writer_at(at).await?;
+                ledger
+                    .withdraw(&ctx(actor, at), &edge.0, None)
+                    .await
+                    .map_err(|e| refused("withdrawal", e))?;
+            }
+            written.push(Written { id, ending });
+        }
+        Ok(written)
     }
 
     /// Retires each technique marked to retire after the claims, as a re-sync leaves
@@ -714,11 +804,11 @@ impl Db {
     }
 }
 
-/// A claim write refused or failed: an unreachable server stays a database error,
-/// anything else is a setup failure naming the claim.
-fn setup(i: usize, c: &GenClaim, what: &str, e: EpistemicError) -> CaseError {
+/// A write of `belief` refused or failed: an unreachable server stays a database error,
+/// anything else is a setup failure naming the belief.
+fn setup(belief: String, what: &str, e: EpistemicError) -> CaseError {
     match e {
         EpistemicError::Unreachable(_) => CaseError::Db(e),
-        e => CaseError::Fail(format!("claim {i} {c:?}: the {what} was refused: {e}")),
+        e => CaseError::Fail(format!("{belief}: the {what} was refused: {e}")),
     }
 }

@@ -586,9 +586,9 @@ pub async fn claim(
 /// Revises the current detection claim `belief_id` that the caller may see: ends it with
 /// a successor on the claim's own logic and technique, at the request's method,
 /// confidence and visibility. The successor keeps the claim's visible assumptions and
-/// restates the same claim, so ending it reports what depends on the claim. Refuses when the belief is absent,
-/// hidden from the caller, or not a claim, and when its technique is no longer live;
-/// a retired technique is never swapped for another with its id.
+/// restates the same claim, so ending it reports what depends on the claim. Refuses when
+/// the belief is absent, hidden from the caller, or not a claim, and when its technique
+/// is no longer live; a retired technique is never swapped for another with its id.
 pub async fn promote_claim(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
@@ -713,10 +713,9 @@ pub async fn disposition(
 }
 
 /// Revises the current verdict `belief_id` that the caller may see: ends it with a
-/// successor on the verdict's own logic. The successor also rests on
-/// each assumption of the old verdict that the caller may see. Refuses when the belief
-/// is absent, hidden from the caller, or not a verdict. A revision to the same
-/// verdict is allowed.
+/// successor on the verdict's own logic, which also rests on each assumption of the old
+/// verdict that the caller may see. Refuses when the belief is absent, hidden from the
+/// caller, or not a verdict. A revision to the same verdict is allowed.
 pub async fn revise_disposition(
     graph: &dyn GraphReader,
     edges: &dyn LedgerEdgeWriter,
