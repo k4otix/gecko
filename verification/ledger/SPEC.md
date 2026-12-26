@@ -130,7 +130,7 @@ The match is on equality. Requiring only `last-stamp < w` would admit a batch wh
 | `InvalidInput` | the request alone shows the mistake |
 | `NotFound {field, resource, ids}` | an id names nothing the caller can see |
 | `EntrenchmentViolation` | the caller lacks the authority. The text names `contest` as the way to dispute a belief. |
-| `Refused {field, ended}` | the caller sees the target, but its present state rules the request out |
+| `Refused {field, ended}` | what is stored rules out a request that could otherwise stand: the present state of a target the caller sees, or the method the cited evidence gives a belief |
 | `Contended` (new) | the head moved on every attempt; the caller may retry |
 
 `Storage`, `Unreachable` and `SchemaMismatch` keep their meanings and are not listed per operation. In the tables, *Model* is the name the refusal has in `ledger_model.py`.
@@ -178,7 +178,7 @@ Belief checks, which read the evidence:
 | # | Precondition | Refusal | Model |
 |---|---|---|---|
 | B1 | every evidence id names a belief, episode or observation visible to the caller, stored or in this run's scratch | `NotFound` `evidence` | not found |
-| B2 | the method is `llm-synthesis` (3.2) only if the confidence is absent or below 1 | `InvalidInput` | llm confidence below one |
+| B2 | the method is `llm-synthesis` (3.2) only if the confidence is absent or below 1 | `Refused` `confidence` | llm confidence below one |
 
 A refused confidence is never adjusted. Evidence may be a belief that no longer holds.
 

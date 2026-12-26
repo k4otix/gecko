@@ -93,11 +93,17 @@ impl Checked {
             }
             None => Method::LlmSynthesis,
         };
+        // The method of an agent's belief comes from its evidence, so the request alone
+        // does not show this refusal.
         if method == Method::LlmSynthesis
-            && let Some(refusal) =
+            && let Some(message) =
                 confidence_refusal(self.draft.confidence, Some(DerivationMethod::LlmSynthesis))
         {
-            return invalid(refusal);
+            return Err(EpistemicError::Refused {
+                field: "confidence",
+                message,
+                ended: None,
+            });
         }
         Ok(Support { method, unwritten })
     }

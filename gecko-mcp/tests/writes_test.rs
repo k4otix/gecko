@@ -624,15 +624,26 @@ async fn certainty_without_a_cited_call_is_refused() {
     let rt = runtime();
     let client = serve(&rt, &db).await;
     let held = success(&call(&client, "assert", json!({"text": "maybe"})).await);
-    for (tool, arguments) in [
-        ("assert", json!({"text": "surely", "confidence": 1.0})),
+    for (tool, arguments, field) in [
+        (
+            "assert",
+            json!({"text": "surely", "confidence": 1.0}),
+            "confidence",
+        ),
+        (
+            "assert",
+            json!({"text": "surely", "confidence": 1.0, "replaces": held["id"]}),
+            "confidence",
+        ),
         (
             "end",
             json!({"id": held["id"], "successor": {"text": "surely", "confidence": 1.0}}),
+            "successor.confidence",
         ),
     ] {
         let refused = error(&call(&client, tool, arguments).await);
         assert_eq!(refused["code"], "INVALID_INPUT", "{tool}: {refused}");
+        assert_eq!(refused["field"], field, "{tool}: {refused}");
         let message = refused["message"].as_str().expect("a message");
         assert!(
             message.contains("confidence below 1.0"),

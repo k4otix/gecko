@@ -345,6 +345,7 @@ async fn cyber_claim_refuses_certainty_without_a_cited_call() {
     .await;
     let body = common::error_body(&refused);
     assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    assert_eq!(body["error"]["field"], "confidence", "{body}");
     let message = body["error"]["message"].as_str().expect("a message");
     assert!(message.contains("confidence below 1.0"), "{body}");
     client.cancel().await.expect("client closes");

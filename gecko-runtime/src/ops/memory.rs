@@ -555,6 +555,7 @@ impl MemSession {
                 self.epistemic(e, doing)
                     .with_field_renamed("visibility", "successor.visibility")
                     .with_field_renamed("evidence", "successor.evidence")
+                    .with_field_renamed("confidence", "successor.confidence")
             })?;
             Ok(end_outcome(self.stamp(), ended))
         })
