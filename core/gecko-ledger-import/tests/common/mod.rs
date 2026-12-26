@@ -1,5 +1,5 @@
-//! The harness of the live tests: a throwaway old database and a throwaway new one, and the
-//! old store's own writer over the first.
+//! The harness of the live tests: a throwaway old database and a throwaway new one, and, in
+//! [`old`], the writes that fill the first.
 //!
 //! Needs a TypeDB on `localhost:1729` (admin/password).
 #![allow(
@@ -11,22 +11,25 @@ use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cyber_gecko::CyberGecko;
 use futures_util::FutureExt;
 use gecko_engine::db::CORE_SCHEMA;
 use gecko_engine::db::graph_store::RouterGraphStore;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
 use gecko_extension_api::{
-    ActorId, BeliefDraft, DateTime, GeckoExtension, GraphReader, GraphSnapshots, GraphStore,
-    GraphWrite, ProvenanceSource, RunContext, RunId,
+    ActorId, DateTime, GraphReader, GraphSnapshots, GraphStore, GraphWrite, ProvenanceSource,
+    RunContext, RunId,
 };
 use gecko_ledger::Ledger;
 use gecko_ledger_import::{Export, Source, export};
-use gecko_semantic_index::StubEmbedder;
-use mem_gecko::{BeliefEdgeRegistry, ExtensionFragment, MemGecko, MemWriter};
 use serde_json::Value;
 
-/// The types of the cyber extension. Its functions read claims through the old store's.
+pub mod old;
+
+/// The schema of the earlier memory, frozen.
+const EARLIER_MEMORY: &str = include_str!("../fixtures/earlier_memory.tql");
+
+/// The types of the cyber extension. Its functions read the ledger's claims, so the old
+/// database takes the types alone.
 const CYBER_TYPES: &str =
     include_str!("../../../../extensions/cyber-gecko/schema/cyber_schema.tql");
 
@@ -46,8 +49,7 @@ pub struct Db {
 pub async fn with_databases(test: impl AsyncFnOnce(&Db, &Db)) {
     let [old, new] = [(); 2].map(|()| format!("ledgertest_{}", RunId::new()).to_lowercase());
     let outcome = AssertUnwindSafe(async {
-        let mem = MemGecko::new();
-        let old = Db::create(&old, mem.schema()).await;
+        let old = Db::create(&old, EARLIER_MEMORY).await;
         let new = Db::create(&new, gecko_ledger::SCHEMA).await;
         new.ledger().init().await.expect("write the head");
         test(&old, &new).await;
@@ -114,21 +116,6 @@ impl Db {
         Ledger::new(self.store.clone(), None)
     }
 
-    /// The old store's writer, with an embedder, the cyber edges and the retrieval ledger on.
-    pub fn old_writer(&self) -> Arc<MemWriter> {
-        let (mem, cyber) = (MemGecko::new(), CyberGecko::new());
-        let fragments = [ExtensionFragment::of(&cyber)];
-        let edges = BeliefEdgeRegistry::build(CORE_SCHEMA, mem.schema(), &fragments);
-        Arc::new(
-            MemWriter::new(
-                self.store.clone(),
-                Some(Arc::new(StubEmbedder::default_dim())),
-            )
-            .with_retrieval_provenance(true)
-            .with_belief_edges(edges.expect("the cyber edges are valid")),
-        )
-    }
-
     pub async fn export(&self) -> Export {
         let (snapshot, schema) = self.source().await;
         let source = Source {
@@ -187,15 +174,4 @@ pub fn tool(actor: &str) -> RunContext {
             name: "probe".into(),
         },
     )
-}
-
-pub fn draft(text: &str) -> BeliefDraft {
-    BeliefDraft {
-        text: text.into(),
-        visibility: None,
-        confidence: None,
-        entrenchment: None,
-        valid_from: None,
-        valid_to: None,
-    }
 }

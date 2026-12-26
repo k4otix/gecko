@@ -1,4 +1,4 @@
-//! Moves the memory of a database of the mem-gecko schema into a new run-ledger database: see
+//! Moves the memory of a database of the earlier schema into a new run-ledger database: see
 //! `gecko-ledger-import --help`.
 
 use std::fs::OpenOptions;

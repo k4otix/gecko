@@ -65,7 +65,5 @@ libc = "0.2"
 
 [dev-dependencies]
 async-trait = "0.1"
-# Makes the databases of the earlier memory that the runtime refuses.
-mem-gecko = { path = "../core/mem-gecko" }
 tempfile = "3.27.0"
 proptest.workspace = true
