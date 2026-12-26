@@ -76,6 +76,7 @@ class RestsOn(NamedTuple):
     resting: int
     assumption: int
     declarer: str
+    actor_class: str
     created: int
 
 
@@ -83,6 +84,7 @@ class Contradiction(NamedTuple):
     edge: int
     claims: tuple
     filer: str
+    actor_class: str
     created: int
 
 
@@ -327,7 +329,7 @@ def end(s, run, b, new=None, effective_at=None, same_claim=False, with_edges=Fal
         beliefs += (belief,)
         if same_claim:
             kept = [x for x in sorted(assumptions(s, b)) if visible(s.beliefs[x], run.actor)]
-            copied = tuple(RestsOn(edge + 1 + i, successor, x, run.actor, stamp)
+            copied = tuple(RestsOn(edge + 1 + i, successor, x, run.actor, run.actor_class, stamp)
                            for i, x in enumerate(kept))
     # An effective time equal to the start leaves nothing of the old window: a correction.
     effective = None if effective_at == old.valid_from else effective_at
@@ -343,30 +345,34 @@ def withdraw(s, run, edge, end_successor=False):
     caller must see every belief the edge touches."""
     target = next((e for e in s.endings + s.rests_on + s.contradictions if e.edge == edge), None)
     require(target is not None, "not found")
-    stamp, endings = next_stamp(s, run), s.endings
+    successor = None
+    # The beliefs the edge touches, and those whose holding or assumptions it changes.
     if isinstance(target, Ending):
-        require_authority(run, visible_belief(s, run, target.ended))
-        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human's ending")
-        require(end_successor == (target.successor is not None), "the successor must be ended")
-        if target.successor is not None:
-            successor = visible_belief(s, run, target.successor)
-            # Never refuses while the rules above hold: an agent's ending has an agent's successor.
-            require_authority(run, successor)
-            require(ending_of(s, target.successor) is None, "the successor has an ending in force")
-            require(not successor.extension_edge, "extension edge")
-            before = tuple(holds(s, target.successor, t) for t in PROBES)
-            endings += (Ending(next_edge(s), target.successor, None, None, False,
-                               run.actor_class, stamp, before),)
+        successor = target.successor
+        touched = changed = [target.ended] + ([] if successor is None else [successor])
     elif isinstance(target, RestsOn):
-        resting = visible_belief(s, run, target.resting)
-        visible_belief(s, run, target.assumption)
-        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")
-        require_authority(run, resting)
+        touched, changed = [target.resting, target.assumption], [target.resting]
     else:
-        for claim in target.claims:
-            visible_belief(s, run, claim)
+        touched, changed = target.claims, []
+    for b in touched:
+        visible_belief(s, run, b)
+    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human's edge")
+    # An agent's own writes never change a belief above its cap, but an imported edge may.
+    for b in changed:
+        require_authority(run, s.beliefs[b])
+    if isinstance(target, RestsOn):
+        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")
+    if isinstance(target, Contradiction):
         require(run.actor_class == HUMAN or run.actor == target.filer, "filer or a human")
     require(in_force(s, target), "already withdrawn")
+    require(end_successor == (successor is not None), "the successor must be ended")
+    stamp, endings = next_stamp(s, run), s.endings
+    if successor is not None:
+        require(ending_of(s, successor) is None, "the successor has an ending in force")
+        require(not s.beliefs[successor].extension_edge, "extension edge")
+        before = tuple(holds(s, successor, t) for t in PROBES)
+        endings += (Ending(next_edge(s), successor, None, None, False, run.actor_class, stamp,
+                           before),)
     return s._replace(head=stamp, endings=endings,
                       withdrawals=s.withdrawals + (Withdrawal(edge, stamp),))
 
@@ -376,7 +382,7 @@ def contest(s, run, claims):
     for claim in claims:
         visible_belief(s, run, claim)
     stamp = next_stamp(s, run)
-    filed = Contradiction(next_edge(s), tuple(claims), run.actor, stamp)
+    filed = Contradiction(next_edge(s), tuple(claims), run.actor, run.actor_class, stamp)
     return s._replace(head=stamp, contradictions=s.contradictions + (filed,))
 
 
@@ -393,7 +399,7 @@ def rests_on(s, run, resting, named):
     if not missing:
         return s
     stamp = next_stamp(s, run)
-    edges = tuple(RestsOn(next_edge(s) + i, resting, x, run.actor, stamp)
+    edges = tuple(RestsOn(next_edge(s) + i, resting, x, run.actor, run.actor_class, stamp)
                   for i, x in enumerate(missing))
     return s._replace(head=stamp, rests_on=s.rests_on + edges)
 
@@ -406,6 +412,7 @@ def declared_edges(s, resting, named):
 
 # ── Witness traces ───────────────────────────────────────────────────────────
 H, A, SYS = Run("h", HUMAN), Run("a", AGENT), Run("host", HOST)
+PLAYBOOK = Run("h", AGENT)  # the human's own playbook, which runs as an agent
 HUMAN_TEAM = New(STATED, TEAM)
 AGENT_TEAM = New(visibility=TEAM)
 
@@ -472,14 +479,14 @@ def witness_withdraw_refused_along_a_chain():
 def witness_agent_cannot_withdraw_human_ending():
     s = assert_belief(State(), H, HUMAN_TEAM)
     s = end(s, H, 0)
-    expect_refused("above the agent cap", withdraw, s, A, s.endings[0].edge)
+    expect_refused("a human's edge", withdraw, s, A, s.endings[0].edge)
 
 
 def witness_agent_cannot_withdraw_human_ending_within_its_cap():
     """Who ended a belief counts as well as its tier: a human's ending stands."""
     s = assert_belief(State(), A, AGENT_TEAM)
     s = end(s, H, 0)
-    expect_refused("a human's ending", withdraw, s, A, s.endings[0].edge)
+    expect_refused("a human's edge", withdraw, s, A, s.endings[0].edge)
     expect(holds(withdraw(s, H, s.endings[0].edge), 0, 0), "a human may withdraw it")
 
 
@@ -628,18 +635,45 @@ def witness_hidden_and_missing_are_refused_alike():
         expect_refused("not found", withdraw, s, A, edge)
 
 
+def linked_by(run):
+    """An agent's and a human's belief; `run` declares that the first rests on the second,
+    and files that they contradict each other."""
+    s = assert_belief(assert_belief(State(), A, AGENT_TEAM), H, HUMAN_TEAM)
+    return contest(rests_on(s, run, 0, (1,)), run, (0, 1))
+
+
+def witness_agent_cannot_withdraw_a_rests_on_a_human_run_declared():
+    s = linked_by(H)
+    for run in (A, PLAYBOOK):
+        expect_refused("a human's edge", withdraw, s, run, s.rests_on[0].edge)
+    expect(assumptions(withdraw(s, H, s.rests_on[0].edge), 0) == set(), "a human may")
+
+
+def witness_agent_cannot_withdraw_a_contradiction_a_human_run_filed():
+    s = linked_by(H)
+    for run in (A, PLAYBOOK):
+        expect_refused("a human's edge", withdraw, s, run, s.contradictions[0].edge)
+    expect(len(withdraw(s, H, s.contradictions[0].edge).withdrawals) == 1, "a human may")
+
+
+def witness_agent_cannot_withdraw_an_imported_edge_above_its_cap():
+    """No operation writes these edges; an import that keeps history may."""
+    s = assert_belief(assert_belief(State(), H, HUMAN_TEAM), A, AGENT_TEAM)
+    link = RestsOn(0, 0, 1, A.actor, AGENT, 2)
+    expect_refused("above the agent cap", withdraw, s._replace(rests_on=(link,)), A, 0)
+    for ended, successor in ((0, None), (1, 0)):
+        ending = Ending(0, ended, successor, None, False, AGENT, 2, ())
+        expect_refused("above the agent cap", withdraw, s._replace(endings=(ending,)), A, 0,
+                       end_successor=successor is not None)
+
+
 def witness_agent_withdraws_only_its_own_links():
-    s = assert_belief(State(), A, AGENT_TEAM)
-    s = assert_belief(s, H, HUMAN_TEAM)
-    s = contest(rests_on(s, H, 0, (1,)), H, (0, 1))
-    link, dispute = s.rests_on[0].edge, s.contradictions[0].edge
-    expect_refused("declarer or a human", withdraw, s, A, link)
-    expect_refused("filer or a human", withdraw, s, A, dispute)
-    s = withdraw(withdraw(s, H, link), H, dispute)
-    expect(len(s.withdrawals) == 2, "a human may withdraw both")
-    s = rests_on(s, H, 1, (0,))
-    # The declarer's own playbook runs as an agent.
-    expect_refused("above the agent cap", withdraw, s, H._replace(actor_class=AGENT), s.rests_on[1].edge)
+    s, other = linked_by(A), A._replace(actor="another agent")
+    expect_refused("declarer or a human", withdraw, s, other, s.rests_on[0].edge)
+    expect_refused("filer or a human", withdraw, s, other, s.contradictions[0].edge)
+    for run in (A, H):
+        both = withdraw(withdraw(s, run, s.rests_on[0].edge), run, s.contradictions[0].edge)
+        expect(len(both.withdrawals) == 2, f"{run.actor_class} may withdraw both")
 
 
 def witness_malformed_requests_are_refused():
@@ -750,8 +784,8 @@ CHECKS = {
            "an agent wrote an external-tool belief"),
     "N9": ("a belief whose ending is withdrawn holds as it did before that ending",
            "an ending was withdrawn"),
-    "N10": ("an agent never withdraws a human's ending",
-            "an agent withdrew an ending"),
+    "N10": ("an agent never withdraws an edge a human wrote",
+            "an agent withdrew an edge"),
 }
 
 
@@ -833,9 +867,10 @@ def check_transition(before, after, run, same_claim, record):
             record("N8", True, any(b.observations[o].outcome == OK for o in new.receipts))
 
     for w in b.withdrawals[len(a.withdrawals):]:
-        for e in b.endings:
+        for e in b.endings + b.rests_on + b.contradictions:
             if e.edge == w.edge:
-                record("N9", True, tuple(after.holds[e.ended]) == e.held_before)
+                if isinstance(e, Ending):
+                    record("N9", True, tuple(after.holds[e.ended]) == e.held_before)
                 if run.actor_class == AGENT:
                     record("N10", True, e.actor_class != HUMAN)
 
@@ -888,9 +923,9 @@ def operations(s, slots):
             others = tuple(x for x in ids if x != b)
             if len(others) > 1:
                 yield run, rests_on, (b, others), {}
-        for edge in range(next_edge(s)):
-            yield run, withdraw, (edge,), {}
-            yield run, withdraw, (edge,), {"end_successor": True}
+    for run, edge in itertools.product((H, A, PLAYBOOK), range(next_edge(s))):
+        yield run, withdraw, (edge,), {}
+        yield run, withdraw, (edge,), {"end_successor": True}
 
 
 def starts():
@@ -1033,19 +1068,28 @@ MUTATIONS = (
      "    require_authority(run, visible_belief(s, run, resting))\n",
      "    visible_belief(s, run, resting)\n"),
     ("N7", "an agent may withdraw the ending of a belief above its cap",
-     "        require_authority(run, visible_belief(s, run, target.ended))\n"
-     '        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s ending")\n',
-     "        visible_belief(s, run, target.ended)\n"),
+     '    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n'
+     "    # An agent's own writes never change a belief above its cap, but an imported edge may.\n"
+     "    for b in changed:\n        require_authority(run, s.beliefs[b])\n", ""),
     ("N7", "an agent may withdraw a rests-on whoever declared it and whatever it is on",
-     '        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")\n'
-     "        require_authority(run, resting)\n", ""),
+     '    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n'
+     "    # An agent's own writes never change a belief above its cap, but an imported edge may.\n"
+     "    for b in changed:\n        require_authority(run, s.beliefs[b])\n"
+     "    if isinstance(target, RestsOn):\n"
+     '        require(run.actor_class == HUMAN or run.actor == target.declarer, "declarer or a human")\n', ""),
     ("P3", "a stamp is not raised strictly above the head",
      "    return max(run.clock, s.head + 1)", "    return max(run.clock, s.head)"),
     ("N6", "a withdrawal applies to every recorded time",
      "        w.edge == edge.edge and w.created <= recorded for w in s.withdrawals)",
      "        w.edge == edge.edge for w in s.withdrawals)"),
     ("N10", "an agent may withdraw a human's ending of a belief within its cap",
-     '        require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s ending")\n', ""),
+     '    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n',
+     "    require(run.actor_class == HUMAN or target.actor_class != HUMAN\n"
+     '            or isinstance(target, Ending), "a human\'s edge")\n'),
+    ("N10", "an agent may withdraw a rests-on or a contradiction its actor wrote as a human",
+     '    require(run.actor_class == HUMAN or target.actor_class != HUMAN, "a human\'s edge")\n',
+     "    require(run.actor_class == HUMAN or target.actor_class != HUMAN\n"
+     '            or not isinstance(target, Ending), "a human\'s edge")\n'),
     ("I6", "a successor may have a lower tier",
      '        require(TIER[belief.method] >= TIER[old.method], "tier never falls")\n', ""),
     ("I7", "a team belief may get a private successor",

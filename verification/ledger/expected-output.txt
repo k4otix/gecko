@@ -22,6 +22,9 @@ ok   witness llm_confidence_stays_below_one
 ok   witness only_the_host_observes
 ok   witness only_a_human_names_a_method
 ok   witness hidden_and_missing_are_refused_alike
+ok   witness agent_cannot_withdraw_a_rests_on_a_human_run_declared
+ok   witness agent_cannot_withdraw_a_contradiction_a_human_run_filed
+ok   witness agent_cannot_withdraw_an_imported_edge_above_its_cap
 ok   witness agent_withdraws_only_its_own_links
 ok   witness malformed_requests_are_refused
 ok   witness blast_radius_follows_edges_in_force
@@ -29,40 +32,40 @@ ok   witness undermined_is_refuted_or_expired
 ok   witness undermined_is_the_same_however_a_window_is_written
 ok   witness same_claim_with_a_past_window_undermines_dependents
 ok   witness changed_since_names_the_cause
-from an empty store, to depth 4: 7103154 states, 9310468 transitions
-from a contested human belief an agent's rests on, to depth 3: 153142 states, 239398 transitions
-from a withdrawn scheduled ending, to depth 3: 165204 states, 217826 transitions
-from a same-claim chain under a human belief, to depth 3: 680205 states, 842217 transitions
+from an empty store, to depth 4: 7103154 states, 9314529 transitions
+from a contested human belief an agent's rests on, to depth 3: 153142 states, 217310 transitions
+from a withdrawn scheduled ending, to depth 3: 165204 states, 214473 transitions
+from a same-claim chain under a human belief, to depth 3: 680205 states, 824648 transitions
 states 8101705
-transitions 10609909
+transitions 10570960
 accepted without a write 51625
-refused 12015000
+refused 12450567
       942788 a belief does not rest on itself
-       93210 a human's ending
-     1318474 above the agent cap
-        8388 already withdrawn
-       40376 declarer or a human
+      453702 a human's edge
+     1285382 above the agent cap
+       19416 already withdrawn
+       20666 declarer or a human
       858768 effective time inside the window
-      220612 extension edge
-        5418 filer or a human
-     4120401 not found
+      222134 extension edge
+       15796 filer or a human
+     4137545 not found
      2853039 one ending in force
-       19228 the successor has an ending in force
-      183378 the successor must be ended
+       22173 the successor has an ending in force
+      268238 the successor must be ended
       657811 tier never falls
       693109 visibility never narrows
 ok   H0 owner, visibility, method and confidence of a belief never change
-       exercised 10609367 times: a belief existed
+       exercised 10570418 times: a belief existed
 ok   N2 at most one ending in force per belief at every recorded time
-       exercised 115678 times: a belief has two or more endings
+       exercised 115479 times: a belief has two or more endings
 ok   P2 an agent write changes neither whether a belief above its cap holds nor what it rests on
-       exercised 1271675 times: an agent wrote beside a belief above its cap
+       exercised 1268786 times: an agent wrote beside a belief above its cap
 ok   N7 the same, for an agent's withdrawal
-       exercised 49641 times: an agent withdrew beside a belief above its cap
+       exercised 46752 times: an agent withdrew beside a belief above its cap
 ok   P3 no write changes a read as of a recorded time already reached
-       exercised 9718143 times: a belief existed
+       exercised 9679194 times: a belief existed
 ok   N6 the same, for a withdrawal
-       exercised 275292 times: a withdrawal
+       exercised 236343 times: a withdrawal
 ok   I6 a successor's tier is at least the ended belief's
        exercised 579297 times: a belief above the lowest tier was replaced
 ok   I7 a team belief has no private successor
@@ -72,9 +75,9 @@ ok   N5 a same-claim replacement that keeps the window leaves undermined no beli
 ok   N8 an agent's external-tool belief directly cites an ok observation
        exercised 55270 times: an agent wrote an external-tool belief
 ok   N9 a belief whose ending is withdrawn holds as it did before that ending
-       exercised 150402 times: an ending was withdrawn
-ok   N10 an agent never withdraws a human's ending
-       exercised 30023 times: an agent withdrew an ending
+       exercised 173898 times: an ending was withdrawn
+ok   N10 an agent never withdraws an edge a human wrote
+       exercised 72065 times: an agent withdrew an edge
 
 # Mutation checks: python3 verification/ledger/ledger_model.py --mutations
 # Each breaks one rule in a copy of the model and searches it to depth 3. "caught by X" means
@@ -102,10 +105,11 @@ ok   N10 an agent never withdraws a human's ending
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
 #          human: end(0)
 #          agent: withdraw(0)
-# ok   caught by N7: an agent may withdraw a rests-on whoever declared it and whatever it is on (also P2)
-#        counterexample from a contested human belief an agent's rests on:
-#          human: rests_on(0, (1,))
-#          agent: withdraw(2)
+# ok   caught by N7: an agent may withdraw a rests-on whoever declared it and whatever it is on (also N10, P2)
+#        counterexample from an empty store:
+#          human: assert_belief(New(method='human-assertion', visibility='team'))
+#          human: end(0)
+#          agent: withdraw(0)
 # ok   caught by P3: a stamp is not raised strictly above the head
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
@@ -119,6 +123,10 @@ ok   N10 an agent never withdraws a human's ending
 #          human: assert_belief(New(method='external-tool', visibility='team'))
 #          human: end(0)
 #          agent: withdraw(0)
+# ok   caught by N10: an agent may withdraw a rests-on or a contradiction its actor wrote as a human
+#        counterexample from a contested human belief an agent's rests on:
+#          human: contest((0, 1))
+#          agent: withdraw(2)
 # ok   caught by I6: a successor may have a lower tier
 #        counterexample from an empty store:
 #          human: assert_belief(New(method='human-assertion', visibility='team'))
