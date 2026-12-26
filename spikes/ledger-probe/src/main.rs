@@ -3,14 +3,16 @@
 //! Every connection goes through [`with_probe_db`], which [`guard`]s the server
 //! address and database name first and deletes the database afterwards.
 
+mod head;
 mod reads;
+mod recursion;
 mod seed;
 
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use clap::{Parser, Subcommand};
 use futures_util::FutureExt;
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter};
@@ -175,8 +177,8 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Command::Reads => reads::run(&cli.addr).await,
-        Command::Recursion => bail!("the `recursion` probe is not implemented"),
-        Command::Head => bail!("the `head` probe is not implemented"),
+        Command::Recursion => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], recursion::run).await,
+        Command::Head => with_probe_db(&cli.addr, &[CANDIDATE_SCHEMA], head::run).await,
     }
 }
 

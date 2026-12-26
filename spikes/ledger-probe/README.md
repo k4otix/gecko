@@ -3,7 +3,9 @@
 Probes of TypeDB behaviour. `schema` defines `schema/candidate.tql` in a fresh database;
 `reads` writes one history of 10,000 beliefs to the shipped memory schema and to the candidate
 one, checks that both answer alike, and times the reads they share; build it with `--release`.
-`recursion` and `head` report that they are not implemented.
+`recursion` checks blast-radius functions that step only over edges in force against ids
+computed here, to depth 500 and round a cycle. `head` races two writers on the ledger head and
+counts which commits TypeDB refuses.
 
 The probe refuses port 1729. Each run creates a `ledgerprobe_<ulid>` database and deletes it
 when it ends; a run that is killed leaves its database behind.
