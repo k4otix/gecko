@@ -911,6 +911,7 @@ mod tests {
             ended: Some(EndedBelief {
                 id: MemId::new("x"),
                 state,
+                edge: None,
             }),
         }
     }

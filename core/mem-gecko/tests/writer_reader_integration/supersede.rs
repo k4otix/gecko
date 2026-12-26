@@ -677,7 +677,8 @@ async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor
             id: old.clone(),
             state: EndedState::Superseded {
                 successor: Some(successor.clone())
-            }
+            },
+            edge: None,
         }
     );
     assert!(

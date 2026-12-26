@@ -966,7 +966,8 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
         told,
         EndedBelief {
             id: b1.clone(),
-            state: EndedState::Superseded { successor: None }
+            state: EndedState::Superseded { successor: None },
+            edge: None,
         }
     );
     assert!(
