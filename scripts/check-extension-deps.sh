@@ -5,7 +5,8 @@
 # its normal and build trees, and there to be free of mem-gecko too; its tests run on the
 # engine's store. gecko-ledger-import writes past the ledger's authority rules, so no crate
 # may depend on it, and it must not need mem-gecko, whose databases it reads, outside its
-# tests.
+# tests. gecko-runtime and gecko-bin keep memory in the ledger alone, so they must not need
+# mem-gecko outside their tests either.
 set -euo pipefail
 
 meta=$(cargo metadata --no-deps --format-version 1 --locked)
@@ -56,7 +57,9 @@ for c in $crates; do
   check "$c" normal,build,dev 'gecko-engine|typedb-driver'
 done
 check gecko-ledger normal,build 'gecko-engine|typedb-driver|mem-gecko'
-check gecko-ledger-import normal,build 'mem-gecko'
+for c in gecko-ledger-import gecko-runtime gecko-bin; do
+  check "$c" normal,build 'mem-gecko'
+done
 
 for c in $(printf '%s' "$meta" | jq -r '.packages[]
   | select(any(.dependencies[]; .name == "gecko-ledger-import")) | .name'); do
@@ -69,4 +72,4 @@ if [ "$failed" -ne 0 ]; then
 fi
 
 echo "OK: $(printf '%s' "$crates" | tr '\n' ' ' | sed 's/ $//') and gecko-ledger depend on neither gecko-engine nor typedb-driver."
-echo "OK: no crate depends on gecko-ledger-import, which does not depend on mem-gecko."
+echo "OK: no crate depends on gecko-ledger-import, and neither it, gecko-runtime nor gecko-bin depends on mem-gecko."

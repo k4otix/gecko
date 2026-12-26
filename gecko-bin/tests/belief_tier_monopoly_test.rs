@@ -1,7 +1,7 @@
-//! Static lint over production sources: no raw belief-tier write TQL outside
-//! `core/mem-gecko/src/tql.rs`.
+//! Static lint over production sources: raw belief-tier write TQL is only in the `src/tql/` of
+//! `core/gecko-ledger` and of `core/gecko-ledger-import`, and in `core/mem-gecko/src/tql.rs`.
 //!
-//! The belief-tier surface is introspected from the composed core→mem→cyber schema
+//! The belief-tier surface is introspected from the composed core→ledger→cyber schema
 //! (the `memory-item` subtype closure plus every belief-edge relation), so a new
 //! belief-tier type is covered with no edit here. A *hit* is a unit of query text —
 //! a Rust string literal, or a whole `.tql` file with its comments and quoted strings
@@ -21,8 +21,6 @@ use std::path::{Path, PathBuf};
 use cyber_gecko::CyberGecko;
 #[cfg(feature = "cyber")]
 use gecko_engine::extension::GeckoExtension;
-#[cfg(feature = "cyber")]
-use mem_gecko::MemGecko;
 
 #[cfg(feature = "cyber")]
 mod common;
@@ -461,12 +459,24 @@ fn walk(dir: &Path, ext: &str, skip_dir: &dyn Fn(&str) -> bool, out: &mut Vec<Pa
     }
 }
 
+/// The production crates outside `core/` and `extensions/`.
+#[cfg(feature = "cyber")]
+const SURFACES: [&str; 4] = ["gecko-bin", "gecko-mcp", "gecko-runtime", "gecko-server"];
+
+/// The production files that may write the belief tier: whatever a path here starts.
+#[cfg(feature = "cyber")]
+const WRITERS: [&str; 3] = [
+    "core/gecko-ledger/src/tql/",
+    "core/gecko-ledger-import/src/tql/",
+    "core/mem-gecko/src/tql.rs",
+];
+
 /// The production Rust sources: every `.rs` under the `src/` of each `core/*` and
-/// `extensions/*` crate and of `gecko-bin`, outside `tests`/`target` directories and
+/// `extensions/*` crate and of each [`SURFACES`] crate, outside `tests`/`target` directories and
 /// excluding files named `tests.rs`.
 #[cfg(feature = "cyber")]
 fn production_rust_files(root: &Path) -> Vec<PathBuf> {
-    let mut crates = vec![root.join("gecko-bin")];
+    let mut crates: Vec<PathBuf> = SURFACES.iter().map(|name| root.join(name)).collect();
     for group in ["core", "extensions"] {
         let dir = root.join(group);
         for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {dir:?}: {e}")) {
@@ -489,12 +499,12 @@ fn production_rust_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The production schema sources: every `.tql` under `core/`, `extensions/` and
-/// `gecko-bin/`, outside `tests`, `target` and dot-directories.
+/// The production schema sources: every `.tql` under `core/`, `extensions/` and each
+/// [`SURFACES`] crate, outside `tests`, `target` and dot-directories.
 #[cfg(feature = "cyber")]
 fn production_tql_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for top in ["core", "extensions", "gecko-bin"] {
+    for top in ["core", "extensions"].into_iter().chain(SURFACES) {
         walk(
             &root.join(top),
             "tql",
@@ -505,12 +515,11 @@ fn production_tql_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// No production source outside `core/mem-gecko/src/tql.rs` carries raw write TQL
-/// against the introspected belief-tier surface; belief-tier writes go through mem's
-/// writers and the belief-edge seam.
+/// No production source outside [`WRITERS`] carries raw write TQL against the introspected
+/// belief-tier surface; belief-tier writes go through the ledger and the belief-edge seam.
 #[cfg(feature = "cyber")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_raw_belief_tier_tql_outside_mem_tql() {
+async fn no_raw_belief_tier_tql_outside_the_writers() {
     let db = TestDb::new("gecko_test_monopoly");
     let mut router = db.router();
     router
@@ -518,9 +527,9 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         .await
         .expect("core schema applies");
     router
-        .apply_schema(MemGecko::new().schema())
+        .apply_schema(gecko_ledger::SCHEMA)
         .await
-        .expect("mem substrate schema applies");
+        .expect("ledger schema applies");
     router
         .apply_schema(CyberGecko::new().schema())
         .await
@@ -531,9 +540,9 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         "belief",
         "technique-detection",
         "alert-disposition",
-        "supersession",
-        "retraction",
-        "belief-validity",
+        "ending",
+        "withdrawal",
+        "ledger-head",
     ] {
         assert!(
             surface.contains(expected),
@@ -567,7 +576,8 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
 
     for expected in [
         "extensions/cyber-gecko/src/detect/mod.rs",
-        "core/mem-gecko/src/writer/mod.rs",
+        "core/gecko-ledger/src/writer/mod.rs",
+        "gecko-runtime/src/ops/memory.rs",
     ] {
         assert!(
             hits_by_file.contains_key(expected),
@@ -576,15 +586,26 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         );
     }
 
-    let mem_tql = hits_by_file
-        .remove("core/mem-gecko/src/tql.rs")
-        .expect("the scan covers core/mem-gecko/src/tql.rs");
-    for expected in ["belief", "supersession", "retraction", "belief-validity"] {
-        assert!(
-            mem_tql.iter().any(|(_, l)| l == expected),
-            "positive control: mem's tql.rs must show a `{expected}` write; got {mem_tql:?}"
-        );
+    for (writer, expected) in [
+        (
+            WRITERS[0],
+            ["belief", "ending", "withdrawal", "ledger-head"].as_slice(),
+        ),
+        (WRITERS[1], ["belief", "ending"].as_slice()),
+    ] {
+        let hits: BTreeSet<&str> = hits_by_file
+            .iter()
+            .filter(|(path, _)| path.starts_with(writer))
+            .flat_map(|(_, hits)| hits.iter().map(|(_, label)| label.as_str()))
+            .collect();
+        for label in expected {
+            assert!(
+                hits.contains(label),
+                "positive control: {writer} must show a `{label}` write; got {hits:?}"
+            );
+        }
     }
+    hits_by_file.retain(|path, _| !WRITERS.iter().any(|writer| path.starts_with(writer)));
 
     let violations: Vec<String> = hits_by_file
         .iter()
@@ -595,7 +616,7 @@ async fn no_raw_belief_tier_tql_outside_mem_tql() {
         .collect();
     assert!(
         violations.is_empty(),
-        "raw belief-tier write TQL outside core/mem-gecko/src/tql.rs:\n{}",
+        "raw belief-tier write TQL outside {WRITERS:?}:\n{}",
         violations.join("\n")
     );
 }
