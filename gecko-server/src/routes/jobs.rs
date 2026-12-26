@@ -187,7 +187,7 @@ impl IntoResponse for JobEventStream {
 /// Adds the job routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/jobs",
+        "/api/v1/jobs",
         Op {
             id: "listJobs",
             summary: "The jobs the server holds, newest first, without their results",
@@ -197,7 +197,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         list,
     )
     .get(
-        "/api/v0/jobs/{id}",
+        "/api/v1/jobs/{id}",
         Op {
             id: "getJob",
             summary: "One job's record",
@@ -207,7 +207,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         get,
     )
     .post(
-        "/api/v0/jobs/{id}/cancel",
+        "/api/v1/jobs/{id}/cancel",
         Op {
             id: "cancelJob",
             summary: "Cancel a job: a queued job ends at once and a running playbook run \
@@ -218,7 +218,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         cancel,
     )
     .get(
-        "/api/v0/jobs/{id}/events",
+        "/api/v1/jobs/{id}/events",
         Op {
             id: "jobEvents",
             summary: "A job's events as server-sent events, ending with its outcome",

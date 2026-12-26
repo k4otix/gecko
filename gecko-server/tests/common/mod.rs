@@ -2,6 +2,7 @@
 //! `localhost:1729` and throwaway databases that delete themselves.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request, header};
@@ -9,12 +10,16 @@ use axum::http::{Method, Request, header};
 use gecko_runtime::config::ExtSel;
 use gecko_runtime::config::SemanticIndexConfig;
 use gecko_runtime::doctor::DoctorOpts;
-use gecko_runtime::{ConnectionOpts, GeckoConfig, GeckoRuntime, TlsMode};
+use gecko_runtime::{
+    AssertOpts, AssertOutcome, BeliefDraft, ConnectionOpts, Database, GeckoConfig, GeckoRuntime,
+    Method as BeliefMethod, ProvenanceSource, Surface, TlsMode,
+};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
 use gecko_server::config::ServerConfig;
+use gecko_server::jobs::{JobId, JobRecord};
 use gecko_server::state::AppState;
 use gecko_server::token::resolve_token;
 
@@ -22,6 +27,10 @@ use gecko_server::token::resolve_token;
 pub const PORT: u16 = 7435;
 #[allow(dead_code)]
 pub const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// How long a job may take to finish; generous, since it only bounds a hang.
+#[allow(dead_code)]
+pub const END: Duration = Duration::from_secs(60);
 
 pub fn conn() -> ConnectionOpts {
     ConnectionOpts {
@@ -109,6 +118,55 @@ pub async fn send(
     )
 }
 
+/// The job of `kind` a `202` answered with.
+#[allow(dead_code)]
+pub fn accepted(status: u16, body: &Value, kind: &str) -> JobId {
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["kind"], kind, "{body}");
+    body["id"]
+        .as_str()
+        .expect("a job id")
+        .parse()
+        .expect("a uuid")
+}
+
+/// Waits for job `id` to finish and returns its final record.
+#[allow(dead_code)]
+pub async fn finished(state: &AppState, id: JobId) -> JobRecord {
+    let wait = async {
+        let mut rx = {
+            let sub = state
+                .jobs
+                .subscribe(&id, None)
+                .expect("the job exists")
+                .into_stream()
+                .expect("a stream");
+            if sub.backlog.last().is_some_and(|e| e.is_terminal()) {
+                return state.jobs.get(&id).expect("the job exists");
+            }
+            sub.live.expect("the job is active")
+        };
+        loop {
+            match rx.recv().await {
+                Ok(event) if event.is_terminal() => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("the job's events closed early: {e}"),
+            }
+        }
+        state.jobs.get(&id).expect("the job exists")
+    };
+    tokio::time::timeout(END, wait)
+        .await
+        .expect("the job finishes")
+}
+
+/// Asks the server to cancel job `id`.
+#[allow(dead_code)]
+pub async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
+    let path = format!("/api/v1/jobs/{id}/cancel");
+    send(state.clone(), Method::POST, &path, None).await
+}
+
 #[allow(dead_code)]
 pub fn throwaway_name() -> String {
     format!("gecko_server_test_{}", uuid::Uuid::new_v4().simple())
@@ -128,6 +186,32 @@ impl Drop for Throwaway {
                 });
         })
         .join();
+    }
+}
+
+/// Writes a private belief that `db`'s actor states, as a tool's run; its id and run id.
+#[allow(dead_code)]
+pub async fn belief(db: &Database, text: &str) -> (String, String) {
+    let written = db
+        .mem_session(Surface::Http)
+        .assert(AssertOpts {
+            draft: BeliefDraft {
+                text: text.to_string(),
+                method: Some(BeliefMethod::HumanAssertion),
+                confidence: Some(0.5),
+                ..BeliefDraft::default()
+            },
+            proceed: false,
+            replaces: None,
+            source: ProvenanceSource::Tool {
+                name: "assert".into(),
+            },
+        })
+        .await
+        .expect("write a belief");
+    match written {
+        AssertOutcome::Written { id, run_id, .. } => (id, run_id),
+        other => panic!("not written: {other:?}"),
     }
 }
 

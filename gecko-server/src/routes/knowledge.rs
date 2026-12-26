@@ -50,7 +50,7 @@ pub struct ConceptListQuery {
 /// Adds the knowledge read routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/bundles",
+        "/api/v1/db/{db}/bundles",
         Op {
             id: "listBundles",
             summary: "Every bundle synced into the database, by name, with its concept counts",
@@ -60,7 +60,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         bundles,
     )
     .get(
-        "/api/v0/db/{db}/concepts",
+        "/api/v1/db/{db}/concepts",
         Op {
             id: "listConcepts",
             summary: "One page of concepts, in concept id order, without body or code",
@@ -70,7 +70,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         concepts,
     )
     .get(
-        "/api/v0/db/{db}/concept",
+        "/api/v1/db/{db}/concept",
         Op {
             id: "getConcept",
             summary: "One concept in full, retired or not, with the linked beliefs the \
@@ -81,7 +81,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         concept,
     )
     .get(
-        "/api/v0/db/{db}/schema",
+        "/api/v1/db/{db}/schema",
         Op {
             id: "getSchema",
             summary: "The database's live TypeQL schema, `@doc` annotations and functions \

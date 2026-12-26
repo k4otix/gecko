@@ -231,7 +231,7 @@ async fn typedb_up_in_external_mode_succeeds_as_a_job() {
         ..GeckoConfig::default()
     };
     let state = state_with(GeckoRuntime::new(cfg, conn()), ServerConfig::default());
-    let (status, body) = send(state.clone(), Method::POST, "/api/v0/typedb/up", None).await;
+    let (status, body) = send(state.clone(), Method::POST, "/api/v1/typedb/up", None).await;
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["kind"], "typedb_up");
     assert_eq!(body.get("database"), None);

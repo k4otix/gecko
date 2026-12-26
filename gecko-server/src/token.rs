@@ -1,4 +1,4 @@
-//! The bearer token every `/api/v0` request presents, and where it comes from.
+//! The bearer token every `/api/v1` request presents, and where it comes from.
 
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};

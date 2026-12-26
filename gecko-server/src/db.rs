@@ -6,7 +6,7 @@
 use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use gecko_runtime::policy::validate_database_name;
-use gecko_runtime::{ActorName, Database, RuntimeError, WritePolicy};
+use gecko_runtime::{ActorName, Database, MemSession, RuntimeError, Surface};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -125,9 +125,16 @@ impl DescribeInput for PlainDb {
     }
 }
 
-/// An existing database for a write, as the configured actor with an unrestricted
-/// write policy.
+/// An existing database for a write, as the configured actor.
 pub struct WriteDb(pub Database);
+
+impl WriteDb {
+    /// A memory session of its own for this request, with a person's authority: whoever
+    /// holds the server's token is the owner, and no request can say otherwise.
+    pub fn session(&self) -> MemSession {
+        self.0.mem_session(Surface::Http)
+    }
+}
 
 impl FromRequestParts<AppState> for WriteDb {
     type Rejection = ApiError;
@@ -138,12 +145,7 @@ impl FromRequestParts<AppState> for WriteDb {
     ) -> Result<Self, Self::Rejection> {
         let name = database_name(parts, state).await?;
         existing(state, &name).await?;
-        Ok(WriteDb(
-            state
-                .rt
-                .database(name)
-                .with_write_policy(WritePolicy::Unrestricted),
-        ))
+        Ok(WriteDb(state.rt.database(name)))
     }
 }
 

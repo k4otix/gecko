@@ -247,11 +247,11 @@ mod tests {
 
     fn api() -> ApiRouter {
         ApiRouter::new()
-            .get("/api/v0/things", LIST, list_things)
-            .post("/api/v0/things", CREATE, create_thing)
-            .get("/api/v0/things/{id}", GET, get_thing)
-            .delete("/api/v0/things/{id}", DELETE, delete_thing)
-            .get("/api/v0/ping", PING, ping)
+            .get("/api/v1/things", LIST, list_things)
+            .post("/api/v1/things", CREATE, create_thing)
+            .get("/api/v1/things/{id}", GET, get_thing)
+            .delete("/api/v1/things/{id}", DELETE, delete_thing)
+            .get("/api/v1/ping", PING, ping)
     }
 
     fn doc() -> Value {
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(
             doc["info"],
-            json!({"title": "gecko-server", "version": "v0"})
+            json!({"title": "gecko-server", "version": "v1"})
         );
         assert_eq!(doc["servers"], json!([{"url": "http://127.0.0.1:7429"}]));
         assert_eq!(
@@ -293,11 +293,11 @@ mod tests {
         assert_eq!(doc["security"], json!([{"bearer": []}]));
         let paths = &doc["paths"];
         let ids = [
-            ("/api/v0/things", "get", "list_things"),
-            ("/api/v0/things", "post", "create_thing"),
-            ("/api/v0/things/{id}", "get", "get_thing"),
-            ("/api/v0/things/{id}", "delete", "delete_thing"),
-            ("/api/v0/ping", "get", "ping"),
+            ("/api/v1/things", "get", "list_things"),
+            ("/api/v1/things", "post", "create_thing"),
+            ("/api/v1/things/{id}", "get", "get_thing"),
+            ("/api/v1/things/{id}", "delete", "delete_thing"),
+            ("/api/v1/ping", "get", "ping"),
         ];
         for (path, method, id) in ids {
             let op = &paths[path][method];
@@ -306,13 +306,13 @@ mod tests {
             assert!(op["tags"].is_array(), "{method} {path}");
         }
         assert_eq!(paths.as_object().unwrap().len(), 3);
-        assert_eq!(paths["/api/v0/ping"]["get"]["tags"], json!(["system"]));
+        assert_eq!(paths["/api/v1/ping"]["get"]["tags"], json!(["system"]));
     }
 
     #[test]
     fn query_struct_becomes_parameters() {
         let doc = doc();
-        let params = doc["paths"]["/api/v0/things"]["get"]["parameters"]
+        let params = doc["paths"]["/api/v1/things"]["get"]["parameters"]
             .as_array()
             .unwrap()
             .clone();
@@ -334,7 +334,7 @@ mod tests {
             "a query struct is reflected inline, not as a component"
         );
 
-        let path_params = &doc["paths"]["/api/v0/things/{id}"]["get"]["parameters"];
+        let path_params = &doc["paths"]["/api/v1/things/{id}"]["get"]["parameters"];
         assert_eq!(
             path_params,
             &json!([{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}])
@@ -345,7 +345,7 @@ mod tests {
     fn body_becomes_request_body_ref() {
         let doc = doc();
         assert_eq!(
-            doc["paths"]["/api/v0/things"]["post"]["requestBody"],
+            doc["paths"]["/api/v1/things"]["post"]["requestBody"],
             json!({
                 "required": true,
                 "content": {"application/json": {
@@ -356,7 +356,7 @@ mod tests {
         let new_thing = &doc["components"]["schemas"]["NewThing"];
         assert_eq!(new_thing["additionalProperties"], false);
         assert!(
-            doc["paths"]["/api/v0/things"]["get"]
+            doc["paths"]["/api/v1/things"]["get"]
                 .get("requestBody")
                 .is_none()
         );
@@ -365,7 +365,7 @@ mod tests {
     #[test]
     fn response_refs_component_schema() {
         let doc = doc();
-        let ok = &doc["paths"]["/api/v0/things/{id}"]["get"]["responses"]["200"];
+        let ok = &doc["paths"]["/api/v1/things/{id}"]["get"]["responses"]["200"];
         assert_eq!(
             ok["content"]["application/json"]["schema"],
             json!({"$ref": "#/components/schemas/Thing"})
@@ -374,7 +374,7 @@ mod tests {
         let schemas = &doc["components"]["schemas"];
         assert_eq!(schemas["Thing"]["type"], "object");
         assert_eq!(schemas["Color"]["enum"], json!(["deep-red", "blue"]));
-        let list = &doc["paths"]["/api/v0/things"]["get"]["responses"]["200"];
+        let list = &doc["paths"]["/api/v1/things"]["get"]["responses"]["200"];
         assert_eq!(
             list["content"]["application/json"]["schema"]["items"],
             json!({"$ref": "#/components/schemas/Thing"})
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn errors_become_responses() {
         let doc = doc();
-        let responses = &doc["paths"]["/api/v0/things/{id}"]["get"]["responses"];
+        let responses = &doc["paths"]["/api/v1/things/{id}"]["get"]["responses"];
         let expected = [
             ("400", "INVALID_INPUT"),
             ("401", "UNAUTHORIZED"),
@@ -405,7 +405,7 @@ mod tests {
         }
         assert_eq!(responses.as_object().unwrap().len(), expected.len() + 1);
 
-        let create = &doc["paths"]["/api/v0/things"]["post"]["responses"];
+        let create = &doc["paths"]["/api/v1/things"]["post"]["responses"];
         assert_eq!(create["400"]["description"], "INVALID_INPUT, INVALID_JSON");
         assert_eq!(create["409"]["description"], "CONFLICT");
         assert!(doc["components"]["schemas"]["ApiErrorBody"].is_object());
@@ -435,7 +435,7 @@ mod tests {
             errors: &["NOT_FOUN"],
         };
         let refused = std::panic::catch_unwind(|| {
-            ApiRouter::new().get("/api/v0/typo", TYPO, ping).finish();
+            ApiRouter::new().get("/api/v1/typo", TYPO, ping).finish();
         });
         let message = refused.expect_err("an unknown error name must be refused");
         let message = message
@@ -610,11 +610,11 @@ mod tests {
         assert_eq!(
             routes,
             vec![
-                (Method::GET, "/api/v0/things"),
-                (Method::POST, "/api/v0/things"),
-                (Method::GET, "/api/v0/things/{id}"),
-                (Method::DELETE, "/api/v0/things/{id}"),
-                (Method::GET, "/api/v0/ping"),
+                (Method::GET, "/api/v1/things"),
+                (Method::POST, "/api/v1/things"),
+                (Method::GET, "/api/v1/things/{id}"),
+                (Method::DELETE, "/api/v1/things/{id}"),
+                (Method::GET, "/api/v1/ping"),
             ]
         );
     }

@@ -1,10 +1,12 @@
 //! Long operations run as server-side jobs whose progress is replayable by sequence number.
 
+pub mod cancel;
 pub mod model;
 pub mod observer;
 pub mod runner;
 pub mod store;
 
+pub use cancel::JobCancel;
 pub use model::{
     JobEvent, JobFrame, JobId, JobKind, JobOutcome, JobRecord, JobResult, JobState, JobStatus,
     JobSummary,

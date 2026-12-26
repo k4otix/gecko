@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use gecko_runtime::{
-    DownReport, ErrorEnvelope, ModelFetchOutcome, RunOutcome, RuntimeEventView, SyncOkfOutcome,
-    SyncSensorsOutcome, SyncStixOutcome, UpReport,
+    CheckOutcome, DownReport, ErrorEnvelope, ModelFetchOutcome, RunOutcome, RuntimeEventView,
+    SyncOkfOutcome, SyncSensorsOutcome, SyncStixOutcome, UpReport,
 };
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,7 @@ pub enum JobKind {
     SyncStix,
     SyncSensors,
     PlaybookRun,
+    Check,
 }
 
 impl From<JobKind> for HoldKind {
@@ -79,6 +80,7 @@ impl From<JobKind> for HoldKind {
             JobKind::SyncStix => HoldKind::SyncStix,
             JobKind::SyncSensors => HoldKind::SyncSensors,
             JobKind::PlaybookRun => HoldKind::PlaybookRun,
+            JobKind::Check => HoldKind::Check,
         }
     }
 }
@@ -272,6 +274,8 @@ pub enum JobResult {
     SyncStix(SyncStixOutcome),
     SyncSensors(SyncSensorsOutcome),
     PlaybookRun(RunOutcome),
+    /// A check's receipt, which holds nothing the command printed.
+    Check(CheckOutcome),
 }
 
 /// One frame of a job's event stream, numbered by its per-job `seq`.
@@ -491,6 +495,7 @@ mod tests {
             JobKind::SyncStix,
             JobKind::SyncSensors,
             JobKind::PlaybookRun,
+            JobKind::Check,
         ] {
             let wire = serde_json::to_value(kind).unwrap();
             assert_eq!(wire, json!(HoldKind::from(kind).as_str()));

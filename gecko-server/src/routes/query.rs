@@ -26,7 +26,7 @@ pub struct QueryBody {
 /// Adds the query route to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
-        "/api/v0/db/{db}/query",
+        "/api/v1/db/{db}/query",
         Op {
             id: "query",
             summary: "Run a read-only TypeQL query; served only when `allow_query` is on",

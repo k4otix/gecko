@@ -1,5 +1,5 @@
-//! The audit reads: the timeline of supersedes and retracts, the belief diff between
-//! two recorded times, and the anomaly queue, each read as `view_as` when given.
+//! The audit reads: the timeline of endings and withdrawals, the belief diff
+//! between two recorded times, and the anomaly queue, each read as `view_as` when given.
 
 use std::num::NonZeroUsize;
 
@@ -58,10 +58,10 @@ pub struct AnomalyListQuery {
 /// Adds the audit read routes to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.get(
-        "/api/v0/db/{db}/memory/timeline",
+        "/api/v1/db/{db}/memory/timeline",
         Op {
             id: "memoryTimeline",
-            summary: "One page of the supersedes and retracts the actor can see, newest \
+            summary: "One page of the endings and withdrawals the actor can see, newest \
                       first by recorded time",
             tag: TAG,
             errors: &GRAPH_READ_ERRORS,
@@ -69,7 +69,7 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         timeline,
     )
     .get(
-        "/api/v0/db/{db}/memory/diff",
+        "/api/v1/db/{db}/memory/diff",
         Op {
             id: "memoryDiff",
             summary: "The beliefs the actor can see that were added and removed between \
@@ -80,11 +80,11 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
         diff,
     )
     .get(
-        "/api/v0/db/{db}/memory/anomalies",
+        "/api/v1/db/{db}/memory/anomalies",
         Op {
             id: "listAnomalies",
             summary: "One page of the anomalies with at least two claims the actor can \
-                      see, newest first, each active or resolved",
+                      see, newest first, each active, resolved or dismissed",
             tag: TAG,
             errors: &GRAPH_READ_ERRORS,
         },

@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use gecko_runtime::{ErrorCode, RunCancel, RuntimeEventView};
+use gecko_runtime::{ErrorCode, RuntimeEventView};
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::cancel::JobCancel;
 use super::model::{
     JobEvent, JobFrame, JobId, JobKind, JobOutcome, JobRecord, JobState, JobStatus, JobSummary,
 };
@@ -108,14 +109,14 @@ struct Job {
     /// Raised when the store ends the job while it is queued, waking its runner.
     notify: Arc<Notify>,
     /// The job's cancel when it was started cancellable.
-    cancel: Option<Arc<RunCancel>>,
+    cancel: Option<JobCancel>,
 }
 
 /// What a job's runner takes over when the job starts.
 pub struct Started {
     pub holds: Vec<HoldGuard>,
     /// The job's cancel when it was started cancellable.
-    pub cancel: Option<Arc<RunCancel>>,
+    pub cancel: Option<JobCancel>,
 }
 
 /// What [`JobStore::cancel`] did.
@@ -208,7 +209,7 @@ impl JobStore {
             tx: Some(broadcast::channel(inner.broadcast_capacity).0),
             holds,
             notify: Arc::new(Notify::new()),
-            cancel: cancellable.then(|| Arc::new(RunCancel::default())),
+            cancel: cancellable.then(JobCancel::default),
         };
         let record = job.record.clone();
         inner.jobs.insert(id, job);

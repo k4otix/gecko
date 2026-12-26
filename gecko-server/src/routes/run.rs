@@ -2,7 +2,7 @@
 //! the server's run permits while it executes.
 
 use axum::extract::State;
-use gecko_runtime::{Database, PlaybookRunExit, RuntimeError, check_run_args};
+use gecko_runtime::{Database, PlaybookRunExit, RunOpts, RuntimeError, check_run_args};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -40,12 +40,17 @@ const RUN_ERRORS: [&str; 9] = [
 pub struct RunBody {
     /// The playbook's `gecko.args`; absent, an empty object.
     pub args: Option<Map<String, Value>>,
+    /// Gives the playbook's memory writes the caller's authority as a person. False when
+    /// absent: they are then an agent's, which cannot name a method, or end a belief
+    /// above `tool-derived`.
+    #[serde(default)]
+    pub as_human: bool,
 }
 
 /// Adds the run route to `r`.
 pub fn routes(r: ApiRouter) -> ApiRouter {
     r.post(
-        "/api/v0/db/{db}/playbooks/run",
+        "/api/v1/db/{db}/playbooks/run",
         Op {
             id: "runPlaybook",
             summary: "Run a playbook in the sandbox, as a job; a program that fails is a \
@@ -58,17 +63,17 @@ pub fn routes(r: ApiRouter) -> ApiRouter {
     )
 }
 
-/// A run's work: executes `concept_id` on `db` with `args`, reporting to the job's
+/// A run's work: executes `concept_id` on `db` as `opts` says, reporting to the job's
 /// observer and stopping when the job is cancelled.
 async fn run_work(
     db: Database,
     concept_id: String,
-    args: Option<Map<String, Value>>,
+    opts: RunOpts,
     ctx: JobContext,
 ) -> Result<JobExit, RuntimeError> {
     let exit = db
         .with_observer(ctx.observer)
-        .run_playbook_cancellable(&concept_id, args.as_ref(), &ctx.cancel)
+        .run_playbook_cancellable(&concept_id, opts, ctx.cancel.flag())
         .await?;
     Ok(match exit {
         PlaybookRunExit::Completed(outcome) => {
@@ -88,6 +93,7 @@ async fn run(
     if let Some(args) = &body.args {
         check_run_args(args)?;
     }
+    let opts = RunOpts::http(body.as_human).with_args(body.args);
     let id = JobId::new();
     let name = db.name().to_string();
     let hold = state.locks.try_shared(
@@ -101,8 +107,6 @@ async fn run(
         holds: vec![hold],
         permit: Some(state.runs.clone()),
     };
-    start_cancellable_job(&state, plan, move |ctx| {
-        run_work(db, concept_id, body.args, ctx)
-    })
-    .map(Accepted)
+    start_cancellable_job(&state, plan, move |ctx| run_work(db, concept_id, opts, ctx))
+        .map(Accepted)
 }

@@ -152,7 +152,7 @@ impl_describe_handler!(A1, A2, A3, A4, A5);
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
-    use gecko_runtime::KebabEntrenchment;
+    use gecko_runtime::KebabTier;
     use schemars::JsonSchema;
     use serde_json::{Value, json};
 
@@ -163,7 +163,7 @@ mod tests {
     #[allow(dead_code)]
     struct OptionalQuery {
         /// A tier.
-        tier: Option<KebabEntrenchment>,
+        tier: Option<KebabTier>,
         /// A name.
         name: Option<String>,
     }
@@ -207,7 +207,7 @@ mod tests {
             tier["schema"],
             json!({
                 "type": "string",
-                "enum": ["axiom", "user-stated", "tool-derived", "inferred", "llm"],
+                "enum": ["llm", "tool-derived", "user-stated"],
             }),
             "{tier}"
         );

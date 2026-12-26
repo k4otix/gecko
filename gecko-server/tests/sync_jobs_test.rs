@@ -102,7 +102,7 @@ async fn okf_sync_defaults_its_database_to_the_bundle_name() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        "/api/v0/sync/okf",
+        "/api/v1/sync/okf",
         Some(json!({ "path": path(&bundle) })),
     )
     .await;
@@ -123,7 +123,7 @@ async fn okf_sync_defaults_its_database_to_the_bundle_name() {
     let (status, list) = send(
         state,
         Method::GET,
-        &format!("/api/v0/jobs?database={name}"),
+        &format!("/api/v1/jobs?database={name}"),
         None,
     )
     .await;
@@ -148,7 +148,7 @@ async fn okf_sync_into_a_named_database() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        "/api/v0/sync/okf",
+        "/api/v1/sync/okf",
         Some(json!({ "path": path(&bundle), "database": format!(" {} ", target.0) })),
     )
     .await;
@@ -184,7 +184,7 @@ async fn a_write_during_a_sync_is_409_naming_the_job() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/db/{name}/memory/episodes"),
+        &format!("/api/v1/db/{name}/memory/episodes"),
         Some(json!({ "text": "saw a thing" })),
     )
     .await;
@@ -195,7 +195,7 @@ async fn a_write_during_a_sync_is_409_naming_the_job() {
     let (status, body) = send(
         state.clone(),
         Method::POST,
-        "/api/v0/sync/okf",
+        "/api/v1/sync/okf",
         Some(json!({ "path": path(&bundle) })),
     )
     .await;
@@ -228,7 +228,7 @@ mod cyber {
         let (status, body) = send(
             state.clone(),
             Method::POST,
-            &format!("/api/v0/db/{name}/cyber/sync-stix"),
+            &format!("/api/v1/db/{name}/cyber/sync-stix"),
             Some(json!({ "path": path(&stix), "bundle_name": "attack" })),
         )
         .await;
@@ -259,7 +259,7 @@ mod cyber {
         let (status, body) = send(
             state.clone(),
             Method::POST,
-            &format!("/api/v0/db/{absent}/cyber/sync-sensors"),
+            &format!("/api/v1/db/{absent}/cyber/sync-sensors"),
             Some(json!({ "path": path(&sensors) })),
         )
         .await;
@@ -282,7 +282,7 @@ mod cyber {
         let (status, body) = send(
             state.clone(),
             Method::POST,
-            &format!("/api/v0/db/{name}/cyber/sync-sensors"),
+            &format!("/api/v1/db/{name}/cyber/sync-sensors"),
             Some(json!({ "path": path(&sensors) })),
         )
         .await;
@@ -308,7 +308,7 @@ mod cyber {
             let (status, body) = send(
                 state.clone(),
                 Method::POST,
-                &format!("/api/v0/db/{}/cyber/sync-sensors", guard.0),
+                &format!("/api/v1/db/{}/cyber/sync-sensors", guard.0),
                 Some(json!({ "path": path(&sensors), "bundle_name": bad })),
             )
             .await;

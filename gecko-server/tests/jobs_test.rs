@@ -148,7 +148,7 @@ async fn open(state: &AppState, path: &str, last_event_id: Option<&str>) -> Stre
 }
 
 fn events_path(handle: &JobHandle) -> String {
-    format!("/api/v0/jobs/{}/events", handle.id())
+    format!("/api/v1/jobs/{}/events", handle.id())
 }
 
 fn seqs(frames: &[Frame]) -> Vec<u64> {
@@ -163,7 +163,7 @@ async fn lists_and_gets_jobs() {
     first.finish(Ok(result()));
     let second = job(&state, Some("beta"));
 
-    let (status, body) = send(state.clone(), Method::GET, "/api/v0/jobs", None).await;
+    let (status, body) = send(state.clone(), Method::GET, "/api/v1/jobs", None).await;
     assert_eq!(status, 200, "{body}");
     let ids: Vec<&str> = body["jobs"]
         .as_array()
@@ -191,7 +191,7 @@ async fn lists_and_gets_jobs() {
     let (status, body) = send(
         state.clone(),
         Method::GET,
-        "/api/v0/jobs?database=alpha",
+        "/api/v1/jobs?database=alpha",
         None,
     )
     .await;
@@ -202,7 +202,7 @@ async fn lists_and_gets_jobs() {
     let (status, body) = send(
         state.clone(),
         Method::GET,
-        "/api/v0/jobs?status=queued",
+        "/api/v1/jobs?status=queued",
         None,
     )
     .await;
@@ -213,7 +213,7 @@ async fn lists_and_gets_jobs() {
     let (status, body) = send(
         state.clone(),
         Method::GET,
-        "/api/v0/jobs?status=bogus",
+        "/api/v1/jobs?status=bogus",
         None,
     )
     .await;
@@ -224,7 +224,7 @@ async fn lists_and_gets_jobs() {
     let (status, body) = send(
         state.clone(),
         Method::GET,
-        &format!("/api/v0/jobs/{first_id}"),
+        &format!("/api/v1/jobs/{first_id}"),
         None,
     )
     .await;
@@ -240,8 +240,8 @@ async fn unknown_job_is_404() {
     let state = app_state();
     let id = JobId::new();
     for path in [
-        format!("/api/v0/jobs/{id}"),
-        format!("/api/v0/jobs/{id}/events"),
+        format!("/api/v1/jobs/{id}"),
+        format!("/api/v1/jobs/{id}/events"),
     ] {
         let (status, body) = send(state.clone(), Method::GET, &path, None).await;
         assert_eq!(status, 404, "{path}: {body}");
@@ -252,7 +252,7 @@ async fn unknown_job_is_404() {
 #[tokio::test]
 async fn bad_job_id_is_400() {
     let state = app_state();
-    for path in ["/api/v0/jobs/not-a-uuid", "/api/v0/jobs/not-a-uuid/events"] {
+    for path in ["/api/v1/jobs/not-a-uuid", "/api/v1/jobs/not-a-uuid/events"] {
         let (status, body) = send(state.clone(), Method::GET, path, None).await;
         assert_eq!(status, 400, "{path}: {body}");
         assert_eq!(body["error"]["code"], "INVALID_INPUT", "{path}: {body}");
@@ -441,7 +441,7 @@ async fn cancel(state: &AppState, id: JobId) -> (u16, Value) {
     send(
         state.clone(),
         Method::POST,
-        &format!("/api/v0/jobs/{id}/cancel"),
+        &format!("/api/v1/jobs/{id}/cancel"),
         None,
     )
     .await
