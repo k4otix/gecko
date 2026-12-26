@@ -13,7 +13,8 @@ use gecko_extension_api::ledger::{
     LedgerReader, LedgerWriter, Method, RecallRequest, Tier, Withdrawn,
 };
 use gecko_extension_api::{
-    Chunk, DateTime, EdgeId, EpistemicError, MemId, RunContext, shown, validation, whole_number,
+    Chunk, DateTime, DerivationMethod, EdgeId, EpistemicError, MemId, RunContext, shown,
+    validation, whole_number,
 };
 use serde_json::{Map, Value};
 
@@ -89,7 +90,11 @@ fn check_draft(class: ActorClass, draft: &Draft, at: &str) -> Input<()> {
     )?;
     rule(
         field("confidence"),
-        validation::confidence_refusal(draft.confidence, None),
+        validation::confidence_refusal(
+            draft.confidence,
+            // The one method that is refused certainty; an agent's is not known yet.
+            (draft.method == Some(Method::LlmSynthesis)).then_some(DerivationMethod::LlmSynthesis),
+        ),
     )?;
     let window = draft
         .valid_from

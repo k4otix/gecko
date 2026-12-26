@@ -63,6 +63,12 @@ impl Thresholds {
             near_duplicate,
         })
     }
+
+    /// These with `recall` for the least similarity a recall returns. `None` unless it is
+    /// within `-1.0..=1.0`.
+    pub fn with_recall(self, recall: f64) -> Option<Self> {
+        Self::new(recall, self.near_duplicate)
+    }
 }
 
 impl Default for Thresholds {

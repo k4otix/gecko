@@ -92,13 +92,20 @@ pub(crate) async fn init(store: &dyn Store) -> Result<()> {
     }
 }
 
+/// Refuses a graph [`Ledger::init`](crate::Ledger::init) never ran on, as a `SchemaMismatch`
+/// of `ledger-head`. A write checks this itself; a read of such a graph would instead answer
+/// that it is empty.
+pub async fn require_head(snapshot: &dyn GraphReader) -> Result<()> {
+    read(snapshot).await.map(drop)
+}
+
 /// The stamp the head is at. A database without a head is one [`init`] never ran on.
 async fn read(snapshot: &dyn GraphReader) -> Result<DateTime> {
     stamp(snapshot)
         .await?
         .ok_or_else(|| EpistemicError::SchemaMismatch {
             label: Some("ledger-head".into()),
-            message: "the ledger is not initialised; initialise it before writing to it".into(),
+            message: "the ledger is not initialised; initialise it before using it".into(),
         })
 }
 
