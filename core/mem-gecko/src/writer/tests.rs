@@ -602,6 +602,82 @@ async fn a_derivation_mismatch_names_the_evidence() {
     assert!(msg.starts_with("write op 0"), "{msg}");
 }
 
+/// catches: a lost server or a missing schema reported as an unusable id.
+#[tokio::test]
+async fn a_failed_lookup_keeps_its_cause() {
+    let refused = |store: RecordingGraphStore| async move {
+        let w = MemWriter::without_embedder(Arc::new(RecordingGraphStore {
+            mismatch_at: Some(link_op),
+            ..store
+        }));
+        w.contest(&ctx(), &[MemId::new("mem/bel/a"), MemId::new("mem/bel/b")])
+            .await
+            .unwrap_err()
+    };
+    let err = refused(RecordingGraphStore {
+        unreachable_read: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+    let err = refused(RecordingGraphStore {
+        mismatch_read: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        matches!(err, EpistemicError::SchemaMismatch { .. }),
+        "{err:?}"
+    );
+    let msg = storage(
+        refused(RecordingGraphStore {
+            fail_read: true,
+            ..Default::default()
+        })
+        .await,
+    );
+    for want in ["contest: refused", "reading why failed", "read failed"] {
+        assert!(msg.contains(want), "{want}: {msg}");
+    }
+}
+
+/// catches: the caller blamed for a race, when every id it named is there.
+#[tokio::test]
+async fn ids_all_visible_on_the_lookup_stay_a_storage_error() {
+    let (a, b) = (MemId::new("mem/bel/a"), MemId::new("mem/bel/b"));
+    let store = Arc::new(RecordingGraphStore {
+        mismatch_at: Some(link_op),
+        visible_ids: vec![
+            serde_json::json!({ "id": a.0 }),
+            serde_json::json!({ "id": b.0 }),
+        ],
+        ..Default::default()
+    });
+    let msg = storage(
+        MemWriter::without_embedder(store.clone())
+            .contest(&ctx(), &[a, b])
+            .await
+            .unwrap_err(),
+    );
+    assert!(msg.contains("nothing was committed"), "{msg}");
+    assert_eq!(store.read_rows_calls.lock().unwrap().len(), 1);
+}
+
+/// catches: an extra read on a write that succeeds.
+#[tokio::test]
+async fn a_successful_write_looks_nothing_up() {
+    let store = Arc::new(RecordingGraphStore::default());
+    let w = MemWriter::without_embedder(store.clone());
+    let (a, b) = (MemId::new("mem/bel/a"), MemId::new("mem/bel/b"));
+    w.assert_belief(&ctx(), belief(), &[a.clone(), b.clone()], LlmSynthesis)
+        .await
+        .unwrap();
+    w.contest(&ctx(), &[a.clone(), b.clone()]).await.unwrap();
+    w.rests_on(&ctx(), a, &[b]).await.unwrap();
+    assert_eq!(*store.reads.lock().unwrap(), 0);
+    assert!(store.read_rows_calls.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_retrieval_provenance_mismatch_names_the_event_and_item() {
     let ev = MemId::new("mem/ep/re");

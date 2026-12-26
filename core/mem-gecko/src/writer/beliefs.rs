@@ -1,7 +1,7 @@
 //! Belief and episode writes: the [`EpistemicWriter`] implementation and its
 //! invariant-7 guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,11 +9,12 @@ use async_trait::async_trait;
 use gecko_extension_api::validation;
 use gecko_extension_api::{
     ActorId, AnomalyId, BeliefDraft, Carry, DateTime, DerivationMethod, Entrenchment, EpisodeDraft,
-    EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, Outcome, RowCountMismatch,
-    RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
+    EpistemicError, EpistemicReader, EpistemicWriter, GraphWrite, MemId, MissingIds, Outcome,
+    RowCountMismatch, RunContext, SupersedeMode, Superseded, Visibility, WritePolicy,
 };
 use tracing::{info, warn};
 
+use super::edges::{WrittenEdges, name_failing_edge};
 use super::{MemWriter, Result, dedup_ids, dt_field, mint, required_str, str_field};
 use crate::belief_edge::is_domain_relation;
 use crate::reads::{sub_strings, widest_visibility};
@@ -425,48 +426,101 @@ pub(super) fn name_missing_provenance(
     }
 }
 
-/// Rewrites a row-count mismatch on op `at` into an error saying no `kind` matches
-/// one of `ids`; any other error is returned unchanged.
-fn name_missing_ids(
-    err: EpistemicError,
-    at: Option<usize>,
-    what: &str,
-    kind: &str,
-    ids: &[&MemId],
-) -> EpistemicError {
-    match (&err, RowCountMismatch::from_error(&err)) {
-        (EpistemicError::Storage(msg), Some(m)) if Some(m.op) == at => {
-            let ids = ids
-                .iter()
-                .map(|id| id.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            EpistemicError::Storage(format!(
-                "{what} matched {} row(s): no {kind} matches one of [{ids}]; nothing was committed: {msg}",
-                m.got
-            ))
-        }
-        _ => err,
-    }
+/// The parts of a belief write that name a failed op.
+pub(super) struct WrittenBelief<'a> {
+    /// The belief written.
+    pub(super) id: &'a MemId,
+    pub(super) evidence: &'a [MemId],
+    /// The derivation op's index, when the belief has evidence.
+    pub(super) derivation: Option<usize>,
+    pub(super) provenance: &'a [ProvenanceOp],
+    /// Its domain edges, when it was written with any.
+    pub(super) edges: Option<WrittenEdges<'a>>,
 }
 
-/// Rewrites a row-count mismatch on the derivation op of belief `id` (index
-/// `derivation`, from [`MemWriter::belief_ops`]) into an error naming `evidence`; any
-/// other error is returned unchanged.
-pub(super) fn name_missing_evidence(
-    err: EpistemicError,
-    derivation: Option<usize>,
-    id: &MemId,
-    evidence: &[MemId],
-) -> EpistemicError {
-    let ids: Vec<&MemId> = evidence.iter().collect();
-    name_missing_ids(
-        err,
-        derivation,
-        &format!("derivation of {}", id.0),
-        "memory item visible to the caller",
-        &ids,
-    )
+impl MemWriter {
+    /// `err`, or the refusal it stands for when op `at` failed on one of `inputs`, each
+    /// a field and the ids it named. The ids are read back as the write matched them;
+    /// the first input naming one that `actor` cannot see is blamed, with every such id
+    /// in it. When all are there the write lost a race, and stays a storage error.
+    /// `what` words the operation.
+    async fn name_missing_ids(
+        &self,
+        err: EpistemicError,
+        at: Option<usize>,
+        what: &str,
+        kind: tql::IdKind,
+        inputs: &[(&'static str, &[MemId])],
+        actor: &ActorId,
+    ) -> EpistemicError {
+        let Some(m) = RowCountMismatch::from_error(&err).filter(|m| Some(m.op) == at) else {
+            return err;
+        };
+        let named: Vec<&MemId> = inputs.iter().flat_map(|(_, ids)| *ids).collect();
+        let visible = match self.visible_ids(kind, &named, actor).await {
+            Ok(visible) => visible,
+            Err(reread) => return reread_failed(&err, what, reread),
+        };
+        let unmatched = |ids: &[&MemId]| {
+            let ids: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
+            format!(
+                "{what} matched {} row(s): no {} visible to the caller matches one of [{}]; \
+                 nothing was committed",
+                m.got,
+                kind.noun(),
+                ids.join(", ")
+            )
+        };
+        for (field, ids) in inputs {
+            let missing: Vec<&MemId> = ids.iter().filter(|id| !visible.contains(&id.0)).collect();
+            if let Some(ids) = MissingIds::from_ids(missing.iter().copied().cloned().collect()) {
+                return EpistemicError::NotFound {
+                    field,
+                    resource: kind.label(),
+                    ids,
+                    message: unmatched(&missing),
+                };
+            }
+        }
+        EpistemicError::Storage(format!("{}: {err}", unmatched(&named)))
+    }
+
+    /// Which of `ids` name an item of `kind` visible to `actor`.
+    async fn visible_ids(
+        &self,
+        kind: tql::IdKind,
+        ids: &[&MemId],
+        actor: &ActorId,
+    ) -> Result<HashSet<String>> {
+        let (q, v, rows) = tql::visible_ids_read(kind, ids, actor);
+        let docs = self.graph.read_rows(&q, &v, &rows).await?;
+        docs.iter().map(|d| required_str(d, "id")).collect()
+    }
+
+    /// `err`, reworded when it is a row-count mismatch on an op of the belief `written`:
+    /// its derivation, a retrieval-provenance link, or a domain edge.
+    pub(super) async fn explain_belief_write(
+        &self,
+        err: EpistemicError,
+        actor: &ActorId,
+        written: &WrittenBelief<'_>,
+    ) -> EpistemicError {
+        let err = self
+            .name_missing_ids(
+                err,
+                written.derivation,
+                &format!("derivation of {}", written.id.0),
+                tql::IdKind::MemoryItem,
+                &[("evidence", written.evidence)],
+                actor,
+            )
+            .await;
+        let err = name_missing_provenance(err, written.provenance, written.id);
+        match &written.edges {
+            Some(edges) => name_failing_edge(err, edges),
+            None => err,
+        }
+    }
 }
 
 #[async_trait]
@@ -543,8 +597,14 @@ impl EpistemicWriter for MemWriter {
         let embedded = !embed_ops.is_empty();
         ops.extend(embed_ops);
         if let Err(e) = self.graph.write(&ops).await {
-            let e = name_missing_evidence(e, derivation, &id, evidence);
-            let e = name_missing_provenance(e, &provenance, &id);
+            let written = WrittenBelief {
+                id: &id,
+                evidence,
+                derivation,
+                provenance: &provenance,
+                edges: None,
+            };
+            let e = self.explain_belief_write(e, &ctx.actor, &written).await;
             warn!(
                 op = "derive",
                 run_id = %ctx.run_id,
@@ -635,7 +695,14 @@ impl EpistemicWriter for MemWriter {
             plan.visibility,
             plan.new_rows,
         );
-        self.commit_supersede(ctx, &old, &plan, &new_id, ops, reason, carry, |e| e)
+        let written = WrittenBelief {
+            id: &new_id,
+            evidence: &[],
+            derivation: None,
+            provenance: &[],
+            edges: None,
+        };
+        self.commit_supersede(ctx, &old, &plan, &written, ops, reason, carry)
             .await
     }
 
@@ -663,15 +730,17 @@ impl EpistemicWriter for MemWriter {
         }
         let anomaly = mint("mem/anom");
         let built = tql::contest_ops(ctx, &anomaly, claims);
-        let ids: Vec<&MemId> = claims.iter().collect();
         if let Err(e) = self.graph.write(&built.ops).await {
-            let err = name_missing_ids(
-                e,
-                Some(built.link),
-                "contest",
-                "belief visible to the caller",
-                &ids,
-            );
+            let err = self
+                .name_missing_ids(
+                    e,
+                    Some(built.link),
+                    "contest",
+                    tql::IdKind::Belief,
+                    &[("claims", claims)],
+                    &ctx.actor,
+                )
+                .await;
             warn!(
                 op = "contest",
                 run_id = %ctx.run_id,
@@ -715,15 +784,20 @@ impl EpistemicWriter for MemWriter {
             return Err(e);
         }
         let built = tql::rests_on_ops(ctx, &resting, assumptions);
-        let ids: Vec<&MemId> = std::iter::once(&resting).chain(assumptions).collect();
         if let Err(e) = self.graph.write(&built.ops).await {
-            let err = name_missing_ids(
-                e,
-                Some(built.link),
-                "rests_on",
-                "memory item visible to the caller",
-                &ids,
-            );
+            let err = self
+                .name_missing_ids(
+                    e,
+                    Some(built.link),
+                    "rests_on",
+                    tql::IdKind::MemoryItem,
+                    &[
+                        ("resting", std::slice::from_ref(&resting)),
+                        ("assumptions", assumptions),
+                    ],
+                    &ctx.actor,
+                )
+                .await;
             warn!(
                 op = "rests_on",
                 run_id = %ctx.run_id,
@@ -967,9 +1041,10 @@ impl MemWriter {
         })
     }
 
-    /// Writes `ops`, which write successor `new_id`, together with the supersession of
-    /// `old` that `plan` resolved and what `carry` copies from it. A refusal at the link op
-    /// is worded by re-reading `old`; any other write error goes through `rewrite`.
+    /// Writes `ops`, which write the successor `written`, together with the supersession
+    /// of `old` that `plan` resolved and what `carry` copies from it. A refusal at the link
+    /// op is worded by re-reading `old`; any other write error is explained as the
+    /// successor's ([`Self::explain_belief_write`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "each input is a distinct part of the write"
@@ -979,16 +1054,16 @@ impl MemWriter {
         ctx: &RunContext,
         old: &MemId,
         plan: &PlannedSupersede,
-        new_id: &MemId,
+        written: &WrittenBelief<'_>,
         ops: Vec<GraphWrite>,
         reason: &str,
         carry: Carry,
-        rewrite: impl FnOnce(EpistemicError) -> EpistemicError,
     ) -> Result<Superseded> {
         let PlannedSupersede {
             new, new_rows, res, ..
         } = plan;
         let (new_rows, res) = (*new_rows, *res);
+        let new_id = written.id;
         // AUTHORITATIVE: new belief + supersession lineage + old→superseded + old's
         // intervals and embedding resolution commit together.
         let mut ops = ops;
@@ -1014,7 +1089,7 @@ impl MemWriter {
                         Err(re) => unexplained_refusal(&e, "supersede", old, &re),
                     }
                 }
-                _ => rewrite(e),
+                _ => self.explain_belief_write(e, &ctx.actor, written).await,
             };
             warn!(
                 op = "supersede",
@@ -1210,6 +1285,18 @@ fn unexplained_refusal(
         "{verb} of {}: refused, and reading why failed ({reread}); nothing was committed: {err}",
         id.0
     ))
+}
+
+/// The error for `what`, refused with `err`, when re-reading why failed with `reread`: a
+/// lost server or a schema mismatch as it is, since it is the cause to act on, and
+/// anything else as a storage error carrying both.
+fn reread_failed(err: &EpistemicError, what: &str, reread: EpistemicError) -> EpistemicError {
+    match reread {
+        EpistemicError::Unreachable(_) | EpistemicError::SchemaMismatch { .. } => reread,
+        _ => EpistemicError::Storage(format!(
+            "{what}: refused, and reading why failed ({reread}); nothing was committed: {err}"
+        )),
+    }
 }
 
 /// Refuses an evidence list that names one id more than once, worded for `verb`.

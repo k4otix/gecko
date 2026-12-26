@@ -166,17 +166,84 @@ impl Params {
     }
 }
 
-/// Binds a list of concept-ids as typed string params and appends one `match` line
-/// per id binding a fresh entity variable (`${entity_var}{i}`, of type `entity_type`,
-/// via concept var `${concept_var}{i}`) equal to param `${param}{i}`. Returns the
-/// bound entity variable names (e.g. `$m0`, `$m1`) in order so the caller can build
-/// the role/insert fragment that references them. Factors the id-list-binding loop
-/// shared by `derivation_op` / `contest_ops` / `rests_on_ops` / `retrieval_event_ops`.
+/// What an id named by a write must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdKind {
+    MemoryItem,
+    Belief,
+}
+
+impl IdKind {
+    /// The schema type an id of this kind has.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::MemoryItem => "memory-item",
+            Self::Belief => "belief",
+        }
+    }
+
+    /// The kind as a message words it.
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            Self::MemoryItem => "memory item",
+            Self::Belief => "belief",
+        }
+    }
+}
+
+/// Matches `var`, of `kind`, by its concept-id `id_var`, equal to parameter `param`.
+fn id_match(kind: IdKind, var: &str, id_var: &str, param: &str) -> String {
+    let label = kind.label();
+    format!("           {var} isa {label}, has concept-id {id_var}; {id_var} == ${param};\n")
+}
+
+/// [`id_match`] for an item that must also be visible to the actor `$aid`
+/// ([`visible_to_actor`]). A write that names ids and [`visible_ids_read`], which
+/// explains its refusal, both match through here, so they agree on which ids pass.
+fn visible_id_match(kind: IdKind, var: &str, id_var: &str, param: &str) -> String {
+    id_match(kind, var, id_var, param) + &visible_to_actor(var, param)
+}
+
+/// Reads, for each row's `$id`, that id (`id`) when it names an item of `kind` visible
+/// to `actor`, and nothing when it does not. One row per id in `ids`.
+pub(crate) fn visible_ids_read(
+    kind: IdKind,
+    ids: &[&MemId],
+    actor: &ActorId,
+) -> (String, Vec<String>, Vec<Vec<GraphValue>>) {
+    let mut p = Params::new();
+    p.s("id", String::new());
+    p.s("aid", actor.0.clone());
+    let (query, vars, first) = p.read(&format!(
+        "match\n{}         fetch {{ \"id\": $xc }};",
+        visible_id_match(kind, "$x", "$xc", "id")
+    ));
+    let rows = ids
+        .iter()
+        .map(|id| {
+            let mut row = first.clone();
+            row[0] = GraphValue::String(id.0.clone());
+            row
+        })
+        .collect();
+    (query, vars, rows)
+}
+
+/// Binds a list of concept-ids as typed string params and appends one `line` per id
+/// ([`id_match`] or [`visible_id_match`]) binding a fresh variable
+/// (`${entity_var}{i}`, via concept var `${concept_var}{i}`) equal to param
+/// `${param}{i}`. Returns the bound variable names (e.g. `$m0`, `$m1`) in order so the
+/// caller can build the role/insert fragment that references them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the names keep the variables of one query apart"
+)]
 fn bind_id_list<I, S>(
     p: &mut Params,
     match_lines: &mut String,
     ids: I,
-    entity_type: &str,
+    line: fn(IdKind, &str, &str, &str) -> String,
+    kind: IdKind,
     entity_var: &str,
     concept_var: &str,
     param: &str,
@@ -187,11 +254,10 @@ where
 {
     let mut vars = Vec::new();
     for (i, id) in ids.into_iter().enumerate() {
-        p.s(&format!("{param}{i}"), id.into());
-        match_lines.push_str(&format!(
-            "           ${entity_var}{i} isa {entity_type}, has concept-id ${concept_var}{i}; ${concept_var}{i} == ${param}{i};\n"
-        ));
-        vars.push(format!("${entity_var}{i}"));
+        let (var, param) = (format!("${entity_var}{i}"), format!("{param}{i}"));
+        p.s(&param, id.into());
+        match_lines.push_str(&line(kind, &var, &format!("${concept_var}{i}"), &param));
+        vars.push(var);
     }
     vars
 }
@@ -484,19 +550,16 @@ pub(crate) fn derivation_op(
     p.s("dm", method.as_str());
     let mut match_lines = String::from("$b isa belief, has concept-id $bc; $bc == $bid;\n");
     let mut source_roles = String::new();
-    for (i, var) in bind_id_list(
+    for var in bind_id_list(
         &mut p,
         &mut match_lines,
         evidence.iter().map(|e| e.0.clone()),
-        "memory-item",
+        visible_id_match,
+        IdKind::MemoryItem,
         "m",
         "mc",
         "e",
-    )
-    .into_iter()
-    .enumerate()
-    {
-        match_lines.push_str(&visible_to_actor(&var, &format!("e{i}")));
+    ) {
         source_roles.push_str(&format!(", source: {var}"));
     }
     let conf_frag = if let Some(c) = confidence {
@@ -855,19 +918,16 @@ pub(crate) fn contest_ops(ctx: &RunContext, anomaly: &MemId, claims: &[MemId]) -
         "$run isa doc-run, has run-id $rr; $rr == $rid;\n           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
     );
     let mut claim_roles = String::new();
-    for (i, var) in bind_id_list(
+    for var in bind_id_list(
         &mut p,
         &mut match_lines,
         claims.iter().map(|c| c.0.clone()),
-        "belief",
+        visible_id_match,
+        IdKind::Belief,
         "cl",
         "cc",
         "c",
-    )
-    .into_iter()
-    .enumerate()
-    {
-        match_lines.push_str(&visible_to_actor(&var, &format!("c{i}")));
+    ) {
         claim_roles.push_str(&format!(", claim: {var}"));
     }
     // Strip the leading ", " so the role list starts clean.
@@ -902,24 +962,20 @@ pub(crate) fn rests_on_ops(ctx: &RunContext, resting: &MemId, assumptions: &[Mem
     p.stamp("ca");
     let mut match_lines = String::from(
         "$run isa doc-run, has run-id $rr; $rr == $rid;
-           $ag isa agent, has agent-id $aa; $aa == $aid;
-           $r isa memory-item, has concept-id $rc; $rc == $res;\n",
+           $ag isa agent, has agent-id $aa; $aa == $aid;\n",
     );
-    match_lines.push_str(&visible_to_actor("$r", "r"));
+    match_lines.push_str(&visible_id_match(IdKind::MemoryItem, "$r", "$rc", "res"));
     let mut roles = String::new();
-    for (k, var) in bind_id_list(
+    for var in bind_id_list(
         &mut p,
         &mut match_lines,
         assumptions.iter().map(|a| a.0.clone()),
-        "memory-item",
+        visible_id_match,
+        IdKind::MemoryItem,
         "as",
         "asc",
         "asid",
-    )
-    .into_iter()
-    .enumerate()
-    {
-        match_lines.push_str(&visible_to_actor(&var, &format!("as{k}")));
+    ) {
         roles.push_str(&format!(", assumption: {var}"));
     }
     let body = format!(
@@ -1101,7 +1157,8 @@ pub(crate) fn retrieval_event_ops(
         &mut p,
         &mut match_lines,
         surfaced.iter().map(|(cid, _)| cid.0.clone()),
-        "memory-item",
+        id_match,
+        IdKind::MemoryItem,
         "it",
         "ic",
         "c",

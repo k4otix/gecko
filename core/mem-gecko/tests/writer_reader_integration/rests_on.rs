@@ -1,7 +1,8 @@
 //! The rests-on link op: its stamps, visibility gate, self and repeat refusals, and blast-radius listing.
 
 use gecko_extension_api::{
-    DerivationMethod, EpisodeDraft, EpistemicWriter, MemId, SupersedeMode, Visibility,
+    DerivationMethod, EpisodeDraft, EpistemicError, EpistemicWriter, MemId, SupersedeMode,
+    Visibility,
 };
 
 use super::support::{
@@ -351,6 +352,40 @@ async fn rests_on_another_agents_episode_is_refused_like_a_missing_one() {
             absent.replace(&missing.0, "<id>"),
             "a refused episode does not reveal whether it exists"
         );
+    }
+    assert!(all_rests_on(&fx).await.is_empty());
+    fx.drop_db().await;
+}
+
+/// catches: the wrong field, or an assumption blamed while the resting item is missing.
+#[tokio::test]
+async fn rests_on_blames_resting_before_assumptions() {
+    let fx = Fixture::new().await;
+    let w = fx.writer(None);
+    let at = "2026-01-01T00:00:00Z";
+    let ctx = ctx_at("agent-1", dt(at));
+    let a = assert_at(&w, "agent-1", at, "a").await;
+    let b = assert_at(&w, "agent-1", at, "b").await;
+    let (gone, lost) = (MemId::new("mem/bel/GONE"), MemId::new("mem/bel/LOST"));
+    for (resting, assumptions, field, named) in [
+        (&gone, [a.clone(), lost.clone()], "resting", &gone),
+        (&a, [b.clone(), lost.clone()], "assumptions", &lost),
+    ] {
+        let err = w
+            .rests_on(&ctx, resting.clone(), &assumptions)
+            .await
+            .expect_err("a missing id");
+        let EpistemicError::NotFound {
+            field: got,
+            resource,
+            ids,
+            ..
+        } = err
+        else {
+            panic!("expected NotFound, got {err:?}");
+        };
+        assert_eq!((got, resource), (field, "memory-item"));
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [named]);
     }
     assert!(all_rests_on(&fx).await.is_empty());
     fx.drop_db().await;
