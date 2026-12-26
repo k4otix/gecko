@@ -284,13 +284,13 @@ enabled  = true
 embedder = "candle"   # the bge-large-en-v1.5 model; requires a build with the `real-embedder` feature
 ```
 
-Each belief carries its embedding (`belief-embedding` and `embedding-model`) in the graph, written in the belief's own transaction, so a write is searchable in every process once it commits. The embedding is derived data: when `enabled = false` (or absent), nothing is embedded and recall ranks by confidence and recency, with no drag on writes. `recall_floor` (the lowest similarity returned; `0.55` for `candle`, `-1.0` for `stub`) tunes the search. With `candle`, `assert` returns a belief that says nearly the same as `near-duplicate` instead of writing, unless `proceed` or `replaces` is given. A belief written while the model is not staged, or under another embedder, has no usable embedding until `gecko index rebuild [--database <db>] [--force] [--dry-run]` restores it; `gecko doctor` warns when a database needs one. `dir`, `backend` and `path` are not accepted.
+Each belief carries its embedding (`belief-embedding` and `embedding-model`) in the graph, written in the belief's own transaction, so a write is searchable in every process once it commits. The embedding is derived data: when `enabled = false` (or absent), nothing is embedded and recall ranks by confidence and recency, with no drag on writes. `recall_floor` (the lowest similarity returned; `0.55` for `candle`, `-1.0` for `stub`) tunes the search. With `candle`, `assert` returns a belief that says nearly the same as `near-duplicate` instead of writing, unless `proceed` or `replaces` is given. A belief written while the model is not staged, or under another embedder, has no usable embedding until `gecko index rebuild [--database <db>] [--force] [--dry-run]` restores it; `gecko doctor` warns when a database needs one. `dir`, `backend`, `path`, `recall_mode` and `record_retrieval_provenance` are not accepted.
 
 ## Security Model
 
 Security and isolation are foundational to GECKO's execution model. Playbooks run in a bounded Wasmtime sandbox and reach host capabilities only through an explicit, default-deny gate.
 
-*   **Default-Deny Capability Scopes (S3)**: Every host call is gated on an `"ext:func"` scope the concept must grant in its frontmatter (`scopes: [mem:recall, mem:derive]`). Anything not granted is denied before the host callback ever runs.
+*   **Default-Deny Capability Scopes (S3)**: Every host call is gated on an `"ext:func"` scope the concept must grant in its frontmatter (`scopes: [mem:recall, mem:assert]`). Anything not granted is denied before the host callback ever runs.
 *   **Deterministic, Bounded Execution**: The sandbox enforces epoch timeouts and bounded memory to guarantee termination and prevent denial-of-service via infinite loops.
 *   **State Isolation**: Each playbook invocation gets an ephemeral, isolated execution context; there is no shared mutable state across parallel runs.
 *   **No Ambient Authority**: Playbooks cannot touch the host filesystem or network. Capabilities are supplied only through vetted extension host functions, across a single JSON-marshalled boundary.
