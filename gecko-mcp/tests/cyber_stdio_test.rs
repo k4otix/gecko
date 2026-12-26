@@ -331,6 +331,25 @@ async fn cyber_promote_claim_round_trip_over_stdio() {
     client.cancel().await.expect("client closes");
 }
 
+/// catches: an agent's own claim stored as certain, which only its evidence, read at the
+/// write, can rule out.
+#[tokio::test(flavor = "multi_thread")]
+async fn cyber_claim_refuses_certainty_without_a_cited_call() {
+    let (rig, db) = writes_rig("mcp_cyber_certain").await;
+    let client = spawn_mcp(&rig, &db.name, &[]).await;
+    let refused = call(
+        &client,
+        "cyber_claim",
+        json!({ "logic_id": LOGIC, "technique_id": "T1059.001", "confidence": 1.0 }),
+    )
+    .await;
+    let body = common::error_body(&refused);
+    assert_eq!(body["error"]["code"], "INVALID_INPUT", "{body}");
+    let message = body["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("confidence below 1.0"), "{body}");
+    client.cancel().await.expect("client closes");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cyber_promote_claim_without_visibility_inherits_team() {
     let (rig, db) = writes_rig("mcp_cyber_promote_team").await;

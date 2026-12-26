@@ -616,6 +616,31 @@ async fn assert_and_end_take_visibility() {
     );
 }
 
+/// catches: an agent's own conclusion stored as certain, which nothing before the write
+/// can refuse: only its evidence says how it came about.
+#[tokio::test(flavor = "multi_thread")]
+async fn certainty_without_a_cited_call_is_refused() {
+    let db = TestDb::new("mcp_writes_certain");
+    let rt = runtime();
+    let client = serve(&rt, &db).await;
+    let held = success(&call(&client, "assert", json!({"text": "maybe"})).await);
+    for (tool, arguments) in [
+        ("assert", json!({"text": "surely", "confidence": 1.0})),
+        (
+            "end",
+            json!({"id": held["id"], "successor": {"text": "surely", "confidence": 1.0}}),
+        ),
+    ] {
+        let refused = error(&call(&client, tool, arguments).await);
+        assert_eq!(refused["code"], "INVALID_INPUT", "{tool}: {refused}");
+        let message = refused["message"].as_str().expect("a message");
+        assert!(
+            message.contains("confidence below 1.0"),
+            "{tool}: {refused}"
+        );
+    }
+}
+
 /// catches: another surface's field name in a tool's answer, or a missing belief
 /// reported as one above the agent's tier.
 #[tokio::test(flavor = "multi_thread")]
