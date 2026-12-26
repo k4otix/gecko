@@ -1280,3 +1280,16 @@ settings parses `gecko.toml`, or its own file, itself.
   every claim and verdict that existed at the point (deduplicated to one row per rule in
   the database), and its precision read every verdict holding in the window, so the cost
   of a list read grows with the verdict history.
+
+## The run ledger is not in use
+
+`core/gecko-ledger` is a memory store that no command, route, tool or playbook reaches:
+every surface uses `mem-gecko`. A database holds one of the two schemas, not both, and
+nothing converts one into the other.
+
+- **`Ledger::init` has to run once the schema is applied.** Without it the first write that
+  changes what is believed fails with a schema error that says so.
+- **Blank text is accepted.** `observe` and `assert` leave that check to their caller.
+- **A replaced belief whose successor carries an extension's edge cannot be brought back.**
+  The withdrawal would have to end that successor, and its edge with it.
+- **A retraction does not stop the same text being asserted again,** by an agent either.
