@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, TryStreamExt};
 use gecko_engine::db::router::{DbConfig, TlsMode, TypeDbRouter, WriteTransaction};
 use gecko_extension_api::RunId;
 
@@ -39,11 +39,10 @@ fn router(database: &str) -> TypeDbRouter {
 
 async fn rows(database: &str, query: &str) -> usize {
     let mut router = router(database);
-    let tx = router.begin_write().await.expect("a transaction");
+    let tx = router.begin_read().await.expect("a transaction");
     let answer = tx.query(query).await.expect("a read");
-    let count = answer.into_rows().count().await;
-    tx.commit().await.expect("an empty commit");
-    count
+    let rows: Vec<_> = answer.into_rows().try_collect().await.expect("every row");
+    rows.len()
 }
 
 async fn commit(tx: WriteTransaction) -> Result<(), String> {
