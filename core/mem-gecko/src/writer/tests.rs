@@ -76,6 +76,9 @@ struct RecordingGraphStore {
     edge_reply: Vec<Value>,
     /// How many `read` calls were made.
     reads: Mutex<usize>,
+    /// The documents every `read_rows` returns: `{"id": …}` for each id the actor can
+    /// see.
+    visible_ids: Vec<Value>,
     /// The `rows` of each `read_rows` call, one entry per call.
     read_rows_calls: Mutex<Vec<Vec<Vec<gecko_extension_api::GraphValue>>>>,
     /// When set, every `read` fails.
@@ -139,7 +142,7 @@ impl GraphReader for RecordingGraphStore {
         Ok(self.read_reply.clone())
     }
 
-    /// Records the rows and returns `read_reply` once for the whole batch.
+    /// Records the rows and returns `visible_ids` once for the whole batch.
     async fn read_rows(
         &self,
         _query: &str,
@@ -163,7 +166,7 @@ impl GraphReader for RecordingGraphStore {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.read_reply.clone())
+        Ok(self.visible_ids.clone())
     }
 }
 
@@ -562,11 +565,19 @@ fn storage(e: EpistemicError) -> String {
     }
 }
 
+/// The message of a write refused for ids its caller cannot see.
+fn not_found(e: EpistemicError) -> String {
+    match e {
+        EpistemicError::NotFound { message, .. } => message,
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_derivation_mismatch_names_the_evidence() {
     // Without retrieval provenance the derivation is the last op.
     let ev = [MemId::new("mem/ep/1"), MemId::new("mem/ep/gone")];
-    let msg = storage(
+    let msg = not_found(
         mismatching_writer(|ops| ops.len() - 1)
             .assert_belief(&ctx(), belief(), &ev, LlmSynthesis)
             .await
@@ -580,6 +591,7 @@ async fn a_derivation_mismatch_names_the_evidence() {
     ] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
+    assert!(!msg.contains("write op"), "{msg}");
     // A mismatch on another op passes through unchanged.
     let msg = storage(
         mismatching_writer(|_| 0)
@@ -681,7 +693,7 @@ async fn a_resolve_prediction_mismatch_names_the_belief() {
 async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     let a = MemId::new("mem/bel/a");
     let gone = MemId::new("mem/bel/gone");
-    let msg = storage(
+    let msg = not_found(
         mismatching_writer(link_op)
             .contest(&ctx(), &[a.clone(), gone.clone()])
             .await
@@ -695,7 +707,8 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     ] {
         assert!(msg.contains(want), "contest {want}: {msg}");
     }
-    let msg = storage(
+    // No id is visible, so the resting item is the one named.
+    let msg = not_found(
         mismatching_writer(link_op)
             .rests_on(&ctx(), a.clone(), std::slice::from_ref(&gone))
             .await
@@ -703,7 +716,6 @@ async fn contest_rests_on_and_record_prediction_mismatches_name_their_ids() {
     );
     for want in [
         "mem/bel/a",
-        "mem/bel/gone",
         "no memory item visible to the caller",
         "nothing was committed",
     ] {
@@ -1026,9 +1038,7 @@ mod edges {
             )
             .await
             .expect_err("a derivation mismatch fails the write");
-        let EpistemicError::Storage(msg) = &e else {
-            panic!("expected Storage, got {e:?}");
-        };
+        let msg = not_found(e);
         assert!(msg.contains("mem/ep/gone"), "{msg}");
         assert!(msg.contains("no memory item"), "{msg}");
         assert!(!msg.contains("belief edge"), "{msg}");

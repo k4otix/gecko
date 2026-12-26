@@ -195,6 +195,16 @@ pub(crate) fn storage_msg(err: EpistemicError) -> String {
     }
 }
 
+/// The message of a write refused for what the caller named.
+pub(crate) fn refusal_msg(err: EpistemicError) -> String {
+    match err {
+        EpistemicError::NotFound { message, .. } | EpistemicError::Refused { message, .. } => {
+            message
+        }
+        other => panic!("expected a refusal of the caller's input, got {other:?}"),
+    }
+}
+
 /// The supersession edges recorded on belief `id`.
 pub(crate) async fn supersessions_of(fx: &Fixture, id: &MemId) -> usize {
     fx.raw_fetch(&format!(

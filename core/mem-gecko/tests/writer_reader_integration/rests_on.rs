@@ -5,7 +5,7 @@ use gecko_extension_api::{
 };
 
 use super::support::{
-    Fixture, assert_at, belief, belief_vis, ctx_at, dt, rests_on_edges, storage_msg,
+    Fixture, assert_at, belief, belief_vis, ctx_at, dt, refusal_msg, rests_on_edges,
 };
 
 // ── rests_on: stamped, visibility-gated ──────────────────────────────────────
@@ -67,12 +67,12 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
     let b_ctx = ctx_at("agent-b", at);
 
     // As the assumption.
-    let hidden = storage_msg(
+    let hidden = refusal_msg(
         w.rests_on(&b_ctx, mine.clone(), std::slice::from_ref(&private))
             .await
             .expect_err("another agent's private belief is not an assumption b can name"),
     );
-    let absent = storage_msg(
+    let absent = refusal_msg(
         w.rests_on(&b_ctx, mine.clone(), std::slice::from_ref(&missing))
             .await
             .expect_err("a missing assumption"),
@@ -85,12 +85,12 @@ async fn rests_on_another_agents_private_belief_is_refused_and_commits_nothing()
     );
 
     // As the resting item.
-    let hidden = storage_msg(
+    let hidden = refusal_msg(
         w.rests_on(&b_ctx, private.clone(), std::slice::from_ref(&mine))
             .await
             .expect_err("b cannot hang a dependency on a's private belief"),
     );
-    let absent = storage_msg(
+    let absent = refusal_msg(
         w.rests_on(&b_ctx, missing.clone(), std::slice::from_ref(&mine))
             .await
             .expect_err("a missing resting item"),
@@ -344,8 +344,8 @@ async fn rests_on_another_agents_episode_is_refused_like_a_missing_one() {
                 .await,
         ),
     ] {
-        let hidden = storage_msg(hidden_call.expect_err("a's episode is not visible to b"));
-        let absent = storage_msg(absent_call.expect_err("a missing episode"));
+        let hidden = refusal_msg(hidden_call.expect_err("a's episode is not visible to b"));
+        let absent = refusal_msg(absent_call.expect_err("a missing episode"));
         assert_eq!(
             hidden.replace(&theirs.0, "<id>"),
             absent.replace(&missing.0, "<id>"),

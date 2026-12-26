@@ -552,8 +552,8 @@ async fn belief_with_edges_and_a_missing_evidence_id_names_the_evidence() {
         )
         .await
         .expect_err("a missing evidence id must not commit");
-    let EpistemicError::Storage(msg) = &err else {
-        panic!("expected Storage, got {err:?}");
+    let EpistemicError::NotFound { message: msg, .. } = &err else {
+        panic!("expected NotFound, got {err:?}");
     };
     assert!(msg.contains("mem/ep/does-not-exist"), "{msg}");
     assert!(msg.contains("no memory item"), "{msg}");

@@ -11,8 +11,8 @@ use super::reads_card::card_as;
 use super::reads_list::assert_as;
 use super::reads_timeline::{first_page, timeline_as};
 use super::support::{
-    Fixture, agents_named, belief, belief_ent, belief_vis, ctx_at, dt, rewrite_rows, storage_msg,
-    superseded_shared, supersessions_of,
+    Fixture, agents_named, belief, belief_ent, belief_vis, ctx_at, dt, refusal_msg, rewrite_rows,
+    storage_msg, superseded_shared, supersessions_of,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -230,7 +230,7 @@ async fn derive_with_a_missing_evidence_id_errors_and_commits_nothing() {
         .await
         .expect("observe");
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.assert_belief(
             &ctx,
             belief("orphan derivation", 0.5),
@@ -241,7 +241,6 @@ async fn derive_with_a_missing_evidence_id_errors_and_commits_nothing() {
         .expect_err("a missing evidence id must fail the derive"),
     );
     for want in [
-        ep.0.as_str(),
         "mem/ep/does-not-exist",
         "no memory item",
         "nothing was committed",
@@ -273,13 +272,12 @@ async fn contest_with_a_missing_claim_errors_and_commits_nothing() {
         .await
         .expect("assert");
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.contest(&ctx, &[b.clone(), MemId::new("mem/bel/does-not-exist")])
             .await
             .expect_err("a missing claim must fail the contest"),
     );
     for want in [
-        b.0.as_str(),
         "mem/bel/does-not-exist",
         "no belief",
         "nothing was committed",
@@ -309,13 +307,12 @@ async fn rests_on_with_a_missing_assumption_errors_and_commits_nothing() {
         .await
         .expect("assert");
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.rests_on(&ctx, b.clone(), &[MemId::new("mem/bel/does-not-exist")])
             .await
             .expect_err("a missing assumption must fail rests_on"),
     );
     for want in [
-        b.0.as_str(),
         "mem/bel/does-not-exist",
         "no memory item visible to the caller",
         "nothing was committed",

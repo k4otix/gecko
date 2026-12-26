@@ -33,6 +33,9 @@ pub fn classify(e: &EpistemicError, ids: &IdMap) -> Classified {
         EpistemicError::Unreachable(m) => Classified::Infrastructure(m.clone()),
         EpistemicError::EntrenchmentViolation(_) => Classified::Kind(Expected::Entrenchment),
         EpistemicError::InvalidInput(_) => Classified::Kind(Expected::InvalidInput),
+        EpistemicError::NotFound { field, .. } if !matches!(*field, "id" | "old") => {
+            Classified::Kind(Expected::MissingVisibleItem)
+        }
         EpistemicError::Storage(m) => {
             if let Some(i) = m.find(SUCCESSOR) {
                 let rest = &m[i + SUCCESSOR.len()..];
@@ -48,8 +51,6 @@ pub fn classify(e: &EpistemicError, ids: &IdMap) -> Classified {
                 Expected::ClockSkew
             } else if m.contains("does not hold at the effective time") {
                 Expected::Window
-            } else if m.contains(" visible to the caller matches one of [") {
-                Expected::MissingVisibleItem
             } else {
                 return Classified::Unclassified(m.clone());
             };

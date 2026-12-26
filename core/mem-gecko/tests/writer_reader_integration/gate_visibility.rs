@@ -8,7 +8,7 @@ use gecko_extension_api::{
 use super::reads_timeline::{first_page, timeline_as};
 use super::support::{
     Fixture, belief, belief_count, belief_ent, belief_state, belief_unscoped, belief_vis, ctx_at,
-    dt, observe_as, rewrite_rows, storage_msg, supersessions_of, visibility_of,
+    dt, observe_as, refusal_msg, rewrite_rows, storage_msg, supersessions_of, visibility_of,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -375,7 +375,7 @@ async fn contesting_another_agents_private_belief_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.contest(&b, &[own.clone(), private.clone()])
             .await
             .expect_err("another agent's private belief cannot be contested"),
@@ -411,7 +411,7 @@ async fn deriving_from_another_agents_private_belief_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
             belief("b's derived belief", 0.5),
@@ -454,7 +454,7 @@ async fn deriving_from_another_agents_episode_is_refused() {
         .await
         .unwrap();
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.assert_belief(
             &ctx_at("agent-b", at),
             belief("b's belief from a's episode", 0.5),
