@@ -1381,6 +1381,76 @@
           }
         ]
       },
+      "CheckBody": {
+        "additionalProperties": false,
+        "description": "Which check to run. The command, its directory and its limits come from\n`gecko.toml` alone.",
+        "properties": {
+          "name": {
+            "description": "The check's name in `gecko.toml`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CheckOutcome": {
+        "description": "The receipt of a check, which holds none of its output.",
+        "properties": {
+          "actor": {
+            "description": "The actor who asked for the check, and who alone sees its receipt.",
+            "type": "string"
+          },
+          "database": {
+            "description": "The database written.",
+            "type": "string"
+          },
+          "exit_code": {
+            "description": "The command's exit code; `null` when a signal ended it.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The check.",
+            "type": "string"
+          },
+          "observation": {
+            "description": "The receipt, an observation a belief can cite.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`ok` when the command exited by itself with code 0.",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The host's run the receipt was recorded in, which is not the session's.",
+            "type": "string"
+          },
+          "timed_out": {
+            "description": "Whether it was stopped because its time was up.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "database",
+          "actor",
+          "run_id",
+          "observation",
+          "name",
+          "outcome",
+          "exit_code",
+          "timed_out"
+        ],
+        "type": "object"
+      },
       "CheckResult": {
         "description": "The result of one precondition check.",
         "properties": {
@@ -4064,7 +4134,8 @@
           "sync_okf",
           "sync_stix",
           "sync_sensors",
-          "playbook_run"
+          "playbook_run",
+          "check"
         ],
         "type": "string"
       },
@@ -4344,6 +4415,23 @@
               },
               "value": {
                 "$ref": "#/components/schemas/RunOutcome"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A check's receipt, which holds nothing the command printed.",
+            "properties": {
+              "kind": {
+                "const": "check",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/CheckOutcome"
               }
             },
             "required": [
@@ -10279,6 +10367,147 @@
         "summary": "Every bundle synced into the database, by name, with its concept counts",
         "tags": [
           "knowledge"
+        ]
+      }
+    },
+    "/api/v1/db/{db}/check": {
+      "post": {
+        "operationId": "runCheck",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "db",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRecord"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "INVALID_INPUT, INVALID_JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "UNAUTHORIZED"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "FORBIDDEN_HOST, FORBIDDEN_ORIGIN"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "DATABASE_NOT_FOUND, NOT_FOUND"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFLICT, SCHEMA_MISSING"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "PAYLOAD_TOO_LARGE"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TOO_MANY_JOBS"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "CONFIG_ERROR, INTERNAL, STORAGE_ERROR, TYPEDB_CONNECTION_CONFIG"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "TYPEDB_AUTH_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            },
+            "description": "SHUTTING_DOWN, TYPEDB_UNREACHABLE"
+          }
+        },
+        "summary": "Run a configured check, as a job, and record its receipt; a command that fails or runs out of time is a succeeded job whose outcome is `error`, and what it printed is read from the receipt",
+        "tags": [
+          "memory"
         ]
       }
     },

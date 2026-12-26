@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use gecko_runtime::{ErrorCode, ErrorEnvelope, Observer, RunCancel, RuntimeError};
+use gecko_runtime::{ErrorCode, ErrorEnvelope, Observer, RuntimeError};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
+use super::cancel::JobCancel;
 use super::model::{JobId, JobKind, JobOutcome, JobRecord, JobResult};
 use super::observer::JobObserver;
 use super::store::JobHandle;
@@ -67,7 +68,7 @@ where
 /// What a cancellable job's work is given: its progress observer and its cancel.
 pub struct JobContext {
     pub observer: Arc<dyn Observer>,
-    pub cancel: Arc<RunCancel>,
+    pub cancel: JobCancel,
 }
 
 /// How a cancellable job's work ended.
@@ -110,7 +111,7 @@ fn spawn_job<W, Fut>(
     work: W,
 ) -> Result<JobRecord, ApiError>
 where
-    W: FnOnce(Arc<dyn Observer>, Option<Arc<RunCancel>>) -> Fut + Send + 'static,
+    W: FnOnce(Arc<dyn Observer>, Option<JobCancel>) -> Fut + Send + 'static,
     Fut: Future<Output = JobOutcome> + Send + 'static,
 {
     let JobPlan {
@@ -134,7 +135,7 @@ where
 
 async fn run_job<W, Fut>(mut run: Finisher, permit: Option<Arc<Semaphore>>, work: W)
 where
-    W: FnOnce(Arc<dyn Observer>, Option<Arc<RunCancel>>) -> Fut + Send + 'static,
+    W: FnOnce(Arc<dyn Observer>, Option<JobCancel>) -> Fut + Send + 'static,
     Fut: Future<Output = JobOutcome> + Send + 'static,
 {
     if let Some(semaphore) = permit {

@@ -17,14 +17,14 @@ use gecko_runtime::{
     ActorClass, AssertOutcome, AssumptionView, Audience, BeliefCard, BeliefCardView,
     BeliefListOutcome, BeliefListRow, BeliefPage, BeliefRow, BeliefState, BlastDependent,
     BlastPreviewView, BlastRadiusPreview, BlastTarget, BlindAnalytic, Blinded, BlindedDetection,
-    BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome, Citation,
-    CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail, ConceptLink,
-    ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView, CoverageGaps,
-    CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict, DispositionOutcome,
-    DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus, DropOutcome,
-    EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope, ExecutionFailure,
-    ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd, Method,
-    MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
+    BlindedOutcome, BundleInfo, BundleKind, BundleListOutcome, BundleStatus, CallOutcome,
+    CheckOutcome, Citation, CitationTarget, ClaimOutcome, ClaimRef, ClaimReply, ConceptDetail,
+    ConceptLink, ConceptListOutcome, ConceptRow, ConceptValue, ContestOutcome, ContradictionView,
+    CoverageGaps, CoverageGapsOutcome, DatabasesOutcome, DerivationEdge, DetectionVerdict,
+    DispositionOutcome, DispositionReply, DomainEdge, DomainEdgePlayer, DownReport, DownStatus,
+    DropOutcome, EndOutcome, EndedSuccessor, EndingView, ErrorCode, ErrorEnvelope,
+    ExecutionFailure, ExecutionOutcome, FailureKind, IntervalView, LinkedBelief, LogSourceToAdd,
+    Method, MissingLogSource, ModelFetchOutcome, ModelFetchStatus, NearDuplicateRow, NodeKind,
     ObservationDetail, ObservationListOutcome, ObservationPage, ObservationSummary,
     ObservationView, ObserveOutcome, Origin, OriginLink, PlaybookDetail, PlaybookLifecycle,
     PlaybookListOutcome, PlaybookSummary, PlaybookTimeout, Precision, PrecisionOutcome,
@@ -66,6 +66,7 @@ use serde_json::{Value, json};
 use crate::error::{ApiError, ApiErrorBody, ApiErrorDetail, ServerErrorCode};
 use crate::jobs::{JobEvent, JobFrame, JobId, JobKind, JobRecord, JobResult, JobState, JobStatus};
 use crate::locks::{Conflict, HoldKind, Holder};
+use crate::routes::check::CheckBody;
 use crate::routes::cyber::{ClaimBody, DispositionBody, PromoteClaimBody, ReviseDispositionBody};
 use crate::routes::jobs::JobList;
 use crate::routes::memory_read::RecallBody;
@@ -2961,6 +2962,23 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         execution: executions().remove(0),
         lifecycle: None,
     };
+    let check = |outcome, exit_code, timed_out| CheckOutcome {
+        database: db(),
+        actor: "alice".into(),
+        run_id: "run-2".into(),
+        observation: "mem/obs/1".into(),
+        name: "unit".into(),
+        outcome,
+        exit_code,
+        timed_out,
+    };
+    let checks = [
+        check(CallOutcome::Ok, Some(0), false),
+        check(CallOutcome::Error, None, true),
+    ];
+    for outcome in &checks {
+        add("CheckOutcome", v(outcome));
+    }
     let results = [
         JobResult::TypedbUp(ups[0].clone()),
         JobResult::TypedbDown(downs[0].clone()),
@@ -2969,6 +2987,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobResult::SyncStix(stix),
         JobResult::SyncSensors(sensors),
         JobResult::PlaybookRun(run),
+        JobResult::Check(checks[0].clone()),
     ];
     for result in &results {
         add("JobResult", v(result));
@@ -3002,6 +3021,7 @@ fn job_fixtures() -> Vec<(&'static str, Value)> {
         JobKind::SyncStix,
         JobKind::SyncSensors,
         JobKind::PlaybookRun,
+        JobKind::Check,
     ] {
         add("JobKind", v(kind));
     }
@@ -3408,6 +3428,11 @@ fn request_examples() -> Vec<(&'static str, Value, Deserializes)> {
             deserializes::<WithdrawBody>,
         ),
         (
+            "CheckBody",
+            json!({"name": "unit"}),
+            deserializes::<CheckBody>,
+        ),
+        (
             "AnomalyBody",
             json!({"claims": ["b-1", "b-2"]}),
             deserializes::<AnomalyBody>,
@@ -3534,7 +3559,7 @@ fn required_names(schema: &Value) -> BTreeSet<&str> {
 fn no_optional_request_property_carries_a_default() {
     let doc = openapi().as_json().clone();
     let bodies = request_body_schemas(&doc);
-    assert_eq!(bodies.len(), 16, "request bodies: {bodies:?}");
+    assert_eq!(bodies.len(), 17, "request bodies: {bodies:?}");
     let mut offenders = Vec::new();
     for name in &bodies {
         let schema = &doc["components"]["schemas"][name];

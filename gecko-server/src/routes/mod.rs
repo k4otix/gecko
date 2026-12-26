@@ -13,6 +13,7 @@ use crate::extract::{ApiJson, ApiResult};
 use crate::locks::HoldGuard;
 use crate::openapi::ApiRouter;
 
+pub mod check;
 #[cfg(feature = "cyber")]
 pub mod cyber;
 pub mod jobs;
@@ -70,6 +71,7 @@ pub fn api() -> ApiRouter {
     let r = memory_audit::routes(r);
     let r = memory_write::routes(r);
     let r = observations::routes(r);
+    let r = check::routes(r);
     let r = jobs::routes(r);
     let r = lifecycle::routes(r);
     let r = sync::routes(r);

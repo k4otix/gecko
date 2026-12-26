@@ -314,7 +314,7 @@ mod logging_tests {
                 path = "/api/v1/db/db/memory/beliefs"
             );
             let res = crate::routes::run_held(guard, async {
-                info!(op = "derive", "mem.write");
+                info!(op = "assert", "mem.write");
                 Ok::<_, gecko_runtime::RuntimeError>(serde_json::json!({"ok": true}))
             })
             .instrument(span)

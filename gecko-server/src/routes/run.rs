@@ -73,7 +73,7 @@ async fn run_work(
 ) -> Result<JobExit, RuntimeError> {
     let exit = db
         .with_observer(ctx.observer)
-        .run_playbook_cancellable(&concept_id, opts, &ctx.cancel)
+        .run_playbook_cancellable(&concept_id, opts, ctx.cancel.flag())
         .await?;
     Ok(match exit {
         PlaybookRunExit::Completed(outcome) => {
