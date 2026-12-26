@@ -683,6 +683,18 @@ it inside its own write, so a refused write commits nothing:
   (`deriving_from_another_agents_private_belief_is_refused`,
   `deriving_from_another_agents_episode_is_refused`).
 
+A refusal names the input at fault. An id that is missing, hidden from the caller or of the
+wrong kind is `NOT_FOUND` on that input, with every such id in `details.ids` and the same
+answer for all three, so it never tells the caller that a hidden item exists
+(`an_unusable_id_is_named`, `the_cap_tells_absent_from_untiered`). Only a belief the caller
+can see is told how it ended: superseding or retracting one is `INVALID_INPUT`, with its
+`state` in `details` and the latest successor the caller can see, if any
+(`a_refusal_never_names_a_successor_the_caller_cannot_see`). A supersede whose old belief
+the caller cannot see is refused for that before its evidence is looked at; otherwise bad
+evidence is named first (`bad_evidence_and_a_bad_old_belief`). A write refused because
+another write changed the belief meanwhile, or because of clock skew, is `STORAGE_ERROR`.
+Inside a playbook the same refusals reach the guest as an error message.
+
 `record_prediction` and `resolve_prediction` are not reachable from the guest and do not
 check visibility.
 
@@ -700,7 +712,7 @@ the invariant-7 guard, so an agent barred by tier is told so first
 visibility is private. Both take an optional `visibility` on every surface: the `mem.*`
 options bag, `DeriveOpts`/`SupersedeOpts`, the MCP `derive` and `supersede` tools, and the
 `POST /memory/beliefs` and `POST /memory/supersede` bodies. Over HTTP and MCP the refusal
-carries `field: "input"`, as every writer-side refusal does; a value that is not
+carries `field: "input"`; a value that is not
 `private`, `team` or `shared` is refused when the request is read.
 
 ## MCP memory writes
@@ -738,9 +750,11 @@ are held to the agent policy below.
   (`llm` when it names none) instead of inheriting the old one's, and refuses an explicit
   tier above what the method may claim, so
   replacing a `user-stated` or `axiom` belief is refused with `ENTRENCHMENT_VIOLATION`,
-  and so is replacing a `tool-derived` belief with the default method, or a belief whose
-  tier the actor cannot read. `retract` refuses a belief above `tool-derived`, and one
-  whose tier the actor cannot read, with the same code. `contest` is the agent's way to
+  and so is replacing a `tool-derived` belief with the default method, or a visible belief
+  that has no readable tier. `retract` refuses a belief above `tool-derived`, and a visible
+  one that has no readable tier, with the same code. A belief that is missing or that the
+  actor cannot see is `NOT_FOUND`, on `old` for `supersede` and `id` for `retract`
+  (`an_unknown_belief_is_not_found_by_the_tools_own_name`). `contest` is the agent's way to
   dispute such a belief. Inside a run a refused write fails that call: the playbook sees
   an `entrenchment violation` error, and the run fails unless it catches it. The CLI and
   any other unscoped handle keep the general rules: any method, and a supersede that
