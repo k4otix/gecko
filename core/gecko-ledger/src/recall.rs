@@ -41,6 +41,10 @@ const HALF_LIFE: f64 = 168.0;
 const FIRST_STEP: usize = 128;
 const STEP_GROWTH: usize = 4;
 
+/// How many of the most similar beliefs a recall reads before it reads them all. They settle
+/// the answer unless many of them cannot be returned or are about as similar as each other.
+const NEAREST: usize = 512;
+
 /// The most characters of a recall's text that go to the log.
 const MAX_LOGGED: usize = 256;
 
@@ -109,17 +113,6 @@ impl Ledger {
         let embed_ms = started.elapsed().as_millis() as u64;
 
         let snapshot = self.store.snapshot().await?;
-        let candidates = match &query {
-            Some(query) => similar(&*snapshot, query, self.thresholds.recall).await?,
-            None => {
-                let read = tql::recall::every_read();
-                Candidate::from_docs(&read.run(&*snapshot).await?)?
-            }
-        };
-        let order = match past {
-            Some(_) => by_start(candidates),
-            None => by_rank(candidates, ctx.occurred_at),
-        };
         let mut outside = scope_labels::out_of_scope(&*snapshot, |scope| scope.recall).await?;
         if let Some(named) = &req.edge_kind {
             outside.remove(named);
@@ -138,15 +131,22 @@ impl Ledger {
             outside: &outside,
             uncontested: req.exclude_contested,
         };
-        let chunks: Vec<Chunk> = first_passing(&*snapshot, &order, &filter, req.max_chunks)
-            .await?
-            .into_iter()
-            .map(|(candidate, text)| Chunk {
-                id: candidate.id.clone(),
-                text,
-                score: candidate.similarity.unwrap_or(0.0) as f32,
-            })
-            .collect();
+        let wanted = req.max_chunks;
+        let chunks = match &query {
+            Some(query) => {
+                let floor = self.thresholds.recall;
+                most_similar(&*snapshot, query, floor, ctx.occurred_at, &filter, wanted).await?
+            }
+            None => {
+                let read = tql::recall::every_read();
+                let every = Candidate::from_docs(&read.run(&*snapshot).await?)?;
+                let order = match past {
+                    Some(_) => by_start(every),
+                    None => by_rank(every, ctx.occurred_at),
+                };
+                first_chunks(&*snapshot, &order, &filter, wanted).await?
+            }
+        };
         drop(snapshot);
 
         if !chunks.is_empty() {
@@ -210,7 +210,8 @@ impl Ledger {
         if !self.embedder.as_ref().is_some_and(|e| e.is_semantic()) {
             return Ok(None);
         }
-        let mut candidates = similar(snapshot, embedding, self.thresholds.near_duplicate).await?;
+        let mut candidates =
+            similar(snapshot, embedding, self.thresholds.near_duplicate, None).await?;
         candidates.sort_by(|a, b| descending(a.similarity, b.similarity).then(a.id.cmp(&b.id)));
         let filter = Filter {
             actor: &ctx.actor,
@@ -287,13 +288,15 @@ impl Candidate {
     }
 }
 
-/// Every belief of the model of `query` that is at least as similar to it as `threshold`.
+/// The beliefs of the model of `query` that are at least as similar to it as `threshold`: all
+/// of them, or the `nearest` most similar.
 async fn similar(
     snapshot: &dyn GraphReader,
     query: &Embedding,
     threshold: f64,
+    nearest: Option<usize>,
 ) -> Result<Vec<Candidate>> {
-    let read = tql::recall::similar_read(query, threshold);
+    let read = tql::recall::similar_read(query, threshold, nearest);
     Candidate::from_docs(&read.run(snapshot).await?)
 }
 
@@ -310,16 +313,16 @@ fn boost(confidence: Option<f64>, created: DateTime, now: DateTime) -> f64 {
     MAX_BOOST * weight.clamp(0.0, 1.0)
 }
 
+/// What orders `candidate` in a recall at `now`.
+fn rank(candidate: &Candidate, now: DateTime) -> f64 {
+    candidate.similarity.unwrap_or(0.0) + boost(candidate.confidence, candidate.created, now)
+}
+
 /// `candidates` by similarity and boost at `now`, then by similarity, both descending, then by
 /// id.
 fn by_rank(candidates: Vec<Candidate>, now: DateTime) -> Vec<Candidate> {
-    let mut ranked: Vec<(f64, Candidate)> = candidates
-        .into_iter()
-        .map(|c| {
-            let boost = boost(c.confidence, c.created, now);
-            (c.similarity.unwrap_or(0.0) + boost, c)
-        })
-        .collect();
+    let mut ranked: Vec<(f64, Candidate)> =
+        candidates.into_iter().map(|c| (rank(&c, now), c)).collect();
     ranked.sort_by(|(a_rank, a), (b_rank, b)| {
         b_rank
             .total_cmp(a_rank)
@@ -329,10 +332,70 @@ fn by_rank(candidates: Vec<Candidate>, now: DateTime) -> Vec<Candidate> {
     ranked.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
+/// How many of `ranked`, the most similar candidates in the order of [`by_rank`] at `now`, no
+/// candidate left out can come before.
+fn settled(ranked: &[Candidate], now: DateTime) -> usize {
+    let Some(least) = ranked
+        .iter()
+        .filter_map(|c| c.similarity)
+        .min_by(f64::total_cmp)
+    else {
+        return 0;
+    };
+    ranked.partition_point(|c| rank(c, now) > least + MAX_BOOST)
+}
+
 /// `candidates` by the start of their window, the latest first, then by id.
 fn by_start(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_by(|a, b| b.from.cmp(&a.from).then_with(|| a.id.cmp(&b.id)));
     candidates
+}
+
+/// The first `wanted` beliefs in the order of [`by_rank`] at `now` that are at least as similar
+/// to `query` as `threshold` and that `filter` lets through.
+///
+/// The [`NEAREST`] most similar answer when what they settle is enough, which spares reading
+/// every other match. The answer is the same either way.
+async fn most_similar(
+    snapshot: &dyn GraphReader,
+    query: &Embedding,
+    threshold: f64,
+    now: DateTime,
+    filter: &Filter<'_>,
+    wanted: usize,
+) -> Result<Vec<Chunk>> {
+    let nearest = by_rank(
+        similar(snapshot, query, threshold, Some(NEAREST)).await?,
+        now,
+    );
+    if nearest.len() < NEAREST {
+        return first_chunks(snapshot, &nearest, filter, wanted).await;
+    }
+    let settled = &nearest[..settled(&nearest, now)];
+    let chunks = first_chunks(snapshot, settled, filter, wanted).await?;
+    if chunks.len() == wanted {
+        return Ok(chunks);
+    }
+    let every = by_rank(similar(snapshot, query, threshold, None).await?, now);
+    first_chunks(snapshot, &every, filter, wanted).await
+}
+
+/// What [`first_passing`] finds, as a recall returns it.
+async fn first_chunks(
+    snapshot: &dyn GraphReader,
+    order: &[Candidate],
+    filter: &Filter<'_>,
+    wanted: usize,
+) -> Result<Vec<Chunk>> {
+    let found = first_passing(snapshot, order, filter, wanted).await?;
+    Ok(found
+        .into_iter()
+        .map(|(candidate, text)| Chunk {
+            id: candidate.id.clone(),
+            text,
+            score: candidate.similarity.unwrap_or(0.0) as f32,
+        })
+        .collect())
 }
 
 /// The first `wanted` of `order` that `filter` lets through, in that order, each with its text.
@@ -441,6 +504,31 @@ mod tests {
             ids,
             ["boosted", "closest", "closer", "tied-a", "tied-b", "far"]
         );
+    }
+
+    /// catches: an answer taken from the most similar beliefs alone that a less similar one,
+    /// left out, comes before by its boost.
+    #[test]
+    fn only_what_no_boost_can_overtake_is_settled() {
+        let old = "2020-01-01T00:00:00Z";
+        let settles = |candidates: Vec<Candidate>| {
+            let ranked = by_rank(candidates, at(NOW));
+            settled(&ranked, at(NOW))
+        };
+        // Whatever is left out is at most as similar as `last`, and so ranks 0.55 at most.
+        let last = || candidate("last", 0.5, None, old);
+        assert_eq!(settles(vec![last()]), 0);
+        assert_eq!(settles(vec![candidate("ties", 0.55, None, old), last()]), 0);
+        assert_eq!(
+            settles(vec![
+                candidate("clear", 0.56, None, old),
+                candidate("boosted", 0.52, Some(1.0), NOW),
+                candidate("short", 0.54, None, old),
+                last(),
+            ]),
+            2
+        );
+        assert_eq!(settles(vec![]), 0);
     }
 
     /// catches: a threshold no cosine reaches, or a NaN, taken as one.

@@ -14,13 +14,15 @@ use super::{Params, Read, run, visible_to_actor};
 use crate::embed::Embedding;
 
 /// Reads the `id`, `created`, `confidence`, `from` and cosine `similarity` to `query` of every
-/// belief embedded by the same model whose similarity is at least `threshold`, in no order.
+/// belief embedded by the same model whose similarity is at least `threshold`, or of the
+/// `nearest` most similar of them, in no order.
 ///
 /// A stage of its own binds each belief before the search, which then computes the similarity
 /// of that belief's vector. Searched for directly, the index answers with only some of the
 /// matches when there are many, and does not say so. The cost is one comparison for each
 /// embedded belief.
-pub(crate) fn similar_read(query: &Embedding, threshold: f64) -> Read {
+pub(crate) fn similar_read(query: &Embedding, threshold: f64, nearest: Option<usize>) -> Read {
+    let cut = nearest.map_or_else(String::new, |n| format!("sort $s desc; limit {n};\n"));
     Params::default()
         .vector("query", query.vector.clone())
         .string("model", query.model.as_str())
@@ -30,7 +32,7 @@ pub(crate) fn similar_read(query: &Embedding, threshold: f64) -> Read {
 match
   $b has belief-embedding $v;
   let $v, $s in cosine_similarity_search(belief-embedding, $query, {threshold:.4});
-match
+{cut}match
   $b has concept-id $id, has created-at $created, has valid-from $from;
 fetch {{
   \"id\": $id, \"created\": $created, \"confidence\": $b.confidence, \"from\": $from,
