@@ -1,0 +1,66 @@
+define
+
+  attribute item-id value string;
+  attribute edge-id value string;
+  attribute head-key value string;
+  attribute method value string;
+  attribute created-at value datetime;
+  attribute valid-from value datetime;
+  attribute valid-to value datetime;
+  attribute effective-at value datetime;
+  attribute last-stamp value datetime;
+  attribute same-claim value boolean;
+
+  entity belief @doc("A claim held in memory."),
+    owns item-id @key,
+    owns created-at @card(1),
+    owns valid-from @card(1),
+    owns valid-to @card(0..1),
+    owns method @card(1),
+    plays ending:ended,
+    plays ending:successor,
+    plays rests-on:resting,
+    plays rests-on:assumption,
+    plays derivation:derived,
+    plays derivation:source,
+    plays contradiction:claim;
+
+  entity anomaly @doc("A record that a set of beliefs cannot all hold."),
+    owns item-id @key,
+    owns created-at @card(1),
+    plays contradiction:hub;
+
+  entity ledger-head @doc("The single row each writer updates, holding the last write stamp."),
+    owns head-key @key,
+    owns last-stamp @card(1);
+
+  relation ending @doc("The end of a belief, with the belief that replaces it when there is one."),
+    relates ended @doc("The belief that ends.") @card(1),
+    relates successor @doc("The belief that replaces the ended one.") @card(0..1),
+    owns edge-id @key,
+    owns created-at @card(1),
+    owns effective-at @card(0..1),
+    owns same-claim @card(0..1),
+    plays withdrawal:withdrawn;
+
+  relation rests-on @doc("One belief assumes another."),
+    relates resting @doc("The belief that makes the assumption.") @card(1),
+    relates assumption @doc("The belief that is assumed.") @card(1),
+    owns edge-id @key,
+    owns created-at @card(1),
+    plays withdrawal:withdrawn;
+
+  relation contradiction @doc("Claims that cannot all hold, gathered under an anomaly."),
+    relates hub @doc("The anomaly that gathers the claims.") @card(1),
+    relates claim @doc("A belief in conflict.") @card(2..),
+    owns edge-id @key,
+    owns created-at @card(1),
+    plays withdrawal:withdrawn;
+
+  relation derivation @doc("The beliefs a belief was derived from."),
+    relates derived @doc("The belief that was derived.") @card(1),
+    relates source @doc("A belief it was derived from.") @card(1..);
+
+  relation withdrawal @doc("The withdrawal of an ending, assumption or contradiction."),
+    relates withdrawn @doc("The relation that is withdrawn.") @card(1),
+    owns created-at @card(1);

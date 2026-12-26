@@ -1,0 +1,21 @@
+[package]
+name = "ledger-probe"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+gecko-engine = { path = "../../core/gecko-engine", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+ulid = "3"
+
+[profile.dev]
+debug = 0
+
+# Its own workspace: the probe stays outside the root workspace and its per-push checks.
+[workspace]
+members = ["."]
