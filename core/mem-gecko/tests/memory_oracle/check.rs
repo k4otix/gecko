@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use gecko_extension_api::{EpistemicError, GraphReader, GraphValue, SupersedeMode};
+use gecko_extension_api::{EndedState, EpistemicError, GraphReader, GraphValue, SupersedeMode};
 use proptest::test_runner::TestCaseError;
 
 use crate::coverage::{Coverage, Trigger};
@@ -26,36 +26,33 @@ pub enum Classified {
     Infrastructure(String),
 }
 
-/// The refusal kind of `e`, matched by its variant and message stem.
+/// The refusal kind of `e`, matched by its variant and, for clock skew, its message.
 pub fn classify(e: &EpistemicError, ids: &IdMap) -> Classified {
-    const SUCCESSOR: &str = "its latest visible successor is ";
     match e {
         EpistemicError::Unreachable(m) => Classified::Infrastructure(m.clone()),
         EpistemicError::EntrenchmentViolation(_) => Classified::Kind(Expected::Entrenchment),
         EpistemicError::InvalidInput(_) => Classified::Kind(Expected::InvalidInput),
-        EpistemicError::NotFound { field, .. } if !matches!(*field, "id" | "old") => {
-            Classified::Kind(Expected::MissingVisibleItem)
+        EpistemicError::NotFound { field, .. } => Classified::Kind(match *field {
+            "id" | "old" => Expected::NotCurrent,
+            _ => Expected::MissingVisibleItem,
+        }),
+        EpistemicError::Refused { ended: None, .. } => Classified::Kind(Expected::Window),
+        EpistemicError::Refused {
+            ended: Some(ended), ..
+        } => Classified::Kind(match &ended.state {
+            EndedState::Retracted => Expected::Retracted,
+            EndedState::Superseded { successor: None } => Expected::Superseded(None),
+            EndedState::Superseded {
+                successor: Some(id),
+            } => match ids.belief_index(&id.0) {
+                Some(b) => Expected::Superseded(Some(b)),
+                None => return Classified::Unclassified(format!("unknown successor {id}")),
+            },
+        }),
+        EpistemicError::Storage(m) if m.contains("(clock skew)") => {
+            Classified::Kind(Expected::ClockSkew)
         }
-        EpistemicError::Storage(m) => {
-            if let Some(i) = m.find(SUCCESSOR) {
-                let rest = &m[i + SUCCESSOR.len()..];
-                let id = rest.split(';').next().unwrap_or_default();
-                return match ids.belief_index(id) {
-                    Some(b) => Classified::Kind(Expected::Superseded(b)),
-                    None => Classified::Unclassified(format!("unknown successor in: {m}")),
-                };
-            }
-            let kind = if m.contains("not a current belief visible to the caller") {
-                Expected::NotCurrent
-            } else if m.contains("(clock skew)") {
-                Expected::ClockSkew
-            } else if m.contains("does not hold at the effective time") {
-                Expected::Window
-            } else {
-                return Classified::Unclassified(m.clone());
-            };
-            Classified::Kind(kind)
-        }
+        EpistemicError::Storage(m) => Classified::Unclassified(m.clone()),
         other => Classified::Unclassified(other.to_string()),
     }
 }
@@ -546,7 +543,7 @@ fn count_write(model: &Model, op: &ResolvedOp, t: T, out: &Outcome, cov: &Covera
     match out {
         Outcome::Skipped => cov.hit(FreshWriteSkipped),
         Outcome::Refused(e) => match e {
-            Expected::Superseded(_) if actor == FRESH => cov.hit(FreshSupersededSuccessor),
+            Expected::Superseded(Some(_)) if actor == FRESH => cov.hit(FreshSupersededSuccessor),
             Expected::Window => cov.hit(Window),
             Expected::ClockSkew => cov.hit(ClockSkew),
             Expected::Entrenchment => {

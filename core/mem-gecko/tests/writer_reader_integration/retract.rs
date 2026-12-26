@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gecko_extension_api::{
-    ActorId, ContextBudget, DateTime, DerivationMethod, Entrenchment, EpistemicError,
-    EpistemicReader, EpistemicWriter, GraphReader, GraphStore, GraphValue, GraphWrite, MemId,
-    RecallQuery, RunContext, SupersedeMode, Visibility,
+    ActorId, ContextBudget, DateTime, DerivationMethod, EndedBelief, EndedState, Entrenchment,
+    EpistemicError, EpistemicReader, EpistemicWriter, GraphReader, GraphStore, GraphValue,
+    GraphWrite, MemId, RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
 
 use super::support::{
     Fixture, agents_named, assert_at, belief, belief_state, belief_vis, closed_at, ctx_at, dt,
-    observe_as, recall_as_of, retractions_of, storage_msg, superseded_shared, validity_rows,
+    observe_as, recall_as_of, refusal_msg, retractions_of, superseded_shared, validity_rows,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -225,7 +225,7 @@ async fn retracting_another_agents_private_belief_is_refused_and_commits_nothing
         )
         .await
         .unwrap();
-    let hidden = storage_msg(
+    let hidden = refusal_msg(
         w.retract(&ctx_at("agent-b", at), private.clone(), Some("r"))
             .await
             .expect_err("another agent's private belief cannot be retracted"),
@@ -242,7 +242,7 @@ async fn retracting_another_agents_private_belief_is_refused_and_commits_nothing
     assert!(closed_at(&fx, &private).await.is_empty());
 
     let missing = MemId::new("mem/bel/NOPE");
-    let absent = storage_msg(
+    let absent = refusal_msg(
         w.retract(&ctx_at("agent-b", at), missing.clone(), Some("r"))
             .await
             .expect_err("a missing belief cannot be retracted"),
@@ -298,7 +298,7 @@ async fn retracting_a_superseded_belief_is_refused() {
     .await
     .map(|s| s.id)
     .unwrap();
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.retract(
             &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
             old.clone(),
@@ -308,7 +308,7 @@ async fn retracting_a_superseded_belief_is_refused() {
         .expect_err("a superseded belief cannot be retracted"),
     );
     assert!(
-        msg.contains("not a current belief visible to the caller"),
+        msg.contains("it was superseded, and its latest visible successor is"),
         "{msg}"
     );
     assert_eq!(belief_state(&fx, &old).await, "superseded");
@@ -323,7 +323,7 @@ async fn fresh_actor_retract_of_a_superseded_shared_belief_names_its_successor()
     let fx = Fixture::new().await;
     let w = fx.writer(None);
     let (old, successor) = superseded_shared(&w, "agent-a").await;
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.retract(
             &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
             old.clone(),
@@ -358,13 +358,30 @@ async fn retracting_twice_is_refused() {
     .await
     .unwrap();
     let rows = validity_rows(&fx, &b).await;
-    w.retract(
-        &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
-        b.clone(),
-        None,
-    )
-    .await
-    .expect_err("an already retracted belief cannot be retracted again");
+    let err = w
+        .retract(
+            &ctx_at("agent-1", dt("2026-03-01T00:00:00Z")),
+            b.clone(),
+            None,
+        )
+        .await
+        .expect_err("an already retracted belief cannot be retracted again");
+    let EpistemicError::Refused {
+        field: "id",
+        ended: Some(ended),
+        message,
+    } = err
+    else {
+        panic!("expected a refusal on `id`, got {err:?}");
+    };
+    assert_eq!(
+        ended,
+        EndedBelief {
+            id: b.clone(),
+            state: EndedState::Retracted
+        }
+    );
+    assert!(message.contains("it was retracted"), "{message}");
     assert_eq!(retractions_of(&fx, &b).await.len(), 1);
     assert_eq!(validity_rows(&fx, &b).await, rows, "the first close stands");
     fx.drop_db().await;
@@ -374,7 +391,7 @@ async fn retracting_twice_is_refused() {
 async fn retracting_a_missing_belief_is_refused() {
     let fx = Fixture::new().await;
     let w = fx.writer(None);
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.retract(
             &ctx_at("agent-1", dt("2026-01-01T00:00:00Z")),
             MemId::new("mem/bel/NOPE"),

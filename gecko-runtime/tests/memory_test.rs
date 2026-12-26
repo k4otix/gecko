@@ -378,20 +378,17 @@ async fn retract_cap_refuses_an_invisible_belief_alike() {
         .with_actor(ActorName::try_from("agent:stranger".to_string()).unwrap())
         .mem_session();
     remember(&stranger, "the stranger exists").await;
-    let err = stranger
-        .retract(retract_opts(&mine, Some(Entrenchment::ToolDerived)))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.to_envelope().code,
-        ErrorCode::EntrenchmentViolation,
-        "{err}"
-    );
-    assert!(
-        err.to_string()
-            .contains("its entrenchment is not readable as this actor"),
-        "{err}"
-    );
+    let refused = async |id: &str| {
+        let env = stranger
+            .retract(retract_opts(id, Some(Entrenchment::ToolDerived)))
+            .await
+            .unwrap_err()
+            .to_envelope();
+        assert_eq!(env.code, ErrorCode::NotFound, "{env:?}");
+        assert_eq!(env.field.as_deref(), Some("id"), "{env:?}");
+        serde_json::to_string(&env).unwrap().replace(id, "<id>")
+    };
+    assert_eq!(refused(&mine).await, refused("mem/bel/NOPE").await);
     assert_eq!(state(s.database(), &mine).await, 1);
 }
 

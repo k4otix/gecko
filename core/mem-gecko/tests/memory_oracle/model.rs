@@ -175,8 +175,11 @@ impl ResolvedOp {
 pub enum Expected {
     InvalidInput,
     Entrenchment,
+    /// The belief is absent or hidden.
     NotCurrent,
-    Superseded(usize),
+    Retracted,
+    /// Its latest successor the caller can see, if any.
+    Superseded(Option<usize>),
     Window,
     ClockSkew,
     MissingVisibleItem,
@@ -605,12 +608,11 @@ impl Model {
         match self.beliefs[b].lineage {
             Lineage::Asserted => {}
             Lineage::Superseded { .. } => {
-                return Some(match self.latest_visible_successor(b, actor) {
-                    Some(s) => Expected::Superseded(s),
-                    None => Expected::NotCurrent,
-                });
+                return Some(Expected::Superseded(
+                    self.latest_visible_successor(b, actor),
+                ));
             }
-            Lineage::Retracted => return Some(Expected::NotCurrent),
+            Lineage::Retracted => return Some(Expected::Retracted),
         }
         if let Some(eff) = eff
             && !self.holds_at(b, eff)
@@ -732,18 +734,19 @@ impl Model {
                         return refuse(InvalidInput);
                     }
                 }
-                let old_tier = self.readable_tier(*old, actor);
-                if capped.is_some() && old_tier.is_none() {
-                    return refuse(Entrenchment);
+                // A named `llm` tier is checked before the old belief is looked at.
+                if draft_tier == Some(llm) && !confidence_ok(*confidence, true) {
+                    return refuse(InvalidInput);
                 }
+                let Some(old_tier) = self.readable_tier(*old, actor) else {
+                    return refuse(NotCurrent);
+                };
                 let new_tier = capped.or(draft_tier);
-                let new_ent = new_tier.or(old_tier).unwrap_or(Tier::Inferred);
+                let new_ent = new_tier.unwrap_or(old_tier);
                 if capped.is_none() && new_ent == llm && !confidence_ok(*confidence, true) {
                     return refuse(InvalidInput);
                 }
-                if let (Some(n), Some(o)) = (new_tier, old_tier)
-                    && strength(n) < strength(o)
-                {
+                if new_tier.is_some_and(|n| strength(n) < strength(old_tier)) {
                     return refuse(Entrenchment);
                 }
                 // A team or shared belief is never given a private successor.
@@ -765,8 +768,9 @@ impl Model {
             } => {
                 if let Some(cap) = tier_cap(*policy) {
                     match self.readable_tier(*target, actor) {
-                        Some(tier) if !above(tier, cap) => {}
-                        _ => return refuse(Entrenchment),
+                        None => return refuse(NotCurrent),
+                        Some(tier) if above(tier, cap) => return refuse(Entrenchment),
+                        Some(_) => {}
                     }
                 }
                 self.link_refusal(*target, actor, t, None)
@@ -1308,7 +1312,7 @@ mod tests {
         let missing = supersede_op(W0, None, SupersedeMode::Correction);
         assert_eq!(
             refused(&run(&mut m, agent(missing.clone()), 1)),
-            Expected::Entrenchment
+            Expected::NotCurrent
         );
         assert_eq!(refused(&run(&mut m, missing, 1)), Expected::NotCurrent);
 
@@ -1328,7 +1332,10 @@ mod tests {
         }
         assert_eq!(refused(&run(&mut m, lower, 3)), Expected::Entrenchment);
         let same = supersede_op(W1, Some(a), SupersedeMode::Correction);
-        assert_eq!(refused(&run(&mut m, same, 3)), Expected::Superseded(b));
+        assert_eq!(
+            refused(&run(&mut m, same, 3)),
+            Expected::Superseded(Some(b))
+        );
 
         // A team belief is never given a private successor, even by its owner.
         let c = new_belief(&run(
@@ -1419,8 +1426,8 @@ mod tests {
             *method = Some(M::HumanAssertion);
         }
         assert!(matches!(run(&mut m, with_method, 35), Outcome::Ok(_)));
-        // Under `Agent`, the `llm` confidence check precedes the unreadable-tier
-        // refusal; under `Unrestricted`, a missing old belief reaches the link.
+        // Under `Agent`, the tier is `llm` without being named, so its confidence is
+        // checked before the missing old belief; under `Unrestricted` nothing named it.
         let o = run(
             &mut m,
             agent(full(supersede_op(W0, None, SupersedeMode::Correction))),
@@ -1445,7 +1452,7 @@ mod tests {
         };
         assert_eq!(
             refused(&run(&mut m, retract(W0, None, WritePolicy::Agent), 1)),
-            Expected::Entrenchment
+            Expected::NotCurrent
         );
         let hidden = new_belief(&run(
             &mut m,
@@ -1458,7 +1465,7 @@ mod tests {
                 retract(W0, Some(hidden), WritePolicy::Agent),
                 2
             )),
-            Expected::Entrenchment
+            Expected::NotCurrent
         );
         let human = new_belief(&run(
             &mut m,

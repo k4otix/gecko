@@ -18,8 +18,8 @@ use gecko_engine::db::write_stamp::FixedClock;
 use gecko_engine::db::{RouterGraphStore, run_graph_writes};
 use gecko_extension_api::{
     ActorId, BeliefDraft, ConceptId, ContextBudget, DateTime, DerivationMethod, Embedder,
-    EpistemicError, EpistemicReader, EpistemicWriter, GeckoExtension, KnowledgeChange, MemId,
-    ProvenanceSource, RecallQuery, RunContext, SupersedeMode, Visibility,
+    EndedBelief, EndedState, EpistemicError, EpistemicReader, EpistemicWriter, GeckoExtension,
+    KnowledgeChange, MemId, ProvenanceSource, RecallQuery, RunContext, SupersedeMode, Visibility,
 };
 use mem_gecko::MemWriter;
 use ulid::Ulid;
@@ -174,10 +174,15 @@ fn invalid_input(e: EpistemicError) -> String {
     }
 }
 
-fn storage(e: EpistemicError) -> String {
+/// The message of a write refused because the belief it names has ended.
+fn ended(e: EpistemicError) -> String {
     match e {
-        EpistemicError::Storage(msg) => msg,
-        other => panic!("expected Storage, got {other:?}"),
+        EpistemicError::Refused {
+            ended: Some(_),
+            message,
+            ..
+        } => message,
+        other => panic!("expected a refusal over an ended belief, got {other:?}"),
     }
 }
 
@@ -882,7 +887,7 @@ async fn a_future_effective_world_change_refuses_retract_of_the_old_belief() {
     );
     let feb25 = dt("2026-02-25T00:00:00Z");
     let w = fx.writer_at(feb25).await;
-    let msg = storage(
+    let msg = ended(
         w.retract(&ctx_at("agent-1", feb25), b1.clone(), None)
             .await
             .expect_err("the old belief is no longer the head of its lineage"),
@@ -890,7 +895,7 @@ async fn a_future_effective_world_change_refuses_retract_of_the_old_belief() {
     for want in [b1.0.as_str(), b2.0.as_str(), "nothing was committed"] {
         assert!(msg.contains(want), "{want}: {msg}");
     }
-    let msg = storage(
+    let msg = ended(
         w.supersede(
             &ctx_at("agent-1", feb25),
             b1.clone(),
@@ -945,18 +950,32 @@ async fn a_refusal_never_names_a_successor_the_caller_cannot_see() {
         b2.0
     ))
     .await;
-    let msg = storage(
-        w.retract(&ctx_at("agent-1", feb1), b1.clone(), None)
-            .await
-            .expect_err("a superseded belief cannot be retracted"),
+    let err = w
+        .retract(&ctx_at("agent-1", feb1), b1.clone(), None)
+        .await
+        .expect_err("a superseded belief cannot be retracted");
+    let EpistemicError::Refused {
+        field: "id",
+        ended: Some(told),
+        message: msg,
+    } = err
+    else {
+        panic!("expected a refusal on `id`, got {err:?}");
+    };
+    assert_eq!(
+        told,
+        EndedBelief {
+            id: b1.clone(),
+            state: EndedState::Superseded { successor: None }
+        }
     );
     assert!(
-        msg.contains(&b1.0) && msg.contains("not a current belief visible to the caller"),
+        msg.contains(&b1.0) && msg.contains("it was superseded"),
         "{msg}"
     );
     assert!(!msg.contains(&b2.0), "names an invisible successor: {msg}");
     assert!(!msg.contains("successor"), "{msg}");
-    let msg = storage(
+    let msg = ended(
         w.retract(&ctx_at("agent-2", feb1), b1.clone(), None)
             .await
             .expect_err("a superseded belief cannot be retracted"),

@@ -1,8 +1,8 @@
 //! Supersede entrenchment guards, refusals over missing or already-replaced beliefs, missing-id link ops, predictions, and contest.
 
 use gecko_extension_api::{
-    ActorId, Carry, DerivationMethod, Entrenchment, EpisodeDraft, EpistemicError, EpistemicWriter,
-    MemId, SupersedeMode, Visibility,
+    ActorId, Carry, DerivationMethod, EndedBelief, EndedState, Entrenchment, EpisodeDraft,
+    EpistemicError, EpistemicWriter, MemId, SupersedeMode, Visibility,
 };
 
 use mem_gecko::reads::{SupersedeEffect, TimelineEvent};
@@ -90,9 +90,7 @@ async fn supersede_of_a_missing_belief_errors_and_commits_nothing() {
         .await
         .map(|s| s.id)
         .expect_err("superseding a missing belief must fail");
-    let EpistemicError::Storage(msg) = &err else {
-        panic!("expected Storage, got {err:?}");
-    };
+    let msg = refusal_msg(err);
     assert!(msg.contains("mem/bel/does-not-exist"), "{msg}");
 
     let orphans = fx
@@ -134,7 +132,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
     .map(|s| s.id)
     .expect("the first supersede succeeds");
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.supersede(
             &ctx,
             a.clone(),
@@ -148,7 +146,7 @@ async fn superseding_an_already_superseded_belief_is_refused_and_commits_nothing
     );
     for want in [
         a.0.as_str(),
-        "not a current belief visible to the caller",
+        "it was superseded, and its latest visible successor is",
         "nothing was committed",
     ] {
         assert!(msg.contains(want), "{want}: {msg}");
@@ -183,7 +181,7 @@ async fn superseding_a_retracted_belief_is_refused() {
     ))
     .await;
 
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.supersede(
             &ctx,
             a.clone(),
@@ -196,6 +194,7 @@ async fn superseding_a_retracted_belief_is_refused() {
         .expect_err("a retracted belief cannot be superseded"),
     );
     assert!(msg.contains(&a.0), "{msg}");
+    assert!(msg.contains("it was retracted"), "{msg}");
     assert!(msg.contains("nothing was committed"), "{msg}");
     let state = fx
         .raw_fetch(&format!(
@@ -653,8 +652,8 @@ async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor
     let fx = Fixture::new().await;
     let w = fx.writer(None);
     let (old, successor) = superseded_shared(&w, "agent-a").await;
-    let msg = storage_msg(
-        w.supersede(
+    let err = w
+        .supersede(
             &ctx_at("agent-fresh", dt("2026-03-01T00:00:00Z")),
             old.clone(),
             belief_vis("third view", 0.8, Visibility::Shared),
@@ -663,7 +662,23 @@ async fn fresh_actor_supersede_of_a_superseded_shared_belief_names_its_successor
         )
         .await
         .map(|s| s.id)
-        .expect_err("a superseded belief cannot be superseded again"),
+        .expect_err("a superseded belief cannot be superseded again");
+    let EpistemicError::Refused {
+        field: "old",
+        ended: Some(ended),
+        message: msg,
+    } = err
+    else {
+        panic!("expected a refusal on `old`, got {err:?}");
+    };
+    assert_eq!(
+        ended,
+        EndedBelief {
+            id: old.clone(),
+            state: EndedState::Superseded {
+                successor: Some(successor.clone())
+            }
+        }
     );
     assert!(
         msg.contains(&format!("its latest visible successor is {}", successor.0)),
@@ -770,7 +785,7 @@ async fn world_change_before_every_row_is_still_refused_by_window() {
         )
         .await
         .unwrap();
-    let msg = storage_msg(
+    let msg = refusal_msg(
         w.supersede(
             &ctx_at("agent-a", dt("2026-01-01T00:00:00Z")),
             old.clone(),

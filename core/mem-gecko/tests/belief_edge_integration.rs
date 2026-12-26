@@ -1510,8 +1510,8 @@ async fn an_already_superseded_edged_belief_gets_the_usual_refusal() {
         .await
         .expect_err("a superseded belief cannot be superseded again");
 
-    let EpistemicError::Storage(m) = &err else {
-        panic!("expected the usual Storage refusal, got {err:?}");
+    let EpistemicError::Refused { message: m, .. } = &err else {
+        panic!("expected the usual refusal, got {err:?}");
     };
     assert!(m.contains("superseded"), "{m}");
     assert!(!m.contains("probe-link"), "{m}");
@@ -1556,8 +1556,8 @@ async fn a_hidden_edged_belief_gets_the_not_visible_refusal() {
         .await
         .expect_err("another actor's private belief cannot be superseded");
 
-    let EpistemicError::Storage(m) = &err else {
-        panic!("expected the usual Storage refusal, got {err:?}");
+    let EpistemicError::NotFound { message: m, .. } = &err else {
+        panic!("expected the usual refusal, got {err:?}");
     };
     assert!(m.contains("not a current belief visible"), "{m}");
     assert!(!m.contains("probe-link"), "{m}");
@@ -2226,8 +2226,8 @@ async fn primitive_on_a_hidden_belief_gets_the_not_visible_refusal() {
         )
         .await
         .expect_err("a hidden belief cannot be superseded");
-    let EpistemicError::Storage(msg) = &err else {
-        panic!("expected Storage, got {err:?}");
+    let EpistemicError::NotFound { message: msg, .. } = &err else {
+        panic!("expected NotFound, got {err:?}");
     };
     assert!(msg.contains("not a current belief visible"), "{msg}");
     assert!(!msg.contains("probe-link"), "{msg}");

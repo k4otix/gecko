@@ -2035,7 +2035,16 @@ async fn a_slow_write_embed_leaves_other_tasks_running() {
 
 #[tokio::test]
 async fn a_slow_supersede_embed_leaves_other_tasks_running() {
-    let (w, store) = writer_over(SlowEmbedder { delay: ms(300) });
+    let store = Arc::new(RecordingGraphStore {
+        read_reply: vec![
+            serde_json::json!({ "e": "inferred", "vf": ctx().occurred_at.to_rfc3339() }),
+        ],
+        ..Default::default()
+    });
+    let w = MemWriter::new(
+        store.clone(),
+        Some(Arc::new(SlowEmbedder { delay: ms(300) })),
+    );
     let ticks = probe();
     w.supersede(
         &ctx(),
@@ -2455,10 +2464,13 @@ mod write_policy {
     }
 
     #[tokio::test]
-    async fn agent_supersede_of_an_unreadable_old_tier_is_refused() {
+    async fn agent_supersede_of_an_absent_belief_is_not_found() {
         let s = store(vec![]);
         let err = supersede(&agent(&s), belief()).await.expect_err("refused");
-        assert!(violation(err).contains("not readable as this actor"));
+        assert!(
+            matches!(&err, EpistemicError::NotFound { field: "old", .. }),
+            "{err:?}"
+        );
         nothing_written(&s);
     }
 
@@ -2485,6 +2497,20 @@ mod write_policy {
             ..Default::default()
         });
         let err = supersede(&agent(&s), belief()).await.expect_err("refused");
+        assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
+        nothing_written(&s);
+    }
+
+    #[tokio::test]
+    async fn agent_retract_propagates_unreachable() {
+        let s = Arc::new(RecordingGraphStore {
+            unreachable_read: true,
+            ..Default::default()
+        });
+        let err = agent(&s)
+            .retract(&ctx(), MemId::new("mem/bel/OLD"), None)
+            .await
+            .expect_err("refused");
         assert!(matches!(err, EpistemicError::Unreachable(_)), "{err:?}");
         nothing_written(&s);
     }
@@ -2556,15 +2582,6 @@ mod cap_verdict {
 
     fn id() -> MemId {
         MemId::new("mem/bel/x")
-    }
-
-    #[test]
-    fn cap_verdict_passes_a_failed_read_through() {
-        let read = Err(EpistemicError::Unreachable("down".into()));
-        match cap_verdict(&id(), read, Entrenchment::ToolDerived) {
-            Err(EpistemicError::Unreachable(_)) => {}
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]
@@ -2875,18 +2892,28 @@ enum SupersedeRefusal {
     Ceiling,
     Cap,
     Confidence,
+    Absent,
     Unreadable,
     LessEntrenched,
 }
 
+/// The belief a supersede names, as its caller reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Old {
+    /// Missing or hidden.
+    Absent,
+    /// Visible, with no stored tier.
+    Untiered,
+    Tier(Entrenchment),
+}
+
 /// The supersede checks as stated, independent of the writer. `Ok` is the new
-/// belief's resolved tier. `old` is the superseded belief's tier as the caller reads
-/// it (`None` when unreadable). A refusal carries whether it comes before the read.
+/// belief's resolved tier. A refusal carries whether it comes before the read.
 fn expected_supersede(
     policy: WritePolicy,
     method: Option<DerivationMethod>,
     explicit: Option<Entrenchment>,
-    old: Option<Entrenchment>,
+    old: Old,
     confidence: f64,
 ) -> std::result::Result<Entrenchment, (SupersedeRefusal, bool)> {
     use DerivationMethod::*;
@@ -2915,22 +2942,25 @@ fn expected_supersede(
         draft = Some(tier);
     }
     // An agent's new belief never inherits: its tier is explicit or `llm`, checked
-    // against the cap and the `llm` confidence rule before the read.
+    // against the cap before the read.
     let capped = agent.then(|| draft.unwrap_or(E::Llm));
-    if let Some(tier) = capped {
-        if tier.strength() > E::ToolDerived.strength() {
-            return Err((R::Cap, true));
-        }
-        if tier == E::Llm && confidence >= 1.0 {
-            return Err((R::Confidence, true));
-        }
-        if old.is_none() {
-            return Err((R::Unreadable, false));
-        }
+    if capped.is_some_and(|tier| tier.strength() > E::ToolDerived.strength()) {
+        return Err((R::Cap, true));
     }
+    // A tier the caller named or the cap chose is checked before the read; only an
+    // inherited one has to wait for it.
     let new_tier = capped.or(draft);
+    if new_tier == Some(E::Llm) && confidence >= 1.0 {
+        return Err((R::Confidence, true));
+    }
+    let old = match old {
+        Old::Absent => return Err((R::Absent, false)),
+        Old::Untiered if agent => return Err((R::Unreadable, false)),
+        Old::Untiered => None,
+        Old::Tier(tier) => Some(tier),
+    };
     let resolved = new_tier.or(old).unwrap_or(E::Inferred);
-    if capped.is_none() && resolved == E::Llm && confidence >= 1.0 {
+    if resolved == E::Llm && confidence >= 1.0 {
         return Err((R::Confidence, false));
     }
     if let (Some(t), Some(o)) = (new_tier, old)
@@ -2941,8 +2971,8 @@ fn expected_supersede(
     Ok(resolved)
 }
 
-/// Every policy × method (or none) × requested tier (or none) × stored tier (or
-/// unreadable) × confidence meets the stated supersede rules: an allowed supersede
+/// Every policy × method (or none) × requested tier (or none) × old belief (absent,
+/// untiered or at a tier) × confidence meets the stated supersede rules: an allowed supersede
 /// writes the new belief at the resolved tier, and a refused one writes nothing (and
 /// reads nothing when refused before the read).
 #[tokio::test]
@@ -2953,17 +2983,23 @@ async fn supersede_prechecks_match_the_stated_rules() {
     let tiers: Vec<Option<Entrenchment>> = std::iter::once(None)
         .chain(Entrenchment::ALL.into_iter().map(Some))
         .collect();
+    let olds: Vec<Old> = [Old::Absent, Old::Untiered]
+        .into_iter()
+        .chain(Entrenchment::ALL.into_iter().map(Old::Tier))
+        .collect();
     for policy in WritePolicy::ALL {
         for &method in &methods {
             for &explicit in &tiers {
-                for &old in &tiers {
+                for &old in &olds {
                     for confidence in [1.0, 0.5] {
                         let case =
                             format!("{policy:?} {method:?} {explicit:?} old={old:?} {confidence}");
                         let store = Arc::new(RecordingGraphStore {
-                            read_reply: old
-                                .map(|t| vec![serde_json::json!({ "e": t.as_str() })])
-                                .unwrap_or_default(),
+                            read_reply: match old {
+                                Old::Absent => vec![],
+                                Old::Untiered => vec![serde_json::json!({})],
+                                Old::Tier(t) => vec![serde_json::json!({ "e": t.as_str() })],
+                            },
                             ..Default::default()
                         });
                         let w =
@@ -3017,6 +3053,7 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                     SupersedeRefusal::Ceiling => "may claim at most",
                                     SupersedeRefusal::Cap => "an agent cannot write",
                                     SupersedeRefusal::Confidence => "below 1.0",
+                                    SupersedeRefusal::Absent => "visible to the caller",
                                     SupersedeRefusal::Unreadable => "is not readable as this actor",
                                     SupersedeRefusal::LessEntrenched => {
                                         "cannot supersede a more-entrenched"
@@ -3027,8 +3064,19 @@ async fn supersede_prechecks_match_the_stated_rules() {
                                         Err(EpistemicError::InvalidInput(msg)),
                                         SupersedeRefusal::Confidence,
                                     ) => assert!(msg.contains(words), "{case}: {msg}"),
+                                    (
+                                        Err(EpistemicError::NotFound {
+                                            field: "old",
+                                            message: msg,
+                                            ..
+                                        }),
+                                        SupersedeRefusal::Absent,
+                                    ) => assert!(msg.contains(words), "{case}: {msg}"),
                                     (Err(EpistemicError::EntrenchmentViolation(msg)), _)
-                                        if why != SupersedeRefusal::Confidence =>
+                                        if !matches!(
+                                            why,
+                                            SupersedeRefusal::Confidence | SupersedeRefusal::Absent
+                                        ) =>
                                     {
                                         assert!(msg.contains(words), "{case}: {why:?}: {msg}")
                                     }
