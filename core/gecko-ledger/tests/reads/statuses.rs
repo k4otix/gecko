@@ -248,8 +248,11 @@ async fn what_a_recall_returned_undermines_nothing() {
             .await
             .expect("link the belief to the recall");
 
-        let rows = by_id(db, READER, &dependents()).await;
-        assert_eq!(rows["drew on a recall"].undermined, None);
+        // Only its owner can see the recall.
+        for actor in [READER, "dependent"] {
+            let rows = by_id(db, actor, &dependents()).await;
+            assert_eq!(rows["drew on a recall"].undermined, None, "{actor}");
+        }
     })
     .await;
 }
